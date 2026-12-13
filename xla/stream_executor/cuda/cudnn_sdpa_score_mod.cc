@@ -27,10 +27,10 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/strings/str_cat.h"
 #include "third_party/cudnn_frontend/include/cudnn_frontend.h"
+#include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
-#include "xla/service/gpu/stream_executor_util.h"
 #include "xla/stream_executor/dnn.h"
 #include "xla/tsl/protobuf/dnn.pb.h"
 #include "xla/xla_data.pb.h"
@@ -293,7 +293,7 @@ Tensor ScoreModFunc::Compile(
       computation->MakeInstructionPostOrder();
   for (const xla::HloInstruction* hlo : instructions) {
     auto operand = [&hlo_to_cudnn, &hlo](int i) {
-      CHECK(hlo_to_cudnn.count(hlo->operand(i)));
+      CHECK(hlo_to_cudnn.contains(hlo->operand(i)));
       return hlo_to_cudnn[hlo->operand(i)];
     };
     // check if operand i is user input to the flex graph

@@ -33,7 +33,6 @@ limitations under the License.
 #include "absl/functional/function_ref.h"
 #include "absl/functional/overload.h"
 #include "absl/log/check.h"
-#include "absl/meta/type_traits.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "xla/stream_executor/device_address.h"
@@ -59,9 +58,6 @@ using KernelArg = std::variant<DeviceAddressBase, TensorMap, int64_t>;
 // A virtual base class for passing kernel arguments to a stream executor APIs.
 class KernelArgs {
  public:
-  template <typename T>
-  using IsKernelArgs = std::enable_if_t<std::is_base_of<KernelArgs, T>::value>;
-
   enum class Kind {
     // A list of type-erased DeviceAddressBase pointers to on-device memory.
     // This type of kernel arguments used only when the kernel has to do its own
@@ -274,7 +270,8 @@ class KernelArgsPackedArrayBase : public KernelArgs {
 // Kernel arguments LLVM-style RTTI library
 //===----------------------------------------------------------------------===//
 
-template <class T, KernelArgs::IsKernelArgs<T>* = nullptr>
+template <class T>
+  requires std::is_base_of_v<KernelArgs, T>
 T* Cast(KernelArgs* args) {
   CHECK(T::classof(args)) << "Invalid arguments casting to a destination type: "
                           << typeid(T).name();
@@ -282,7 +279,8 @@ T* Cast(KernelArgs* args) {
   return static_cast<const T*>(args);
 }
 
-template <class T, KernelArgs::IsKernelArgs<T>* = nullptr>
+template <class T>
+  requires std::is_base_of_v<KernelArgs, T>
 const T* Cast(const KernelArgs* args) {
   CHECK(T::classof(args)) << "Invalid arguments casting to a destination type: "
                           << typeid(T).name();
@@ -290,13 +288,15 @@ const T* Cast(const KernelArgs* args) {
   return static_cast<const T*>(args);
 }
 
-template <class T, KernelArgs::IsKernelArgs<T>* = nullptr>
+template <class T>
+  requires std::is_base_of_v<KernelArgs, T>
 const T* DynCast(const KernelArgs* args) {
   CHECK(args != nullptr) << "Casted arguments must be not null";
   return T::classof(args) ? static_cast<const T*>(args) : nullptr;
 }
 
-template <class T, KernelArgs::IsKernelArgs<T>* = nullptr>
+template <class T>
+  requires std::is_base_of_v<KernelArgs, T>
 const T* DynCastOrNull(const KernelArgs* args) {
   return args && T::classof(args) ? static_cast<const T*>(args) : nullptr;
 }
@@ -533,12 +533,12 @@ class KernelArgsPackedTuple : public KernelArgsPackedArrayBase {
   static constexpr size_t kSize = sizeof...(Args);
 
   template <typename Arg>
-  using Packed = typename KernelArgPacking<absl::remove_cvref_t<Arg>>::Type;
+  using Packed = typename KernelArgPacking<std::remove_cvref_t<Arg>>::Type;
   using Storage = std::tuple<internal::PackedArg<Packed<Args>>...>;
 
   explicit KernelArgsPackedTuple(Args... args, size_t shared_memory_bytes)
       : storage_(internal::PackedArg(
-            KernelArgPacking<absl::remove_cvref_t<Args>>::Pack(
+            KernelArgPacking<std::remove_cvref_t<Args>>::Pack(
                 std::forward<Args>(args)))...),
         shared_memory_bytes_(shared_memory_bytes) {
     InitializeArgumentAddresses(std::make_index_sequence<kSize>{});
@@ -566,8 +566,8 @@ class KernelArgsPackedTuple : public KernelArgsPackedArrayBase {
     static constexpr size_t kOtherSize = sizeof...(OtherArgs);
     static_assert(kSize == kOtherSize, "length of arguments packs must match");
 
-    using StrippedArgs = std::tuple<absl::remove_cvref_t<Args>...>;
-    using StrippedOtherArgs = std::tuple<absl::remove_cvref_t<OtherArgs>...>;
+    using StrippedArgs = std::tuple<std::remove_cvref_t<Args>...>;
+    using StrippedOtherArgs = std::tuple<std::remove_cvref_t<OtherArgs>...>;
     static_assert(std::is_same_v<StrippedArgs, StrippedOtherArgs>,
                   "arguments types do not match");
   }

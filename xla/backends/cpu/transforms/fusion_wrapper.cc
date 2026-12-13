@@ -17,12 +17,11 @@ limitations under the License.
 
 #include "absl/log/log.h"
 #include "xla/backends/cpu/codegen/target_machine_features.h"
-#include "xla/backends/cpu/codegen/tiled/tiled_fusion_emitter.h"
+#include "xla/backends/cpu/codegen/tiled/tiled_fusion_support.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/primitive_util.h"
-#include "xla/service/algorithm_util.h"
 #include "xla/service/cpu/dot_op_emitter.h"
 #include "xla/service/cpu/ir_emission_utils.h"
 #include "xla/service/decision.h"
@@ -33,18 +32,14 @@ namespace xla {
 namespace cpu {
 namespace {
 
-// Only dots that would otherwise be lowered to a naive LLVM IR loop nest
-// (`DotImplementationStrategy::kNaiveLlvmIr`) are wrapped. Tiled LLVM IR and
-// Eigen dots stay on the non-fusion path, where they perform better.
+// Wraps code-generated dots (`kNaiveLlvmIr`, `kTiledLlvmIrGemv`,
+// `kTiledLlvmIrGemm`) into `kLoop` fusions so they are emitted by the fusion
+// emitters (tiled when supported and enabled, falling back to loop). Eigen
+// dots are left unwrapped for `DotThunk`.
 Decision ShouldWrapDot(const HloInstruction& dot,
                        const TargetMachineFeatures* target_machine_features) {
   if (target_machine_features == nullptr) {
     return Decision::Forbid("target machine features are not available");
-  }
-  if (dot.operand(0)->shape().element_type() != dot.shape().element_type() ||
-      dot.operand(1)->shape().element_type() != dot.shape().element_type()) {
-    return Decision::Forbid(
-        "mixed-precision dots are not supported by the elemental dot emitter");
   }
 
   // `GetDotImplementationStrategy` relies on the canonical form established by
@@ -54,20 +49,19 @@ Decision ShouldWrapDot(const HloInstruction& dot,
       dnums.rhs_contracting_dimensions_size() != 1) {
     return Decision::Forbid("dot does not have one contracting dimension");
   }
-  if (!algorithm_util::IsSupportedByElementalDotEmitter(
-          dot.precision_config().algorithm())) {
-    return Decision::Forbid(
-        "dot algorithm is not supported by the elemental dot emitter");
-  }
   const HloModuleConfig& config = dot.GetModule() != nullptr
                                       ? dot.GetModule()->config()
                                       : HloModuleConfig();
-  if (GetDotImplementationStrategy(config, dot, *target_machine_features,
-                                   /*allow_runtime_calls=*/true) !=
-      DotImplementationStrategy::kNaiveLlvmIr) {
-    return Decision::Forbid("dot is not lowered to a naive LLVM IR loop nest");
+  DotImplementationStrategy strategy = GetDotImplementationStrategy(
+      config, dot, *target_machine_features, /*allow_runtime_calls=*/true);
+  switch (strategy) {
+    case DotImplementationStrategy::kNaiveLlvmIr:
+    case DotImplementationStrategy::kTiledLlvmIrGemv:
+    case DotImplementationStrategy::kTiledLlvmIrGemm:
+      return Decision::Allow();
+    case DotImplementationStrategy::kEigen:
+      return Decision::Forbid("dot is lowered to an Eigen library call");
   }
-  return Decision::Allow();
 }
 
 }  // namespace

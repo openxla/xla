@@ -34,7 +34,7 @@ limitations under the License.
 #include "absl/synchronization/mutex.h"
 #include "tsl/platform/host_info.h"
 #include "tsl/platform/path.h"
-#include "xla/backends/gpu/ffi.h"
+#include "xla/backends/gpu/ffi/ffi.h"
 #include "xla/ffi/ffi.h"
 #include "xla/layout_util.h"
 #include "xla/literal.h"

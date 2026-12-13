@@ -29,19 +29,20 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/gpu_compiler.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
+#include "xla/backends/gpu/hlo/gpu_pipeline.h"
 #include "xla/backends/gpu/hlo/transforms/algebraic_simplifier.h"
 #include "xla/backends/gpu/hlo/transforms/conv_padding_legalization.h"
 #include "xla/backends/gpu/hlo/transforms/conv_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/cudnn_fused_conv_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/triangular_solve_rewriter.h"
 #include "xla/backends/gpu/target_lowering/amdgpu_backend.h"
+#include "xla/backends/gpu/target_lowering/target_constants.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/pass/hlo_pass_fix.h"
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
-#include "xla/hlo/transforms/call_inliner.h"
 #include "xla/hlo/transforms/simplifiers/algebraic_simplifier.h"
 #include "xla/hlo/transforms/simplifiers/convert_mover.h"
 #include "xla/hlo/transforms/simplifiers/float_normalization.h"
@@ -51,8 +52,6 @@ limitations under the License.
 #include "xla/service/compilation_stats.h"
 #include "xla/service/compiler.h"
 #include "xla/service/float_support.h"
-#include "xla/service/gpu/gpu_pipeline.h"
-#include "xla/service/gpu/target_constants.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/hlo_verifier.h"
@@ -124,10 +123,8 @@ absl::Status AMDGPUCompiler::OptimizeHloConvolutionCanonicalization(
                                              toolkit_version);
   }
 
-  // The conv padding/vectorization passes which we need to get rid of.  They
-  // also leave behind unnecessary tuple/get-tuple-element pairs that
-  // TupleSimplifier fixes.
-  pipeline.AddPass<CallInliner>();
+  // ConvPaddingLegalization leaves behind unnecessary tuple/get-tuple-element
+  // pairs that TupleSimplifier fixes.
   pipeline.AddPass<TupleSimplifier>();
 
   // tf2xla bridge, DepthwiseConvolutionConverter and ConvRewriter

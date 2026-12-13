@@ -132,11 +132,6 @@ struct AttributesDictionary {
 
   friend bool operator==(const AttributesDictionary& lhs,
                          const AttributesDictionary& rhs);
-
-  friend bool operator!=(const AttributesDictionary& lhs,
-                         const AttributesDictionary& rhs) {
-    return !(lhs == rhs);
-  }
 };
 
 using AttributeBase =
@@ -228,9 +223,8 @@ class AttributeValue {
 
   // Arrays from initializer list, enabling brace syntax:
   //   {"arr", {1, 2, 3}}
-  template <typename T,
-            std::enable_if_t<std::is_constructible_v<Array, std::vector<T>>>* =
-                nullptr>
+  template <typename T>
+    requires std::is_constructible_v<Array, std::vector<T>>
   AttributeValue(std::initializer_list<T> v)  // NOLINT
       : value_(Array(std::vector<T>(v))) {}
 

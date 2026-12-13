@@ -30,10 +30,10 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/gpu_device_info_for_tests.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_device_info_for_tests.h"
 
 namespace xla {
 namespace gpu {
@@ -230,7 +230,7 @@ ENTRY main {
   EXPECT_FALSE(changed);
 }
 
-TEST_F(ScanRewriterTritonTest, ReverseScanNotRewritten) {
+TEST_F(ScanRewriterTritonTest, ReverseScanRewritten) {
   constexpr absl::string_view kHloText = R"(
 HloModule reverse_scan
 
@@ -254,7 +254,7 @@ ENTRY main {
   ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize,
                               &mlir_context_);
   ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
-  EXPECT_FALSE(changed);
+  EXPECT_TRUE(changed);
 }
 
 TEST_F(ScanRewriterTritonTest, SmallBatchLargeScanDimNotRewritten) {

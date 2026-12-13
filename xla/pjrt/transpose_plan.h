@@ -33,7 +33,12 @@ namespace transpose_internal {
 enum class Transformation {
   kNone = 0,
   kF64ToEf57 = 1,
-  kPackSubbyte = 2,
+  kEf57ToF64 = 2,
+  // Internal-only transformations inferred from `dest_bits_per_element` /
+  // `src_bits_per_element` (not part of the public
+  // `TransposePlan::Transformation` enum).
+  kPackSubbyte = 3,
+  kUnpackSubbyte = 4,
 };
 
 enum class ChunkContiguity {
@@ -42,70 +47,59 @@ enum class ChunkContiguity {
   kOutput,
 };
 
-// The kernel used for the innermost (stride-1) dimensions of the plan.
-enum class InnerKernelKind {
-  // Blocked transpose using TransposeMicroKernel.
-  kDefault,
-  // A and B have the same stride-1 dimension, so the inner loop is a memcpy.
-  kMemcpy,
-  // B's stride-1 dimension has a small size K and A's is large, each after
-  // being coalesced with any dimensions contiguous with it in both A and B:
-  // K rows of A, `lda` bytes apart, are merged element by element into one
-  // contiguous run of B, i.e. b[K * i + k] = a[k][i].
-  kInterleave,
-  // The reverse of kInterleave: one contiguous run of A is split into K rows
-  // of B, `ldb` bytes apart, i.e. b[k][i] = a[K * i + k].
-  kDeinterleave,
+// Valid and allocated element counts for one loop group.
+//
+// An independent (evenly-divided) loop gets its own single-loop group with
+// `valid == alloc == extent` and `unit_size = 1`. Multiple loops share a group
+// when their bounds depend on each other: a tiled dimension with a remainder
+// (`dim_size % t0 != 0`) or a `CacheBlockLoops` split.
+//
+// Invariant: `0 <= valid <= alloc`. Indices in `[0, valid)` are logical data
+// elements; indices in `[valid, alloc)` are trailing layout-tile padding slots
+// allocated on the tiled side.
+struct GroupBounds {
+  int64_t valid = 0;
+  int64_t alloc = 0;
+
+  bool is_partial() const { return valid < alloc; }
+  bool operator==(const GroupBounds& other) const = default;
 };
 
 // Represents one loop level in the planner's loop nest.
+//
+// Loops that decompose the same dimension share a `group_id` indexing a
+// parallel `std::vector<GroupBounds>` and appear in outer-to-inner tiling
+// order, with distinct `unit_size`s (usually decreasing, except on layouts
+// like 1D `(1024)(128)(4, 1)` where the 128-lane loop with `unit_size = 1`
+// sits outside the 4-row packing loop with `unit_size = 128`).
+//
+// For example, a dimension of size 13 with 2-level tiling `[8, 2]` turns into
+// three nested loops sharing `GroupBounds{valid=13, alloc=16}`:
+//   - Outer 8-element tiles: `unit_size = 8` (extent `ceil(16 / 8) = 2`).
+//   - 2-element sub-tiles inside an 8-element tile: `unit_size = 2`
+//     (extent `ceil(8 / 2) = 4`).
+//   - Elements inside a 2-element sub-tile: `unit_size = 1`
+//     (extent `ceil(2 / 1) = 2`).
+// An untiled dimension of size 13 is a single loop with `unit_size = 1` and
+// `GroupBounds{valid=13, alloc=13}` (extent `13`).
 struct Loop {
-  // Dimension number in A from which this loop originated. This is mostly
-  // for debugging the plan.
-  int dim_in_a;
+  // Opaque index into the parallel `GroupBounds` table grouping nested loops
+  // whose bounds depend on each other.
+  int group_id = 0;
 
-  // If true, the loop iterates over the interior of a tiled dimension that
-  // may have a trailing partial tile.
-  // For an untiled dimension or a tiled dimension whose tile size evenly
-  // divides the dimension size, this is always false. For a tiled dimension
-  // with a trailing partial tile, we will have two loops: one over the tile
-  // exteriors and one over the tile interiors.
-  bool tile_interior;
+  // Number of elements along this group covered by a single iteration of this
+  // loop (distinct within a group; 1 for single-element steps).
+  int64_t unit_size = 1;
 
-  // Size of the iteration space.
-  int64_t dim_size;
-
-  // Size of the tiles, if this a tiled dimension with a trailing partial
-  // tile.
-  // We do not set this for tiled dimensions without partial tiles, since in
-  // that case we can just use the dimension size, which affords more
-  // opportunities for loop optimizations.
-  int64_t tile_size;
-
-  int64_t lda;  // Stride in A for this loop.
-  int64_t ldb;  // Stride in B for this loop.
-
-  // Is this the innermost (stride 1) dimension in A or B? These dimensions
-  // are special for the kernels.
-  bool is_inner_dim_in_a;
-  bool is_inner_dim_in_b;
+  int64_t lda = 0;  // Stride in A for this loop.
+  int64_t ldb = 0;  // Stride in B for this loop.
 
   // Number of parallel threads to use for this loop.
   int64_t parallelism = -1;
 
-  // The unit of work for this loop. For loops that are not the innermost
-  // dimension in A or B, this is 1. For the innermost dimension of a
-  // transpose kernel, it is the kernel size.
+  // Chunk-partitioning alignment granularity for this loop (1 unless aligned
+  // to a cache line, ef57 float pair, or sub-byte byte boundary).
   int64_t inc = 1;
-
-  // Iteration bounds for this chunk. Initially [0, full_iterations).
-  // After chunk splitting, each chunk's loops have narrowed bounds.
-  int64_t start = 0;  // Inclusive start of iteration range
-  int64_t end = 0;    // Exclusive end of iteration range
-
-  // Is this loop over a tiled dimension where the iteration space touches
-  // the partial tile at the end?
-  bool has_partial_tile = false;
 
   // Is this loop which should remain contiguous to ensure the requested
   // chunk contiguity?
@@ -114,7 +108,7 @@ struct Loop {
   // 2 = deep inner loop
   int contiguity = 0;
 
-  bool operator==(const Loop& other) const;
+  bool operator==(const Loop& other) const = default;
   std::string ToString() const;
 };
 
@@ -122,10 +116,11 @@ struct PlanOptions {
   size_t elem_size_in_bytes = 0;
   absl::Span<int64_t const> dims;
   absl::Span<int64_t const> permutation;
-  std::optional<absl::Span<int64_t const>> input_tiling;
+  std::vector<absl::Span<int64_t const>> input_tiling;
   std::optional<absl::Span<int64_t const>> input_striding;
-  std::optional<absl::Span<int64_t const>> output_tiling;
+  std::vector<absl::Span<int64_t const>> output_tiling;
   Transformation transformation = Transformation::kNone;
+  std::optional<int> src_bits_per_element;
   std::optional<int> dest_bits_per_element;
   int num_threads = 1;
   ChunkContiguity chunk_contiguity = ChunkContiguity::kNone;
@@ -173,29 +168,34 @@ struct FlattenedPlan {
   // Maximum per-chunk scratch buffer size in bytes (64-byte aligned). 0 means
   // no scratch buffer is required.
   int64_t scratch_size = 0;
-
-  int bits_per_element = 0;
-  // If the inner dim is not divisible by the packing ratio, we cannot
-  // pack into the destination in parallel, so we fallback to transposing
-  // into a temporary buffer and then packing into the destination.
-  bool use_fallback_pack = false;
-  bool inner_kernel_is_memcpy = false;
-
-  std::optional<uint8_t> tile_padding;
-
-  // Exposed for unit tests verifying inner kernel selection.
-  InnerKernelKind inner_kernel_kind = InnerKernelKind::kDefault;
-  int interleave_size = 0;
 };
 
 // Exposed for testing.
-void RemoveTrivialLoops(std::vector<Loop>& loops);
-void CoalesceLoops(std::vector<Loop>& loops);
-void ChooseLoopOrder(std::vector<Loop>& loop_order, bool is_memcpy,
+// Returns the padded trip count `ceil(enclosing_span / loop.unit_size)` where
+// `enclosing_span` is the smallest `other.unit_size > loop.unit_size` in the
+// same group, or `bounds[loop.group_id].alloc` if `loop` is outermost in its
+// group.
+int64_t LoopExtent(const Loop& loop, absl::Span<const Loop> loops,
+                   absl::Span<const GroupBounds> bounds);
+void RemoveTrivialLoops(std::vector<Loop>& loops,
+                        absl::Span<const GroupBounds> bounds);
+void CoalesceLoops(std::vector<Loop>& loops, std::vector<GroupBounds>& bounds);
+void ChooseLoopOrder(std::vector<Loop>& loop_order,
+                     absl::Span<const GroupBounds> bounds = {},
                      ChunkContiguity chunk_contiguity = ChunkContiguity::kNone,
                      bool is_identity_permutation = false,
-                     int inner_block_elems = 1, int outer_block_elems_a = 4,
-                     int outer_block_elems_b = 4);
+                     int64_t elem_size_in_bytes = 0,
+                     int input_elements_per_byte = 1,
+                     int output_elements_per_byte = 1);
+// Splits loops for L2 (~256 KiB) and L1 (64-byte cache line) locality
+// into outer/inner pairs sharing the same `group_id` so `ChooseLoopOrder` can
+// order the outer block loops against sibling dimensions. Returns true if any
+// loop was split.
+bool CacheBlockLoops(std::vector<Loop>& loops,
+                     absl::Span<const GroupBounds> bounds,
+                     int64_t elem_size_in_bytes,
+                     int input_elements_per_byte = 1,
+                     int output_elements_per_byte = 1);
 
 // Builds a flattened transpose plan from `options`.
 absl::StatusOr<FlattenedPlan> BuildTransposePlan(const PlanOptions& options);

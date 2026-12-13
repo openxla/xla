@@ -255,6 +255,44 @@ func.func @lower_dot_bf16_bf16_f32_x3_to_triton(%arg0: tensor<2x4xf32>, %arg1: t
   return %1 : tensor<2x8xf32>
 }
 
+// CHECK-LABEL: func @lower_dot_bf16_bf16_f32_x9_to_triton
+// CHECK-SAME: (%[[LHS:.*]]: tensor<2x4xf32>, %[[RHS:.*]]: tensor<4x8xf32>, %[[ACC:.*]]: tensor<2x8xf32>) -> tensor<2x8xf32>
+func.func @lower_dot_bf16_bf16_f32_x9_to_triton(%arg0: tensor<2x4xf32>, %arg1: tensor<4x8xf32>, %arg2: tensor<2x8xf32>) -> tensor<2x8xf32> {
+  // CHECK-NOT: stablehlo.convert
+  // CHECK-DAG: %[[LHS_HIGH:.*]] = arith.truncf %[[LHS]] : tensor<2x4xf32> to tensor<2x4xbf16>
+  // CHECK-DAG: %[[LHS_HIGH_F32:.*]] = arith.extf %[[LHS_HIGH]] : tensor<2x4xbf16> to tensor<2x4xf32>
+  // CHECK-DAG: %[[LHS_REM1:.*]] = arith.subf %[[LHS]], %[[LHS_HIGH_F32]] : tensor<2x4xf32>
+  // CHECK-DAG: %[[LHS_MID:.*]] = arith.truncf %[[LHS_REM1]] : tensor<2x4xf32> to tensor<2x4xbf16>
+  // CHECK-DAG: %[[LHS_MID_F32:.*]] = arith.extf %[[LHS_MID]] : tensor<2x4xbf16> to tensor<2x4xf32>
+  // CHECK-DAG: %[[LHS_REM2:.*]] = arith.subf %[[LHS_REM1]], %[[LHS_MID_F32]] : tensor<2x4xf32>
+  // CHECK-DAG: %[[LHS_LOW:.*]] = arith.truncf %[[LHS_REM2]] : tensor<2x4xf32> to tensor<2x4xbf16>
+  // CHECK-DAG: %[[RHS_HIGH:.*]] = arith.truncf %[[RHS]] : tensor<4x8xf32> to tensor<4x8xbf16>
+  // CHECK-DAG: %[[RHS_HIGH_F32:.*]] = arith.extf %[[RHS_HIGH]] : tensor<4x8xbf16> to tensor<4x8xf32>
+  // CHECK-DAG: %[[RHS_REM1:.*]] = arith.subf %[[RHS]], %[[RHS_HIGH_F32]] : tensor<4x8xf32>
+  // CHECK-DAG: %[[RHS_MID:.*]] = arith.truncf %[[RHS_REM1]] : tensor<4x8xf32> to tensor<4x8xbf16>
+  // CHECK-DAG: %[[RHS_MID_F32:.*]] = arith.extf %[[RHS_MID]] : tensor<4x8xbf16> to tensor<4x8xf32>
+  // CHECK-DAG: %[[RHS_REM2:.*]] = arith.subf %[[RHS_REM1]], %[[RHS_MID_F32]] : tensor<4x8xf32>
+  // CHECK-DAG: %[[RHS_LOW:.*]] = arith.truncf %[[RHS_REM2]] : tensor<4x8xf32> to tensor<4x8xbf16>
+  // CHECK: %[[DOT0:.*]] = tt.dot %[[LHS_LOW]], %[[RHS_LOW]], %{{.*}} : tensor<2x4xbf16> * tensor<4x8xbf16> -> tensor<2x8xf32>
+  // CHECK: %[[DOT1:.*]] = tt.dot %[[LHS_MID]], %[[RHS_LOW]], %[[DOT0]] : tensor<2x4xbf16> * tensor<4x8xbf16> -> tensor<2x8xf32>
+  // CHECK: %[[DOT2:.*]] = tt.dot %[[LHS_LOW]], %[[RHS_MID]], %[[DOT1]] : tensor<2x4xbf16> * tensor<4x8xbf16> -> tensor<2x8xf32>
+  // CHECK: %[[DOT3:.*]] = tt.dot %[[LHS_MID]], %[[RHS_MID]], %[[DOT2]] : tensor<2x4xbf16> * tensor<4x8xbf16> -> tensor<2x8xf32>
+  // CHECK: %[[DOT4:.*]] = tt.dot %[[LHS_LOW]], %[[RHS_HIGH]], %[[DOT3]] : tensor<2x4xbf16> * tensor<4x8xbf16> -> tensor<2x8xf32>
+  // CHECK: %[[DOT5:.*]] = tt.dot %[[LHS_HIGH]], %[[RHS_LOW]], %[[DOT4]] : tensor<2x4xbf16> * tensor<4x8xbf16> -> tensor<2x8xf32>
+  // CHECK: %[[DOT6:.*]] = tt.dot %[[LHS_MID]], %[[RHS_HIGH]], %[[DOT5]] : tensor<2x4xbf16> * tensor<4x8xbf16> -> tensor<2x8xf32>
+  // CHECK: %[[DOT7:.*]] = tt.dot %[[LHS_HIGH]], %[[RHS_MID]], %[[DOT6]] : tensor<2x4xbf16> * tensor<4x8xbf16> -> tensor<2x8xf32>
+  // CHECK: %[[DOT8:.*]] = tt.dot %[[LHS_HIGH]], %[[RHS_HIGH]], %{{.*}} : tensor<2x4xbf16> * tensor<4x8xbf16> -> tensor<2x8xf32>
+  // CHECK: %[[RES:.*]] = arith.addf %[[ACC]], %[[DOT8]] : tensor<2x8xf32>
+  // CHECK: return %[[RES]] : tensor<2x8xf32>
+  %0 = "stablehlo.dot_general"(%arg0, %arg1) {
+    dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
+    precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>],
+    algorithm = #stablehlo.dot_algorithm<lhs_precision_type = bf16, rhs_precision_type = bf16, accumulation_type = f32, lhs_component_count = 1, rhs_component_count = 1, num_primitive_operations = 9, allow_imprecise_accumulation = false>
+  } : (tensor<2x4xf32>, tensor<4x8xf32>) -> tensor<2x8xf32>
+  %1 = arith.addf %0, %arg2 : tensor<2x8xf32>
+  return %1 : tensor<2x8xf32>
+}
+
 func.func @all_reduce_without_xtile_entry_func_doesnt_lower(%input: tensor<10xf32>, %output: tensor<10xf32>) -> tensor<10xf32> {
   // CHECK: stablehlo.all_reduce
   %all_reduce = "stablehlo.all_reduce"(%input) <{replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>}> ({
@@ -319,6 +357,8 @@ xtile.entry_func @all_reduce_one_shot(%input: memref<65536xf32>, %output: memref
   // CHECK: xtile.extract
   // CHECK: xtile.select_buffer %{{.*}}[%{{.*}}] offset %{{.*}} : memref<2xi64> -> memref<65536xf32>
   // CHECK: xtile.insert {{.*}} : tensor<65536xf32> -> memref<65536xf32>
+  // CHECK: xtile.select_buffer %{{.*}}[%{{.*}}] offset %{{.*}} : memref<2xi64> -> memref<65536xf32>
+  // CHECK: xtile.insert {{.*}} : tensor<65536xf32> -> memref<65536xf32>
   // CHECK: triton_xla.block_barrier
   // CHECK: xtile.select_buffer %{{.*}}[%{{.*}}] offset %{{.*}} : memref<2xi64> -> memref<65536xf32>
   // CHECK: xtile.extract {{.*}} : memref<65536xf32> -> tensor<65536xf32>
@@ -335,14 +375,31 @@ xtile.entry_func @all_reduce_one_shot(%input: memref<65536xf32>, %output: memref
 }
 
 // CHECK-LABEL: xtile.entry_func @all_reduce_one_shot_scalar_i1(
+// CHECK-SAME: %{{[a-zA-Z0-9_]+}}: memref<i1>, %{{[a-zA-Z0-9_]+}}: memref<i1>, %[[REMOTE:[a-zA-Z0-9_]+]]: memref<2xi64>, %{{[a-zA-Z0-9_]+}}: memref<2xi64>, %[[RANK_IDX:[a-zA-Z0-9_]+]]: index
 xtile.entry_func @all_reduce_one_shot_scalar_i1(%input: memref<i1>, %output: memref<i1>, %remote_input_buffer: memref<2xi64>, %signal_buffer: memref<2xi64>, %device_rank: index, %tile_id: index) attributes {has_rank, has_signal_buffer, num_scratch_buffers = 1 : i32} {
   %tile = xtile.extract %input[] [] [] : memref<i1> -> tensor<i1>
+  // CHECK-DAG: %[[C256:.*]] = arith.constant 256 : i64
+  // CHECK-DAG: %[[C512:.*]] = arith.constant 512 : i64
   // CHECK: %[[IN_TILE:.*]] = xtile.extract %{{.*}}[] [] [] : memref<i1> -> tensor<i1>
-  // CHECK: %[[REMOTE_COPY:.*]] = xtile.select_buffer %{{.*}}[%{{.*}}] offset %{{.*}} : memref<2xi64> -> memref<i1>
-  // CHECK: xtile.insert %[[IN_TILE]] into %[[REMOTE_COPY]][] [] [] : tensor<i1> -> memref<i1>
+  // CHECK: %[[BUF_OFFSET:.*]] = arith.muli %{{.*}}, %[[C512]] : i64
+  // CHECK: %[[SLOT_OFFSET:.*]] = arith.muli %{{.*}}, %[[C256]] : i64
+  // CHECK: %[[WRITE_OFFSET:.*]] = arith.addi %[[BUF_OFFSET]], %[[SLOT_OFFSET]] : i64
+  // CHECK: %[[PEER_RANK:.*]] = arith.remui %{{.*}}, %{{.*}} : i32
+  // CHECK-DAG: %[[PEER_IDX:.*]] = arith.index_cast %[[PEER_RANK]] : i32 to index
+  // CHECK-DAG: %[[PEER_WRITE_IDX:.*]] = arith.index_cast %[[WRITE_OFFSET]] : i64 to index
+  // CHECK: %[[PEER_COPY:.*]] = xtile.select_buffer %[[REMOTE]][%[[PEER_IDX]]] offset %[[PEER_WRITE_IDX]] : memref<2xi64> -> memref<i1>
+  // CHECK: xtile.insert %[[IN_TILE]] into %[[PEER_COPY]][] [] [] : tensor<i1> -> memref<i1>
+  // CHECK: %[[LOCAL_WRITE_IDX:.*]] = arith.index_cast %[[WRITE_OFFSET]] : i64 to index
+  // CHECK: %[[LOCAL_COPY:.*]] = xtile.select_buffer %[[REMOTE]][%[[RANK_IDX]]] offset %[[LOCAL_WRITE_IDX]] : memref<2xi64> -> memref<i1>
+  // CHECK: xtile.insert %[[IN_TILE]] into %[[LOCAL_COPY]][] [] [] : tensor<i1> -> memref<i1>
   // CHECK: triton_xla.block_barrier
-  // CHECK: %[[R0:.*]] = xtile.extract %{{.*}}[] [] [] : memref<i1> -> tensor<i1>
-  // CHECK: %[[R1:.*]] = xtile.extract %{{.*}}[] [] [] : memref<i1> -> tensor<i1>
+  // CHECK: %[[R0_OFFSET_IDX:.*]] = arith.index_cast %[[BUF_OFFSET]] : i64 to index
+  // CHECK: %[[SLOT0:.*]] = xtile.select_buffer %[[REMOTE]][%[[RANK_IDX]]] offset %[[R0_OFFSET_IDX]] : memref<2xi64> -> memref<i1>
+  // CHECK: %[[R0:.*]] = xtile.extract %[[SLOT0]][] [] [] : memref<i1> -> tensor<i1>
+  // CHECK: %[[R1_OFFSET:.*]] = arith.addi %[[BUF_OFFSET]], %[[C256]] : i64
+  // CHECK: %[[R1_OFFSET_IDX:.*]] = arith.index_cast %[[R1_OFFSET]] : i64 to index
+  // CHECK: %[[SLOT1:.*]] = xtile.select_buffer %[[REMOTE]][%[[RANK_IDX]]] offset %[[R1_OFFSET_IDX]] : memref<2xi64> -> memref<i1>
+  // CHECK: %[[R1:.*]] = xtile.extract %[[SLOT1]][] [] [] : memref<i1> -> tensor<i1>
   // CHECK: %[[OR:.*]] = arith.ori %[[R0]], %[[R1]] : tensor<i1>
   // CHECK: xtile.insert %[[OR]] into %{{.*}}[] [] [] : tensor<i1> -> memref<i1>
   %all_reduce = "stablehlo.all_reduce"(%tile) <{replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>}> ({
@@ -398,11 +455,67 @@ xtile.entry_func @all_reduce_two_shot_i1(%input: memref<1024xi1>, %output: memre
   xtile.return
 }
 
-// CHECK-LABEL: xtile.entry_func @all_reduce_one_shot_2d
+// CHECK-LABEL: xtile.entry_func @all_reduce_one_shot_2d(
+// CHECK-SAME: %[[INPUT:[a-zA-Z0-9_]+]]: memref<1024x2xf32>, %[[OUTPUT:[a-zA-Z0-9_]+]]: memref<1024x2xf32>, %[[REMOTE:[a-zA-Z0-9_]+]]: memref<4xi64>, %{{[a-zA-Z0-9_]+}}: memref<4xi64>, %[[RANK_IDX:[a-zA-Z0-9_]+]]: index
 xtile.entry_func @all_reduce_one_shot_2d(%input: memref<1024x2xf32>, %output: memref<1024x2xf32>, %remote_input_buffer: memref<4xi64>, %signal_buffer: memref<4xi64>, %device_rank: index, %tile_id: index) attributes {has_rank, has_signal_buffer, num_scratch_buffers = 1 : i32} {
   %cst_0 = arith.constant 0 : index
-  %tile = xtile.extract %input[%cst_0, %tile_id][1024, 2][1, 1] : memref<1024x2xf32> -> tensor<1024x2xf32>
+  // CHECK-DAG: %[[C1:.*]] = arith.constant 1 : i32
+  // CHECK-DAG: %[[C2:.*]] = arith.constant 2 : i32
+  // CHECK-DAG: %[[C3:.*]] = arith.constant 3 : i32
+  // CHECK-DAG: %[[C4:.*]] = arith.constant 4 : i32
+  // CHECK-DAG: %[[C2048:.*]] = arith.constant 2048 : i64
+  // CHECK-DAG: %[[C4096:.*]] = arith.constant 4096 : i64
+  // CHECK-DAG: %[[C6144:.*]] = arith.constant 6144 : i64
+  // CHECK-DAG: %[[C8192:.*]] = arith.constant 8192 : i64
+  // CHECK: %[[IN_TILE:.*]] = xtile.extract %[[INPUT]]
+  // CHECK: %[[RANK:.*]] = arith.index_cast %[[RANK_IDX]] : index to i32
+  // CHECK: %[[BUF_OFFSET:.*]] = arith.muli %{{.*}}, %[[C8192]] : i64
+  // CHECK: %[[SLOT_OFFSET:.*]] = arith.muli %{{.*}}, %[[C2048]] : i64
+  // CHECK: %[[WRITE_OFFSET:.*]] = arith.addi %[[BUF_OFFSET]], %[[SLOT_OFFSET]] : i64
+  // Push to rotated peers (rank + 1, + 2, + 3) % 4, then local rank.
+  // CHECK: %[[S1:.*]] = arith.addi %[[RANK]], %[[C1]] : i32
+  // CHECK: %[[P1:.*]] = arith.remui %[[S1]], %[[C4]] : i32
+  // CHECK-DAG: %[[P1_IDX:.*]] = arith.index_cast %[[P1]] : i32 to index
+  // CHECK-DAG: %[[W1_IDX:.*]] = arith.index_cast %[[WRITE_OFFSET]] : i64 to index
+  // CHECK: %[[M1:.*]] = xtile.select_buffer %[[REMOTE]][%[[P1_IDX]]] offset %[[W1_IDX]] : memref<4xi64> -> memref<1024x2xf32>
+  // CHECK: xtile.insert %[[IN_TILE]] into %[[M1]]
+  // CHECK: %[[S2:.*]] = arith.addi %[[RANK]], %[[C2]] : i32
+  // CHECK: %[[P2:.*]] = arith.remui %[[S2]], %[[C4]] : i32
+  // CHECK-DAG: %[[P2_IDX:.*]] = arith.index_cast %[[P2]] : i32 to index
+  // CHECK-DAG: %[[W2_IDX:.*]] = arith.index_cast %[[WRITE_OFFSET]] : i64 to index
+  // CHECK: %[[M2:.*]] = xtile.select_buffer %[[REMOTE]][%[[P2_IDX]]] offset %[[W2_IDX]] : memref<4xi64> -> memref<1024x2xf32>
+  // CHECK: xtile.insert %[[IN_TILE]] into %[[M2]]
+  // CHECK: %[[S3:.*]] = arith.addi %[[RANK]], %[[C3]] : i32
+  // CHECK: %[[P3:.*]] = arith.remui %[[S3]], %[[C4]] : i32
+  // CHECK-DAG: %[[P3_IDX:.*]] = arith.index_cast %[[P3]] : i32 to index
+  // CHECK-DAG: %[[W3_IDX:.*]] = arith.index_cast %[[WRITE_OFFSET]] : i64 to index
+  // CHECK: %[[M3:.*]] = xtile.select_buffer %[[REMOTE]][%[[P3_IDX]]] offset %[[W3_IDX]] : memref<4xi64> -> memref<1024x2xf32>
+  // CHECK: xtile.insert %[[IN_TILE]] into %[[M3]]
+  // CHECK: %[[WL_IDX:.*]] = arith.index_cast %[[WRITE_OFFSET]] : i64 to index
+  // CHECK: %[[ML:.*]] = xtile.select_buffer %[[REMOTE]][%[[RANK_IDX]]] offset %[[WL_IDX]] : memref<4xi64> -> memref<1024x2xf32>
+  // CHECK: xtile.insert %[[IN_TILE]] into %[[ML]]
   // CHECK: triton_xla.block_barrier
+  // Reduce slots 0..3 from local rank's symmetric buffer in rank order.
+  // CHECK: %[[R0_IDX:.*]] = arith.index_cast %[[BUF_OFFSET]] : i64 to index
+  // CHECK: %[[B0:.*]] = xtile.select_buffer %[[REMOTE]][%[[RANK_IDX]]] offset %[[R0_IDX]] : memref<4xi64> -> memref<1024x2xf32>
+  // CHECK: %[[T0:.*]] = xtile.extract %[[B0]]
+  // CHECK: %[[R1_I64:.*]] = arith.addi %[[BUF_OFFSET]], %[[C2048]] : i64
+  // CHECK: %[[R1_IDX:.*]] = arith.index_cast %[[R1_I64]] : i64 to index
+  // CHECK: %[[B1:.*]] = xtile.select_buffer %[[REMOTE]][%[[RANK_IDX]]] offset %[[R1_IDX]] : memref<4xi64> -> memref<1024x2xf32>
+  // CHECK: %[[T1:.*]] = xtile.extract %[[B1]]
+  // CHECK: %[[ACC1:.*]] = arith.addf %[[T0]], %[[T1]] : tensor<1024x2xf32>
+  // CHECK: %[[R2_I64:.*]] = arith.addi %[[BUF_OFFSET]], %[[C4096]] : i64
+  // CHECK: %[[R2_IDX:.*]] = arith.index_cast %[[R2_I64]] : i64 to index
+  // CHECK: %[[B2:.*]] = xtile.select_buffer %[[REMOTE]][%[[RANK_IDX]]] offset %[[R2_IDX]] : memref<4xi64> -> memref<1024x2xf32>
+  // CHECK: %[[T2:.*]] = xtile.extract %[[B2]]
+  // CHECK: %[[ACC2:.*]] = arith.addf %[[ACC1]], %[[T2]] : tensor<1024x2xf32>
+  // CHECK: %[[R3_I64:.*]] = arith.addi %[[BUF_OFFSET]], %[[C6144]] : i64
+  // CHECK: %[[R3_IDX:.*]] = arith.index_cast %[[R3_I64]] : i64 to index
+  // CHECK: %[[B3:.*]] = xtile.select_buffer %[[REMOTE]][%[[RANK_IDX]]] offset %[[R3_IDX]] : memref<4xi64> -> memref<1024x2xf32>
+  // CHECK: %[[T3:.*]] = xtile.extract %[[B3]]
+  // CHECK: %[[ACC3:.*]] = arith.addf %[[ACC2]], %[[T3]] : tensor<1024x2xf32>
+  // CHECK: xtile.insert %[[ACC3]] into %[[OUTPUT]]
+  %tile = xtile.extract %input[%cst_0, %tile_id][1024, 2][1, 1] : memref<1024x2xf32> -> tensor<1024x2xf32>
   %all_reduce = "stablehlo.all_reduce"(%tile) <{replica_groups = dense<[[0, 1, 2, 3]]> : tensor<1x4xi64>}> ({
     ^bb0(%arg7: tensor<f32>, %arg8: tensor<f32>):
       %4 = arith.addf %arg7, %arg8 : tensor<f32>
@@ -952,3 +1065,127 @@ func.func @reduce_with_parameter_only_reducer_and_non_neutral_init(%arg0: tensor
   }) {dimensions = array<i64: 0>} : (tensor<16x8xf32>, tensor<f32>) -> tensor<8xf32>
   return %1 : tensor<8xf32>
 }
+
+// -----
+
+func.func @lower_reverse_f32(%arg0: tensor<4x8xf32>) -> tensor<4x8xf32> {
+  %0 = stablehlo.reverse %arg0, dims = [1] : tensor<4x8xf32>
+  return %0 : tensor<4x8xf32>
+}
+// CHECK-LABEL: func @lower_reverse_f32
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<4x8xf32>) -> tensor<4x8xf32>
+
+// CHECK: %[[BITS:.*]] = tt.bitcast %[[ARG0]] : tensor<4x8xf32> -> tensor<4x8xi32>
+// CHECK: %[[Y0:.*]] = tt.reshape %[[BITS]] : tensor<4x8xi32> -> tensor<4x2x2x2xi32>
+// CHECK: %[[R0:.*]] = "tt.reduce"(%[[Y0]]) <{axis = 1 : i32}>
+// CHECK:   arith.xori
+// CHECK:   tt.reduce.return
+// CHECK: %[[E0:.*]] = tt.expand_dims %[[R0]] {axis = 1 : i32} : tensor<4x2x2xi32> -> tensor<4x1x2x2xi32>
+// CHECK: %[[B0:.*]] = tt.broadcast %[[E0]] : tensor<4x1x2x2xi32> -> tensor<4x2x2x2xi32>
+// CHECK: %[[Y1:.*]] = arith.xori %[[Y0]], %[[B0]] : tensor<4x2x2x2xi32>
+// CHECK: "tt.reduce"(%[[Y1]]) <{axis = 2 : i32}>
+// CHECK: "tt.reduce"({{.*}}) <{axis = 3 : i32}>
+// CHECK: %[[FLAT:.*]] = tt.reshape {{.*}} : tensor<4x2x2x2xi32> -> tensor<4x8xi32>
+// CHECK: %[[OUT:.*]] = tt.bitcast %[[FLAT]] : tensor<4x8xi32> -> tensor<4x8xf32>
+// CHECK: return %[[OUT]] : tensor<4x8xf32>
+
+// -----
+
+func.func @lower_reverse_1d_size_2(%arg0: tensor<2xi32>) -> tensor<2xi32> {
+  %0 = stablehlo.reverse %arg0, dims = [0] : tensor<2xi32>
+  return %0 : tensor<2xi32>
+}
+// CHECK-LABEL: func @lower_reverse_1d_size_2
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<2xi32>) -> tensor<2xi32>
+
+// CHECK: %[[R:.*]] = "tt.reduce"(%[[ARG0]]) <{axis = 0 : i32}>
+// CHECK:   arith.xori
+// CHECK:   tt.reduce.return
+// CHECK: %[[S:.*]] = tt.splat %[[R]] : i32 -> tensor<2xi32>
+// CHECK: %[[OUT:.*]] = arith.xori %[[ARG0]], %[[S]] : tensor<2xi32>
+// CHECK: return %[[OUT]] : tensor<2xi32>
+
+// -----
+
+func.func @lower_reverse_i1(%arg0: tensor<4xi1>) -> tensor<4xi1> {
+  %0 = stablehlo.reverse %arg0, dims = [0] : tensor<4xi1>
+  return %0 : tensor<4xi1>
+}
+// CHECK-LABEL: func @lower_reverse_i1
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<4xi1>) -> tensor<4xi1>
+
+// CHECK-NOT: stablehlo.reverse
+// CHECK: %[[EXT:.*]] = arith.extui %[[ARG0]] : tensor<4xi1> to tensor<4xi8>
+// CHECK: %[[Y0:.*]] = tt.reshape %[[EXT]] : tensor<4xi8> -> tensor<2x2xi8>
+// CHECK: "tt.reduce"(%[[Y0]]) <{axis = 0 : i32}>
+// CHECK: "tt.reduce"({{.*}}) <{axis = 1 : i32}>
+// CHECK: %[[FLAT:.*]] = tt.reshape {{.*}} : tensor<2x2xi8> -> tensor<4xi8>
+// CHECK: %[[OUT:.*]] = arith.trunci %[[FLAT]] : tensor<4xi8> to tensor<4xi1>
+// CHECK: return %[[OUT]] : tensor<4xi1>
+
+// -----
+
+func.func @lower_reverse_2d(%arg0: tensor<4x8xi32>) -> tensor<4x8xi32> {
+  %0 = stablehlo.reverse %arg0, dims = [0, 1] : tensor<4x8xi32>
+  return %0 : tensor<4x8xi32>
+}
+// CHECK-LABEL: func @lower_reverse_2d
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<4x8xi32>) -> tensor<4x8xi32>
+// CHECK-NOT: stablehlo.reverse
+// CHECK: %[[Y0:.*]] = tt.reshape %[[ARG0]] : tensor<4x8xi32> -> tensor<2x2x8xi32>
+// CHECK: "tt.reduce"(%[[Y0]]) <{axis = 0 : i32}>
+// CHECK: "tt.reduce"({{.*}}) <{axis = 1 : i32}>
+// CHECK: %[[D0:.*]] = tt.reshape {{.*}} : tensor<2x2x8xi32> -> tensor<4x8xi32>
+// CHECK: %[[Y1:.*]] = tt.reshape %[[D0]] : tensor<4x8xi32> -> tensor<4x2x2x2xi32>
+// CHECK: "tt.reduce"(%[[Y1]]) <{axis = 1 : i32}>
+// CHECK: "tt.reduce"({{.*}}) <{axis = 2 : i32}>
+// CHECK: "tt.reduce"({{.*}}) <{axis = 3 : i32}>
+// CHECK: %[[OUT:.*]] = tt.reshape {{.*}} : tensor<4x2x2x2xi32> -> tensor<4x8xi32>
+// CHECK: return %[[OUT]] : tensor<4x8xi32>
+
+// -----
+
+func.func @lower_reverse_unit_dim_is_noop(%arg0: tensor<1x4xf32>) -> tensor<1x4xf32> {
+  %0 = stablehlo.reverse %arg0, dims = [0] : tensor<1x4xf32>
+  return %0 : tensor<1x4xf32>
+}
+// CHECK-LABEL: func @lower_reverse_unit_dim_is_noop
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<1x4xf32>) -> tensor<1x4xf32>
+// CHECK-NEXT: return %[[ARG0]] : tensor<1x4xf32>
+
+// -----
+
+func.func @lower_reverse_empty_dims_is_noop(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+  %0 = stablehlo.reverse %arg0, dims = [] : tensor<4xf32>
+  return %0 : tensor<4xf32>
+}
+// CHECK-LABEL: func @lower_reverse_empty_dims_is_noop
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<4xf32>) -> tensor<4xf32>
+// CHECK-NEXT: return %[[ARG0]] : tensor<4xf32>
+
+// -----
+
+func.func @lower_reverse_unsigned_falls_back_to_stablehlo(%arg0: tensor<4xui32>) -> tensor<4xui32> {
+  %0 = stablehlo.reverse %arg0, dims = [0] : tensor<4xui32>
+  return %0 : tensor<4xui32>
+}
+// CHECK-LABEL: func @lower_reverse_unsigned_falls_back_to_stablehlo
+// CHECK: stablehlo.reverse %{{.*}}, dims = [0] : tensor<4xui32>
+
+// -----
+
+func.func @lower_reverse_non_pow2_falls_back_to_stablehlo(%arg0: tensor<6xf32>) -> tensor<6xf32> {
+  %0 = stablehlo.reverse %arg0, dims = [0] : tensor<6xf32>
+  return %0 : tensor<6xf32>
+}
+// CHECK-LABEL: func @lower_reverse_non_pow2_falls_back_to_stablehlo
+// CHECK: stablehlo.reverse %{{.*}}, dims = [0] : tensor<6xf32>
+
+// -----
+
+func.func @lower_reverse_unsupported_bitwidth_falls_back_to_stablehlo(%arg0: tensor<4xi4>) -> tensor<4xi4> {
+  %0 = stablehlo.reverse %arg0, dims = [0] : tensor<4xi4>
+  return %0 : tensor<4xi4>
+}
+// CHECK-LABEL: func @lower_reverse_unsupported_bitwidth_falls_back_to_stablehlo
+// CHECK: stablehlo.reverse %{{.*}}, dims = [0] : tensor<4xi4>

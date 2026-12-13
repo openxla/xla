@@ -30,7 +30,6 @@ limitations under the License.
 
 #include "absl/log/check.h"
 #include "absl/log/log.h"
-#include "absl/meta/type_traits.h"
 #include "absl/status/status_macros.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
@@ -126,8 +125,8 @@ constexpr int kNonSubnormal = -1;
 constexpr int kInvalidCacheIndex = -1;
 
 template <typename T>
-struct is_complex_t : absl::disjunction<std::is_same<T, xla::complex64>,
-                                        std::is_same<T, xla::complex128>> {};
+struct is_complex_t : std::disjunction<std::is_same<T, xla::complex64>,
+                                       std::is_same<T, xla::complex128>> {};
 
 // When we are testing a value such that all of its components are subnormal,
 // we also need to test inputs made up of the Cartesian product of values
@@ -145,9 +144,8 @@ struct is_complex_t : absl::disjunction<std::is_same<T, xla::complex64>,
 //
 // In the event that there a component is not a subnormal, the value should
 // not be cached, so we return a kNonSubnormal value.
-template <
-    typename NativeRefT,
-    typename std::enable_if<!is_complex_t<NativeRefT>::value>::type* = nullptr>
+template <typename NativeRefT>
+  requires(!is_complex_t<NativeRefT>::value)
 int GetCacheLocation(NativeRefT value) {
   bool positive = !std::signbit(value);
   if (std::abs(value) == std::numeric_limits<NativeRefT>::min()) {
@@ -160,9 +158,8 @@ int GetCacheLocation(NativeRefT value) {
   }
 }
 
-template <
-    typename NativeRefT,
-    typename std::enable_if<is_complex_t<NativeRefT>::value>::type* = nullptr>
+template <typename NativeRefT>
+  requires is_complex_t<NativeRefT>::value
 int GetCacheLocation(NativeRefT value) {
   int real_loc =
       GetCacheLocation<typename NativeRefT::value_type>(value.real());
@@ -193,8 +190,8 @@ int GetCacheLocation(const std::array<NativeRefT, N>& input) {
 }
 
 // The inverse function of GetCacheLocation.
-template <typename RetT,
-          typename std::enable_if<!is_complex_t<RetT>::value>::type* = nullptr>
+template <typename RetT>
+  requires(!is_complex_t<RetT>::value)
 RetT FromCacheLocationComponent(int cache_loc) {
   switch (cache_loc) {
     case kPositiveMin:
@@ -210,8 +207,8 @@ RetT FromCacheLocationComponent(int cache_loc) {
   }
 }
 
-template <typename RetT,
-          typename std::enable_if<is_complex_t<RetT>::value>::type* = nullptr>
+template <typename RetT>
+  requires is_complex_t<RetT>::value
 RetT FromCacheLocationComponent(int cache_loc) {
   CHECK_LT(cache_loc,
            kNumSubnormalSubstitutionValues * kNumSubnormalSubstitutionValues);
@@ -241,9 +238,8 @@ std::array<NativeRefT, N> FromCacheLocation(int cache_loc) {
 }
 
 // Returns a string that describes the test value for the actual value.
-template <
-    typename NativeRefT,
-    typename std::enable_if<!is_complex_t<NativeRefT>::value>::type* = nullptr>
+template <typename NativeRefT>
+  requires(!is_complex_t<NativeRefT>::value)
 std::string GetSubnormalDescription(NativeRefT test_val,
                                     NativeRefT actual_val) {
   std::string sp_min_normal = "sign-preserving min-normal-float";
@@ -263,9 +259,8 @@ std::string GetSubnormalDescription(NativeRefT test_val,
   }
 }
 
-template <
-    typename NativeRefT,
-    typename std::enable_if<is_complex_t<NativeRefT>::value>::type* = nullptr>
+template <typename NativeRefT>
+  requires is_complex_t<NativeRefT>::value
 std::string GetSubnormalDescription(NativeRefT test_val,
                                     NativeRefT actual_val) {
   std::string real = GetSubnormalDescription<typename NativeRefT::value_type>(
@@ -304,9 +299,8 @@ std::string GetSubnormalDescription(std::array<NativeRefT, N> test_vals,
   return absl::StrCat("(", absl::StrJoin(str_vals, ", "), ")");
 }
 
-template <
-    typename NativeT, typename IntegralType,
-    typename std::enable_if<!is_complex_t<NativeT>::value>::type* = nullptr>
+template <typename NativeT, typename IntegralType>
+  requires(!is_complex_t<NativeT>::value)
 std::string StringifyNum(NativeT x) {
   return absl::StrFormat("%0.*g (0x%0*x)",
                          std::numeric_limits<NativeT>::max_digits10,
@@ -316,9 +310,8 @@ std::string StringifyNum(NativeT x) {
                          sizeof(IntegralType) * 2, BitCast<IntegralType>(x));
 }
 
-template <
-    typename NativeT, typename IntegralType,
-    typename std::enable_if<is_complex_t<NativeT>::value>::type* = nullptr>
+template <typename NativeT, typename IntegralType>
+  requires is_complex_t<NativeT>::value
 std::string StringifyNum(NativeT x) {
   return absl::StrCat(
       "(", StringifyNum<typename NativeT::value_type, IntegralType>(x.real()),

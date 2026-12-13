@@ -24,6 +24,7 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/status/status.h"
@@ -31,6 +32,7 @@ limitations under the License.
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/ffi/api/kernel_api.h"
 #include "xla/ffi/api/kernel_c_api.h"
 #include "xla/ffi/api/kernel_registry_api.h"
@@ -152,12 +154,12 @@ TEST_F(FfiKernelRegistryTest, RegisterCopiesAndDedupsBinary) {
       ffi::RegisterResult first,
       Register("AddI32", first_copy->data(), first_copy->size(),
                ffi::SourceFormat::kCubin, /*uses_pdl=*/false));
-  EXPECT_FALSE(first.already_cached);
+  EXPECT_FALSE(first.already_loaded);
   first_copy.reset();
   ASSERT_OK_AND_ASSIGN(ffi::RegisterResult second,
                        RegisterFatbinKernel("AddI32", /*uses_pdl=*/false));
   EXPECT_EQ(second.kernel, first.kernel);
-  EXPECT_TRUE(second.already_cached);
+  EXPECT_TRUE(second.already_loaded);
 
   EXPECT_THAT(FindDeviceKernel(first.kernel, executor_->device_ordinal()),
               IsOk());
@@ -231,7 +233,7 @@ TEST_F(FfiKernelRegistryTest, RegisterRejectsInvalidSpec) {
         Register("", fatbin_.data(), fatbin_.size(), ffi::SourceFormat::kCubin,
                  false),
         Register("AddI32", fatbin_.data(), fatbin_.size(),
-                 ffi::SourceFormat::kFunctionPtr, false)}) {
+                 static_cast<ffi::SourceFormat>(99), false)}) {
     EXPECT_THAT(bad, StatusIs(absl::StatusCode::kInvalidArgument));
   }
 }
@@ -262,11 +264,15 @@ TEST(FfiKernelRegistryHelpersTest, ConvertFfiLaunchDimsValidatesDims) {
     EXPECT_THAT(ConvertFfiLaunchDims(bad),
                 StatusIs(absl::StatusCode::kInvalidArgument));
   }
-  ASSERT_OK_AND_ASSIGN(
-      FfiLaunchDims dims,
-      ConvertFfiLaunchDims({{16, 1, 1}, {4, 1, 1}, {2, 1, 1}}));
-  ASSERT_TRUE(dims.cluster.has_value());
-  EXPECT_EQ(dims.cluster->x, 2);
+  EXPECT_THAT(ConvertFfiLaunchDims({{16, 2, 1}, {4, 3, 1}, {0, 0, 0}}),
+              absl_testing::IsOkAndHolds(
+                  LaunchDimensions(stream_executor::BlockDim(16, 2, 1),
+                                   stream_executor::ThreadDim(4, 3, 1))));
+  EXPECT_THAT(ConvertFfiLaunchDims({{16, 2, 1}, {4, 3, 1}, {2, 1, 1}}),
+              absl_testing::IsOkAndHolds(
+                  LaunchDimensions(stream_executor::BlockDim(16, 2, 1),
+                                   stream_executor::ThreadDim(4, 3, 1),
+                                   stream_executor::ClusterDim(2, 1, 1))));
 }
 
 // Prepare and Initialize may only register kernels; Execute may only launch
@@ -307,7 +313,7 @@ TEST_F(FfiKernelRegistryTest, UsesPdlIsFixedAtRegistration) {
                     ffi::SourceFormat::kCubin, /*uses_pdl=*/true,
                     ffi::RequiredFeatures::None(), pdl_res.kernel));
   EXPECT_EQ(gated_res.kernel, no_pdl_res.kernel);
-  EXPECT_TRUE(gated_res.already_cached);
+  EXPECT_TRUE(gated_res.already_loaded);
 }
 
 TEST_F(FfiKernelRegistryTest, RequiredFeaturesMultimemMatchesDeviceSupport) {
@@ -321,10 +327,10 @@ TEST_F(FfiKernelRegistryTest, RequiredFeaturesMultimemMatchesDeviceSupport) {
   };
   if (executor_->is_multicast_supported()) {
     ASSERT_OK_AND_ASSIGN(ffi::RegisterResult first, reg(nullptr));
-    EXPECT_FALSE(first.already_cached);
+    EXPECT_FALSE(first.already_loaded);
     ASSERT_OK_AND_ASSIGN(ffi::RegisterResult second, reg(first.kernel));
     EXPECT_EQ(second.kernel, first.kernel);
-    EXPECT_TRUE(second.already_cached);
+    EXPECT_TRUE(second.already_loaded);
   } else {
     EXPECT_THAT(reg(nullptr), StatusIs(absl::StatusCode::kFailedPrecondition));
   }
@@ -374,7 +380,7 @@ TEST(FfiKernelRegistryCachedTest, PerDeviceCacheSkipsOrChecksBytesOnFallback) {
   ASSERT_OK_AND_ASSIGN(ffi::RegisterResult res_a,
                        reg(ext0, "k", kBytesA, /*uses_pdl=*/true, nullptr));
   const XLA_FFI_Kernel* kernel_a = res_a.kernel;
-  EXPECT_FALSE(res_a.already_cached);
+  EXPECT_FALSE(res_a.already_loaded);
   EXPECT_TRUE(registry.Contains(0, kernel_a));
   EXPECT_FALSE(registry.Contains(1, kernel_a));
 
@@ -382,16 +388,16 @@ TEST(FfiKernelRegistryCachedTest, PerDeviceCacheSkipsOrChecksBytesOnFallback) {
   ASSERT_OK_AND_ASSIGN(ffi::RegisterResult fast_hit,
                        reg(ext0, "k", kBytesB, /*uses_pdl=*/true, kernel_a));
   EXPECT_EQ(fast_hit.kernel, kernel_a);
-  EXPECT_TRUE(fast_hit.already_cached);
+  EXPECT_TRUE(fast_hit.already_loaded);
 
   // Unseen device (e1) misses Contains, checks kBytesB, and registers kernel_b.
   ASSERT_OK_AND_ASSIGN(ffi::RegisterResult res_b,
                        reg(ext1, "k", kBytesB, /*uses_pdl=*/true, kernel_a));
   EXPECT_NE(res_b.kernel, kernel_a);
-  EXPECT_FALSE(res_b.already_cached);
+  EXPECT_FALSE(res_b.already_loaded);
 
   // Concurrent calls racing on the same unloaded device (e1) report
-  // !already_cached to exactly one caller, while pre-loaded e0 reports 0.
+  // !already_loaded to exactly one caller, while pre-loaded e0 reports 0.
   std::atomic<int> e0_loads{0};
   std::atomic<int> e1_loads{0};
   {
@@ -405,7 +411,7 @@ TEST(FfiKernelRegistryCachedTest, PerDeviceCacheSkipsOrChecksBytesOnFallback) {
               ffi::RegisterResult r,
               reg(ext, "k", kBytesA, /*uses_pdl=*/true, kernel_a));
           EXPECT_EQ(r.kernel, kernel_a);
-          if (!r.already_cached) {
+          if (!r.already_loaded) {
             loads.fetch_add(1, std::memory_order_relaxed);
           }
         }
@@ -422,7 +428,7 @@ TEST(FfiKernelRegistryCachedTest, PerDeviceCacheSkipsOrChecksBytesOnFallback) {
   ASSERT_OK_AND_ASSIGN(ffi::RegisterResult no_pdl,
                        reg(ext0, "k", kBytesA, /*uses_pdl=*/false, kernel_a));
   EXPECT_NE(no_pdl.kernel, kernel_a);
-  EXPECT_FALSE(no_pdl.already_cached);
+  EXPECT_FALSE(no_pdl.already_loaded);
 
   // Foreign registry handle misses Contains and falls back cleanly.
   FfiKernelRegistry other_registry(/*num_devices=*/2);
@@ -435,7 +441,7 @@ TEST(FfiKernelRegistryCachedTest, PerDeviceCacheSkipsOrChecksBytesOnFallback) {
       ffi::RegisterResult other_kernel,
       reg(other_ext, "k", kBytesA, /*uses_pdl=*/true, kernel_a));
   EXPECT_NE(other_kernel.kernel, kernel_a);
-  EXPECT_FALSE(other_kernel.already_cached);
+  EXPECT_FALSE(other_kernel.already_loaded);
 
   // Missing or undersized result out-struct is rejected.
   XLA_FFI_KernelSpec spec = {XLA_FFI_KernelSpec_STRUCT_SIZE,
@@ -520,9 +526,9 @@ TEST(FfiKernelRegistryCachedTest, RequiredFeaturesValidationRunsBeforeCache) {
   // Registering without required features loads the kernel once on e0.
   ASSERT_OK_AND_ASSIGN(ffi::RegisterResult loaded,
                        reg(ext0, nullptr, ffi::RequiredFeatures::None()));
-  EXPECT_FALSE(loaded.already_cached);
+  EXPECT_FALSE(loaded.already_loaded);
 
-  // Fast-path calls with cached_kernel still validate required features.
+  // Fast-path calls with existing_kernel still validate required features.
   EXPECT_THAT(reg(ext0, loaded.kernel, ffi::RequiredFeatures::Multimem()),
               StatusIs(absl::StatusCode::kFailedPrecondition));
   EXPECT_THAT(reg(ext0, loaded.kernel, kUnknown),
@@ -533,19 +539,48 @@ TEST(FfiKernelRegistryCachedTest, RequiredFeaturesValidationRunsBeforeCache) {
       ffi::RegisterResult e1_loaded,
       reg(ext1, loaded.kernel, ffi::RequiredFeatures::Multimem()));
   EXPECT_EQ(e1_loaded.kernel, loaded.kernel);
-  EXPECT_FALSE(e1_loaded.already_cached);
+  EXPECT_FALSE(e1_loaded.already_loaded);
   ASSERT_OK_AND_ASSIGN(
       ffi::RegisterResult e1_fast,
       reg(ext1, loaded.kernel, ffi::RequiredFeatures::Multimem()));
   EXPECT_EQ(e1_fast.kernel, loaded.kernel);
-  EXPECT_TRUE(e1_fast.already_cached);
+  EXPECT_TRUE(e1_fast.already_loaded);
   ASSERT_OK_AND_ASSIGN(
       FfiKernelRegistry::RegisterResult e1_direct,
       registry.Register(&e1, "k", kBytes, sizeof(kBytes),
                         XLA_FFI_SourceFormat_CUBIN, /*use_pdl=*/false,
                         XLA_FFI_KERNEL_FEATURE_MULTIMEM));
   EXPECT_EQ(e1_direct.kernel, loaded.kernel);
-  EXPECT_TRUE(e1_direct.already_cached);
+  EXPECT_TRUE(e1_direct.already_loaded);
+}
+
+TEST(FfiKernelRegistryCachedTest, WrapDeviceKernelForFfiNonOwningAndPerDevice) {
+  EXPECT_THAT(WrapDeviceKernelForFfi(nullptr, /*device_ordinal=*/0),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  FakeKernel kernel;
+  kernel.set_name("borrowed_kernel");
+  EXPECT_THAT(WrapDeviceKernelForFfi(&kernel, /*device_ordinal=*/-1),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  FfiKernelRegistry registry(/*num_devices=*/2);
+  {
+    ASSERT_OK_AND_ASSIGN(ScopedFfiKernel wrapped,
+                         WrapDeviceKernelForFfi(&kernel, /*device_ordinal=*/1));
+    ASSERT_TRUE(static_cast<bool>(wrapped));
+    ASSERT_OK_AND_ASSIGN(stream_executor::Kernel * found,
+                         FindDeviceKernel(wrapped.get(), /*device_ordinal=*/1));
+    EXPECT_EQ(found, &kernel);
+    EXPECT_THAT(FindDeviceKernel(wrapped.get(), /*device_ordinal=*/0),
+                StatusIs(absl::StatusCode::kNotFound));
+    EXPECT_FALSE(registry.Contains(/*device_ordinal=*/1, wrapped.get()));
+
+    ScopedFfiKernel empty;
+    EXPECT_FALSE(static_cast<bool>(empty));
+    ScopedFfiKernel moved = std::move(wrapped);
+    EXPECT_THAT(FindDeviceKernel(moved.get(), /*device_ordinal=*/1), IsOk());
+  }
+  // Destroying `ScopedFfiKernel` must not destroy `kernel`.
+  EXPECT_EQ(kernel.name(), "borrowed_kernel");
 }
 
 }  // namespace

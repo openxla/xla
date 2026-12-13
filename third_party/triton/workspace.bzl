@@ -71,8 +71,8 @@ triton_archive = repository_rule(
 def repo():
     """Imports Triton."""
 
-    TRITON_COMMIT = "7d4f88e3c7065f134b598b2832a46549babf4368"
-    TRITON_SHA256 = "d3095bc3b4d30e02aed8dab4f24081a51bb779b4edf5395c888513f95e9147db"
+    TRITON_COMMIT = "22b11f57ebdaecabba97857d99b0f8b846e70069"
+    TRITON_SHA256 = "46ba2c23d85ec003e1eff38d37b7bbc24f319e4a84b628680e793c7a52e491b4"
     triton_archive(
         name = "triton",
         sha256 = TRITON_SHA256,

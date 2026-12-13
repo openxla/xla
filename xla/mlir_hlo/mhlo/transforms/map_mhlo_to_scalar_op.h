@@ -17,6 +17,7 @@ limitations under the License.
 #define MLIR_HLO_MHLO_TRANSFORMS_MAP_MHLO_TO_SCALAR_OP_H
 
 #include <cstdint>
+#include <numbers>
 #include <optional>
 #include <type_traits>
 
@@ -704,8 +705,8 @@ inline Value mapMhloOpToStdScalarOp<mhlo::Exp2Op>(
   }
   auto complexTy = mlir::cast<ComplexType>(type);
   auto floatTy = complexTy.getElementType();
-  Value ln2 =
-      arith::ConstantOp::create(*b, loc, b->getFloatAttr(floatTy, M_LN2));
+  Value ln2 = arith::ConstantOp::create(
+      *b, loc, b->getFloatAttr(floatTy, std::numbers::ln2));
   Value re = complex::ReOp::create(*b, loc, floatTy, adaptor.getOperand());
   Value im = complex::ImOp::create(*b, loc, floatTy, adaptor.getOperand());
   Value scaled = complex::CreateOp::create(
@@ -727,8 +728,8 @@ inline Value mapMhloOpToStdScalarOp<mhlo::Log2Op>(
   auto complexTy = mlir::cast<ComplexType>(type);
   auto floatTy = complexTy.getElementType();
   Value logZ = complex::LogOp::create(*b, loc, adaptor.getOperand());
-  Value oneOverLn2 =
-      arith::ConstantOp::create(*b, loc, b->getFloatAttr(floatTy, M_LOG2E));
+  Value oneOverLn2 = arith::ConstantOp::create(
+      *b, loc, b->getFloatAttr(floatTy, std::numbers::log2e));
   Value re = complex::ReOp::create(*b, loc, floatTy, logZ);
   Value im = complex::ImOp::create(*b, loc, floatTy, logZ);
   return complex::CreateOp::create(
@@ -773,8 +774,8 @@ inline Value mapConvertOpToStdScalarOp(Location loc, ArrayRef<Type> targetTypes,
     auto dst = mlir::cast<FloatType>(targetType);
     if (sourceType.getIntOrFloatBitWidth() == dst.getWidth()) {
       // There are no ops for conversions between floats of equal width, so we
-      // go through the next-larger standard type.
-      sourceType = dst.getWidth() == 8 ? b->getF16Type() : b->getF32Type();
+      // go through f32 (f16 is too narrow for e.g. f8E5M3FNU and f8E8M0FNU).
+      sourceType = b->getF32Type();
       mlir::Type extType = sourceType;
       if (mlir::ShapedType shapedType =
               mlir::dyn_cast<mlir::ShapedType>(src.getType())) {

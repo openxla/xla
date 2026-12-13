@@ -92,8 +92,8 @@ class AOTInterceptionPjrtClient : public PjRtClient {
   // golden generation and verification.
   static void ApplyAotDeterminismDebugOptions(DebugOptions& debug_options);
 
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
-      const XlaComputation& computation, CompileOptions options) override;
+  absl::StatusOr<PjRtExecutableRef> Compile(const XlaComputation& computation,
+                                            CompileOptions options) override;
 
   absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> CompileAndLoad(
       const XlaComputation& computation, CompileOptions options) override;
@@ -161,13 +161,12 @@ class AOTInterceptionPjrtClient : public PjRtClient {
       int num_partitions,
       const MultiSliceConfig* multi_slice_config) const override;
 
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> DeserializeExecutable(
+  absl::StatusOr<PjRtExecutableRef> DeserializeExecutable(
       absl::string_view serialized,
       std::optional<CompileOptions> options) override;
 
   absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> Load(
-      std::shared_ptr<PjRtExecutable> executable,
-      const LoadOptions& load_options) override;
+      PjRtExecutableRef executable, const LoadOptions& load_options) override;
 
  private:
   absl::Status VerifyAgainstGolden(const PjRtExecutable& fresh_executable);

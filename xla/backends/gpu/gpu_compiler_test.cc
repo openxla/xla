@@ -50,11 +50,12 @@ limitations under the License.
 #include "tsl/platform/regexp.h"
 #include "xla/autotune_cache.pb.h"
 #include "xla/autotune_results.pb.h"
-#include "xla/backends/autotuner/backends.pb.h"
-#include "xla/backends/autotuner/in_memory_store.h"
-#include "xla/backends/gpu/autotuner/autotuner_cache.h"
+#include "xla/backends/core/autotuner/backends.pb.h"
+#include "xla/backends/core/autotuner/in_memory_store.h"
+#include "xla/backends/gpu/core/autotuner/autotuner_cache.h"
+#include "xla/backends/gpu/core/metrics.h"
 #include "xla/backends/gpu/export_hlo.h"
-#include "xla/backends/gpu/ffi.h"
+#include "xla/backends/gpu/ffi/ffi.h"
 #include "xla/backends/gpu/runtime/async_thunk.h"
 #include "xla/backends/gpu/runtime/gpu_executable.h"
 #include "xla/backends/gpu/runtime/host_execute_thunk.h"
@@ -80,13 +81,13 @@ limitations under the License.
 #include "xla/literal.h"
 #include "xla/literal_util.h"
 #include "xla/primitive_util.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/compiled_module.h"
 #include "xla/service/compiler.h"
 #include "xla/service/device_assignment.h"
 #include "xla/service/executable.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/metrics.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_module_config.h"
@@ -97,12 +98,14 @@ limitations under the License.
 #include "xla/service/pattern_matcher.h"
 #include "xla/service/service_executable_run_options.h"
 #include "xla/service/xla_debug_info_manager.h"
+#include "xla/service/xla_transform.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/device_address_allocator.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/device_description.pb.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/platform_manager.h"
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
@@ -326,6 +329,48 @@ ENTRY main {
   // Autotuning compilations don't embed the module and don't register it.
   EXPECT_THAT(is_tracked_after_compilation(/*embed_hlo_module=*/false),
               absl_testing::IsOkAndHolds(false));
+}
+
+// `buffer_assignment_proto()` only exposes the buffer assignment if the
+// compiler embeds debug info and keeps the HloModule.
+TEST_F(GpuCompilerTest, ExposesBufferAssignmentProtoOnlyWithDebugInfo) {
+  const char* hlo_text = R"(
+HloModule test
+
+ENTRY main {
+  p = f32[10]{0} parameter(0)
+  ROOT neg = f32[10]{0} negate(p)
+}
+)";
+  auto compile = [&](bool embed_debug_info, bool embed_hlo_module)
+      -> absl::StatusOr<std::unique_ptr<Executable>> {
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
+                          ParseAndReturnVerifiedModule(hlo_text));
+    module->mutable_config()
+        .mutable_debug_options()
+        .set_xla_gpu_executable_embed_debug_info(embed_debug_info);
+    Compiler::CompileOptions compile_options;
+    compile_options.gpu_topology = GetSingleDeviceGpuTopology(
+        /*platform_version=*/"", gpu_target_config());
+    compile_options.embed_hlo_module = embed_hlo_module;
+    return compiler()->RunBackend(std::move(module), /*executor=*/nullptr,
+                                  compile_options);
+  };
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<Executable> executable,
+      compile(/*embed_debug_info=*/true, /*embed_hlo_module=*/true));
+  ASSERT_NE(executable->buffer_assignment_proto(), nullptr);
+  EXPECT_GT(executable->buffer_assignment_proto()->buffer_allocations_size(),
+            0);
+
+  ASSERT_OK_AND_ASSIGN(executable, compile(/*embed_debug_info=*/false,
+                                           /*embed_hlo_module=*/true));
+  EXPECT_EQ(executable->buffer_assignment_proto(), nullptr);
+
+  ASSERT_OK_AND_ASSIGN(executable, compile(/*embed_debug_info=*/true,
+                                           /*embed_hlo_module=*/false));
+  EXPECT_EQ(executable->buffer_assignment_proto(), nullptr);
 }
 
 // Non-scalar constants are not emitted as initializers in the LLVM IR. Instead
@@ -1075,6 +1120,61 @@ TEST_F(CublasPaddingTest, PadsBf16DotsFromDotAlgorithmRewriter) {
                              "bf16[64,64]{1,0} pad(", config);
 }
 
+TEST_F(GpuCompilerTest, FissionedSiblingGemmsShareOnePrologueFusion) {
+  if (device_description().gpu_compute_capability().IsCuda() &&
+      !get_cuda_cc().IsAtLeastAmpere()) {
+    GTEST_SKIP() << "GemmFusion requires Ampere+ to run.";
+  }
+  constexpr absl::string_view kHlo = R"(
+    ENTRY e {
+      p0 = f16[128,256]{1,0} parameter(0)
+      scale = f16[256]{0} parameter(1)
+      w0 = f16[256,512]{1,0} parameter(2)
+      w1 = f16[256,512]{1,0} parameter(3)
+      b = f16[128,256]{1,0} broadcast(scale), dimensions={1}
+      m = f16[128,256]{1,0} multiply(p0, b)
+      d0 = f16[128,512]{1,0} dot(m, w0),
+          lhs_contracting_dims={1}, rhs_contracting_dims={0}
+      d1 = f16[128,512]{1,0} dot(m, w1),
+          lhs_contracting_dims={1}, rhs_contracting_dims={0}
+      ROOT t = (f16[128,512]{1,0}, f16[128,512]{1,0}) tuple(d0, d1)
+    })";
+  HloModuleConfig config = GetModuleConfigForTest();
+  DebugOptions& debug_options = config.mutable_debug_options();
+  // Keeps the two dots apart, so that each gets its own GEMM fusion with its
+  // own copy of the multiply.
+  debug_options.set_xla_gpu_dot_merger_threshold_mb(0);
+  debug_options.clear_xla_config_assigner_backends();
+  debug_options.add_xla_config_assigner_backends(
+      device_description().gpu_compute_capability().IsRocm()
+          ? autotuner::Backend::HIPBLASLT_FISSION
+          : autotuner::Backend::CUBLASLT_FISSION);
+  debug_options.add_xla_config_assigner_backends(
+      autotuner::Backend::NATIVE_EMITTER);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> optimized_module,
+                       GetOptimizedModule(kHlo, config));
+  const HloComputation* entry = optimized_module->entry_computation();
+  EXPECT_EQ(absl::c_count_if(entry->instructions(),
+                             [](const HloInstruction* instr) {
+                               return instr->opcode() == HloOpcode::kCustomCall;
+                             }),
+            2)
+      << optimized_module->ToString();
+  EXPECT_EQ(
+      absl::c_count_if(entry->instructions(),
+                       [](const HloInstruction* instr) {
+                         return instr->opcode() == HloOpcode::kFusion &&
+                                instr->fused_expression_root()->opcode() ==
+                                    HloOpcode::kMultiply;
+                       }),
+      1)
+      << optimized_module->ToString();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo, config));
+  EXPECT_TRUE(RunAndCompare(std::move(module), ErrorSpec{1e-2, 1e-2}));
+}
+
 class FloatNormalizationTest : public GpuCompilerTest,
                                public ::testing::WithParamInterface<
                                    std::pair<PrimitiveType, PrimitiveType>> {};
@@ -1250,9 +1350,7 @@ ENTRY main {
   }
 }
 
-TEST_F(
-    GpuCompilerTest,
-    KLoopTransposeWithBitcastDefaultsToBlockLevelIfTheSmallMinorDimIsAPowerOfTwo) {  // NOLINT(whitespace/line_length)
+TEST_F(GpuCompilerTest, KLoopTransposeWithBitcastDefaultsToBlockLevel) {
   if (!IsBlockLevelDispatchEnabled()) {
     GTEST_SKIP() << "Block-level dispatch requires Ampere+ or ROCm.";
   }
@@ -1260,10 +1358,7 @@ TEST_F(
   // If this test starts failing, then it's likely that this no longer generates
   // a kLoop transpose. That's great---it probably means the rewrite in question
   // is no longer necessary!
-  //
-  // The small minor dimension here is a power of two, so the rewrite should
-  // succeed.
-  constexpr absl::string_view rewritable_transpose_string = R"(
+  constexpr absl::string_view power_of_two_transpose_string = R"(
 ENTRY main {
   p0 = f32[1024,4096]{1,0} parameter(0)
   reshape = f32[1024,1024,4]{2,1,0} reshape(p0)
@@ -1274,33 +1369,30 @@ ENTRY main {
   HloModuleConfig config = GetModuleConfigForTest();
   config.mutable_debug_options().set_xla_gpu_autotune_level(0);
   ASSERT_OK_AND_ASSIGN(
-      auto rewritable_transpose_optimized_module_and_executable,
-      GetOptimizedModuleForExecutable(rewritable_transpose_string, config));
+      auto power_of_two_transpose_optimized_module_and_executable,
+      GetOptimizedModuleForExecutable(power_of_two_transpose_string, config));
   EXPECT_TRUE(HasBlockLevelFusionConfig(
-      rewritable_transpose_optimized_module_and_executable.first
+      power_of_two_transpose_optimized_module_and_executable.first
           ->entry_computation()
           ->root_instruction()));
 
-  // The small minor dimension here is not a power of two, so the rewrite should
-  // fail.
-  constexpr absl::string_view unrewritable_transpose_string = R"(
+  // Even when the small minor dimension is not a power of two,
+  // HoistFusionBoundaryBitcasts hoists the bitcast out of the kLoop transpose
+  // fusion so that the pure transpose defaults to block-level emission.
+  constexpr absl::string_view non_power_of_two_transpose_string = R"(
 ENTRY main {
   p0 = f32[1024,6144]{1,0} parameter(0)
   reshape = f32[1024,1024,6]{2,1,0} reshape(p0)
   ROOT transpose = f32[6,1024,1024]{2,1,0} transpose(reshape), dimensions={2,1,0}
 })";
 
-  ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<VerifiedHloModule> unrewritable_transpose_module,
-      ParseAndReturnVerifiedModule(unrewritable_transpose_string));
-
-  ASSERT_OK_AND_ASSIGN(
-      auto unrewritable_transpose_module_and_executable,
-      GetOptimizedModuleForExecutable(unrewritable_transpose_string, config));
-  const HloModule* unrewritable_transpose_optimized_module =
-      unrewritable_transpose_module_and_executable.first;
-  EXPECT_FALSE(HasBlockLevelFusionConfig(
-      unrewritable_transpose_optimized_module->entry_computation()
+  ASSERT_OK_AND_ASSIGN(auto non_power_of_two_transpose_module_and_executable,
+                       GetOptimizedModuleForExecutable(
+                           non_power_of_two_transpose_string, config));
+  const HloModule* non_power_of_two_transpose_optimized_module =
+      non_power_of_two_transpose_module_and_executable.first;
+  EXPECT_TRUE(HasBlockLevelFusionConfig(
+      non_power_of_two_transpose_optimized_module->entry_computation()
           ->root_instruction()));
 }
 
@@ -1542,6 +1634,12 @@ class PassOrderTest : public GpuCompilerTest {
     CompileModule(config);
   }
 
+  bool IsLayoutNormalizationEnabled() {
+    return !GetModuleConfigForTest()
+                .debug_options()
+                .xla_gpu_disable_layout_normalization();
+  }
+
   // Fails if any of the passes matching `other_pass_regex` runs before
   // the first occurrence of the pass matching `first_pass_regex`.
   void VerifyPassRunsAtLeastOnceBefore(absl::string_view first_pass_regex,
@@ -1644,16 +1742,21 @@ class PassOrderTest : public GpuCompilerTest {
 TEST_F(PassOrderTest, PassesAreRunInCorrectOrder) {
   VerifyPassOrder(/*first_pass_regex=*/"layout-assignment",
                   /*last_pass_regex=*/"priority-fusion");
-  VerifyPassOrder(/*first_pass_regex=*/"layout-assignment",
-                  /*last_pass_regex=*/"layout_normalization");
+  if (IsLayoutNormalizationEnabled()) {
+    VerifyPassOrder(/*first_pass_regex=*/"layout-assignment",
+                    /*last_pass_regex=*/"layout_normalization");
+  }
 }
 
 TEST_F(PassOrderTest, OffloadingPassesAreRunInCorrectOrder) {
   // HostOffloadLegalize must run before LayoutNormalization to prevent
   // the creation of invalid transpose/bitcast operations within
   // host memory offloading segments.
-  VerifyPassRunsAtLeastOnceBefore(/*first_pass_regex=*/"host-offload-legalize",
-                                  /*other_pass_regex=*/"layout_normalization");
+  if (IsLayoutNormalizationEnabled()) {
+    VerifyPassRunsAtLeastOnceBefore(
+        /*first_pass_regex=*/"host-offload-legalize",
+        /*other_pass_regex=*/"layout_normalization");
+  }
 }
 
 TEST_F(PassOrderTest,
@@ -1725,6 +1828,34 @@ TEST_F(PassOrderTest, LHSRunsIfProfileDataIsAvailable) {
   CompileModule(config);
 
   EXPECT_THAT(optimized_module_, HasExpectedPasses(kExpectedPasses));
+}
+
+TEST_F(PassOrderTest, LayoutNormalizationRunsUnlessDisabled) {
+  const std::vector<std::string> layout_normalization_passes = {
+      "layout_normalization",
+  };
+  HloModuleConfig config = GetModuleConfigForTest();
+
+  // The default configuration must follow the default value of the flag.
+  CompileModule(config);
+  if (IsLayoutNormalizationEnabled()) {
+    EXPECT_THAT(optimized_module_,
+                HasExpectedPasses(layout_normalization_passes));
+  } else {
+    EXPECT_THAT(optimized_module_,
+                Not(HasExpectedPasses(layout_normalization_passes)));
+  }
+
+  config.mutable_debug_options().set_xla_gpu_disable_layout_normalization(
+      false);
+  CompileModule(config);
+  EXPECT_THAT(optimized_module_,
+              HasExpectedPasses(layout_normalization_passes));
+
+  config.mutable_debug_options().set_xla_gpu_disable_layout_normalization(true);
+  CompileModule(config);
+  EXPECT_THAT(optimized_module_,
+              Not(HasExpectedPasses(layout_normalization_passes)));
 }
 
 TEST_F(PassOrderTest, ConfigAssignerRunsAfterGemmFusion) {
@@ -2002,6 +2133,9 @@ ENTRY main {
                           ParseAndReturnVerifiedModule(kHloText));
     DebugOptions& debug_options =
         module->mutable_config().mutable_debug_options();
+    // Test keep_collectives_out_of_outputs without general temp isolation.
+    debug_options.set_xla_gpu_experimental_temp_buffer_mode(
+        DebugOptions::TEMPS_MAY_SHARE_OUTPUTS);
     debug_options.add_xla_gpu_enable_command_buffer(DebugOptions::COLLECTIVES);
     debug_options.set_xla_gpu_command_buffer_update_mode(update_mode);
     if (keep_collectives_out_of_outputs.has_value()) {
@@ -2024,7 +2158,7 @@ ENTRY main {
     auto* gpu_executable = absl::down_cast<GpuExecutable*>(executable.get());
     ABSL_ASSIGN_OR_RETURN(
         std::unique_ptr<BufferAssignment> assignment,
-        BufferAssignment::FromProto(gpu_executable->buffer_assignment_proto(),
+        BufferAssignment::FromProto(*gpu_executable->buffer_assignment_proto(),
                                     &gpu_executable->module(),
                                     compiler()->BufferSizeBytesFunction(),
                                     gpu_executable->alias_info()));
@@ -2128,7 +2262,7 @@ m {
   const HloModule* ref_module = ref_module_and_ref_executable.first;
   OpaqueExecutable* ref_executable = ref_module_and_ref_executable.second.get();
   EXPECT_THAT(ref_module->entry_computation()->root_instruction(),
-              GmockMatch(m::Fusion(m::Parameter())));
+              GmockMatch(m::Fusion(m::Bitcast(m::Parameter()))));
 
   EXPECT_TRUE(
       RunAndCompareTwoExecutables(executable, ref_executable, std::nullopt));
@@ -2139,6 +2273,8 @@ enum class TopKImpl {
   kCustomKernel,           // Custom GPU kernel
   kSelectK,                // raft::select_k
   kSort,                   // Fallback Sort+Slice
+  kSelectKWithU32Adapter,  // pack_to_u32 + raft::select_k(u32) +
+                           // unpack_from_u32
   kSelectKWithU64Adapter,  // pack_to_u64 + raft::select_k(u64) +
                            // unpack_from_u64
   kSortWithS32Adapter      // pack_to_s32 + Sort(s32)+Slice + unpack_from_s32
@@ -2170,6 +2306,7 @@ class GpuCompilerSelectKTest
     bool is_oneapi = device_description().gpu_compute_capability().IsOneAPI();
 
     if (is_rocm && (expected_impl == TopKImpl::kSelectK ||
+                    expected_impl == TopKImpl::kSelectKWithU32Adapter ||
                     expected_impl == TopKImpl::kSelectKWithU64Adapter)) {
       GTEST_SKIP() << "raft::select_k is not supported in ROCm.";
     }
@@ -2184,7 +2321,6 @@ class GpuCompilerSelectKTest
     HloModuleConfig config;
     DebugOptions debug_options = GetDebugOptionsForTest();
     debug_options.set_xla_gpu_experimental_enable_raft_for_stable_topk(true);
-    debug_options.set_xla_gpu_experimental_enable_raft_u64_radix(true);
     config.set_debug_options(debug_options);
 
     ASSERT_OK_AND_ASSIGN(auto module,
@@ -2198,6 +2334,23 @@ class GpuCompilerSelectKTest
         std::unique_ptr<HloModule> compiled_module,
         compiler()->RunHloPasses(module->Clone(), /*executor=*/nullptr,
                                  compile_options));
+
+    std::optional<PrimitiveType> gpu_topk_element_type;
+    bool has_s32_sort = false;
+    for (const HloInstruction* inst :
+         compiled_module->entry_computation()->instructions()) {
+      if (inst->opcode() == HloOpcode::kCustomCall &&
+          inst->custom_call_target() == "__gpu$TopK") {
+        gpu_topk_element_type = inst->shape().tuple_shapes(0).element_type();
+      } else if ((inst->opcode() == HloOpcode::kSort ||
+                  (inst->opcode() == HloOpcode::kCustomCall &&
+                   inst->custom_call_target() ==
+                       "xla.gpu.ext.cub_sort_keys")) &&
+                 inst->operand_count() == 1 &&
+                 inst->operand(0)->shape().element_type() == S32) {
+        has_s32_sort = true;
+      }
+    }
 
     ASSERT_OK_AND_ASSIGN(
         std::unique_ptr<Executable> executable,
@@ -2244,32 +2397,61 @@ class GpuCompilerSelectKTest
                     ElementsAre(Thunk::Kind::kCopy, Thunk::Kind::kCustomKernel,
                                 Thunk::Kind::kCopy, Thunk::Kind::kCopy)));
         } else if (kinds.size() == 4) {
-          // CUB sort via FFI custom call; for batch == 1 the contiguous output
+          // CUB sort: embedded kCustomKernel on CUDA (single-tile), or FFI
+          // kCustomCall on ROCm/SYCL; for batch == 1 the contiguous output
           // slices lower to device-to-device kCopy thunks.
+          Thunk::Kind sort_kind =
+              device_description().gpu_compute_capability().IsCuda()
+                  ? Thunk::Kind::kCustomKernel
+                  : Thunk::Kind::kCustomCall;
           EXPECT_THAT(
               kinds,
-              AnyOf(ElementsAre(
-                        Thunk::Kind::kCustomKernel, Thunk::Kind::kCustomCall,
-                        Thunk::Kind::kCustomKernel, Thunk::Kind::kCustomKernel),
-                    ElementsAre(Thunk::Kind::kCustomKernel,
-                                Thunk::Kind::kCustomCall, Thunk::Kind::kCopy,
-                                Thunk::Kind::kCopy)));
+              AnyOf(ElementsAre(Thunk::Kind::kCustomKernel, sort_kind,
+                                Thunk::Kind::kCustomKernel,
+                                Thunk::Kind::kCustomKernel),
+                    ElementsAre(Thunk::Kind::kCustomKernel, sort_kind,
+                                Thunk::Kind::kCopy, Thunk::Kind::kCopy)));
+        } else if (device_description().gpu_compute_capability().IsCuda() &&
+                   kinds.size() > 4) {
+          // Multi-pass CUB sort on CUDA emits multiple embedded kCustomKernel
+          // thunks between the setup kernel and the output slices.
+          EXPECT_EQ(kinds.front(), Thunk::Kind::kCustomKernel);
+          EXPECT_THAT(kinds, Each(AnyOf(Thunk::Kind::kCustomKernel,
+                                        Thunk::Kind::kCopy)));
         } else {
           FAIL() << "Unexpected thunk sequence size: " << kinds.size();
         }
         break;
       }
 
+      case TopKImpl::kSelectKWithU32Adapter:
+        EXPECT_EQ(gpu_topk_element_type, U32);
+        EXPECT_THAT(kinds, ElementsAre(Thunk::Kind::kCustomKernel,
+                                       Thunk::Kind::kCustomCall,
+                                       Thunk::Kind::kCustomKernel));
+        break;
+
       case TopKImpl::kSelectKWithU64Adapter:
+        EXPECT_EQ(gpu_topk_element_type, U64);
         EXPECT_THAT(kinds, ElementsAre(Thunk::Kind::kCustomKernel,
                                        Thunk::Kind::kCustomCall,
                                        Thunk::Kind::kCustomKernel));
         break;
 
       case TopKImpl::kSortWithS32Adapter: {
-        EXPECT_THAT(kinds, ElementsAre(Thunk::Kind::kCustomKernel,
-                                       Thunk::Kind::kCustomKernel,
-                                       Thunk::Kind::kCustomKernel));
+        EXPECT_EQ(gpu_topk_element_type, std::nullopt);
+        EXPECT_TRUE(has_s32_sort);
+        EXPECT_THAT(kinds, AnyOf(ElementsAre(Thunk::Kind::kCommandBuffer),
+                                 ElementsAre(Thunk::Kind::kCustomKernel,
+                                             Thunk::Kind::kCustomKernel,
+                                             Thunk::Kind::kCustomKernel),
+                                 ElementsAre(Thunk::Kind::kCustomKernel,
+                                             Thunk::Kind::kCustomCall,
+                                             Thunk::Kind::kCustomKernel),
+                                 ElementsAre(Thunk::Kind::kCustomKernel,
+                                             Thunk::Kind::kCustomCall,
+                                             Thunk::Kind::kCustomKernel,
+                                             Thunk::Kind::kCustomKernel)));
         break;
       }
 
@@ -3170,19 +3352,72 @@ auto SelectKTestParams() {
                        TopKImpl::kSort},
       SelectKTestParam{"f32", 8, 65540, 1025, true, TopKImpl::kSort,
                        TopKImpl::kSort},
-      // bf16 and size < 2**16 - TopkDecomposer uses sort(s32) + slice.
-      SelectKTestParam{"bf16", 8, 1023, 4, false, TopKImpl::kSortWithS32Adapter,
-                       TopKImpl::kSortWithS32Adapter},
-      SelectKTestParam{"bf16", 8, 1023, 4, true, TopKImpl::kSortWithS32Adapter,
-                       TopKImpl::kSortWithS32Adapter},
-      SelectKTestParam{"bf16", 8, 1024, 4, false, TopKImpl::kSortWithS32Adapter,
-                       TopKImpl::kSortWithS32Adapter},
-      SelectKTestParam{"bf16", 8, 1024, 4, true, TopKImpl::kSortWithS32Adapter,
-                       TopKImpl::kSortWithS32Adapter},
-      SelectKTestParam{"bf16", 8, 1024, 16, false,
+      // bf16 and size < 2**16: unified GPU TopK pipeline using built-in
+      // CustomKernel, RAFT select_k(bf16) for unstable, RAFT select_k(u32) for
+      // stable, or packed sort(s32) fallback.
+      SelectKTestParam{"bf16", 8, 1023, 4, false, TopKImpl::kSelectK,
+                       TopKImpl::kSelectK},
+      SelectKTestParam{"bf16", 8, 1023, 4, true,
+                       TopKImpl::kSelectKWithU32Adapter,
+                       TopKImpl::kSelectKWithU32Adapter},
+      SelectKTestParam{"bf16", 8, 1024, 4, false, TopKImpl::kCustomKernel,
+                       TopKImpl::kCustomKernel},
+      SelectKTestParam{"bf16", 8, 1024, 4, true, TopKImpl::kCustomKernel,
+                       TopKImpl::kCustomKernel},
+      SelectKTestParam{"bf16", 8, 1024, 16, false, TopKImpl::kSelectK,
+                       TopKImpl::kSelectK},
+      SelectKTestParam{"bf16", 8, 1024, 16, true, TopKImpl::kCustomKernel,
+                       TopKImpl::kCustomKernel},
+      // Motivating SeerAttention BF16 shapes (b/589023697): [16, 504, 504] and
+      // [16, 1008, 1008] flattened to 2D with k = 16.
+      SelectKTestParam{"bf16", 8064, 504, 16, true,
+                       TopKImpl::kSelectKWithU32Adapter,
+                       TopKImpl::kSelectKWithU32Adapter},
+      SelectKTestParam{"bf16", 16128, 1008, 16, true,
+                       TopKImpl::kSelectKWithU32Adapter,
+                       TopKImpl::kSelectKWithU32Adapter},
+      // Stable select_k<U32> vs packed sort(s32) boundaries on H100 vs B200.
+      SelectKTestParam{"bf16", 8, 4096, 96, true,
+                       TopKImpl::kSelectKWithU32Adapter,
+                       TopKImpl::kSelectKWithU32Adapter},
+      SelectKTestParam{"bf16", 24, 4096, 128, true,
                        TopKImpl::kSortWithS32Adapter,
                        TopKImpl::kSortWithS32Adapter},
-      SelectKTestParam{"bf16", 8, 1024, 16, true, TopKImpl::kSortWithS32Adapter,
+      SelectKTestParam{"bf16", 256, 4096, 128, true,
+                       TopKImpl::kSortWithS32Adapter,
+                       TopKImpl::kSelectKWithU32Adapter},
+      SelectKTestParam{"bf16", 512, 4096, 128, true,
+                       TopKImpl::kSelectKWithU32Adapter,
+                       TopKImpl::kSelectKWithU32Adapter},
+      // Mutual exclusion: rejected by U32 on both H100 and B200 (would be
+      // accepted by U64 on both), so must fall back to packed sort(s32).
+      SelectKTestParam{"bf16", 64, 32768, 256, true,
+                       TopKImpl::kSortWithS32Adapter,
+                       TopKImpl::kSortWithS32Adapter},
+      SelectKTestParam{"bf16", 64, 8192, 512, true,
+                       TopKImpl::kSelectKWithU32Adapter,
+                       TopKImpl::kSelectKWithU32Adapter},
+      // Max 16-bit boundary (n = 65535) and k > 1024 fallback.
+      SelectKTestParam{"bf16", 64, 65535, 32, true,
+                       TopKImpl::kSelectKWithU32Adapter,
+                       TopKImpl::kSelectKWithU32Adapter},
+      SelectKTestParam{"bf16", 64, 65535, 1025, true,
+                       TopKImpl::kSortWithS32Adapter,
+                       TopKImpl::kSortWithS32Adapter},
+      // Unstable select_k<BF16> vs packed sort(s32) boundaries on H100 vs B200.
+      SelectKTestParam{"bf16", 8, 4096, 96, false, TopKImpl::kSelectK,
+                       TopKImpl::kSelectK},
+      SelectKTestParam{"bf16", 8, 4096, 128, false,
+                       TopKImpl::kSortWithS32Adapter,
+                       TopKImpl::kSortWithS32Adapter},
+      SelectKTestParam{"bf16", 1024, 4096, 128, false, TopKImpl::kSelectK,
+                       TopKImpl::kSortWithS32Adapter},
+      SelectKTestParam{"bf16", 2048, 1024, 128, false,
+                       TopKImpl::kSortWithS32Adapter, TopKImpl::kSelectK},
+      SelectKTestParam{"bf16", 32, 32768, 256, false, TopKImpl::kSelectK,
+                       TopKImpl::kSortWithS32Adapter},
+      SelectKTestParam{"bf16", 64, 65535, 1025, false,
+                       TopKImpl::kSortWithS32Adapter,
                        TopKImpl::kSortWithS32Adapter},
       // bf16 and size >= 2**16: H100 vs B200 boundaries across batch and n.
       SelectKTestParam{"bf16", 2, 65540, 64, true,
@@ -3227,10 +3462,9 @@ INSTANTIATE_TEST_SUITE_P(SelectKOrCustomKernel, GpuCompilerSelectKTest,
                          SelectKTestParams(), SelectKTestParamName);
 
 auto ApproxTopKSelectKTestParams() {
-  // Unlike HloOpcode::kTopK (where TopkDecomposer intercepts bf16 with
-  // N < 2**16 before TopkRewriter), approx_topk is lowered as sort + slice
-  // with a PARTIAL order comparator and rewritten directly into a TopK
-  // CustomCall by TopkRewriter for both f32 and bf16.
+  // approx_topk is lowered as sort + slice with a PARTIAL order comparator and
+  // rewritten directly into a TopK CustomCall by TopkRewriter for both f32 and
+  // bf16 (staying outside the TOTAL-order packed BF16 sort domain).
   return ::testing::Values(
       // dtype, batch, n, k, is_stable, expected_h100_impl, expected_b200_impl
       // Small n / small k (CustomKernel vs RAFT select_k vs Sort).
@@ -3746,7 +3980,7 @@ TEST_P(DynamicSliceFusionMemorySpaceTest, PreservesSymmetricResultAlias) {
   ASSERT_OK_AND_ASSIGN(
       auto assignment,
       BufferAssignment::FromProto(
-          gpu_executable->buffer_assignment_proto(), &gpu_executable->module(),
+          *gpu_executable->buffer_assignment_proto(), &gpu_executable->module(),
           compiler()->BufferSizeBytesFunction(), gpu_executable->alias_info()));
   ASSERT_OK_AND_ASSIGN(auto result_slice,
                        assignment->GetUniqueSlice(fusion, {}));
@@ -3804,7 +4038,7 @@ TEST_P(DynamicSliceFusionMemorySpaceTest,
 
     ASSERT_OK_AND_ASSIGN(
         auto assignment,
-        BufferAssignment::FromProto(gpu_executable->buffer_assignment_proto(),
+        BufferAssignment::FromProto(*gpu_executable->buffer_assignment_proto(),
                                     &gpu_executable->module(),
                                     compiler()->BufferSizeBytesFunction(),
                                     gpu_executable->alias_info()));
@@ -4813,7 +5047,7 @@ ENTRY main {
   const auto* gpu_executable =
       absl::down_cast<const GpuExecutable*>(executable.get());
   EXPECT_THAT(uploader_ptr->optimized_protos()[0].buffer_assignment(),
-              EqualsProto(gpu_executable->buffer_assignment_proto()));
+              EqualsProto(*gpu_executable->buffer_assignment_proto()));
   EXPECT_NE(uploader_ptr->optimized_fingerprints()[0],
             post_hlo_passes_fingerprint);
   EXPECT_THAT(uploader_ptr->symbol_mappings(),
@@ -4961,6 +5195,105 @@ TEST_F(GpuCompilerTest,
       true);
   ExpectTempBufferColor(config, /*num_devices_per_host=*/2,
                         Layout::kCollectiveMemorySpace);
+}
+
+constexpr absl::string_view kStreamAnnotatedDusLoopHlo = R"(
+HloModule m
+
+cond {
+  p = (s32[], s32[8,4]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  n = s32[] constant(8)
+  ROOT lt = pred[] compare(i, n), direction=LT
+}
+
+body {
+  p = (s32[], s32[8,4]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  out = s32[8,4] get-tuple-element(p), index=1
+  row = s32[1,4] broadcast(i), dimensions={}
+  zero = s32[] constant(0)
+  dus = s32[8,4] dynamic-update-slice(out, row, i, zero)
+  one = s32[] constant(1)
+  next = s32[] add(i, one)
+  ROOT r = (s32[], s32[8,4]) tuple(next, dus)
+}
+
+f {
+  zero = s32[] constant(0)
+  init_out = s32[8,4] broadcast(zero), dimensions={}
+  init = (s32[], s32[8,4]) tuple(zero, init_out)
+  loop = (s32[], s32[8,4]) while(init), condition=cond, body=body
+  ROOT res = s32[8,4] get-tuple-element(loop), index=1
+}
+
+ENTRY main {
+  ROOT call = s32[8,4] call(), to_apply=f,
+    frontend_attributes={_xla_stream_annotation="1",inlineable="false"}
+}
+)";
+
+TEST_F(GpuCompilerTest,
+       CopyInsertionOrdersLoopCounterUpdateInParallelExecutionThread) {
+  ASSERT_OK_AND_ASSIGN(
+      auto module_and_executable,
+      GetOptimizedModuleForExecutable(kStreamAnnotatedDusLoopHlo,
+                                      GetModuleConfigForTest()));
+  const HloComputation* body =
+      module_and_executable.first->GetComputationWithName("body");
+  ASSERT_NE(body, nullptr);
+  EXPECT_EQ(body->execution_thread(), HloInstruction::kParallelExecutionThread);
+
+  // The counter increment (tuple operand 0) updates its buffer in place, so it
+  // must be ordered after the dynamic-update-slice that reads the old value.
+  const HloInstruction* root = body->root_instruction();
+  EXPECT_THAT(root->operand(0)->control_predecessors(),
+              Contains(root->operand(1)))
+      << body->ToString();
+}
+
+TEST_F(GpuCompilerTest, StreamAnnotatedLoopWithDynamicUpdateSliceIsCorrect) {
+  EXPECT_TRUE(RunAndCompare(kStreamAnnotatedDusLoopHlo, ErrorSpec{0, 0}));
+}
+
+TEST_F(GpuCompilerTest, PostSchedulerTransformRejectsLayoutMismatch) {
+  class BreakLayoutTransform : public HloXlaTransform {
+   public:
+    BreakLayoutTransform() : HloXlaTransform("break_layout") {}
+    absl::StatusOr<bool> Transform(HloModule* module) override {
+      for (HloComputation* comp : module->computations()) {
+        for (HloInstruction* inst : comp->instructions()) {
+          if (inst->opcode() == HloOpcode::kAdd) {
+            *inst->mutable_shape()->mutable_layout() = Layout({0, 1});
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+  };
+
+  constexpr absl::string_view kHloText = R"(
+HloModule m
+ENTRY main {
+  p0 = f32[4,8]{1,0} parameter(0)
+  p1 = f32[4,8]{1,0} parameter(1)
+  ROOT add = f32[4,8]{1,0} add(p0, p1)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  RegisterHloXlaTransform(HloXlaTransform::PipelineStage::kPostScheduler,
+                          std::make_shared<BreakLayoutTransform>());
+  absl::Cleanup cleanup = [] { ClearHloXlaTransforms(); };
+
+  Compiler::CompileOptions compile_options;
+  compile_options.gpu_topology =
+      GetSingleDeviceGpuTopology(/*platform_version=*/"", gpu_target_config());
+  EXPECT_THAT(compiler()->RunBackend(std::move(module),
+                                     /*executor=*/nullptr, compile_options),
+              absl_testing::StatusIs(absl::StatusCode::kInternal,
+                                     HasSubstr("Fused computation shape")));
 }
 
 }  // namespace

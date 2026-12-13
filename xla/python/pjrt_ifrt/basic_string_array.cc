@@ -23,6 +23,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -67,7 +68,12 @@ char BasicStringArray::ID = 0;
 
 absl::StatusOr<tsl::RCReference<BasicStringArray>> BasicStringArray::Create(
     Client* client, Shape shape, ShardingRef sharding,
-    tsl::Future<Buffers> buffers, OnDoneWithBuffer on_done_with_buffer) {
+    tsl::Future<Buffers> buffers, OnDoneWithBuffer on_done_with_buffer,
+    DType dtype) {
+  if (dtype.kind() != DType::kString && dtype.kind() != DType::kBytes) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "BasicStringArray only supports kString or kBytes, got: ", dtype));
+  }
   if (!buffers.IsValid()) {
     return absl::InvalidArgumentError("Got buffers_ future is invalid");
   }
@@ -111,17 +117,18 @@ absl::StatusOr<tsl::RCReference<BasicStringArray>> BasicStringArray::Create(
 
   return tsl::MakeRef<BasicStringArray>(
       client, std::move(shape), std::move(sharding), std::move(buffers_future),
-      std::move(ready_future), std::move(on_done_with_buffer));
+      std::move(ready_future), std::move(on_done_with_buffer), dtype);
 }
 
 BasicStringArray::BasicStringArray(Client* client, Shape shape,
                                    ShardingRef sharding,
                                    tsl::Future<Buffers> buffers,
                                    tsl::Future<> ready_future,
-                                   OnDoneWithBuffer on_done_with_buffer)
+                                   OnDoneWithBuffer on_done_with_buffer,
+                                   DType dtype)
     : client_(client),
-      array_spec_(xla::ifrt::ArraySpec{DType(DType::kString), std::move(shape),
-                                       std::move(sharding)}),
+      array_spec_(
+          xla::ifrt::ArraySpec{dtype, std::move(shape), std::move(sharding)}),
       user_context_(UserContextScope::current()),
       buffers_(std::move(buffers)),
       ready_future_(std::move(ready_future)),
@@ -255,12 +262,13 @@ BasicStringArray::DisassembleIntoSingleDeviceArrays(
   std::vector<ArrayRef> arrays;
   arrays.reserve(num_shards);
   for (int i = 0; i < num_shards; ++i) {
-    ABSL_ASSIGN_OR_RETURN(auto array,
-                          BasicStringArray::Create(
-                              client_, std::move(shapes_and_shadings[i].first),
-                              std::move(shapes_and_shadings[i].second),
-                              std::move(buffer_futures[i]),
-                              std::move(on_done_with_buffer_callbacks[i])));
+    ABSL_ASSIGN_OR_RETURN(
+        auto array,
+        BasicStringArray::Create(
+            client_, std::move(shapes_and_shadings[i].first),
+            std::move(shapes_and_shadings[i].second),
+            std::move(buffer_futures[i]),
+            std::move(on_done_with_buffer_callbacks[i]), array_spec_.dtype));
     arrays.push_back(array);
   }
   return arrays;
@@ -368,6 +376,7 @@ absl::StatusOr<ArrayRef> BasicStringArray::Copy(
   auto [buffers_promise, buffers_future] = tsl::MakePromise<Buffers>();
 
   auto copier = [string_store = std::move(string_store),
+                 src_on_done = on_done_with_buffer_,
                  buffers_promise = std::move(buffers_promise)](
                     absl::StatusOr<Buffers> input_buffers) mutable {
     if (!input_buffers.ok()) {
@@ -385,7 +394,8 @@ absl::StatusOr<ArrayRef> BasicStringArray::Copy(
   buffers_.OnReady(std::move(copier));
   return BasicStringArray::Create(
       client_, array_spec_.shape, std::move(new_sharding),
-      std::move(buffers_future), std::move(on_done_with_buffer));
+      std::move(buffers_future), std::move(on_done_with_buffer),
+      array_spec_.dtype);
 }
 
 // Makes a single sharded BasicStringArray from the first shard.
@@ -417,6 +427,7 @@ absl::StatusOr<ArrayRef> BasicStringArray::FullyReplicatedShard(
   auto [buffers_promise, buffers_future] = tsl::MakePromise<Buffers>();
 
   auto copier = [string_store = std::move(string_store),
+                 src_on_done = on_done_with_buffer_,
                  buffers_promise = std::move(buffers_promise)](
                     absl::StatusOr<Buffers> input_buffers) mutable {
     if (!input_buffers.ok()) {
@@ -440,20 +451,22 @@ absl::StatusOr<ArrayRef> BasicStringArray::FullyReplicatedShard(
       client_, array_spec_.shape,
       SingleDeviceSharding::Create(
           array_spec_.sharding->devices()->devices().front(), MemoryKind()),
-      std::move(buffers_future), std::move(on_done_with_buffer));
+      std::move(buffers_future), std::move(on_done_with_buffer),
+      array_spec_.dtype);
 }
 
-absl::StatusOr<std::shared_ptr<const xla::PjRtLayout>>
+absl_nullable std::shared_ptr<const xla::PjRtLayout>
 BasicStringArray::pjrt_layout() const {
-  return absl::UnimplementedError("String arrays do not support PjRtLayout");
+  return nullptr;
 }
 
 LayoutRef BasicStringArray::layout() const { return nullptr; }
 
 std::string BasicStringArray::DebugString() const {
   return absl::StrFormat(
-      "BasicStringArray(shape=%v; sharding=%v; layout=major-to-minor-dense)",
-      array_spec_.shape, array_spec_.sharding);
+      "BasicStringArray(dtype=%v; shape=%v; sharding=%v; "
+      "layout=major-to-minor-dense)",
+      array_spec_.dtype, array_spec_.shape, array_spec_.sharding);
 }
 
 }  // namespace ifrt

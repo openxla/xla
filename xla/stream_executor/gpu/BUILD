@@ -325,6 +325,7 @@ cc_library(
     hdrs = ["gpu_asm_opts.h"],
     visibility = internal_visibility([
         "//third_party/py/jax/jaxlib/cuda:__subpackages__",
+        "//tensorflow/compiler/mlir/tools/kernel_gen:__subpackages__",
         "//xla/service/gpu:__subpackages__",
         "//xla/stream_executor:__subpackages__",
         "//tensorflow/core/kernels:__subpackages__",
@@ -411,7 +412,7 @@ cc_library(
         ":gpu_kernel_registry",
         ":redzone_allocator_kernel",
         "//xla:shape_util",
-        "//xla/service/gpu:stream_executor_util",
+        "//xla/backends/gpu/runtime:stream_executor_util",
         "//xla/stream_executor:device_address",
         "//xla/stream_executor:device_address_allocator",
         "//xla/stream_executor:device_address_handle",

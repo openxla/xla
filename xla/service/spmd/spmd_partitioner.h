@@ -176,6 +176,8 @@ class SpmdBuilder : public HloComputation::Builder {
     instructions_[hlo];
   }
 
+  const HloInstruction* visiting_hlo() const { return visiting_hlo_; }
+
   // Wrapper of queries to broadcast_dims_.
   std::optional<const absl::flat_hash_set<int64_t>*> BroadcastDimsForCreatedHlo(
       const HloInstruction* hlo) {
@@ -460,6 +462,7 @@ class PartitionedHlo {
       const HloInstruction* pad_value;
       bool mask_invalid_region;
       bool force_mask_in_compact;
+      absl::flat_hash_map<std::string, std::string> frontend_attributes;
       WindowedInputShardReturnValue result;
     };
     struct PerHloCache {
@@ -592,40 +595,47 @@ class PartitionedHlo {
   // Try to perform complicated reshard handling by splitting a big reshard into
   // multiple reshards using that can be handled directly.
   std::optional<PartitionedHlo> TryComplexReshardHandling(
-      const HloSharding& target) const;
+      const HloSharding& target,
+      const std::optional<Literal>& pad_value = std::nullopt) const;
 
   // Helper function to reshard the tensor using AllToAll (instead of the
   // default of Replicate followed by Slice).
   PartitionedHlo ReshardWithAllToAll(
       const HloSharding& target,
       absl::Span<const std::pair<int64_t, int64_t>> source_target_dims,
-      bool try_multiple_source_target_dims = true) const;
+      bool try_multiple_source_target_dims = true,
+      const std::optional<Literal>& pad_value = std::nullopt) const;
 
   // Called by ReshardWithAllToAll if try_multiple_source_target_dims is true.
   // Try to handle multiple source and target dims in a single AllToAll.
   PartitionedHlo TryMultipleSourceTargetDims(
       const HloSharding& target,
-      absl::Span<const std::pair<int64_t, int64_t>> source_target_dims) const;
+      absl::Span<const std::pair<int64_t, int64_t>> source_target_dims,
+      const std::optional<Literal>& pad_value = std::nullopt) const;
 
   // Helper function to reshard the tensor using CollectivePermute.
   PartitionedHlo ReshardWithCollectivePermute(const HloSharding& target) const;
 
   // Helper function to reshard to partial replicate using AllGather.
   std::optional<PartitionedHlo> ReshardToPartialReplicateWithAllGather(
-      const HloSharding& target) const;
+      const HloSharding& target,
+      const std::optional<Literal>& pad_value = std::nullopt) const;
 
   // Helper function to reshard from partial replicate using DynamicSlice.
   std::optional<PartitionedHlo> ReshardFromPartialReplicateWithDynamicSlice(
-      const HloSharding& target) const;
+      const HloSharding& target,
+      const std::optional<Literal>& pad_value = std::nullopt) const;
 
   // Helper function to reshard from partial replicate using AllToAll.
   std::optional<PartitionedHlo> ReshardPartialReplicateWithAllToAll(
-      const HloSharding& target) const;
+      const HloSharding& target,
+      const std::optional<Literal>& pad_value = std::nullopt) const;
 
   // Helper function to reshard when manual subgroup status differs between
   // source and target.
   std::optional<PartitionedHlo> TryReshardWithManualSubgroup(
-      const HloSharding& target) const;
+      const HloSharding& target,
+      const std::optional<Literal>& pad_value = std::nullopt) const;
 
   // SPMD instruction.
   HloInstruction* hlo_;
@@ -770,6 +780,7 @@ class SpmdPartitioningVisitor : public DfsHloVisitorWithDefault {
   absl::Status HandleScan(HloInstruction* hlo) override;
   absl::Status HandleScatter(HloInstruction* hlo) override;
   absl::Status HandleSelectAndScatter(HloInstruction* hlo) override;
+  absl::Status HandleShuffle(HloInstruction* hlo) override;
   absl::Status HandleSlice(HloInstruction* hlo) override;
   absl::Status HandleSort(HloInstruction* hlo) override;
   absl::Status HandleTranspose(HloInstruction* hlo) override;
@@ -800,7 +811,7 @@ class SpmdPartitioningVisitor : public DfsHloVisitorWithDefault {
 
   // Returns the PartitionedHlo that corresponds to the original hlo.
   PartitionedHlo& GetPartitionedHlo(const HloInstruction* hlo) {
-    CHECK_EQ(partitioned_instructions_.count(hlo), 1);
+    CHECK(partitioned_instructions_.contains(hlo));
     return partitioned_instructions_.find(hlo)->second;
   }
 

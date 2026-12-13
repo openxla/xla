@@ -18,13 +18,18 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <optional>
+
+#include "absl/cleanup/cleanup.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "tsl/profiler/lib/nvtx_utils.h"
+#include "tsl/profiler/lib/scoped_annotation.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/parser/hlo_parser.h"
+#include "xla/tsl/profiler/backends/cpu/annotation_stack.h"
 
 namespace xla::gpu {
 namespace {
@@ -194,9 +199,10 @@ TEST(AnnotationTest, ModuleAnnotationsWithStackFrames) {
 
     ENTRY main {
       a = f32[4] parameter(0)
-      b = f32[4] parameter(1)
+      b = f32[4] parameter(1), metadata={scheduler_cost_us=3}
+      c = f32[4] parameter(2), metadata={scheduler_cost_source="APPROXIMATE"}
       ROOT fusion = f32[4] fusion(a, b), kind=kLoop, calls=fused_computation,
-          metadata={op_type="fusion", op_name="jit(forward)/layer/fusion", stack_frame_id=2}
+          metadata={op_type="fusion", op_name="jit(forward)/layer/fusion", stack_frame_id=2, scheduler_cost_us=12.5, scheduler_cost_source="PGLE"}
     }
   )"));
 
@@ -209,6 +215,10 @@ TEST(AnnotationTest, ModuleAnnotationsWithStackFrames) {
   EXPECT_FALSE(basic_fusion.has_detailed_annotations());
   EXPECT_EQ(basic_fusion.nvtx_name(), basic_fusion.xprof_name());
   EXPECT_THAT(basic_fusion.xprof_name(), HasSubstr("hlo_op=fusion"));
+  // The scheduler's cost estimate is shown at every level.
+  EXPECT_THAT(basic_fusion.xprof_name(), HasSubstr("scheduler_cost_us=12.5"));
+  EXPECT_THAT(basic_fusion.xprof_name(),
+              HasSubstr("scheduler_cost_source=PGLE"));
 
   ModuleAnnotations detailed_annotations(*module,
                                          TraceAnnotationLevel::kDetailed);
@@ -225,6 +235,23 @@ TEST(AnnotationTest, ModuleAnnotationsWithStackFrames) {
   EXPECT_THAT(detailed_fusion.xprof_name(), HasSubstr("source_file=model.py"));
   EXPECT_THAT(detailed_fusion.xprof_name(), HasSubstr("source_line=42"));
   EXPECT_THAT(detailed_fusion.xprof_name(), HasSubstr("shape=f32[4]"));
+  EXPECT_THAT(detailed_fusion.xprof_name(),
+              HasSubstr("scheduler_cost_us=12.5"));
+  EXPECT_THAT(detailed_fusion.xprof_name(),
+              HasSubstr("scheduler_cost_source=PGLE"));
+  // Ops without an estimate have no such fields.
+  EXPECT_THAT(detailed_annotations.instructions.at("a").xprof_name(),
+              Not(HasSubstr("scheduler_cost")));
+  // A cost without a source shows only the cost.
+  EXPECT_THAT(detailed_annotations.instructions.at("b").xprof_name(),
+              HasSubstr("scheduler_cost_us=3"));
+  EXPECT_THAT(detailed_annotations.instructions.at("b").xprof_name(),
+              Not(HasSubstr("scheduler_cost_source")));
+  // A recorded estimate shows its cost even when that is zero.
+  EXPECT_THAT(detailed_annotations.instructions.at("c").xprof_name(),
+              HasSubstr("scheduler_cost_us=0,"));
+  EXPECT_THAT(detailed_annotations.instructions.at("c").xprof_name(),
+              HasSubstr("scheduler_cost_source=APPROXIMATE"));
 }
 
 TEST(AnnotationTest, GetCurrentModuleAnnotationsFollowsScopes) {
@@ -270,6 +297,22 @@ TEST(AnnotationTest, GetInstructionAnnotationStringUsesModuleAnnotations) {
   // The fallback for a name that isn't an instruction of the module.
   EXPECT_EQ(GetInstructionAnnotationString("unknown"),
             "Thunk:#hlo_op=unknown#");
+}
+
+TEST(AnnotationTest, GetInstructionAnnotationRequiresActiveProfiler) {
+  if (tsl::profiler::DefaultProfilerDomain() == nullptr) {
+    EXPECT_EQ(GetInstructionAnnotation("op"), std::nullopt);
+  }
+
+  tsl::profiler::AnnotationStack::Enable(true);
+  absl::Cleanup disable_annotation_stack = [] {
+    tsl::profiler::AnnotationStack::Enable(false);
+  };
+
+  std::optional<tsl::profiler::ScopedAnnotation> annotation =
+      GetInstructionAnnotation("op");
+  EXPECT_TRUE(annotation.has_value());
+  EXPECT_EQ(tsl::profiler::AnnotationStack::Get(), "Thunk:#hlo_op=op#");
 }
 
 }  // namespace

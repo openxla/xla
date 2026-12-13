@@ -41,7 +41,7 @@ limitations under the License.
 #include "tsl/platform/init_main.h"
 #include "tsl/platform/path.h"
 #include "xla/debug_options_flags.h"
-#include "xla/pjrt/plugin/xla_gpu/xla_gpu_allocator_config.h"
+#include "xla/pjrt/gpu/allocator_config.h"
 #include "xla/pjrt/plugin/xla_gpu/xla_gpu_client_options.h"
 #include "xla/service/hlo_module_util.h"
 #include "xla/tools/multihost_hlo_runner/create_client.h"

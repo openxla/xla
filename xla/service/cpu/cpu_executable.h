@@ -40,7 +40,9 @@ limitations under the License.
 #include "xla/service/cpu/executable.pb.h"
 #include "xla/service/custom_call_status.h"
 #include "xla/service/executable.h"
+#include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_execution_profile.h"
+#include "xla/service/hlo_module_executable.h"
 #include "xla/service/hlo_profile_printer_data.pb.h"
 #include "xla/service/hlo_value.h"
 #include "xla/service/maybe_owning_device_address.h"
@@ -54,7 +56,7 @@ namespace cpu {
 //
 // Wraps a JIT-ed object that can be executed "on device". We JIT for the host
 // architecture, so JIT-ed code and host code share the same ABI.
-class CpuExecutable : public Executable {
+class CpuExecutable : public HloModuleExecutable {
  public:
   // Creates a CpuExecutable from a thunk sequence.
   static absl::StatusOr<std::unique_ptr<CpuExecutable>> Create(
@@ -128,11 +130,21 @@ class CpuExecutable : public Executable {
   bool has_thunks() const { return thunks_.has_value(); }
   ThunkExecutor& thunks() { return *thunks_; }
 
-  bool has_xnn_fusions() const { return has_xnn_fusions_; }
   bool has_ynn_fusions() const { return has_ynn_fusions_; }
 
   const BufferAssignment& buffer_assignment() const { return *assignment_; }
   absl::Span<const ConstantAllocation> constants() const { return constants_; }
+
+  // Sets the buffer assignment proto that `buffer_assignment_proto()` returns.
+  // The compiler only sets it if it embeds debug info in the executable.
+  void set_buffer_assignment_proto(BufferAssignmentProto proto) {
+    buffer_assignment_proto_ = std::move(proto);
+  }
+
+  const BufferAssignmentProto* buffer_assignment_proto() const override {
+    return buffer_assignment_proto_.has_value() ? &*buffer_assignment_proto_
+                                                : nullptr;
+  }
 
   int64_t SizeOfGeneratedCodeInBytes() const override;
 
@@ -211,6 +223,10 @@ class CpuExecutable : public Executable {
   std::shared_ptr<BufferAssignment> assignment_;
   std::vector<const BufferAllocation*> alloc_ptrs_;
 
+  // Proto form of `assignment_`, exposed through `buffer_assignment_proto()`.
+  // Only set if the compiler embeds debug info in the executable.
+  std::optional<BufferAssignmentProto> buffer_assignment_proto_;
+
   // The LLVM IR, in string format, of the unoptimized module generated for this
   // CpuExecutable. We save a string instead of an llvm::Module* because leaving
   // llvm::Module* in a singleton can cause the heap checker to emit false
@@ -235,17 +251,11 @@ class CpuExecutable : public Executable {
   // Vector indexed by BufferAllocation::Index for efficient access.
   std::vector<ConstantAllocation> constants_;
 
-  // Whether the thunk executor contains any XNN fusion thunks.
-  bool has_xnn_fusions_ = false;
-
   // Whether the thunk executor contains any YNN fusion thunks.
   bool has_ynn_fusions_ = false;
 
   TargetMachineOptions target_machine_options_;
   std::string data_layout_;
-
-  // Entry function name for the computation.
-  std::string entry_function_name_;
 
   CpuExecutable(std::unique_ptr<HloModule> hlo_module,
                 std::unique_ptr<BufferAssignment> assignment,

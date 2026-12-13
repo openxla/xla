@@ -17,8 +17,11 @@ limitations under the License.
 #define XLA_HLO_UTILS_SORT_UTILS_H_
 
 #include <cstdint>
+#include <optional>
 #include <utility>
 
+#include "xla/comparison_util.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 
 namespace xla {
@@ -26,10 +29,12 @@ namespace xla {
 // Returns the parameter numbers (index0, index1) used in a simple comparator
 // (compare(param0, param1) with PARTIAL or TOTAL order). Excludes WEAK order,
 // which is matched by MatchNumpySortComparator instead.
-// Note: TOTAL order is always used for integer comparisons, and on floats it
-// matches GPU CUB radix sort's native kDefaultOrder (IEEE-754 totalOrder).
-// Callers that map simple float comparators to NumPy order (such as CPU
-// SortThunk) must explicitly reject TOTAL order on floating-point types.
+// Note: TOTAL order is always used for integer comparisons. Callers whose
+// backend does not natively implement IEEE-754 totalOrder on floats must handle
+// TOTAL order explicitly: GPU SortRewriter encodes float types with negative
+// zero because radix sort equates +0.0 and -0.0, while callers mapping simple
+// float comparators to NumPy order (e.g., CPU SortThunk) must reject TOTAL
+// order on all floating-point types (NumPy order also places -NaN last).
 // Returns (-1, -1) if not matched.
 std::pair<int64_t, int64_t> MatchSimpleSortComparator(
     const HloCompareInstruction* compare);
@@ -40,6 +45,18 @@ std::pair<int64_t, int64_t> MatchSimpleSortComparator(
 // NumPy sort comparator.
 std::pair<int64_t, int64_t> MatchNumpySortComparator(
     const HloCompareInstruction* compare);
+
+// The order of the matched key comparison, and whether the comparator carries
+// the StableSortExpander index tie-breaker.
+struct NanSafeGtMatch {
+  ComparisonOrder order;
+  bool is_stable_expanded;
+};
+
+// Matches a TopK-compatible GT comparator, including ComparisonExpander
+// total-order lowerings and StableSortExpander tie-breakers. Returns
+// std::nullopt if `comp` is not one.
+std::optional<NanSafeGtMatch> MatchNanSafeGt(const HloComputation* comp);
 
 }  // namespace xla
 

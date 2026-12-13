@@ -16,6 +16,8 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_COLLECTIVES_GPU_COMMUNICATOR_H_
 #define XLA_BACKENDS_GPU_COLLECTIVES_GPU_COMMUNICATOR_H_
 
+#include <atomic>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -111,37 +113,7 @@ class GpuDeviceCommunicator {
                    reqs.cft_barrier_count);
     }
 
-    bool operator==(const Requirements& other) const {
-      return other.barrier_count == barrier_count &&
-             other.lsa_barrier_count == lsa_barrier_count &&
-             other.rail_gin_barrier_count == rail_gin_barrier_count &&
-             other.gin_signal_count == gin_signal_count &&
-             other.gin_connection_full == gin_connection_full &&
-             other.cft_caps == cft_caps &&
-             other.cft_barrier_count == cft_barrier_count;
-    }
-
-    bool operator<(const Requirements& other) const {
-      if (barrier_count != other.barrier_count) {
-        return barrier_count < other.barrier_count;
-      }
-      if (lsa_barrier_count != other.lsa_barrier_count) {
-        return lsa_barrier_count < other.lsa_barrier_count;
-      }
-      if (rail_gin_barrier_count != other.rail_gin_barrier_count) {
-        return rail_gin_barrier_count < other.rail_gin_barrier_count;
-      }
-      if (gin_signal_count != other.gin_signal_count) {
-        return gin_signal_count < other.gin_signal_count;
-      }
-      if (gin_connection_full != other.gin_connection_full) {
-        return gin_connection_full < other.gin_connection_full;
-      }
-      if (cft_caps != other.cft_caps) {
-        return cft_caps < other.cft_caps;
-      }
-      return cft_barrier_count < other.cft_barrier_count;
-    }
+    std::strong_ordering operator<=>(const Requirements& other) const = default;
 
     int32_t barrier_count = 0;
     // The number of barriers to allocate for load/store accessible
@@ -206,6 +178,18 @@ class GpuCommunicator : public Communicator {
   // communicator. GIN enables device-side threads to directly initiate
   // network transfers to remote (non-LSA) peers.
   virtual bool SupportsGin() const { return false; }
+
+  // Returns true if the communicator records the launch-completion event it
+  // is handed. A backend that ignores the event must answer false, or callers
+  // will order work against a record that never happens.
+  virtual bool SupportsLaunchCompletion() const { return false; }
+
+  // Returns true if LaunchAllToAll records the launch event for these buffers.
+  virtual bool AllToAllSupportsLaunchCompletion(
+      absl::Span<const se::DeviceAddressBase> send_buffers,
+      absl::Span<const se::DeviceAddressBase> recv_buffers) const {
+    return false;
+  }
 
   // Returns the size of the load/store accessible communication domain (LSA).
   // If LSA is not supported, returns std::nullopt.
@@ -406,10 +390,23 @@ class GpuCommunicator : public Communicator {
 
   virtual bool IsCliqueSemaphoreInitialized() const { return false; }
 
+  // Returns a process-unique id of this communicator. Unlike the object
+  // address, ids are never reused, so they can be used to detect that a
+  // communicator was destroyed and re-created.
+  uint64_t id() const { return id_; }
+
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const GpuCommunicator& comm) {
     absl::Format(&sink, "%s", comm.ToString());
   }
+
+ private:
+  static uint64_t NextId() {
+    static std::atomic<uint64_t> next_id{1};
+    return next_id.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  const uint64_t id_ = NextId();
 };
 
 }  // namespace xla::gpu

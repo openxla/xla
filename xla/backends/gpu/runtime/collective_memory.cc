@@ -46,7 +46,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/core/collectives/rank_id.h"
 #include "xla/core/collectives/symmetric_memory.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/rendezvous.h"
 #include "xla/stream_executor/activate_context.h"
 #include "xla/stream_executor/device_address.h"
@@ -204,9 +204,7 @@ namespace {
 struct RendezvousKey {
   GpuCliqueKey clique_key;
 
-  bool operator==(const RendezvousKey& other) const {
-    return clique_key == other.clique_key;
-  }
+  bool operator==(const RendezvousKey& other) const = default;
 
   template <typename H>
   friend H AbslHashValue(H h, const RendezvousKey& key) {

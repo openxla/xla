@@ -40,11 +40,7 @@ struct QuantizedRange {
   QuantizedRange() = default;
   QuantizedRange(float min_in, float max_in) : min(min_in), max(max_in) {}
 
-  bool operator==(const QuantizedRange& rhs) const {
-    return this->min == rhs.min && this->max == rhs.max;
-  }
-
-  bool operator!=(const QuantizedRange& rhs) const { return !(*this == rhs); }
+  bool operator==(const QuantizedRange& rhs) const = default;
 
   tsl::bfloat16 min = tsl::bfloat16(0.0f);
   tsl::bfloat16 max = tsl::bfloat16(0.0f);
@@ -89,7 +85,7 @@ inline XlaOp Dequantize(XlaOp input, const QuantizedRange& range,
   XlaBuilder* const builder = input.builder();
   return builder->ReportErrorOrReturn([&]() -> absl::StatusOr<XlaOp> {
     float half_range =
-        !std::is_signed<T>::value
+        !std::is_signed_v<T>
             ? 0.0f
             : (static_cast<float>(std::numeric_limits<T>::max()) -
                std::numeric_limits<T>::min() + 1) /

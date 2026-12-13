@@ -132,11 +132,11 @@ class LiteralUtilTest : public ::testing::Test {
 template <typename T>
 class LiteralUtilFloatTest : public LiteralUtilTest {};
 
-using FloatTypes = ::testing::Types<float, half, bfloat16, tsl::float4_e2m1fn,
-                                    tsl::float8_e3m4, tsl::float8_e4m3,
-                                    tsl::float8_e4m3b11fnuz, tsl::float8_e4m3fn,
-                                    tsl::float8_e4m3fnuz, tsl::float8_e5m2,
-                                    tsl::float8_e5m2fnuz, tsl::float8_e8m0fnu>;
+using FloatTypes = ::testing::Types<
+    float, half, bfloat16, tsl::float4_e2m1fn, tsl::float8_e3m4,
+    tsl::float8_e4m3, tsl::float8_e4m3b11fnuz, tsl::float8_e4m3fn,
+    tsl::float8_e4m3fnuz, tsl::float8_e5m2, tsl::float8_e5m2fnuz,
+    tsl::float8_e5m3fnu, tsl::float8_e8m0fnu>;
 
 class FloatTypeNames {
  public:
@@ -953,6 +953,60 @@ TEST_F(LiteralUtilTest, MaterializeSparseOperandInvalidConfigReturnsError) {
                          dimension: 1 block_size: 4 num_non_zero: 2 stride: 1
                        )pb"))
                    .ok());
+}
+
+TEST_F(LiteralUtilTest, MaterializeSparseOperandStridedReturnsDense) {
+  ASSERT_OK_AND_ASSIGN(
+      Literal dense,
+      MaterializeSparseOperand(
+          LiteralUtil::CreateR2<float>({{1.0f, 2.0f, 3.0f, 4.0f}}),
+          LiteralUtil::CreateR2<int32_t>({{0, 3, 1, 2}}),
+          tsl::proto_testing::ParseTextProtoOrDie<
+              SparsityConfig::TensorSparsityConfig>(R"pb(
+            dimension: 1
+            block_size: 4
+            num_non_zero: 1
+            stride: 2
+          )pb")));
+  Literal expected = LiteralUtil::CreateFromDimensions(F32, {1, 16});
+  expected.PopulateWithValue(0.0f);
+  expected.Set<float>({0, 0}, 1.0f);
+  expected.Set<float>({0, 7}, 2.0f);
+  expected.Set<float>({0, 10}, 3.0f);
+  expected.Set<float>({0, 13}, 4.0f);
+  EXPECT_EQ(dense, expected);
+}
+
+TEST_F(LiteralUtilTest, MaterializeSparseOperandInvalidStrideReturnsError) {
+  absl::StatusOr<Literal> non_divisible = MaterializeSparseOperand(
+      LiteralUtil::CreateR2<float>({{1.0f, 2.0f, 3.0f}}),
+      LiteralUtil::CreateR2<int32_t>({{0, 1, 2}}),
+      tsl::proto_testing::ParseTextProtoOrDie<
+          SparsityConfig::TensorSparsityConfig>(R"pb(
+        dimension: 1
+        block_size: 4
+        num_non_zero: 1
+        stride: 2
+      )pb"));
+  EXPECT_EQ(non_divisible.status().code(), absl::StatusCode::kInternal);
+  EXPECT_THAT(non_divisible.status().message(),
+              ::testing::HasSubstr("must be a multiple of stride"));
+
+  // Proto3 scalar `stride` defaults to 0 when unset; reject non positive
+  // strides explicitly to guard against division by zero.
+  absl::StatusOr<Literal> zero_stride =
+      MaterializeSparseOperand(LiteralUtil::CreateR2<float>({{1.0f, 2.0f}}),
+                               LiteralUtil::CreateR2<int32_t>({{0, 1}}),
+                               tsl::proto_testing::ParseTextProtoOrDie<
+                                   SparsityConfig::TensorSparsityConfig>(R"pb(
+                                 dimension: 1
+                                 block_size: 4
+                                 num_non_zero: 1
+                                 stride: 0
+                               )pb"));
+  EXPECT_EQ(zero_stride.status().code(), absl::StatusCode::kInternal);
+  EXPECT_THAT(zero_stride.status().message(),
+              ::testing::HasSubstr("stride must be strictly positive"));
 }
 
 TEST_F(LiteralUtilTest, IsAllFloat) {
@@ -2050,6 +2104,24 @@ TEST_F(LiteralUtilTest, ConvertIfTypesMatch) {
   EXPECT_EQ(c128.Convert(S32).status().code(), tsl::error::UNIMPLEMENTED);
 }
 
+TEST_F(LiteralUtilTest, ConvertFromNonStandardPred) {
+  Literal raw_u8 = LiteralUtil::CreateR1<uint8_t>({0, 1, 2, 255});
+  ASSERT_OK_AND_ASSIGN(Literal pred,
+                       raw_u8.BitcastConvert(ShapeUtil::MakeShape(PRED, {4})));
+
+  ASSERT_OK_AND_ASSIGN(Literal to_u8, pred.Convert(U8));
+  EXPECT_EQ(to_u8, LiteralUtil::CreateR1<uint8_t>({0, 1, 1, 1}));
+
+  ASSERT_OK_AND_ASSIGN(Literal to_s8, pred.Convert(S8));
+  EXPECT_EQ(to_s8, LiteralUtil::CreateR1<int8_t>({0, 1, 1, 1}));
+
+  ASSERT_OK_AND_ASSIGN(Literal to_s32, pred.Convert(S32));
+  EXPECT_EQ(to_s32, LiteralUtil::CreateR1<int32_t>({0, 1, 1, 1}));
+
+  ASSERT_OK_AND_ASSIGN(Literal to_f32, pred.Convert(F32));
+  EXPECT_EQ(to_f32, LiteralUtil::CreateR1<float>({0.0f, 1.0f, 1.0f, 1.0f}));
+}
+
 TEST_F(LiteralUtilTest, ConvertFromF4E2M1FN) {
   // Raw F4 inputs.
   Literal f4 = LiteralUtil::CreateR1<tsl::float4_e2m1fn>({
@@ -2694,6 +2766,12 @@ TEST_F(LiteralUtilTest, ProtoRoundTrip) {
   using e2m1 = tsl::float4_e2m1fn;
   auto vector_f4e2m1fn =
       LiteralUtil::CreateR1<e2m1>({e2m1{1.0}, e2m1{2.0}, e2m1{-3.0}});
+  using e3m2 = tsl::float6_e3m2fn;
+  auto vector_f6e3m2fn =
+      LiteralUtil::CreateR1<e3m2>({e3m2{1.25}, e3m2{2.0}, e3m2{-3.0}});
+  using e2m3 = tsl::float6_e2m3fn;
+  auto vector_f6e2m3fn =
+      LiteralUtil::CreateR1<e2m3>({e2m3{1.125}, e2m3{2.0}, e2m3{-3.0}});
   using e5 = tsl::float8_e5m2;
   auto vector_f8e5m2 =
       LiteralUtil::CreateR1<e5>({e5{10.0}, e5{20.0}, e5{-32.0}});
@@ -2714,6 +2792,9 @@ TEST_F(LiteralUtilTest, ProtoRoundTrip) {
       LiteralUtil::CreateR1<e4f>({e4f{10.0}, e4f{20.0}, e4f{-30.0}});
   using e3 = tsl::float8_e3m4;
   auto vector_f8e3m4 = LiteralUtil::CreateR1<e3>({e3{2.5}, e3{5.0}, e3{-8.0}});
+  using e5m3 = tsl::float8_e5m3fnu;
+  auto vector_f8e5m3fnu =
+      LiteralUtil::CreateR1<e5m3>({e5m3{1.0}, e5m3{2.5}, e5m3{10.0}});
   using e8m0 = tsl::float8_e8m0fnu;
   auto vector_f8e8m0fnu =
       LiteralUtil::CreateR1<e8m0>({e8m0{1.0}, e8m0{2.0}, e8m0{4.0}});
@@ -2738,6 +2819,8 @@ TEST_F(LiteralUtilTest, ProtoRoundTrip) {
   EXPECT_EQ(vector_c128, to_from_proto(vector_c128));
   EXPECT_EQ(vector_bfloat16, to_from_proto(vector_bfloat16));
   EXPECT_EQ(vector_f4e2m1fn, to_from_proto(vector_f4e2m1fn));
+  EXPECT_EQ(vector_f6e3m2fn, to_from_proto(vector_f6e3m2fn));
+  EXPECT_EQ(vector_f6e2m3fn, to_from_proto(vector_f6e2m3fn));
   EXPECT_EQ(vector_f8e3m4, to_from_proto(vector_f8e3m4));
   EXPECT_EQ(vector_f8e4m3, to_from_proto(vector_f8e4m3));
   EXPECT_EQ(vector_f8e4m3b11, to_from_proto(vector_f8e4m3b11));
@@ -2745,6 +2828,7 @@ TEST_F(LiteralUtilTest, ProtoRoundTrip) {
   EXPECT_EQ(vector_f8e4m3fnuz, to_from_proto(vector_f8e4m3fnuz));
   EXPECT_EQ(vector_f8e5m2, to_from_proto(vector_f8e5m2));
   EXPECT_EQ(vector_f8e5m2fnuz, to_from_proto(vector_f8e5m2fnuz));
+  EXPECT_EQ(vector_f8e5m3fnu, to_from_proto(vector_f8e5m3fnu));
   EXPECT_EQ(vector_f8e8m0fnu, to_from_proto(vector_f8e8m0fnu));
   EXPECT_EQ(matrix_pred, to_from_proto(matrix_pred));
   EXPECT_EQ(vector_s4, to_from_proto(vector_s4));
@@ -3520,8 +3604,8 @@ class LiteralSerializationTest : public ::testing::Test,
          {PRED,          S4,       U4,         S8,       U8,         S16,
           U16,           S32,      U32,        S64,      U64,        F16,
           F32,           F64,      BF16,       F4E2M1FN, F8E3M4,     F8E4M3,
-          F8E4M3B11FNUZ, F8E4M3FN, F8E4M3FNUZ, F8E5M2,   F8E5M2FNUZ, F8E8M0FNU,
-          C64,           C128}) {
+          F8E4M3B11FNUZ, F8E4M3FN, F8E4M3FNUZ, F8E5M2,   F8E5M2FNUZ, F8E5M3FNU,
+          F8E8M0FNU,     C64,      C128}) {
       for (const DimensionVector& dimensions : {
                DimensionVector{},
                DimensionVector{0},
@@ -3877,6 +3961,55 @@ TEST_F(LiteralUtilTest, MakeFakeLiteralF8E8M0FNU) {
   for (tsl::float8_e8m0fnu value : literal.data<tsl::float8_e8m0fnu>()) {
     EXPECT_FALSE(Eigen::numext::isnan(value));
   }
+}
+
+TEST_F(LiteralUtilTest, MakeFakeLiteralInitializesDynamicSizes) {
+  std::minstd_rand0 engine(42);
+  Shape shape = ShapeUtil::MakeShape(F32, {2, 10}, {false, true});
+  ASSERT_OK_AND_ASSIGN(
+      Literal literal,
+      MakeFakeLiteral(shape, &engine, /*limit=*/std::nullopt,
+                      /*is_sorted=*/false, /*no_duplicates=*/false,
+                      /*use_large_range=*/false,
+                      /*max_bits_of_precision=*/std::nullopt,
+                      /*index_alignment=*/std::nullopt,
+                      /*index_known_zeroes=*/std::nullopt,
+                      /*float_generator=*/nullptr, /*interval=*/std::nullopt));
+  EXPECT_EQ(literal.GetDynamicSize(1), 10);
+
+  ASSERT_OK_AND_ASSIGN(Literal no_engine_literal,
+                       MakeFakeLiteral(shape, /*pseudo_random=*/false,
+                                       /*use_large_range=*/false));
+  EXPECT_EQ(no_engine_literal.GetDynamicSize(1), 10);
+
+  // Non-array shapes must pass through untouched.
+  ASSERT_OK_AND_ASSIGN(Literal token_literal,
+                       MakeFakeLiteral(ShapeUtil::MakeTokenShape(),
+                                       /*pseudo_random=*/false,
+                                       /*use_large_range=*/false));
+  EXPECT_TRUE(token_literal.shape().IsToken());
+
+  // Unbounded dynamic dimensions and bounds above INT32_MAX must be rejected.
+  Shape unbounded_shape =
+      ShapeUtil::MakeShape(F32, {0, Shape::kUnboundedSize}, {false, true});
+  EXPECT_EQ(
+      MakeFakeLiteral(unbounded_shape, /*pseudo_random=*/false).status().code(),
+      absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(
+      MakeFakeLiteral(unbounded_shape, /*pseudo_random=*/true).status().code(),
+      absl::StatusCode::kInvalidArgument);
+
+  Shape int32_overflow_bound_shape = ShapeUtil::MakeShape(
+      F32, {0, int64_t{std::numeric_limits<int32_t>::max()} + 1},
+      {false, true});
+  EXPECT_EQ(MakeFakeLiteral(int32_overflow_bound_shape, /*pseudo_random=*/false)
+                .status()
+                .code(),
+            absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(MakeFakeLiteral(int32_overflow_bound_shape, /*pseudo_random=*/true)
+                .status()
+                .code(),
+            absl::StatusCode::kInvalidArgument);
 }
 
 template <typename FloatT>

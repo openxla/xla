@@ -144,18 +144,11 @@ struct OneProvider {
 };
 
 template <typename T>
-struct IsReal {
-  static constexpr bool value = std::numeric_limits<T>::is_specialized;
-};
-
-template <typename T>
-struct IsValidScalarType {
-  static constexpr bool value = IsReal<T>::value || is_complex_v<T>;
-};
+concept IsReal = std::numeric_limits<T>::is_specialized;
 
 template <typename NativeT>
 NativeT GetMaxImpl() {
-  if constexpr (IsReal<NativeT>::value) {
+  if constexpr (IsReal<NativeT>) {
     if constexpr (std::numeric_limits<NativeT>::has_infinity) {
       return std::numeric_limits<NativeT>::infinity();
     }
@@ -166,7 +159,7 @@ NativeT GetMaxImpl() {
 
 template <typename NativeT>
 NativeT GetMaxFiniteImpl() {
-  if constexpr (IsReal<NativeT>::value) {
+  if constexpr (IsReal<NativeT>) {
     return std::numeric_limits<NativeT>::max();
   }
   LOG(FATAL) << "No finite max value for given type.";
@@ -174,7 +167,7 @@ NativeT GetMaxFiniteImpl() {
 
 template <typename NativeT>
 NativeT GetMinImpl() {
-  if constexpr (IsReal<NativeT>::value) {
+  if constexpr (IsReal<NativeT>) {
     if constexpr (std::numeric_limits<NativeT>::has_infinity) {
       return -std::numeric_limits<NativeT>::infinity();
     }
@@ -201,15 +194,15 @@ struct MinProvider {
 };
 
 template <typename NativeT>
-std::enable_if_t<IsReal<NativeT>::value, NativeT> GetMaxElementImpl(
-    const LiteralBase& literal) {
+  requires IsReal<NativeT>
+NativeT GetMaxElementImpl(const LiteralBase& literal) {
   auto view = literal.data<NativeT>();
   return *absl::c_max_element(view);
 }
 
 template <typename NativeT>
-std::enable_if_t<!IsReal<NativeT>::value, NativeT> GetMaxElementImpl(
-    const LiteralBase& literal) {
+  requires(!IsReal<NativeT>)
+NativeT GetMaxElementImpl(const LiteralBase& literal) {
   LOG(FATAL) << "Unsupported type.";
 }
 
@@ -1332,8 +1325,41 @@ absl::StatusOr<Literal> MakeFakeLiteral(
     }
     return LiteralUtil::MakeTupleOwned(std::move(elements));
   }
+  if (shape.IsArray()) {
+    for (int64_t i = 0; i < shape.dimensions().size(); ++i) {
+      if (!shape.is_dynamic_dimension(i)) {
+        continue;
+      }
+      const int64_t bound = shape.dimensions(i);
+      if (bound == Shape::kUnboundedSize) {
+        return absl::InvalidArgumentError(
+            StrCat("Cannot make fake literal for shape ", shape.ToString(),
+                   " with unbounded dynamic dimension ", i));
+      }
+      if (bound > std::numeric_limits<int32_t>::max()) {
+        return absl::InvalidArgumentError(
+            StrCat("Dynamic dimension ", i, " bound ", bound, " in shape ",
+                   shape.ToString(), " exceeds INT32_MAX"));
+      }
+    }
+  }
+  // Literal construction leaves dynamic dimension sizes uninitialized;
+  // default them to their bounds so generated literals are well-formed.
+  auto set_dynamic_sizes_to_bounds = [](Literal& literal) {
+    if (!literal.shape().IsArray()) {
+      return;
+    }
+    const int64_t rank = literal.shape().dimensions().size();
+    for (int64_t i = 0; i < rank; ++i) {
+      if (literal.shape().is_dynamic_dimension(i)) {
+        literal.SetDynamicSize(i, literal.shape().dimensions(i));
+      }
+    }
+  };
   if (engine == nullptr) {
-    return Literal::CreateFromShape(shape);
+    Literal literal = Literal::CreateFromShape(shape);
+    set_dynamic_sizes_to_bounds(literal);
+    return literal;
   }
   // Clear tiles/element size in shape's layout before using it for creating
   // literal. Ensure a default layout is present first before mutating layout
@@ -1346,6 +1372,7 @@ absl::StatusOr<Literal> MakeFakeLiteral(
   new_shape.mutable_layout()->set_tail_padding_alignment_in_elements(1);
   new_shape.mutable_layout()->set_element_size_in_bits(0);
   Literal literal(new_shape);
+  set_dynamic_sizes_to_bounds(literal);
 
   ABSL_RETURN_IF_ERROR(primitive_util::PrimitiveTypeSwitch<absl::Status>(
       [&](auto primitive_type_constant) -> absl::Status {
@@ -1423,15 +1450,19 @@ absl::StatusOr<Literal> MaterializeSparseOperand(
     const SparsityConfig::TensorSparsityConfig& config) {
   int64_t dim = config.dimension();
   int64_t block_size = config.block_size();
+  int64_t stride = config.stride();
   TF_RET_CHECK(config.num_non_zero() == 1)
       << "Only 1:N sparsity is currently supported.";
-  TF_RET_CHECK(config.stride() == 1)
-      << "Strided sparsity is not supported yet.";
   TF_RET_CHECK(dim >= 0 && dim < values.shape().dimensions().size())
       << "Invalid sparsity dimension: " << dim << ", must be in [0, "
       << values.shape().dimensions().size() << ")";
   TF_RET_CHECK(block_size > 0)
       << "block_size must be strictly positive in SparsityConfig.";
+  TF_RET_CHECK(stride > 0)
+      << "stride must be strictly positive in SparsityConfig.";
+  TF_RET_CHECK(values.shape().dimensions(dim) % stride == 0)
+      << "Sparse dimension size " << values.shape().dimensions(dim)
+      << " must be a multiple of stride " << stride;
   TF_RET_CHECK(ShapeUtil::SameDimensions(values.shape(), indices.shape()))
       << "Values shape " << ShapeUtil::HumanString(values.shape())
       << " must have the same dimensions as indices shape "
@@ -1476,7 +1507,10 @@ absl::StatusOr<Literal> MaterializeSparseOperand(
             }
             absl::InlinedVector<int64_t, 8> out_index(sparse_index.begin(),
                                                       sparse_index.end());
-            out_index[dim] = sparse_index[dim] * block_size + position_in_block;
+            const int64_t block = sparse_index[dim] / stride;
+            const int64_t offset_in_block = sparse_index[dim] % stride;
+            out_index[dim] = (block * block_size + position_in_block) * stride +
+                             offset_in_block;
             dense.Set<NativeT>(out_index, val);
           });
           if (!status.ok()) {

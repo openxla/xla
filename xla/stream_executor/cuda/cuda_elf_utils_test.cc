@@ -24,19 +24,28 @@ limitations under the License.
 #include <limits>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/cuda/cuda_fatbin.h"
+#include "xla/tsl/platform/lz4.h"
+#include "xla/tsl/util/maybe_owning_span.h"
+#include "zstd.h"
 
 namespace stream_executor::cuda {
 namespace {
 
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
+using ::testing::ElementsAre;
+using ::testing::HasSubstr;
+using ::testing::IsEmpty;
 
 Elf64_Ehdr MakeElfHeader(uint8_t abi_version, uint32_t flags) {
   Elf64_Ehdr header{};
@@ -344,13 +353,15 @@ TEST(CudaElfUtilsTest, FindCubinForArchSingleAndMultiArch) {
   fatbin.insert(fatbin.end(), cubin_sm70.begin(), cubin_sm70.end());
   fatbin.insert(fatbin.end(), cubin_sm80.begin(), cubin_sm80.end());
 
-  ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> found_sm80,
+  ASSERT_OK_AND_ASSIGN(tsl::MaybeOwningSpan<uint8_t> found_sm80,
                        FindCubinForArch(fatbin, CudaComputeCapability(8, 0)));
+  EXPECT_FALSE(found_sm80.is_owned());
   EXPECT_EQ(found_sm80.size(), 128);
   EXPECT_EQ(found_sm80.data(), fatbin.data() + 128);
 
-  ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> found_sm86,
+  ASSERT_OK_AND_ASSIGN(tsl::MaybeOwningSpan<uint8_t> found_sm86,
                        FindCubinForArch(fatbin, CudaComputeCapability(8, 6)));
+  EXPECT_FALSE(found_sm86.is_owned());
   EXPECT_EQ(found_sm86.size(), 128);
   EXPECT_EQ(found_sm86.data(), fatbin.data() + 128);
 
@@ -374,7 +385,45 @@ struct TestFatbinEntry {
   uint32_t compressed_size = 0;
   size_t header_size = sizeof(FatEntryHeader);
   std::vector<uint8_t> payload;
+  uint64_t decompressed_size = 0;
 };
+
+std::vector<uint8_t> CompressLz4(absl::Span<const uint8_t> input) {
+  absl::StatusOr<std::vector<uint8_t>> compressed =
+      tsl::lz4::CompressBlock(input);
+  CHECK_OK(compressed);
+  return *std::move(compressed);
+}
+
+std::vector<uint8_t> CompressZstd(absl::Span<const uint8_t> input) {
+  std::vector<uint8_t> out(ZSTD_compressBound(input.size()));
+  const size_t compressed_size =
+      ZSTD_compress(out.data(), out.size(), input.data(), input.size(),
+                    /*compressionLevel=*/1);
+  CHECK(!ZSTD_isError(compressed_size)) << ZSTD_getErrorName(compressed_size);
+  out.resize(compressed_size);
+  return out;
+}
+
+std::vector<uint8_t> PadTo8Bytes(std::vector<uint8_t> bytes) {
+  while (bytes.size() % 8 != 0) {
+    bytes.push_back(0);
+  }
+  return bytes;
+}
+
+TestFatbinEntry MakeCompressedEntry(
+    uint32_t arch, uint64_t flags, std::vector<uint8_t> compressed,
+    uint64_t decompressed_size, size_t header_size = sizeof(FatEntryHeader)) {
+  const uint32_t compressed_size = static_cast<uint32_t>(compressed.size());
+  return {/*kind=*/kFatbinKindElf,
+          /*arch=*/arch,
+          /*flags=*/flags | kFatbinFlag64Bit,
+          /*compressed_size=*/compressed_size,
+          /*header_size=*/header_size,
+          /*payload=*/PadTo8Bytes(std::move(compressed)),
+          /*decompressed_size=*/decompressed_size};
+}
 
 std::vector<uint8_t> CreateTestFatbin(
     uint32_t magic, const std::vector<TestFatbinEntry>& entries) {
@@ -405,6 +454,7 @@ std::vector<uint8_t> CreateTestFatbin(
     ehdr.compressed_size = entry.compressed_size;
     ehdr.arch = entry.arch;
     ehdr.flags = entry.flags;
+    ehdr.decompressed_size = entry.decompressed_size;
 
     std::memcpy(fatbin.data() + entry_start, &ehdr, sizeof(FatEntryHeader));
     if (!entry.payload.empty()) {
@@ -429,12 +479,14 @@ TEST(CudaElfUtilsTest, FindCubinForArchFatbinContainerSingleAndMultiArch) {
         /*compressed_size=*/0, /*header_size=*/sizeof(FatEntryHeader),
         /*payload=*/cubin_sm80}});
 
-  ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> found_sm80,
+  ASSERT_OK_AND_ASSIGN(tsl::MaybeOwningSpan<uint8_t> found_sm80,
                        FindCubinForArch(fatbin, CudaComputeCapability(8, 0)));
+  EXPECT_FALSE(found_sm80.is_owned());
   EXPECT_EQ(found_sm80.size(), 128);
 
-  ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> found_sm86,
+  ASSERT_OK_AND_ASSIGN(tsl::MaybeOwningSpan<uint8_t> found_sm86,
                        FindCubinForArch(fatbin, CudaComputeCapability(8, 6)));
+  EXPECT_FALSE(found_sm86.is_owned());
   EXPECT_EQ(found_sm86.size(), 128);
 
   // Incompatible target: error message contains found architectures
@@ -456,27 +508,341 @@ TEST(CudaElfUtilsTest, FindCubinForArchFatbinWithPtxAndElf) {
         /*compressed_size=*/0, /*header_size=*/sizeof(FatEntryHeader),
         /*payload=*/cubin_sm80}});
 
-  ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> found_sm80,
+  ASSERT_OK_AND_ASSIGN(tsl::MaybeOwningSpan<uint8_t> found_sm80,
                        FindCubinForArch(fatbin, CudaComputeCapability(8, 0)));
+  EXPECT_FALSE(found_sm80.is_owned());
   EXPECT_EQ(found_sm80.size(), 128);
 }
 
-TEST(CudaElfUtilsTest, FindCubinForArchFatbinCompressedEntries) {
-  std::vector<uint8_t> compressed_blob(64, 0xaa);
+TEST(CudaElfUtilsTest, FindCubinForArchFatbinCompressedLz4) {
+  std::vector<uint8_t> cubin_sm80 = CreateMinimalCubin(7, 0x50, 128);
+  std::vector<uint8_t> cubin_sm100a =
+      CreateMinimalCubin(8, (0x64 << 8) | 0x8, 136);
 
-  std::vector<uint8_t> fatbin =
-      CreateTestFatbin(kFatbinMagicCompressed,
-                       {{/*kind=*/kFatbinKindElf,
-                         /*arch=*/80,
-                         /*flags=*/kFatbinFlagCompressed | kFatbinFlag64Bit,
-                         /*compressed_size=*/64,
-                         /*header_size=*/sizeof(FatEntryHeader),
-                         /*payload=*/compressed_blob}});
+  // Include a trailing garbage-compressed sm_90 entry to verify lazy
+  // decompression skips non-matching entries.
+  std::vector<uint8_t> garbage(32, 0xaa);
+  std::vector<uint8_t> fatbin = CreateTestFatbin(
+      kFatbinMagicCompressed,
+      {MakeCompressedEntry(/*arch=*/80, kFatbinFlagCompressedLz4,
+                           CompressLz4(cubin_sm80), cubin_sm80.size()),
+       MakeCompressedEntry(/*arch=*/90, kFatbinFlagCompressedLz4, garbage, 128),
+       MakeCompressedEntry(
+           /*arch=*/100, kFatbinFlagCompressedLz4 | kFatbinFlagAccelerated,
+           CompressLz4(cubin_sm100a), cubin_sm100a.size(),
+           /*header_size=*/96)});
 
-  auto found = FindCubinForArch(fatbin, CudaComputeCapability(8, 0));
-  EXPECT_THAT(found, StatusIs(absl::StatusCode::kNotFound,
-                              ::testing::HasSubstr(
-                                  "Found compressed architectures: [sm_80]")));
+  ASSERT_OK_AND_ASSIGN(tsl::MaybeOwningSpan<uint8_t> found_sm80,
+                       FindCubinForArch(fatbin, CudaComputeCapability(8, 0)));
+  EXPECT_TRUE(found_sm80.is_owned());
+  EXPECT_EQ(found_sm80.span(), absl::MakeConstSpan(cubin_sm80));
+
+  ASSERT_OK_AND_ASSIGN(tsl::MaybeOwningSpan<uint8_t> found_sm86,
+                       FindCubinForArch(fatbin, CudaComputeCapability(8, 6)));
+  EXPECT_TRUE(found_sm86.is_owned());
+  EXPECT_EQ(found_sm86.span(), absl::MakeConstSpan(cubin_sm80));
+
+  ASSERT_OK_AND_ASSIGN(
+      tsl::MaybeOwningSpan<uint8_t> found_sm100a,
+      FindCubinForArch(
+          fatbin,
+          CudaComputeCapability(
+              10, 0,
+              CudaComputeCapability::FeatureExtension::kAcceleratedFeatures)));
+  EXPECT_TRUE(found_sm100a.is_owned());
+  EXPECT_EQ(found_sm100a.span(), absl::MakeConstSpan(cubin_sm100a));
+
+  // Unmatched target lists all compressed architectures without decompressing.
+  EXPECT_THAT(
+      FindCubinForArch(fatbin, CudaComputeCapability(7, 0)),
+      StatusIs(absl::StatusCode::kNotFound,
+               HasSubstr("Found architectures: [sm_80, sm_90, sm_100a]")));
+}
+
+TEST(CudaElfUtilsTest, FindCubinForArchFatbinCompressedZstd) {
+  std::vector<uint8_t> cubin_sm80 = CreateMinimalCubin(7, 0x50, 128);
+  // Pad sm_80 with trailing zeros before compressing to verify FindCubinForArch
+  // trims the decompressed buffer to the ELF size.
+  std::vector<uint8_t> padded_cubin_sm80 = cubin_sm80;
+  padded_cubin_sm80.resize(cubin_sm80.size() + 16, 0);
+  std::vector<uint8_t> cubin_sm100f = CreateMinimalCubin(8, 0x64 << 8, 144);
+
+  std::vector<uint8_t> fatbin = CreateTestFatbin(
+      kFatbinMagicCompressed,
+      {MakeCompressedEntry(/*arch=*/80, kFatbinFlagCompressedZstd,
+                           CompressZstd(padded_cubin_sm80),
+                           padded_cubin_sm80.size()),
+       MakeCompressedEntry(
+           /*arch=*/100,
+           kFatbinFlagCompressedZstd | kFatbinFlagFamilyCompatible,
+           CompressZstd(cubin_sm100f), cubin_sm100f.size(),
+           /*header_size=*/96)});
+
+  ASSERT_OK_AND_ASSIGN(tsl::MaybeOwningSpan<uint8_t> found_sm80,
+                       FindCubinForArch(fatbin, CudaComputeCapability(8, 0)));
+  EXPECT_TRUE(found_sm80.is_owned());
+  EXPECT_EQ(found_sm80.span(), absl::MakeConstSpan(cubin_sm80));
+
+  // sm_100f family-compatible CUBIN can run on sm_103.
+  ASSERT_OK_AND_ASSIGN(tsl::MaybeOwningSpan<uint8_t> found_sm103,
+                       FindCubinForArch(fatbin, CudaComputeCapability(10, 3)));
+  EXPECT_TRUE(found_sm103.is_owned());
+  EXPECT_EQ(found_sm103.span(), absl::MakeConstSpan(cubin_sm100f));
+}
+
+TEST(CudaElfUtilsTest, FindCubinForArchFatbinPrefersMoreSpecificFeatureOnTie) {
+  std::vector<uint8_t> cubin_sm100 = CreateMinimalCubin(8, 0x64 << 8, 128);
+  std::vector<uint8_t> cubin_sm100f = CreateMinimalCubin(8, 0x64 << 8, 144);
+
+  TestFatbinEntry entry_sm100 = MakeCompressedEntry(
+      /*arch=*/100, kFatbinFlagCompressedZstd, CompressZstd(cubin_sm100),
+      cubin_sm100.size(), /*header_size=*/96);
+  TestFatbinEntry entry_sm100f = MakeCompressedEntry(
+      /*arch=*/100, kFatbinFlagCompressedZstd | kFatbinFlagFamilyCompatible,
+      CompressZstd(cubin_sm100f), cubin_sm100f.size(), /*header_size=*/96);
+
+  // Regardless of entry order, sm_100f beats sm_100 when targeting sm_103.
+  std::vector<uint8_t> base_first =
+      CreateTestFatbin(kFatbinMagicCompressed, {entry_sm100, entry_sm100f});
+  ASSERT_OK_AND_ASSIGN(
+      tsl::MaybeOwningSpan<uint8_t> found_base_first,
+      FindCubinForArch(base_first, CudaComputeCapability(10, 3)));
+  EXPECT_EQ(found_base_first.span(), absl::MakeConstSpan(cubin_sm100f));
+
+  std::vector<uint8_t> family_first =
+      CreateTestFatbin(kFatbinMagicCompressed, {entry_sm100f, entry_sm100});
+  ASSERT_OK_AND_ASSIGN(
+      tsl::MaybeOwningSpan<uint8_t> found_family_first,
+      FindCubinForArch(family_first, CudaComputeCapability(10, 3)));
+  EXPECT_EQ(found_family_first.span(), absl::MakeConstSpan(cubin_sm100f));
+}
+
+TEST(CudaElfUtilsTest, FindCubinForArchFatbinMixedUncompressedAndCompressed) {
+  std::vector<uint8_t> cubin_sm80 = CreateMinimalCubin(7, 0x50, 128);
+  std::vector<uint8_t> cubin_sm90 = CreateMinimalCubin(7, 0x5a, 128);
+
+  std::vector<uint8_t> fatbin = CreateTestFatbin(
+      kFatbinMagicCompressed,
+      {{/*kind=*/kFatbinKindElf, /*arch=*/80, /*flags=*/kFatbinFlag64Bit,
+        /*compressed_size=*/0, /*header_size=*/sizeof(FatEntryHeader),
+        /*payload=*/cubin_sm80},
+       MakeCompressedEntry(/*arch=*/90, kFatbinFlagCompressedZstd,
+                           CompressZstd(cubin_sm90), cubin_sm90.size())});
+
+  ASSERT_OK_AND_ASSIGN(tsl::MaybeOwningSpan<uint8_t> found_sm80,
+                       FindCubinForArch(fatbin, CudaComputeCapability(8, 0)));
+  EXPECT_FALSE(found_sm80.is_owned());
+  EXPECT_EQ(found_sm80.span(), absl::MakeConstSpan(cubin_sm80));
+
+  ASSERT_OK_AND_ASSIGN(tsl::MaybeOwningSpan<uint8_t> found_sm90,
+                       FindCubinForArch(fatbin, CudaComputeCapability(9, 0)));
+  EXPECT_TRUE(found_sm90.is_owned());
+  EXPECT_EQ(found_sm90.span(), absl::MakeConstSpan(cubin_sm90));
+}
+
+TEST(CudaElfUtilsTest, FindCubinForArchFatbinCompressedZeroHeaderArch) {
+  std::vector<uint8_t> cubin_sm80 = CreateMinimalCubin(7, 0x50, 128);
+
+  std::vector<uint8_t> fatbin = CreateTestFatbin(
+      kFatbinMagicCompressed,
+      {MakeCompressedEntry(/*arch=*/0, kFatbinFlagCompressedZstd,
+                           CompressZstd(cubin_sm80), cubin_sm80.size())});
+
+  ASSERT_OK_AND_ASSIGN(tsl::MaybeOwningSpan<uint8_t> found_sm80,
+                       FindCubinForArch(fatbin, CudaComputeCapability(8, 0)));
+  EXPECT_TRUE(found_sm80.is_owned());
+  EXPECT_EQ(found_sm80.span(), absl::MakeConstSpan(cubin_sm80));
+}
+
+TEST(CudaElfUtilsTest, FindCubinForArchFatbinCompressedZeroHeaderArchSkipsBad) {
+  std::vector<uint8_t> garbage(32, 0xaa);
+  std::vector<uint8_t> cubin_sm80 = CreateMinimalCubin(7, 0x50, 128);
+
+  std::vector<uint8_t> fatbin = CreateTestFatbin(
+      kFatbinMagicCompressed,
+      {MakeCompressedEntry(/*arch=*/0, kFatbinFlagCompressedZstd, garbage, 128),
+       MakeCompressedEntry(/*arch=*/0, kFatbinFlagCompressedZstd,
+                           CompressZstd(cubin_sm80), cubin_sm80.size())});
+
+  ASSERT_OK_AND_ASSIGN(tsl::MaybeOwningSpan<uint8_t> found_sm80,
+                       FindCubinForArch(fatbin, CudaComputeCapability(8, 0)));
+  EXPECT_TRUE(found_sm80.is_owned());
+  EXPECT_EQ(found_sm80.span(), absl::MakeConstSpan(cubin_sm80));
+}
+
+TEST(CudaElfUtilsTest, FindCubinForArchFatbinDecompressionErrors) {
+  std::vector<uint8_t> garbage(64, 0xaa);
+  std::vector<uint8_t> cubin_sm80 = CreateMinimalCubin(7, 0x50, 128);
+
+  // Corrupted LZ4 payload.
+  std::vector<uint8_t> bad_lz4 = CreateTestFatbin(
+      kFatbinMagicCompressed,
+      {MakeCompressedEntry(/*arch=*/80, kFatbinFlagCompressedLz4, garbage,
+                           128)});
+  EXPECT_THAT(FindCubinForArch(bad_lz4, CudaComputeCapability(8, 0)),
+              StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("LZ4")));
+
+  // LZ4 payload whose actual decompressed size disagrees with the header.
+  std::vector<uint8_t> mismatched_lz4 = CreateTestFatbin(
+      kFatbinMagicCompressed,
+      {MakeCompressedEntry(/*arch=*/80, kFatbinFlagCompressedLz4,
+                           CompressLz4(cubin_sm80), cubin_sm80.size() + 16)});
+  EXPECT_THAT(FindCubinForArch(mismatched_lz4, CudaComputeCapability(8, 0)),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("decompressed to 128 bytes")));
+
+  // Corrupted Zstd payload.
+  std::vector<uint8_t> bad_zstd = CreateTestFatbin(
+      kFatbinMagicCompressed,
+      {MakeCompressedEntry(/*arch=*/80, kFatbinFlagCompressedZstd, garbage,
+                           128)});
+  EXPECT_THAT(FindCubinForArch(bad_zstd, CudaComputeCapability(8, 0)),
+              StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("Zstd")));
+
+  // Zstd payload whose actual decompressed size disagrees with the header.
+  std::vector<uint8_t> mismatched_zstd = CreateTestFatbin(
+      kFatbinMagicCompressed,
+      {MakeCompressedEntry(/*arch=*/80, kFatbinFlagCompressedZstd,
+                           CompressZstd(cubin_sm80), cubin_sm80.size() + 16)});
+  EXPECT_THAT(FindCubinForArch(mismatched_zstd, CudaComputeCapability(8, 0)),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("decompressed to 128 bytes")));
+}
+
+TEST(CudaElfUtilsTest, FindCubinForArchFatbinInvalidCompressionHeaders) {
+  std::vector<uint8_t> garbage(64, 0xaa);
+
+  // Conflicting LZ4 + Zstd flags.
+  std::vector<uint8_t> both_flags = CreateTestFatbin(
+      kFatbinMagicCompressed,
+      {MakeCompressedEntry(
+          /*arch=*/80, kFatbinFlagCompressedLz4 | kFatbinFlagCompressedZstd,
+          garbage, 128)});
+  EXPECT_THAT(FindCubinForArch(both_flags, CudaComputeCapability(8, 0)),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("conflicting compression flags")));
+
+  // Unknown compression algorithm (compressed_size != 0 with no known flag).
+  std::vector<uint8_t> unknown_alg = CreateTestFatbin(
+      kFatbinMagicCompressed,
+      {MakeCompressedEntry(/*arch=*/80, /*flags=*/0, garbage, 128)});
+  EXPECT_THAT(FindCubinForArch(unknown_alg, CudaComputeCapability(8, 0)),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("unsupported compression")));
+
+  // compressed_size > payload.size().
+  std::vector<uint8_t> bad_comp_size = CreateTestFatbin(
+      kFatbinMagicCompressed,
+      {{/*kind=*/kFatbinKindElf, /*arch=*/80,
+        /*flags=*/kFatbinFlagCompressedZstd | kFatbinFlag64Bit,
+        /*compressed_size=*/128, /*header_size=*/sizeof(FatEntryHeader),
+        /*payload=*/garbage, /*decompressed_size=*/256}});
+  EXPECT_THAT(FindCubinForArch(bad_comp_size, CudaComputeCapability(8, 0)),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("exceeds payload size")));
+
+  // Implausibly large decompressed_size.
+  std::vector<uint8_t> huge_decomp = CreateTestFatbin(
+      kFatbinMagicCompressed,
+      {MakeCompressedEntry(/*arch=*/80, kFatbinFlagCompressedZstd, garbage,
+                           uint64_t{1} << 40)});
+  EXPECT_THAT(FindCubinForArch(huge_decomp, CudaComputeCapability(8, 0)),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("exceeds maximum supported size")));
+}
+
+TEST(CudaElfUtilsTest, FindCubinForArchFatbinInvalidDecompressedElf) {
+  // Valid Zstd payload that does not decompress to a CUDA ELF.
+  std::vector<uint8_t> not_an_elf(128, 0x42);
+  std::vector<uint8_t> non_elf_fatbin = CreateTestFatbin(
+      kFatbinMagicCompressed,
+      {MakeCompressedEntry(/*arch=*/80, kFatbinFlagCompressedZstd,
+                           CompressZstd(not_an_elf), not_an_elf.size())});
+  EXPECT_THAT(FindCubinForArch(non_elf_fatbin, CudaComputeCapability(8, 0)),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("not a valid CUDA ELF")));
+
+  // Valid Zstd payload whose ELF header claims a size smaller than Elf64_Ehdr.
+  std::vector<uint8_t> undersized_elf(128, 0);
+  Elf64_Ehdr bad_elf_hdr = MakeElfHeader(/*abi_version=*/7, /*flags=*/0x50);
+  bad_elf_hdr.e_shoff = 0;
+  bad_elf_hdr.e_shnum = 1;
+  bad_elf_hdr.e_shentsize = 10;
+  std::memcpy(undersized_elf.data(), &bad_elf_hdr, sizeof(bad_elf_hdr));
+
+  // Verify CudaElfSize and ParseCudaElf reject undersized ELF headers directly
+  // on raw ELF and uncompressed fatbin inputs as well as compressed entries.
+  EXPECT_EQ(CudaElfSize(undersized_elf), std::nullopt);
+  EXPECT_THAT(FindCubinForArch(undersized_elf, CudaComputeCapability(8, 0)),
+              StatusIs(absl::StatusCode::kNotFound));
+  std::vector<uint8_t> uncompressed_undersized_fatbin = CreateTestFatbin(
+      kFatbinMagicUncompressed,
+      {{/*kind=*/kFatbinKindElf, /*arch=*/80, /*flags=*/kFatbinFlag64Bit,
+        /*compressed_size=*/0, /*header_size=*/sizeof(FatEntryHeader),
+        /*payload=*/undersized_elf}});
+  EXPECT_THAT(FindCubinForArch(uncompressed_undersized_fatbin,
+                               CudaComputeCapability(8, 0)),
+              StatusIs(absl::StatusCode::kNotFound));
+
+  std::vector<uint8_t> undersized_elf_fatbin = CreateTestFatbin(
+      kFatbinMagicCompressed,
+      {MakeCompressedEntry(/*arch=*/80, kFatbinFlagCompressedZstd,
+                           CompressZstd(undersized_elf),
+                           undersized_elf.size())});
+  EXPECT_THAT(
+      FindCubinForArch(undersized_elf_fatbin, CudaComputeCapability(8, 0)),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("invalid CUDA ELF header")));
+}
+
+TEST(CudaElfUtilsTest, FatbinConcatEntryBehavior) {
+  std::vector<uint8_t> garbage(64, 0xaa);
+  std::vector<uint8_t> cubin_sm80 = CreateMinimalCubin(7, 0x50, 128);
+
+  // Lone concatenated (--concat) entry returns UnimplementedError everywhere.
+  std::vector<uint8_t> concat_fatbin = CreateTestFatbin(
+      kFatbinMagicCompressed,
+      {{/*kind=*/kFatbinKindConcat, /*arch=*/0,
+        /*flags=*/kFatbinFlagCompressedZstd | kFatbinFlag64Bit,
+        /*compressed_size=*/64, /*header_size=*/sizeof(FatEntryHeader),
+        /*payload=*/garbage, /*decompressed_size=*/256}});
+  EXPECT_THAT(
+      FindCubinForArch(concat_fatbin, CudaComputeCapability(8, 0)),
+      StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("--concat")));
+  EXPECT_THAT(
+      ParseFatbinPtxArchs(concat_fatbin),
+      StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("--concat")));
+  EXPECT_THAT(
+      ParseFatbinCubinArchs(concat_fatbin),
+      StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("--concat")));
+
+  // Mixed container: an exact match stops early and succeeds despite a
+  // preceding concat entry, whereas a compatible non-exact match and full arch
+  // enumeration scan to the end and report UnimplementedError.
+  std::vector<uint8_t> mixed_concat = CreateTestFatbin(
+      kFatbinMagicCompressed,
+      {{/*kind=*/kFatbinKindConcat, /*arch=*/0,
+        /*flags=*/kFatbinFlagCompressedZstd | kFatbinFlag64Bit,
+        /*compressed_size=*/64, /*header_size=*/sizeof(FatEntryHeader),
+        /*payload=*/garbage, /*decompressed_size=*/256},
+       {/*kind=*/kFatbinKindElf, /*arch=*/80, /*flags=*/kFatbinFlag64Bit,
+        /*compressed_size=*/0, /*header_size=*/sizeof(FatEntryHeader),
+        /*payload=*/cubin_sm80}});
+
+  ASSERT_OK_AND_ASSIGN(
+      tsl::MaybeOwningSpan<uint8_t> found_sm80,
+      FindCubinForArch(mixed_concat, CudaComputeCapability(8, 0)));
+  EXPECT_EQ(found_sm80.span(), absl::MakeConstSpan(cubin_sm80));
+
+  EXPECT_THAT(
+      FindCubinForArch(mixed_concat, CudaComputeCapability(8, 6)),
+      StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("--concat")));
+  EXPECT_THAT(
+      ParseFatbinPtxArchs(mixed_concat),
+      StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("--concat")));
+  EXPECT_THAT(
+      ParseFatbinCubinArchs(mixed_concat),
+      StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("--concat")));
 }
 
 TEST(CudaElfUtilsTest, FindCubinForArchFatbinExtendedHeader) {
@@ -491,8 +857,9 @@ TEST(CudaElfUtilsTest, FindCubinForArchFatbinExtendedHeader) {
                                                  /*header_size=*/96,
                                                  /*payload=*/cubin_sm100}});
 
-  ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> found_sm100,
+  ASSERT_OK_AND_ASSIGN(tsl::MaybeOwningSpan<uint8_t> found_sm100,
                        FindCubinForArch(fatbin, CudaComputeCapability(10, 0)));
+  EXPECT_FALSE(found_sm100.is_owned());
   EXPECT_EQ(found_sm100.size(), 128);
 }
 
@@ -513,6 +880,200 @@ TEST(CudaElfUtilsTest, FindCubinForArchMalformedFatbin) {
 
   EXPECT_THAT(FindCubinForArch(fatbin, CudaComputeCapability(8, 0)),
               StatusIs(absl::StatusCode::kNotFound));
+}
+
+TEST(CudaElfUtilsTest, ParseFatbinPtxArchsMixedCompressedAndExtendedHeaders) {
+  std::vector<uint8_t> cubin_sm80 = CreateMinimalCubin(7, 0x50, 128);
+  std::vector<uint8_t> ptx_data = {'.', 'v', 'e', 'r', 's', 'i', 'o', 'n'};
+  std::vector<uint8_t> compressed_ptx(32, 0xbb);
+
+  std::vector<uint8_t> fatbin = CreateTestFatbin(
+      kFatbinMagicCompressed,
+      {{/*kind=*/kFatbinKindElf, /*arch=*/80, /*flags=*/kFatbinFlag64Bit,
+        /*compressed_size=*/0, /*header_size=*/sizeof(FatEntryHeader),
+        /*payload=*/cubin_sm80},
+       {/*kind=*/kFatbinKindPtx, /*arch=*/80, /*flags=*/kFatbinFlag64Bit,
+        /*compressed_size=*/0, /*header_size=*/sizeof(FatEntryHeader),
+        /*payload=*/ptx_data},
+       {/*kind=*/kFatbinKindPtx, /*arch=*/100,
+        /*flags=*/kFatbinFlag64Bit | kFatbinFlagCompressedLz4,
+        /*compressed_size=*/32, /*header_size=*/96,
+        /*payload=*/compressed_ptx},
+       // Duplicate compute_80 entry should be deduplicated.
+       {/*kind=*/kFatbinKindPtx, /*arch=*/80, /*flags=*/kFatbinFlag64Bit,
+        /*compressed_size=*/0, /*header_size=*/sizeof(FatEntryHeader),
+        /*payload=*/ptx_data},
+       {/*kind=*/kFatbinKindPtx, /*arch=*/120, /*flags=*/kFatbinFlag64Bit,
+        /*compressed_size=*/0, /*header_size=*/96,
+        /*payload=*/ptx_data}});
+
+  EXPECT_THAT(ParseFatbinPtxArchs(fatbin),
+              IsOkAndHolds(ElementsAre(CudaComputeCapability(8, 0),
+                                       CudaComputeCapability(10, 0),
+                                       CudaComputeCapability(12, 0))));
+}
+
+TEST(CudaElfUtilsTest, ParseFatbinPtxArchsFeatureExtensions) {
+  std::vector<uint8_t> ptx_data = {'.', 'v', 'e', 'r', 's', 'i', 'o', 'n'};
+
+  std::vector<uint8_t> fatbin = CreateTestFatbin(
+      kFatbinMagicCompressed,
+      {{/*kind=*/kFatbinKindPtx, /*arch=*/100,
+        /*flags=*/kFatbinFlag64Bit | kFatbinFlagAccelerated,
+        /*compressed_size=*/0, /*header_size=*/96,
+        /*payload=*/ptx_data},
+       {/*kind=*/kFatbinKindPtx, /*arch=*/100,
+        /*flags=*/kFatbinFlag64Bit | kFatbinFlagFamilyCompatible,
+        /*compressed_size=*/0, /*header_size=*/96,
+        /*payload=*/ptx_data},
+       {/*kind=*/kFatbinKindPtx, /*arch=*/100, /*flags=*/kFatbinFlag64Bit,
+        /*compressed_size=*/0, /*header_size=*/96,
+        /*payload=*/ptx_data},
+       // Duplicate compute_100a entry should be deduplicated.
+       {/*kind=*/kFatbinKindPtx, /*arch=*/100,
+        /*flags=*/kFatbinFlag64Bit | kFatbinFlagAccelerated,
+        /*compressed_size=*/0, /*header_size=*/96,
+        /*payload=*/ptx_data}});
+
+  EXPECT_THAT(
+      ParseFatbinPtxArchs(fatbin),
+      IsOkAndHolds(ElementsAre(
+          CudaComputeCapability(
+              10, 0,
+              CudaComputeCapability::FeatureExtension::kAcceleratedFeatures),
+          CudaComputeCapability(10, 0,
+                                CudaComputeCapability::FeatureExtension::
+                                    kFamilyCompatibleFeatures),
+          CudaComputeCapability(
+              10, 0, CudaComputeCapability::FeatureExtension::kNone))));
+}
+
+TEST(CudaElfUtilsTest, ParseFatbinPtxArchsElfOnlyAndEmptyFatbin) {
+  std::vector<uint8_t> cubin_sm90 = CreateMinimalCubin(7, 0x5a, 128);
+  std::vector<uint8_t> elf_only = CreateTestFatbin(
+      kFatbinMagicUncompressed,
+      {{/*kind=*/kFatbinKindElf, /*arch=*/90, /*flags=*/kFatbinFlag64Bit,
+        /*compressed_size=*/0, /*header_size=*/sizeof(FatEntryHeader),
+        /*payload=*/cubin_sm90}});
+  EXPECT_THAT(ParseFatbinPtxArchs(elf_only), IsOkAndHolds(IsEmpty()));
+
+  std::vector<uint8_t> empty_fatbin =
+      CreateTestFatbin(kFatbinMagicCompressed, {});
+  EXPECT_THAT(ParseFatbinPtxArchs(empty_fatbin), IsOkAndHolds(IsEmpty()));
+}
+
+TEST(CudaElfUtilsTest, ParseFatbinPtxArchsInvalidInputs) {
+  // Truncated header.
+  std::vector<uint8_t> truncated(sizeof(FatHeader) - 1, 0);
+  EXPECT_THAT(ParseFatbinPtxArchs(truncated),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Raw CUBIN ELF (not a fatbinary container).
+  std::vector<uint8_t> raw_cubin = CreateMinimalCubin(7, 0x50, 128);
+  EXPECT_THAT(ParseFatbinPtxArchs(raw_cubin),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Header size larger than the input buffer.
+  FatHeader oversized_header{};
+  oversized_header.magic = kFatbinMagicCompressed;
+  oversized_header.header_size = sizeof(FatHeader) + 32;
+  std::vector<uint8_t> oversized_buf(sizeof(FatHeader));
+  std::memcpy(oversized_buf.data(), &oversized_header, sizeof(FatHeader));
+  EXPECT_THAT(ParseFatbinPtxArchs(oversized_buf),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(CudaElfUtilsTest, ParseFatbinPtxArchsSkipsZeroArchAndStopsOnMalformed) {
+  std::vector<uint8_t> ptx_data = {'.', 'v', 'e', 'r', 's', 'i', 'o', 'n'};
+  std::vector<uint8_t> fatbin = CreateTestFatbin(
+      kFatbinMagicUncompressed,
+      {{/*kind=*/kFatbinKindPtx, /*arch=*/0, /*flags=*/kFatbinFlag64Bit,
+        /*compressed_size=*/0, /*header_size=*/sizeof(FatEntryHeader),
+        /*payload=*/ptx_data},
+       {/*kind=*/kFatbinKindPtx, /*arch=*/90, /*flags=*/kFatbinFlag64Bit,
+        /*compressed_size=*/0, /*header_size=*/sizeof(FatEntryHeader),
+        /*payload=*/ptx_data}});
+
+  // Append a malformed entry whose header_size is smaller than FatEntryHeader.
+  FatEntryHeader bad_ehdr{};
+  bad_ehdr.kind = kFatbinKindPtx;
+  bad_ehdr.arch = 100;
+  bad_ehdr.header_size = 10;
+  size_t old_size = fatbin.size();
+  fatbin.resize(old_size + sizeof(bad_ehdr));
+  std::memcpy(fatbin.data() + old_size, &bad_ehdr, sizeof(bad_ehdr));
+
+  // Update fat_size to cover the malformed trailing entry.
+  FatHeader fhdr{};
+  std::memcpy(&fhdr, fatbin.data(), sizeof(FatHeader));
+  fhdr.fat_size += sizeof(bad_ehdr);
+  std::memcpy(fatbin.data(), &fhdr, sizeof(FatHeader));
+
+  EXPECT_THAT(ParseFatbinPtxArchs(fatbin),
+              IsOkAndHolds(ElementsAre(CudaComputeCapability(9, 0))));
+}
+
+TEST(CudaElfUtilsTest, ParseFatbinCubinArchsMixedCompressedAndFeatureExts) {
+  std::vector<uint8_t> cubin_sm70 = CreateMinimalCubin(7, 0x46, 128);
+  std::vector<uint8_t> cubin_sm80 = CreateMinimalCubin(7, 0x50, 128);
+  std::vector<uint8_t> compressed_blob(64, 0xaa);
+  std::vector<uint8_t> ptx_data = {'.', 'v', 'e', 'r', 's', 'i', 'o', 'n'};
+
+  std::vector<uint8_t> fatbin = CreateTestFatbin(
+      kFatbinMagicCompressed,
+      {{/*kind=*/kFatbinKindElf, /*arch=*/70,
+        /*flags=*/kFatbinFlag64Bit | kFatbinFlagCompressedLz4,
+        /*compressed_size=*/64, /*header_size=*/sizeof(FatEntryHeader),
+        /*payload=*/compressed_blob},
+       {/*kind=*/kFatbinKindElfAlt, /*arch=*/80, /*flags=*/kFatbinFlag64Bit,
+        /*compressed_size=*/0, /*header_size=*/sizeof(FatEntryHeader),
+        /*payload=*/cubin_sm80},
+       // Duplicate sm_70 entry should be deduplicated.
+       {/*kind=*/kFatbinKindElf, /*arch=*/70, /*flags=*/kFatbinFlag64Bit,
+        /*compressed_size=*/0, /*header_size=*/sizeof(FatEntryHeader),
+        /*payload=*/cubin_sm70},
+       {/*kind=*/kFatbinKindPtx, /*arch=*/90, /*flags=*/kFatbinFlag64Bit,
+        /*compressed_size=*/0, /*header_size=*/sizeof(FatEntryHeader),
+        /*payload=*/ptx_data},
+       {/*kind=*/kFatbinKindElf, /*arch=*/100,
+        /*flags=*/kFatbinFlag64Bit | kFatbinFlagCompressedLz4 |
+            kFatbinFlagAccelerated,
+        /*compressed_size=*/64, /*header_size=*/96,
+        /*payload=*/compressed_blob},
+       {/*kind=*/kFatbinKindElf, /*arch=*/100,
+        /*flags=*/kFatbinFlag64Bit | kFatbinFlagCompressedLz4 |
+            kFatbinFlagFamilyCompatible,
+        /*compressed_size=*/64, /*header_size=*/96,
+        /*payload=*/compressed_blob}});
+
+  EXPECT_THAT(
+      ParseFatbinCubinArchs(fatbin),
+      IsOkAndHolds(ElementsAre(
+          CudaComputeCapability(7, 0), CudaComputeCapability(8, 0),
+          CudaComputeCapability(
+              10, 0,
+              CudaComputeCapability::FeatureExtension::kAcceleratedFeatures),
+          CudaComputeCapability(10, 0,
+                                CudaComputeCapability::FeatureExtension::
+                                    kFamilyCompatibleFeatures))));
+}
+
+TEST(CudaElfUtilsTest, ParseFatbinCubinArchsPtxOnlyEmptyAndInvalid) {
+  std::vector<uint8_t> ptx_data = {'.', 'v', 'e', 'r', 's', 'i', 'o', 'n'};
+  std::vector<uint8_t> ptx_only = CreateTestFatbin(
+      kFatbinMagicUncompressed,
+      {{/*kind=*/kFatbinKindPtx, /*arch=*/90, /*flags=*/kFatbinFlag64Bit,
+        /*compressed_size=*/0, /*header_size=*/sizeof(FatEntryHeader),
+        /*payload=*/ptx_data}});
+  EXPECT_THAT(ParseFatbinCubinArchs(ptx_only), IsOkAndHolds(IsEmpty()));
+
+  std::vector<uint8_t> empty_fatbin =
+      CreateTestFatbin(kFatbinMagicCompressed, {});
+  EXPECT_THAT(ParseFatbinCubinArchs(empty_fatbin), IsOkAndHolds(IsEmpty()));
+
+  std::vector<uint8_t> raw_cubin = CreateMinimalCubin(7, 0x50, 128);
+  EXPECT_THAT(ParseFatbinCubinArchs(raw_cubin),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 TEST(CudaElfUtilsTest, ParseNvInfoAttributes) {
@@ -586,8 +1147,10 @@ TEST(CudaElfUtilsTest, ParseNvInfoRegCountMultipleEntries) {
   EXPECT_EQ(ParseNvInfoRegCount(info, 30), std::nullopt);
 }
 
-TEST(CudaElfUtilsTest, ParseFuncAttributesFromCubin) {
-  const std::string kernel_name = "_Z8MyKernelv";
+// Builds a synthetic CUBIN ELF for `kernel_name` whose section header table
+// offset satisfies `e_shoff % 8 == section_table_offset_mod8`.
+std::vector<uint8_t> BuildSyntheticCubinForAttributesTest(
+    const std::string& kernel_name, size_t section_table_offset_mod8 = 0) {
   const std::string text_sec = ".text." + kernel_name;
   const std::string shared_sec = ".nv.shared." + kernel_name;
   const std::string const_sec = ".nv.constant1." + kernel_name;
@@ -678,8 +1241,12 @@ TEST(CudaElfUtilsTest, ParseFuncAttributesFromCubin) {
   sections[6].sh_offset = off_gen_info_data;
   sections[6].sh_size = generic_info.size();
 
+  while (cubin.size() % 8 != section_table_offset_mod8 % 8) {
+    cubin.push_back(0);
+  }
   uint64_t shoff =
-      append_data(sections.data(), sections.size() * sizeof(Elf64_Shdr));
+      append_data(sections.data(), sections.size() * sizeof(Elf64_Shdr),
+                  /*align=*/1);
 
   Elf64_Ehdr header = MakeElfHeader(7, 0x5a);
   header.e_shoff = shoff;
@@ -687,8 +1254,33 @@ TEST(CudaElfUtilsTest, ParseFuncAttributesFromCubin) {
   header.e_shentsize = sizeof(Elf64_Shdr);
   header.e_shstrndx = 1;
   std::memcpy(cubin.data(), &header, sizeof(header));
+  return cubin;
+}
+
+TEST(CudaElfUtilsTest, ParseFuncAttributesFromCubin) {
+  const std::string kernel_name = "_Z8MyKernelv";
+  std::vector<uint8_t> cubin =
+      BuildSyntheticCubinForAttributesTest(kernel_name);
 
   CudaComputeCapability cc(9, 0);
+  ASSERT_OK_AND_ASSIGN(CudaKernelFuncAttributes attrs,
+                       ParseFuncAttributesFromCubin(cubin, kernel_name, cc));
+
+  EXPECT_EQ(attrs.compute_capability, cc);
+  EXPECT_EQ(attrs.num_regs, 48);
+  EXPECT_EQ(attrs.num_barriers, 3);
+  EXPECT_EQ(attrs.static_shared_size_bytes, 2048);
+  EXPECT_EQ(attrs.const_size_bytes, 512);
+  EXPECT_EQ(attrs.max_threads_per_block, 512);
+}
+
+TEST(CudaElfUtilsTest, ParseFuncAttributesFromCubinUnalignedSectionTable) {
+  const std::string kernel_name = "_Z8MyKernelv";
+  // CUDA 13.5 ptxas can place e_shoff at offset % 8 == 2 (e.g. on sm_107).
+  std::vector<uint8_t> cubin = BuildSyntheticCubinForAttributesTest(
+      kernel_name, /*section_table_offset_mod8=*/2);
+
+  CudaComputeCapability cc(10, 7);
   ASSERT_OK_AND_ASSIGN(CudaKernelFuncAttributes attrs,
                        ParseFuncAttributesFromCubin(cubin, kernel_name, cc));
 

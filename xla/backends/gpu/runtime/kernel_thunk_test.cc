@@ -33,6 +33,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/string_view.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/command.h"
 #include "xla/backends/gpu/runtime/command_buffer_cmd_emitter.h"
@@ -45,8 +46,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/thunk_test_utils.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/runtime/buffer_use.h"
-#include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/launch_dimensions.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/platform_util.h"
 #include "xla/service/service_executable_run_options.h"
 #include "xla/service/shaped_slice.h"
@@ -214,7 +214,6 @@ TEST(KernelThunkTest, ToProto) {
             thread_counts_per_block { coordinates { x: 256 y: 255 z: 254 } }
             cluster_dims { coordinates { x: 8 y: 7 z: 6 } }
           }
-          cluster_dim { coordinates { x: 8 y: 7 z: 6 } }
           shmem_bytes: 1024
           use_pdl: true
           tma_metadata {

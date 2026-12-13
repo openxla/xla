@@ -53,9 +53,9 @@ namespace xla {
 class HloSharding {
  public:
   HloSharding(const HloSharding& other);
-  HloSharding(HloSharding&& other) = default;
+  HloSharding(HloSharding&& other) noexcept = default;
   HloSharding& operator=(const HloSharding& other);
-  HloSharding& operator=(HloSharding&& other) = default;
+  HloSharding& operator=(HloSharding&& other) noexcept = default;
 
   // The name of the HLO instruction frontend attribute which stores that
   // instruction's sharding (e.g., Shardy).
@@ -599,8 +599,6 @@ class HloSharding {
     return *this == V3ToV2Sharding(*other.named_sharding_);
   }
 
-  bool operator!=(const HloSharding& other) const { return !(*this == other); }
-
   template <typename H>
   friend H AbslHashValue(H h, const HloSharding& sharding) {
     if (sharding.tuple_) {
@@ -827,10 +825,7 @@ class HloSharding {
           shard_as(shard_as),
           shard_like(shard_like) {}
 
-    bool operator==(const ShardGroup& rhs) const {
-      return shard_group_id == rhs.shard_group_id && shard_as == rhs.shard_as &&
-             shard_like == rhs.shard_like;
-    }
+    bool operator==(const ShardGroup& rhs) const = default;
 
     std::string ToString() const {
       std::ostringstream result;
@@ -984,7 +979,11 @@ class HloSharding {
         manual_(false),
         unknown_(false),
         unreduced_(false),
-        replicate_on_last_tile_dim_(false) {}
+        replicate_on_last_tile_dim_(false) {
+    DCHECK(absl::c_none_of(tuple_elements_, [](const HloSharding& sharding) {
+      return sharding.IsTuple();
+    }));
+  }
 
   // Test-only constructor for sharding format code coverage. Copies the
   // original sharding with provided tile assignment.
@@ -1102,11 +1101,11 @@ class HloSharding {
   // format.
   //
   // Note that for tuple NamedShardings, we reuse HloSharding's tuple_elements_
-  // field. If named sharding format is enabled each element in tuple_elements_
-  // will be an HloSharding, which itself can be a tuple or should only have
-  // named_sharding_ populated. This approach is taken to maintain backward
-  // compatibility with the existing `tuple_elements()` method, which provides a
-  // modifiable reference to a `std::vector<HloSharding>`.
+  // field. If named sharding format is enabled, each element in tuple_elements_
+  // must be a non-tuple (leaf) HloSharding with only named_sharding_ populated.
+  // This approach is taken to maintain backward compatibility with the existing
+  // `tuple_elements()` method, which provides a modifiable reference to a
+  // `std::vector<HloSharding>`.
   //
   // Note that instead of reusing HloSharding's fields like metadata, we have
   // separate fields in NamedSharding to treat it as a standalone message which

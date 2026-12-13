@@ -46,6 +46,7 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/tsl/platform/statusor.h"
+#include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
@@ -620,6 +621,64 @@ m {
   EXPECT_FALSE(Normalize(module.get(), S4));
 }
 
+TEST_P(FloatNormalizationExcessPrecisionTest,
+       SubByteIntWraparoundPreservesNarrowingConvert) {
+  for (absl::string_view op_line :
+       {"res = s4[16] multiply(p0, p0)", "res = s4[16] abs(p0)",
+        "res = s4[16] iota(), iota_dimension=0"}) {
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> s4_mod,
+        ParseAndReturnVerifiedModule(absl::Substitute(
+            "HloModule m\nENTRY main {\np0 = s4[16] parameter(0)\n$0\n"
+            "ROOT c = s8[16] convert(res)\n}\n",
+            op_line)));
+    EXPECT_TRUE(Normalize(s4_mod.get(), S4, S8));
+    EXPECT_THAT(s4_mod->entry_computation()->root_instruction(),
+                GmockMatch(m::Convert(m::Convert(m::Op().WithShape(S8, {16}))
+                                          .WithShape(S4, {16}))
+                               .WithShape(S8, {16})));
+  }
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> u4_mod,
+      ParseAndReturnVerifiedModule(
+          "HloModule m\nENTRY main {\np0 = u4[4] parameter(0)\n"
+          "inv = u4[4] not(p0)\nROOT out = (u8[4], u4[4]) tuple(u8[4]"
+          " convert(inv), inv)\n}\n"));
+  EXPECT_TRUE(Normalize(u4_mod.get(), U4, U8));
+  EXPECT_THAT(
+      u4_mod->entry_computation()->root_instruction(),
+      GmockMatch(m::Tuple(
+          m::Convert(m::Convert(m::Not().WithShape(U8, {4})).WithShape(U4, {4}))
+              .WithShape(U8, {4}),
+          m::Convert(m::Not().WithShape(U8, {4})).WithShape(U4, {4}))));
+}
+
+TEST_P(FloatNormalizationExcessPrecisionTest,
+       SubByteIntDataMovementElidesNarrowingConvert) {
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      ParseAndReturnVerifiedModule(
+          "HloModule m\nENTRY main {\nx = s8[4,8] parameter(0)\n"
+          "w = s4[4,8] parameter(1)\nwt = s4[8,4] transpose(w),"
+          " dimensions={1,0}\nwt_s8 = s8[8,4] convert(wt)\n"
+          "ROOT d = s8[4,4] dot(x, wt_s8), lhs_contracting_dims={1},"
+          " rhs_contracting_dims={0}\n}\n"));
+  EXPECT_TRUE(Normalize(module.get(), S4, S8));
+  auto expected_rhs =
+      m::Transpose(m::Convert(m::Parameter(1)).WithShape(S8, {4, 8}))
+          .WithShape(S8, {8, 4});
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  if (GetParam()) {
+    EXPECT_THAT(root, GmockMatch(m::Dot(m::Parameter(0), expected_rhs)));
+  } else {
+    EXPECT_THAT(root,
+                GmockMatch(m::Dot(
+                    m::Parameter(0),
+                    m::Convert(m::Convert(expected_rhs).WithShape(S4, {8, 4}))
+                        .WithShape(S8, {8, 4}))));
+  }
+}
+
 TEST_P(FloatNormalizationF8Test, ResolveIfUnsupportedF8) {
   PrimitiveType f8_type = GetParam();
   constexpr absl::string_view kHlo = R"(
@@ -991,6 +1050,34 @@ TEST_P(FloatNormalizationExcessPrecisionTest,
                                 .WithShape(F8E4M3FN, {2, 4}))));
 }
 
+TEST_P(FloatNormalizationExcessPrecisionTest,
+       F8MultiplyFollowedByF32ConvertSkipsNarrowingConvert) {
+  constexpr absl::string_view kHlo = R"(
+    HloModule f8_to_f32_excess_precision
+
+    ENTRY main {
+      p0 = f8e4m3fn[2,4] parameter(0)
+      mul = f8e4m3fn[2,4] multiply(p0, p0)
+      ROOT out = f32[2,4] convert(mul)
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+
+  EXPECT_TRUE(Normalize(module.get(), F8E4M3FN, F16));
+  const bool allow_excess_precision = GetParam();
+  if (allow_excess_precision) {
+    EXPECT_THAT(module->entry_computation()->root_instruction(),
+                GmockMatch(m::Convert(m::Multiply().WithShape(F16, {2, 4}))
+                               .WithShape(F32, {2, 4})));
+  } else {
+    EXPECT_THAT(
+        module->entry_computation()->root_instruction(),
+        GmockMatch(m::Convert(m::Convert(m::Multiply().WithShape(F16, {2, 4}))
+                                  .WithShape(F8E4M3FN, {2, 4}))
+                       .WithShape(F32, {2, 4})));
+  }
+}
+
 TEST_F(FloatNormalizationTest, S4PopulationCountNotNormalized) {
   constexpr absl::string_view kHlo = R"(
     HloModule s4_popcnt
@@ -1009,6 +1096,63 @@ TEST_F(FloatNormalizationTest, S4PopulationCountNotNormalized) {
   EXPECT_EQ(
       module->entry_computation()->root_instruction()->shape().element_type(),
       S4);
+}
+
+TEST_F(FloatNormalizationTest, ConvertCalledComputationsDeterministicOrder) {
+  constexpr absl::string_view kHlo = R"(
+    HloModule select_and_scatter_normalization
+
+    ge_select {
+      lhs = bf16[] parameter(0)
+      rhs = bf16[] parameter(1)
+      diff = bf16[] subtract(lhs, rhs)
+      diff_f32 = f32[] convert(diff)
+      zero = f32[] constant(0)
+      ROOT cmp = pred[] compare(diff_f32, zero), direction=GE
+    }
+
+    add_scatter {
+      lhs = bf16[] parameter(0)
+      rhs = bf16[] parameter(1)
+      ROOT add = bf16[] add(lhs, rhs)
+    }
+
+    ENTRY main {
+      operand = bf16[4] parameter(0)
+      source = bf16[2] parameter(1)
+      init = bf16[] parameter(2)
+      ROOT sas = bf16[4] select-and-scatter(operand, source, init),
+          window={size=2 stride=2}, select=ge_select, scatter=add_scatter
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  EXPECT_TRUE(Normalize(module.get(), BF16, F32));
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_EQ(root->opcode(), HloOpcode::kConvert);
+  const HloInstruction* sas = root->operand(0);
+  ASSERT_EQ(sas->opcode(), HloOpcode::kSelectAndScatter);
+
+  const HloComputation* select_comp = sas->select();
+  const HloComputation* scatter_comp = sas->scatter();
+  EXPECT_EQ(select_comp->name(), "ge_select.clone");
+  EXPECT_EQ(scatter_comp->name(), "add_scatter.clone");
+
+  // Converts are inserted into ge_select.clone before add_scatter.clone in
+  // called_computations() order, producing deterministic uniquified names.
+  ASSERT_EQ(select_comp->parameter_instruction(0)->user_count(), 1);
+  ASSERT_EQ(select_comp->parameter_instruction(1)->user_count(), 1);
+  EXPECT_EQ(select_comp->parameter_instruction(0)->users()[0]->name(),
+            "convert.4");
+  EXPECT_EQ(select_comp->parameter_instruction(1)->users()[0]->name(),
+            "convert.5");
+  EXPECT_EQ(scatter_comp->root_instruction()->name(), "convert.6");
+  ASSERT_EQ(scatter_comp->parameter_instruction(0)->user_count(), 1);
+  ASSERT_EQ(scatter_comp->parameter_instruction(1)->user_count(), 1);
+  EXPECT_EQ(scatter_comp->parameter_instruction(0)->users()[0]->name(),
+            "convert.7");
+  EXPECT_EQ(scatter_comp->parameter_instruction(1)->users()[0]->name(),
+            "convert.8");
 }
 
 }  // namespace

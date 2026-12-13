@@ -19,8 +19,6 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <cstdint>
-#include <type_traits>
-#include <utility>
 #include <vector>
 
 #include "absl/status/status.h"
@@ -41,37 +39,28 @@ namespace {
 
 static const XLA_FFI_Api* Api() { return GetXlaFfiApi(); }
 
-template <typename T, typename = void>
-struct CanRegister : std::false_type {};
-
 template <typename T>
-struct CanRegister<T, std::void_t<decltype(std::declval<T>().Register(
-                          "k", nullptr, 0, SourceFormat::kPtx, false,
-                          RequiredFeatures::None()))>> : std::true_type {};
-
-template <typename T, typename = void>
-struct CanRegisterWithCache : std::false_type {};
-
-template <typename T>
-struct CanRegisterWithCache<T, std::void_t<decltype(std::declval<T>().Register(
-                                   "k", nullptr, 0, SourceFormat::kPtx, false,
-                                   RequiredFeatures::Multimem(), nullptr))>>
-    : std::true_type {};
-
-template <typename T, typename = void>
-struct CanLaunch : std::false_type {};
-
-template <typename T>
-struct CanLaunch<T, std::void_t<decltype(std::declval<T>().Launch(
-                        nullptr, XLA_FFI_LaunchDims{}, 0))>> : std::true_type {
+concept CanRegister = requires(T t) {
+  t.Register("k", nullptr, 0, SourceFormat::kPtx, false,
+             RequiredFeatures::None());
 };
 
-static_assert(CanRegister<PrepareKernelRegistry>::value);
-static_assert(CanRegister<InitializeKernelRegistry>::value);
-static_assert(!CanRegister<ExecuteKernelRegistry>::value);
-static_assert(CanRegisterWithCache<PrepareKernelRegistry>::value);
-static_assert(CanRegisterWithCache<InitializeKernelRegistry>::value);
-static_assert(!CanRegisterWithCache<ExecuteKernelRegistry>::value);
+template <typename T>
+concept CanRegisterWithCache = requires(T t) {
+  t.Register("k", nullptr, 0, SourceFormat::kPtx, false,
+             RequiredFeatures::Multimem(), nullptr);
+};
+
+template <typename T>
+concept CanLaunch =
+    requires(T t) { t.Launch(nullptr, XLA_FFI_LaunchDims{}, 0); };
+
+static_assert(CanRegister<PrepareKernelRegistry>);
+static_assert(CanRegister<InitializeKernelRegistry>);
+static_assert(!CanRegister<ExecuteKernelRegistry>);
+static_assert(CanRegisterWithCache<PrepareKernelRegistry>);
+static_assert(CanRegisterWithCache<InitializeKernelRegistry>);
+static_assert(!CanRegisterWithCache<ExecuteKernelRegistry>);
 static_assert(RequiredFeatures::None().Empty());
 static_assert(!RequiredFeatures::Multimem().Empty());
 static_assert((RequiredFeatures::None() | RequiredFeatures::Multimem()).bits ==
@@ -82,9 +71,9 @@ static_assert([]() constexpr {
   return f.bits == XLA_FFI_KERNEL_FEATURE_MULTIMEM;
 }());
 
-static_assert(!CanLaunch<PrepareKernelRegistry>::value);
-static_assert(!CanLaunch<InitializeKernelRegistry>::value);
-static_assert(CanLaunch<ExecuteKernelRegistry>::value);
+static_assert(!CanLaunch<PrepareKernelRegistry>);
+static_assert(!CanLaunch<InitializeKernelRegistry>);
+static_assert(CanLaunch<ExecuteKernelRegistry>);
 
 static_assert(internal::IsStageCompatibleCtx<PrepareKernelRegistry,
                                              ExecutionStage::kPrepare>::value);
@@ -113,7 +102,7 @@ TEST(KernelRegistryFfiTest, KernelRegistry) {
     int32_t device_ordinal = 1;
     bool registered = false;
     bool launched = false;
-    const XLA_FFI_Kernel* last_cached_kernel = nullptr;
+    const XLA_FFI_Kernel* last_existing_kernel = nullptr;
     XLA_FFI_KernelFeatures last_required_features = 0;
   };
 
@@ -132,7 +121,7 @@ TEST(KernelRegistryFfiTest, KernelRegistry) {
     EXPECT_EQ(args->kernel_spec->format, XLA_FFI_SourceFormat_CUBIN);
     EXPECT_EQ(args->uses_pdl, 0);
     state->registered = true;
-    state->last_cached_kernel = args->cached_kernel;
+    state->last_existing_kernel = args->existing_kernel;
     state->last_required_features = args->required_features;
     EXPECT_NE(args->result, nullptr);
     if (args->result == nullptr) {
@@ -141,7 +130,7 @@ TEST(KernelRegistryFfiTest, KernelRegistry) {
     EXPECT_EQ(args->result->struct_size,
               XLA_FFI_KernelRegistry_Register_Result_STRUCT_SIZE);
     args->result->kernel = kExpectedKernel;
-    args->result->already_cached = args->cached_kernel != nullptr ? 1 : 0;
+    args->result->already_loaded = args->existing_kernel != nullptr ? 1 : 0;
     return nullptr;
   };
 
@@ -157,7 +146,6 @@ TEST(KernelRegistryFfiTest, KernelRegistry) {
     EXPECT_EQ(args->launch_params->launch_dims.grid.x, 2);
     EXPECT_EQ(args->launch_params->launch_dims.block.x, 64);
     EXPECT_EQ(args->launch_params->shared_mem_bytes, 256u);
-    EXPECT_FALSE(args->launch_params->uses_pdl);
     EXPECT_EQ(args->launch_params->args->num_args, 1);
     state->launched = true;
     return nullptr;
@@ -180,8 +168,8 @@ TEST(KernelRegistryFfiTest, KernelRegistry) {
                                  SourceFormat::kCubin,
                                  /*uses_pdl=*/false, RequiredFeatures::None()));
     EXPECT_EQ(first.kernel, kExpectedKernel);
-    EXPECT_FALSE(first.already_cached);
-    EXPECT_EQ(state.last_cached_kernel, nullptr);
+    EXPECT_FALSE(first.already_loaded);
+    EXPECT_EQ(state.last_existing_kernel, nullptr);
     EXPECT_EQ(state.last_required_features, 0u);
     registered_kernel = first.kernel;
     ABSL_ASSIGN_OR_RETURN(RegisterResult cached,
@@ -191,8 +179,8 @@ TEST(KernelRegistryFfiTest, KernelRegistry) {
                                                    RequiredFeatures::Multimem(),
                                                    registered_kernel));
     EXPECT_EQ(cached.kernel, kExpectedKernel);
-    EXPECT_TRUE(cached.already_cached);
-    EXPECT_EQ(state.last_cached_kernel, kExpectedKernel);
+    EXPECT_TRUE(cached.already_loaded);
+    EXPECT_EQ(state.last_existing_kernel, kExpectedKernel);
     EXPECT_EQ(state.last_required_features, XLA_FFI_KERNEL_FEATURE_MULTIMEM);
     return absl::OkStatus();
   };
@@ -210,7 +198,7 @@ TEST(KernelRegistryFfiTest, KernelRegistry) {
                                  SourceFormat::kCubin,
                                  /*uses_pdl=*/false, RequiredFeatures::None()));
     EXPECT_EQ(result.kernel, kExpectedKernel);
-    EXPECT_FALSE(result.already_cached);
+    EXPECT_FALSE(result.already_loaded);
     return absl::OkStatus();
   };
 

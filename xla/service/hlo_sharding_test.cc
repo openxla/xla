@@ -16,6 +16,7 @@ limitations under the License.
 #include <gmock/gmock.h>
 
 #include <cstdint>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <tuple>
@@ -220,6 +221,59 @@ TEST_F(HloShardingTest, NamedShardingTupleProtoRoundTrip) {
   HloSharding sharding = HloSharding::FromProto(proto).value();
 
   EXPECT_THAT(sharding.ToProto(), EqualsProto(proto));
+}
+
+TEST_F(HloShardingTest, FromProtoFailsWithInvalidNamedSharding) {
+  // Axis index out of bounds.
+  auto proto = ParseTextProtoOrDie<OpSharding>(R"pb(
+    named_sharding {
+      mesh { axes { name: "a" size: 4 } }
+      dim_shardings { axes { mesh_axis_index: 1 } }
+    }
+  )pb");
+  EXPECT_THAT(HloSharding::FromProto(proto),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Axis index must be less than number of "
+                                 "axes")));
+
+  // Same error for a named sharding inside a tuple.
+  OpSharding tuple_proto;
+  tuple_proto.set_type(OpSharding::TUPLE);
+  *tuple_proto.add_tuple_shardings() = proto;
+  EXPECT_THAT(HloSharding::FromProto(tuple_proto),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Axis index must be less than number of "
+                                 "axes")));
+
+  // The device array would need 8 TB if it were allocated before checking the
+  // number of device ids.
+  proto = ParseTextProtoOrDie<OpSharding>(R"pb(
+    named_sharding {
+      mesh {
+        axes { name: "a" size: 1000000000000 }
+        device_ids: [ 0 ]
+      }
+    }
+  )pb");
+  EXPECT_THAT(HloSharding::FromProto(proto),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Number of device ids must match")));
+
+  // pre_size * size wraps to 0 in int64_t.
+  proto = ParseTextProtoOrDie<OpSharding>(R"pb(
+    named_sharding {
+      mesh { axes { name: "a" size: 8 } }
+      dim_shardings {
+        axes {
+          mesh_axis_index: 0
+          sub_axis_info { pre_size: 4611686018427387904 size: 4 }
+        }
+      }
+    }
+  )pb");
+  EXPECT_THAT(HloSharding::FromProto(proto),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("sub-axis pre_size * size overflows")));
 }
 
 TEST_F(HloShardingTest, FromProtoFailsWithNegativeOrOverflowingDimensions) {
@@ -759,7 +813,7 @@ TEST_F(HloShardingTest, DeviceAssignmentTiledSharding) {
 }
 TEST_F(HloShardingTest, DeviceAssignmentNamedSharding) {
   TileAssignment ta({2, 4}, {4, 2}, {1, 0});
-  Mesh mesh(ta, {"a", "b"});
+  ASSERT_OK_AND_ASSIGN(Mesh mesh, Mesh::TryCreate(ta, {"a", "b"}));
   HloSharding hlo_sharding_from_named(
       test_utils::FromAxisNames(mesh, {{"a"}, {"b"}}));
 
@@ -1288,13 +1342,17 @@ TEST(V3ToV2Sharding, SimpleIotaTile) {
 }
 
 TEST(V3ToV2Sharding, MeshWithIotaReshapeTranspose) {
-  Mesh mesh(TileAssignment({2, 4}, {4, 2}, {1, 0}), {"a", "b"});
+  ASSERT_OK_AND_ASSIGN(
+      Mesh mesh,
+      Mesh::TryCreate(TileAssignment({2, 4}, {4, 2}, {1, 0}), {"a", "b"}));
   NamedSharding ns = test_utils::FromAxisNames(mesh, {{"b"}, {"a"}});
   EXPECT_EQ(HloSharding::V3ToV2Sharding(ns), HloSharding::IotaTile({4, 2}));
 }
 
 TEST(V3ToV2Sharding, ResultantMeshWithIotaReshapeTranspose) {
-  Mesh mesh(TileAssignment({2, 4}, {4, 2}, {1, 0}), {"a", "b"});
+  ASSERT_OK_AND_ASSIGN(
+      Mesh mesh,
+      Mesh::TryCreate(TileAssignment({2, 4}, {4, 2}, {1, 0}), {"a", "b"}));
   NamedSharding ns = test_utils::FromAxisNames(mesh, {{"a"}, {"b"}});
   EXPECT_EQ(HloSharding::V3ToV2Sharding(ns),
             HloSharding::IotaTile({2, 4}, {4, 2}, {1, 0}));
@@ -2036,6 +2094,76 @@ TEST_F(HloShardingTest, FromProtoIotaWithinMaterializationBudget) {
                                {OpSharding::REPLICATED, OpSharding::MANUAL}),
       IsOkAndHolds(HloSharding::Subgroup(
           Array<int64_t>({2, 3}, {5, 4, 3, 2, 1, 0}), {OpSharding::MANUAL})));
+}
+
+TEST_F(HloShardingTest, FromProtoRejectsNestedTupleShardings) {
+  EXPECT_THAT(HloSharding::FromProto(ParseTextProtoOrDie<OpSharding>(R"pb(
+                type: TUPLE
+                tuple_shardings {
+                  type: TUPLE
+                  tuple_shardings { type: REPLICATED }
+                }
+              )pb")),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Nested tuple shardings")));
+
+  EXPECT_THAT(HloSharding::FromProto(ParseTextProtoOrDie<OpSharding>(R"pb(
+                type: TUPLE
+                tuple_shardings { type: TUPLE }
+              )pb")),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Nested tuple shardings")));
+
+  // Build a deeply nested in-memory OpSharding chain and tear it down
+  // iteratively so ~OpSharding() cannot stack-overflow under sanitizers.
+  auto deep_proto = std::make_unique<OpSharding>();
+  OpSharding* cur = deep_proto.get();
+  for (int i = 0; i < 10000; ++i) {
+    cur->set_type(OpSharding::TUPLE);
+    cur = cur->add_tuple_shardings();
+  }
+  cur->set_type(OpSharding::REPLICATED);
+
+  EXPECT_THAT(HloSharding::FromProto(*deep_proto),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Nested tuple shardings")));
+
+  while (deep_proto != nullptr) {
+    std::unique_ptr<OpSharding> next;
+    if (!deep_proto->tuple_shardings().empty()) {
+      next.reset(deep_proto->mutable_tuple_shardings()->ReleaseLast());
+    }
+    deep_proto = std::move(next);
+  }
+
+  // A flat tuple containing a NamedSharding leaf and a MAXIMAL leaf succeeds
+  // and round-trips cleanly.
+  OpSharding named_leaf_proto =
+      HloSharding(NamedSharding::Replicate()).ToProto();
+  ASSERT_TRUE(named_leaf_proto.has_named_sharding());
+  OpSharding flat_v3_tuple;
+  flat_v3_tuple.set_type(OpSharding::TUPLE);
+  *flat_v3_tuple.add_tuple_shardings() = named_leaf_proto;
+  *flat_v3_tuple.add_tuple_shardings() = HloSharding::SingleDevice(0).ToProto();
+
+  ASSERT_OK_AND_ASSIGN(HloSharding flat_v3_sharding,
+                       HloSharding::FromProto(flat_v3_tuple));
+  EXPECT_TRUE(flat_v3_sharding.IsTuple());
+  ASSERT_EQ(flat_v3_sharding.tuple_elements().size(), 2);
+  EXPECT_TRUE(flat_v3_sharding.tuple_elements()[0].UseNamedShardingLeaf());
+  EXPECT_EQ(flat_v3_sharding.tuple_elements()[1], HloSharding::SingleDevice(0));
+  EXPECT_THAT(flat_v3_sharding.ToProto(), EqualsProto(flat_v3_tuple));
+}
+
+TEST_F(HloShardingTest, ValidateRejectsNestedTupleElement) {
+  HloSharding sharding = HloSharding::FlatTuple({HloSharding::Replicate()});
+  sharding.tuple_elements()[0] =
+      HloSharding::FlatTuple({HloSharding::Replicate()});
+  Shape tuple_shape =
+      ShapeUtil::MakeTupleShape({ShapeUtil::MakeShape(F32, {4})});
+  EXPECT_THAT(sharding.Validate(tuple_shape),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Nested tuple sharding")));
 }
 
 }  // namespace

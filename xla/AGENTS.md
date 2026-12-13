@@ -25,6 +25,42 @@ suggesting, or modifying code within the OpenXLA codebase (everything under
     independent unit tests) and `xla_test` from `//xla/tests:build_defs.bzl`
     (tests that run on configured hardware backends).
 
+## Change Size, Scope, and Readability
+
+Keep every change small, single-intent, and easy for a human reviewer to read
+(see Google's
+[Small CLs guide](https://google.github.io/eng-practices/review/developer/small-cls.html)
+and `docs/contributing.md`):
+
+*   **Small, self-contained changes**: Scope each change to one minimal logical
+    unit across a focused set of files. Judge size by cohesion: ~100–300
+    non-test lines is a rough ballpark, not a target (smaller is always fine,
+    and cohesive changes can be larger; when in doubt, err smaller). Decompose
+    larger features, passes, or migrations into a series of small changes that
+    each build, pass tests, and revert cleanly on their own. Include related
+    unit tests in the same change as the logic they verify, and include a real
+    caller or unit test for any new API (do not land unused scaffolding).
+*   **Single intent**: Address one thing per change. Separate
+    behavior-preserving refactorings, renames, file moves, and mechanical
+    cleanups from behavioral changes, bug fixes, or optimizations, and separate
+    flag-guarded implementation from enabling a flag by default. Touch only what
+    the task requires: leave untouched sibling functions and files alone rather
+    than bundling drive-by cleanups, formatting churn, or unrelated fixes. When
+    a task spans multiple concerns or grows large, propose splitting it before
+    writing a monolithic change (unless the user explicitly asks to keep edits
+    together).
+*   **Human-readable code and descriptions**: Optimize for human reviewability,
+    not just passing tests. Prefer straightforward code that matches surrounding
+    conventions over speculative abstractions, extra plumbing, or defensive
+    checks for impossible states. Keep comments and change descriptions concise
+    and focused on *why* (invariants, motivation, trade-offs), omitting
+    narration that merely restates the code or diff. Code comments must stand on
+    their own at the file's level of abstraction: explain why the code is there,
+    not how you arrived at it. Do not rely on context a future reader won't
+    have—such as the original change description, the prior code, or the task or
+    conversation that produced it—and avoid task-specific details that may go
+    stale as the rest of the codebase evolves.
+
 ## Coding Guidelines for AI Assistance
 
 1.  **Error Handling (`absl::Status`, `absl::StatusOr`)**:
@@ -147,6 +183,24 @@ suggesting, or modifying code within the OpenXLA codebase (everything under
             (`<ranges>`).
         *   Prefer `absl::bit_cast` (`absl/base/casts.h`) over `std::bit_cast`
             for portability across older `libstdc++` sysroots (e.g., GCC 10).
+    *   **Preferred C++20 idioms**:
+        *   Use `= default` for memberwise `operator==` and omit redundant
+            `operator!=` overloads (C++20 synthesizes `!=` from `==`).
+        *   Use defaulted `operator<=>` (`<compare>`) when all members compare
+            lexicographically in declaration order. In headers reachable from
+            CUDA (`.cu.cc`) translation units, prefer a member
+            `auto operator<=>(const T&) const = default;` (or explicitly default
+            `operator==` alongside a `friend operator<=>`) to avoid an
+            NVCC <=13.2 `cudafe++` bug (`nvbug3908399`) where a defaulted
+            `friend operator<=>` emits an undefined `friend operator==`.
+        *   Prefer `std::erase` / `std::erase_if` (from the container's own
+            header, not `<algorithm>`) over the erase-remove idiom,
+            `.contains(key)` over `.find(key) != .end()` on associative
+            containers when the value is not also looked up, and `requires`
+            clauses over `std::enable_if` SFINAE.
+    *   **C++17 compatibility boundaries**: Keep `xla/tsl/` (shared with
+        TensorFlow mobile builds) and external-facing ABI headers under
+        `xla/ffi/api/` compatible with C++17.
     *   **Braces and early returns**: Always enclose `if`, `for`, and `while`
         bodies in `{}` braces, even for single-line statements (preventing macro
         expansion bugs with `ABSL_RETURN_IF_ERROR`), and prefer early returns or

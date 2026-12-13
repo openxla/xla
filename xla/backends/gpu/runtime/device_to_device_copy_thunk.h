@@ -29,7 +29,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/runtime/buffer_use.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/shaped_slice.h"
 #include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/device_address.h"
@@ -82,11 +82,6 @@ class DeviceToDeviceCopyThunk : public Command {
     }
     return std::tie(lhs.source_buffer_, lhs.destination_buffer_) ==
            std::tie(rhs.source_buffer_, rhs.destination_buffer_);
-  }
-
-  friend bool operator!=(const DeviceToDeviceCopyThunk& lhs,
-                         const DeviceToDeviceCopyThunk& rhs) {
-    return !(lhs == rhs);
   }
 
  private:

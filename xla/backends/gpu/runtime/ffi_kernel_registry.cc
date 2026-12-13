@@ -35,6 +35,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/runtime/per_device_state.h"
 #include "xla/ffi/api/api.h"
 #include "xla/ffi/api/c_api.h"
@@ -57,7 +58,7 @@ struct XLA_FFI_Kernel {
     std::atomic<stream_executor::Kernel*> published{nullptr};
   };
 
-  XLA_FFI_Kernel(const xla::gpu::FfiKernelRegistry* absl_nonnull owner,
+  XLA_FFI_Kernel(const xla::gpu::FfiKernelRegistry* absl_nullable owner,
                  std::string name, std::string binary,
                  XLA_FFI_SourceFormat format, bool use_pdl, int num_devices)
       : owner(owner),
@@ -67,6 +68,8 @@ struct XLA_FFI_Kernel {
         use_pdl(use_pdl),
         per_device_kernel(num_devices) {}
 
+  // Null for non-owning handles created by `WrapDeviceKernelForFfi`, where
+  // `binary`, `format`, and `use_pdl` are unused placeholders.
   const xla::gpu::FfiKernelRegistry* owner;
   std::string name;
   // Declared before `per_device_kernel` so kernels unload before bytes free.
@@ -176,13 +179,13 @@ absl::Status LaunchKernelImpl(XLA_FFI_KernelRegistry_Launch_Args* args) {
   ABSL_ASSIGN_OR_RETURN(
       stream_executor::Kernel * se_kernel,
       FindDeviceKernel(args->kernel, stream->parent()->device_ordinal()));
-  ABSL_ASSIGN_OR_RETURN(FfiLaunchDims dims,
+  ABSL_ASSIGN_OR_RETURN(LaunchDimensions dims,
                         ConvertFfiLaunchDims(params->launch_dims));
   ABSL_ASSIGN_OR_RETURN(
       std::unique_ptr<stream_executor::KernelArgsPackedArray> packed_args,
       PackKernelArgs(params->args, params->shared_mem_bytes));
-  return se_kernel->Launch(dims.threads, dims.blocks, dims.cluster, stream,
-                           *packed_args);
+  return se_kernel->Launch(dims.thread_counts_per_block(), dims.block_counts(),
+                           dims.cluster_dims(), stream, *packed_args);
 }
 
 }  // namespace
@@ -235,7 +238,7 @@ PackKernelArgs(const XLA_FFI_KernelArgs* absl_nullable args,
   return packed_args;
 }
 
-absl::StatusOr<FfiLaunchDims> ConvertFfiLaunchDims(
+absl::StatusOr<LaunchDimensions> ConvertFfiLaunchDims(
     const XLA_FFI_LaunchDims& launch_dims) {
   auto positive = [](const XLA_FFI_Dim3& d) {
     return d.x > 0 && d.y > 0 && d.z > 0;
@@ -257,9 +260,9 @@ absl::StatusOr<FfiLaunchDims> ConvertFfiLaunchDims(
   if (!no_cluster) {
     cluster_dim = stream_executor::ClusterDim(cluster.x, cluster.y, cluster.z);
   }
-  return FfiLaunchDims{stream_executor::ThreadDim(block.x, block.y, block.z),
-                       stream_executor::BlockDim(grid.x, grid.y, grid.z),
-                       cluster_dim};
+  return LaunchDimensions(stream_executor::BlockDim(grid.x, grid.y, grid.z),
+                          stream_executor::ThreadDim(block.x, block.y, block.z),
+                          cluster_dim);
 }
 
 absl::StatusOr<stream_executor::Kernel*> FindDeviceKernel(
@@ -275,6 +278,28 @@ absl::StatusOr<stream_executor::Kernel*> FindDeviceKernel(
   return absl::NotFoundError(
       absl::StrFormat("Kernel '%s' is not registered on device %d",
                       kernel->name, device_ordinal));
+}
+
+ScopedFfiKernel::ScopedFfiKernel() = default;
+ScopedFfiKernel::~ScopedFfiKernel() = default;
+ScopedFfiKernel::ScopedFfiKernel(ScopedFfiKernel&&) noexcept = default;
+ScopedFfiKernel& ScopedFfiKernel::operator=(ScopedFfiKernel&&) noexcept =
+    default;
+ScopedFfiKernel::ScopedFfiKernel(std::unique_ptr<XLA_FFI_Kernel> kernel)
+    : kernel_(std::move(kernel)) {}
+
+absl::StatusOr<ScopedFfiKernel> WrapDeviceKernelForFfi(
+    stream_executor::Kernel* absl_nullable kernel, int device_ordinal) {
+  if (kernel == nullptr) {
+    return absl::InvalidArgumentError("Kernel cannot be null");
+  }
+  auto handle = std::make_unique<XLA_FFI_Kernel>(
+      /*owner=*/nullptr, std::string(kernel->name()), /*binary=*/"",
+      XLA_FFI_SourceFormat_CUBIN, kernel->use_pdl(), /*num_devices=*/0);
+  ABSL_ASSIGN_OR_RETURN(XLA_FFI_Kernel::DeviceKernel * slot,
+                        handle->per_device_kernel.GetOrCreate(device_ordinal));
+  slot->published.store(kernel, std::memory_order_release);
+  return ScopedFfiKernel(std::move(handle));
 }
 
 FfiKernelRegistry::FfiKernelRegistry(int num_devices)
@@ -362,7 +387,7 @@ absl::StatusOr<FfiKernelRegistry::RegisterResult> FfiKernelRegistry::Register(
         loaded = true;
         return absl::OkStatus();
       }));
-  return RegisterResult{kernel, /*already_cached=*/!loaded};
+  return RegisterResult{kernel, /*already_loaded=*/!loaded};
 }
 
 absl::Status KernelRegistrationExtension::RegisterImpl(
@@ -374,7 +399,7 @@ absl::Status KernelRegistrationExtension::RegisterImpl(
       args->result, XLA_FFI_KernelRegistry_Register_Result_STRUCT_SIZE,
       "XLA_FFI_KernelRegistry_Register_Result"));
   args->result->kernel = nullptr;
-  args->result->already_cached = 0;
+  args->result->already_loaded = 0;
   // NOLINTNEXTLINE(*-reinterpret-cast): `state` points to `State`.
   const auto* state = reinterpret_cast<const State*>(args->state);
   if (state == nullptr || state->registry == nullptr ||
@@ -390,7 +415,7 @@ absl::Status KernelRegistrationExtension::RegisterImpl(
   }
   const absl::string_view name(spec->name.ptr, spec->name.len);
   const bool use_pdl = state->pdl_enabled && (args->uses_pdl != 0);
-  if (const XLA_FFI_Kernel* cached = args->cached_kernel;
+  if (const XLA_FFI_Kernel* cached = args->existing_kernel;
       cached != nullptr &&
       state->registry->Contains(state->executor->device_ordinal(), cached) &&
       cached->name == name && cached->binary.size() == spec->size &&
@@ -398,7 +423,7 @@ absl::Status KernelRegistrationExtension::RegisterImpl(
     ABSL_RETURN_IF_ERROR(
         ValidateRequiredFeatures(state->executor, args->required_features));
     args->result->kernel = cached;
-    args->result->already_cached = 1;
+    args->result->already_loaded = 1;
     return absl::OkStatus();
   }
   ABSL_ASSIGN_OR_RETURN(FfiKernelRegistry::RegisterResult result,
@@ -406,7 +431,7 @@ absl::Status KernelRegistrationExtension::RegisterImpl(
                             state->executor, name, spec->data, spec->size,
                             spec->format, use_pdl, args->required_features));
   args->result->kernel = result.kernel;
-  args->result->already_cached = static_cast<int32_t>(result.already_cached);
+  args->result->already_loaded = static_cast<int32_t>(result.already_loaded);
   return absl::OkStatus();
 }
 

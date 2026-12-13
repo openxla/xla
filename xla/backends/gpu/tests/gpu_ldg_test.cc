@@ -24,6 +24,7 @@ limitations under the License.
 
 #include "absl/status/statusor.h"
 #include "absl/strings/substitute.h"
+#include "xla/backends/core/autotuner/backends.pb.h"
 #include "xla/backends/gpu/tests/gpu_pjrt_codegen_test.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -88,6 +89,12 @@ TEST_F(GpuLdgTest, LdgForNonParamRead) {
   std::unique_ptr<HloComputation> computation = builder.Build();
 
   auto hlo_module = CreateNewVerifiedModule();
+  // Force the native emitter to verify LLVM ld.global.nc emission.
+  DebugOptions& debug_options =
+      hlo_module->mutable_config().mutable_debug_options();
+  debug_options.clear_xla_config_assigner_backends();
+  debug_options.add_xla_config_assigner_backends(
+      autotuner::Backend::NATIVE_EMITTER);
   hlo_module->AddEntryComputation(std::move(computation));
 
   CompileAndOptionallyVerifyPtx(std::move(hlo_module), R"(
@@ -115,6 +122,14 @@ TEST_F(GpuLdgTest, LdgForNonParamRead) {
 //
 TEST_F(GpuLdgTest, NoLdgWhenSharingBuffer) {
   auto hlo_module = CreateNewVerifiedModule();
+  DebugOptions& debug_options =
+      hlo_module->mutable_config().mutable_debug_options();
+  // TODO(b/480040242): Decide whether to keep disabling multi-phase fusion
+  // here, update this test, or remove it (see comment above).
+  debug_options.set_xla_gpu_experimental_multi_phase_fusion(false);
+  // Allow ROOT add to reuse reduce's temp buffer in place.
+  debug_options.set_xla_gpu_experimental_temp_buffer_mode(
+      DebugOptions::TEMPS_MAY_SHARE_OUTPUTS);
   HloComputation::Builder builder(TestName());
 
   HloComputation* reduce_computation;

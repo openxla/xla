@@ -30,13 +30,13 @@ limitations under the License.
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/log/vlog_is_on.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "xla/tsl/platform/errors.h"
 // The source_location.h is not available in open source.
 #if defined(PLATFORM_GOOGLE)
-#include "absl/types/source_location.h"
 #endif  // PLATFORM_GOOGLE
 #include "absl/status/status_macros.h"
 #include "absl/types/span.h"
@@ -300,7 +300,7 @@ bool InstructionFusion::CanFuseOnAllPaths(
     if (!reachability.IsReachable(producer, consumer_operand)) {
       continue;
     }
-    if (do_not_fuse.count(consumer_operand) > 0 || !ShouldFuse(consumer, i)) {
+    if (do_not_fuse.contains(consumer_operand) || !ShouldFuse(consumer, i)) {
       result = false;
       break;
     }
@@ -486,7 +486,7 @@ class ReversePostOrderFusionQueue : public FusionQueue {
       // the other instruction will get a new get-tuple-element as its
       // operand, which is not in the queue.
       // TODO(tjoerg): Look into fusing past these multi-output fuse points.
-      if (!ContainsKey(post_order_index_, instruction->mutable_operand(i))) {
+      if (!post_order_index_.contains(instruction->mutable_operand(i))) {
         continue;
       }
       sorted_operand_numbers.push_back(i);
@@ -566,10 +566,10 @@ bool MultiOutputFusionCreatesCycle(HloInstruction* producer,
   while (!worklist.empty()) {
     const HloInstruction* user = worklist.back();
     worklist.pop_back();
-    if (operands.count(user->unique_id()) != 0) {
+    if (operands.contains(user->unique_id())) {
       return true;
     }
-    if (visits.count(user->unique_id()) == 0) {
+    if (!visits.contains(user->unique_id())) {
       visits.insert(user->unique_id());
       worklist.insert(worklist.end(), user->users().begin(),
                       user->users().end());
@@ -679,7 +679,7 @@ absl::StatusOr<bool> InstructionFusion::RunImpl(
         // unless this creates a cycle.
         FusionDecision use_regular_fusion(
             !FusionWouldDuplicate(*operand, *instruction) ||
-                do_not_duplicate.count(operand) == 0,
+                !do_not_duplicate.contains(operand),
             "operand can not be duplicated");
         if (use_regular_fusion) {
           use_regular_fusion =
@@ -1031,6 +1031,30 @@ bool SharesArrayBuffer(const HloInstruction* op,
         }
         return operand;
       };
+      // Fusion passes may clone a shared bitcast into each consumer, so peel
+      // fused bitcasts to find the buffer outside the fusion.
+      auto get_real_operand_peeling_fused_bitcasts =
+          [&](const HloInstruction* op, const HloInstruction* operand) {
+            if (op->opcode() == HloOpcode::kFusion) {
+              const HloInstruction* stripped = StripBitcasts(operand);
+              if (stripped->opcode() == HloOpcode::kParameter) {
+                return op->operand(stripped->parameter_number());
+              }
+            }
+            return get_real_operand(op, operand);
+          };
+      // The slice and the DUS must index the same buffer through the same
+      // shape, or equal indices address different elements.
+      auto slice_and_dus_operands_match = [&](const HloInstruction* slice,
+                                              const HloInstruction* dus) {
+        const HloInstruction* slice_operand = slice->operand(0);
+        const HloInstruction* dus_operand = dus->operand(0);
+        return slice_operand->shape() == dus_operand->shape() &&
+               get_real_operand_peeling_fused_bitcasts(producer,
+                                                       slice_operand) ==
+                   get_real_operand_peeling_fused_bitcasts(consumer,
+                                                           dus_operand);
+      };
 
       auto get_constant_operand =
           [](const HloInstruction* operand) -> std::optional<int64_t> {
@@ -1107,12 +1131,14 @@ bool SharesArrayBuffer(const HloInstruction* op,
       auto dus = dus_ops[0];
       auto producer_nonelementwise = producer_nonelementwise_ops[0];
       if (producer_nonelementwise->opcode() == HloOpcode::kSlice) {
-        if (producer_nonelementwise->shape() != dus->operand(1)->shape() ||
-            get_real_operand(producer, producer_nonelementwise->operand(0)) !=
-                get_real_operand(consumer, dus->operand(0))) {
+        if (producer_nonelementwise->shape() != dus->operand(1)->shape()) {
           return FusionDecision::Forbid(
               "Slice op has a different shape than the update shape of the "
               "dus op, bailing.");
+        }
+        if (!slice_and_dus_operands_match(producer_nonelementwise, dus)) {
+          return FusionDecision::Forbid(
+              "Slice and DUS operands or shapes do not match, bailing.");
         }
         for (int i = 0; i < dus->shape().dimensions().size(); ++i) {
           const HloInstruction* dus_operand =
@@ -1134,12 +1160,15 @@ bool SharesArrayBuffer(const HloInstruction* op,
         continue;
       }
       if (producer_nonelementwise->opcode() == HloOpcode::kDynamicSlice) {
-        if (producer_nonelementwise->shape() != dus->operand(1)->shape() ||
-            get_real_operand(producer, producer_nonelementwise->operand(0)) !=
-                get_real_operand(consumer, dus->operand(0))) {
+        if (producer_nonelementwise->shape() != dus->operand(1)->shape()) {
           return FusionDecision::Forbid(
               "Dynamic slice op has a different shape than the update shape "
               "of the dus op, bailing.");
+        }
+        if (!slice_and_dus_operands_match(producer_nonelementwise, dus)) {
+          return FusionDecision::Forbid(
+              "Dynamic slice and DUS operands or shapes do not match, "
+              "bailing.");
         }
         for (int i = 0; i < dus->shape().dimensions().size(); ++i) {
           const HloInstruction* ds_operand = get_real_operand(

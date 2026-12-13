@@ -38,29 +38,29 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "mlir/IR/MLIRContext.h"
 #include "tsl/platform/path.h"
-#include "xla/backends/autotuner/backends.pb.h"
-#include "xla/backends/autotuner/codegen_backend.h"
-#include "xla/backends/autotuner/config_assigner.h"
-#include "xla/backends/autotuner/in_memory_store.h"
-#include "xla/backends/autotuner/profiler.h"
-#include "xla/backends/gpu/autotuner/autotuner_cache.h"
-#include "xla/backends/gpu/autotuner/block_level_emitter.h"
-#include "xla/backends/gpu/autotuner/cublaslt.h"
-#include "xla/backends/gpu/autotuner/cudnn.h"
-#include "xla/backends/gpu/autotuner/native_emitter.h"
-#include "xla/backends/gpu/autotuner/triton.h"
+#include "xla/backends/core/autotuner/backends.pb.h"
+#include "xla/backends/core/autotuner/codegen_backend.h"
+#include "xla/backends/core/autotuner/config_assigner.h"
+#include "xla/backends/core/autotuner/in_memory_store.h"
+#include "xla/backends/core/autotuner/profiler.h"
+#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
+#include "xla/backends/gpu/core/autotuner/autotuner_cache.h"
+#include "xla/backends/gpu/core/autotuner/block_level_emitter.h"
+#include "xla/backends/gpu/core/autotuner/cublaslt.h"
+#include "xla/backends/gpu/core/autotuner/cudnn.h"
+#include "xla/backends/gpu/core/autotuner/native_emitter.h"
+#include "xla/backends/gpu/core/autotuner/triton.h"
+#include "xla/backends/gpu/gpu_compiler.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
+#include "xla/backends/gpu/nvptx_compiler.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/gpu_compiler.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/mlir_context_pool.h"
-#include "xla/service/gpu/nvptx_compiler.h"
 #include "xla/service/platform_util.h"
 #include "xla/shape.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
@@ -986,6 +986,86 @@ ENTRY main {
   debug_options.clear_xla_config_assigner_backends();
   debug_options.add_xla_config_assigner_backends(
       autotuner::Backend::NATIVE_EMITTER);
+  EXPECT_FALSE(GetShouldAssignConfigToInstructionFn(
+      debug_options,
+      GetEnabledBackendTypes(debug_options, gpu_version))(fusion));
+}
+
+TEST_F(AutotunerFlagsTest, RaggedDotFusionIsOnlyAutotunedWithTritonEnabled) {
+  // Ragged-dot XTile fusions are claimed by the Triton backend only, so when
+  // it is disabled they must keep the default block-level config GemmRewriter
+  // gave them rather than be sent to an autotuner that no backend supports.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+ragged_dot_computation {
+  p0 = bf16[128,32]{1,0} parameter(0)
+  p1 = bf16[4,32,16]{2,1,0} parameter(1)
+  p2 = s32[4]{0} parameter(2)
+  ROOT rd = bf16[128,16]{1,0} ragged-dot(p0, p1, p2),
+    lhs_contracting_dims={1}, rhs_contracting_dims={1},
+    lhs_ragged_dims={0}, rhs_group_dims={0}
+}
+
+ENTRY main {
+  p0 = bf16[128,32]{1,0} parameter(0)
+  p1 = bf16[4,32,16]{2,1,0} parameter(1)
+  p2 = s32[4]{0} parameter(2)
+  ROOT fusion = bf16[128,16]{1,0} fusion(p0, p1, p2), kind=kCustom,
+    calls=ragged_dot_computation,
+    backend_config={"fusion_backend_config":{"kind":"__triton",
+      "block_level_fusion_config":{"output_tiles":[{"sizes":["32","16"]}],
+      "num_warps":"4","num_ctas":1,"num_stages":1}}}
+}
+)"));
+  const HloInstruction& fusion =
+      *module->entry_computation()->root_instruction();
+  const se::GpuComputeCapability gpu_version =
+      stream_executor_->GetDeviceDescription().gpu_compute_capability();
+  DebugOptions debug_options = GetDebugOptionsForTest();
+
+  EXPECT_TRUE(GetShouldAssignConfigToInstructionFn(
+      debug_options,
+      GetEnabledBackendTypes(debug_options, gpu_version))(fusion));
+
+  // Deterministic ops drop the Triton backend.
+  debug_options.set_xla_gpu_deterministic_ops(true);
+  EXPECT_FALSE(GetShouldAssignConfigToInstructionFn(
+      debug_options,
+      GetEnabledBackendTypes(debug_options, gpu_version))(fusion));
+
+  // So does leaving Triton out of the explicit backend list.
+  debug_options.set_xla_gpu_deterministic_ops(false);
+  debug_options.clear_xla_config_assigner_backends();
+  debug_options.add_xla_config_assigner_backends(
+      autotuner::Backend::BLOCK_LEVEL_EMITTER);
+  EXPECT_FALSE(GetShouldAssignConfigToInstructionFn(
+      debug_options,
+      GetEnabledBackendTypes(debug_options, gpu_version))(fusion));
+}
+
+TEST_F(AutotunerFlagsTest, ConstantFusionWithoutOperandsIsNotAutotuned) {
+  // priority_fusion creates broadcast-of-constant fusions, e.g. for group-size
+  // tensors, that no backend can tune and that need no profiling.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+constant_computation {
+  c = s32[] constant(4)
+  ROOT b = s32[8]{0} broadcast(c), dimensions={}
+}
+
+ENTRY main {
+  ROOT fusion = s32[8]{0} fusion(), kind=kLoop, calls=constant_computation
+}
+)"));
+  const HloInstruction& fusion =
+      *module->entry_computation()->root_instruction();
+  const se::GpuComputeCapability gpu_version =
+      stream_executor_->GetDeviceDescription().gpu_compute_capability();
+  DebugOptions debug_options = GetDebugOptionsForTest();
   EXPECT_FALSE(GetShouldAssignConfigToInstructionFn(
       debug_options,
       GetEnabledBackendTypes(debug_options, gpu_version))(fusion));
