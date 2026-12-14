@@ -209,11 +209,6 @@ class HloEvaluatorTypedVisitor : public ConstDfsHloVisitorWithDefault {
   }
 
   absl::Status HandleAbs(const HloInstruction* abs) override {
-    // abs of a C32/BC32 operand is dispatched here by its F16/BF16 result type.
-    if (abs->operand(0)->shape().element_type() == C32 ||
-        abs->operand(0)->shape().element_type() == BC32) {
-      return Unimplemented("Abs evaluation is not supported for C32/BC32.");
-    }
     // If the operand is of C64 type, the return type of abs will be F32.
     // However, ElementwiseT would still be the return type, F32, and thus
     // specifying the ElementwiseT explicitly as C64 is needed below.

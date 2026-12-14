@@ -2643,9 +2643,17 @@ absl::StatusOr<Shape> InferWgradConvolveShape(
 /* static */ absl::StatusOr<Shape> ShapeInference::InferFftShape(
     const Shape& in, const FftType fft_type,
     const absl::Span<const int64_t> fft_length) {
+  ABSL_RETURN_IF_ERROR(ExpectArray(in, "fft"));
   const int64_t fft_rank = fft_length.size();
   if (fft_rank < 1 || fft_rank > 3) {
     return InvalidArgument("FFT only supports ranks 1-3; got %d.", fft_rank);
+  }
+  for (int64_t i = 0; i < fft_rank; ++i) {
+    if (fft_length[i] < 0) {
+      return InvalidArgument(
+          "FFT length must be non-negative, but dimension %d has length %d.", i,
+          fft_length[i]);
+    }
   }
 #define RET_CHECK_RANK(x)                            \
   if (x.dimensions_size() < fft_rank) {              \
@@ -2665,9 +2673,12 @@ absl::StatusOr<Shape> InferWgradConvolveShape(
       RET_CHECK_RANK(in);
       return in;
     case RFFT: {
-      if (in.element_type() != F32 && in.element_type() != F64) {
-        return InvalidArgument("RFFT requires F32 or F64 input type, found %s.",
-                               PrimitiveType_Name(in.element_type()));
+      PrimitiveType complex_type =
+          primitive_util::ComplexType(in.element_type());
+      if (complex_type == PRIMITIVE_TYPE_INVALID) {
+        return InvalidArgument(
+            "RFFT requires F32, F64, F16 or BF16 input type, found %s.",
+            PrimitiveType_Name(in.element_type()));
       }
       RET_CHECK_RANK(in);
       for (int i = 0; i < fft_rank; i++) {
@@ -2683,8 +2694,7 @@ absl::StatusOr<Shape> InferWgradConvolveShape(
               fft_length[i]);
         }
       }
-      Shape result = ShapeUtil::ChangeElementType(
-          in, in.element_type() == F32 ? C64 : C128);
+      Shape result = ShapeUtil::ChangeElementType(in, complex_type);
       // Preserve the size of zero-sized dimensions.
       if (fft_length[fft_rank - 1] != 0) {
         const int dim = static_cast<int>(result.dimensions().size()) - 1;
