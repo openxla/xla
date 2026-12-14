@@ -464,12 +464,12 @@ FusionDecision CpuInstructionFusion::ShouldFuse(HloInstruction* consumer,
       return false;
     }
 
-    // Unfusing only pays off if every operand contributes at least 64
-    // contiguous bytes per row, since the standalone concat does one memcpy
-    // per operand per row. Narrow operands (e.g. [..., 2] + [..., 81]) lead to
-    // tiny copies plus extra round trips through memory, and small
-    // concatenations are dominated by kernel launch and thunk dispatch
-    // overhead, so keep both fused.
+    // Fusing still leads to branches in the innermost loop, but for narrow
+    // concatenations (any operand with fewer than 64 bytes along the
+    // concatenated dimension) that is cheaper than materializing an extra
+    // intermediate buffer, so keep them fusible into their consumer. Small
+    // concatenations are kept fusible too, as their cost is dominated by
+    // kernel launch and thunk dispatch overhead.
     int64_t concat_dim = hlo->concatenate_dimension();
     if (concat_dim != LayoutUtil::Minor(hlo->shape().layout(), 0)) {
       return false;
