@@ -63,7 +63,8 @@ class BufferAllocation {
         is_parameter_aliased_with_output_(false),
         maybe_live_out_(false),
         is_constant_(false),
-        is_persistent_(false) {}
+        is_persistent_(false),
+        is_non_pageable_(false) {}
 
   BufferAllocation(const BufferAllocation&) = default;
   BufferAllocation& operator=(const BufferAllocation&) = default;
@@ -183,7 +184,20 @@ class BufferAllocation {
 
   // Sets the page id of the allocation. This is only used for multi-page
   // buffer assignment.
-  void set_page_id(int64_t page) { page_id_ = page; }
+  void set_page_id(int64_t page) {
+    DCHECK(!is_non_pageable_)
+        << "Cannot set page_id on a non-pageable allocation";
+    page_id_ = page;
+  }
+
+  // Whether this temporary allocation belongs to a dedicated non pageable
+  // region for buffers addressed at a fixed offset, so it is never split into
+  // or moved across pages.
+  bool is_non_pageable() const { return is_non_pageable_; }
+  void set_non_pageable() {
+    is_non_pageable_ = true;
+    page_id_ = -1;
+  }
 
   // A Slice represents a contiguous portion of a memory allocation. It is used
   // to identify the memory range that a LogicalBuffer corresponds to.
@@ -378,6 +392,9 @@ class BufferAllocation {
 
   // See comment on the is_persistent() accessor.
   bool is_persistent_ : 1;
+
+  // See comment on the is_non_pageable() accessor.
+  bool is_non_pageable_ : 1;
 
   // Optional initial bytes copied into a persistent allocation on first device
   // initialization; empty implies zero initialization.

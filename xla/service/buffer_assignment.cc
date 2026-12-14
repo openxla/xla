@@ -226,7 +226,10 @@ class FastMergeBufferAllocationsManagerForComputationsWithoutOrdering
     UpdateLiveness(live_range.min_start);
 
     ABSL_ASSIGN_OR_RETURN(BufferValue::Color buffer_color, hlo_buffer->color());
-    auto& pool = free_pool_[buffer_color];
+    const bool buffer_is_non_pageable_temp =
+        !assignment_->BufferLivesOut(*hlo_buffer) &&
+        assigner_->MustBeNonPageable(*hlo_buffer);
+    auto& pool = free_pool_[{buffer_color, buffer_is_non_pageable_temp}];
     // Finds the smallest buffer in the free pool that is at least
     // `required_size`.
     auto it = pool.lower_bound(
@@ -316,7 +319,8 @@ class FastMergeBufferAllocationsManagerForComputationsWithoutOrdering
   void RecordAllocationUse(BufferAllocation* allocation, int64_t max_end_time) {
     BufferAllocation::Index index = allocation->index();
     size_t erased =
-        free_pool_[allocation->color()].erase({allocation->size(), index});
+        free_pool_[{allocation->color(), allocation->is_non_pageable()}].erase(
+            {allocation->size(), index});
     int64_t& current_max_end = allocation_max_end_time_[index];
     if (erased > 0 || max_end_time > current_max_end) {
       current_max_end = std::max(current_max_end, max_end_time);
@@ -343,7 +347,8 @@ class FastMergeBufferAllocationsManagerForComputationsWithoutOrdering
         continue;
       }
       BufferAllocation* alloc = assignment_->GetMutableAllocation(top.index);
-      free_pool_[alloc->color()].emplace(alloc->size(), top.index);
+      free_pool_[{alloc->color(), alloc->is_non_pageable()}].emplace(
+          alloc->size(), top.index);
     }
   }
 
@@ -369,7 +374,7 @@ class FastMergeBufferAllocationsManagerForComputationsWithoutOrdering
   absl::flat_hash_map<BufferAllocation::Index, int64_t>
       allocation_max_end_time_;
   absl::flat_hash_map<
-      LogicalBuffer::Color,
+      std::pair<LogicalBuffer::Color, bool>,
       absl::btree_set<std::pair<int64_t, BufferAllocation::Index>>>
       free_pool_;
   std::vector<BufferAllocation::Index> allocation_indices_;
@@ -799,6 +804,9 @@ std::string BufferAssignment::AllocationToString(
   if (allocation.IsPreallocatedTempBuffer()) {
     StrAppend(&output, ", preallocated-temp");
   }
+  if (allocation.is_non_pageable()) {
+    StrAppend(&output, ", non-pageable");
+  }
   StrAppend(&output, ":\n");
   const AllocationValues& vals = values(allocation);
   // Dump the assigned buffers ordered by id.
@@ -1174,8 +1182,10 @@ absl::Status BufferAssignment::CombineTempAllocations(
   // Prioritize temp allocations requiring a fixed offset of zero so that they
   // are placed first at offset 0 within the combined allocation, allowing other
   // temp allocations of the same color to be placed on top.
-  // Holds the pointer to a combined allocation of each (color, page), if any.
-  absl::flat_hash_map<std::pair<BufferValue::Color, int64_t>, BufferAllocation*>
+  // Holds the pointer to a combined allocation of each
+  // (color, page, is_non_pageable), if any.
+  absl::flat_hash_map<std::tuple<BufferValue::Color, int64_t, bool>,
+                      BufferAllocation*>
       combined_allocation_map;
   // Write `*temp_buffer_color` to uncolored default allocations (color 0)
   // before scanning `kPagingColor` page IDs below.
@@ -1237,8 +1247,9 @@ absl::Status BufferAssignment::CombineTempAllocations(
     AllocationValues& temp_vals = allocation_values_[temp_allocation.index()];
     BufferValue::Color color = temp_allocation.color();
     int64_t page = temp_allocation.page_id();
+    const bool non_pageable = temp_allocation.is_non_pageable();
     const bool use_page_constraint =
-        page_size_bytes > 0 && color == kPagingColor;
+        page_size_bytes > 0 && color == kPagingColor && !non_pageable;
     const bool has_fixed_offset = temp_vals.has_fixed_offset_buffer();
     const bool all_fixed_offsets_are_zero =
         !temp_vals.has_nonzero_fixed_offset_buffer;
@@ -1249,16 +1260,16 @@ absl::Status BufferAssignment::CombineTempAllocations(
       continue;
     }
 
-    auto combined_it = combined_allocation_map.find({color, page});
-    if (combined_it == combined_allocation_map.end()) {
+    auto [combined_it, inserted] = combined_allocation_map.try_emplace(
+        std::make_tuple(color, page, non_pageable), nullptr);
+    if (inserted) {
       // We have found the first temp allocation of this color. Collect
       // the other temp allocations of the same color into it subject to the
       // size constraint.
       VLOG(1) << "Combined temp allocation for color " << color << " page "
               << page << " is: " << temp_allocation;
       push_combined_allocation(std::move(temp_allocation), use_page_constraint);
-      combined_allocation_map.emplace(std::make_pair(color, page),
-                                      &combined_allocations.back());
+      combined_it->second = &combined_allocations.back();
       continue;
     }
     // Any subsequent fixed-offset-0 allocation interfered with the first one
@@ -1275,7 +1286,7 @@ absl::Status BufferAssignment::CombineTempAllocations(
     };
     if (use_page_constraint && !fits_in_page(base)) {
       for (BufferAllocation& candidate : combined_allocations) {
-        if (candidate.color() == color) {
+        if (candidate.color() == color && !candidate.is_non_pageable()) {
           const int64_t candidate_base = RoundUpTo(candidate.size(), alignment);
           if (fits_in_page(candidate_base)) {
             combined_it->second = &candidate;
@@ -2067,13 +2078,22 @@ absl::StatusOr<std::unique_ptr<BufferAssignment>> BufferAssignment::FromProto(
       TF_RET_CHECK(!alloc_proto.is_thread_local() && !alloc_proto.is_tuple() &&
                    !alloc_proto.is_constant() &&
                    !alloc_proto.is_entry_computation_parameter() &&
-                   !alloc_proto.maybe_live_out())
+                   !alloc_proto.maybe_live_out() &&
+                   !alloc_proto.is_non_pageable())
           << "Persistent allocation " << alloc_proto.index()
           << " has incompatible allocation flags";
     } else {
       TF_RET_CHECK(alloc_proto.initial_data().empty())
           << "Non-persistent allocation " << alloc_proto.index()
           << " must not have initial_data";
+    }
+    if (alloc_proto.is_non_pageable()) {
+      TF_RET_CHECK(!alloc_proto.is_entry_computation_parameter() &&
+                   !alloc_proto.is_constant() && !alloc_proto.is_persistent() &&
+                   !alloc_proto.is_thread_local() &&
+                   !alloc_proto.maybe_live_out())
+          << "Non-pageable allocation " << alloc_proto.index()
+          << " must be a preallocated temporary buffer";
     }
 
     BufferAllocation* allocation = buffer_assignment->NewEmptyAllocation(
@@ -2089,6 +2109,9 @@ absl::StatusOr<std::unique_ptr<BufferAssignment>> BufferAssignment::FromProto(
     allocation->set_is_tuple(alloc_proto.is_tuple());
     allocation->set_constant(alloc_proto.is_constant());
     allocation->set_persistent(alloc_proto.is_persistent());
+    if (alloc_proto.is_non_pageable()) {
+      allocation->set_non_pageable();
+    }
     if (!alloc_proto.initial_data().empty()) {
       allocation->set_initial_data(
           std::vector<uint8_t>(alloc_proto.initial_data().begin(),
@@ -2222,6 +2245,39 @@ absl::Status BufferAssigner::PrecomputeFixedOffsets(
     }
   }
   return absl::OkStatus();
+}
+
+void BufferAssigner::PrecomputeNonPageableBuffers(
+    const HloAliasAnalysis& alias_analysis) {
+  non_pageable_buffers_.clear();
+  non_pageable_buffers_precomputed_ = true;
+  if (!opts_.must_be_non_pageable) {
+    return;
+  }
+  const auto& buffers = alias_analysis.buffers();
+  for (const HloBuffer& buffer : buffers) {
+    if (opts_.must_be_non_pageable(buffer)) {
+      if (non_pageable_buffers_.empty()) {
+        non_pageable_buffers_.assign(buffers.size(), 0);
+      }
+      non_pageable_buffers_[buffer.id()] = 1;
+    }
+  }
+}
+
+bool BufferAssigner::MustBeNonPageable(const HloBuffer& buffer) const {
+  if (!opts_.must_be_non_pageable) {
+    return false;
+  }
+  if (!non_pageable_buffers_precomputed_) {
+    return opts_.must_be_non_pageable(buffer);
+  }
+  if (non_pageable_buffers_.empty()) {
+    return false;
+  }
+  CHECK_GE(buffer.id(), 0);
+  CHECK_LT(static_cast<size_t>(buffer.id()), non_pageable_buffers_.size());
+  return non_pageable_buffers_[buffer.id()] != 0;
 }
 
 std::optional<int64_t> BufferAssigner::GetRequiredFixedOffset(
@@ -2414,6 +2470,13 @@ absl::StatusOr<bool> BufferAssigner::MaybeAssignBuffer(
             << " (live_out=" << buffer_lives_out << ") into allocation #"
             << allocation->index()
             << " (maybe_live_out=" << allocation->maybe_live_out() << ")";
+    return false;
+  }
+
+  const bool buffer_is_non_pageable_temp =
+      !buffer_lives_out && MustBeNonPageable(hlo_buffer);
+  if (allocation->is_non_pageable() != buffer_is_non_pageable_temp) {
+    VLOG(4) << "Can't assign: pageability mismatch for " << hlo_buffer;
     return false;
   }
 
@@ -2610,6 +2673,10 @@ absl::StatusOr<bool> BufferAssigner::AssignSpecialHloBuffer(
           assignment->NewAllocation(*hlo_buffer,
                                     assignment->HloBufferSize(*hlo_buffer)));
       allocation->set_is_tuple(true);
+      if (allocation->IsPreallocatedTempBuffer() &&
+          MustBeNonPageable(*hlo_buffer)) {
+        allocation->set_non_pageable();
+      }
       VLOG(3) << "New allocation #" << allocation->index()
               << " for tuple-shaped buffer: " << *hlo_buffer;
       return true;
@@ -2729,6 +2796,10 @@ absl::Status BufferAssigner::AssignSingleHloBuffer(
     ABSL_ASSIGN_OR_RETURN(
         BufferAllocation * allocation,
         assignment->NewAllocation(*hlo_buffer, buffer_size, target_offset));
+    if (allocation->IsPreallocatedTempBuffer() &&
+        MustBeNonPageable(*hlo_buffer)) {
+      allocation->set_non_pageable();
+    }
     allocation_manager->RegisterNewAllocation(hlo_buffer, allocation->index());
     VLOG(3) << "New allocation #" << allocation->index()
             << " for: " << *hlo_buffer;
@@ -3083,6 +3154,7 @@ absl::StatusOr<int64_t> BufferAssigner::ReuseCompatibleTempHeaps(
   for (BufferAllocation& allocation : assignment->allocations_) {
     if (allocation.color() != buffer_color &&
         allocation.IsPreallocatedTempBuffer() &&
+        !allocation.is_non_pageable() &&
         opts_.can_use_allocation(buffer_color, allocation.color())) {
       if (assignment->values(allocation).has_fixed_offset_buffer()) {
         continue;
@@ -3103,7 +3175,7 @@ absl::StatusOr<int64_t> BufferAssigner::ReuseCompatibleTempHeaps(
 
     // Check if we already processed this buffer via another of its values.
     auto [it, inserted] = seen_buffers.insert(&hlo_buffer);
-    if (!inserted) {
+    if (!inserted || MustBeNonPageable(hlo_buffer)) {
       continue;
     }
     if (GetRequiredFixedOffset(hlo_buffer).has_value()) {
@@ -3479,24 +3551,24 @@ absl::Status BufferAssigner::AssignBuffersWithSequentialOrdering(
 
   // Returns a heap algorithm that chooses the best result from several
   // algorithms.
-  auto get_heap_algorithm = [&](int64_t alignment, LogicalBuffer::Color color)
+  auto get_heap_algorithm = [&](int64_t alignment, LogicalBuffer::Color color,
+                                bool non_pageable,
+                                const flat_hash_set<const HloValue*>& partition)
       -> std::unique_ptr<HeapAlgorithm<HloValue>> {
     uint64_t page_size = assignment->module().config().page_size_kib() * 1024;
-    if (page_size > 0 && color == BufferAssignment::kPagingColor) {
+    if (!non_pageable && page_size > 0 &&
+        color == BufferAssignment::kPagingColor) {
       // Check that all buffers that are assigned fit in the page size. This is
       // a requirement for multi-page buffer assignment.
-      absl::c_for_each(buffers_to_assign_sequentially, [&](const auto& pair) {
-        absl::c_for_each(pair.second, [&](const HloValue* hlo_value) {
-          if (hlo_value->color() == color &&
-              !assignment->alias_analysis().ValueLivesOut(*hlo_value)) {
-            uint64_t size = assignment->buffer_size_(*hlo_value);
-            CHECK_LE(size, page_size)
-                << "Temp buffer size " << size << " is larger than page size "
-                << page_size
-                << " for hlo value: " << hlo_value->ToShortString();
-          }
-        });
-      });
+      // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+      for (const HloValue* hlo_value : partition) {
+        if (!assignment->alias_analysis().ValueLivesOut(*hlo_value)) {
+          uint64_t size = assignment->buffer_size_(*hlo_value);
+          CHECK_LE(size, page_size)
+              << "Temp buffer size " << size << " is larger than page size "
+              << page_size << " for hlo value: " << hlo_value->ToShortString();
+        }
+      }
       VLOG(1) << "Executing multi page buffer assignment";
       return std::make_unique<ConstrainedGlobalDecreasingSizeBestFitHeap>(
           page_size, alignment, opts_.multi_page_strategy);
@@ -3565,6 +3637,49 @@ absl::Status BufferAssigner::AssignBuffersWithSequentialOrdering(
     return build_algorithm(algo_to_use);
   };
 
+  // Non pageable buffers run in their own unpaged heap simulation so they are
+  // never split into or relocated across pages.
+  auto run_color_partitions = [&](LogicalBuffer::Color color,
+                                  const flat_hash_set<const HloValue*>& values,
+                                  bool alloc_constants,
+                                  auto run_heap) -> absl::Status {
+    int64_t alignment = assignment->color_alignment_(color);
+    auto run_one = [&](const flat_hash_set<const HloValue*>* partition,
+                       bool is_non_pageable) -> absl::Status {
+      if (partition->empty()) {
+        return absl::OkStatus();
+      }
+      HeapSimulator::Options options;
+      options.alloc_constants = alloc_constants;
+      options.view_color = opts_.dus_view_color;
+      options.buffers_to_assign = partition;
+      ABSL_ASSIGN_OR_RETURN(
+          HeapSimulator::Result<HloValue> result,
+          run_heap(
+              get_heap_algorithm(alignment, color, is_non_pageable, *partition),
+              options));
+      return AssignBuffersFromHeapSimulator(result, assignment, color,
+                                            isolation_options, is_non_pageable);
+    };
+    if (!opts_.must_be_non_pageable) {
+      return run_one(&values, /*is_non_pageable=*/false);
+    }
+    flat_hash_set<const HloValue*> pageable_buffers;
+    flat_hash_set<const HloValue*> non_pageable_buffers;
+    // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+    for (const HloValue* value : values) {
+      const HloBuffer& hlo_buffer =
+          assignment->alias_analysis().GetBufferContainingValue(*value);
+      if (MustBeNonPageable(hlo_buffer)) {
+        non_pageable_buffers.insert(value);
+      } else {
+        pageable_buffers.insert(value);
+      }
+    }
+    ABSL_RETURN_IF_ERROR(run_one(&pageable_buffers, /*is_non_pageable=*/false));
+    return run_one(&non_pageable_buffers, /*is_non_pageable=*/true);
+  };
+
   if (run_whole_module_heap_simulation) {
     // Run the heap simulation over the whole module. This reduces memory
     // usage, since buffers for kCall, kWhile, and kConditional
@@ -3604,19 +3719,15 @@ absl::Status BufferAssigner::AssignBuffersWithSequentialOrdering(
       }
 
       VLOG(2) << "Simulating heap for color " << color;
-      int64_t alignment = assignment->color_alignment_(color);
-      HeapSimulator::Options options;
-      options.alloc_constants = opts_.allocate_buffers_for_constants;
-      options.view_color = opts_.dus_view_color;
-      options.buffers_to_assign = &color_map[color];
-      HeapSimulator::Result<HloValue> result;
-      ABSL_ASSIGN_OR_RETURN(
-          result, HeapSimulator::Run(get_heap_algorithm(alignment, color),
-                                     assignment->module(), schedule,
-                                     assignment->alias_analysis(), alias_info_,
-                                     &assignment->buffer_size_, options));
-      ABSL_RETURN_IF_ERROR(AssignBuffersFromHeapSimulator(
-          result, assignment, color, isolation_options));
+      ABSL_RETURN_IF_ERROR(run_color_partitions(
+          color, color_map[color], opts_.allocate_buffers_for_constants,
+          [&](std::unique_ptr<HeapAlgorithm<HloValue>> algorithm,
+              const HeapSimulator::Options& options) {
+            return HeapSimulator::Run(std::move(algorithm),
+                                      assignment->module(), schedule,
+                                      assignment->alias_analysis(), alias_info_,
+                                      &assignment->buffer_size_, options);
+          }));
     }
   } else {
     // Run the heap-simulation on a per-computation basis. Buffers for
@@ -3634,18 +3745,15 @@ absl::Status BufferAssigner::AssignBuffersWithSequentialOrdering(
       absl::c_sort(sorted_colors);
       for (auto color : sorted_colors) {
         VLOG(2) << "Simulating heap for color " << color;
-        int64_t alignment = assignment->color_alignment_(color);
-        HeapSimulator::Options options;
-        options.buffers_to_assign = &color_map[color];
-        options.view_color = opts_.dus_view_color;
-        HeapSimulator::Result<HloValue> result;
-        ABSL_ASSIGN_OR_RETURN(
-            result, HeapSimulator::Run(
-                        get_heap_algorithm(alignment, color), *computation,
-                        *instruction_sequence, assignment->alias_analysis(),
-                        alias_info_, &assignment->buffer_size_, options));
-        ABSL_RETURN_IF_ERROR(AssignBuffersFromHeapSimulator(
-            result, assignment, color, isolation_options));
+        ABSL_RETURN_IF_ERROR(run_color_partitions(
+            color, color_map[color], /*alloc_constants=*/false,
+            [&](std::unique_ptr<HeapAlgorithm<HloValue>> algorithm,
+                const HeapSimulator::Options& options) {
+              return HeapSimulator::Run(
+                  std::move(algorithm), *computation, *instruction_sequence,
+                  assignment->alias_analysis(), alias_info_,
+                  &assignment->buffer_size_, options);
+            }));
       }
     }
   }
@@ -3845,7 +3953,8 @@ void BufferAssigner::IsolateHeapBuffers(
 absl::Status BufferAssigner::AssignBuffersFromHeapSimulator(
     HeapSimulator::Result<HloValue>& result, BufferAssignment* assignment,
     BufferValue::Color color,
-    std::optional<BufferAssignment::BufferIsolationOptions> isolation_options) {
+    std::optional<BufferAssignment::BufferIsolationOptions> isolation_options,
+    bool is_non_pageable) {
   IsolateHeapBuffers(isolation_options, assignment, color, result);
   if (result.fragmentation_size >= 0) {
     assignment->fragmentation_bytes_by_color_[color] +=
@@ -3860,8 +3969,10 @@ absl::Status BufferAssigner::AssignBuffersFromHeapSimulator(
        result.heap_results) {
     BufferAllocation* allocation =
         assignment->NewEmptyAllocation(heap_result.heap_size, color);
-    if (assignment->module().config().page_size_kib() > 0 &&
-        color == BufferAssignment::kPagingColor) {
+    if (is_non_pageable) {
+      allocation->set_non_pageable();
+    } else if (assignment->module().config().page_size_kib() > 0 &&
+               color == BufferAssignment::kPagingColor) {
       allocation->set_page_id(page_index++);
     }
     for (const auto& [value, chunk] : heap_result.chunk_map) {
@@ -3934,6 +4045,7 @@ BufferAssigner::CreateAssignment(
   ABSL_RETURN_IF_ERROR(
       opts_.colorer(&assignment->alias_analysis(), assignment->hlo_ordering()));
   ABSL_RETURN_IF_ERROR(PrecomputeFixedOffsets(assignment->alias_analysis()));
+  PrecomputeNonPageableBuffers(assignment->alias_analysis());
   assignment->set_fixed_offset_for_buffer(fixed_offset_for_buffer_);
   VLOG(3) << "After coloring:";
   XLA_VLOG_LINES(3,
