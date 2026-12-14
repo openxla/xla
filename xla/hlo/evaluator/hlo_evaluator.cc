@@ -1332,6 +1332,98 @@ std::optional<ParsedWhileLoop> PatternMatchParseWhileLoop(
   }
 }
 
+namespace {
+
+bool TouchesStorageComplexTypes(const Shape& shape) {
+  return ShapeUtil::HasPrimitiveType(shape, C32) ||
+         ShapeUtil::HasPrimitiveType(shape, BC32);
+}
+
+bool InstructionUsesStorageComplexType(const HloInstruction* instruction) {
+  return TouchesStorageComplexTypes(instruction->shape()) ||
+         absl::c_any_of(instruction->operands(),
+                        [](const HloInstruction* operand) {
+                          return TouchesStorageComplexTypes(operand->shape());
+                        });
+}
+
+bool IsStorageComplexSupportedOpcode(HloOpcode opcode) {
+  // Opcodes whose evaluator implementations are type-agnostic (shape/metadata
+  // manipulation, byte-level copies, component access, storage conversions)
+  // or that only forward operands, including calls and other
+  // instructions with nested computations (whose instructions are checked when
+  // the nested computation is evaluated). Arithmetic on complex values is
+  // rejected.
+  switch (opcode) {
+    case HloOpcode::kConstant:
+    case HloOpcode::kParameter:
+    case HloOpcode::kTuple:
+    case HloOpcode::kGetTupleElement:
+    case HloOpcode::kReal:
+    case HloOpcode::kImag:
+    case HloOpcode::kComplex:
+    case HloOpcode::kConvert:
+    case HloOpcode::kBitcast:
+    case HloOpcode::kBitcastConvert:
+    case HloOpcode::kCopy:
+    case HloOpcode::kCall:
+    case HloOpcode::kAddDependency:
+    case HloOpcode::kOptimizationBarrier:
+    case HloOpcode::kBroadcast:
+    case HloOpcode::kConcatenate:
+    case HloOpcode::kDynamicSlice:
+    case HloOpcode::kDynamicUpdateSlice:
+    case HloOpcode::kGather:
+    case HloOpcode::kPad:
+    case HloOpcode::kReshape:
+    case HloOpcode::kReverse:
+    case HloOpcode::kSelect:
+    case HloOpcode::kShuffle:
+    case HloOpcode::kSlice:
+    case HloOpcode::kTranspose:
+    // Shape/metadata manipulation: only the dynamic size is inspected.
+    case HloOpcode::kSetDimensionSize:
+    case HloOpcode::kGetDimensionSize:
+    // Data movement: whole literals are forwarded without inspecting elements.
+    case HloOpcode::kCopyStart:
+    case HloOpcode::kCopyDone:
+    case HloOpcode::kAsyncStart:
+    case HloOpcode::kAsyncUpdate:
+    case HloOpcode::kAsyncDone:
+    // Recursive evaluation: the nested instructions are checked individually
+    // by the embedded evaluator.
+    case HloOpcode::kFusion:
+    case HloOpcode::kConditional:
+    case HloOpcode::kWhile:
+    case HloOpcode::kMap:
+    case HloOpcode::kReduceWindow:
+    case HloOpcode::kScatter:
+      return true;
+    default:
+      return false;
+  }
+}
+
+absl::Status VerifyStorageComplexSupport(const HloInstruction* instruction,
+                                         bool has_custom_call_handler) {
+  // A registered custom-call handler decides whether it supports the operand
+  // types. Without one, custom-calls are rejected like any other opcode.
+  if (has_custom_call_handler &&
+      instruction->opcode() == HloOpcode::kCustomCall) {
+    return absl::OkStatus();
+  }
+  if (!IsStorageComplexSupportedOpcode(instruction->opcode()) &&
+      InstructionUsesStorageComplexType(instruction)) {
+    return Unimplemented(
+        "HloEvaluator does not implement the %s opcode for C32/BC32 element "
+        "types.",
+        HloOpcodeString(instruction->opcode()));
+  }
+  return absl::OkStatus();
+}
+
+}  // namespace
+
 // Note that unsupported types by the typed visitor does not necessarily imply
 // the non-typed HloEvaluator (parent evaluator) would not support them either
 // in the type-agnostic handler. For e.g., HandleGetTupleElement in the parent
@@ -1794,6 +1886,11 @@ absl::Status HloEvaluator::EvaluateInternal(
   if (IsAlreadyEvaluated(instruction, shape_index)) {
     return absl::OkStatus();
   }
+  // Likewise, do not evaluate the operand subtrees for C32/BC32 opcodes that
+  // are not supported. This runs after the check above so that a value
+  // supplied through substitutions is used as is.
+  ABSL_RETURN_IF_ERROR(VerifyStorageComplexSupport(
+      instruction, custom_call_handler_ != nullptr));
 
   if (!recursively_evaluate_nonconstant_operands) {
     for (const HloInstruction* operand : instruction->operands()) {
@@ -5910,6 +6007,10 @@ absl::Status HloEvaluator::HandleCustomCall(const HloInstruction* custom_call) {
 
 absl::Status HloEvaluator::Preprocess(const HloInstruction* hlo) {
   VLOG(3) << "About to visit HLO: " << hlo->ToString();
+  // Also checked in EvaluateInternal before operands are evaluated; checking
+  // here too covers whole-module evaluation via computation->Accept().
+  ABSL_RETURN_IF_ERROR(
+      VerifyStorageComplexSupport(hlo, custom_call_handler_ != nullptr));
   if (!enable_partial_evaluation_) {
     for (const HloInstruction* operand : hlo->operands()) {
       if (!IsAlreadyEvaluated(operand) ||
@@ -6405,20 +6506,6 @@ bool HloEvaluator::TryEvaluateDotFastPathF32(const HloInstruction* dot) {
 }
 
 namespace {
-
-bool UsesStorageComplexType(const HloInstruction* instruction) {
-  auto is_storage_complex = [](const Shape& shape) {
-    return shape.IsArray() &&
-           (shape.element_type() == C32 || shape.element_type() == BC32);
-  };
-  if (is_storage_complex(instruction->shape())) {
-    return true;
-  }
-  return absl::c_any_of(instruction->operands(),
-                        [&](const HloInstruction* operand) {
-                          return is_storage_complex(operand->shape());
-                        });
-}
 
 PrimitiveType GetElementwisePrimitiveType(PrimitiveType type) {
   if (primitive_util::IsSignedIntegralType(type)) {
@@ -7146,10 +7233,6 @@ absl::Status EvaluateScaledDotSlowPathWithLiterals(
 }  // namespace
 
 absl::Status HloEvaluator::HandleConvolution(const HloInstruction* conv) {
-  if (UsesStorageComplexType(conv)) {
-    return Unimplemented(
-        "Convolution evaluation is not supported for C32/BC32.");
-  }
   auto lhs = conv->operand(0);
   auto rhs = conv->operand(1);
   const auto& window = conv->window();
@@ -7332,9 +7415,6 @@ absl::Status HloEvaluator::HandleConvolution(const HloInstruction* conv) {
 }
 
 absl::Status HloEvaluator::HandleDot(const HloInstruction* dot) {
-  if (UsesStorageComplexType(dot)) {
-    return Unimplemented("Dot evaluation is not supported for C32/BC32.");
-  }
   const PrimitiveType result_type = dot->shape().element_type();
   const PrimitiveType elementwise_type =
       GetElementwisePrimitiveType(result_type);
@@ -7417,10 +7497,6 @@ absl::Status HloEvaluator::HandleDot(const HloInstruction* dot) {
 }
 
 absl::Status HloEvaluator::HandleRaggedDot(const HloInstruction* dot) {
-  if (UsesStorageComplexType(dot)) {
-    return Unimplemented(
-        "Ragged dot evaluation is not supported for C32/BC32.");
-  }
   auto lhs = dot->operand(0);
   auto rhs = dot->operand(1);
   auto group_sizes = dot->operand(2);
@@ -7545,10 +7621,6 @@ absl::Status HloEvaluator::HandleDotGeneral(const HloInstruction* dot) {
 }
 
 absl::Status HloEvaluator::HandleScaledDot(const HloInstruction* dot) {
-  if (UsesStorageComplexType(dot)) {
-    return Unimplemented(
-        "Scaled dot evaluation is not supported for C32/BC32.");
-  }
   auto lhs = dot->operand(0);
   auto rhs = dot->operand(1);
   auto lhs_scale = dot->operand(2);

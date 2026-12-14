@@ -37,6 +37,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/array2d.h"
@@ -85,6 +86,10 @@ using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 
 static std::array<bool, 2> use_bf16_params{true, false};
+
+// Storage-complex element types and their component types, as HLO type names.
+constexpr std::pair<absl::string_view, absl::string_view>
+    kStorageComplexTypes[] = {{"c32", "f16"}, {"bc32", "bf16"}};
 
 // Test fixture for the HloEvaluator.
 //
@@ -192,6 +197,31 @@ class HloEvaluatorTest : public HloHardwareIndependentTestBase {
         evaluator_.Evaluate(instruction, /*precomputed_analyses=*/{},
                             /*recursively_evaluate_nonconstant_operands=*/true);
     EXPECT_TRUE(!result.ok());
+  }
+
+  // For each storage-complex type, evaluates `hlo_template` with $T replaced
+  // by the element type and $C by its component type, and expects
+  // UNIMPLEMENTED mentioning `opcode`. With `root_instruction_only`, evaluates
+  // the root instruction of the entry computation directly instead of the
+  // module, which leaves parameters unbound.
+  void ExpectStorageComplexUnimplemented(absl::string_view hlo_template,
+                                         const std::string& opcode,
+                                         bool root_instruction_only = false) {
+    for (const auto& [type, component] : kStorageComplexTypes) {
+      SCOPED_TRACE(type);
+      ASSERT_OK_AND_ASSIGN(
+          std::unique_ptr<HloModule> module,
+          ParseAndReturnVerifiedModule(absl::StrReplaceAll(
+              hlo_template, {{"$T", type}, {"$C", component}})));
+      HloEvaluator evaluator;
+      absl::StatusOr<Literal> result =
+          root_instruction_only
+              ? evaluator.Evaluate(
+                    module->entry_computation()->root_instruction())
+              : evaluator.Evaluate(*module, {});
+      EXPECT_THAT(result, StatusIs(absl::StatusCode::kUnimplemented,
+                                   HasSubstr(opcode)));
+    }
   }
 
   std::unique_ptr<HloComputation> MaxComputationScalarF32() {
@@ -756,6 +786,50 @@ TEST_F(HloEvaluatorTest, DoesAbsC128) {
   TestUnaryOp(HloOpcode::kAbs, std::move(expected_real), std::move(x), 3e-06);
 }
 
+TEST_F(HloEvaluatorTest, ModuleAbsStorageComplexReturnsError) {
+  ExpectStorageComplexUnimplemented(R"hlo(
+HloModule abs_storage_complex
+ENTRY main {
+  input = $T[] constant((3, 4))
+  ROOT root = $C[] abs(input)
+}
+)hlo",
+                                    "abs");
+}
+
+TEST_F(HloEvaluatorTest, InstructionAbsStorageComplexReturnsError) {
+  ExpectStorageComplexUnimplemented(R"hlo(
+HloModule abs_storage_complex_parameter
+ENTRY main {
+  p = $T[] parameter(0)
+  ROOT root = $C[] abs(p)
+}
+)hlo",
+                                    "abs", /*root_instruction_only=*/true);
+}
+
+TEST_F(HloEvaluatorTest, NegateOfSubstitutedAbsC32Succeeds) {
+  const absl::string_view kModule = R"hlo(
+HloModule negate_of_substituted_abs
+ENTRY main {
+  p = c32[] parameter(0)
+  a = f16[] abs(p)
+  ROOT n = f16[] negate(a)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModule));
+  HloInstruction* root = module->entry_computation()->root_instruction();
+  const Literal a_value = LiteralUtil::CreateR0<half>(half(5));
+  ASSERT_OK_AND_ASSIGN(Literal result,
+                       evaluator_.Evaluate(
+                           /*instruction=*/root, /*precomputed_analyses=*/{},
+                           /*recursively_evaluate_nonconstant_operands=*/true,
+                           /*substitutions=*/{{root->operand(0), &a_value}}));
+  EXPECT_TRUE(
+      LiteralTestUtil::Equal(LiteralUtil::CreateR0<half>(half(-5)), result));
+}
+
 TEST_F(HloEvaluatorTest, DoesNegateR2) {
   auto operand = LiteralUtil::CreateR2<int32_t>(
       {{0, std::numeric_limits<int32_t>::min()}, {-1, 4}});
@@ -979,6 +1053,91 @@ TEST_F(HloEvaluatorTest, DoesImagF64) {
   auto x = LiteralUtil::CreateR1<double>({1, -100});
   auto expected_imag = LiteralUtil::CreateR1<double>({0, 0});
   TestUnaryOp(HloOpcode::kImag, std::move(expected_imag), std::move(x));
+}
+
+TEST_F(HloEvaluatorTest, DoesSelectDynamicSliceUpdateC32) {
+  const absl::string_view kModule = R"(
+HloModule c32_select_dynamic_slice_update
+ENTRY main {
+  p = pred[3] constant({1, 0, 1})
+  t = c32[3] constant({(1, 2), (3, 4), (5, 6)})
+  f = c32[3] constant({(7, 8), (9, 10), (11, 12)})
+  s = c32[3] select(p, t, f)
+  start = s32[] constant(1)
+  ds = c32[2] dynamic-slice(s, start), dynamic_slice_sizes={2}
+  upd = c32[1] constant({(13, 14)})
+  ROOT dus = c32[2] dynamic-update-slice(ds, upd, start)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModule));
+  ASSERT_OK_AND_ASSIGN(Literal result, evaluator_.Evaluate(*module, {}));
+  EXPECT_TRUE(LiteralTestUtil::Equal(
+      LiteralUtil::CreateR1<complex32>(
+          {complex32(half(9), half(10)), complex32(half(13), half(14))}),
+      result));
+}
+
+TEST_F(HloEvaluatorTest, FusionAbsStorageComplexReturnsError) {
+  ExpectStorageComplexUnimplemented(R"hlo(
+HloModule fusion_abs_storage_complex
+
+fused_computation {
+  p = $T[] parameter(0)
+  ROOT r = $C[] abs(p)
+}
+
+ENTRY main {
+  c = $T[] constant((3, 4))
+  ROOT f = $C[] fusion(c), kind=kLoop, calls=fused_computation
+}
+)hlo",
+                                    "abs");
+}
+
+TEST_F(HloEvaluatorTest, ModuleCompareStorageComplexReturnsError) {
+  // Only the operands carry the C32/BC32 type; the result is pred.
+  ExpectStorageComplexUnimplemented(R"hlo(
+HloModule compare_storage_complex
+ENTRY main {
+  lhs = $T[2] constant({(1, 2), (3, 4)})
+  rhs = $T[2] constant({(1, 2), (5, 6)})
+  ROOT eq = pred[2] compare(lhs, rhs), direction=EQ
+}
+)hlo",
+                                    "compare");
+}
+
+TEST_F(HloEvaluatorTest, ModuleCustomCallStorageComplexReturnsError) {
+  // No custom-call handler is registered.
+  ExpectStorageComplexUnimplemented(R"hlo(
+HloModule custom_call_storage_complex
+ENTRY main {
+  input = $T[] constant((1, 2))
+  ROOT output = $T[] custom-call(input), custom_call_target="copy"
+}
+)hlo",
+                                    "custom-call");
+}
+
+TEST_F(HloEvaluatorTest, CustomCallC32WithHandlerSucceeds) {
+  const absl::string_view kModule = R"hlo(
+HloModule custom_call_c32
+ENTRY main {
+  input = c32[] constant((1, 2))
+  ROOT output = c32[] custom-call(input), custom_call_target="copy"
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModule));
+  HloEvaluator evaluator;
+  evaluator.set_custom_call_handler(
+      [](const HloInstruction*, absl::Span<const Literal*> operands) {
+        return operands[0]->Clone();
+      });
+  ASSERT_OK_AND_ASSIGN(Literal result, evaluator.Evaluate(*module, {}));
+  EXPECT_TRUE(LiteralTestUtil::Equal(
+      LiteralUtil::CreateR0<complex32>(complex32(half(1), half(2))), result));
 }
 
 // Verifies that HloEvaluator evaluates a HLO Computation with non-parameter nor
