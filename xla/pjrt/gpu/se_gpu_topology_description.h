@@ -20,7 +20,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
-#include "absl/log/check.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
@@ -45,15 +45,7 @@ class StreamExecutorGpuTopologyDescription : public PjRtTopologyDescription {
       const absl::flat_hash_map<std::string, PjRtDeviceAttribute>& attributes =
           {},
       std::optional<stream_executor::GpuTargetConfigProto> target_config =
-          std::nullopt)
-      : platform_id_(platform_id),
-        platform_name_(platform_name),
-        platform_version_(platform_version),
-        gpu_topology_(std::move(gpu_topology)),
-        attributes_(attributes),
-        target_config_(std::move(target_config)) {
-    CHECK(gpu_topology_ != nullptr);
-  }
+          std::nullopt);
 
   // Legacy overload that derives `platform_version` from `gpu_topology`.
   // Prefer the constructor above, which decouples the software version
@@ -100,6 +92,12 @@ class StreamExecutorGpuTopologyDescription : public PjRtTopologyDescription {
 
   const GpuTopology& gpu_topology() const { return *gpu_topology_; }
   const GpuTopology* gpu_topology_ptr() const { return gpu_topology_.get(); }
+  int usable_locality_domain_count() const;
+
+  // Restricts exposed locality-domain memory spaces to the domains backed by
+  // all addressable devices of a live client while keeping `gpu_topology_`
+  // intact for fingerprinting and proto serialization.
+  void SetAttachedLocalityDomains(absl::flat_hash_set<int> domains);
 
   // No subslice is supported.
   bool is_subslice_topology() const override { return false; }
@@ -182,6 +180,8 @@ class StreamExecutorGpuTopologyDescription : public PjRtTopologyDescription {
  private:
   std::unique_ptr<PjRtStreamExecutorDeviceDescription> CreateDeviceDescription(
       int device_id) const;
+  bool IsLocalityDomainAvailable(int domain) const;
+  void RebuildMemorySpaceKindIds();
 
   const PjRtPlatformId platform_id_;
   const std::string platform_name_;
@@ -190,6 +190,8 @@ class StreamExecutorGpuTopologyDescription : public PjRtTopologyDescription {
   std::shared_ptr<const GpuTopology> gpu_topology_;
   absl::flat_hash_map<std::string, xla::PjRtDeviceAttribute> attributes_;
   std::optional<stream_executor::GpuTargetConfigProto> target_config_;
+  std::optional<absl::flat_hash_set<int>> attached_locality_domains_;
+  std::vector<int> memory_space_kind_ids_;
 };
 }  // namespace xla
 

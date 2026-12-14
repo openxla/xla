@@ -61,6 +61,7 @@ limitations under the License.
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/shape.h"
 #include "xla/stream_executor/abi/executable_abi_version.h"
+#include "xla/stream_executor/gpu/locality_domain_memory.h"
 #include "xla/stream_executor/platform_id.h"
 #include "xla/tsl/concurrency/ref_count.h"
 #include "xla/tsl/platform/errors.h"
@@ -268,6 +269,15 @@ absl::StatusOr<absl::string_view> MemoryKindFromLayout(
     case Layout::kCollectiveMemorySpace:
       return default_memory_kind;
     default:
+      if (stream_executor::gpu::IsLocalityDomainMemorySpace(
+              layout.memory_space())) {
+        ABSL_ASSIGN_OR_RETURN(
+            int64_t locality_domain_id,
+            stream_executor::gpu::DecodeLocalityDomainMemorySpace(
+                layout.memory_space()));
+        return stream_executor::gpu::LocalityDomainMemoryKind(
+            locality_domain_id);
+      }
       return InvalidArgument("Unexpected memory space %d in output layout",
                              layout.memory_space());
   }

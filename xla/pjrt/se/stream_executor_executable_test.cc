@@ -21,6 +21,9 @@ limitations under the License.
 #include <memory>
 #include <utility>
 
+#include "absl/status/status_matchers.h"
+#include "xla/hlo/ir/hlo_computation.h"
+#include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/pjrt/pjrt_abi_version.h"
 #include "xla/pjrt/pjrt_common.h"
@@ -29,14 +32,20 @@ limitations under the License.
 #include "xla/service/compiled_module.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/mock_compiled_module.h"
+#include "xla/shape.h"
+#include "xla/shape_util.h"
 #include "xla/stream_executor/abi/executable_abi_version.h"
 #include "xla/stream_executor/abi/executable_abi_version.pb.h"
+#include "xla/stream_executor/gpu/locality_domain_memory.h"
 #include "xla/tsl/concurrency/ref_count.h"
 #include "xla/tsl/util/proto/proto_matchers.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla {
 namespace {
 
+using ::absl_testing::IsOkAndHolds;
+using ::testing::ElementsAre;
 using ::testing::Return;
 using ::tsl::proto_testing::EqualsProto;
 
@@ -73,6 +82,30 @@ TEST(StreamExecutorExecutableTest, GetAbiVersion) {
       proto.version()));
   EXPECT_THAT(reconstructed_executable_abi_version_proto,
               EqualsProto(executable_abi_version_proto));
+}
+
+TEST(StreamExecutorExecutableTest, LocalityDomainMemoryKinds) {
+  constexpr PjRtPlatformId kPlatformId = 42;
+  auto module = std::make_unique<MockCompiledModule>();
+  auto hlo_module = std::make_shared<HloModule>("name", HloModuleConfig());
+  HloComputation::Builder builder("entry");
+  Shape shape = ShapeUtil::MakeShapeWithDenseLayout(F32, {4}, {0});
+  shape.mutable_layout()->set_memory_space(
+      stream_executor::gpu::kLocalityDomainMemorySpaceBase);
+  HloInstruction* p0 =
+      builder.AddInstruction(HloInstruction::CreateParameter(0, shape, "p0"));
+  hlo_module->AddEntryComputationWithLayouts(builder.Build(p0));
+
+  EXPECT_CALL(*module, shared_optimized_module())
+      .WillRepeatedly(Return(hlo_module));
+  auto executable = tsl::MakeRef<StreamExecutorExecutable>(
+      kPlatformId, CompileOptions(), std::move(module), 1, 1, "name",
+      "fingerprint", "device");
+
+  EXPECT_THAT(executable->GetParameterMemoryKinds(),
+              IsOkAndHolds(ElementsAre(ElementsAre("locality_domain:0"))));
+  EXPECT_THAT(executable->GetOutputMemoryKinds(),
+              IsOkAndHolds(ElementsAre(ElementsAre("locality_domain:0"))));
 }
 
 }  // namespace
