@@ -48,7 +48,18 @@ message DeviceInterconnectInfoProto {
   string clique_id = 3;
 }
 
-// Next ID: 50
+// One level of a device's data cache hierarchy.
+message DataCacheInfoProto {
+  // Cache level as numbered by the driver, starting at 1 for the L1.
+  int32 level = 1;
+  // Size of one instance in bytes, not the total across all instances.
+  int64 size_bytes = 2;
+  // Number of instances on the device, for example one L1 per core. Unset if
+  // unknown, as for an L2 read from a proto predating data_caches.
+  optional int32 num_instances = 3;
+}
+
+// Next ID: 51
 message GpuDeviceInfoProto {
   string device_vendor = 30;
   string platform_version = 31;
@@ -66,6 +77,7 @@ message GpuDeviceInfoProto {
   int64 block_dim_limit_y = 9;
   int64 block_dim_limit_z = 10;
   int64 memory_bandwidth = 11;
+  // Deprecated, use data_caches. Still written for readers predating it.
   int64 l2_cache_size = 12;
   float clock_rate_ghz = 13;
   int64 device_memory_size = 14;
@@ -103,6 +115,9 @@ message GpuDeviceInfoProto {
   // Number of physical locality domains exposed by the device. Values less
   // than two do not provide non-default locality-domain memory placement.
   int32 locality_domain_count = 49;
+  // Data caches in strictly increasing level order, starting at level 1 or
+  // above, with at most one entry per level.
+  repeated DataCacheInfoProto data_caches = 50;
 }
 
 message RuntimeVersionProto {
