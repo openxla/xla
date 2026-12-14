@@ -85,11 +85,14 @@ HloInstruction* Reshape(HloInstruction* input,
 absl::StatusOr<bool> Eligible(const HloReduceScatterInstruction* rs,
                               const HloDotInstruction* dot,
                               int64_t partitions) {
+  if (!dot || rs->operand_count() != 1) {
+    return false;
+  }
   const PrimitiveType type = rs->shape().element_type();
   if (type != BF16 && type != F16 && type != F32 && type != F64) {
     return false;
   }
-  if (!dot || dot->shape().element_type() != type || rs->operand_count() != 1 ||
+  if (dot->shape().element_type() != type ||
       rs->shape().dimensions().size() != 3 || rs->scatter_dimension() < 1 ||
       rs->scatter_dimension() > 2 || !rs->use_global_device_ids() ||
       !rs->channel_id() || rs->constrain_layout() ||

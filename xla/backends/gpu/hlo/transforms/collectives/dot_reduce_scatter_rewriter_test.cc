@@ -108,6 +108,53 @@ TEST_F(DotReduceScatterRewriterTest, SkipsIntegerDots) {
   EXPECT_FALSE(changed);
 }
 
+TEST_F(DotReduceScatterRewriterTest, SkipsMixedPrecisionDot) {
+  constexpr char kHlo[] = R"hlo(
+HloModule mixed_precision, num_partitions=2
+
+sum {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT c = f32[] add(a, b)
+}
+ENTRY main {
+  x = bf16[9,4,4096] parameter(0)
+  g = bf16[9,4,4096] parameter(1)
+  d = f32[9,4096,4096] dot(x, g), lhs_batch_dims={0}, rhs_batch_dims={0},
+    lhs_contracting_dims={1}, rhs_contracting_dims={1}
+  ROOT r = f32[9,2048,4096] reduce-scatter(d), dimensions={1},
+    replica_groups={{0,1}}, channel_id=1, use_global_device_ids=true, to_apply=sum
+})hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       RunHloPass(DotReduceScatterRewriter(), module.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(DotReduceScatterRewriterTest, SkipsVariadicReduceScatter) {
+  constexpr char kHlo[] = R"hlo(
+HloModule variadic, num_partitions=2
+
+sum {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT c = f32[] add(a, b)
+}
+ENTRY main {
+  x = f32[9,4,4096] parameter(0)
+  g = f32[9,4,4096] parameter(1)
+  d = f32[9,4096,4096] dot(x, g), lhs_batch_dims={0}, rhs_batch_dims={0},
+    lhs_contracting_dims={1}, rhs_contracting_dims={1}
+  ROOT r = (f32[9,2048,4096], f32[9,2048,4096]) reduce-scatter(d, d),
+    dimensions={1}, replica_groups={{0,1}}, channel_id=1,
+    use_global_device_ids=true, to_apply=sum
+})hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       RunHloPass(DotReduceScatterRewriter(), module.get()));
+  EXPECT_FALSE(changed);
+}
+
 TEST_F(DotReduceScatterRewriterTest, UsesSeparateExchangesForSelfDot) {
   constexpr char kSelfDot[] = R"(
 HloModule self_dot, num_partitions=2
