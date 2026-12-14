@@ -2076,6 +2076,9 @@ CudaExecutor::CreateDeviceDescription(int device_ordinal) {
 
   int64_t l2_cache_bytes =
       GetDeviceAttribute(CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE, device).value();
+  // No L1 is listed, as CUDA does not report its size.
+  ABSL_RETURN_IF_ERROR(desc.set_data_caches(
+      {DataCacheInfo{/*level=*/2, l2_cache_bytes, /*num_instances=*/1}}));
 
   absl::StatusOr<int> mem_clock_khz =
       GetDeviceAttribute(CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE, device_ordinal);
@@ -2182,9 +2185,6 @@ CudaExecutor::CreateDeviceDescription(int device_ordinal) {
   int core_count = GetMultiprocessorCount(device).value();
   desc.set_core_count(core_count);
   const GpuComputeCapability gpu_cc(cc);
-  // No L1 is listed, as CUDA does not report its size.
-  ABSL_RETURN_IF_ERROR(desc.set_data_caches(
-      {DataCacheInfo{/*level=*/2, l2_cache_bytes, /*num_instances=*/1}}));
   desc.set_fpus_per_core(GetFpusPerCore(gpu_cc));
   desc.set_threads_per_core_limit(
       GetMaxThreadsPerMultiprocessor(device).value());
