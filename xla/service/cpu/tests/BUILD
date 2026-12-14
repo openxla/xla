@@ -97,7 +97,6 @@ xla_test(
         "//xla/service:executable",
         "//xla/service/cpu:cpu_compiler_pure",
         "//xla/service/cpu:cpu_executable",
-        "//xla/tests:hlo_interpreter_reference_mixin",
         "//xla/tests:hlo_pjrt_test_base",
         "//xla/tests:literal_test_util",
         "//xla/tsl/platform:test",

@@ -828,7 +828,10 @@ TEST_P(PackedArithmeticTest, PreservesContiguousLanesThroughLowering) {
       *mlir_context, *fusion, buffer_assignment.get(), "f",
       /*num_work_groups=*/1);
   ASSERT_OK(result.kernel.status());
-  FusionCompiler compiler(mlir_context.get(), {.vector_width = 256});
+  FusionCompiler compiler(
+      mlir_context.get(),
+      FusionCompiler::Options{/*vector_width=*/256, /*verification_level=*/1,
+                              /*fast_min_max=*/false});
   ASSERT_OK_AND_ASSIGN(
       auto kernel, compiler.Compile(std::move(*result.kernel).TakeSource()));
   EXPECT_THAT(kernel.ToString(),
@@ -842,6 +845,7 @@ INSTANTIATE_TEST_SUITE_P(
         PackedArithmeticCase{"f64[1025,1]{1,0}", "<(4|8) x double>"},
         PackedArithmeticCase{"f32[1025,1,1]{2,1,0}", "<8 x float>"},
         PackedArithmeticCase{"f32[1,1025]{1,0}", "<8 x float>"},
+        PackedArithmeticCase{"f32[1,1025]{0,1}", "<8 x float>"},
         PackedArithmeticCase{"f32[1,1]{1,0}", "float"}));
 
 }  // namespace

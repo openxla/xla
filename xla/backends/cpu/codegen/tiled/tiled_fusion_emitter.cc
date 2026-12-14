@@ -119,7 +119,7 @@ int64_t EvaluateSymbolicCost(
     // non-unit dimension so column vectors get the same cost as flat vectors.
     auto minor_to_major = LayoutUtil::MinorToMajor(shape.layout());
     auto contiguous = absl::c_find_if(minor_to_major, [&](int64_t dim) {
-      return shape.dimensions(dim) != 1 || shape.is_dynamic_dimension(dim);
+      return shape.dimensions(dim) != 1;
     });
     // Effective scalars have already returned above.
     int64_t minor_dim_idx = *contiguous;
