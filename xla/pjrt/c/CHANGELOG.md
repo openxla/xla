@@ -1,5 +1,10 @@
 # PJRT C API changelog
 
+## 0.121
+
+*   Added `PJRT_Extension_Type::PJRT_Extension_Type_ExecutionGraph` and
+    `PJRT_ExecutionGraph_Extension` (experimental).
+
 ## 0.120
 
 *   Added type F8E5M3FNU.
