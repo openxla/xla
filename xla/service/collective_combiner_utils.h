@@ -16,10 +16,12 @@ limitations under the License.
 #ifndef XLA_SERVICE_COLLECTIVE_COMBINER_UTILS_H_
 #define XLA_SERVICE_COLLECTIVE_COMBINER_UTILS_H_
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
@@ -81,25 +83,82 @@ absl::StatusOr<bool> CombineInstructionsByKey(
   // same key that might be combined together.
   absl::flat_hash_map<HloInstruction*, K> keys;
   absl::flat_hash_map<K, absl::flat_hash_set<HloInstruction*>> groups;
+  int64_t num_combinable_groups = 0;
 
   for (HloInstruction* instruction : computation->instructions()) {
     std::optional<K> key = key_fn(instruction);
     if (key) {
       keys.insert({instruction, *key});
-      groups[*key].insert(instruction);
+      auto& group_set = groups[*key];
+      group_set.insert(instruction);
+      if (group_set.size() == 2) {
+        ++num_combinable_groups;
+      }
     }
   }
+
+  if (num_combinable_groups == 0) {
+    return false;
+  }
+
+  auto erase_key = [&](auto key_it) {
+    HloInstruction* inst = key_it->first;
+    auto group_it = groups.find(key_it->second);
+    if (group_it != groups.end()) {
+      const bool was_combinable = group_it->second.size() > 1;
+      group_it->second.erase(inst);
+      if (was_combinable && group_it->second.size() <= 1) {
+        --num_combinable_groups;
+      }
+    }
+    keys.erase(key_it);
+  };
 
   bool changed = false;
   // Only a combine can change the graph, so the reachability map and the post
   // order stay valid until then. A null map means they have to be rebuilt.
+  // Collective (depth, height) for remaining keys stays valid across combines
+  // whenever all instructions in a combined group share identical (depth,
+  // height) and have no control dependencies.
   std::unique_ptr<HloReachabilityMap> reachability;
   std::vector<HloInstruction*> post_order;
+  absl::flat_hash_map<const HloInstruction*, std::pair<int32_t, int32_t>>
+      key_depth_height;
+  bool depth_height_valid = false;
+
+  auto is_collective_opcode = [](const HloInstruction* inst) {
+    HloOpcode op = inst->opcode();
+    if (op == HloOpcode::kAsyncStart) {
+      op = inst->async_wrapped_opcode();
+    }
+    switch (op) {
+      case HloOpcode::kAllGather:
+      case HloOpcode::kAllGatherStart:
+      case HloOpcode::kAllReduce:
+      case HloOpcode::kAllReduceStart:
+      case HloOpcode::kAllToAll:
+      case HloOpcode::kCollectiveBroadcast:
+      case HloOpcode::kCollectivePermute:
+      case HloOpcode::kCollectivePermuteStart:
+      case HloOpcode::kCollectiveReduce:
+      case HloOpcode::kRaggedAllToAll:
+      case HloOpcode::kReduceScatter:
+        return true;
+      default:
+        return false;
+    }
+  };
 
   // Keys are removed after the instruction is combined (or never will be).
-  while (!keys.empty()) {
+  while (num_combinable_groups > 0) {
     std::vector<HloInstruction*> to_combine;
     int64_t to_combine_bytes = 0;
+    int32_t group_min_depth = 0;
+    int32_t group_max_depth = 0;
+    int32_t group_min_height = 0;
+    int32_t group_max_height = 0;
+    bool all_collective_opcodes = true;
+    bool any_control_deps = false;
     absl::flat_hash_set<HloInstruction*>* group = nullptr;
 
     // Recompute reachability after every combine group because we can't
@@ -108,15 +167,85 @@ absl::StatusOr<bool> CombineInstructionsByKey(
     if (reachability == nullptr) {
       reachability = HloReachabilityMap::Build(computation);
       post_order = computation->MakeInstructionPostOrder();
+      if (!depth_height_valid) {
+        const int32_t n = static_cast<int32_t>(post_order.size());
+        absl::flat_hash_map<const HloInstruction*, int32_t> inst_to_idx;
+        inst_to_idx.reserve(n);
+        std::vector<uint8_t> is_coll(n, 0);
+        std::vector<int32_t> key_indices;
+        key_indices.reserve(keys.size());
+        for (int32_t i = 0; i < n; ++i) {
+          const HloInstruction* inst = post_order[i];
+          inst_to_idx.emplace(inst, i);
+          const bool in_keys = keys.contains(inst);
+          if (in_keys) {
+            key_indices.push_back(i);
+          }
+          if (in_keys || is_collective_opcode(inst)) {
+            is_coll[i] = 1;
+          }
+        }
+        std::vector<int32_t> depth(n, 0);
+        std::vector<int32_t> edge_offsets;
+        edge_offsets.reserve(n + 1);
+        std::vector<int32_t> edge_preds;
+        edge_preds.reserve(n * 2);
+        for (int32_t i = 0; i < n; ++i) {
+          edge_offsets.push_back(static_cast<int32_t>(edge_preds.size()));
+          const HloInstruction* inst = post_order[i];
+          int32_t d = 0;
+          auto consider_pred = [&](const HloInstruction* pred) {
+            auto pred_it = inst_to_idx.find(pred);
+            if (pred_it != inst_to_idx.end()) {
+              const int32_t p = pred_it->second;
+              edge_preds.push_back(p);
+              d = std::max(d, depth[p] + static_cast<int32_t>(is_coll[p]));
+            }
+          };
+          for (const HloInstruction* operand : inst->operands()) {
+            consider_pred(operand);
+          }
+          for (const HloInstruction* pred : inst->control_predecessors()) {
+            consider_pred(pred);
+          }
+          depth[i] = d;
+        }
+        edge_offsets.push_back(static_cast<int32_t>(edge_preds.size()));
+
+        std::vector<int32_t> height(n, 0);
+        for (int32_t i = n - 1; i >= 0; --i) {
+          const int32_t contrib = height[i] + static_cast<int32_t>(is_coll[i]);
+          for (int32_t e = edge_offsets[i]; e < edge_offsets[i + 1]; ++e) {
+            const int32_t p = edge_preds[e];
+            if (contrib > height[p]) {
+              height[p] = contrib;
+            }
+          }
+        }
+
+        key_depth_height.clear();
+        key_depth_height.reserve(key_indices.size());
+        for (const int32_t idx : key_indices) {
+          key_depth_height.emplace(post_order[idx],
+                                   std::make_pair(depth[idx], height[idx]));
+        }
+        depth_height_valid = true;
+      }
     }
 
     for (HloInstruction* instruction : post_order) {
       auto it = keys.find(instruction);
       if (it == keys.end()) continue;
 
-      // If this is the first instruction, set the active group.
+      // If this is the first instruction, set the active group (skipping
+      // singleton groups that cannot combine with anything).
       if (to_combine.empty()) {
-        group = &groups.find(it->second)->second;
+        auto& cand_group = groups.find(it->second)->second;
+        if (cand_group.size() <= 1) {
+          erase_key(it);
+          continue;
+        }
+        group = &cand_group;
       }
 
       // Check instruction is in the active group.
@@ -134,7 +263,7 @@ absl::StatusOr<bool> CombineInstructionsByKey(
           instruction->operands().size() != 1) {
         VLOG(1) << "Skipping due to " << instruction->operands().size()
                 << " operands";
-        keys.erase(it);
+        erase_key(it);
         continue;
       }
 
@@ -149,11 +278,11 @@ absl::StatusOr<bool> CombineInstructionsByKey(
       // combine it with anything.
       if (instruction_bytes > combine_threshold_bytes) {
         VLOG(1) << "Size " << instruction_bytes << " above threshold.";
-        keys.erase(it);
+        erase_key(it);
         continue;
       }
 
-      if (to_combine_bytes + instruction_bytes > combine_threshold_bytes) {
+      if (to_combine_bytes > combine_threshold_bytes - instruction_bytes) {
         VLOG(1) << "Combined size threshold exceeded.";
         break;
       }
@@ -184,10 +313,45 @@ absl::StatusOr<bool> CombineInstructionsByKey(
         break;
       }
 
+      // Avoid combining a deeper/later instruction from one parallel branch
+      // with a shallower/earlier instruction from another independent branch
+      // (when DFS post-order visits one branch to completion before starting
+      // the next). Such a combine creates an artificial cross-branch dependency
+      // that strictly lengthens the collective critical path and serializes
+      // independent branches.
+      const auto [inst_depth, inst_height] = key_depth_height.at(instruction);
+      if (!to_combine.empty() && inst_depth < group_max_depth &&
+          inst_height > group_max_height) {
+        VLOG(1) << "Instruction " << instruction->ToShortString()
+                << " (depth=" << inst_depth << ", height=" << inst_height
+                << ") would serialize across independent branches with group "
+                   "(depth="
+                << group_max_depth << ", height=" << group_max_height
+                << "), skipping.";
+        if (computation->parent()
+                ->config()
+                .debug_options()
+                .xla_enable_enzyme_comms_opt()) {
+          continue;
+        }
+        break;
+      }
+
       VLOG(1) << "Adding instruction to set.";
+      if (to_combine.empty()) {
+        group_min_depth = group_max_depth = inst_depth;
+        group_min_height = group_max_height = inst_height;
+      } else {
+        group_min_depth = std::min(group_min_depth, inst_depth);
+        group_max_depth = std::max(group_max_depth, inst_depth);
+        group_min_height = std::min(group_min_height, inst_height);
+        group_max_height = std::max(group_max_height, inst_height);
+      }
+      all_collective_opcodes &= is_collective_opcode(instruction);
+      any_control_deps |= instruction->HasControlDependencies();
       to_combine.push_back(instruction);
       to_combine_bytes += instruction_bytes;
-      keys.erase(it);
+      erase_key(it);
 
       if (to_combine.size() >= combine_threshold_count) {
         VLOG(1) << "Combined count threshold reached.";
@@ -201,6 +365,11 @@ absl::StatusOr<bool> CombineInstructionsByKey(
       // Free the stale map now, so that it is gone before the next one is
       // built.
       reachability.reset();
+      if (!all_collective_opcodes || any_control_deps ||
+          group_min_depth != group_max_depth ||
+          group_min_height != group_max_height) {
+        depth_height_valid = false;
+      }
     }
   }
 

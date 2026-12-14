@@ -23,6 +23,8 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -31,6 +33,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "xla/hlo/analysis/hlo_reachability.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -278,17 +281,91 @@ static absl::Status EnforceOrderOfSendRecvChain(
 }
 
 static absl::Status EnforceOrderOfSendRecvChainRelativeToConflictingCollectives(
-    std::vector<DecomposedCp>& deco_post_order,
-    std::vector<HloInstruction*> conflicting_collectives) {
-  // Find last collective in send/recv chain.
-  if (deco_post_order.empty()) return absl::OkStatus();
-  HloInstruction* last_in_chain = deco_post_order.back().send_done;
-
-  // Add control dependencies from chain to all conflicting collectives.
-  for (HloInstruction* instr : conflicting_collectives) {
-    ABSL_RETURN_IF_ERROR(last_in_chain->AddControlDependencyTo(instr));
+    HloComputation* computation, std::vector<DecomposedCp>& deco_post_order,
+    std::vector<HloInstruction*> conflicting_collectives,
+    const absl::flat_hash_map<const HloInstruction*, int64_t>&
+        post_order_position) {
+  if (deco_post_order.empty()) {
+    return absl::OkStatus();
+  }
+  if (conflicting_collectives.empty()) {
+    return EnforceOrderOfSendRecvChain(deco_post_order);
   }
 
+  std::unique_ptr<HloReachabilityMap> reachability =
+      HloReachabilityMap::Build(computation);
+  const bool any_conflicting_precedes_chain =
+      absl::c_any_of(conflicting_collectives, [&](const HloInstruction* instr) {
+        return absl::c_any_of(deco_post_order, [&](const DecomposedCp& cp) {
+          return reachability->IsReachable(instr, cp.send) ||
+                 reachability->IsReachable(instr, cp.recv);
+        });
+      });
+
+  if (!any_conflicting_precedes_chain) {
+    // Fast path: no conflicting collective is an ancestor of any decomposed
+    // collective-permute (e.g., loop-entry pipeline parallelism). Chain the
+    // send/recv pairs and place all conflicting collectives after the chain.
+    ABSL_RETURN_IF_ERROR(EnforceOrderOfSendRecvChain(deco_post_order));
+    HloInstruction* last_in_chain = deco_post_order.back().send_done;
+    for (HloInstruction* instr : conflicting_collectives) {
+      ABSL_RETURN_IF_ERROR(last_in_chain->AddControlDependencyTo(instr));
+    }
+    return absl::OkStatus();
+  }
+
+  // General case: at least one conflicting collective precedes a decomposed
+  // collective-permute (e.g. cp_0 -> all_gather -> cp_1). Placing the
+  // conflicting collective after the end of the send/recv chain would create a
+  // cycle. Order all decomposed send/recv pairs and conflicting collectives
+  // consistently with the computation's original topological post-order so no
+  // conflicting collective can interleave inside any send/recv pair and no
+  // cycles can be formed.
+  struct OrderedEntry {
+    int64_t position;
+    DecomposedCp* decomposed_cp = nullptr;
+    HloInstruction* conflicting = nullptr;
+  };
+  std::vector<OrderedEntry> ordered;
+  ordered.reserve(deco_post_order.size() + conflicting_collectives.size());
+  for (DecomposedCp& cp : deco_post_order) {
+    ordered.push_back({post_order_position.at(cp.send), &cp, nullptr});
+  }
+  for (HloInstruction* instr : conflicting_collectives) {
+    ordered.push_back({post_order_position.at(instr), nullptr, instr});
+  }
+  absl::c_sort(ordered, [](const OrderedEntry& a, const OrderedEntry& b) {
+    return a.position < b.position;
+  });
+
+  DecomposedCp* last_decomposed = nullptr;
+  std::vector<HloInstruction*> pending_conflicting;
+  for (const OrderedEntry& entry : ordered) {
+    if (entry.decomposed_cp != nullptr) {
+      DecomposedCp* cur = entry.decomposed_cp;
+      if (pending_conflicting.empty()) {
+        if (last_decomposed != nullptr) {
+          ABSL_RETURN_IF_ERROR(
+              last_decomposed->send->AddControlDependencyTo(cur->recv));
+          ABSL_RETURN_IF_ERROR(
+              last_decomposed->send_done->AddControlDependencyTo(
+                  cur->recv_done));
+        }
+      } else {
+        for (HloInstruction* conf : pending_conflicting) {
+          ABSL_RETURN_IF_ERROR(conf->AddControlDependencyTo(cur->recv));
+        }
+        pending_conflicting.clear();
+      }
+      last_decomposed = cur;
+    } else {
+      if (last_decomposed != nullptr) {
+        ABSL_RETURN_IF_ERROR(last_decomposed->send_done->AddControlDependencyTo(
+            entry.conflicting));
+      }
+      pending_conflicting.push_back(entry.conflicting);
+    }
+  }
   return absl::OkStatus();
 }
 
@@ -339,7 +416,14 @@ absl::StatusOr<bool> CollectivePermuteDecomposer::RunImpl(
     std::vector<HloCollectivePermuteInstruction*> cps_to_decompose;
     HloCollectivePermuteInstruction* cp0_to_pipeline = nullptr;
     HloCollectivePermuteInstruction* cp1_to_pipeline = nullptr;
-    for (HloInstruction* instr : computation->MakeInstructionPostOrder()) {
+    std::vector<HloInstruction*> orig_post_order =
+        computation->MakeInstructionPostOrder();
+    absl::flat_hash_map<const HloInstruction*, int64_t> post_order_position;
+    post_order_position.reserve(orig_post_order.size());
+    for (int64_t i = 0; i < orig_post_order.size(); ++i) {
+      post_order_position[orig_post_order[i]] = i;
+    }
+    for (HloInstruction* instr : orig_post_order) {
       if (instr->opcode() == HloOpcode::kWhile) {
         // Collect while-body computations.
         while_bodies.insert(instr->while_body());
@@ -417,10 +501,12 @@ absl::StatusOr<bool> CollectivePermuteDecomposer::RunImpl(
       } else if (cp1_to_pipeline == cp) {
         pipeline_decision = "1";
       }
+      const int64_t orig_pos = post_order_position.at(cp);
       ABSL_ASSIGN_OR_RETURN(
           DecomposedCp decomposed_ops,
           DecomposeCollectivePermute(cp, computation, pipeline_decision,
                                      pipeline_parallelism_opt_level_));
+      post_order_position[decomposed_ops.send] = orig_pos;
       deco_post_order.push_back(decomposed_ops);
     }
 
@@ -434,14 +520,15 @@ absl::StatusOr<bool> CollectivePermuteDecomposer::RunImpl(
       AddCollectiveStreamAnnotationP2P(deco_post_order);
     }
 
-    // Enforce order of send/recv pairs at the beginning of the loop body. Also
-    // enforce all other conflicting collectives to follow the send/recv chain
-    // so that these cannot be scheduled in between the send/recv, which would
-    // also lead to deadlocks.
-    ABSL_RETURN_IF_ERROR(EnforceOrderOfSendRecvChain(deco_post_order));
+    // Enforce order of send/recv pairs relative to each other and to
+    // conflicting collectives so conflicting collectives cannot be scheduled
+    // between send/recv pairs (which would cause deadlocks), without creating
+    // dependency cycles when conflicting collectives precede a decomposed
+    // collective-permute.
     ABSL_RETURN_IF_ERROR(
         EnforceOrderOfSendRecvChainRelativeToConflictingCollectives(
-            deco_post_order, conflicing_collectives));
+            computation, deco_post_order, conflicing_collectives,
+            post_order_position));
 
     if (!cps_to_decompose.empty()) {
       changed = true;

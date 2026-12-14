@@ -52,6 +52,9 @@ struct AsyncOperationWindow {
 struct ComputationFencingInfo {
   // Schedule position of every instruction in the computation.
   absl::flat_hash_map<const HloInstruction*, int64_t> position;
+  // Longest chain of asynchronous operations strictly preceding each
+  // instruction in the computation DAG.
+  absl::flat_hash_map<const HloInstruction*, int64_t> async_depth;
   // Async operation windows, ordered by the schedule position of their start
   // operations.
   std::vector<AsyncOperationWindow> windows;
@@ -75,8 +78,29 @@ ComputationFencingInfo BuildComputationFencingInfo(
   ComputationFencingInfo info;
   const std::vector<HloInstruction*>& instructions = sequence.instructions();
   info.position.reserve(instructions.size());
+  info.async_depth.reserve(instructions.size());
   for (int64_t i = 0; i < instructions.size(); ++i) {
-    info.position[instructions[i]] = i;
+    const HloInstruction* instruction = instructions[i];
+    info.position[instruction] = i;
+    int64_t depth = 0;
+    auto consider_pred = [&](const HloInstruction* pred) {
+      auto it = info.async_depth.find(pred);
+      if (it == info.async_depth.end()) {
+        return;
+      }
+      int64_t pred_depth = it->second;
+      if (HloDataflowAnalysis::IsAsynchronousOperationStart(pred->opcode())) {
+        ++pred_depth;
+      }
+      depth = std::max(depth, pred_depth);
+    };
+    for (const HloInstruction* operand : instruction->operands()) {
+      consider_pred(operand);
+    }
+    for (const HloInstruction* pred : instruction->control_predecessors()) {
+      consider_pred(pred);
+    }
+    info.async_depth[instruction] = depth;
   }
   for (int64_t i = 0; i < instructions.size(); ++i) {
     HloInstruction* instruction = instructions[i];
@@ -233,12 +257,31 @@ absl::StatusOr<bool> SchedulerMemoryFencing::RunImpl(
     if (target_index >= info.windows.size()) {
       continue;
     }
-    HloInstruction* target = info.windows[target_index].start;
 
     // Fence every user: the buffer stays live until all of its users have
     // executed, so a single fenced user would not bound the live range — an
     // unfenced sibling could still be deferred arbitrarily far.
+    //
+    // Do not fence a user onto an async window with a strictly smaller DAG
+    // async depth than the user itself. In a computation with independent
+    // parallel branches (e.g., dual-branch/CFG graphs), the memory-minimizing
+    // reference schedule executes one branch to completion before starting the
+    // next; fencing the tail of branch 1 (high async depth) to the head of
+    // branch 2 (low async depth) would artificially serialize the branches and
+    // destroy cross-branch latency hiding. Advance to the first subsequent
+    // window at or beyond the user's async depth instead.
     for (HloInstruction* user : fenced.users) {
+      const int64_t user_depth = info.async_depth.at(user);
+      int64_t user_target_index = target_index;
+      while (user_target_index < info.windows.size() &&
+             info.async_depth.at(info.windows[user_target_index].start) <
+                 user_depth) {
+        ++user_target_index;
+      }
+      if (user_target_index >= info.windows.size()) {
+        continue;
+      }
+      HloInstruction* target = info.windows[user_target_index].start;
       if (user == target || !added_edges.insert({user, target}).second) {
         continue;
       }

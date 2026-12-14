@@ -1193,5 +1193,63 @@ TEST_F(DecomposerTest, OneSendRecvWithIndirectlyConflictingCollectives) {
       kCollectiveStreamP2P);
 }
 
+TEST_F(DecomposerTest, InterleavedConflictingAllGatherDoesNotCreateCycle) {
+  // When a conflicting collective (all-gather) lies between two decomposed
+  // collective-permutes (cp0 -> ag -> cp1), placing ag after cp1-send-done
+  // would create a cycle. Verify the pass orders cp0 -> ag -> cp1 without
+  // creating any cycles.
+  absl::string_view hlo = R"(
+  HloModule module
+
+  cond {
+    param = (u32[], f32[64]) parameter(0)
+    i = u32[] get-tuple-element(param), index=0
+    n = u32[] constant(2)
+    ROOT result = pred[] compare(i, n), direction=LT
+  }
+
+  body {
+    param = (u32[], f32[64]) parameter(0)
+    i = u32[] get-tuple-element(param), index=0
+    data = f32[64] get-tuple-element(param), index=1
+
+    cp0 = f32[64] collective-permute(data), channel_id=1,
+        source_target_pairs={{0,1},{1,2},{2,3}}
+    ag = f32[256] all-gather(cp0), channel_id=2, dimensions={0},
+        replica_groups={{0,1,2,3}}
+    sl = f32[64] slice(ag), slice={[0:64]}
+    cp1 = f32[64] collective-permute(sl), channel_id=3,
+        source_target_pairs={{0,1},{1,2},{2,3}}
+
+    c1 = u32[] constant(1)
+    i_ = u32[] add(i, c1)
+    ROOT result = (u32[], f32[64]) tuple(i_, cp1)
+  }
+
+  ENTRY test_computation {
+    c0 = u32[] constant(0)
+    a = f32[] constant(1.0)
+    data = f32[64] broadcast(a), dimensions={}
+    while_init = (u32[], f32[64]) tuple(c0, data)
+    ROOT while_result = (u32[], f32[64]) while(while_init), body=body,
+        condition=cond
+  })";
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      RunAndCheckHloRewrite(
+          hlo,
+          Pass(/*threshold_in_bytes=*/0,
+               DebugOptions::PIPELINE_PARALLELISM_OPT_LEVEL_DISABLE),
+          true));
+  // HloVerifier (run by RunAndCheckHloRewrite) confirms the graph is acyclic.
+  HloInstruction* ag = FindInstruction(module.get(), "ag");
+  Decomposed cp0 = FindComponents(module.get(), "cp0");
+  Decomposed cp1 = FindComponents(module.get(), "cp1");
+  ASSERT_THAT(ag, NotNull());
+  EXPECT_THAT(ag->control_predecessors(), ElementsAre(cp0.send_done));
+  EXPECT_THAT(cp1.recv->control_predecessors(), ElementsAre(ag));
+}
+
 }  // namespace
 }  // namespace xla

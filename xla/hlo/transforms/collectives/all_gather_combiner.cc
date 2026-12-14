@@ -46,12 +46,11 @@ limitations under the License.
 #include "xla/xla_data.pb.h"
 
 namespace xla {
-namespace {
 
 // Combines the elements of to_combine into a single AllGather op. All entries
 // in to_combine must be AllGather ops with exactly one operand and the same
 // preferred all_gather_dimension.
-absl::Status CombineAllGathers(
+/* static */ absl::Status AllGatherCombiner::CombineAllGathers(
     absl::Span<HloInstruction* const> to_combine, bool combine_by_dim,
     const AllGatherCombiner::PostCombineFn& post_combine) {
   if (to_combine.size() < 2) {
@@ -142,8 +141,6 @@ absl::Status CombineAllGathers(
 
   return absl::OkStatus();
 }
-
-}  // namespace
 
 /* static */ std::string& AllGatherCombiner::GetGroupKeyExtraArgs(
     AllGatherCombiner::GroupKey& key) {
