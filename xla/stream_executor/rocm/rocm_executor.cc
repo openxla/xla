@@ -1030,7 +1030,8 @@ RocmExecutor::CreateDeviceDescription(int device_ordinal) {
     int32_t xcc_count = 1;
     if (hipDeviceGetAttribute(&xcc_count, hipDeviceAttributeNumberOfXccs,
                               static_cast<hipDevice_t>(device_ordinal)) !=
-        hipSuccess) {
+            hipSuccess ||
+        xcc_count < 1) {
       xcc_count = 1;
     }
     auto get_caches = [&]() -> absl::StatusOr<std::vector<DataCacheInfo>> {
