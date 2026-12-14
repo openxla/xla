@@ -2884,7 +2884,48 @@ EmitFullyTiledSequentialDimensions(
   return bindings;
 }
 
-// Applies L2 tile reordering to the flat tile_id for kRaggedNonContracting and
+// Emits the 2-D grouped-grid program ID remapping over (num_outer × num_inner)
+// programs, grouping `gs` consecutive outer indices per inner index.
+Value EmitGroupedProgramIdRemapping(ImplicitLocOpBuilder& b, Value program_id,
+                                    int64_t num_outer, int64_t num_inner,
+                                    int64_t gs, int64_t num_pids,
+                                    bool is_outer_faster) {
+  const int64_t clamped_gs = std::min(gs, num_outer);
+  // Cast pid to i32 for arithmetic (Triton program IDs are 32-bit).
+  Value pid = Cast(b, program_id, b.getI32Type());
+  auto ci = [&](int64_t v) { return CreateConst(b, b.getI32Type(), v); };
+  Value g_val = ci(clamped_gs);
+  Value np_outer = ci(num_outer);
+  Value np_inner = ci(num_inner);
+  // num_pid_in_group = clamped_gs * num_inner
+  Value g_inner = arith::MulIOp::create(b, g_val, np_inner);
+  // group_id = pid / (clamped_gs * num_inner)
+  Value group_id = arith::DivSIOp::create(b, pid, g_inner);
+  // first_pid_outer = group_id * clamped_gs
+  Value first_pid_outer = arith::MulIOp::create(b, group_id, g_val);
+  // rem_in_group = pid % (clamped_gs * num_inner)
+  Value rem = arith::RemSIOp::create(b, pid, g_inner);
+  // group_size_outer = min(num_outer - first_pid_outer, clamped_gs)
+  Value outer_minus_first = arith::SubIOp::create(b, np_outer, first_pid_outer);
+  Value group_size_outer = arith::MinSIOp::create(b, outer_minus_first, g_val);
+  // pid_outer = first_pid_outer + (rem % group_size_outer)
+  Value pid_outer = arith::AddIOp::create(
+      b, first_pid_outer, arith::RemSIOp::create(b, rem, group_size_outer));
+  // pid_inner = rem / group_size_outer
+  Value pid_inner = arith::DivSIOp::create(b, rem, group_size_outer);
+  Value remapped =
+      is_outer_faster
+          ? arith::AddIOp::create(
+                b, arith::MulIOp::create(b, pid_inner, np_outer), pid_outer)
+          : arith::AddIOp::create(
+                b, arith::MulIOp::create(b, pid_outer, np_inner), pid_inner);
+  auto index = arith::IndexCastOp::create(b, b.getIndexType(), remapped);
+  // The remapping is a permutation, so it keeps the bounds of the program id.
+  index->setAttr("xla.range", b.getIndexArrayAttr({0, num_pids - 1}));
+  return index;
+}
+
+// Applies L2 tile reordering to the program id for kRaggedNonContracting and
 // kRaggedContracting ragged-dot fusions that set
 // BlockLevelFusionConfig.group_size > 1.
 //
@@ -2900,6 +2941,10 @@ EmitFullyTiledSequentialDimensions(
 //   pid_n            = (pid % num_pid_in_group) // group_size_m
 //   remapped_pid     = pid_m * num_pid_n + pid_n
 //
+// If the schedule traverses M faster than N, the last step is
+// `pid_n * num_pid_m + pid_m` instead, so that the schedule maps the remapped
+// pid back to (pid_m, pid_n).
+//
 // kRaggedContracting: applies the same algorithm over the 3-D grid
 // (G × K_tiles × N_tiles), grouping G-slices so that `group_size` consecutive
 // G programs share the same (K_tile, N_tile) pair, keeping the RHS block hot
@@ -2914,38 +2959,47 @@ EmitFullyTiledSequentialDimensions(
 //   pid_kn           = (pid % num_pid_in_group) // group_size_g
 //   remapped_pid     = pid_g * KN_tiles + pid_kn
 //
-// Returns `raw_tile_id` unchanged when the fusion does not qualify (batch dims
-// present, group_size <= 1, or non-3D kRaggedContracting output tile).
-Value ApplyGroupSizeTileIdRemapping(ImplicitLocOpBuilder& b,
-                                    const HloFusionInstruction& fusion,
-                                    Value raw_tile_id) {
+// The schedule may swap K and N, but G always stays the slowest dimension, so
+// this holds for either order.
+//
+// Returns `program_id` unchanged when the fusion does not qualify (batch dims
+// present, group_size <= 1, non-3D kRaggedContracting output tile, ragged dot
+// is not the root, more than one tile per program, or i32 grid overflow).
+Value ApplyGroupSizeProgramIdRemapping(ImplicitLocOpBuilder& b,
+                                       const HloFusionInstruction& fusion,
+                                       const gpu::TilingSpace& tiling_space,
+                                       const gpu::Schedule& schedule,
+                                       Value program_id) {
+  // The tiles of a program are consecutive in the schedule, so permuting
+  // program ids would reorder whole runs of tiles rather than single tiles.
+  // Also bail out if num_pids exceeds i32 (Triton program IDs are 32-bit).
+  if (schedule.GetNumTilesPerPid() > 1 || schedule.num_pids <= 1 ||
+      schedule.num_pids > std::numeric_limits<int32_t>::max()) {
+    return program_id;
+  }
+
   // Read group_size from the fusion backend config.
   auto gpu_config_or = fusion.backend_config<xla::gpu::GpuBackendConfig>();
   if (!gpu_config_or.ok()) {
-    return raw_tile_id;
+    return program_id;
   }
   const xla::gpu::GpuBackendConfig& gpu_config = *gpu_config_or;
   if (!gpu_config.fusion_backend_config().has_block_level_fusion_config()) {
-    return raw_tile_id;
+    return program_id;
   }
   const xla::xtile::BlockLevelFusionConfig& blk_cfg =
       gpu_config.fusion_backend_config().block_level_fusion_config();
-  const int gs = std::max(1, blk_cfg.group_size());
+  const int64_t gs = std::max<int64_t>(1, blk_cfg.group_size());
   if (gs <= 1) {
-    return raw_tile_id;
+    return program_id;
   }
 
-  // Find the kRaggedDot inside the fusion.
-  const HloComputation* comp = fusion.fused_instructions_computation();
-  const HloRaggedDotInstruction* rd = nullptr;
-  for (const HloInstruction* instr : comp->instructions()) {
-    if (instr->opcode() == HloOpcode::kRaggedDot) {
-      rd = ::xla::Cast<HloRaggedDotInstruction>(instr);
-      break;
-    }
-  }
+  // The grid below is derived from the ragged dot's shape, which only matches
+  // the schedule if the ragged dot is the root.
+  const auto* rd =
+      ::xla::DynCast<HloRaggedDotInstruction>(fusion.fused_expression_root());
   if (rd == nullptr) {
-    return raw_tile_id;
+    return program_id;
   }
 
   const auto& rdims = rd->ragged_dot_dimension_numbers();
@@ -2957,109 +3011,78 @@ Value ApplyGroupSizeTileIdRemapping(ImplicitLocOpBuilder& b,
       absl::c_count(ddims.lhs_batch_dimensions(), ragged_lhs) > 0;
 
   // Batch variants are not supported for either remapping.
-  if (is_batch) {
-    return raw_tile_id;
+  if (is_batch || !ddims.lhs_batch_dimensions().empty()) {
+    return program_id;
   }
 
   if (!is_contracting) {
     // ---- kRaggedNonContracting: (M, N) 2-D grid grouping ----
     // Only handle the no-batch, 2-D grid case ([M, N] output tile).
     if (blk_cfg.output_tiles_size() < 1 ||
-        blk_cfg.output_tiles(0).sizes_size() != 2) {
-      return raw_tile_id;
+        blk_cfg.output_tiles(0).sizes_size() != 2 ||
+        rd->shape().dimensions().size() != 2) {
+      return program_id;
     }
 
-    // Grid dimensions: num_pid_m × num_pid_n programs.
-    const int64_t BLOCK_M = blk_cfg.output_tiles(0).sizes(0);
-    const int64_t BLOCK_N = blk_cfg.output_tiles(0).sizes(1);
-    const int64_t M_total = rd->shape().dimensions(0);
-    const int64_t N_total = rd->shape().dimensions(1);
-    const int64_t num_pid_m = (M_total + BLOCK_M - 1) / BLOCK_M;
-    const int64_t num_pid_n = (N_total + BLOCK_N - 1) / BLOCK_N;
-
-    if (num_pid_m <= 1 || num_pid_n <= 0) {
-      return raw_tile_id;  // Nothing to reorder.
+    const gpu::TilingSpace::DimensionInfo& m_dim =
+        tiling_space.GetDimensionInfo(*rd, 0);
+    const gpu::TilingSpace::DimensionInfo& n_dim =
+        tiling_space.GetDimensionInfo(*rd, 1);
+    if (m_dim.type != gpu::TilingSpace::DimensionSemantics::kParallel ||
+        n_dim.type != gpu::TilingSpace::DimensionSemantics::kParallel) {
+      return program_id;
+    }
+    const int64_t num_pid_m = tiling_space.GetNumTiles(m_dim);
+    const int64_t num_pid_n = tiling_space.GetNumTiles(n_dim);
+    if (num_pid_m <= 1 || num_pid_n <= 0 ||
+        num_pid_m > schedule.num_pids / num_pid_n ||
+        num_pid_m * num_pid_n != schedule.num_pids) {
+      return program_id;
     }
 
-    // Cast pid to i32 for arithmetic (Triton program IDs are 32-bit).
-    Value pid = Cast(b, raw_tile_id, b.getI32Type());
-    auto ci = [&](int64_t v) { return CreateConst(b, b.getI32Type(), v); };
-    Value G = ci(gs);
-    Value npm = ci(num_pid_m);
-    Value npn = ci(num_pid_n);
-    // num_pid_in_group = group_size * num_pid_n
-    Value g_npn = arith::MulIOp::create(b, G, npn);
-    // group_id = pid / (group_size * num_pid_n)
-    Value group_id = arith::DivSIOp::create(b, pid, g_npn);
-    // first_pid_m = group_id * group_size
-    Value first_pid_m = arith::MulIOp::create(b, group_id, G);
-    // rem_in_group = pid % (group_size * num_pid_n)
-    Value rem = arith::RemSIOp::create(b, pid, g_npn);
-    // group_size_m = min(num_pid_m - first_pid_m, group_size)
-    Value npm_minus_first = arith::SubIOp::create(b, npm, first_pid_m);
-    Value group_size_m = arith::MinSIOp::create(b, npm_minus_first, G);
-    // pid_m = first_pid_m + (rem % group_size_m)
-    Value pid_m = arith::AddIOp::create(
-        b, first_pid_m, arith::RemSIOp::create(b, rem, group_size_m));
-    // pid_n = rem / group_size_m
-    Value pid_n = arith::DivSIOp::create(b, rem, group_size_m);
-    // remapped flat index = pid_m * num_pid_n + pid_n
-    Value remapped =
-        arith::AddIOp::create(b, arith::MulIOp::create(b, pid_m, npn), pid_n);
-    // Cast back to index type for EmitterContext.
-    return arith::IndexCastOp::create(b, b.getIndexType(), remapped);
+    // M and N are the only parallel dims, so M is the faster one iff its tile
+    // index differs between the first two programs.
+    const bool is_m_faster =
+        schedule.GetPidExpr(m_dim.id.value()).Evaluate({1}) == 1;
+    return EmitGroupedProgramIdRemapping(b, program_id, num_pid_m, num_pid_n,
+                                         gs, schedule.num_pids, is_m_faster);
   }
 
   // ---- kRaggedContracting: (G, KN) 3-D grid grouping.
   // Output tile = [G=1, BLOCK_K, BLOCK_N] → sizes_size() == 3.
   if (blk_cfg.output_tiles_size() < 1 ||
-      blk_cfg.output_tiles(0).sizes_size() != 3) {
-    return raw_tile_id;
+      blk_cfg.output_tiles(0).sizes_size() != 3 ||
+      rd->shape().dimensions().size() != 3) {
+    return program_id;
   }
 
-  // Grid: G × K_tiles × N_tiles programs.
-  // G plays the role of M, KN_tiles = K_tiles * N_tiles plays the role of N.
-  // rd->shape() = (G, K_output, N_output).
-  const int64_t BLOCK_K = blk_cfg.output_tiles(0).sizes(1);
-  const int64_t BLOCK_N = blk_cfg.output_tiles(0).sizes(2);
-  const int64_t num_pid_g = rd->shape().dimensions(0);
-  const int64_t K_output = rd->shape().dimensions(1);
-  const int64_t N_output = rd->shape().dimensions(2);
-  const int64_t K_tiles = (K_output + BLOCK_K - 1) / BLOCK_K;
-  const int64_t N_tiles = (N_output + BLOCK_N - 1) / BLOCK_N;
-  const int64_t num_pid_kn = K_tiles * N_tiles;
-
-  if (num_pid_g <= 1 || num_pid_kn <= 0) {
-    return raw_tile_id;  // Nothing to reorder.
+  const gpu::TilingSpace::DimensionInfo& g_dim =
+      tiling_space.GetDimensionInfo(*rd, 0);
+  const gpu::TilingSpace::DimensionInfo& k_dim =
+      tiling_space.GetDimensionInfo(*rd, 1);
+  const gpu::TilingSpace::DimensionInfo& n_dim =
+      tiling_space.GetDimensionInfo(*rd, 2);
+  if (g_dim.type != gpu::TilingSpace::DimensionSemantics::kParallel ||
+      k_dim.type != gpu::TilingSpace::DimensionSemantics::kParallel ||
+      n_dim.type != gpu::TilingSpace::DimensionSemantics::kParallel) {
+    return program_id;
+  }
+  const int64_t num_pid_g = tiling_space.GetNumTiles(g_dim);
+  const int64_t k_tiles = tiling_space.GetNumTiles(k_dim);
+  const int64_t n_tiles = tiling_space.GetNumTiles(n_dim);
+  if (num_pid_g <= 1 || k_tiles <= 0 || n_tiles <= 0 ||
+      k_tiles > schedule.num_pids / n_tiles) {
+    return program_id;
+  }
+  const int64_t num_pid_kn = k_tiles * n_tiles;
+  if (num_pid_g > schedule.num_pids / num_pid_kn ||
+      num_pid_g * num_pid_kn != schedule.num_pids) {
+    return program_id;
   }
 
-  // Cast pid to i32 for arithmetic (Triton program IDs are 32-bit).
-  Value pid = Cast(b, raw_tile_id, b.getI32Type());
-  auto ci = [&](int64_t v) { return CreateConst(b, b.getI32Type(), v); };
-  Value GS = ci(gs);
-  Value npg = ci(num_pid_g);
-  Value npkn = ci(num_pid_kn);
-  // num_pid_in_group = group_size * num_pid_kn
-  Value gs_npkn = arith::MulIOp::create(b, GS, npkn);
-  // group_id = pid / (group_size * num_pid_kn)
-  Value group_id = arith::DivSIOp::create(b, pid, gs_npkn);
-  // first_pid_g = group_id * group_size
-  Value first_pid_g = arith::MulIOp::create(b, group_id, GS);
-  // rem_in_group = pid % (group_size * num_pid_kn)
-  Value rem = arith::RemSIOp::create(b, pid, gs_npkn);
-  // group_size_g = min(num_pid_g - first_pid_g, group_size)
-  Value npg_minus_first = arith::SubIOp::create(b, npg, first_pid_g);
-  Value group_size_g = arith::MinSIOp::create(b, npg_minus_first, GS);
-  // pid_g = first_pid_g + (rem % group_size_g)
-  Value pid_g = arith::AddIOp::create(
-      b, first_pid_g, arith::RemSIOp::create(b, rem, group_size_g));
-  // pid_kn = rem / group_size_g
-  Value pid_kn = arith::DivSIOp::create(b, rem, group_size_g);
-  // remapped flat index = pid_g * num_pid_kn + pid_kn
-  Value remapped =
-      arith::AddIOp::create(b, arith::MulIOp::create(b, pid_g, npkn), pid_kn);
-  // Cast back to index type for EmitterContext.
-  return arith::IndexCastOp::create(b, b.getIndexType(), remapped);
+  return EmitGroupedProgramIdRemapping(b, program_id, num_pid_g, num_pid_kn, gs,
+                                       schedule.num_pids,
+                                       /*is_outer_faster=*/false);
 }
 
 struct RootInsertTarget {
@@ -3147,13 +3170,6 @@ absl::Status EmitTilesForProgramId(
     tile_id = for_op.getInductionVar();
     b.setInsertionPointToStart(for_op.getBody());
   }
-  // Apply GROUP_SIZE L2 tile reordering for kRaggedNonContracting and
-  // kRaggedContracting ragged-dot fusions where
-  // BlockLevelFusionConfig.group_size > 1.  The remapping transforms the flat
-  // tile id to an L2-friendly tile coordinate before EmitterContext is
-  // constructed, so that all EvaluateTilingParameters calls automatically yield
-  // the reordered tile coordinates.
-  tile_id = ApplyGroupSizeTileIdRemapping(b, fusion, tile_id);
   EmitterContext emitter_ctx{b,        &fusion, program_id,        tile_id,
                              schedule, fn,      tiled_computation, is_cpu};
 
@@ -3216,6 +3232,10 @@ absl::Status EmitGeneric(ImplicitLocOpBuilder& b,
   // lost when identity apply_indexing ops are folded.
   fn.setArgAttr(mlir::cast<mlir::BlockArgument>(program_id).getArgNumber(),
                 "xla.range", b.getIndexArrayAttr({0, schedule.num_pids - 1}));
+  // Remap before EmitterContext is constructed, so that all
+  // EvaluateTilingParameters calls yield the reordered tile coordinates.
+  program_id = ApplyGroupSizeProgramIdRemapping(
+      b, fusion, tiled_computation.tiling_space(), schedule, program_id);
 
   const HloComputation* computation = fusion.fused_instructions_computation();
   ABSL_RETURN_IF_ERROR(EmitTilesForProgramId(
