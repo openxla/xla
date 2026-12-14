@@ -341,10 +341,10 @@ absl::StatusOr<int> GetDeviceAttribute(CUdevice_attribute attribute,
 absl::StatusOr<std::string> GetDeviceName(CUdevice device) {
   std::array<char, 64> chars;
   ABSL_RETURN_IF_ERROR(
-      cuda::ToStatus(cuDeviceGetName(chars.begin(), chars.size() - 1, device),
+      cuda::ToStatus(cuDeviceGetName(chars.data(), chars.size() - 1, device),
                      "Failed to get device name"));
   chars[chars.size() - 1] = '\0';
-  return chars.begin();
+  return std::string(chars.data());
 }
 
 // Returns the compute capability for the device; i.e (3, 5).
@@ -1909,8 +1909,9 @@ absl::StatusOr<std::unique_ptr<Stream>> CudaExecutor::CreateStream(
 
 absl::StatusOr<std::unique_ptr<CudaStream>> CudaExecutor::CreateStream(
     std::optional<std::variant<StreamPriority, int>> priority,
-    CudaStreamType type) {
-  ABSL_ASSIGN_OR_RETURN(auto stream, CudaStream::Create(this, priority, type));
+    CudaStreamType type, const GreenContext* green_context) {
+  ABSL_ASSIGN_OR_RETURN(
+      auto stream, CudaStream::Create(this, priority, type, green_context));
   absl::MutexLock l(alive_gpu_streams_mu_);
   alive_gpu_streams_[stream->stream_handle()] = stream.get();
   return std::move(stream);

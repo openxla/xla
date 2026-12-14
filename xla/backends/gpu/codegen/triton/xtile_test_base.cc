@@ -34,7 +34,7 @@ limitations under the License.
 #include "mlir/IR/OwningOpRef.h"
 #include "xla/backends/gpu/codegen/triton/collective_emitter.h"
 #include "xla/backends/gpu/codegen/triton/xtile_compiler.h"
-#include "xla/backends/gpu/cost_model/triton_emitter_constraints.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/triton_emitter_constraints.h"
 #include "xla/codegen/tiling/tiled_hlo.h"
 #include "xla/codegen/tiling/tiling_space.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
@@ -50,9 +50,9 @@ limitations under the License.
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/service/decision.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/gpu_device_info_for_tests.h"
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/status_macros.h"
+#include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/util.h"
 
 namespace xla::gpu {

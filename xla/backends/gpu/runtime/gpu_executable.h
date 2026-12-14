@@ -33,6 +33,7 @@ limitations under the License.
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "xla/backends/cpu/target_machine_options.h"
+#include "xla/backends/gpu/executable/gpu_executable.pb.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/runtime/annotation.h"
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
@@ -52,7 +53,6 @@ limitations under the License.
 #include "xla/service/computation_layout.h"
 #include "xla/service/device_assignment.h"
 #include "xla/service/executable.h"
-#include "xla/service/gpu/gpu_executable.pb.h"
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo.pb.h"
@@ -463,10 +463,10 @@ class GpuExecutable : public HloModuleExecutable {
   std::unique_ptr<GpuAliasInfo> alias_info_;
 
   // The DebugOptions used at run time. These are the compile-time options from
-  // the module config, with `xla_dump_to` and
-  // `xla_gpu_experimental_nccl_window_symmetric` taken from the load-time
-  // options for loaded executables (see `FromProto`). If the executable has no
-  // module config at all, these are the options passed to `Create`.
+  // the module config, with load-time overrides from
+  // `ApplyLoadTimeDebugOptionsOverrides` applied for loaded executables (see
+  // `FromProto`). If the executable has no module config at all, these are the
+  // options passed to `Create`.
   //
   // This is a copy taken in `Create`. Changing the module config after that
   // (e.g. through `HloModule::mutable_config()`) doesn't affect execution.

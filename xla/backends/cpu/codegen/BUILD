@@ -15,7 +15,7 @@
 
 load("@xla//third_party/rules_python/python:py_test.bzl", "py_test")
 load("//xla:xla.default.bzl", "xla_cc_test", "xla_internal")
-load("//xla/tsl:tsl.bzl", "internal_visibility", "tsl_copts")
+load("//xla/tsl:tsl.bzl", "if_windows", "internal_visibility", "tsl_copts")
 load(
     "//xla/tsl/platform:build_config_root.bzl",
     "if_llvm_aarch32_available",
@@ -123,10 +123,32 @@ cc_library(
 )
 
 cc_library(
+    name = "page_committed_memory",
+    srcs = if_windows(
+        ["page_committed_memory_windows.cc"],
+        ["page_committed_memory_default.cc"],
+    ),
+    hdrs = ["page_committed_memory.h"],
+)
+
+xla_cc_test(
+    name = "page_committed_memory_test",
+    srcs = if_windows(
+        ["page_committed_memory_windows_test.cc"],
+        ["page_committed_memory_default_test.cc"],
+    ),
+    deps = [
+        ":page_committed_memory",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "contiguous_section_memory_manager",
     srcs = ["contiguous_section_memory_manager.cc"],
     hdrs = ["contiguous_section_memory_manager.h"],
     deps = [
+        ":page_committed_memory",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
         "@llvm-project//llvm:ExecutionEngine",
@@ -143,6 +165,7 @@ xla_cc_test(
     deps = [
         ":contiguous_section_memory_manager",
         "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:ExecutionEngine",
         "@llvm-project//llvm:Support",
     ],
 )
@@ -194,7 +217,6 @@ cc_library(
     deps = [
         ":kernel_api_ir_builder",
         ":object_buffer_identifier",
-        ":polynomial_approximations",
         ":target_machine_features",
         "//xla:util",
         "//xla:xla_proto_cc",
@@ -311,7 +333,6 @@ cc_library(
         "//xla/mlir_hlo",
         "//xla/service:dump",
         "//xla/tsl/framework/mlir:status_scoped_diagnostic_handler",
-        "@com_google_absl//absl/base:config",
         "@com_google_absl//absl/functional:any_invocable",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:vlog_is_on",
@@ -449,23 +470,6 @@ cc_library(
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/synchronization",
         "@llvm-project//llvm:ExecutionEngine",
-    ],
-)
-
-cc_library(
-    name = "polynomial_approximations",
-    srcs = ["polynomial_approximations.cc"],
-    hdrs = ["polynomial_approximations.h"],
-    deps = [
-        "//xla/codegen/intrinsic:string_interner",
-        "//xla/codegen/intrinsic:vec_name_mangler",
-        "//xla/service/llvm_ir:llvm_util",
-        "//xla/tsl/platform:logging",
-        "@com_google_absl//absl/strings:string_view",
-        "@llvm-project//llvm:Analysis",
-        "@llvm-project//llvm:Core",
-        "@llvm-project//llvm:Support",
-        "@llvm-project//llvm:TransformUtils",
     ],
 )
 
@@ -808,6 +812,7 @@ py_test(
     tags = [
         "no_oss",
     ],
+    type_checking = False,
     deps = [
         "//third_party/py/numpy",
         "//xla/backends/cpu/testlib",
@@ -852,6 +857,78 @@ xla_cc_test(
         "@llvm-project//llvm:OrcShared",
         "@llvm-project//llvm:Support",
         "@llvm-project//llvm:Target",
+        "@llvm-project//llvm:ir_headers",
+    ],
+)
+
+cc_library(
+    name = "shared_object_linker",
+    srcs = ["shared_object_linker.cc"],
+    hdrs = ["shared_object_linker.h"],
+    compatible_with = [],
+    visibility = internal_visibility([":friends"]),
+    deps = [
+        ":builtin_symbols",
+        ":ir_compiler",
+        "//xla:util",
+        "//xla/backends/cpu:target_machine_options",
+        "//xla/service/cpu:executable_proto_cc",
+        "//xla/tsl/platform:env",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/cleanup",
+        "@com_google_absl//absl/container:btree",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:any_span",
+        "@com_google_absl//absl/types:span",
+        "@llvm-project//lld:Common",
+        "@llvm-project//lld:ELF",  # buildcleaner: keep
+        "@llvm-project//llvm:AllTargetsAsmParsers",  # buildcleaner: keep
+        "@llvm-project//llvm:Object",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//llvm:Target",
+        "@llvm-project//llvm:TargetParser",
+        "@llvm-project//llvm:ir_headers",
+        "@tsl//tsl/platform:path",
+    ],
+)
+
+xla_cc_test(
+    name = "shared_object_linker_test",
+    srcs = ["shared_object_linker_test.cc"],
+    deps = [
+        ":builtin_symbols",
+        ":ir_compiler",
+        ":kernel_api_ir_builder",
+        ":shared_object_linker",
+        "//xla/backends/cpu:target_machine_options",
+        "//xla/service/cpu:executable_proto_cc",
+        "//xla/tsl/platform:env",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/cleanup",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:AsmParser",
+        "@llvm-project//llvm:BinaryFormat",
+        "@llvm-project//llvm:MC",
+        "@llvm-project//llvm:Object",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//llvm:Target",
+        "@llvm-project//llvm:TargetParser",
         "@llvm-project//llvm:ir_headers",
     ],
 )
@@ -976,6 +1053,7 @@ py_test(
     tags = [
         "no_oss",
     ],
+    type_checking = False,
     deps = [
         "//third_party/py/numpy",
         "//xla/backends/cpu/testlib",
@@ -992,6 +1070,7 @@ py_test(
     tags = [
         "no_oss",
     ],
+    type_checking = False,
     deps = [
         "//third_party/py/numpy",
         "//xla/backends/cpu/testlib",

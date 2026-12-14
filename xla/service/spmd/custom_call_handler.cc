@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -46,6 +47,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_sharding.h"
 #include "xla/hlo/parser/hlo_lexer.h"
 #include "xla/hlo/utils/hlo_sharding_util.h"
+#include "xla/layout_util.h"
 #include "xla/literal_util.h"
 #include "xla/service/custom_call_sharding_helper.h"
 #include "xla/service/dot_as_convolution_util.h"
@@ -54,6 +56,7 @@ limitations under the License.
 #include "xla/service/spmd/spmd_partitioner.h"
 #include "xla/service/spmd/spmd_partitioner_util.h"
 #include "xla/shape.h"
+#include "xla/shape_tree.h"
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
 #include "xla/tsl/platform/statusor.h"
@@ -157,6 +160,90 @@ bool IsTopKIndexOutputUsed(const HloInstruction* hlo) {
     }
   }
   return false;
+}
+
+absl::Status ValidatePassthroughCustomCall(const HloInstruction* hlo,
+                                           int64_t num_partitions) {
+  const absl::string_view target = hlo->custom_call_target();
+  const bool is_start = (target == "compute-on-start");
+  const bool is_done = (target == "compute-on-done");
+  if (!is_start && !is_done && target != "LayoutConstraint" &&
+      target != memory_annotations::kMoveToHostCustomCallTarget &&
+      target != memory_annotations::kMoveToDeviceCustomCallTarget &&
+      target != memory_annotations::kPinToDeviceCustomCallTarget &&
+      target != memory_annotations::kPinToDeviceSramCustomCallTarget) {
+    return absl::OkStatus();
+  }
+  if (!is_start &&
+      (hlo->operand_count() == 0 || (!is_done && hlo->operand_count() != 1))) {
+    return InvalidArgument("%s custom call has invalid operand count %d: %s",
+                           target, hlo->operand_count(), hlo->ToString());
+  }
+  if (!hlo->has_sharding()) {
+    return InvalidArgument("%s custom call must have a sharding: %s", target,
+                           hlo->ToString());
+  }
+  auto validate_sharding = [&](const Shape& shape, const HloSharding& sharding)
+      -> absl::StatusOr<ShapeTree<HloSharding>> {
+    if ((sharding.IsTuple() && !shape.IsTuple()) ||
+        (sharding.IsSingleDevice() && !sharding.UniqueDevice().has_value())) {
+      return InvalidArgument("%s invalid tuple/single-device sharding: %s",
+                             target, hlo->ToString());
+    }
+    ABSL_ASSIGN_OR_RETURN(ShapeTree<HloSharding> tree,
+                          sharding.AsShapeTree(shape));
+    for (const auto& [idx, leaf] : tree.leaves()) {
+      const Shape& subshape = ShapeUtil::GetSubshape(shape, idx);
+      if (leaf.IsTuple() || leaf.IsUnknownLeaf() ||
+          (!subshape.IsArray() && leaf.IsTiled()) ||
+          (subshape.IsOpaque() && leaf.IsSingleDeviceLeaf())) {
+        return InvalidArgument("%s has invalid leaf sharding: %s", target,
+                               hlo->ToString());
+      }
+    }
+    ABSL_RETURN_IF_ERROR(sharding.Validate(shape, num_partitions));
+    return tree;
+  };
+  ABSL_ASSIGN_OR_RETURN(ShapeTree<HloSharding> out_tree,
+                        validate_sharding(hlo->shape(), hlo->sharding()));
+  if (is_start) {
+    return absl::OkStatus();
+  }
+  for (const HloInstruction* operand : hlo->operands()) {
+    if (!operand->has_sharding() ||
+        !ShapeUtil::Compatible(operand->shape(), hlo->shape())) {
+      return InvalidArgument(
+          "%s operand missing sharding or shape mismatch: %s", target,
+          hlo->ToString());
+    }
+    ABSL_ASSIGN_OR_RETURN(ShapeTree<HloSharding> op_tree,
+                          validate_sharding(hlo->shape(), operand->sharding()));
+    for (const auto& [idx, op_leaf] : op_tree.leaves()) {
+      const HloSharding& out_leaf = out_tree.element(idx);
+      const bool op_sub = !op_leaf.IsManualLeaf() && op_leaf.IsManualSubgroup();
+      const bool out_sub =
+          !out_leaf.IsManualLeaf() && out_leaf.IsManualSubgroup();
+      if (op_leaf.IsManualLeaf() != out_leaf.IsManualLeaf() ||
+          op_sub != out_sub) {
+        return InvalidArgument("%s operand/output manual mode mismatch: %s",
+                               target, hlo->ToString());
+      }
+      if (op_sub) {
+        auto op_grp = hlo_sharding_util::GetManualSubgroupSharding(op_leaf);
+        auto out_grp = hlo_sharding_util::GetManualSubgroupSharding(out_leaf);
+        if (op_grp.device_groups.num_groups() !=
+                out_grp.device_groups.num_groups() ||
+            op_grp.device_groups.num_devices_per_group() !=
+                out_grp.device_groups.num_devices_per_group() ||
+            !AlignGroupsWithIfCompatible(out_grp, op_grp).has_value()) {
+          return InvalidArgument(
+              "%s incompatible manual-subgroup shardings: %s", target,
+              hlo->ToString());
+        }
+      }
+    }
+  }
+  return absl::OkStatus();
 }
 
 }  // namespace
@@ -1337,6 +1424,8 @@ absl::Status SpmdPartitioningVisitor::HandleCustomCall(HloInstruction* hlo) {
     return HandleCustomCallSPMDInternal_Wrap(hlo);
   }
 
+  ABSL_RETURN_IF_ERROR(ValidatePassthroughCustomCall(hlo, num_partitions_));
+
   if (hlo->sharding().IsSingleDevice()) {
     return HandleSingleDevice(hlo);
   }
@@ -1454,6 +1543,84 @@ absl::Status SpmdPartitioningVisitor::HandleCustomCall(HloInstruction* hlo) {
 
   return DefaultAction(hlo);
 }
+
+namespace {
+
+constexpr absl::string_view kDceSinkCustomCallTarget = "dce_sink";
+
+// Partitions `dce_sink` custom calls by consuming each operand's local shard
+// directly without introducing resharding collectives.
+class DceSinkCustomCallPartitioner : public CustomCallPartitioner {
+ public:
+  bool IsCustomCallShardable(const HloInstruction* instruction) const override {
+    return ShapeUtil::IsEmptyTuple(instruction->shape());
+  }
+
+  bool CanPropagateShardingToOperands(
+      const HloInstruction* instruction) const override {
+    return false;
+  }
+
+  bool CanSideEffectingHaveReplicatedSharding() const override { return true; }
+
+  std::optional<HloSharding> InferShardingFromOperands(
+      const HloInstruction* instruction) const override {
+    return HloSharding::Single(instruction->shape(), HloSharding::Replicate());
+  }
+
+  absl::Status Partition(spmd::SpmdPartitioningVisitor* partitioner,
+                         HloInstruction* hlo) const override {
+    TF_RET_CHECK(ShapeUtil::IsEmptyTuple(hlo->shape()))
+        << "Expected empty-tuple result for dce_sink: " << hlo->ToString();
+    auto* custom_call = Cast<HloCustomCallInstruction>(hlo);
+    std::vector<HloInstruction*> partitioned_operands;
+    partitioned_operands.reserve(hlo->operand_count());
+    for (HloInstruction* operand : hlo->operands()) {
+      partitioned_operands.push_back(
+          partitioner->GetPartitionedHlo(operand).hlo());
+    }
+
+    std::unique_ptr<HloInstruction> cloned =
+        hlo->CloneWithNewOperands(hlo->shape(), partitioned_operands);
+    if (custom_call->layout_constrained()) {
+      std::vector<Shape> operand_shapes_with_layout;
+      operand_shapes_with_layout.reserve(partitioned_operands.size());
+      for (int64_t i = 0; i < partitioned_operands.size(); ++i) {
+        Shape operand_shape = partitioned_operands[i]->shape();
+        ABSL_RETURN_IF_ERROR(LayoutUtil::CopyLayoutBetweenShapes(
+            custom_call->operand_shapes_with_layout()[i], &operand_shape));
+        operand_shapes_with_layout.push_back(std::move(operand_shape));
+      }
+      Cast<HloCustomCallInstruction>(cloned.get())
+          ->set_operand_shapes_with_layout(
+              std::move(operand_shapes_with_layout));
+    }
+
+    HloInstruction* partitioned_hlo =
+        partitioner->builder()->AddInstruction(std::move(cloned));
+    const HloSharding sharding =
+        hlo->has_sharding()
+            ? hlo->sharding().NormalizeTupleSharding(hlo->shape())
+            : HloSharding::Single(hlo->shape(), HloSharding::Replicate());
+    partitioned_hlo->set_sharding(sharding);
+    partitioner->SetPartitionedHlo(
+        hlo, PartitionedHlo(partitioned_hlo, hlo->shape(),
+                            partitioner->MakePartitioningState()));
+    return absl::OkStatus();
+  }
+};
+
+struct DceSinkPartitionerRegisterer {
+  DceSinkPartitionerRegisterer() {
+    RegisterCustomCallPartitioner(
+        kDceSinkCustomCallTarget,
+        std::make_unique<DceSinkCustomCallPartitioner>());
+  }
+};
+
+const DceSinkPartitionerRegisterer kDceSinkPartitionerRegisterer;
+
+}  // namespace
 
 }  // namespace spmd
 }  // namespace xla

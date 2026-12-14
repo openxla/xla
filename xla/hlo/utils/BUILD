@@ -57,6 +57,34 @@ xla_cc_test(
 )
 
 cc_library(
+    name = "reduction_kind_utils",
+    srcs = ["reduction_kind_utils.cc"],
+    hdrs = ["reduction_kind_utils.h"],
+    deps = [
+        "//xla:literal",
+        "//xla:literal_util",
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
+        "//xla/core/collectives:reduction_kind",
+        "//xla/hlo/ir:hlo",
+        "//xla/service:pattern_matcher",
+        "@com_google_absl//absl/base:core_headers",
+    ],
+)
+
+xla_cc_test(
+    name = "reduction_kind_utils_test",
+    srcs = ["reduction_kind_utils_test.cc"],
+    deps = [
+        ":reduction_kind_utils",
+        "//xla:literal",
+        "//xla:xla_data_proto_cc",
+        "//xla/core/collectives:reduction_kind",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "hlo_longest_prefix",
     srcs = ["hlo_longest_prefix.cc"],
     hdrs = ["hlo_longest_prefix.h"],
@@ -195,6 +223,7 @@ cc_library(
         "//xla/tsl/platform:errors",
         "//xla/tsl/platform:statusor",
         "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/container:btree",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",

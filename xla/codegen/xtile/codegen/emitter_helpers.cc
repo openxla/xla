@@ -41,6 +41,7 @@ limitations under the License.
 #include "mlir/Dialect/Arith/IR/ArithAttributes.h"
 #include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -48,6 +49,7 @@ limitations under the License.
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Location.h"
+#include "mlir/IR/OpDefinition.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "mlir/IR/Types.h"
@@ -78,6 +80,7 @@ limitations under the License.
 #include "xla/mlir_hlo/mhlo/transforms/transformation_helpers.h"
 #include "xla/primitive_util.h"
 #include "xla/shape.h"
+#include "xla/shape_util.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/types.h"
@@ -691,6 +694,9 @@ bool HasUnlegalizedI1Storage(mlir::Operation* op) {
   }
   if (auto select = mlir::dyn_cast<SelectBufferOp>(op)) {
     return IsI1MemRef(select.getType());
+  }
+  if (auto cast = mlir::dyn_cast<mlir::memref::ReinterpretCastOp>(op)) {
+    return IsI1MemRef(cast.getSource().getType()) || IsI1MemRef(cast.getType());
   }
   if (auto tiled = mlir::dyn_cast<TiledBufferInterface>(op)) {
     return tiled.getBuffer().getType().getElementType().isInteger(1) ||

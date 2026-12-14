@@ -34,7 +34,6 @@ limitations under the License.
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/OpImplementation.h"
 #include "mlir/IR/OperationSupport.h"
-#include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/TypeRange.h"
 #include "mlir/IR/Types.h"
 #include "mlir/IR/Value.h"
@@ -223,8 +222,9 @@ mlir::LogicalResult EntryFuncOp::verify() {
     }
   }
 
-  // Signal and scratch buffers are pointer tables (memref<Nxi64>) with one
-  // 64-bit address per GPU, so they must all share the same device count N.
+  // Signal buffers hold one 64-bit address per GPU (memref<Nxi64>). Scratch
+  // tables hold either one address per GPU or one per (slot, GPU) pair when
+  // flattened into a single table, so their size must be a multiple of N.
   if (mlir::Type signal_type = getSignalBufferType()) {
     if (!IsPeerTableMemRef(signal_type)) {
       return emitOpError()
@@ -235,11 +235,13 @@ mlir::LogicalResult EntryFuncOp::verify() {
         mlir::cast<mlir::MemRefType>(signal_type).getDimSize(0);
     for (mlir::Type scratch_type : getScratchBufferTypes()) {
       if (!IsPeerTableMemRef(scratch_type) ||
-          mlir::cast<mlir::MemRefType>(scratch_type).getDimSize(0) !=
-              world_size) {
-        return emitOpError() << "scratch buffer must be a static contiguous 1D "
-                                "i64 memref matching signal buffer size ("
-                             << world_size << "), got " << scratch_type;
+          mlir::cast<mlir::MemRefType>(scratch_type).getDimSize(0) %
+                  world_size !=
+              0) {
+        return emitOpError()
+               << "scratch buffer must be a static contiguous 1D i64 memref "
+                  "with size a multiple of signal buffer size ("
+               << world_size << "), got " << scratch_type;
       }
     }
   }

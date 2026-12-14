@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -53,10 +54,14 @@ limitations under the License.
 #include "xla/array.h"
 #include "xla/ef57.h"
 #include "xla/hlo/testlib/test.h"
+#include "xla/layout.h"
+#include "xla/layout_util.h"
 #include "xla/permutation_util.h"
 #include "xla/pjrt/transpose_kernels.h"
 #include "xla/pjrt/transpose_ops.h"
 #include "xla/pjrt/transpose_plan.h"
+#include "xla/shape.h"
+#include "xla/shape_util.h"
 #include "xla/tsl/lib/core/status_test_util.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/errors.h"
@@ -347,81 +352,84 @@ bool BumpIndices(absl::Span<int64_t const> shape, absl::Span<int64_t> indices) {
   return false;
 }
 
-// Helper to pad tiling to match shape rank. (Suffix alignment).
-std::vector<int64_t> PadTiling(absl::Span<int64_t const> shape,
-                               absl::Span<int64_t const> tiling) {
-  CHECK_LE(tiling.size(), shape.size());
-  std::vector<int64_t> full_tiling(shape.size(), 1);
-  absl::c_copy(tiling, full_tiling.end() - tiling.size());
-  return full_tiling;
-}
+// Reference implementation of XLA's nested tiling rule
+// (`LayoutUtil::LinearIndexForNestedTiling`), plus optional outer-tile byte
+// striding for `input_striding`.
+struct ExpandedAxis {
+  int dim;  // `[0, ndim)`, or `< 0` for left-padded size-1 synthetic dims.
+  int64_t unit_size;
+  int64_t extent;
+  int64_t stride;
+  bool is_inner;
+};
 
-std::vector<std::vector<int64_t>> PadTilings(
+std::vector<ExpandedAxis> ExpandTiling(
     absl::Span<int64_t const> shape,
-    absl::Span<const std::vector<int64_t>> tilings) {
-  std::vector<std::vector<int64_t>> full_tilings;
-  full_tilings.reserve(tilings.size());
-  for (const auto& t : tilings) {
-    full_tilings.push_back(PadTiling(shape, t));
+    absl::Span<const std::vector<int64_t>> tilings, int64_t elem_size_bytes,
+    absl::Span<int64_t const> outer_striding = {}) {
+  std::vector<ExpandedAxis> axes;
+  axes.reserve(shape.size() + tilings.size() * 2);
+  for (int d = 0; d < static_cast<int>(shape.size()); ++d) {
+    axes.push_back({d, 1, shape[d], 0, false});
   }
-  return full_tilings;
-}
-
-std::vector<int64_t> ComputeDefaultStrides(
-    absl::Span<int64_t const> shape, absl::Span<int64_t const> full_tiling,
-    int elem_size_bytes) {
-  CHECK_EQ(full_tiling.size(), shape.size());
-  std::vector<int64_t> strides(shape.size());
-  int64_t stride = elem_size_bytes;
-  for (int64_t t : full_tiling) {
-    stride *= t;
-  }
-
-  for (int i = shape.size() - 1; i >= 0; --i) {
-    strides[i] = stride;
-    stride *= CeilOfRatio(shape[i], full_tiling[i]);
-  }
-  return strides;
-}
-
-// Converts a multidimensional index `indices` into an array with `shape` and
-// multi-level tiling `full_tilings` (outermost to innermost, each level padded
-// to rank `shape.size()`) into a byte offset into a buffer.
-// `striding` is the stride between outermost tiles in bytes.
-int64_t IndexToByteOffset(absl::Span<int64_t const> shape,
-                          absl::Span<const std::vector<int64_t>> full_tilings,
-                          absl::Span<int64_t const> indices,
-                          absl::Span<int64_t const> striding,
-                          int elem_size_bytes) {
-  CHECK_EQ(shape.size(), indices.size());
-  CHECK_EQ(shape.size(), striding.size());
-  const int ndim = static_cast<int>(shape.size());
-  const int num_levels = static_cast<int>(full_tilings.size());
-  int64_t offset = 0;
-
-  // Strides within a tiling level are always the default major-to-minor strides
-  // from innermost level to outermost level.
-  int64_t intra_tile_stride = elem_size_bytes;
-  for (int l = num_levels - 1; l >= 0; --l) {
-    CHECK_EQ(full_tilings[l].size(), shape.size());
-    for (int d = ndim - 1; d >= 0; --d) {
-      const int64_t next_t = (l + 1 < num_levels) ? full_tilings[l + 1][d] : 1;
-      offset +=
-          ((indices[d] % full_tilings[l][d]) / next_t) * intra_tile_stride;
-      intra_tile_stride *= full_tilings[l][d] / next_t;
+  int next_synth = 0;
+  for (const auto& tile : tilings) {
+    const size_t k = tile.size();
+    if (k == 0) {
+      continue;
+    }
+    if (k > axes.size()) {
+      const size_t pad = k - axes.size();
+      std::vector<ExpandedAxis> synth;
+      synth.reserve(pad);
+      for (size_t i = 0; i < pad; ++i) {
+        synth.push_back({--next_synth, 1, 1, 0, false});
+      }
+      axes.insert(axes.begin(), synth.begin(), synth.end());
+    }
+    const size_t base = axes.size() - k;
+    std::vector<ExpandedAxis> old(axes.begin() + base, axes.end());
+    axes.resize(base);
+    for (size_t i = 0; i < k; ++i) {
+      if (old[i].is_inner) {
+        CHECK_EQ(old[i].extent % tile[i], 0);
+      }
+      axes.push_back({old[i].dim, old[i].unit_size * tile[i],
+                      CeilOfRatio(old[i].extent, tile[i]), 0, old[i].is_inner});
+    }
+    for (size_t i = 0; i < k; ++i) {
+      axes.push_back({old[i].dim, old[i].unit_size, tile[i], 0, true});
     }
   }
-  // Strides outside the outermost tiling are the input/outer strides.
-  for (int d = 0; d < ndim; ++d) {
-    const int64_t t0 = (num_levels > 0) ? full_tilings[0][d] : 1;
-    offset += (indices[d] / t0) * striding[d];
+  int64_t acc = elem_size_bytes;
+  for (int i = static_cast<int>(axes.size()) - 1; i >= 0; --i) {
+    axes[i].stride = acc;
+    acc *= axes[i].extent;
+  }
+  if (!outer_striding.empty()) {
+    CHECK_EQ(outer_striding.size(), shape.size());
+    for (ExpandedAxis& a : axes) {
+      if (!a.is_inner && a.dim >= 0) {
+        a.stride = outer_striding[a.dim];
+      }
+    }
+  }
+  return axes;
+}
+
+int64_t IndexToByteOffset(absl::Span<const ExpandedAxis> axes,
+                          absl::Span<int64_t const> indices) {
+  int64_t offset = 0;
+  for (const ExpandedAxis& a : axes) {
+    const int64_t idx = (a.dim >= 0) ? indices[a.dim] : 0;
+    offset += ((idx / a.unit_size) % a.extent) * a.stride;
   }
   return offset;
 }
 
 // Computes the size in bytes of a tiled array.
 int64_t SizeOfTiledArray(absl::Span<int64_t const> shape,
-                         absl::Span<int64_t const> tiling,
+                         absl::Span<const std::vector<int64_t>> tilings,
                          absl::Span<int64_t const> striding, int64_t elem_size,
                          int64_t* min_offset = nullptr) {
   for (int64_t dim : shape) {
@@ -432,21 +440,19 @@ int64_t SizeOfTiledArray(absl::Span<int64_t const> shape,
       return 0;
     }
   }
-  std::vector<int64_t> full_tiling = PadTiling(shape, tiling);
-  int64_t tile_size =
-      absl::c_accumulate(full_tiling, int64_t{1}, std::multiplies<int64_t>());
+  std::vector<ExpandedAxis> axes =
+      ExpandTiling(shape, tilings, elem_size, striding);
   int64_t min_offset_bytes = 0;
   int64_t max_offset_bytes = 0;
-  for (int i = 0; i < shape.size(); ++i) {
-    int64_t last_idx = (shape[i] - 1) / full_tiling[i];
-    int64_t term = last_idx * striding[i];
-    if (striding[i] > 0) {
+  for (const ExpandedAxis& a : axes) {
+    const int64_t term = (a.extent - 1) * a.stride;
+    if (term > 0) {
       max_offset_bytes += term;
     } else {
       min_offset_bytes += term;
     }
   }
-  max_offset_bytes += tile_size * elem_size;
+  max_offset_bytes += elem_size;
   if (min_offset) {
     *min_offset = min_offset_bytes;
   }
@@ -454,11 +460,9 @@ int64_t SizeOfTiledArray(absl::Span<int64_t const> shape,
 }
 
 int64_t SizeOfTiledArray(absl::Span<int64_t const> shape,
-                         absl::Span<int64_t const> tiling, int64_t elem_size) {
-  std::vector<int64_t> full_tiling = PadTiling(shape, tiling);
-  std::vector<int64_t> striding =
-      ComputeDefaultStrides(shape, full_tiling, elem_size);
-  return SizeOfTiledArray(shape, tiling, striding, elem_size);
+                         absl::Span<const std::vector<int64_t>> tilings,
+                         int64_t elem_size) {
+  return SizeOfTiledArray(shape, tilings, /*striding=*/{}, elem_size);
 }
 
 // Reference implementation: transpose using Eigen.
@@ -528,6 +532,39 @@ void FillRandom(absl::Span<T> input) {
   }
 }
 
+// Cross-checks `ExpandTiling` / `IndexToByteOffset` against XLA's
+// `LayoutUtil::LinearIndexForNestedTiling` on up to 16 sampled coordinates.
+void VerifyAxesMatchLayoutUtil(absl::Span<const int64_t> dims,
+                               absl::Span<const std::vector<int64_t>> tilings,
+                               int64_t elem_size,
+                               absl::Span<const ExpandedAxis> axes) {
+  if (tilings.empty()) {
+    return;
+  }
+  int64_t total = 1;
+  for (int64_t d : dims) {
+    if (d == 0) {
+      return;
+    }
+    total *= d;
+  }
+  Shape shape = ShapeUtil::MakeShape(S8, dims);
+  for (const auto& t : tilings) {
+    *shape.mutable_layout()->add_tiles() = Tile(t);
+  }
+  const int64_t step = std::max<int64_t>(1, (total - 1) / 15);
+  std::vector<int64_t> idx(dims.size(), 0);
+  for (int64_t linear = 0; linear < total; linear += step) {
+    int64_t rem = linear;
+    for (int d = static_cast<int>(dims.size()) - 1; d >= 0; --d) {
+      idx[d] = rem % dims[d];
+      rem /= dims[d];
+    }
+    EXPECT_EQ(IndexToByteOffset(axes, idx),
+              LayoutUtil::LinearIndexForNestedTiling(shape, idx) * elem_size);
+  }
+}
+
 // Reference implementation of transpose that handles tiling and striding.
 template <typename T>
 void ReferenceTranspose(absl::Span<int64_t const> dims,
@@ -535,13 +572,21 @@ void ReferenceTranspose(absl::Span<int64_t const> dims,
                         absl::Span<const std::vector<int64_t>> input_tilings,
                         absl::Span<int64_t const> input_striding,
                         absl::Span<const std::vector<int64_t>> output_tilings,
-                        absl::Span<int64_t const> output_striding,
                         absl::Span<const T> input, absl::Span<T> output,
                         int64_t input_base_offset_bytes = 0) {
   if (input.empty() || output.empty()) {
     return;
   }
   std::vector<int64_t> output_dims = Permute(dims, permutation);
+  std::vector<ExpandedAxis> input_axes =
+      ExpandTiling(dims, input_tilings, sizeof(T), input_striding);
+  std::vector<ExpandedAxis> output_axes =
+      ExpandTiling(output_dims, output_tilings, sizeof(T));
+  if (input_striding.empty()) {
+    VerifyAxesMatchLayoutUtil(dims, input_tilings, sizeof(T), input_axes);
+  }
+  VerifyAxesMatchLayoutUtil(output_dims, output_tilings, sizeof(T),
+                            output_axes);
   std::vector<int64_t> indices(dims.size(), 0);
   std::vector<int64_t> output_indices(dims.size());
 
@@ -550,17 +595,14 @@ void ReferenceTranspose(absl::Span<int64_t const> dims,
   char* output_base = reinterpret_cast<char*>(output.data());
 
   do {
-    int64_t input_byte_offset = IndexToByteOffset(dims, input_tilings, indices,
-                                                  input_striding, sizeof(T));
+    int64_t input_byte_offset = IndexToByteOffset(input_axes, indices);
     T val;
     std::memcpy(&val, input_base + input_byte_offset, sizeof(T));
 
     for (size_t i = 0; i < dims.size(); ++i) {
       output_indices[i] = indices[permutation[i]];
     }
-    int64_t output_byte_offset =
-        IndexToByteOffset(output_dims, output_tilings, output_indices,
-                          output_striding, sizeof(T));
+    int64_t output_byte_offset = IndexToByteOffset(output_axes, output_indices);
     std::memcpy(output_base + output_byte_offset, &val, sizeof(T));
   } while (BumpIndices(dims, absl::MakeSpan(indices)));
 }
@@ -935,6 +977,14 @@ std::vector<TransposeTestCase> GetTransposeTestCases() {
       TransposeTestCase::MultiLevel({13, 130}, {0, 1}, {}, {{8, 128}, {8, 1}},
                                     {}, uint8_t{0x05}),
       TransposeTestCase::MultiLevel({13, 130}, {0, 1}, {{8, 128}, {8, 1}}, {}),
+      TransposeTestCase::MultiLevel({19, 130}, {0, 1}, {},
+                                    {{16, 128}, {8, 64}, {2, 1}}, {},
+                                    uint8_t{0xaa}),
+      TransposeTestCase::MultiLevel({19, 130}, {0, 1},
+                                    {{16, 128}, {8, 64}, {2, 1}}, {}),
+      TransposeTestCase::MultiLevel({19, 70}, {0, 1}, {}, {{8, 32}, {4, 1}}, {},
+                                    uint8_t{0xaa}),
+      TransposeTestCase::MultiLevel({19, 70}, {0, 1}, {{8, 32}, {4, 1}}, {}),
       TransposeTestCase::MultiLevel({13, 130}, {1, 0}, {}, {{8, 128}, {8, 1}},
                                     {}, uint8_t{0x05}),
       TransposeTestCase::MultiLevel({13, 130}, {1, 0}, {{8, 128}, {8, 1}}, {}),
@@ -980,6 +1030,12 @@ std::vector<TransposeTestCase> GetTransposeTestCases() {
       TransposeTestCase({16, 16, 3}, {2, 1, 0}, {}, {}, {64, 4, 1}),
       TransposeTestCase({93, 20}, {1, 0}, {}, {2}, {}, 0x6e),
       TransposeTestCase({20, 93}, {1, 0}, {2}),
+      // 2D/4D tiled F64/C128 layouts (same-order & transposed).
+      TransposeTestCase({19, 131, 2, 2}, {2, 3, 0, 1}, {}, {8, 128}, {}, 0x5a),
+      TransposeTestCase({19, 131, 2, 2}, {2, 3, 1, 0}, {}, {8, 128}, {}, 0x5a),
+      TransposeTestCase({2, 2, 19, 131}, {2, 3, 0, 1}, {8, 128}),
+      TransposeTestCase({2, 2, 131, 19}, {3, 2, 0, 1}, {8, 128}),
+      TransposeTestCase({2, 2}, {0, 1}),
       TransposeTestCase({4, 64, 3}, {2, 1, 0}),
       TransposeTestCase({3, 64, 4}, {2, 1, 0})};
   // Rotated 3D multi-level packed H2D (`{2, 0, 1}`) and D2H (`{1, 2, 0}`),
@@ -1004,6 +1060,96 @@ std::vector<TransposeTestCase> GetTransposeTestCases() {
     cases.push_back(TransposeTestCase::MultiLevel(
         {r.a, r.m, r.n}, {1, 2, 0}, {{r.t0, r.t1}, {r.k, 1}}, {}));
   }
+  // Native 1D multi-level packed `T(T0)...(L)(pf, 1)` (exact, sub-lane, ragged
+  // multi-row, multi-tile, odd-lane, 2-level, 4-level, strided, and unpadded).
+  struct PackedR1 {
+    int64_t n;
+    int64_t outer0 = 0;
+    int64_t outer1 = 0;
+    int64_t lanes;
+    int64_t pf;
+    std::optional<int64_t> stride = std::nullopt;
+    std::optional<uint8_t> pad = uint8_t{0xff};
+  };
+  static constexpr PackedR1 kPackedR1[] = {
+      {5, 1024, 0, 128, 2},                                // sub-lane, pf=2
+      {200, 256, 0, 128, 2},                               // ragged 1-tile
+      {200, 1024, 0, 128, 2, 48},                          // positive stride
+      {200, 1024, 0, 128, 2, -48},                         // negative stride
+      {200, 1024, 0, 128, 2, 0},                           // zero stride
+      {4109, 1024, 0, 128, 2},                             // multi-tile ragged
+      {44, 1024, 0, 128, 4},                               // sub-lane, pf=4
+      {300, 1024, 0, 128, 4, std::nullopt, std::nullopt},  // unpadded
+      {1000, 1024, 0, 128, 4},                  // ragged 1-tile, pf=4
+      {300, 1024, 0, 128, 1},                   // pf == 1 (unpacked)
+      {1, 1024, 0, 128, 8, 48, uint8_t{0x0a}},  // single-elem strided
+      {128, 1024, 0, 128, 8, std::nullopt, uint8_t{0x0a}},   // exact lane
+      {300, 1024, 0, 128, 8, std::nullopt, uint8_t{0x0a}},   // ragged s4
+      {2049, 1024, 0, 128, 8, std::nullopt, uint8_t{0x0a}},  // multi-tile s4
+      {10, 18, 0, 3, 3, std::nullopt, uint8_t{0x0a}},  // odd pf (unaligned s4)
+      {300, 2048, 0, 128, 16, std::nullopt, uint8_t{0x03}},  // pf=16 (u2)
+      {300, 4096, 0, 128, 32, std::nullopt, uint8_t{0x01}},  // pf=32 (u1)
+      {17, 12, 0, 3, 2, 48},                           // odd lanes strided
+      {53, 48, 0, 3, 8, std::nullopt, uint8_t{0x0a}},  // odd lanes s4
+      {300, 0, 0, 128, 4},                             // 2-level (no outer T0)
+      {2500, 2048, 1024, 128, 2},                      // 4-level
+  };
+  for (const PackedR1& r : kPackedR1) {
+    std::vector<std::vector<int64_t>> tilings;
+    if (r.outer0 > 0) {
+      tilings.push_back({r.outer0});
+    }
+    if (r.outer1 > 0) {
+      tilings.push_back({r.outer1});
+    }
+    tilings.push_back({r.lanes});
+    tilings.push_back({r.pf, 1});
+    std::vector<int64_t> stride;
+    if (r.stride.has_value()) {
+      stride.push_back(*r.stride);
+    }
+    cases.push_back(
+        TransposeTestCase::MultiLevel({r.n}, {0}, {}, tilings, stride, r.pad));
+    if (stride.empty()) {
+      cases.push_back(TransposeTestCase::MultiLevel({r.n}, {0}, tilings, {}));
+    }
+  }
+  // General XLA nested-tiling cases: 3-level inverted splits, 2D with 1D packed
+  // minor dim, and left-padded high-rank tiles on 1D and 0D arrays.
+  for (const std::vector<std::vector<int64_t>>& t :
+       std::vector<std::vector<std::vector<int64_t>>>{
+           {{1024}, {128}, {32}, {4, 1, 1}},
+           {{1024}, {128}, {32}, {1, 4, 1}},
+           {{1024}, {128}, {32}, {4, 2, 1}},
+       }) {
+    cases.push_back(
+        TransposeTestCase::MultiLevel({300}, {0}, {}, t, {}, uint8_t{0xff}));
+    cases.push_back(TransposeTestCase::MultiLevel({300}, {0}, t, {}));
+  }
+  for (int64_t pf : {4, 8}) {
+    std::vector<std::vector<int64_t>> t = {{1024}, {128}, {pf, 1}};
+    cases.push_back(TransposeTestCase::MultiLevel({5, 300}, {0, 1}, {}, t, {},
+                                                  uint8_t{0x0a}));
+    cases.push_back(TransposeTestCase::MultiLevel({5, 300}, {0, 1}, t, {}));
+    cases.push_back(TransposeTestCase::MultiLevel({300, 5}, {1, 0}, {}, t, {},
+                                                  uint8_t{0x0a}));
+    cases.push_back(TransposeTestCase::MultiLevel({300, 5}, {1, 0}, t, {}));
+  }
+  for (int64_t pf : {4, 8}) {
+    std::vector<std::vector<int64_t>> t = {{8, 128}, {pf, 1}};
+    cases.push_back(
+        TransposeTestCase::MultiLevel({300}, {0}, {}, t, {}, uint8_t{0x0a}));
+    cases.push_back(TransposeTestCase::MultiLevel({300}, {0}, t, {}));
+  }
+  for (const std::vector<std::vector<int64_t>>& t :
+       std::vector<std::vector<std::vector<int64_t>>>{{{128}},
+                                                      {{8, 128}, {2, 1}}}) {
+    cases.push_back(
+        TransposeTestCase::MultiLevel({}, {}, {}, t, {}, uint8_t{0xff}));
+    cases.push_back(TransposeTestCase::MultiLevel({}, {}, t, {}));
+  }
+  cases.push_back(TransposeTestCase::MultiLevel(
+      {4790, 33}, {1, 0}, {{12, 3}, {256, 6, 2, 3}, {1}}, {}));
   return cases;
 }
 
@@ -1071,7 +1217,9 @@ std::vector<RandomTransposeTestCase> GetRandomTransposeTestCases() {
       // (> 256 KiB) that trigger post-chunking cache-blocking splits.
       const bool large_shape = absl::Bernoulli(bitgen, 0.35);
       int rank = large_shape ? absl::Uniform<int>(bitgen, 1, 5)
-                             : absl::Uniform<int>(bitgen, 1, 7);
+                             : (absl::Bernoulli(bitgen, 0.05)
+                                    ? 0
+                                    : absl::Uniform<int>(bitgen, 1, 7));
       // Sample element bit width uniformly across sub-byte (1, 2, 4) and
       // byte-sized (8, 16, 32, 64, 128) types.
       constexpr int kElemBits[] = {1, 2, 4, 8, 16, 32, 64, 128};
@@ -1079,12 +1227,18 @@ std::vector<RandomTransposeTestCase> GetRandomTransposeTestCases() {
       int elem_size = std::max(1, elem_bits / 8);
       std::optional<int> src_bits;
       std::optional<int> dst_bits;
+      auto transformation = TransposePlan::Transformation::kNone;
       if (elem_bits < 8) {
         if (absl::Bernoulli(bitgen, 0.5)) {
           dst_bits = elem_bits;
         } else {
           src_bits = elem_bits;
         }
+      } else if (rank >= 1 && elem_bits == 32 &&
+                 absl::Bernoulli(bitgen, 0.35)) {
+        transformation = absl::Bernoulli(bitgen, 0.5)
+                             ? TransposePlan::Transformation::kF64ToEf57
+                             : TransposePlan::Transformation::kEf57ToF64;
       }
 
       // Cap large-shape mode at 8 MiB so reference execution stays fast under
@@ -1120,7 +1274,81 @@ std::vector<RandomTransposeTestCase> GetRandomTransposeTestCases() {
 
       std::vector<std::vector<int64_t>> input_tilings;
       std::vector<std::vector<int64_t>> output_tilings;
-      auto sample_tilings = [&](std::vector<std::vector<int64_t>>& levels) {
+      auto sample_tilings = [&](std::vector<std::vector<int64_t>>& levels,
+                                absl::Span<const int64_t> side_dims) {
+        // Fuzz the general XLA `apply_tile` grammar: 1..4 levels, arbitrary
+        // trailing rank `k` (including left-padded synthetic dims and
+        // multi-level inverted chains like `T(T0)(L)(S)(p, q, 1)`), and
+        // non-power-of-2 divisors.
+        if (rank == 0 || absl::Bernoulli(bitgen, 0.45)) {
+          static constexpr int64_t kOuterSizes[] = {
+              1,  2,  3,  4,  6,   8,   12,  16,  24,
+              32, 48, 64, 96, 128, 192, 256, 384, 512};
+          struct CurAxis {
+            int64_t ext;
+            bool is_inner;
+          };
+          std::vector<CurAxis> cur;
+          cur.reserve(side_dims.size() + 4);
+          for (int64_t d : side_dims) {
+            cur.push_back({d, false});
+          }
+          const int num_levels = absl::Uniform<int>(bitgen, 1, 5);
+          for (int l = 0; l < num_levels; ++l) {
+            const int max_k =
+                std::min<int>(4, static_cast<int>(cur.size()) + 1);
+            const int k =
+                (l == 0 && !cur.empty() && absl::Bernoulli(bitgen, 0.5))
+                    ? 1
+                    : absl::Uniform<int>(bitgen, 1, max_k + 1);
+            while (static_cast<int>(cur.size()) < k) {
+              cur.insert(cur.begin(), {1, false});
+            }
+            const size_t base = cur.size() - k;
+            std::vector<CurAxis> old(cur.begin() + base, cur.end());
+            cur.resize(base);
+            std::vector<int64_t> tile(k);
+            for (int j = 0; j < k; ++j) {
+              if (old[j].is_inner) {
+                std::vector<int64_t> divs;
+                for (int64_t d = 1; d <= old[j].ext; ++d) {
+                  if (old[j].ext % d == 0) {
+                    divs.push_back(d);
+                  }
+                }
+                tile[j] = divs[absl::Uniform<size_t>(bitgen, 0, divs.size())];
+              } else {
+                const size_t n_sizes =
+                    (large_shape && cur.size() <= 2) ? 18 : 10;
+                tile[j] =
+                    kOuterSizes[absl::Uniform<size_t>(bitgen, 0, n_sizes)];
+              }
+              cur.push_back(
+                  {CeilOfRatio(old[j].ext, tile[j]), old[j].is_inner});
+            }
+            for (int j = 0; j < k; ++j) {
+              cur.push_back({tile[j], true});
+            }
+            levels.push_back(std::move(tile));
+          }
+          return;
+        }
+        // For 1D arrays, occasionally sample 1D packed `T(T0)(L)(pf, 1)` or
+        // left-padded 2D `T(R, L)(pf, 1)`.
+        if (rank == 1 && elem_bits < 32 && absl::Bernoulli(bitgen, 0.5)) {
+          const int64_t pack_k = 32 / elem_bits;
+          const int64_t lanes = 1 << absl::Uniform<int>(bitgen, 2, 8);
+          if (absl::Bernoulli(bitgen, 0.35)) {
+            levels.push_back(
+                {pack_k * absl::Uniform<int>(bitgen, 1, 3), lanes});
+          } else {
+            levels.push_back(
+                {pack_k * lanes * absl::Uniform<int>(bitgen, 1, 3)});
+            levels.push_back({lanes});
+          }
+          levels.push_back({pack_k, 1});
+          return;
+        }
         // Half the time for packed types (< 32 bits), sample a 2-level
         // TPU-style `{T0, T1}`, `{32 / elem_bits, 1}` sub-tile.
         if (rank >= 2 && elem_bits < 32 && absl::Bernoulli(bitgen, 0.5)) {
@@ -1175,10 +1403,11 @@ std::vector<RandomTransposeTestCase> GetRandomTransposeTestCases() {
       } else {
         tiling_mode = absl::Uniform<int>(bitgen, 0, 3);
       }
+      std::vector<int64_t> output_dims = Permute(dims, permutation);
       if (tiling_mode == 1) {
-        sample_tilings(input_tilings);
+        sample_tilings(input_tilings, dims);
       } else if (tiling_mode == 2) {
-        sample_tilings(output_tilings);
+        sample_tilings(output_tilings, output_dims);
       }
       // Occasionally snap tiled dimensions to an exact multiple of their outer
       // tile size so coalesced tile-exterior + tile-interior loops are tested
@@ -1191,7 +1420,10 @@ std::vector<RandomTransposeTestCase> GetRandomTransposeTestCases() {
             const auto& outer = levels[0];
             const int offset = rank - static_cast<int>(outer.size());
             for (int j = 0; j < static_cast<int>(outer.size()); ++j) {
-              if (outer[j] > 1 && absl::Bernoulli(bitgen, 0.5)) {
+              if (offset + j < 0) {
+                continue;
+              }
+              if (outer[j] > 1 && absl::Bernoulli(bitgen, 0.3)) {
                 const int d =
                     is_output ? permutation[offset + j] : (offset + j);
                 dims[d] = CeilOfRatio(dims[d], outer[j]) * outer[j];
@@ -1201,8 +1433,45 @@ std::vector<RandomTransposeTestCase> GetRandomTransposeTestCases() {
       maybe_snap_to_tile(input_tilings, /*is_output=*/false);
       maybe_snap_to_tile(output_tilings, /*is_output=*/true);
 
+      const bool is_ef57 =
+          transformation != TransposePlan::Transformation::kNone;
+      const bool to_f64 =
+          transformation == TransposePlan::Transformation::kEf57ToF64;
+      if (is_ef57) {
+        const int paired_dim = to_f64 ? permutation.back() : (rank - 1);
+        dims[paired_dim] = RoundUpTo<int64_t>(dims[paired_dim], 2);
+        (to_f64 ? output_tilings : input_tilings).clear();
+        auto& other_side = to_f64 ? input_tilings : output_tilings;
+        const int other_dim =
+            to_f64 ? paired_dim : InversePermutation(permutation)[paired_dim];
+        if (!other_side.empty()) {
+          const std::vector<ExpandedAxis> axes =
+              ExpandTiling(to_f64 ? dims : Permute(dims, permutation),
+                           other_side, sizeof(float));
+          bool odd_or_deep = false;
+          int trailing_after_u1 = 0;
+          bool saw_u1 = false;
+          for (const ExpandedAxis& a : axes) {
+            if (a.is_inner && a.extent > 1) {
+              if (a.dim == other_dim) {
+                odd_or_deep |= (a.unit_size * a.extent) % 2 != 0;
+              }
+              if (a.dim == other_dim && a.unit_size == 1) {
+                saw_u1 = true;
+              } else if (saw_u1) {
+                ++trailing_after_u1;
+              }
+            }
+          }
+          if (odd_or_deep || trailing_after_u1 >= 2) {
+            other_side.clear();
+          }
+        }
+      }
+
       std::vector<int64_t> striding;
-      if (!src_bits.has_value() && absl::Bernoulli(bitgen, 0.2)) {
+      if (!src_bits.has_value() && (!is_ef57 || input_tilings.empty()) &&
+          absl::Bernoulli(bitgen, 0.2)) {
         striding.resize(rank);
         for (int j = 0; j < rank; ++j) {
           int r = absl::Uniform<int>(bitgen, -2, 3);
@@ -1216,29 +1485,30 @@ std::vector<RandomTransposeTestCase> GetRandomTransposeTestCases() {
                           absl::Uniform<int>(bitgen, 1, 1000);
           }
         }
+        if (is_ef57) {
+          const int p = to_f64 ? permutation.back() : (rank - 1);
+          int64_t acc = sizeof(float);
+          for (int j = rank - 1; j >= 0; --j) {
+            const bool unit = (j == rank - 1 && !to_f64);
+            const int m = unit ? 2 : absl::Uniform<int>(bitgen, 0, 4);
+            striding[j] =
+                (j != p && m == 0) ? 0
+                : (j != p && m == 1)
+                    ? -acc
+                    : (unit ? 4 : acc + absl::Uniform<int>(bitgen, 0, 3) * 4);
+            acc = std::max<int64_t>(acc, std::abs(striding[j]) * dims[j]);
+          }
+        }
       }
 
       // Check input/output sizes with tiling and striding.
-      absl::Span<int64_t const> outer_input_tiling =
-          input_tilings.empty() ? absl::Span<int64_t const>{}
-                                : absl::MakeConstSpan(input_tilings[0]);
-      std::vector<int64_t> full_input_tiling =
-          PadTiling(dims, outer_input_tiling);
-      std::vector<int64_t> input_striding = striding;
-      if (input_striding.empty()) {
-        input_striding =
-            ComputeDefaultStrides(dims, full_input_tiling, elem_size);
-      }
-      if (SizeOfTiledArray(dims, outer_input_tiling, input_striding,
-                           elem_size) > max_bytes) {
+      if (SizeOfTiledArray(dims, input_tilings, striding, elem_size) >
+          max_bytes) {
         continue;
       }
 
-      std::vector<int64_t> output_dims = Permute(dims, permutation);
-      absl::Span<int64_t const> outer_output_tiling =
-          output_tilings.empty() ? absl::Span<int64_t const>{}
-                                 : absl::MakeConstSpan(output_tilings[0]);
-      if (SizeOfTiledArray(output_dims, outer_output_tiling, elem_size) >
+      output_dims = Permute(dims, permutation);
+      if (SizeOfTiledArray(output_dims, output_tilings, elem_size) >
           max_bytes) {
         continue;
       }
@@ -1255,8 +1525,8 @@ std::vector<RandomTransposeTestCase> GetRandomTransposeTestCases() {
       cases.push_back(RandomTransposeTestCase(
           TransposeTestCase::MultiLevel(dims, permutation, input_tilings,
                                         output_tilings, striding, tile_padding),
-          elem_size, parallelism, TransposePlan::Transformation::kNone,
-          chunk_contiguity, use_execute_chunk, src_bits, dst_bits));
+          elem_size, parallelism, transformation, chunk_contiguity,
+          use_execute_chunk, src_bits, dst_bits));
       valid = true;
     }
   }
@@ -1309,14 +1579,8 @@ void ExecuteTestWithT(const TransposeTestCase& test, int parallelism,
     EXPECT_EQ(plan->Parallelism(), *expected_parallelism);
   }
 
-  absl::Span<int64_t const> outer_input_tiling =
-      test.input_tilings.empty() ? absl::Span<int64_t const>{}
-                                 : absl::MakeConstSpan(test.input_tilings[0]);
-  absl::Span<int64_t const> outer_output_tiling =
-      test.output_tilings.empty() ? absl::Span<int64_t const>{}
-                                  : absl::MakeConstSpan(test.output_tilings[0]);
   const int64_t unpacked_output_bytes =
-      SizeOfTiledArray(plan->OutputDims(), outer_output_tiling, sizeof(T));
+      SizeOfTiledArray(plan->OutputDims(), test.output_tilings, sizeof(T));
   int64_t output_size = CeilOfRatio<int64_t>(unpacked_output_bytes, sizeof(T));
   const int64_t output_padded_size =
       has_dst_subbyte ? RoundUpTo<int64_t>(output_size, dst_elements_per_byte)
@@ -1343,32 +1607,75 @@ void ExecuteTestWithT(const TransposeTestCase& test, int parallelism,
     }
   };
 
-  std::vector<int64_t> input_striding = test.input_striding;
-  std::vector<int64_t> full_outer_input_tiling =
-      PadTiling(test.dims, outer_input_tiling);
-  if (input_striding.empty()) {
-    input_striding =
-        ComputeDefaultStrides(test.dims, full_outer_input_tiling, sizeof(T));
-  }
-  std::vector<int64_t> full_outer_output_tiling =
-      PadTiling(output_dims, outer_output_tiling);
-  std::vector<int64_t> output_striding =
-      ComputeDefaultStrides(output_dims, full_outer_output_tiling, sizeof(T));
-  std::vector<std::vector<int64_t>> input_tilings =
-      PadTilings(test.dims, test.input_tilings);
-  std::vector<std::vector<int64_t>> output_tilings =
-      PadTilings(output_dims, test.output_tilings);
-
   int64_t min_offset_bytes;
   int64_t input_size_bytes =
-      SizeOfTiledArray(test.dims, full_outer_input_tiling, input_striding,
+      SizeOfTiledArray(test.dims, test.input_tilings, test.input_striding,
                        sizeof(T), &min_offset_bytes);
   int64_t input_size = CeilOfRatio<int64_t>(input_size_bytes, sizeof(T));
   int64_t input_padded_size =
       has_src_subbyte ? RoundUpTo<int64_t>(input_size, src_elements_per_byte)
                       : input_size;
+  const bool is_f64_to_ef57 =
+      transformation == TransposePlan::Transformation::kF64ToEf57;
+  const bool is_ef57_to_f64 =
+      transformation == TransposePlan::Transformation::kEf57ToF64;
   std::vector<T> input(input_padded_size);
-  FillRandom<T>(absl::MakeSpan(input));
+  std::vector<T> ref_input;
+  int64_t input_base_offset_bytes = -min_offset_bytes;
+  auto walk_pairs = [&](const auto& shape, const auto& tilings,
+                        const auto& strides, int64_t base, auto&& fn) {
+    std::vector<ExpandedAxis> axes = ExpandTiling(shape, tilings, 4, strides);
+    std::vector<int64_t> idx(shape.size(), 0);
+    const int64_t n = std::accumulate(shape.begin(), shape.end(), int64_t{1},
+                                      std::multiplies<int64_t>());
+    for (int64_t e = 0; e < n; e += 2) {
+      fn(e / 2, (base + IndexToByteOffset(axes, idx)) / 4);
+      for (int d = shape.size() - 1; d >= 0; --d) {
+        if ((idx[d] += (d == shape.size() - 1 ? 2 : 1)) < shape[d]) {
+          break;
+        }
+        idx[d] = 0;
+      }
+    }
+  };
+  auto ef57_val = [](int64_t i) -> double {
+    using L = std::numeric_limits<double>;
+    static constexpr double kS[] = {0.0,
+                                    -0.0,
+                                    1.0,
+                                    -1.0,
+                                    L::infinity(),
+                                    -L::infinity(),
+                                    L::quiet_NaN(),
+                                    L::denorm_min(),
+                                    L::max(),
+                                    0x1.ffffffp+127,
+                                    2.0 - 0x1p-52};
+    return i < 11 ? kS[i] : (static_cast<double>(i % 1024) * 0.37123456 - 17.5);
+  };
+  if constexpr (sizeof(T) == 4) {
+    if (is_f64_to_ef57) {
+      ref_input.assign(input_padded_size, 0);
+      walk_pairs(test.dims, test.input_tilings, test.input_striding,
+                 input_base_offset_bytes, [&](int64_t k, int64_t off) {
+                   const double d = ef57_val(k);
+                   auto [hi, lo] = SplitF64ToF32(d);
+                   std::memcpy(&input[off], &d, 8);
+                   std::memcpy(&ref_input[off], &hi, 4);
+                   std::memcpy(&ref_input[off + 1], &lo, 4);
+                 });
+    } else if (is_ef57_to_f64) {
+      for (int64_t i = 0; i + 1 < input_padded_size; i += 2) {
+        auto [hi, lo] = SplitF64ToF32(ef57_val(i / 2));
+        std::memcpy(&input[i], &hi, 4);
+        std::memcpy(&input[i + 1], &lo, 4);
+      }
+    } else {
+      FillRandom<T>(absl::MakeSpan(input));
+    }
+  } else {
+    FillRandom<T>(absl::MakeSpan(input));
+  }
   std::vector<char> packed_input;
   if constexpr (sizeof(T) == 1) {
     if (has_src_subbyte || has_dst_subbyte) {
@@ -1396,11 +1703,25 @@ void ExecuteTestWithT(const TransposeTestCase& test, int parallelism,
                 output_padded_size * sizeof(T));
   }
 
-  int64_t input_base_offset_bytes = -min_offset_bytes;
-  ReferenceTranspose<T>(test.dims, test.permutation, input_tilings,
-                        input_striding, output_tilings, output_striding, input,
+  ReferenceTranspose<T>(test.dims, test.permutation, test.input_tilings,
+                        test.input_striding, test.output_tilings,
+                        ref_input.empty() ? input : ref_input,
                         absl::MakeSpan(expected_output).first(output_size),
                         input_base_offset_bytes);
+  if constexpr (sizeof(T) == 4) {
+    if (is_ef57_to_f64) {
+      walk_pairs(output_dims, test.output_tilings, absl::Span<const int64_t>{},
+                 0, [&](int64_t /*k*/, int64_t off) {
+                   float hi;
+                   float lo;
+                   std::memcpy(&hi, &expected_output[off], sizeof(float));
+                   std::memcpy(&lo, &expected_output[off + 1], sizeof(float));
+                   const double d =
+                       static_cast<double>(hi) + static_cast<double>(lo);
+                   std::memcpy(&expected_output[off], &d, sizeof(double));
+                 });
+    }
+  }
   if constexpr (sizeof(T) == 1) {
     if (has_dst_subbyte) {
       std::vector<T> packed_expected(raw_output_elems);
@@ -1511,9 +1832,28 @@ void ExecuteTestWithT(const TransposeTestCase& test, int parallelism,
   check_guard_bytes(reinterpret_cast<const char*>(guarded_output.data()),
                     guard_bytes, guard_byte);
   check_guard_bytes(output_ptr + raw_output_bytes, guard_bytes, guard_byte);
-  EXPECT_EQ(absl::MakeConstSpan(guarded_output)
-                .subspan(guard_elems, raw_output_elems),
-            absl::MakeConstSpan(expected_output));
+  auto actual_span = absl::MakeConstSpan(guarded_output)
+                         .subspan(guard_elems, raw_output_elems);
+  if constexpr (sizeof(T) == 4) {
+    if (is_f64_to_ef57) {
+      for (size_t i = 0; i < actual_span.size(); ++i) {
+        if (std::isnan(absl::bit_cast<float>(actual_span[i])) &&
+            std::isnan(absl::bit_cast<float>(expected_output[i]))) {
+          expected_output[i] = actual_span[i];
+        }
+      }
+    } else if (is_ef57_to_f64) {
+      for (size_t i = 0; i + 1 < actual_span.size(); i += 2) {
+        double a, b;
+        std::memcpy(&a, &actual_span[i], 8);
+        std::memcpy(&b, &expected_output[i], 8);
+        if (std::isnan(a) && std::isnan(b)) {
+          std::memcpy(&expected_output[i], &a, 8);
+        }
+      }
+    }
+  }
+  EXPECT_EQ(actual_span, absl::MakeConstSpan(expected_output));
 }
 
 void ExecuteTest(const TransposeTestCase& test, int elem_size, int parallelism,
@@ -1577,6 +1917,39 @@ class TransposeTest : public ::testing::TestWithParam<TransposeTestCase> {
                 TransposePlan::ChunkContiguity::kNone,
                 /*use_execute_chunk=*/false);
   }
+
+  void TestEf57(bool to_f64) {
+    const TransposeTestCase& test = GetParam();
+    const int ndim = static_cast<int>(test.dims.size());
+    if (test.dest_bits_per_element || ndim == 0 ||
+        !test.input_striding.empty()) {
+      return;
+    }
+    const int paired_dim = to_f64 ? test.permutation.back() : (ndim - 1);
+    const int b_paired_dim =
+        to_f64 ? (ndim - 1) : InversePermutation(test.permutation)[paired_dim];
+    auto has_invalid_tiling = [&](const auto& tilings, int dim,
+                                  bool is_paired_side) {
+      return absl::c_any_of(tilings, [&](const auto& tile) {
+        const int offset = ndim - static_cast<int>(tile.size());
+        return ((is_paired_side || tile.size() >= 3) && !tile.empty() &&
+                tile.back() == 1) ||
+               (dim >= offset && tile[dim - offset] > 1 &&
+                tile[dim - offset] % 2 != 0);
+      });
+    };
+    if (test.dims[paired_dim] % 2 != 0 ||
+        has_invalid_tiling(test.input_tilings, paired_dim, !to_f64) ||
+        has_invalid_tiling(test.output_tilings, b_paired_dim, to_f64)) {
+      return;
+    }
+    for (int parallelism : {1, 4}) {
+      ExecuteTest(test, sizeof(float), parallelism,
+                  to_f64 ? TransposePlan::Transformation::kEf57ToF64
+                         : TransposePlan::Transformation::kF64ToEf57,
+                  TransposePlan::ChunkContiguity::kNone, false);
+    }
+  }
 };
 
 TEST_P(TransposeTest, TransposeInt4) { TestSubbyteTranspose(4, 1); }
@@ -1628,6 +2001,9 @@ TEST_P(TransposeTest, UnpackSubbyte) {
                 /*use_execute_chunk=*/false, /*src_bits_per_element=*/bits);
   }
 }
+
+TEST_P(TransposeTest, F64ToEf57) { TestEf57(/*to_f64=*/false); }
+TEST_P(TransposeTest, Ef57ToF64) { TestEf57(/*to_f64=*/true); }
 
 INSTANTIATE_TEST_SUITE_P(TransposeTestInstance, TransposeTest,
                          ::testing::ValuesIn(GetTransposeTestCases()));
@@ -1808,6 +2184,28 @@ static std::vector<TransposeTestCase> BenchmarkCases() {
       TransposeTestCase::MultiLevel(
           /*dims=*/{513, 512}, /*permutation=*/{0, 1},
           /*input_tilings=*/{{8, 128}, {8, 1}}, /*output_tilings=*/{}),
+      // 1D multi-level packed cases (exact and ragged).
+      TransposeTestCase::MultiLevel(
+          /*dims=*/{262144}, /*permutation=*/{0}, /*input_tilings=*/{},
+          /*output_tilings=*/{{1024}, {128}, {4, 1}}, /*input_striding=*/{},
+          /*tile_padding=*/uint8_t{0}),
+      TransposeTestCase::MultiLevel(
+          /*dims=*/{262157}, /*permutation=*/{0}, /*input_tilings=*/{},
+          /*output_tilings=*/{{1024}, {128}, {4, 1}}, /*input_striding=*/{},
+          /*tile_padding=*/uint8_t{0}),
+      TransposeTestCase::MultiLevel(
+          /*dims=*/{262144}, /*permutation=*/{0},
+          /*input_tilings=*/{{1024}, {128}, {4, 1}}, /*output_tilings=*/{}),
+      TransposeTestCase::MultiLevel(
+          /*dims=*/{262157}, /*permutation=*/{0},
+          /*input_tilings=*/{{1024}, {128}, {4, 1}}, /*output_tilings=*/{}),
+      TransposeTestCase::MultiLevel(
+          /*dims=*/{262157}, /*permutation=*/{0}, /*input_tilings=*/{},
+          /*output_tilings=*/{{1024}, {128}, {8, 1}}, /*input_striding=*/{},
+          /*tile_padding=*/uint8_t{0}),
+      TransposeTestCase::MultiLevel(
+          /*dims=*/{262157}, /*permutation=*/{0},
+          /*input_tilings=*/{{1024}, {128}, {8, 1}}, /*output_tilings=*/{}),
       // Shared small-inner-dim and transposed multi-level cases.
       TransposeTestCase(/*dims=*/{512, 512, 2}, /*permutation=*/{1, 0, 2}),
       TransposeTestCase::MultiLevel(
@@ -1921,6 +2319,51 @@ static void BM_Transpose_Unpack4(const TransposeTestCase& bm, int parallelism,
   BM_Transpose(bm, parallelism, state, /*elem_size_in_bytes=*/1,
                /*src_bits_per_element=*/4);
 }
+
+template <bool kToF64, bool kTranspose, int kComponents>
+static void BM_Transpose_Ef57(::testing::benchmark::State& state) {
+  constexpr int64_t kRows = 512;
+  constexpr int64_t kCols = 512;
+  const std::array<int64_t, 3> dims =
+      kToF64 ? std::array<int64_t, 3>{kComponents, kRows, kCols}
+             : std::array<int64_t, 3>{kRows, kCols, kComponents};
+  const std::array<int64_t, 3> perm =
+      kTranspose ? std::array<int64_t, 3>{2, 1, 0}
+                 : (kToF64 ? std::array<int64_t, 3>{1, 2, 0}
+                           : std::array<int64_t, 3>{2, 0, 1});
+  const std::array<int64_t, 2> tile = {8, 128};
+  TransposePlan::Options opts;
+  opts.elem_size_in_bytes = sizeof(float);
+  opts.dims = dims;
+  opts.permutation = perm;
+  if constexpr (kToF64) {
+    opts.input_tiling = {TransposePlan::Tiling{tile}};
+    opts.transformation = TransposePlan::Transformation::kEf57ToF64;
+  } else {
+    opts.output_tiling = {TransposePlan::Tiling{tile}};
+    opts.transformation = TransposePlan::Transformation::kF64ToEf57;
+  }
+  absl::StatusOr<std::unique_ptr<TransposePlan>> plan =
+      TransposePlan::Create(opts);
+  if (!plan.ok()) {
+    state.SkipWithError(std::string(plan.status().message()));
+    return;
+  }
+  std::vector<float> a((*plan)->InputNumElems(), 1.0f);
+  std::vector<float> b((*plan)->OutputNumElems(), 0.0f);
+  for (auto s : state) {
+    (*plan)->Execute(a.data(), b.data());
+    benchmark::DoNotOptimize(b);
+  }
+}
+BENCHMARK_TEMPLATE(BM_Transpose_Ef57, false, false, 2);
+BENCHMARK_TEMPLATE(BM_Transpose_Ef57, false, true, 2);
+BENCHMARK_TEMPLATE(BM_Transpose_Ef57, false, false, 4);
+BENCHMARK_TEMPLATE(BM_Transpose_Ef57, false, true, 4);
+BENCHMARK_TEMPLATE(BM_Transpose_Ef57, true, false, 2);
+BENCHMARK_TEMPLATE(BM_Transpose_Ef57, true, true, 2);
+BENCHMARK_TEMPLATE(BM_Transpose_Ef57, true, false, 4);
+BENCHMARK_TEMPLATE(BM_Transpose_Ef57, true, true, 4);
 
 static void* benchmarks = []() {
   using BenchmarkFn =
@@ -2186,29 +2629,6 @@ void BM_Transpose_StridedPartialSubtile(::testing::benchmark::State& state) {
 }
 BENCHMARK(BM_Transpose_StridedPartialSubtile)->Arg(2048)->Arg(12000);
 
-TEST(TransposeTest, F64ToEf57MemcpyRejection) {
-  TransposePlan::Options options;
-  options.elem_size_in_bytes = sizeof(float);
-  std::vector<int64_t> dims = {2, 2};
-  std::vector<int64_t> permutation = {0, 1};
-  options.dims = dims;
-  options.permutation = permutation;
-  options.transformation = TransposePlan::Transformation::kF64ToEf57;
-
-  auto plan = TransposePlan::Create(options);
-  EXPECT_EQ(plan.status().code(), absl::StatusCode::kInvalidArgument);
-  EXPECT_THAT(plan.status().message(),
-              testing::HasSubstr(
-                  "Memcpy-based plans cannot be used with transformations"));
-
-  permutation = {1, 0};
-  options.permutation = permutation;
-  options.dest_bits_per_element = 4;
-  options.tile_padding = uint8_t{0xff};
-  EXPECT_EQ(TransposePlan::Create(options).status().code(),
-            absl::StatusCode::kInvalidArgument);
-}
-
 TEST(TransposeTest, F64ToEf57Execution) {
   TransposePlan::Options options;
   options.elem_size_in_bytes = sizeof(float);
@@ -2229,7 +2649,11 @@ TEST(TransposeTest, F64ToEf57Execution) {
 
   // Expected output
   std::vector<float> converted(4, 0.0f);
-  ConvertF64ToEf57(input, absl::MakeSpan(converted));
+  for (size_t i = 0; i < input.size(); ++i) {
+    auto [hi, lo] = SplitF64ToF32(input[i]);
+    converted[2 * i] = hi;
+    converted[2 * i + 1] = lo;
+  }
   std::vector<float> expected_output = {converted[0], converted[2],
                                         converted[1], converted[3]};
 
@@ -3184,10 +3608,10 @@ TEST(TransposeTest, OpCopy2DFusionEdgeCases) {
 }
 
 TEST(TransposeTest, F64ToEf57StridedDoubles1SpecialValues) {
-  // Exercises `OpConvertEf57` `doubles == 1` inline fast path inside a fused
-  // `OpPipe` loop, matching the layout of `Linearize_F64_3_3_123_120`, with
-  // special floating-point values (NaN, +/-Inf, +/-0, subnormals, extreme
-  // exponents).
+  // Exercises `OpConvertF64ToEf57Hwy` `doubles == 1` scalar path inside a
+  // fused `OpPipe` loop, matching the layout of `Linearize_F64_3_3_123_120`,
+  // with special floating-point values (NaN, +/-Inf, +/-0, subnormals,
+  // extreme exponents).
   constexpr int64_t kRows = 27;  // non-multiple of tile size 16 -> partial tile
   constexpr int64_t kCols = 11;
   std::vector<double> input(kRows * kCols);
@@ -3227,16 +3651,86 @@ TEST(TransposeTest, F64ToEf57StridedDoubles1SpecialValues) {
 
   for (int64_t r = 0; r < kRows; ++r) {
     for (int64_t c = 0; c < kCols; ++c) {
-      std::array<float, 2> expected_pair = {0.0f, 0.0f};
-      ConvertF64ToEf57(absl::MakeConstSpan(input).subspan(r * kCols + c, 1),
-                       absl::MakeSpan(expected_pair));
+      auto [exp_hi, exp_lo] = SplitF64ToF32(input[r * kCols + c]);
       const float got_hi = output[0 * (kCols * kRows) + c * kRows + r];
       const float got_lo = output[1 * (kCols * kRows) + c * kRows + r];
-      EXPECT_EQ(std::memcmp(&got_hi, &expected_pair[0], sizeof(float)), 0)
+      EXPECT_EQ(std::memcmp(&got_hi, &exp_hi, sizeof(float)), 0)
           << "hi mismatch at r=" << r << ", c=" << c;
-      EXPECT_EQ(std::memcmp(&got_lo, &expected_pair[1], sizeof(float)), 0)
+      EXPECT_EQ(std::memcmp(&got_lo, &exp_lo, sizeof(float)), 0)
           << "lo mismatch at r=" << r << ", c=" << c;
     }
+  }
+}
+
+TEST(TransposeTest, Ef57PlanKernels) {
+  const std::array<int64_t, 2> tile = {8, 128};
+  struct Case {
+    bool to_f64;
+    bool xpose;
+    int k;
+    std::vector<int64_t> dims;
+    std::vector<int64_t> perm;
+  };
+  for (const Case& c : std::initializer_list<Case>{
+           {false, false, 2, {29, 135, 2}, {2, 0, 1}},
+           {false, true, 2, {29, 135, 2}, {2, 1, 0}},
+           {true, false, 2, {2, 29, 135}, {1, 2, 0}},
+           {true, true, 2, {2, 135, 29}, {2, 1, 0}},
+           {false, false, 4, {19, 131, 2, 2}, {2, 3, 0, 1}},
+           {false, true, 4, {19, 131, 2, 2}, {2, 3, 1, 0}},
+           {true, false, 4, {2, 2, 19, 131}, {2, 3, 0, 1}},
+           {true, true, 4, {2, 2, 131, 19}, {3, 2, 0, 1}},
+       }) {
+    transpose_internal::PlanOptions po;
+    po.elem_size_in_bytes = sizeof(float);
+    po.dims = c.dims;
+    po.permutation = c.perm;
+    po.transformation = c.to_f64
+                            ? transpose_internal::Transformation::kEf57ToF64
+                            : transpose_internal::Transformation::kF64ToEf57;
+    (c.to_f64 ? po.input_tiling : po.output_tiling) = {tile};
+    ASSERT_OK_AND_ASSIGN(auto fp, transpose_internal::BuildTransposePlan(po));
+    EXPECT_TRUE(PlanHasOp(
+        fp, c.to_f64 ? GetInterleaveOp(32, c.k) : GetDeinterleaveOp(32, c.k)));
+    EXPECT_TRUE(PlanHasOp(
+        fp, c.to_f64 ? GetConvertEf57ToF64Op() : GetConvertF64ToEf57Op()));
+    if (c.xpose) {
+      EXPECT_TRUE(PlanHasTranspose2DOp(fp, c.k * 4));
+    }
+  }
+}
+
+TEST(TransposeTest, Ef57Validation) {
+  struct InvalidCase {
+    std::vector<int64_t> dims;
+    std::vector<int64_t> perm;
+    std::vector<std::vector<int64_t>> in_tiling;
+    std::vector<std::vector<int64_t>> out_tiling;
+    bool to_f64;
+    std::optional<int> dest_bits = std::nullopt;
+  };
+  for (const InvalidCase& c : std::initializer_list<InvalidCase>{
+           {{4, 3}, {0, 1}, {}, {}, true},
+           {{4, 8}, {1, 0}, {{3, 8}}, {}, true},
+           {{4, 8}, {1, 0}, {}, {{3, 8}}, false},
+           {{4, 8}, {1, 0}, {}, {}, false, 4},
+           {{4, 8}, {0, 1}, {}, {{4, 8}, {2, 1}}, true},
+       }) {
+    TransposePlan::Options opts;
+    opts.elem_size_in_bytes = sizeof(float);
+    opts.dims = c.dims;
+    opts.permutation = c.perm;
+    opts.transformation = c.to_f64 ? TransposePlan::Transformation::kEf57ToF64
+                                   : TransposePlan::Transformation::kF64ToEf57;
+    opts.dest_bits_per_element = c.dest_bits;
+    for (const auto& t : c.in_tiling) {
+      opts.input_tiling.push_back(TransposePlan::Tiling{t});
+    }
+    for (const auto& t : c.out_tiling) {
+      opts.output_tiling.push_back(TransposePlan::Tiling{t});
+    }
+    EXPECT_THAT(TransposePlan::Create(opts),
+                absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
   }
 }
 
@@ -3332,11 +3826,9 @@ TEST(TransposeTest, AllSupportedHighwayTargets) {
     ef57_plan->Execute(ef57_in.data(), ef57_out.data());
     for (int64_t r = 0; r < kRows; ++r) {
       for (int64_t c = 0; c < kCols; ++c) {
-        std::array<float, 2> expected_pair = {0.0f, 0.0f};
-        ConvertF64ToEf57(absl::MakeConstSpan(ef57_in).subspan(r * kCols + c, 1),
-                         absl::MakeSpan(expected_pair));
-        EXPECT_EQ(ef57_out[(c * 2 + 0) * kRows + r], expected_pair[0]);
-        EXPECT_EQ(ef57_out[(c * 2 + 1) * kRows + r], expected_pair[1]);
+        auto [exp_hi, exp_lo] = SplitF64ToF32(ef57_in[r * kCols + c]);
+        EXPECT_EQ(ef57_out[(c * 2 + 0) * kRows + r], exp_hi);
+        EXPECT_EQ(ef57_out[(c * 2 + 1) * kRows + r], exp_lo);
       }
     }
   }
@@ -3651,6 +4143,66 @@ TEST(TransposeTest, StagedInterleaveSelection) {
                                return op.fn == transpose_internal::OpFill;
                              }),
             1);
+}
+
+TEST(TransposeTest, NestedTilingLowersToSimdKernels) {
+  // Verify 1D packed and left-padded 1D layouts lower directly to SIMD
+  // Interleave / Deinterleave kernels.
+  using transpose_internal::FlattenedPlan;
+  static constexpr int64_t kDims[] = {300};
+  static constexpr int64_t kPerm[] = {0};
+  static constexpr int64_t kT0[] = {1024};
+  static constexpr int64_t kLanes[] = {128};
+  static constexpr int64_t kTile2D[] = {8, 128};
+  static constexpr int64_t kK8[] = {8, 1};
+  for (const std::vector<absl::Span<const int64_t>>& t :
+       std::vector<std::vector<absl::Span<const int64_t>>>{{kT0, kLanes, kK8},
+                                                           {kTile2D, kK8}}) {
+    ASSERT_OK_AND_ASSIGN(
+        FlattenedPlan h2d,
+        transpose_internal::BuildTransposePlan({.elem_size_in_bytes = 1,
+                                                .dims = kDims,
+                                                .permutation = kPerm,
+                                                .output_tiling = t,
+                                                .dest_bits_per_element = 4,
+                                                .tile_padding = uint8_t{0}}));
+    EXPECT_TRUE(PlanHasOp(h2d, GetInterleaveOp(4, 8)));
+    ASSERT_OK_AND_ASSIGN(
+        FlattenedPlan d2h,
+        transpose_internal::BuildTransposePlan({.elem_size_in_bytes = 1,
+                                                .dims = kDims,
+                                                .permutation = kPerm,
+                                                .input_tiling = t,
+                                                .src_bits_per_element = 4}));
+    EXPECT_TRUE(PlanHasOp(d2h, GetDeinterleaveOp(4, 8)));
+  }
+
+  // Non-dividing inner subtiles and non-positive tile dims are rejected.
+  static constexpr int64_t kBadT0[] = {512};
+  static constexpr int64_t kT100[] = {100};
+  static constexpr int64_t kT32[] = {32};
+  static constexpr int64_t kK3[] = {3, 1};
+  static constexpr int64_t kK23[] = {2, 3};
+  static constexpr int64_t kZero[] = {0};
+  static constexpr int64_t kNeg[] = {-1, 128};
+  const std::vector<std::vector<absl::Span<const int64_t>>> kBad = {
+      {kTile2D, kK3},
+      {kT100, kT32},
+      {kT0, kLanes, kK3},
+      {kT0, kLanes, kK23},
+      {kBadT0, kLanes, kK8},
+      {kZero},
+      {kNeg},
+  };
+  for (const auto& bad : kBad) {
+    EXPECT_EQ(transpose_internal::BuildTransposePlan({.elem_size_in_bytes = 1,
+                                                      .dims = kDims,
+                                                      .permutation = kPerm,
+                                                      .output_tiling = bad})
+                  .status()
+                  .code(),
+              absl::StatusCode::kInvalidArgument);
+  }
 }
 
 TEST(TransposeTest, SubbyteUnpack1DAndUnaligned) {

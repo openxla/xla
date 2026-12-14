@@ -118,8 +118,10 @@ class FakeClient : public PjRtClient {
 
   class Executable : public PjRtExecutable {
    public:
-    explicit Executable(CompileOptions compile_options = {})
-        : compile_options_(std::move(compile_options)) {}
+    explicit Executable(std::shared_ptr<HloModule> module,
+                        CompileOptions compile_options = {})
+        : compile_options_(std::move(compile_options)),
+          module_(std::move(module)) {}
 
     int num_replicas() const override { return 1; }
     int num_partitions() const override { return 1; }
@@ -127,9 +129,7 @@ class FakeClient : public PjRtClient {
     absl::string_view name() const override { return "FakeExecutable"; }
     absl::StatusOr<std::vector<std::shared_ptr<HloModule>>> GetHloModules()
         const override {
-      ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
-                            CreateFakeModule());
-      return std::vector<std::shared_ptr<HloModule>>{std::move(module)};
+      return std::vector<std::shared_ptr<HloModule>>{module_};
     }
     absl::StatusOr<CompileOptions> GetCompileOptions() const override {
       return compile_options_;
@@ -150,11 +150,13 @@ class FakeClient : public PjRtClient {
 
    private:
     CompileOptions compile_options_;
+    // Owned here because HloRunner keeps raw pointers into GetHloModules().
+    std::shared_ptr<HloModule> module_;
   };
 
   class LoadedExecutable : public PjRtLoadedExecutable {
    public:
-    LoadedExecutable(std::shared_ptr<PjRtExecutable> executable,
+    LoadedExecutable(PjRtExecutableRef executable,
                      ExecuteShardedFn execute_sharded_fn)
         : executable_(std::move(executable)),
           execute_sharded_fn_(std::move(execute_sharded_fn)) {}
@@ -194,7 +196,7 @@ class FakeClient : public PjRtClient {
     bool IsDeleted() const override { return false; }
 
    private:
-    std::shared_ptr<PjRtExecutable> executable_;
+    PjRtExecutableRef executable_;
     ExecuteShardedFn execute_sharded_fn_;
     DeviceAssignment device_assignment_;
   };
@@ -248,19 +250,22 @@ class FakeClient : public PjRtClient {
 
   absl::StatusOr<PjRtExecutableRef> Compile(const XlaComputation& computation,
                                             CompileOptions options) override {
-    return std::make_unique<Executable>(std::move(options));
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
+                          CreateFakeModule());
+    return std::make_unique<Executable>(std::move(module), std::move(options));
   }
 
   absl::StatusOr<PjRtExecutableRef> DeserializeExecutable(
       absl::string_view serialized,
       std::optional<CompileOptions> options) override {
     deserialize_callback_(serialized);
-    return std::make_unique<Executable>();
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
+                          CreateFakeModule());
+    return std::make_unique<Executable>(std::move(module));
   }
 
   absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> Load(
-      std::shared_ptr<PjRtExecutable> executable,
-      const LoadOptions& load_options) override {
+      PjRtExecutableRef executable, const LoadOptions& load_options) override {
     return std::make_unique<LoadedExecutable>(std::move(executable),
                                               execute_sharded_fn_);
   }
