@@ -2242,7 +2242,8 @@ TEST(StreamExecutorGpuClientTest, ShouldStageHostToDeviceTransfersSetToFalse) {
 }
 
 // A client created with a compute stream priority creates its compute, H2D,
-// and D2H streams at that priority and runs executions on that compute stream.
+// D2H, and pool streams at that priority and runs executions on that compute
+// stream.
 TEST(StreamExecutorGpuClientTest, ComputeStreamPrioritySetsStreamPriority) {
   GpuClientOptions options = GetTestGpuClientOptions();
   options.compute_stream_priority = -1;
@@ -2261,6 +2262,10 @@ TEST(StreamExecutorGpuClientTest, ComputeStreamPrioritySetsStreamPriority) {
               VariantWith<int>(-1));
   EXPECT_THAT(local_device_state->GetDeviceToHostStream()->priority(),
               VariantWith<int>(-1));
+  std::unique_ptr<se::Stream> pool_stream =
+      local_device_state->BorrowStreamFromPool();
+  EXPECT_THAT(pool_stream->priority(), VariantWith<int>(-1));
+  local_device_state->ReturnStreamToPool(std::move(pool_stream));
 
   // A program runs on the compute stream.
   constexpr absl::string_view kProgram = R"(
@@ -2299,6 +2304,11 @@ TEST(StreamExecutorGpuClientTest,
           client->addressable_devices()[0]->local_device_id()));
   EXPECT_THAT(local_device_state->compute_stream()->priority(),
               VariantWith<se::StreamPriority>(se::StreamPriority::Default));
+  std::unique_ptr<se::Stream> pool_stream =
+      local_device_state->BorrowStreamFromPool();
+  EXPECT_THAT(pool_stream->priority(),
+              VariantWith<se::StreamPriority>(se::StreamPriority::Default));
+  local_device_state->ReturnStreamToPool(std::move(pool_stream));
 }
 
 TEST(StreamExecutorGpuClientTest, BufferFromHostBufferPinnedMemory) {

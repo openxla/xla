@@ -21,6 +21,7 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "absl/base/casts.h"
@@ -66,6 +67,11 @@ LocalDeviceState::LocalDeviceState(se::StreamExecutor* executor,
       event_pool_(allow_event_reuse),
       executor_(executor),
       client_(client),
+      stream_priority_(
+          stream_options.has_value()
+              ? std::optional<std::variant<se::StreamPriority, int>>(
+                    stream_options->priority)
+              : std::nullopt),
       device_error_callback_(std::move(device_error_callback)) {
   if (max_inflight_computations.has_value()) {
     compute_semaphore_.emplace(*max_inflight_computations);
@@ -277,7 +283,8 @@ absl::Status LocalDeviceState::ThenExecuteCallback(
       auto it = callback_stream_map_->find(stream);
       if (it == callback_stream_map_->end()) {
         tsl::profiler::TraceMe traceme_create("CreateCallbackStream");
-        ABSL_ASSIGN_OR_RETURN(auto new_stream, executor_->CreateStream());
+        ABSL_ASSIGN_OR_RETURN(auto new_stream,
+                              executor_->CreateStream(stream_priority_));
         new_stream->SetName(
             absl::StrFormat("Callback for %s", stream->GetName()));
         it =
@@ -386,7 +393,7 @@ std::unique_ptr<se::Stream> LocalDeviceState::BorrowStreamFromPool() {
 
   // The stream pool is empty, create a new stream.
   absl::StatusOr<std::unique_ptr<se::Stream>> stream =
-      compute_stream_->parent()->CreateStream();
+      compute_stream_->parent()->CreateStream(stream_priority_);
   CHECK_OK(stream);
   (*stream)->SetName("Pool stream");
   return std::move(*stream);
