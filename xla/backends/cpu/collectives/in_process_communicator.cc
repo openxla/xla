@@ -354,8 +354,15 @@ struct BroadcastParticipant {
   se::DeviceAddressBase dest;
 };
 
-absl::Status CopyBroadcastToPeer(
-    absl::Span<const BroadcastParticipant> participants, size_t rank) {
+struct BroadcastPlan {
+  std::vector<BroadcastParticipant> participants;
+  size_t root;
+  size_t bytes;
+};
+
+absl::StatusOr<BroadcastPlan> PrepareBroadcast(
+    absl::Span<BroadcastParticipant*> arrivals) {
+  auto participants = CollectParticipants(arrivals);
   const auto& first = participants.front();
   if (first.root.value() < 0 ||
       static_cast<uint64_t>(first.root.value()) >= participants.size() ||
@@ -379,12 +386,34 @@ absl::Status CopyBroadcastToPeer(
       (first.count != 0 && !source.opaque())) {
     return absl::InvalidArgumentError("Invalid broadcast source");
   }
-  if (rank != root && first.count != 0) {
-    std::memcpy(participants[rank].dest.opaque(), source.opaque(),
-                first.count * width);
-  }
-  return absl::OkStatus();
+  const size_t bytes = first.count * width;
+  return BroadcastPlan{std::move(participants), root, bytes};
 }
+
+class BroadcastOperation {
+ public:
+  explicit BroadcastOperation(BroadcastPlan plan)
+      : root_(plan.root),
+        bytes_(plan.bytes),
+        participants_(std::move(plan.participants)) {}
+
+  absl::Status CopyToPeer(size_t rank) {
+    return participants_.Invoke(
+        [this](absl::Span<const BroadcastParticipant> peers, size_t rank) {
+          if (rank != root_ && bytes_ != 0) {
+            std::memcpy(peers[rank].dest.opaque(), peers[root_].src.opaque(),
+                        bytes_);
+          }
+          return absl::OkStatus();
+        },
+        rank);
+  }
+
+ private:
+  const size_t root_;
+  const size_t bytes_;
+  OpParticipants<BroadcastParticipant> participants_;
+};
 
 struct AllGatherParticipant {
   size_t rank;
@@ -563,12 +592,11 @@ Future<> InProcessCommunicator::Broadcast(se::DeviceAddressBase send_buffer,
   BroadcastParticipant participant{rank_, root,        dtype,
                                    count, send_buffer, recv_buffer};
   ABSL_ASSIGN_OR_RETURN(
-      auto op,
-      Rendezvous<OpParticipants<BroadcastParticipant>>(
-          absl::StrCat("broadcast ", key.ToString()), key, participant,
-          key.num_local_participants, CollectParticipants<BroadcastParticipant>,
-          WarnStuckTimeout(), TerminateTimeout()));
-  ABSL_RETURN_IF_ERROR(op->Invoke(CopyBroadcastToPeer, rank_));
+      auto op, Rendezvous<BroadcastOperation>(
+                   absl::StrCat("broadcast ", key.ToString()), key, participant,
+                   key.num_local_participants, PrepareBroadcast,
+                   WarnStuckTimeout(), TerminateTimeout()));
+  ABSL_RETURN_IF_ERROR(op->CopyToPeer(rank_));
 
   // All peers have finished reading the root buffer before it can be
   // overwritten by a partially overlapping local destination.
