@@ -155,6 +155,67 @@ TEST_F(YnnReduceTest, ReduceWindowWithBaseDilationIsNotFused) {
   EXPECT_TRUE(RunAndCompare(hlo_text, ErrorSpec{/*aabs=*/0, /*arel=*/0}));
 }
 
+TEST_F(YnnReduceTest, SumOverStridedDimension) {
+  constexpr absl::string_view kHlo = R"hlo(
+  HloModule strided_sum
+
+  add {
+    lhs = f32[] parameter(0)
+    rhs = f32[] parameter(1)
+    ROOT sum = f32[] add(lhs, rhs)
+  }
+
+  ENTRY main {
+    input = f32[64,64,$tail] parameter(0)
+    init = f32[] constant(0)
+    ROOT result = f32[64,$tail] reduce(input, init), dimensions={1}, to_apply=add
+  }
+  )hlo";
+
+  for (const char* tail : {"3", "2,2"}) {
+    const std::string hlo = absl::StrReplaceAll(kHlo, {{"$tail", tail}});
+    MatchOptimizedHlo(hlo, R"(
+      CHECK: ENTRY
+      CHECK-NOT: __ynn_fusion
+      CHECK: ROOT {{.*}} kind=kLoop
+      CHECK-NOT: __ynn_fusion
+    )");
+    EXPECT_TRUE(RunAndCompare(hlo, ErrorSpec{1e-5, 1e-5}));
+  }
+  for (const char* tail : {"1", "2,4"}) {
+    MatchOptimizedHlo(absl::StrReplaceAll(kHlo, {{"$tail", tail}}),
+                      "CHECK: __ynn_fusion");
+  }
+}
+
+TEST_F(YnnReduceTest, StridedSumCanJoinAnotherReduction) {
+  constexpr absl::string_view kHlo = R"hlo(
+  HloModule two_sums
+
+  add {
+    lhs = f32[] parameter(0)
+    rhs = f32[] parameter(1)
+    ROOT sum = f32[] add(lhs, rhs)
+  }
+
+  ENTRY main {
+    input = f32[64,64,3,8] parameter(0)
+    init = f32[] constant(0)
+    rows = f32[64,64,3] reduce(input, init), dimensions={3}, to_apply=add
+    squares = f32[64,64,3] multiply(rows, rows)
+    ROOT result = f32[64,3] reduce(squares, init), dimensions={1}, to_apply=add
+  }
+  )hlo";
+
+  MatchOptimizedHlo(kHlo, R"(
+    CHECK: f32[64,64,3]{2,1,0} reduce(
+    CHECK: ROOT {{.*}} f32[64,3]{1,0} reduce(
+    CHECK: ENTRY
+    CHECK: ROOT {{.*}} kind=kCustom
+    CHECK-SAME: __ynn_fusion
+  )");
+}
+
 TEST_F(YnnReduceTest, ReduceReshape) {
   const char* hlo_text = R"(
   HloModule reduce_reshape
