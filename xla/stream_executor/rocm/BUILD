@@ -185,7 +185,6 @@ cc_library(
         ":rocm_timer",
         ":rocm_version_parser",
         ":rocm_xgmi_topology",
-        ":smi_util",
         "//xla:util",
         "//xla/backends/gpu/collectives:gpu_collectives",
         "//xla/stream_executor:activate_context",

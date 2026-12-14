@@ -179,8 +179,9 @@ TEST(BuildDataCacheHierarchyTest, FailsWithoutCaches) {
               StatusIs(absl::StatusCode::kNotFound));
 }
 
-TEST(QueryRocmDataCachesTest, InvalidBdfFails) {
-  EXPECT_FALSE(QueryRocmDataCaches("invalid").ok());
+TEST(GetRocmDataCachesTest, InvalidBdfFails) {
+  EXPECT_FALSE(
+      GetRocmDataCaches("invalid", /*core_count=*/1, /*xcc_count=*/1).ok());
 }
 
 }  // namespace

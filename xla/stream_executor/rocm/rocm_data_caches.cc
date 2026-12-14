@@ -27,8 +27,9 @@ limitations under the License.
 #include "xla/stream_executor/rocm/smi_util.h"
 
 namespace stream_executor::gpu {
+namespace {
 
-absl::StatusOr<std::vector<SmiDataCache>> QueryRocmDataCaches(
+absl::StatusOr<std::vector<SmiDataCache>> QuerySmiDataCaches(
     absl::string_view pci_bus_id) {
   absl::MutexLock lock(smi_mutex);
 
@@ -38,6 +39,8 @@ absl::StatusOr<std::vector<SmiDataCache>> QueryRocmDataCaches(
   ABSL_ASSIGN_OR_RETURN(SmiDeviceHandle device, FindDevice(bdf));
   return QueryDataCaches(device);
 }
+
+}  // namespace
 
 absl::StatusOr<std::vector<DataCacheInfo>> BuildDataCacheHierarchy(
     absl::Span<const SmiDataCache> caches, int core_count, int xcc_count) {
@@ -76,6 +79,13 @@ absl::StatusOr<std::vector<DataCacheInfo>> BuildDataCacheHierarchy(
                                       num_instances});
   }
   return hierarchy;
+}
+
+absl::StatusOr<std::vector<DataCacheInfo>> GetRocmDataCaches(
+    absl::string_view pci_bus_id, int core_count, int xcc_count) {
+  ABSL_ASSIGN_OR_RETURN(std::vector<SmiDataCache> caches,
+                        QuerySmiDataCaches(pci_bus_id));
+  return BuildDataCacheHierarchy(caches, core_count, xcc_count);
 }
 
 }  // namespace stream_executor::gpu

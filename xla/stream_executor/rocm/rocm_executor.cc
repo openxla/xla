@@ -86,7 +86,6 @@ limitations under the License.
 #include "xla/stream_executor/rocm/rocm_timer.h"
 #include "xla/stream_executor/rocm/rocm_version_parser.h"
 #include "xla/stream_executor/rocm/rocm_xgmi_topology.h"
-#include "xla/stream_executor/rocm/smi_util.h"
 #include "xla/stream_executor/semantic_version.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
@@ -1034,13 +1033,8 @@ RocmExecutor::CreateDeviceDescription(int device_ordinal) {
         xcc_count < 1) {
       xcc_count = 1;
     }
-    auto get_caches = [&]() -> absl::StatusOr<std::vector<DataCacheInfo>> {
-      ABSL_ASSIGN_OR_RETURN(std::vector<gpu::SmiDataCache> smi_caches,
-                            gpu::QueryRocmDataCaches(desc.pci_bus_id()));
-      return gpu::BuildDataCacheHierarchy(smi_caches, prop.multiProcessorCount,
-                                          xcc_count);
-    };
-    absl::StatusOr<std::vector<DataCacheInfo>> caches = get_caches();
+    absl::StatusOr<std::vector<DataCacheInfo>> caches = gpu::GetRocmDataCaches(
+        desc.pci_bus_id(), prop.multiProcessorCount, xcc_count);
     if (caches.ok()) {
       ABSL_RETURN_IF_ERROR(desc.set_data_caches(*std::move(caches)));
     } else {

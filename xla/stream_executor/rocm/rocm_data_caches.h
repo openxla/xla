@@ -24,15 +24,15 @@ limitations under the License.
 namespace stream_executor::gpu {
 
 // Returns the data caches of the device at `pci_bus_id` as amd-smi reports
-// them, in SMI order and without instruction caches. Unimplemented with the
-// rocm_smi backend (before ROCm 7.13).
-absl::StatusOr<std::vector<SmiDataCache>> QueryRocmDataCaches(
-    absl::string_view pci_bus_id);
+// them, one per level. Fails with the rocm_smi backend (before ROCm 7.13) or
+// if amd-smi has no L1 or no L2, so the caller can fall back to what HIP
+// reports. Instance counts come from the topology: `core_count` L1s,
+// `xcc_count` L2s and one of each higher level.
+absl::StatusOr<std::vector<DataCacheInfo>> GetRocmDataCaches(
+    absl::string_view pci_bus_id, int core_count, int xcc_count);
 
-// Returns the data cache hierarchy, one cache per level, built from `caches`
-// (what QueryRocmDataCaches returned). Fails if `caches` has no L1 or no L2,
-// so the caller can fall back to what HIP reports. Instance counts come from
-// the topology, `core_count` L1s, `xcc_count` L2s and one of each higher level.
+// Returns what GetRocmDataCaches returns for the given SMI query result.
+// Exposed for testing.
 absl::StatusOr<std::vector<DataCacheInfo>> BuildDataCacheHierarchy(
     absl::Span<const SmiDataCache> caches, int core_count, int xcc_count);
 
