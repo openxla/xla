@@ -491,8 +491,13 @@ static absl::StatusOr<HloInstruction*> RewriteScanAsTreeReduction(
         inner_scan_components.push_back(inner_scan_component);
       });
 
-  // Combine inner and outer scans.
+  // Combine inner and outer scans. For a forward scan, inner_scan_components
+  // holds the prefix from preceding tiles and must be the left operand.
   std::vector<HloInstruction*> map_operands;
+  if (forward_scan) {
+    map_operands.insert(map_operands.end(), inner_scan_components.begin(),
+                        inner_scan_components.end());
+  }
   ShapeUtil::ForEachSubshape(
       outer_reduce_window->shape(),
       [&](const Shape& subshape, const ShapeIndex& shape_index) {
@@ -503,8 +508,10 @@ static absl::StatusOr<HloInstruction*> RewriteScanAsTreeReduction(
         map_operands.push_back(
             reduce_window_util::GetAtIndex(outer_reduce_window, shape_index));
       });
-  map_operands.insert(map_operands.end(), inner_scan_components.begin(),
-                      inner_scan_components.end());
+  if (!forward_scan) {
+    map_operands.insert(map_operands.end(), inner_scan_components.begin(),
+                        inner_scan_components.end());
+  }
 
   // Finally, we add up the two scans (3) and (6), getting (7):
   // [ 0  1  3
