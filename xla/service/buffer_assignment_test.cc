@@ -6382,6 +6382,102 @@ inline T ValueOrDie(absl::StatusOr<T> status) {
   return *status;
 }
 
+class PeakMemoryLogicalBuffersTest : public ::testing::Test {
+ protected:
+  using Event = HeapSimulatorTrace::Event;
+
+  void Add(Event::Kind kind, const HloValue& value) {
+    auto* event = trace.add_events();
+    event->set_kind(kind);
+    event->set_buffer_id(value.id());
+  }
+
+  void Reserve(int start, int count, int end, int64_t size) {
+    auto* region = trace.add_async_reservations();
+    region->set_first_local_event(start);
+    region->set_local_event_count(count);
+    region->set_end_event(end);
+    region->set_size(size);
+  }
+
+  Shape shape = ShapeUtil::MakeShape(F32, {8});
+  std::unique_ptr<HloInstruction> param = HloInstruction::CreateParameter(
+      0, ShapeUtil::MakeTupleShape({shape, shape, shape, shape}), "p");
+  HloValue a{1, param.get(), {0}};
+  HloValue b{2, param.get(), {1}};
+  HloValue c{3, param.get(), {2}};
+  HloValue d{4, param.get(), {3}};
+  HeapSimulatorTrace trace;
+};
+
+TEST_F(PeakMemoryLogicalBuffersTest,
+       AttributesEarliestLocalPeaksDuringOverlap) {
+  Add(Event::ALLOC, a);
+  Add(Event::FREE, a);
+  Add(Event::ALLOC, b);
+  Add(Event::FREE, b);
+  Add(Event::ALLOC, c);
+  Add(Event::FREE, c);
+  Add(Event::ALLOC, d);
+  Add(Event::FREE, d);
+  Reserve(/*start=*/0, /*count=*/4, /*end=*/7, /*size=*/64);
+  Reserve(/*start=*/4, /*count=*/2, /*end=*/8, /*size=*/32);
+
+  // The parent peaks at d. The first region peaks twice, first at a.
+  ASSERT_OK_AND_ASSIGN(
+      auto peak,
+      buffer_assignment_internal::ComputePeakMemoryLogicalBuffers(
+          {{&a, {0, 32}}, {&b, {0, 32}}, {&c, {64, 32}}, {&d, {96, 32}}},
+          trace));
+  EXPECT_THAT(peak, ElementsAre(&a, &c, &d));
+}
+
+TEST_F(PeakMemoryLogicalBuffersTest, IgnoresOtherHeapsReservation) {
+  Add(Event::ALLOC, a);
+  Add(Event::FREE, a);
+  Add(Event::ALLOC, b);
+  Add(Event::FREE, b);
+  Reserve(/*start=*/2, /*count=*/2, /*end=*/4, /*size=*/64);
+
+  // Charging b's reservation to a's heap would select an empty peak.
+  ASSERT_OK_AND_ASSIGN(
+      auto peak, buffer_assignment_internal::ComputePeakMemoryLogicalBuffers(
+                     {{&a, {0, 32}}}, trace));
+  EXPECT_THAT(peak, ElementsAre(&a));
+}
+
+TEST_F(PeakMemoryLogicalBuffersTest, ParentAllocatesIdAfterLocalPeak) {
+  Add(Event::ALLOC, a);
+  Add(Event::FREE, a);
+  Add(Event::ALLOC, a);
+  Add(Event::FREE, a);
+  Reserve(/*start=*/0, /*count=*/2, /*end=*/3, /*size=*/32);
+
+  ASSERT_OK_AND_ASSIGN(
+      auto peak, buffer_assignment_internal::ComputePeakMemoryLogicalBuffers(
+                     {{&a, {0, 32}}}, trace));
+  EXPECT_THAT(peak, ElementsAre(&a));
+}
+
+TEST_F(PeakMemoryLogicalBuffersTest, LocalFreePreservesParentAliasCount) {
+  Add(Event::ALLOC, a);
+  Add(Event::ALLOC, a);
+  Add(Event::FREE, a);
+  Add(Event::SHARE_WITH, b);
+  trace.mutable_events(3)->set_share_with_canonical_id(a.id());
+  Add(Event::ALLOC, c);
+  Add(Event::FREE, c);
+  Add(Event::FREE, b);
+  Add(Event::FREE, a);
+  Reserve(/*start=*/1, /*count=*/2, /*end=*/5, /*size=*/32);
+
+  // The parent still owns a when b starts sharing it.
+  ASSERT_OK_AND_ASSIGN(
+      auto peak, buffer_assignment_internal::ComputePeakMemoryLogicalBuffers(
+                     {{&a, {0, 32}}, {&b, {0, 32}}, {&c, {32, 32}}}, trace));
+  EXPECT_THAT(peak, ElementsAre(&a, &c));
+}
+
 TEST(ComputePeakMemoryTest, AsyncReservationExcludesPaddingFromUnpaddedPeak) {
   HloModuleProto hlo;
   HloComputationProto* computation = hlo.add_computations();

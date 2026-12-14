@@ -1170,6 +1170,16 @@ class BufferAssigner {
   BufferAssigner& operator=(BufferAssigner&&) = delete;
 };
 
+namespace buffer_assignment_internal {
+
+// Returns this allocation's logical buffers at the earliest peak, sorted by ID.
+absl::StatusOr<std::vector<const HloValue*>> ComputePeakMemoryLogicalBuffers(
+    const absl::flat_hash_map<const HloValue*, BufferAllocation::OffsetSize>&
+        assigned_buffers,
+    const HeapSimulatorTrace& heap_trace);
+
+}  // namespace buffer_assignment_internal
+
 struct PeakMemorySizes {
   int64_t padded;
   int64_t unpadded;
