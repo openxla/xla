@@ -13,7 +13,6 @@ limitations under the License.
 #ifndef XLA_STREAM_EXECUTOR_ROCM_ROCM_DATA_CACHES_H_
 #define XLA_STREAM_EXECUTOR_ROCM_ROCM_DATA_CACHES_H_
 
-#include <cstdint>
 #include <vector>
 
 #include "absl/status/statusor.h"
