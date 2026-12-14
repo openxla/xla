@@ -866,6 +866,12 @@ FusionDecision FusionFitsInParameterLimit(const HloInstruction& instr1,
   // producer -> consumer relationship.
   operands.erase(&instr1);
   operands.erase(&instr2);
+  // Scalar constants are fused in after the priority queue is empty and emitted
+  // inline: they never become kernel parameters.
+  absl::erase_if(operands, [](const HloInstruction* operand) {
+    return operand->opcode() == HloOpcode::kConstant &&
+           ShapeUtil::ElementsIn(operand->shape()) <= 1;
+  });
 
   // If we generate the same numbers of inputs and outputs as
   // before, it won't be bigger after fusion. So accept the fusion.

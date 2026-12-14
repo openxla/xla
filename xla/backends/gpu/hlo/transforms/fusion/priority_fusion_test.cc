@@ -142,6 +142,33 @@ TEST_F(PriorityFusionTest, ParallelTilingSearchMatchesSerialTilingSearch) {
             serial_module->ToString(HloPrintOptions::ShortParsable()));
 }
 
+TEST_F(PriorityFusionTest, ScalarConstantsDoNotCountAsFusionOperands) {
+  // An elementwise expression with more distinct scalar constants than
+  // MaxOperandsAndOutputsPerFusion().
+  const int num_constants = MaxOperandsAndOutputsPerFusion() + 32;
+  std::string hlo =
+      "HloModule m\n\nENTRY main {\n  %p = f32[1024,1024] parameter(0)\n";
+  std::string previous = "%p";
+  for (int i = 0; i < num_constants; ++i) {
+    absl::StrAppendFormat(
+        &hlo,
+        "  %%scalar%d = f32[] constant(%d)\n"
+        "  %%b%d = f32[1024,1024] broadcast(%%scalar%d), dimensions={}\n"
+        "  %%a%d = f32[1024,1024] add(%s, %%b%d)\n"
+        "  %s%%m%d = f32[1024,1024] multiply(%%a%d, %%p)\n",
+        i, i + 2, i, i, i, previous, i, i + 1 == num_constants ? "ROOT " : "",
+        i, i);
+    previous = absl::StrFormat("%%m%d", i);
+  }
+  hlo += "}\n";
+  auto module = ParseAndReturnVerifiedModule(hlo).value();
+
+  EXPECT_THAT(priority_fusion_.Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Fusion(m::Parameter())));
+}
+
 TEST_F(PriorityFusionTest, FuseWithSharedArgument) {
   auto module = ParseAndReturnVerifiedModule(R"(
     HloModule test_module
