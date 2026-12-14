@@ -527,6 +527,23 @@ ENTRY MultiRowLargeReduce {
   EXPECT_OK(CompileToExecutable(std::move(hlo_module), true));
 }
 
+// The largest concatenate operand has 2^32 elements, so one thread per element
+// needs more than the 2^32 - 1 threads a ROCm launch allows in the x dimension.
+// The grid has to be split into x and y blocks for the kernel to launch.
+TEST_F(GpuKernelTilingTest, LargeConcatenateFusion) {
+  const char* kHlo = R"(
+HloModule Test
+ENTRY LargeConcatenate {
+  I = u8[4,64,4096,4096]{3,2,1,0} iota(), iota_dimension=0
+  C = u8[] constant(7)
+  B = u8[4,64,4096,1]{3,2,1,0} broadcast(C), dimensions={}
+  ROOT R = u8[4,64,4096,4097]{3,2,1,0} concatenate(I, B), dimensions={3}
+})";
+  ASSERT_OK_AND_ASSIGN(auto hlo_module, ParseAndReturnVerifiedModule(
+                                            kHlo, ConfigDisableAutotuning()));
+  EXPECT_TRUE(Run(std::move(hlo_module), /*run_hlo_passes*/ true));
+}
+
 TEST_F(GpuKernelTilingTest, LargeLoopFusion) {
   const char* kHlo = R"(
 HloModule Test
