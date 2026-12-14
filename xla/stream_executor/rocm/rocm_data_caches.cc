@@ -15,6 +15,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstdint>
 #include <map>
+#include <tuple>
 #include <vector>
 
 #include "absl/status/status.h"
@@ -46,14 +47,16 @@ absl::StatusOr<std::vector<DataCacheInfo>> BuildDataCacheHierarchy(
     absl::Span<const SmiDataCache> caches, int core_count, int xcc_count) {
   // SMI may list several caches at one level, such as the scalar cache and
   // RDNA's GL1 next to the vector L1, each split further by harvesting. Keep
-  // the one with the most instances, which is the most private.
+  // the one with the most instances, which is the most private, and of those
+  // the largest, so the result does not depend on SMI order.
   std::map<uint32_t, SmiDataCache> per_level;
   for (const SmiDataCache& cache : caches) {
     if (cache.level == 0 || cache.size_bytes <= 0) {
       continue;
     }
     auto it = per_level.try_emplace(cache.level, cache).first;
-    if (cache.num_instances > it->second.num_instances) {
+    if (std::tie(cache.num_instances, cache.size_bytes) >
+        std::tie(it->second.num_instances, it->second.size_bytes)) {
       it->second = cache;
     }
   }

@@ -16,6 +16,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <initializer_list>
 
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
@@ -95,6 +96,28 @@ TEST(BuildDataCacheHierarchyTest, HarvestingDoesNotChangeTheResult) {
               IsOkAndHolds(ElementsAre(DataCacheInfo{1, 32 * kKiB, 256},
                                        DataCacheInfo{2, 4 * kMiB, 1})));
   EXPECT_EQ(build(gpu0), build(gpu2));
+}
+
+TEST(BuildDataCacheHierarchyTest, TiesGoToTheLargerCache) {
+  const SmiDataCache small_first[] = {
+      {/*level=*/1, /*size_bytes=*/16 * kKiB, /*num_instances=*/4},
+      {/*level=*/1, /*size_bytes=*/32 * kKiB, /*num_instances=*/4},
+      {/*level=*/2, /*size_bytes=*/4 * kMiB, /*num_instances=*/1},
+  };
+  const SmiDataCache large_first[] = {
+      {/*level=*/1, /*size_bytes=*/32 * kKiB, /*num_instances=*/4},
+      {/*level=*/1, /*size_bytes=*/16 * kKiB, /*num_instances=*/4},
+      {/*level=*/2, /*size_bytes=*/4 * kMiB, /*num_instances=*/1},
+  };
+
+  for (absl::Span<const SmiDataCache> caches :
+       {absl::Span<const SmiDataCache>(small_first),
+        absl::Span<const SmiDataCache>(large_first)}) {
+    EXPECT_THAT(
+        BuildDataCacheHierarchy(caches, /*core_count=*/4, /*xcc_count=*/1),
+        IsOkAndHolds(ElementsAre(DataCacheInfo{1, 32 * kKiB, 4},
+                                 DataCacheInfo{2, 4 * kMiB, 1})));
+  }
 }
 
 TEST(BuildDataCacheHierarchyTest, L1CountIsTheCoreCount) {
