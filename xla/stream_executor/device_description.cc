@@ -15,9 +15,12 @@ limitations under the License.
 
 #include "xla/stream_executor/device_description.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "absl/algorithm/container.h"
 #include "absl/log/check.h"
@@ -93,21 +96,13 @@ absl::StatusOr<DeviceDescription> DeviceDescription::FromProto(
       proto.registers_per_block_limit();
   device_description.device_memory_size_ = proto.device_memory_size();
   device_description.device_address_bits_ = proto.device_address_bits();
+  std::vector<DataCacheInfo> data_caches;
+  data_caches.reserve(proto.data_caches_size());
   for (const DataCacheInfoProto& cache : proto.data_caches()) {
-    if (cache.level() < 1) {
-      return absl::InvalidArgumentError(absl::StrCat(
-          "data_caches levels start from 1, got level ", cache.level()));
-    }
-    if (!device_description.data_caches_.empty() &&
-        cache.level() <= device_description.data_caches_.back().level) {
-      return absl::InvalidArgumentError(absl::StrCat(
-          "data_caches must have one cache per level, in increasing level "
-          "order, got level ",
-          cache.level(), " after level ",
-          device_description.data_caches_.back().level));
-    }
-    device_description.data_caches_.push_back(DataCacheInfo::FromProto(cache));
+    data_caches.push_back(DataCacheInfo::FromProto(cache));
   }
+  ABSL_RETURN_IF_ERROR(
+      device_description.set_data_caches(std::move(data_caches)));
   // Protos predating data_caches.
   if (device_description.data_caches_.empty() && proto.l2_cache_size() > 0) {
     device_description.data_caches_.push_back(
@@ -382,6 +377,24 @@ bool DeviceDescription::EqualsTo(
              other.confidential_computing_enabled_ &&
          interconnect_info_.active_links ==
              other.interconnect_info_.active_links;
+}
+
+absl::Status DeviceDescription::set_data_caches(
+    std::vector<DataCacheInfo> value) {
+  for (size_t i = 0; i < value.size(); ++i) {
+    if (value[i].level < 1) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "data_caches levels start from 1, got level ", value[i].level));
+    }
+    if (i > 0 && value[i].level <= value[i - 1].level) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "data_caches must have one cache per level, in increasing level "
+          "order, got level ",
+          value[i].level, " after level ", value[i - 1].level));
+    }
+  }
+  data_caches_ = std::move(value);
+  return absl::OkStatus();
 }
 
 const DataCacheInfo* DeviceDescription::data_cache(int level) const {

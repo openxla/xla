@@ -1041,7 +1041,7 @@ RocmExecutor::CreateDeviceDescription(int device_ordinal) {
     };
     absl::StatusOr<std::vector<DataCacheInfo>> caches = get_caches();
     if (caches.ok()) {
-      desc.set_data_caches(*std::move(caches));
+      ABSL_RETURN_IF_ERROR(desc.set_data_caches(*std::move(caches)));
     } else {
       if (absl::IsUnimplemented(caches.status())) {
         VLOG(1) << "Data caches of " << desc.pci_bus_id()
@@ -1053,8 +1053,9 @@ RocmExecutor::CreateDeviceDescription(int device_ordinal) {
                      << caches.status().message()
                      << "), reporting only the L2 from HIP.";
       }
-      desc.set_data_caches({DataCacheInfo{/*level=*/2, prop.l2CacheSize,
-                                          /*num_instances=*/xcc_count}});
+      ABSL_RETURN_IF_ERROR(
+          desc.set_data_caches({DataCacheInfo{/*level=*/2, prop.l2CacheSize,
+                                              /*num_instances=*/xcc_count}}));
     }
     for (const DataCacheInfo& cache : desc.data_caches()) {
       VLOG(1) << "L" << cache.level << " data cache of " << desc.pci_bus_id()

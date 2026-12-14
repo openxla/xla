@@ -69,6 +69,7 @@ cc_library(
         "//xla/stream_executor/cuda:cuda_compute_capability",
         "//xla/stream_executor/gpu:core_info",
         "//xla/stream_executor/rocm:rocm_compute_capability",
+        "@com_google_absl//absl/log:check",
     ],
 )
 

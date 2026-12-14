@@ -259,12 +259,31 @@ TEST(DeviceDescription, DataCachesProtoConversion) {
   const DataCacheInfo l3{/*level=*/3, /*size_bytes=*/96 * 1024 * 1024,
                          /*num_instances=*/1};
   DeviceDescription desc;
-  desc.set_data_caches({l1, l2, l3});
+  ASSERT_OK(desc.set_data_caches({l1, l2, l3}));
 
   ASSERT_OK_AND_ASSIGN(DeviceDescription from_proto,
                        DeviceDescription::FromProto(desc.ToProto()));
 
   EXPECT_THAT(from_proto.data_caches(), ElementsAre(l1, l2, l3));
+}
+
+TEST(DeviceDescription, SetDataCachesRejectsBadLevels) {
+  const DataCacheInfo l1{/*level=*/1, /*size_bytes=*/32 * 1024,
+                         /*num_instances=*/96};
+  const DataCacheInfo l2{/*level=*/2, /*size_bytes=*/4 * 1024 * 1024,
+                         /*num_instances=*/8};
+  DeviceDescription desc;
+  ASSERT_OK(desc.set_data_caches({l1, l2}));
+
+  EXPECT_THAT(desc.set_data_caches({l2, l1}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(desc.set_data_caches({l2, l2}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(desc.set_data_caches({DataCacheInfo{/*level=*/0,
+                                                  /*size_bytes=*/1024,
+                                                  /*num_instances=*/1}}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(desc.data_caches(), ElementsAre(l1, l2));
 }
 
 TEST(DeviceDescription, DataCachesDefaultToEmpty) {
@@ -281,7 +300,7 @@ TEST(DeviceDescription, DataCachesMaySkipLevels) {
   const DataCacheInfo l2{/*level=*/2, /*size_bytes=*/50 * 1024 * 1024,
                          /*num_instances=*/1};
   DeviceDescription desc;
-  desc.set_data_caches({l2});
+  ASSERT_OK(desc.set_data_caches({l2}));
 
   ASSERT_OK_AND_ASSIGN(DeviceDescription from_proto,
                        DeviceDescription::FromProto(desc.ToProto()));
@@ -313,13 +332,13 @@ TEST(DeviceDescription, DataCachesRejectBadOrder) {
 
 TEST(DeviceDescription, EqualsToComparesDataCaches) {
   DeviceDescription desc;
-  desc.set_data_caches({DataCacheInfo{/*level=*/2,
-                                      /*size_bytes=*/4 * 1024 * 1024,
-                                      /*num_instances=*/8}});
+  ASSERT_OK(desc.set_data_caches({DataCacheInfo{/*level=*/2,
+                                                /*size_bytes=*/4 * 1024 * 1024,
+                                                /*num_instances=*/8}}));
   DeviceDescription other = desc;
-  other.set_data_caches({DataCacheInfo{/*level=*/2,
-                                       /*size_bytes=*/4 * 1024 * 1024,
-                                       /*num_instances=*/1}});
+  ASSERT_OK(other.set_data_caches({DataCacheInfo{/*level=*/2,
+                                                 /*size_bytes=*/4 * 1024 * 1024,
+                                                 /*num_instances=*/1}}));
 
   EXPECT_NE(desc, other);
   // kPortable does not ignore the caches.
@@ -331,7 +350,7 @@ TEST(DeviceDescription, DataCacheReturnsTheCacheAtLevel) {
   const DataCacheInfo l1{/*level=*/1, /*size_bytes=*/32 * 1024,
                          /*num_instances=*/96};
   DeviceDescription desc;
-  desc.set_data_caches({l1});
+  ASSERT_OK(desc.set_data_caches({l1}));
 
   EXPECT_THAT(desc.data_cache(1), Pointee(Eq(l1)));
   EXPECT_EQ(desc.data_cache(2), nullptr);
@@ -373,9 +392,9 @@ TEST(DeviceDescription, ToProtoKeepsWritingOldL2Field) {
   DeviceDescription desc;
   EXPECT_EQ(desc.ToProto().l2_cache_size(), 0);
 
-  desc.set_data_caches({DataCacheInfo{/*level=*/2,
-                                      /*size_bytes=*/4 * 1024 * 1024,
-                                      /*num_instances=*/8}});
+  ASSERT_OK(desc.set_data_caches({DataCacheInfo{/*level=*/2,
+                                                /*size_bytes=*/4 * 1024 * 1024,
+                                                /*num_instances=*/8}}));
   EXPECT_EQ(desc.ToProto().l2_cache_size(), 4 * 1024 * 1024);
 }
 
@@ -383,8 +402,9 @@ TEST(DeviceDescription, L1CacheSizePerSMUsesL1Entry) {
   DeviceDescription desc;
   desc.set_rocm_compute_capability("gfx1100");
   desc.set_core_count(96);
-  desc.set_data_caches({DataCacheInfo{/*level=*/1, /*size_bytes=*/32 * 1024,
-                                      /*num_instances=*/96}});
+  ASSERT_OK(
+      desc.set_data_caches({DataCacheInfo{/*level=*/1, /*size_bytes=*/32 * 1024,
+                                          /*num_instances=*/96}}));
 
   EXPECT_EQ(desc.l1_cache_size_per_SM(), 32 * 1024);
 }
@@ -396,9 +416,9 @@ TEST(DeviceDescription, L1CacheSizePerSMFallsBackToDefault) {
   EXPECT_EQ(rocm.l1_cache_size_per_SM(), 32 * 1024);
 
   // No L1 entry, only an L2.
-  rocm.set_data_caches({DataCacheInfo{/*level=*/2,
-                                      /*size_bytes=*/4 * 1024 * 1024,
-                                      /*num_instances=*/8}});
+  ASSERT_OK(rocm.set_data_caches({DataCacheInfo{/*level=*/2,
+                                                /*size_bytes=*/4 * 1024 * 1024,
+                                                /*num_instances=*/8}}));
   EXPECT_EQ(rocm.l1_cache_size_per_SM(), 32 * 1024);
 
   DeviceDescription cuda;
@@ -432,7 +452,7 @@ TEST(DeviceDescription, L2AccessorsUseDataCaches) {
   const DataCacheInfo l3{/*level=*/3, /*size_bytes=*/256 * 1024 * 1024,
                          /*num_instances=*/1};
   DeviceDescription desc;
-  desc.set_data_caches({l1, l3});
+  ASSERT_OK(desc.set_data_caches({l1, l3}));
   EXPECT_EQ(desc.l2_cache_size(), -1);
 
   // Inserts an L2 between the L1 and the L3.

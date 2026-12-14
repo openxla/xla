@@ -30,6 +30,7 @@ limitations under the License.
 
 #include "absl/base/macros.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
@@ -556,9 +557,7 @@ class DeviceDescription {
   void set_device_memory_size(int64_t value) { device_memory_size_ = value; }
   // Prefer set_data_caches().
   void set_l2_cache_size(int64_t value);
-  void set_data_caches(std::vector<DataCacheInfo> value) {
-    data_caches_ = std::move(value);
-  }
+  absl::Status set_data_caches(std::vector<DataCacheInfo> value);
   void set_memory_bandwidth(int64_t value) { memory_bandwidth_ = value; }
   void set_pcie_bandwidth(int64_t value) { pcie_bandwidth_ = value; }
   void set_mem_clock_ghz(float value) { mem_clock_ghz_ = value; }

@@ -2183,8 +2183,8 @@ CudaExecutor::CreateDeviceDescription(int device_ordinal) {
   desc.set_core_count(core_count);
   const GpuComputeCapability gpu_cc(cc);
   // No L1 is listed, as CUDA does not report its size.
-  desc.set_data_caches(
-      {DataCacheInfo{/*level=*/2, l2_cache_bytes, /*num_instances=*/1}});
+  ABSL_RETURN_IF_ERROR(desc.set_data_caches(
+      {DataCacheInfo{/*level=*/2, l2_cache_bytes, /*num_instances=*/1}}));
   desc.set_fpus_per_core(GetFpusPerCore(gpu_cc));
   desc.set_threads_per_core_limit(
       GetMaxThreadsPerMultiprocessor(device).value());

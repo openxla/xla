@@ -289,8 +289,8 @@ CreateOneApiDeviceDescription(int device_ordinal) {
   }
   // No L1 is listed, as Level Zero does not report its size. The L2 is listed
   // even at 0 bytes, as l2_cache_size() reported before.
-  desc.set_data_caches(
-      {DataCacheInfo{/*level=*/2, l2_cache_size, /*num_instances=*/1}});
+  ABSL_RETURN_IF_ERROR(desc.set_data_caches(
+      {DataCacheInfo{/*level=*/2, l2_cache_size, /*num_instances=*/1}}));
   desc.set_shared_memory_per_block(compute_props.maxSharedLocalMemory);
   desc.set_shared_memory_per_block_optin(compute_props.maxSharedLocalMemory);
   desc.set_shared_memory_per_core(compute_props.maxSharedLocalMemory);
