@@ -1058,8 +1058,8 @@ RocmExecutor::CreateDeviceDescription(int device_ordinal) {
     }
     for (const DataCacheInfo& cache : desc.data_caches()) {
       VLOG(1) << "L" << cache.level << " data cache of " << desc.pci_bus_id()
-              << ": " << cache.num_instances << " x " << cache.size_bytes
-              << " bytes.";
+              << ": " << cache.num_instances.value_or(0) << " x "
+              << cache.size_bytes << " bytes.";
     }
   }
   {

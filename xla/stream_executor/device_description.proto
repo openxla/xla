@@ -51,7 +51,7 @@ message DeviceInterconnectInfoProto {
 message DataCacheInfoProto {
   int32 level = 1;
   int64 size_bytes = 2;
-  int32 num_instances = 3;
+  optional int32 num_instances = 3;
 }
 
 // Next ID: 51

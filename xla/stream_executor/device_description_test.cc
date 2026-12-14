@@ -18,6 +18,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <initializer_list>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -241,6 +242,15 @@ TEST(DataCacheInfo, ProtoConversion) {
   EXPECT_EQ(cache.total_size_bytes(), 32 * 1024 * 1024);
 }
 
+TEST(DataCacheInfo, UnknownInstanceCount) {
+  DataCacheInfo cache{/*level=*/2, /*size_bytes=*/4 * 1024 * 1024,
+                      /*num_instances=*/std::nullopt};
+
+  EXPECT_FALSE(cache.ToProto().has_num_instances());
+  EXPECT_EQ(DataCacheInfo::FromProto(cache.ToProto()), cache);
+  EXPECT_EQ(cache.total_size_bytes(), std::nullopt);
+}
+
 TEST(DeviceDescription, DataCachesProtoConversion) {
   const DataCacheInfo l1{/*level=*/1, /*size_bytes=*/32 * 1024,
                          /*num_instances=*/96};
@@ -338,7 +348,7 @@ TEST(DeviceDescription, OldProtoL2BecomesDataCache) {
   EXPECT_THAT(desc.data_caches(),
               ElementsAre(DataCacheInfo{/*level=*/2,
                                         /*size_bytes=*/6 * 1024 * 1024,
-                                        /*num_instances=*/0}));
+                                        /*num_instances=*/std::nullopt}));
 }
 
 TEST(DeviceDescription, DataCachesWinOverOldL2Field) {
@@ -428,7 +438,7 @@ TEST(DeviceDescription, L2AccessorsUseDataCaches) {
   // Inserts an L2 between the L1 and the L3.
   desc.set_l2_cache_size(4 * 1024 * 1024);
   const DataCacheInfo l2{/*level=*/2, /*size_bytes=*/4 * 1024 * 1024,
-                         /*num_instances=*/0};
+                         /*num_instances=*/std::nullopt};
   EXPECT_THAT(desc.data_caches(), ElementsAre(l1, l2, l3));
   EXPECT_EQ(desc.l2_cache_size(), 4 * 1024 * 1024);
 

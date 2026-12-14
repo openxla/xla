@@ -202,9 +202,14 @@ struct DataCacheInfo {
   int level = 0;
   // Size of one instance.
   int64_t size_bytes = 0;
-  int num_instances = 0;
+  std::optional<int> num_instances;
 
-  int64_t total_size_bytes() const { return size_bytes * num_instances; }
+  std::optional<int64_t> total_size_bytes() const {
+    if (!num_instances.has_value()) {
+      return std::nullopt;
+    }
+    return size_bytes * *num_instances;
+  }
 
   bool operator==(const DataCacheInfo& other) const {
     return level == other.level && size_bytes == other.size_bytes &&
@@ -218,13 +223,17 @@ struct DataCacheInfo {
     DataCacheInfoProto proto;
     proto.set_level(level);
     proto.set_size_bytes(size_bytes);
-    proto.set_num_instances(num_instances);
+    if (num_instances.has_value()) {
+      proto.set_num_instances(*num_instances);
+    }
     return proto;
   }
 
   static DataCacheInfo FromProto(const DataCacheInfoProto& proto) {
     return DataCacheInfo{proto.level(), proto.size_bytes(),
-                         proto.num_instances()};
+                         proto.has_num_instances()
+                             ? std::optional<int>(proto.num_instances())
+                             : std::nullopt};
   }
 };
 

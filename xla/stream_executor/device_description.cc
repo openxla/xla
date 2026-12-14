@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/stream_executor/device_description.h"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 #include "absl/algorithm/container.h"
@@ -111,7 +112,7 @@ absl::StatusOr<DeviceDescription> DeviceDescription::FromProto(
   if (device_description.data_caches_.empty() && proto.l2_cache_size() > 0) {
     device_description.data_caches_.push_back(
         DataCacheInfo{/*level=*/2, proto.l2_cache_size(),
-                      /*num_instances=*/0});
+                      /*num_instances=*/std::nullopt});
   }
   device_description.memory_bandwidth_ = proto.memory_bandwidth();
   device_description.pcie_bandwidth_ = proto.pcie_bandwidth();
@@ -430,8 +431,8 @@ void DeviceDescription::set_l2_cache_size(int64_t value) {
     it->size_bytes = value;
     return;
   }
-  data_caches_.insert(it,
-                      DataCacheInfo{/*level=*/2, value, /*num_instances=*/0});
+  data_caches_.insert(
+      it, DataCacheInfo{/*level=*/2, value, /*num_instances=*/std::nullopt});
 }
 
 const GpuComputeCapability& DeviceDescription::gpu_compute_capability() const {
