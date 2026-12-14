@@ -154,9 +154,10 @@ def main(argv):
   _build(output, rocm_paths, _split_paths(args.sysdeps_paths), args.llvm_path)
 
   if not args.quiet:
-    print("Created {}".format(output))
-    print("Pass this to XLA:")
-    print("  --repo_env=ROCM_PATH={}".format(output))
+    print("Created {}".format(output))  # DISABLE_DEBUG_PRINT_CHECK
+    print("Pass this to XLA:")  # DISABLE_DEBUG_PRINT_CHECK
+    repo_env = "  --repo_env=ROCM_PATH={}".format(output)
+    print(repo_env)  # DISABLE_DEBUG_PRINT_CHECK
   return 0
 
 
