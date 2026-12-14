@@ -117,7 +117,7 @@ class IndexingAnalysisTest : public IndexingTestBase,
             "ScanOp/1",
             "ScanOpMultiDimensional/1",
             "ScanOpMultiDimensionalLeadingScanDimension/1",
-        };
+    };
 
     if (GetParam()) {
       const testing::TestInfo* test_info =

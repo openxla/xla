@@ -734,8 +734,7 @@ class PjRtClient {
   // generate the executable. Load will use the CompileOptions from within the
   // executable.
   virtual absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> Load(
-      std::shared_ptr<PjRtExecutable> executable,
-      const LoadOptions& load_options) {
+      PjRtExecutableRef executable, const LoadOptions& load_options) {
     return absl::UnimplementedError("Loading executable not supported.");
   }
 
@@ -1423,9 +1422,13 @@ class PjRtBuffer {
       const Layout* device_layout) = 0;
 
   // Copies a strided slice of the buffer's on-device bytes into a new buffer
-  // of `dst_shape` in the same memory space.
+  // of `dst_shape` in `dst_memory_space` without layout conversion.
+  // `dst_memory_space` must be a non-null, addressable memory space belonging
+  // to the same client. Unsupported memory-space combinations fail with
+  // UNIMPLEMENTED.
   virtual absl::StatusOr<std::unique_ptr<PjRtBuffer>> CopySlice(
-      const StridedGather& gather, const xla::Shape& dst_shape) {
+      const StridedGather& gather, const xla::Shape& dst_shape,
+      PjRtMemorySpace* dst_memory_space) {
     return absl::UnimplementedError("CopySlice is not supported.");
   }
 
@@ -1491,8 +1494,11 @@ class PjRtLoadedExecutable {
   };
 
   PjRtLoadedExecutable() {
-    executable_forwarder_ = std::make_unique<PjRtExecutableForwarder>(this);
+    executable_forwarder_ = tsl::MakeRef<PjRtExecutableForwarder>(this);
   }
+
+  PjRtLoadedExecutable(const PjRtLoadedExecutable&) = delete;
+  PjRtLoadedExecutable& operator=(const PjRtLoadedExecutable&) = delete;
 
   virtual ~PjRtLoadedExecutable() = default;
 
@@ -1786,7 +1792,7 @@ class PjRtLoadedExecutable {
   };
 
  private:
-  std::unique_ptr<PjRtExecutableForwarder> executable_forwarder_;
+  tsl::RCReference<PjRtExecutableForwarder> executable_forwarder_;
 };
 
 // This class is used to provide a wrapper around a PjRtLoadedExecutable that

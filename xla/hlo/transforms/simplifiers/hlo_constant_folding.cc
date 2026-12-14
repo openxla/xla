@@ -159,6 +159,42 @@ absl::Status RecursivelyRemoveDeadInstructionAndDeadOperands(
 
 namespace {
 
+// `Literal` always stores elements in linear `minor_to_major` order without
+// layout tiles, so `HloEvaluator` folds `kBitcast` and `kBitcastConvert` by
+// reinterpreting untiled linear bytes, whereas a runtime bitcast aliases the
+// tiled physical device buffer in place. Folding produces the same element
+// values as the runtime alias only when both shapes are static and tiled with
+// matching bitwidths, element encodings, and memory spaces, and either hold at
+// most one element or keep the same dimensions and tile layout.
+bool CanFoldTiledBitcast(const Shape& src, const Shape& dst) {
+  const bool src_tiled = src.has_layout() && !src.layout().tiles().empty();
+  const bool dst_tiled = dst.has_layout() && !dst.layout().tiles().empty();
+  if (!src_tiled && !dst_tiled) {
+    return true;
+  }
+  if (!src_tiled || !dst_tiled || !src.is_static() || !dst.is_static()) {
+    return false;
+  }
+  const PrimitiveType from = src.element_type();
+  const PrimitiveType to = dst.element_type();
+  if (primitive_util::BitWidth(from) != primitive_util::BitWidth(to) ||
+      (from == PRED) != (to == PRED) || (from == F64) != (to == F64)) {
+    return false;
+  }
+  const Layout& src_layout = src.layout();
+  const Layout& dst_layout = dst.layout();
+  if (src_layout.memory_space() != dst_layout.memory_space() ||
+      src_layout.element_size_in_bits() != dst_layout.element_size_in_bits() ||
+      src_layout.dynamic_shape_metadata_prefix_bytes() !=
+          dst_layout.dynamic_shape_metadata_prefix_bytes()) {
+    return false;
+  }
+  if (ShapeUtil::ElementsIn(src) <= 1 && ShapeUtil::ElementsIn(dst) <= 1) {
+    return true;
+  }
+  return Shape::Equal().IgnoreElementType()(src, dst);
+}
+
 // Ops that move, select, or reinterpret bytes without arithmetic; folding
 // them cannot change numerics for any element type. (Pad copies the padding
 // value verbatim, dynamic-slice start indices are clamped per spec, and
@@ -175,6 +211,7 @@ bool IsPureDataMovement(HloOpcode opcode) {
     case HloOpcode::kReshape:
     case HloOpcode::kReverse:
     case HloOpcode::kSelect:
+    case HloOpcode::kShuffle:
     case HloOpcode::kSlice:
     case HloOpcode::kTranspose:
       return true;
@@ -260,6 +297,10 @@ bool IsFoldable(
       if (primitive_util::BitWidth(from) != primitive_util::BitWidth(to) &&
           (primitive_util::IsSubByteNonPredType(from) ||
            primitive_util::IsSubByteNonPredType(to))) {
+        return false;
+      }
+      if (!CanFoldTiledBitcast(instruction->operand(0)->shape(),
+                               instruction->shape())) {
         return false;
       }
       break;
@@ -403,15 +444,19 @@ bool CanRewriteTupleUsers(const HloInstruction* instruction) {
 
 absl::StatusOr<bool> PropagateIdenticalConstantArguments(
     HloComputation* computation) {
+  auto caller_instructions = computation->caller_instructions();
+  if (caller_instructions.empty()) {
+    return false;
+  }
   // For each parameter, figure out if all the arguments passed to that
   // parameter in the various call sites are identical constants.
   std::vector<bool> identical_constant_parameters(computation->num_parameters(),
                                                   true);
   for (int i = 0; i < computation->num_parameters(); ++i) {
-    for (HloInstruction* call_site : computation->caller_instructions()) {
+    for (HloInstruction* call_site : caller_instructions) {
       if (call_site->operand(i)->opcode() != HloOpcode::kConstant ||
           (call_site->operand(i)->literal() !=
-           computation->caller_instructions()[0]->operand(i)->literal())) {
+           caller_instructions[0]->operand(i)->literal())) {
         identical_constant_parameters[i] = false;
         break;
       }
@@ -429,15 +474,6 @@ absl::StatusOr<bool> PropagateIdenticalConstantArguments(
       HloInstruction* parameter = computation->parameter_instruction(i);
       if (parameter->IsDead()) {
         continue;
-      }
-      auto caller_instructions = computation->caller_instructions();
-      if (caller_instructions.size() > 1) {
-        // Sort the caller instructions by their unique id to make the
-        // compilation deterministic.
-        absl::c_sort(caller_instructions,
-                     [](const HloInstruction* a, const HloInstruction* b) {
-                       return a->unique_id() < b->unique_id();
-                     });
       }
       const HloInstruction* constant = caller_instructions[0]->operand(i);
       ABSL_RETURN_IF_ERROR(parameter->ReplaceAllUsesWith(
@@ -464,15 +500,6 @@ absl::StatusOr<bool> SpecializeCalls(
         return instr->opcode() == HloOpcode::kCall;
       })) {
     return false;
-  }
-
-  if (caller_instructions.size() > 1) {
-    // Sort the caller instructions by their unique id to make the compilation
-    // deterministic.
-    absl::c_sort(caller_instructions,
-                 [](const HloInstruction* a, const HloInstruction* b) {
-                   return a->unique_id() < b->unique_id();
-                 });
   }
 
   bool changed = false;

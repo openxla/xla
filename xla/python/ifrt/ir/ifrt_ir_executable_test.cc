@@ -1514,7 +1514,7 @@ module @null_compiled_atom_module {
                   "fake_xla_atom", layout_, /*hlo_module=*/nullptr),
               /*load_options=*/nullptr,
           }),
-      };
+  };
 
   for (const std::shared_ptr<const CompiledAtomProgram>& malformed_atom :
        malformed_atoms) {

@@ -328,10 +328,13 @@ PjRtStreamExecutorRawClient::PjRtStreamExecutorRawClient(
     host_memory_allocator_ = std::make_unique<BasicHostMemoryAllocator>(
         std::make_unique<CpuAllocator>());
   }
+  c_host_memory_allocator_ =
+      WrapHostMemoryAllocator(host_memory_allocator_.get());
   if (!async_work_runner_) {
     async_work_runner_ = MakeUnboundedAsyncWorkRunner(
         "pjrt_async_work_runner", {/*stack_size=*/512 * 1024});
   }
+  c_async_work_runner_ = WrapAsyncWorkRunner(async_work_runner_.get());
   for (const auto& state : local_device_states_) {
     CHECK(state != nullptr);
     local_device_states_by_id_[state->local_device_id()] = state.get();
@@ -2055,7 +2058,7 @@ absl::StatusOr<PjRtExecutableRef> PjRtStreamExecutorRawClient::CompileInternal(
       auto default_memory_space,
       StreamExecutorExecutable::GetDefaultMemoryKind(target_topology));
 
-  return std::make_unique<StreamExecutorExecutable>(
+  return tsl::MakeRef<StreamExecutorExecutable>(
       target_topology.platform_id(), std::move(input_options),
       xla_dump_hlo_unoptimized_snapshots
           ? std::make_optional(computation.proto())
@@ -2174,7 +2177,7 @@ absl::StatusOr<PjRtExecutableRef> PjRtStreamExecutorRawClient::CrossCompile(
 
 absl::Status PjRtStreamExecutorExecutableLoadState::Preload(
     PjRtExecutable* executable) {
-  return absl::down_cast<StreamExecutorExecutable*>(executable)
+  return executable->down_cast<StreamExecutorExecutable>()
       ->GetOrLoadExecutable(raw_client_->client())
       .status();
 }
@@ -2186,9 +2189,9 @@ PjRtStreamExecutorRawClient::MakeLoadState(const LoadOptions& load_options) {
 
 tsl::AsyncValueRef<PjRtExecutable>
 PjRtStreamExecutorRawClient::ToAsyncExecutable(
-    std::shared_ptr<PjRtExecutable> executable) const {
-  return tsl::MakeAvailableAsyncValueRef(
-      std::static_pointer_cast<StreamExecutorExecutable>(executable));
+    PjRtExecutableRef executable) const {
+  return ToAsyncExecutableForType<StreamExecutorExecutable>(
+      std::move(executable), "StreamExecutorExecutable");
 }
 
 std::pair<tsl::AsyncValueRef<PjRtExecutable>,

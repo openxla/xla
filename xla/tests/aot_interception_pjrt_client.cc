@@ -37,6 +37,7 @@ limitations under the License.
 #include "riegeli/bytes/string_writer.h"
 #include "tsl/platform/path.h"
 #include "tsl/platform/protobuf.h"
+#include "xla/backends/gpu/executable/gpu_executable.pb.h"
 #include "xla/backends/gpu/runtime/collective_kernel_thunk.pb.h"
 #include "xla/debug_options_runtime_fields.h"
 #include "xla/hlo/builder/xla_computation.h"
@@ -48,7 +49,6 @@ limitations under the License.
 #include "xla/runtime/device_id.h"
 #include "xla/service/cpu/executable.pb.h"
 #include "xla/service/device_assignment.h"
-#include "xla/service/gpu/gpu_executable.pb.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/abi/executable_abi_version.pb.h"
 #include "xla/stream_executor/kernel_spec.pb.h"
@@ -682,7 +682,7 @@ AOTInterceptionPjrtClient::DeserializeExecutable(
 }
 
 absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>>
-AOTInterceptionPjrtClient::Load(std::shared_ptr<PjRtExecutable> executable,
+AOTInterceptionPjrtClient::Load(PjRtExecutableRef executable,
                                 const LoadOptions& load_options) {
   return inner_client_->Load(std::move(executable), load_options);
 }

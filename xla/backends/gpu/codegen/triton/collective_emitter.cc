@@ -63,6 +63,7 @@ limitations under the License.
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "xla/backends/gpu/codegen/triton/ir/triton_xla_ops.h"
 #include "xla/backends/gpu/codegen/triton/lowering_util.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_ops_utils.h"
 #include "xla/backends/gpu/runtime/all_gather.h"
 #include "xla/backends/gpu/runtime/all_reduce.h"
@@ -75,6 +76,7 @@ limitations under the License.
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/codegen/xtile/ir/xtile_attrs.h"
 #include "xla/codegen/xtile/ir/xtile_ops.h"
+#include "xla/codegen/xtile/peer_ops.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -89,7 +91,6 @@ limitations under the License.
 #include "xla/service/device_assignment.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -2154,6 +2155,18 @@ absl::StatusOr<BlockLevelFusionConfig> GetCollectiveBlockLevelFusionConfig(
                       HloOpcodeString(instr->opcode())));
 }
 
+absl::StatusOr<bool> IsPeerOpsFusion(const HloFusionInstruction& fusion) {
+  const HloComputation* comp = fusion.fused_instructions_computation();
+  const bool has_peer_ops =
+      absl::c_any_of(comp->instructions(), xtile::IsXTileAllToAll);
+  if (has_peer_ops) {
+    TF_RET_CHECK(GetCollectiveHero(comp) == nullptr)
+        << "Fusion cannot contain both a collective op and peer custom calls: "
+        << fusion.ToString();
+  }
+  return has_peer_ops;
+}
+
 absl::Status TrySetGpuBackendConfigForCollective(
     const GpuTopology& gpu_topology, HloFusionInstruction* fusion_instr,
     const DeviceAssignment* device_assignment) {
@@ -2285,8 +2298,8 @@ absl::StatusOr<SymmetricMemoryType> GetSymmetricMemoryType(
     const GpuTopology& gpu_topology, const HloInstruction& instr,
     const DeviceAssignment* device_assignment) {
   const HloInstruction* collective = &instr;
-  if (instr.opcode() == HloOpcode::kFusion) {
-    collective = GetCollectiveHero(instr.fused_instructions_computation());
+  if (const auto* fusion = DynCast<HloFusionInstruction>(&instr)) {
+    collective = GetCollectiveHero(fusion->fused_instructions_computation());
     TF_RET_CHECK(collective != nullptr)
         << "No collective hero found in fusion: " << instr.ToString();
   }
@@ -2315,8 +2328,8 @@ absl::StatusOr<CollectiveKernelSpec> CreateCollectiveKernelSpec(
     SymmetricMemoryType symmetric_memory_type,
     const DeviceAssignment* device_assignment) {
   const HloInstruction* collective = instr;
-  if (instr->opcode() == HloOpcode::kFusion) {
-    collective = GetCollectiveHero(instr->fused_instructions_computation());
+  if (const auto* fusion = DynCast<HloFusionInstruction>(instr)) {
+    collective = GetCollectiveHero(fusion->fused_instructions_computation());
     TF_RET_CHECK(collective != nullptr)
         << "No collective hero found in fusion: " << instr->ToString();
   }

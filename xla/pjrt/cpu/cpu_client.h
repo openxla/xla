@@ -86,14 +86,14 @@ namespace xla {
 class PjRtCpuExecutable;
 
 // Client-less CPU compilation for XlaComputation.
-absl::StatusOr<std::unique_ptr<PjRtCpuExecutable>> CompileCpuExecutable(
+absl::StatusOr<tsl::RCReference<PjRtCpuExecutable>> CompileCpuExecutable(
     const XlaComputation& computation, CompileOptions&& options,
     const CpuTopologyDescription& topology,
     std::function<void(HloModuleConfig&)> customize_hlo_module_config =
         nullptr);
 
 // Client-less CPU compilation for MLIR Module.
-absl::StatusOr<std::unique_ptr<PjRtCpuExecutable>> CompileCpuExecutable(
+absl::StatusOr<tsl::RCReference<PjRtCpuExecutable>> CompileCpuExecutable(
     MaybeOwningMlirModule module, CompileOptions&& options,
     const CpuTopologyDescription& topology,
     std::function<void(HloModuleConfig&)> customize_hlo_module_config =
@@ -118,12 +118,20 @@ class PjRtCpuRawClient : public PjRtRawClient {
 
   CpuDeviceMemory::Allocator* allocator() const { return allocator_.get(); }
 
-  HostMemoryAllocator* GetHostMemoryAllocator() const override {
+  HostMemoryAllocator* GetHostMemoryAllocator() const {
     return host_memory_allocator_.get();
   }
 
-  ThreadPoolAsyncWorkRunner* async_work_runner() const override {
+  ThreadPoolAsyncWorkRunner* async_work_runner() const {
     return async_work_runner_.get();
+  }
+
+  PjRtAsyncWorkRunnerInterface* c_async_work_runner() const override {
+    return c_async_work_runner_.get();
+  }
+
+  PjRtHostMemoryAllocatorInterface* c_host_memory_allocator() const override {
+    return c_host_memory_allocator_.get();
   }
 
   ThreadPoolAsyncWorkRunner* execute_work_runner() const {
@@ -187,15 +195,15 @@ class PjRtCpuRawClient : public PjRtRawClient {
 
   // TODO(parkers): These should be moved to be fully client independent in
   // cpu_pjrt_compiler.cc.
-  absl::StatusOr<std::unique_ptr<PjRtCpuExecutable>> Compile(
+  absl::StatusOr<tsl::RCReference<PjRtCpuExecutable>> Compile(
       const XlaComputation& computation, const CpuTopologyDescription& topology,
       int process_index, CompileOptions&& options);
-  absl::StatusOr<std::unique_ptr<PjRtCpuExecutable>> Compile(
+  absl::StatusOr<tsl::RCReference<PjRtCpuExecutable>> Compile(
       MaybeOwningMlirModule module, const CpuTopologyDescription& topology,
       int process_index, CompileOptions&& options);
 
   tsl::AsyncValueRef<PjRtExecutable> ToAsyncExecutable(
-      std::shared_ptr<PjRtExecutable> executable) const override;
+      PjRtExecutableRef executable) const override;
 
   std::pair<tsl::AsyncValueRef<PjRtExecutable>,
             PjRtFulfillAsyncExecutableCallback>
@@ -257,7 +265,7 @@ class PjRtCpuRawClient : public PjRtRawClient {
   friend class CpuExecutableLoadState;
   friend class CpuPjRtRawLoadedExecutable;
 
-  absl::StatusOr<std::unique_ptr<PjRtCpuExecutable>> CompileInternal(
+  absl::StatusOr<tsl::RCReference<PjRtCpuExecutable>> CompileInternal(
       const XlaComputation& computation,
       const std::vector<const Shape*>& argument_layout_pointers,
       LayoutCanonicalizationCallback layout_canonicalization_callback,
@@ -273,6 +281,7 @@ class PjRtCpuRawClient : public PjRtRawClient {
   // Adapter exposing `allocator_` through `HostMemoryAllocator` for swap
   // memory space chunk allocations.
   std::unique_ptr<HostMemoryAllocator> host_memory_allocator_;
+  PjRtHostMemoryAllocatorRef c_host_memory_allocator_;
 
   std::shared_ptr<cpu::CpuCollectives> collectives_;
 
@@ -307,6 +316,8 @@ class PjRtCpuRawClient : public PjRtRawClient {
 
   // A callback to customize the HloModuleConfig for each compiled module.
   std::function<void(HloModuleConfig&)> customize_hlo_module_config_;
+
+  PjRtAsyncWorkRunnerRef c_async_work_runner_;
 
   // IMPORTANT: All thread pools must be destroyed first, because thread pool
   // destruction guarantees that all scheduled tasks are completed. Otherwise,
@@ -446,7 +457,7 @@ class PjRtCpuExecutable final : public PjRtExecutable {
     return unoptimized_hlo_module_->ToProto();
   }
 
-  static absl::StatusOr<std::unique_ptr<PjRtCpuExecutable>> Deserialize(
+  static absl::StatusOr<tsl::RCReference<PjRtCpuExecutable>> Deserialize(
       riegeli::Any<riegeli::Reader*> reader,
       const xla::CpuTopologyDescription& topology,
       std::optional<CompileOptions>&& options);

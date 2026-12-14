@@ -57,6 +57,7 @@ limitations under the License.
 #include "xla/service/hlo_runner_interface.h"
 #include "xla/service/test_compilation_environment.pb.h"
 #include "xla/shape_util.h"
+#include "xla/tsl/concurrency/ref_count.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/test.h"
 #include "xla/util.h"
@@ -156,7 +157,7 @@ class FakeClient : public PjRtClient {
 
   class LoadedExecutable : public PjRtLoadedExecutable {
    public:
-    LoadedExecutable(std::shared_ptr<PjRtExecutable> executable,
+    LoadedExecutable(PjRtExecutableRef executable,
                      ExecuteShardedFn execute_sharded_fn)
         : executable_(std::move(executable)),
           execute_sharded_fn_(std::move(execute_sharded_fn)) {}
@@ -196,7 +197,7 @@ class FakeClient : public PjRtClient {
     bool IsDeleted() const override { return false; }
 
    private:
-    std::shared_ptr<PjRtExecutable> executable_;
+    PjRtExecutableRef executable_;
     ExecuteShardedFn execute_sharded_fn_;
     DeviceAssignment device_assignment_;
   };
@@ -252,7 +253,7 @@ class FakeClient : public PjRtClient {
                                             CompileOptions options) override {
     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
                           CreateFakeModule());
-    return std::make_unique<Executable>(std::move(module), std::move(options));
+    return tsl::MakeRef<Executable>(std::move(module), std::move(options));
   }
 
   absl::StatusOr<PjRtExecutableRef> DeserializeExecutable(
@@ -261,12 +262,11 @@ class FakeClient : public PjRtClient {
     deserialize_callback_(serialized);
     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
                           CreateFakeModule());
-    return std::make_unique<Executable>(std::move(module));
+    return tsl::MakeRef<Executable>(std::move(module));
   }
 
   absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> Load(
-      std::shared_ptr<PjRtExecutable> executable,
-      const LoadOptions& load_options) override {
+      PjRtExecutableRef executable, const LoadOptions& load_options) override {
     return std::make_unique<LoadedExecutable>(std::move(executable),
                                               execute_sharded_fn_);
   }

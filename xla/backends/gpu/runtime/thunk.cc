@@ -25,6 +25,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/base/no_destructor.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -39,6 +40,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/backends/gpu/runtime/execution_stream_id.h"
 #include "xla/backends/gpu/runtime/gpu_executable_run_options.h"
+#include "xla/backends/gpu/runtime/launch_ordering.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/runtime/thunk_id.h"
 #include "xla/backends/gpu/runtime/thunk_kind.pb.h"
@@ -46,13 +48,23 @@ limitations under the License.
 #include "xla/ffi/execution_context.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/runtime/buffer_use.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/gpu/backend_configs.pb.h"
+#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/service_executable_run_options.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/util.h"
 
 namespace xla::gpu {
+
+//===----------------------------------------------------------------------===//
+// Thunk::ExecutableSource
+//===----------------------------------------------------------------------===//
+
+const BinaryMap& Thunk::ExecutableSource::EmptyDnnCompiledGraphs() {
+  static const absl::NoDestructor<BinaryMap> kEmpty;
+  return *kEmpty;
+}
 
 //===----------------------------------------------------------------------===//
 // Thunk::ExecuteParams
@@ -235,6 +247,8 @@ ThunkKindProto Thunk::KindToProto(Kind kind) {
       return THUNK_KIND_REDUCE_SCATTER;
     case kReplicaId:
       return THUNK_KIND_REPLICA_ID;
+    case kRngGetAndUpdateState:
+      return THUNK_KIND_RNG_GET_AND_UPDATE_STATE;
     case kRngSeed:
       return THUNK_KIND_RNG_SEED;
     case kSend:
@@ -334,6 +348,8 @@ absl::StatusOr<Thunk::Kind> Thunk::KindFromProto(ThunkKindProto kind) {
       return kReduceScatter;
     case THUNK_KIND_REPLICA_ID:
       return kReplicaId;
+    case THUNK_KIND_RNG_GET_AND_UPDATE_STATE:
+      return kRngGetAndUpdateState;
     case THUNK_KIND_RNG_SEED:
       return kRngSeed;
     case THUNK_KIND_SEND:
@@ -398,6 +414,7 @@ absl::StatusOr<Thunk::Kind> Thunk::KindFromProto(ThunkKindProto kind) {
     CASE(kRecv);
     CASE(kReduceScatter);
     CASE(kReplicaId);
+    CASE(kRngGetAndUpdateState);
     CASE(kRngSeed);
     CASE(kSend);
     CASE(kSequential);
@@ -434,6 +451,14 @@ Thunk::ThunkInfo Thunk::ThunkInfo::WithProfileAnnotation(
   thunk_info.thunk_id = thunk_id;
   auto gpu_backend_config = instr->backend_config<GpuBackendConfig>();
   return thunk_info;
+}
+
+absl::StatusOr<se::Event*> Thunk::ExecuteParams::TakeLaunchEvent(
+    const Thunk* thunk, se::Stream* stream) const {
+  if (launch_ordering == nullptr) {
+    return nullptr;
+  }
+  return launch_ordering->TakeLaunchEvent(stream, thunk->profile_annotation());
 }
 
 bool Thunk::IsCollective() const {

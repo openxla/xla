@@ -17,6 +17,7 @@ limitations under the License.
 #define XLA_BACKENDS_GPU_CORE_AUTOTUNER_BLOCK_LEVEL_EMITTER_H_
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -24,12 +25,14 @@ limitations under the License.
 #include "absl/base/nullability.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/time/time.h"
+#include "absl/types/span.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/core/autotuner/backends.pb.h"
 #include "xla/backends/core/autotuner/codegen_backend.h"
 #include "xla/backends/gpu/core/autotuner/gpu_codegen_backend.h"
-#include "xla/backends/gpu/cost_model/fusion_analysis_cache.h"
-#include "xla/backends/gpu/cost_model/gpu_indexing_performance_model.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/fusion_analysis_cache.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_indexing_performance_model.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -79,6 +82,10 @@ class BlockLevelEmitterBackend : public GpuCodegenBackend {
   // instruction.
   absl::StatusOr<std::vector<std::unique_ptr<BackendConfig>>>
   GetSupportedConfigs(const HloInstruction& instr) override;
+
+  absl::StatusOr<std::vector<std::optional<absl::Duration>>> EstimateConfigs(
+      const HloInstruction& instr,
+      absl::Span<const BackendConfig* const> configs) override;
 
   // Returns a default block-level configuration for the instruction.
   absl::StatusOr<std::unique_ptr<BackendConfig>> GetDefaultConfig(

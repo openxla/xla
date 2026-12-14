@@ -39,7 +39,7 @@ bool IsKnownDiscardableModuleAttribute(std::string_view attr_name) {
             xla::kMhloXlaEntryComputationParameterTiles,
             xla::kMhloXlaEntryComputationResultLayout,
             xla::kMhloXlaEntryComputationResultTiles,
-        };
+    };
 
     return std::find(kKnownDiscardableAttributes.begin(),
                      kKnownDiscardableAttributes.end(),

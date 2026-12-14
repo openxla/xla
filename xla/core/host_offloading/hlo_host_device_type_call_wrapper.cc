@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/core/host_offloading/hlo_host_device_type_call_wrapper.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -32,9 +33,10 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
-#include "tsl/platform/casts.h"
 #include "xla/core/host_offloading/annotate_host_compute_offload.h"
+#include "xla/frontend_attributes.h"
 #include "xla/hlo/ir/hlo_computation.h"
+#include "xla/hlo/ir/hlo_computation_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -54,8 +56,6 @@ limitations under the License.
 #include "xla/shape_util.h"
 #include "xla/side_effect_util.h"
 #include "xla/status_macros.h"
-#include "xla/tsl/platform/errors.h"
-#include "xla/tsl/platform/statusor.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
@@ -75,6 +75,92 @@ void RemoveComputeTypeFrontendAttribute(HloInstruction& instr) {
 void RemoveComputeTypeFrontendAttribute(HloComputation& computation) {
   for (HloInstruction* instr : computation.instructions()) {
     RemoveComputeTypeFrontendAttribute(*instr);
+  }
+}
+
+// Copies missing `latency_metadata` and `scheduler_hint` frontend attributes
+// from `src` onto `dst`. When copying `scheduler_hint`, also copies `src`'s
+// `scheduler_delay_priority` (replacing any preexisting orphan priority on
+// `dst`), or erases any orphan priority on `dst` if `src` has none. Values are
+// copied verbatim and deliberately not validated here: as for attributes set
+// directly on the call, the readers (e.g., `frontend::GetLatencyMetadataNs`)
+// fail loudly on malformed values.
+void CopyMissingSchedulingFrontendAttributes(const HloInstruction& src,
+                                             HloCallInstruction* dst) {
+  if (!src.has_frontend_attributes()) {
+    return;
+  }
+  if (!dst->has_frontend_attribute(frontend::kXlaLatencyMetadata)) {
+    if (std::optional<std::string> latency =
+            src.get_frontend_attribute(frontend::kXlaLatencyMetadata);
+        latency.has_value()) {
+      dst->set_frontend_attribute(frontend::kXlaLatencyMetadata, *latency);
+    }
+  }
+  if (dst->has_frontend_attribute(frontend::kXlaSchedulerHint)) {
+    return;
+  }
+  std::optional<std::string> hint =
+      src.get_frontend_attribute(frontend::kXlaSchedulerHint);
+  if (!hint.has_value()) {
+    return;
+  }
+  dst->set_frontend_attribute(frontend::kXlaSchedulerHint, *hint);
+  if (std::optional<std::string> priority =
+          src.get_frontend_attribute(frontend::kXlaSchedulerDelayPriority);
+      priority.has_value()) {
+    dst->set_frontend_attribute(frontend::kXlaSchedulerDelayPriority,
+                                *priority);
+  } else {
+    dst->erase_frontend_attribute(frontend::kXlaSchedulerDelayPriority);
+  }
+}
+
+// Fills any missing scheduling frontend attributes on `call_instr` from the
+// instructions it wraps (including nested control-flow computations), so
+// annotations carried by wrapped ops survive onto the host call and its
+// downstream async-start/async-done pair even when the offloaded computation's
+// root (e.g., a `get-tuple-element` or pass-through `Sharding` custom call)
+// carries none. Searches computations in BFS order, visiting each computation's
+// instructions in reverse post-order (consumer before producer) so precedence
+// is independent of whether the call was inlined. Existing `latency_metadata`
+// and `scheduler_hint` attributes on `call_instr` are preserved, and the first
+// match wins for each missing attribute rather than combining values across
+// ops.
+void AddMissingSchedulingFrontendAttributes(HloCallInstruction* call_instr) {
+  auto missing_any = [&]() {
+    return !call_instr->has_frontend_attribute(frontend::kXlaLatencyMetadata) ||
+           !call_instr->has_frontend_attribute(frontend::kXlaSchedulerHint);
+  };
+  if (!missing_any()) {
+    return;
+  }
+
+  std::vector<const HloComputation*> worklist = {call_instr->to_apply()};
+  absl::flat_hash_set<const HloComputation*> visited = {call_instr->to_apply()};
+  auto enqueue_control_flow = [&](const HloInstruction& instr) {
+    if (GetInstructionCallContext(instr.opcode()) !=
+        CallContext::kControlFlow) {
+      return;
+    }
+    for (const HloComputation* called : instr.called_computations()) {
+      if (visited.insert(called).second) {
+        worklist.push_back(called);
+      }
+    }
+  };
+
+  for (size_t i = 0; i < worklist.size(); ++i) {
+    const HloComputation* comp = worklist[i];
+    std::vector<HloInstruction*> post_order = comp->MakeInstructionPostOrder();
+    for (auto it = post_order.rbegin(); it != post_order.rend(); ++it) {
+      const HloInstruction* instr = *it;
+      CopyMissingSchedulingFrontendAttributes(*instr, call_instr);
+      if (!missing_any()) {
+        return;
+      }
+      enqueue_control_flow(*instr);
+    }
   }
 }
 
@@ -153,6 +239,7 @@ absl::StatusOr<bool> OffloadHostInstructions(
           offloader_util::RecursivelyClearComputeTypeFrontendAttribute(
               called_computation));
     }
+    AddMissingSchedulingFrontendAttributes(instr_call);
 
     modified = true;
   }
@@ -250,13 +337,8 @@ absl::StatusOr<bool> CleanUpHostComputationDevicePlacementAnnotations(
             << redundant_annotation->ToString();
     CHECK_EQ(redundant_annotation->operand_count(), 1)
         << "A device placement annotation must have exactly one operand.";
-    for (HloInstruction* user : redundant_annotation->users()) {
-      for (int64_t operand_index :
-           user->operand_indices(redundant_annotation)) {
-        ABSL_RETURN_IF_ERROR(user->ReplaceOperandWith(
-            operand_index, redundant_annotation->mutable_operand(0)));
-      }
-    }
+    ABSL_RETURN_IF_ERROR(redundant_annotation->ReplaceAllUsesWith(
+        redundant_annotation->mutable_operand(0)));
     ABSL_RETURN_IF_ERROR(redundant_annotation->parent()->RemoveInstruction(
         redundant_annotation));
   }
@@ -278,17 +360,17 @@ absl::Status CloneAnnotationToDestination(
     HloInstruction* destination_computation_caller_instruction,
     const HloInstruction* original_annotation,
     HloInstruction* destination_instruction) {
+  // Snapshot users before adding `moved_annotation` and calling
+  // `ReplaceOperandWith`, which mutates `destination_instruction->users()`.
+  const std::vector<HloInstruction*> destination_users =
+      destination_instruction->users();
   HloInstruction* moved_annotation = destination_computation->AddInstruction(
       original_annotation->CloneWithNewOperands(original_annotation->shape(),
                                                 {destination_instruction},
                                                 "move_to_caller"));
 
   bool used_new_annotation = false;
-  for (HloInstruction* destination_user : destination_instruction->users()) {
-    if (destination_user == moved_annotation) {
-      // Do not replace the annotation with itself.
-      continue;
-    }
+  for (HloInstruction* destination_user : destination_users) {
     if (destination_user->IsCustomCall(memory_annotations::kDevicePlacement)) {
       // The destination already has an annotation.
       if (!DevicePlacementMemorySpaceIsSame(original_annotation,
@@ -453,6 +535,19 @@ absl::StatusOr<bool> RemoveDevicePlacementAnnotationsFromHostComputations(
   }
   return changed;
 }
+
+// Clones `call`'s called computation if it has multiple callers, rewiring
+// `call` to the clone so in-place parameter/body mutations cannot corrupt
+// sibling callers.
+HloComputation* CloneCalledComputationIfShared(HloCallInstruction* call) {
+  HloComputation* called_computation = call->called_computation();
+  if (called_computation->caller_instructions().size() > 1) {
+    called_computation =
+        hlo_computation_utils::CloneComputation(called_computation);
+    call->set_to_apply(called_computation);
+  }
+  return called_computation;
+}
 }  // namespace
 
 /*static*/ absl::StatusOr<HloCallInstruction*>
@@ -474,6 +569,8 @@ HloHostDeviceTypeCallWrapper::RemoveTupleParameters(HloCallInstruction* call) {
   TF_RET_CHECK(call->operand_count() == called_computation->num_parameters())
       << "Expected the number of operands of " << call->name()
       << " to match the number of parameters of " << called_computation->name();
+
+  called_computation = CloneCalledComputationIfShared(call);
 
   // The call operand feeding each parameter of the called computation, indexed
   // by parameter number. Operands of the leaf parameters created below are
@@ -498,6 +595,11 @@ HloHostDeviceTypeCallWrapper::RemoveTupleParameters(HloCallInstruction* call) {
               TupleUtil::GetTupleInstructionAtIndex(*called_comp_parameter,
                                                     operand_tuple_index);
 
+          if (called_comp_leaf_instr == nullptr) {
+            // Unused tuple element.
+            return absl::OkStatus();
+          }
+
           if (!operand_tuple_shape_tree.IsLeaf(operand_tuple_index)) {
             TF_RET_CHECK(absl::c_all_of(called_comp_leaf_instr->users(),
                                         [&](HloInstruction* user) -> bool {
@@ -507,11 +609,6 @@ HloHostDeviceTypeCallWrapper::RemoveTupleParameters(HloCallInstruction* call) {
                 << "Unsupported: Expected host tuple parameter to be "
                    "decomposed into GTEs"
                 << called_comp_leaf_instr->ToString();
-            return absl::OkStatus();
-          }
-
-          if (called_comp_leaf_instr == nullptr) {
-            // Unused tuple element.
             return absl::OkStatus();
           }
 
@@ -576,24 +673,18 @@ HloHostDeviceTypeCallWrapper::RemoveTupleParameters(HloCallInstruction* call) {
 /*static*/ absl::StatusOr<HloCallInstruction*>
 HloHostDeviceTypeCallWrapper::MaterializeConstantsOnHostComputation(
     HloCallInstruction* call) {
-  std::vector<HloInstruction*> non_constant_operands;
   HloComputation* called_computation = call->called_computation();
+  // Defense in depth: reject malformed calls before the indexed parameter
+  // lookups below so a mismatch returns an error instead of aborting.
+  TF_RET_CHECK(call->operand_count() == called_computation->num_parameters())
+      << "Expected the number of operands of " << call->name()
+      << " to match the number of parameters of " << called_computation->name();
 
-  absl::flat_hash_set<int64_t> dead_param_indices;
-  for (HloInstruction* param : called_computation->parameter_instructions()) {
-    if (param->IsDead()) {
-      dead_param_indices.insert(param->parameter_number());
-    }
-  }
-  // Remove any existing dead parameters.
-  ABSL_RETURN_IF_ERROR(
-      called_computation->RemoveUnusedParametersFromAnyComputation());
-
-  int skipped_params = 0;
+  std::vector<HloInstruction*> non_constant_operands;
+  std::vector<std::pair<int64_t, HloInstruction*>> constant_param_replacements;
   for (int64_t operand_no = 0; operand_no < call->operand_count();
        ++operand_no) {
-    if (dead_param_indices.contains(operand_no)) {
-      ++skipped_params;
+    if (called_computation->parameter_instruction(operand_no)->IsDead()) {
       continue;
     }
     HloInstruction* operand = call->mutable_operand(operand_no);
@@ -609,13 +700,7 @@ HloHostDeviceTypeCallWrapper::MaterializeConstantsOnHostComputation(
     }
 
     if (constant_operand != nullptr) {
-      HloInstruction* cloned_constant =
-          called_computation->AddInstruction(constant_operand->Clone());
-      HloInstruction* called_computation_parameter =
-          called_computation->parameter_instruction(operand_no -
-                                                    skipped_params);
-      ABSL_RETURN_IF_ERROR(
-          called_computation_parameter->ReplaceAllUsesWith(cloned_constant));
+      constant_param_replacements.emplace_back(operand_no, constant_operand);
     } else {
       non_constant_operands.push_back(operand);
     }
@@ -625,7 +710,17 @@ HloHostDeviceTypeCallWrapper::MaterializeConstantsOnHostComputation(
     return call;
   }
 
-  // Remove any parameter that were constants and are now unused.
+  called_computation = CloneCalledComputationIfShared(call);
+  for (const auto& [param_no, constant_operand] : constant_param_replacements) {
+    HloInstruction* cloned_constant =
+        called_computation->AddInstruction(constant_operand->Clone());
+    ABSL_RETURN_IF_ERROR(
+        called_computation->parameter_instruction(param_no)->ReplaceAllUsesWith(
+            cloned_constant));
+  }
+
+  // Remove parameters that were already dead or became dead after constant
+  // materialization.
   ABSL_RETURN_IF_ERROR(
       called_computation->RemoveUnusedParametersFromAnyComputation());
 
