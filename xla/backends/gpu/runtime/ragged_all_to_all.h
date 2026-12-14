@@ -37,11 +37,6 @@ limitations under the License.
 
 namespace xla::gpu {
 
-// Returns true if the kernel is supported for the given number of outputs and
-// element type.
-bool IsRaggedAllToAllKernelSupported(int64_t num_outputs,
-                                     PrimitiveType element_type);
-
 // Returns true if the kernel is supported for the given element type.
 bool IsRaggedAllToAllWithSymmetricMemoryKernelSupported(
     PrimitiveType element_type);
@@ -75,21 +70,12 @@ LoadRaggedAllToAllWithSymmetricMemoryKernel(se::StreamExecutor* executor,
 //  - num_input_rows: number of input rows
 //  - num_row_elements: number of elements in each row
 // Output:
-//  - output_buffers[num_outputs, num_output_rows, num_row_elements]
+//  - output buffer on symmetric memory: [num_outputs, num_output_rows,
+//    num_row_elements]
 // Outputs are filled with the updates from the input data. Number of output
 // rows is not explicitly specified in the API, but should be enough to fit all
 // the inputs. It is the responsibility of the caller to make sure that it is
 // the case.
-absl::Status RunRaggedAllToAllKernel(
-    se::Stream* stream, PrimitiveType element_type,
-    se::DeviceAddressBase input_buffer,
-    stream_executor::gpu::RaggedAllToAllOutputPtrs output_ptrs,
-    se::DeviceAddressBase input_offsets_buffer,
-    se::DeviceAddressBase send_sizes_buffer,
-    se::DeviceAddressBase output_offsets_buffer, int64_t num_outputs,
-    int64_t num_updates_per_output, int64_t num_input_rows,
-    int64_t num_row_elements, se::Event* launch_completion_event = nullptr);
-
 absl::Status RunRaggedAllToAllWithSymmetricMemoryKernel(
     se::Stream* stream, RaggedAllToAllWithSymmetricMemoryKernelType& kernel,
     PrimitiveType element_type, se::DeviceAddressBase input_buffer,

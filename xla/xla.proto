@@ -1553,8 +1553,9 @@ message DebugOptions {
   optional bool xla_gpu_unsupported_use_all_reduce_one_shot_kernel = 387
       [deprecated = true];
 
-  // Internal testing flag to enable one-shot kernel for single-host
-  // ragged-all-to-all operations.
+  // Internal testing flag to enable the one-shot (symmetric memory) kernel for
+  // ragged-all-to-all operations. Gates the NCCL symmetric-memory kernel and its
+  // conversion to command buffers.
   optional bool xla_gpu_unsupported_use_ragged_all_to_all_one_shot_kernel = 375;
 
   // This instructs the runtime whether to use memcpy for p2p communication when
@@ -1964,8 +1965,8 @@ message DebugOptions {
   // ragged-all-to-all. Requires NCCL >= 2.29.
   optional bool xla_gpu_experimental_ragged_all_to_all_use_device_kernel = 521;
 
-  // If true, allow fallback to NCCL (Send/Recv or Put/Signal) path for
-  // ragged-all-to-all.
+  // If true, allow fallback to NCCL/RCCL (Send/Recv or Put/Signal) path for
+  // ragged-all-to-all. This is the path used on ROCm.
   optional bool xla_gpu_allow_ragged_all_to_all_nccl_send_recv_fallback = 532;
 
   // Minimum transfer size (in bytes) for a device-to-device copy to be

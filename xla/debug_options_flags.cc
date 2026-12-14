@@ -592,7 +592,7 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
       DebugOptions::COLLECTIVES_PRIVATE_MEMORY);
   opts.set_xla_gpu_experimental_ragged_all_to_all_use_device_kernel(false);
   opts.set_xla_gpu_experimental_ragged_all_to_all_fabric_cost_weight(0.22f);
-  opts.set_xla_gpu_allow_ragged_all_to_all_nccl_send_recv_fallback(false);
+  opts.set_xla_gpu_allow_ragged_all_to_all_nccl_send_recv_fallback(true);
   opts.set_xla_gpu_experimental_use_ragged_dot_grouped_gemm(true);
   opts.set_xla_gpu_native_emitter_tune_unroll_factor_for_loops(false);
   opts.set_xla_gpu_experimental_explicit_launch_ordering(false);
@@ -3904,7 +3904,7 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
                 set_xla_gpu_unsupported_use_ragged_all_to_all_one_shot_kernel),
         debug_options
             ->xla_gpu_unsupported_use_ragged_all_to_all_one_shot_kernel(),
-        "Internal: Enable the one-shot kernel for single-host "
+        "Internal: Enable the one-shot (symmetric memory) kernel for "
         "ragged-all-to-all operations."));
     flag_list->push_back(tsl::Flag(
         "xla_gpu_experimental_enable_alltoall_windowed_einsum",
@@ -4147,8 +4147,8 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
                 set_xla_gpu_allow_ragged_all_to_all_nccl_send_recv_fallback),
         debug_options
             ->xla_gpu_allow_ragged_all_to_all_nccl_send_recv_fallback(),
-        "If true, allow fallback to NCCL Send/Recv path for "
-        "ragged-all-to-all."));
+        "If true, allow fallback to NCCL/RCCL Send/Recv path for "
+        "ragged-all-to-all. This is the path used on ROCm."));
     flag_list->push_back(tsl::Flag(
         "xla_gpu_experimental_ragged_all_to_all_fabric_cost_weight",
         float_setter_for(

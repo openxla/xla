@@ -50,17 +50,6 @@ __global__ void __launch_bounds__(128)
 
 #define REGISTER_RAGGED_ALL_TO_ALL_KERNEL(VECTOR_SIZE)                         \
   GPU_KERNEL_REGISTRY_REGISTER_KERNEL_STATICALLY(                              \
-      RaggedAllToAllHostArrayPtrsKernelCuda##VECTOR_SIZE##Bytes,               \
-      stream_executor::gpu::RaggedAllToAllKernel<VECTOR_SIZE>,                 \
-      stream_executor::cuda::kCudaPlatformId, ([](size_t arity) {              \
-        return stream_executor::KernelLoaderSpec::CreateInProcessSymbolSpec(   \
-            absl::bit_cast<void*>(                                             \
-                &stream_executor::gpu::RaggedAllToAllKernelImpl<VECTOR_SIZE>), \
-            "ragged_all_to_all_kernel_host_array_ptrs_" #VECTOR_SIZE "_bytes", \
-            arity);                                                            \
-      }));                                                                     \
-                                                                               \
-  GPU_KERNEL_REGISTRY_REGISTER_KERNEL_STATICALLY(                              \
       RaggedAllToAllSymmetricMemoryKernelCuda##VECTOR_SIZE##Bytes,             \
       stream_executor::gpu::RaggedAllToAllWithSymmetricMemoryKernel<           \
           VECTOR_SIZE>,                                                        \

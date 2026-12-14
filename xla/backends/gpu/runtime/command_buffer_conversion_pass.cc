@@ -336,7 +336,10 @@ bool IsConvertible(const CustomCallThunk& custom_call_thunk,
 
 // Returns true if the RaggedAllToAllThunk is convertible to a command
 // buffer operation.
-// This requires the one-shot barrier kernel to be explicitly enabled.
+// This requires the symmetric-memory one-shot kernel (NCCL symmetric memory +
+// multi-GPU barrier) to be enabled and supported. All other ragged-all-to-all
+// implementations (device kernel, GXL, NCCL/RCCL send/recv fallback) are not
+// convertible.
 bool IsConvertible(const RaggedAllToAllThunk& ra2a_thunk,
                    const CommandBufferConfig& config) {
   // 1. Check flags
@@ -345,15 +348,20 @@ bool IsConvertible(const RaggedAllToAllThunk& ra2a_thunk,
     return false;
   }
 
-  // 2. Check kernel support (types, limits)
-  int64_t slice_size = config.num_local_devices;
-  if (ra2a_thunk.IsSymmetricMemoryKernelSupported()) {
-    slice_size = ra2a_thunk.ragged_all_to_all_config()
-                     .fast_interconnect_slice_size_override.value_or(
-                         config.num_local_devices);
-  } else if (!ra2a_thunk.IsOneShotKernelSupported()) {
+  // The symmetric-memory kernel is not available on ROCm: ragged-all-to-all
+  // falls back to RCCL send/recv, which cannot be recorded in a command buffer.
+  if (config.device_description.gpu_compute_capability().IsRocm()) {
     return false;
   }
+
+  // 2. Check kernel support (types, limits)
+  if (!ra2a_thunk.IsSymmetricMemoryKernelSupported()) {
+    return false;
+  }
+  const int64_t slice_size =
+      ra2a_thunk.ragged_all_to_all_config()
+          .fast_interconnect_slice_size_override.value_or(
+              config.num_local_devices);
 
   // 3. Check Topology
   // If we know the slice size (devices per node), we MUST verify that

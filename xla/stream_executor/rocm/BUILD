@@ -998,7 +998,6 @@ cc_library(
         ":make_batch_pointers_kernel_rocm",
         ":miopen_plugin",
         ":multi_gpu_barrier_kernel_rocm",
-        ":ragged_all_to_all_kernel_rocm",
         ":redzone_allocator_kernel_rocm",
         ":repeat_buffer_kernel_rocm",
         ":rocblas_plugin",
@@ -1376,28 +1375,6 @@ rocm_library(
         "//xla/stream_executor:kernel_spec",
         "//xla/stream_executor/gpu:gpu_kernel_registry",
         "//xla/stream_executor/gpu:make_batch_pointers_kernel",
-        "@com_google_absl//absl/base",
-        "@local_config_rocm//rocm:rocm_headers",  # buildcleaner: keep (hip headers needed by hipcc in OSS ROCm builds)
-    ],
-    alwayslink = 1,
-)
-
-rocm_library(
-    name = "ragged_all_to_all_kernel_rocm",
-    srcs = [
-        "ragged_all_to_all_kernel_rocm.cc",
-        "//xla/stream_executor/gpu:ragged_all_to_all_kernel_lib.cu.h",
-    ],
-    # copybara:uncomment compatible_with = ["//buildenv/target:non_prod"],
-    tags = [
-        "gpu",
-        "rocm-only",
-    ],
-    deps = [
-        ":rocm_platform_id",
-        "//xla/stream_executor:device_address",
-        "//xla/stream_executor/gpu:gpu_kernel_registry",
-        "//xla/stream_executor/gpu:ragged_all_to_all_kernel",
         "@com_google_absl//absl/base",
         "@local_config_rocm//rocm:rocm_headers",  # buildcleaner: keep (hip headers needed by hipcc in OSS ROCm builds)
     ],

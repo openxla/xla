@@ -39,7 +39,6 @@ limitations under the License.
 #include "xla/stream_executor/cuda/cuda_platform_id.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/device_address_handle.h"
-#include "xla/stream_executor/gpu/gpu_init.h"
 #include "xla/stream_executor/gpu/ragged_all_to_all_kernel.h"
 #include "xla/stream_executor/launch_dim.h"
 #include "xla/stream_executor/memory_allocation.h"
@@ -56,12 +55,6 @@ limitations under the License.
 
 namespace xla::gpu {
 namespace {
-
-se::StreamExecutor* GetGpuExecutor() {
-  auto* platform =
-      se::PlatformManager::PlatformWithName(se::GpuPlatformName()).value();
-  return platform->ExecutorForDevice(0).value();
-}
 
 template <typename T>
 std::vector<std::vector<T>> GetExpectedOutputResults(
@@ -98,22 +91,6 @@ stream_executor::DeviceAddressHandle CreateDeviceBuffer(
   CHECK_OK(executor->SynchronousMemcpy(device_buffer.address_ptr(), data.data(),
                                        data.size() * sizeof(T)));
   return device_buffer;
-}
-
-template <typename T>
-std::vector<std::vector<T>> CopyDeviceToHost2D(
-    se::StreamExecutor* executor,
-    const std::vector<stream_executor::DeviceAddressHandle>& device_buffers,
-    int64_t num_elements) {
-  std::vector<std::vector<T>> host_buffers;
-  host_buffers.reserve(device_buffers.size());
-  for (auto& device_buffer : device_buffers) {
-    std::vector<T> host_buffer(num_elements);
-    CHECK_OK(executor->SynchronousMemcpy(
-        host_buffer.data(), device_buffer.address(), num_elements * sizeof(T)));
-    host_buffers.push_back(std::move(host_buffer));
-  }
-  return host_buffers;
 }
 
 template <typename T>
@@ -273,71 +250,6 @@ TEST_P(RaggedAllToAllKernelTest, BlockDim) {
   EXPECT_EQ(block_dims.x, test_case.block_dims.x);
   EXPECT_EQ(block_dims.y, test_case.block_dims.y);
   EXPECT_EQ(block_dims.z, test_case.block_dims.z);
-}
-
-TEST_P(RaggedAllToAllKernelTest, KernelWithArrayOfOutputPointers) {
-  using T = float;
-
-  auto* executor = GetGpuExecutor();
-  ASSERT_OK_AND_ASSIGN(auto stream, executor->CreateStream());
-
-  const KernelTestCase& test_case = GetParam();
-  const int64_t num_outputs = test_case.num_outputs;
-  const int64_t num_update_per_output = test_case.num_updates_per_output;
-  const int64_t num_input_rows = test_case.num_input_rows;
-  const int64_t num_row_elements = test_case.num_row_elements;
-  const int64_t n = num_input_rows * num_row_elements;
-
-  stream_executor::DeviceAddressHandle input_buffer(
-      executor, executor->AllocateArray<T>(n));
-
-  std::vector<stream_executor::DeviceAddressHandle> output_buffers;
-  for (int64_t i = 0; i < num_outputs; ++i) {
-    output_buffers.emplace_back(executor, executor->AllocateArray<T>(n));
-    ASSERT_TRUE(!output_buffers[i].address().is_null());
-    ASSERT_OK(stream->MemZero(output_buffers[i].address_ptr(), n * sizeof(T)));
-  }
-
-  std::vector<T> input_data(n);
-  absl::c_iota(input_data, 0);
-  ASSERT_OK(stream->Memcpy(input_buffer.address_ptr(), input_data.data(),
-                           n * sizeof(T)));
-
-  const std::vector<int64_t>& input_offsets = test_case.input_offsets;
-  const std::vector<int64_t>& send_sizes = test_case.send_sizes;
-  const std::vector<int64_t>& output_offsets = test_case.output_offsets;
-
-  stream_executor::DeviceAddressHandle input_offsets_buffer =
-      CreateDeviceBuffer(executor, input_offsets);
-  stream_executor::DeviceAddressHandle send_sizes_buffer =
-      CreateDeviceBuffer(executor, send_sizes);
-  stream_executor::DeviceAddressHandle output_offsets_buffer =
-      CreateDeviceBuffer(executor, output_offsets);
-
-  stream_executor::gpu::RaggedAllToAllOutputPtrs output_buffers_array;
-  for (int64_t i = 0; i < num_outputs; ++i) {
-    output_buffers_array[i] = output_buffers[i].address().opaque();
-  }
-
-  ASSERT_OK(RunRaggedAllToAllKernel(
-      stream.get(), primitive_util::NativeToPrimitiveType<T>(),
-      input_buffer.address(), output_buffers_array,
-      input_offsets_buffer.address(), send_sizes_buffer.address(),
-      output_offsets_buffer.address(), num_outputs, num_update_per_output,
-      num_input_rows, num_row_elements));
-  // The readback below does not go through `stream`.
-  ASSERT_OK(stream->BlockHostUntilDone());
-
-  std::vector<std::vector<T>> output_results =
-      CopyDeviceToHost2D<T>(executor, output_buffers, n);
-
-  std::vector<std::vector<T>> expected_output_results =
-      GetExpectedOutputResults<T>(
-          input_data, input_offsets, send_sizes, output_offsets, num_outputs,
-          num_update_per_output, num_input_rows, num_row_elements);
-
-  ASSERT_EQ(output_results.size(), expected_output_results.size());
-  EXPECT_EQ(output_results, expected_output_results);
 }
 
 TEST_P(RaggedAllToAllKernelTest, KernelWithSymmetricMemory) {

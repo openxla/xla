@@ -18,7 +18,6 @@ limitations under the License.
 
 #include <sys/types.h>
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -27,25 +26,9 @@ limitations under the License.
 #include "xla/stream_executor/kernel.h"
 
 namespace stream_executor::gpu {
-inline constexpr int64_t kMaxNumRaggedAllToAllOutputPtrs = 8;
 
-using RaggedAllToAllOutputPtrs =
-    std::array<void*, kMaxNumRaggedAllToAllOutputPtrs>;
-
-// Defines a trait for the RaggedAllToAll kernel that can be used to register
+// Defines a trait for the RaggedAll-to-All kernel that can be used to register
 // and look up the kernel in the GPU kernel registry.
-template <int64_t kVectorSize>
-struct RaggedAllToAllKernel {
-  using KernelType = stream_executor::TypedKernel<
-      /*input_ptr=*/stream_executor::DeviceAddressBase,
-      /*output_ptrs=*/RaggedAllToAllOutputPtrs,
-      /*input_offsets_ptr=*/stream_executor::DeviceAddressBase,
-      /*send_sizes_ptr=*/stream_executor::DeviceAddressBase,
-      /*output_offsets_ptr=*/stream_executor::DeviceAddressBase,
-      /*num_updates_per_replica=*/int64_t,
-      /*num_row_elements=*/int64_t>;
-};
-
 template <int64_t kVectorSize>
 struct RaggedAllToAllWithSymmetricMemoryKernel {
   using KernelType = stream_executor::TypedKernel<

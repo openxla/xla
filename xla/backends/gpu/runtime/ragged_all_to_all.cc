@@ -140,14 +140,6 @@ auto WithVectorSize(int64_t vector_size_bytes, Fn&& fn)
 
 }  // namespace
 
-bool IsRaggedAllToAllKernelSupported(int64_t num_outputs,
-                                     PrimitiveType element_type) {
-  return num_outputs <= stream_executor::gpu::kMaxNumRaggedAllToAllOutputPtrs &&
-         // Currently, the kernel doesn't support data types that are smaller
-         // than 1 byte.
-         primitive_util::BitWidth(element_type) % 8 == 0;
-}
-
 absl::StatusOr<se::BlockDim> GetRaggedAllToAllBlockDim(
     PrimitiveType element_type, int64_t num_outputs,
     int64_t num_updates_per_output, int64_t num_input_rows,
@@ -157,34 +149,6 @@ absl::StatusOr<se::BlockDim> GetRaggedAllToAllBlockDim(
                             element_type, num_outputs, num_updates_per_output,
                             num_input_rows, num_row_elements));
   return params.block_dims;
-}
-
-absl::Status RunRaggedAllToAllKernel(
-    se::Stream* stream, PrimitiveType element_type,
-    se::DeviceAddressBase input_buffer,
-    stream_executor::gpu::RaggedAllToAllOutputPtrs output_ptrs,
-    se::DeviceAddressBase input_offsets_buffer,
-    se::DeviceAddressBase send_sizes_buffer,
-    se::DeviceAddressBase output_offsets_buffer, int64_t num_outputs,
-    int64_t num_updates_per_output, int64_t num_input_rows,
-    int64_t num_row_elements, se::Event* launch_completion_event) {
-  ABSL_ASSIGN_OR_RETURN(RaggedAllToAllLaunchParams params,
-                        ComputeRaggedAllToAllLaunchParams(
-                            element_type, num_outputs, num_updates_per_output,
-                            num_input_rows, num_row_elements));
-  ABSL_ASSIGN_OR_RETURN(
-      auto kernel,
-      WithVectorSize(params.vector_size_bytes, [&](auto vector_size) {
-        return se::gpu::GpuKernelRegistry::GetGlobalRegistry()
-            .LoadKernel<
-                se::gpu::RaggedAllToAllKernel<decltype(vector_size)::value>>(
-                stream->parent());
-      }));
-  return kernel.LaunchWithCompletionEvent(
-      params.thread_dims, params.block_dims, stream, launch_completion_event,
-      input_buffer, output_ptrs, input_offsets_buffer, send_sizes_buffer,
-      output_offsets_buffer, num_updates_per_output,
-      params.num_vectorized_row_elements);
 }
 
 bool IsRaggedAllToAllWithSymmetricMemoryKernelSupported(

@@ -98,7 +98,8 @@ static RaggedAllToAllConfig MakeConfig(bool use_symmetric_memory = false) {
   config.one_shot_kernel_enabled = true;
   config.use_multi_gpu_barrier_with_nccl_in_one_shot_kernel =
       use_symmetric_memory;
-  config.allow_fallback_to_nccl = false;
+  // Without symmetric memory, the thunk runs the NCCL/RCCL send/recv fallback.
+  config.allow_fallback_to_nccl = !use_symmetric_memory;
   return config;
 }
 
@@ -356,19 +357,12 @@ static absl::Status RunExecuteOnStreamPhase(DeviceTestSlot& slot,
 
 static absl::Status RunCreatePhase(DeviceTestSlot& slot,
                                    RaggedAllToAllThunk& thunk,
-                                   int device_ordinal, int phase,
-                                   bool warmup_before_record = false) {
+                                   int device_ordinal, int phase) {
   ABSL_RETURN_IF_ERROR(
       PrepareInputs(*slot.stream, slot.create_buffers, device_ordinal, phase));
 
   Thunk::ExecuteParams execute_params = MakeRaggedExecuteParams(
       slot, *slot.create_allocs, &*slot.create_collective_memory);
-
-  if (warmup_before_record) {
-    ABSL_RETURN_IF_ERROR(ExecuteOnStreamAndBlock(thunk, execute_params));
-    ABSL_RETURN_IF_ERROR(PrepareInputs(*slot.stream, slot.create_buffers,
-                                       device_ordinal, phase));
-  }
 
   ABSL_RETURN_IF_ERROR(RecordCommandBufferCreate(slot, thunk, execute_params));
   ABSL_RETURN_IF_ERROR(SubmitCommandBuffer(slot));
@@ -392,7 +386,7 @@ static absl::Status RunUpdatePhase(DeviceTestSlot& slot,
                       phase);
 }
 
-TEST(RaggedAllToAllThunkMultiGpuTest, ExecuteOnStream) {
+TEST(RaggedAllToAllThunkMultiGpuTest, ExecuteOnStreamWithNcclFallback) {
   if (!HasEnoughGpus(kNumDevices)) {
     GTEST_SKIP() << "Test requires at least " << kNumDevices << " GPUs";
   }
@@ -411,58 +405,6 @@ TEST(RaggedAllToAllThunkMultiGpuTest, ExecuteOnStream) {
         return RunExecuteOnStreamPhase(slots[d], thunk, *slots[d].create_allocs,
                                        d, /*phase=*/1);
       }));
-}
-
-TEST(RaggedAllToAllThunkMultiGpuTest, RecordCommandBufferCreate) {
-  if (!HasEnoughGpus(kNumDevices)) {
-    GTEST_SKIP() << "Test requires at least " << kNumDevices << " GPUs";
-  }
-  if (!IsAtLeastCuda12900(GetGpuExecutor(0))) {
-    GTEST_SKIP() << "Child command nodes require CUDA 12.9+";
-  }
-
-  DeviceAssignment device_assignment = MakeDeviceAssignment(kNumDevices);
-  std::vector<BufferAllocation> buffer_allocations =
-      MakeThunkBufferAllocations();
-  std::vector<DeviceTestSlot> slots(kNumDevices);
-  RaggedAllToAllThunk thunk =
-      MakeThunk(buffer_allocations, /*use_symmetric_memory=*/false);
-
-  ASSERT_OK(
-      RunOnDevices(kNumDevices, "ragged_create", [&](int d) -> absl::Status {
-        ABSL_RETURN_IF_ERROR(
-            SetupDeviceSlot(d, slots[d], thunk, device_assignment));
-        return RunCreatePhase(slots[d], thunk, d, /*phase=*/1,
-                              /*warmup_before_record=*/true);
-      }));
-}
-
-TEST(RaggedAllToAllThunkMultiGpuTest, RecordCommandBufferUpdate) {
-  if (!HasEnoughGpus(kNumDevices)) {
-    GTEST_SKIP() << "Test requires at least " << kNumDevices << " GPUs";
-  }
-  if (!IsAtLeastCuda12900(GetGpuExecutor(0))) {
-    GTEST_SKIP() << "Child command nodes require CUDA 12.9+";
-  }
-
-  DeviceAssignment device_assignment = MakeDeviceAssignment(kNumDevices);
-  std::vector<BufferAllocation> buffer_allocations =
-      MakeThunkBufferAllocations();
-  std::vector<DeviceTestSlot> slots(kNumDevices);
-  RaggedAllToAllThunk thunk =
-      MakeThunk(buffer_allocations, /*use_symmetric_memory=*/false);
-
-  ASSERT_OK(
-      RunOnDevices(kNumDevices, "ragged_create", [&](int d) -> absl::Status {
-        ABSL_RETURN_IF_ERROR(
-            SetupDeviceSlot(d, slots[d], thunk, device_assignment));
-        return RunCreatePhase(slots[d], thunk, d, /*phase=*/1,
-                              /*warmup_before_record=*/true);
-      }));
-
-  ASSERT_OK(RunOnDevices(kNumDevices, "ragged_update", [&](int d) {
-    return RunUpdatePhase(slots[d], thunk, d, /*phase=*/2);
-  }));
 }
 
 TEST(RaggedAllToAllThunkMultiGpuTest, ExecuteOnStreamWithSymmetricMemory) {
