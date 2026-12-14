@@ -35,6 +35,9 @@ xla_cc_test(
     deps = [
         "//xla:error_spec",
         "//xla:xla_proto_cc",
+        "//xla/backends/cpu/codegen:ir_compiler",
+        "//xla/backends/cpu/codegen:shared_object_linker",
+        "//xla/backends/cpu/runtime:shared_object_function_library",
         "//xla/hlo/ir:hlo",
         "//xla/service:compiled_module",
         "//xla/service:compiler",
@@ -42,7 +45,10 @@ xla_cc_test(
         "//xla/service:executable",
         "//xla/service:platform_util",
         "//xla/service/cpu:cpu_aot_compilation_result",
+        "//xla/service/cpu:cpu_aot_loader",
         "//xla/service/cpu:cpu_compiler",
+        "//xla/service/cpu:executable_proto_cc",
+        "//xla/service/cpu:shared_object_function_library_loader",
         "//xla/stream_executor:platform",
         "//xla/stream_executor:platform_manager",
         "//xla/stream_executor:stream_executor_h",
@@ -51,6 +57,7 @@ xla_cc_test(
         "@com_google_absl//absl/base",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:any_span",
         "@com_google_googletest//:gtest",
         "@llvm-project//llvm:ARMCodeGen",  # fixdeps: keep
         "@llvm-project//llvm:BinaryFormat",
