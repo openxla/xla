@@ -1275,7 +1275,7 @@ TEST_F(AllReduceSimplifierTest,
   const Shape f32_shape = ShapeUtil::MakeShape(F32, {8});
   const Shape f32_scalar = ShapeUtil::MakeShape(F32, {});
 
-  auto module = std::make_unique<HloModule>("m", HloModuleConfig());
+  std::unique_ptr<HloModule> module = CreateNewVerifiedModule();
 
   // add.1: the bf16[] add used as the all-reduce's reduce computation.
   HloComputation::Builder add_builder("add.1");
