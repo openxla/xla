@@ -914,6 +914,11 @@ class HloComputation {
   // Returns true iff this computation can be inlined as a single instruction.
   bool CanExpandIntoSingleInstruction() const;
 
+  // Returns true iff this is a collectives group computation: an async
+  // computation whose unique async-start caller has the
+  // kCollectiveGroupMarkerAttr frontend attribute.
+  bool IsCollectivesGroupComputation() const;
+
   // Returns true iff:
   //   1. This is a main-thread async computation.
   //   2. It is not a collectives group computation (unique caller with

@@ -2578,10 +2578,8 @@ bool HloComputation::CanExpandIntoSingleInstruction() const {
       });
 }
 
-namespace {
-
-bool IsCollectivesGroupComputation(const HloComputation* computation) {
-  auto maybe_caller = computation->GetUniqueCaller(HloOpcode::kAsyncStart);
+bool HloComputation::IsCollectivesGroupComputation() const {
+  auto maybe_caller = GetUniqueCaller(HloOpcode::kAsyncStart);
   if (!maybe_caller.has_value()) {
     return false;
   }
@@ -2590,11 +2588,9 @@ bool IsCollectivesGroupComputation(const HloComputation* computation) {
       .has_value();
 }
 
-}  // namespace
-
 bool HloComputation::IsRestrictedAsyncComputation() const {
   return IsAsyncComputation() && IsMainThread() &&
-         !IsCollectivesGroupComputation(this);
+         !IsCollectivesGroupComputation();
 }
 
 bool HloComputation::HasCallerWithOpcode(

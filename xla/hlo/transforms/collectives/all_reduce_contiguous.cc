@@ -26,6 +26,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "tsl/platform/errors.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -114,6 +115,13 @@ absl::StatusOr<bool> AllReduceContiguous::RunImpl(
   std::vector<HloAllReduceInstruction*> all_reduces;
   for (HloComputation* computation :
        module->MakeNonfusionComputations(execution_threads)) {
+    // Collectives groups may contain only collectives, and other main-thread
+    // async computations must wrap a single instruction, so neither can hold
+    // the concatenate and slices of a contiguous all-reduce.
+    if (computation->IsRestrictedAsyncComputation() ||
+        computation->IsCollectivesGroupComputation()) {
+      continue;
+    }
     for (HloInstruction* instruction : computation->instructions()) {
       if (instruction->opcode() == HloOpcode::kAllReduce &&
           instruction->operand_count() > 1) {
