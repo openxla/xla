@@ -312,7 +312,7 @@ def _rocm_custom_rpaths(repository_ctx):
     empty list if the variable is not set.
     """
     rpaths = repository_ctx.os.environ.get(_TF_ROCM_CUSTOM_RPATHS, "")
-    return [p.rstrip("/") for p in rpaths.split(":") if p.strip().rstrip("/")]
+    return [p.strip().rstrip("/") for p in rpaths.split(":") if p.strip().rstrip("/")]
 
 def _remove_root_dir(path, root_dir):
     if path.startswith(root_dir + "/"):

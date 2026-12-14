@@ -46,7 +46,8 @@ def _split_paths(value):
   """
   if not value:
     return []
-  return [path.rstrip("/") for path in value.split(":") if path.strip()]
+  paths = (path.strip().rstrip("/") for path in value.split(":"))
+  return [path for path in paths if path]
 
 
 def _merge_prefix(prefix, dest_root, created):
@@ -59,6 +60,7 @@ def _merge_prefix(prefix, dest_root, created):
   """
   if not prefix:
     return
+  prefix = os.path.abspath(prefix)
   if not os.path.isdir(prefix):
     raise SystemExit("Not a directory: {}".format(prefix))
 
@@ -100,16 +102,31 @@ def _symlink(target, link_path):
   os.symlink(target, link_path)
 
 
+def _normalize_llvm_path(value):
+  """Returns the absolute LLVM path, or "" if none was given."""
+  value = value.strip()
+  if not value:
+    return ""
+  stripped = value.rstrip("/")
+  if not stripped:
+    raise SystemExit("Invalid --llvm-path: {}".format(value))
+  llvm_path = os.path.abspath(stripped)
+  if not os.path.isdir(llvm_path):
+    raise SystemExit("Not a directory: {}".format(llvm_path))
+  return llvm_path
+
+
 def _build(output, rocm_paths, sysdeps_paths, llvm_path):
   if os.path.lexists(output):
     raise SystemExit("Output already exists: {}".format(output))
+  # Validate before creating the output so a bad path leaves nothing behind.
+  llvm_path = _normalize_llvm_path(llvm_path)
   os.makedirs(output)
 
   created = {}
   for prefix in rocm_paths:
     _merge_prefix(prefix, output, created)
   if llvm_path:
-    llvm_path = llvm_path.rstrip("/")
     _symlink(llvm_path, os.path.join(output, "llvm"))
     _symlink(llvm_path, os.path.join(output, "lib", "llvm"))
     _symlink(os.path.join(llvm_path, "amdgcn"), os.path.join(output, "amdgcn"))
