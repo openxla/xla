@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <tuple>
 #include <utility>
 
@@ -209,6 +210,15 @@ void AbstractTrackedDeviceBuffer::UnsafePrependDefinitionEvent(
     PjRtDeviceEventRef extra_definition_event) {
   definition_events_.insert(definition_events_.begin(),
                             std::move(extra_definition_event));
+}
+
+void AbstractTrackedDeviceBuffer::ReplaceDefinitionEvent(
+    PjRtDeviceEventRef definition_event) {
+  CHECK(!usage_events_locked_);
+  CHECK(definition_event);
+  usage_events_.clear();
+  definition_events_.clear();
+  definition_events_.push_back(std::move(definition_event));
 }
 
 CommonPjRtBuffer::CommonPjRtBuffer(
@@ -540,6 +550,121 @@ CommonPjRtBuffer::ScopedHold CommonPjRtBuffer::GetBufferWithHold(
   ScopedHold hold(this, type);
   AcquireHoldLocked(&hold);
   return hold;
+}
+
+std::optional<CommonPjRtBuffer::ScopedHold>
+CommonPjRtBuffer::TryGetBufferWithHold(ScopedHold::Type type) {
+  absl::MutexLock lock(mu_);
+  if (holds_[ScopedHold::kDonation] > 0) {
+    return std::nullopt;
+  }
+  if (type == ScopedHold::kDonation && holds_[ScopedHold::kUsage] > 0) {
+    return std::nullopt;
+  }
+  ScopedHold hold(this, type);
+  AcquireHoldLocked(&hold);
+  return hold;
+}
+
+CommonPjRtBuffer::ScopedInPlaceWrite::~ScopedInPlaceWrite() {
+  ReleaseIfActive();
+}
+
+CommonPjRtBuffer::ScopedInPlaceWrite::ScopedInPlaceWrite(
+    ScopedInPlaceWrite&& other) noexcept
+    : parent_(other.parent_),
+      buffer_(other.buffer_),
+      status_(std::move(other.status_)) {
+  other.parent_ = nullptr;
+  other.buffer_ = nullptr;
+}
+
+CommonPjRtBuffer::ScopedInPlaceWrite&
+CommonPjRtBuffer::ScopedInPlaceWrite::operator=(
+    ScopedInPlaceWrite&& other) noexcept {
+  if (this != &other) {
+    ReleaseIfActive();
+    parent_ = other.parent_;
+    buffer_ = other.buffer_;
+    status_ = std::move(other.status_);
+    other.parent_ = nullptr;
+    other.buffer_ = nullptr;
+  }
+  return *this;
+}
+
+void CommonPjRtBuffer::ScopedInPlaceWrite::ReleaseIfActive() {
+  if (buffer_ != nullptr) {
+    absl::MutexLock lock(parent_->mu_);
+    CHECK_EQ(parent_->device_buffer(), buffer_);
+    CHECK_EQ(parent_->holds_[ScopedHold::kDonation], 1);
+    parent_->holds_[ScopedHold::kDonation] = 0;
+    buffer_ = nullptr;
+    parent_ = nullptr;
+  }
+}
+
+void CommonPjRtBuffer::ScopedInPlaceWrite::Commit(
+    PjRtDeviceEventRef definition_event) {
+  CHECK(buffer_ != nullptr);
+  CHECK(definition_event);
+  {
+    absl::MutexLock lock(parent_->mu_);
+    CHECK_EQ(parent_->device_buffer(), buffer_);
+    CHECK_EQ(parent_->holds_[ScopedHold::kDonation], 1);
+    CHECK_EQ(parent_->holds_[ScopedHold::kUsage], 0);
+    buffer_->ReplaceDefinitionEvent(std::move(definition_event));
+    parent_->definition_future_ = Future<>();
+    parent_->holds_[ScopedHold::kDonation] = 0;
+  }
+  buffer_ = nullptr;
+  parent_ = nullptr;
+}
+
+CommonPjRtBuffer::ScopedInPlaceWrite
+CommonPjRtBuffer::GetBufferForInPlaceWrite() {
+  absl::MutexLock lock(mu_);
+  WaitForOutstandingDonationHold();
+  if (device_buffer_ == nullptr) {
+    return ScopedInPlaceWrite(
+        this, nullptr,
+        absl::InvalidArgumentError(
+            "In-place write requested for deleted or donated buffer"));
+  }
+  ++holds_[ScopedHold::kDonation];
+  WaitForOutstandingUsageHolds();
+  CHECK(device_buffer_ != nullptr);
+  return ScopedInPlaceWrite(this, device_buffer_.get(), absl::OkStatus());
+}
+
+std::optional<CommonPjRtBuffer::ScopedInPlaceWrite>
+CommonPjRtBuffer::TryGetBufferForInPlaceWrite() {
+  absl::MutexLock lock(mu_);
+  if (holds_[ScopedHold::kDonation] > 0 || holds_[ScopedHold::kUsage] > 0) {
+    return std::nullopt;
+  }
+  if (device_buffer_ == nullptr) {
+    return ScopedInPlaceWrite(
+        this, nullptr,
+        absl::InvalidArgumentError(
+            "In-place write requested for deleted or donated buffer"));
+  }
+  ++holds_[ScopedHold::kDonation];
+  return ScopedInPlaceWrite(this, device_buffer_.get(), absl::OkStatus());
+}
+
+void CommonPjRtBuffer::WaitUntilHoldAcquirable(bool for_in_place_write) {
+  absl::MutexLock lock(mu_);
+  auto can_acquire = [&]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    if (holds_[ScopedHold::kDonation] > 0) {
+      return false;
+    }
+    if (for_in_place_write && holds_[ScopedHold::kUsage] > 0) {
+      return false;
+    }
+    return true;
+  };
+  mu_.Await(absl::Condition(&can_acquire));
 }
 
 void AbstractTrackedDeviceBuffer::AddUsageEvent(PjRtDeviceEventRef event) {
