@@ -409,6 +409,9 @@ ENTRY main {
 })"));
   const HloInstruction& fusion =
       *module->entry_computation()->root_instruction();
+  module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_gpu_experimental_enable_same_shape_multi_output_fusion(false);
   EXPECT_FALSE(backend_.IsSupported(fusion));
   module->mutable_config()
       .mutable_debug_options()

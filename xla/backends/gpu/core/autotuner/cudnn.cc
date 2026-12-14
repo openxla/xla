@@ -29,6 +29,8 @@ limitations under the License.
 #include "xla/backends/core/autotuner/codegen_backend.h"
 #include "xla/backends/gpu/hlo/transforms/block_scaling_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/cudnn_fusion_compiler.h"
+#include "xla/backends/gpu/hlo/utils/determinism.h"
+#include "xla/backends/gpu/runtime/gpu_conv_runner.h"
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -41,9 +43,7 @@ limitations under the License.
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/cublas_cudnn.h"
 #include "xla/service/gpu/cudnn_support_utils.h"
-#include "xla/service/gpu/gpu_conv_runner.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/stream_executor_util.h"
 #include "xla/shape.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
@@ -299,16 +299,17 @@ GetCudnnFusionConfigs(const HloInstruction& instr,
       se::dnn::DnnSupport * dnn_support,
       ResolveCudnnSupport(debug_options, stream_executor,
                           target_config.device_description.dnn_version()));
-  ABSL_ASSIGN_OR_RETURN(int plan_count,
-                        CuDnnFusionCompiler::GetAvailablePlanCount(
-                            dnn_support, target_config.device_description,
-                            *DynCast<HloFusionInstruction>(&instr)));
+  ABSL_ASSIGN_OR_RETURN(
+      std::vector<int> plan_ids,
+      CuDnnFusionCompiler::GetAvailablePlanIds(
+          dnn_support, target_config.device_description,
+          *DynCast<HloFusionInstruction>(&instr), debug_options));
 
   std::vector<std::unique_ptr<BackendConfig>> configs;
 
-  VLOG(2) << "Found " << plan_count << " plans for cudnn fusion.";
-  configs.reserve(plan_count);
-  for (int plan_id = 0; plan_id < plan_count; ++plan_id) {
+  VLOG(2) << "Found " << plan_ids.size() << " plans for cudnn fusion.";
+  configs.reserve(plan_ids.size());
+  for (int plan_id : plan_ids) {
     auto config = std::make_unique<BackendConfig>();
     config->mutable_algorithm()->set_algo_id(plan_id);
     configs.push_back(std::move(config));

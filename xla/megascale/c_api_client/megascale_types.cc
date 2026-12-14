@@ -28,9 +28,11 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_helpers.h"
 #include "xla/pjrt/c/pjrt_c_api_megascale_extension.h"
+#include "xla/pjrt/c/pjrt_c_api_status_utils.h"
 #include "xla/pjrt/pjrt_api.h"
 #include "xla/pjrt/plugin/plugin_names.h"
 #include "xla/tsl/platform/statusor.h"
+#include "xla/tsl/util/no_cfi_call.h"
 
 namespace xla {
 namespace megascale {
@@ -63,7 +65,8 @@ absl::StatusOr<MultiSliceDeviceId> MultiSliceDeviceId::Create(
   PJRT_Megascale_MegascaleId_To_DeviceId_Args args;
   args.struct_size = PJRT_Megascale_MegascaleId_To_DeviceId_Args_STRUCT_SIZE;
   args.megascale_id = megascale_id;
-  RETURN_STATUS_IF_PJRT_ERROR(ext->megascale_id_to_device_id(&args), c_api);
+  RETURN_STATUS_IF_PJRT_ERROR(
+      tsl::NoCfiCall(ext->megascale_id_to_device_id, &args), c_api);
   return MultiSliceDeviceId(megascale_id, args.slice_id,
                             args.per_slice_device_id);
 }
@@ -77,7 +80,8 @@ absl::StatusOr<MultiSliceDeviceId> MultiSliceDeviceId::Create(
   args.struct_size = PJRT_Megascale_DeviceId_To_MegascaleId_Args_STRUCT_SIZE;
   args.slice_id = slice_id;
   args.per_slice_device_id = per_slice_device_id;
-  RETURN_STATUS_IF_PJRT_ERROR(ext->device_id_to_megascale_id(&args), c_api);
+  RETURN_STATUS_IF_PJRT_ERROR(
+      tsl::NoCfiCall(ext->device_id_to_megascale_id, &args), c_api);
   return MultiSliceDeviceId(args.megascale_id, slice_id, per_slice_device_id);
 }
 
@@ -86,7 +90,8 @@ CApiPjRtClientContext::~CApiPjRtClientContext() {
   args.struct_size = PJRT_Megascale_DeleteClientContext_Args_STRUCT_SIZE;
   args.client_context = client_context_;
   std::unique_ptr<PJRT_Error, pjrt::PJRT_ErrorDeleter> error(
-      extension_->delete_client_context(&args), pjrt::MakeErrorDeleter(c_api_));
+      tsl::NoCfiCall(extension_->delete_client_context, &args),
+      pjrt::MakeErrorDeleter(c_api_));
   if (error != nullptr) {
     LOG(ERROR) << "Failed to delete CApiPjRtClientContext: "
                << pjrt::PjrtErrorToStatus(error.get(), c_api_);
@@ -102,8 +107,8 @@ absl::Status CApiPjRtClientContext::Initialize(
   if (incarnation_id.has_value()) {
     args.incarnation_id = *incarnation_id;
   }
-  RETURN_STATUS_IF_PJRT_ERROR(extension_->client_context_initialize(&args),
-                              c_api_);
+  RETURN_STATUS_IF_PJRT_ERROR(
+      tsl::NoCfiCall(extension_->client_context_initialize, &args), c_api_);
   return absl::OkStatus();
 }
 
@@ -116,7 +121,8 @@ absl::Status CApiPjRtClientContext::UnblockPendingWork(
   args.launch_id = launch_id;
   args.expire_after_ms = absl::ToInt64Milliseconds(expire_after);
   RETURN_STATUS_IF_PJRT_ERROR(
-      extension_->client_context_unblock_pending_work(&args), c_api_);
+      tsl::NoCfiCall(extension_->client_context_unblock_pending_work, &args),
+      c_api_);
   return absl::OkStatus();
 }
 
@@ -126,8 +132,8 @@ absl::StatusOr<int> CApiPjRtClientContext::megascale_port() {
       PJRT_Megascale_ClientContext_MegascalePort_Args_STRUCT_SIZE;
   args.client_context = client_context_;
   args.port = 0;
-  RETURN_STATUS_IF_PJRT_ERROR(extension_->client_context_megascale_port(&args),
-                              c_api_);
+  RETURN_STATUS_IF_PJRT_ERROR(
+      tsl::NoCfiCall(extension_->client_context_megascale_port, &args), c_api_);
   return args.port;
 }
 

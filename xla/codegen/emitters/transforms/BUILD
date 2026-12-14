@@ -184,7 +184,7 @@ cc_library(
         "//xla/codegen/intrinsic:erf",
         "//xla/codegen/intrinsic:fpext",
         "//xla/codegen/intrinsic:fptrunc",
-        "//xla/codegen/intrinsic:log1p",
+        "//xla/codegen/intrinsic:intrinsic_list",
         "//xla/codegen/intrinsic:rsqrt",
         "//xla/codegen/intrinsic:tanh",
         "//xla/codegen/intrinsic:type",

@@ -59,14 +59,6 @@ package(
 
 exports_files(["data/hlo_isolation_cli_test.hlo"])
 
-exports_files(
-    [
-        "benchmarks/hlo/hlo_gemma4_2b_bf16.hlo",
-        "benchmarks/hlo/nv_maxtext_1n1g_jit_train_step_before_optimization.hlo",
-    ],
-    visibility = ["//xla/pjrt/gpu:__pkg__"],
-)
-
 # Filegroup used to collect source files for dependency checking.
 filegroup(
     name = "c_srcs",
@@ -750,10 +742,10 @@ cc_library(
         "//xla:shape_util",
         "//xla:util",
         "//xla:xla_data_proto_cc",
-        "//xla/backends/gpu/cost_model:hlo_op_profile_proto_cc",
-        "//xla/backends/gpu/cost_model:hlo_op_profiler_lib",
-        "//xla/backends/gpu/cost_model:hlo_op_profiles",
-        "//xla/backends/gpu/cost_model:matmul_interpolator_utils",
+        "//xla/backends/gpu/hlo/analysis/cost_model:hlo_op_profile_proto_cc",
+        "//xla/backends/gpu/hlo/analysis/cost_model:hlo_op_profiler_lib",
+        "//xla/backends/gpu/hlo/analysis/cost_model:hlo_op_profiles",
+        "//xla/backends/gpu/hlo/analysis/cost_model:matmul_interpolator_utils",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/parser:hlo_parser",
         "//xla/hlo/utils:hlo_query",
@@ -798,8 +790,8 @@ xla_test(
     deps = [
         ":matmul_perf_table_gen",
         "//xla:xla_data_proto_cc",
-        "//xla/backends/gpu/cost_model:hlo_op_profile_proto_cc",
-        "//xla/backends/gpu/cost_model:hlo_op_profiler_lib",
+        "//xla/backends/gpu/hlo/analysis/cost_model:hlo_op_profile_proto_cc",
+        "//xla/backends/gpu/hlo/analysis/cost_model:hlo_op_profiler_lib",
         "//xla/backends/gpu/tests:hlo_pjrt_gpu_test_base",
         "//xla/tsl/platform:statusor",
         "//xla/tsl/util/proto:proto_matchers",
@@ -820,7 +812,7 @@ cc_library(
     deps = [
         ":matmul_perf_table_gen",
         "//xla:xla_data_proto_cc",
-        "//xla/backends/gpu/cost_model:hlo_op_profile_proto_cc",
+        "//xla/backends/gpu/hlo/analysis/cost_model:hlo_op_profile_proto_cc",
         "//xla/backends/gpu/target_config",
         "//xla/pjrt:pjrt_client",
         "//xla/pjrt:pjrt_compiler",
@@ -855,8 +847,8 @@ cc_library(
         "//xla:comparison_util",
         "//xla:xla_data_proto_cc",
         "//xla:xla_proto_cc",
-        "//xla/backends/gpu/cost_model:hlo_op_profile_proto_cc",
-        "//xla/backends/gpu/cost_model:hlo_op_profiles",
+        "//xla/backends/gpu/hlo/analysis/cost_model:hlo_op_profile_proto_cc",
+        "//xla/backends/gpu/hlo/analysis/cost_model:hlo_op_profiles",
         "//xla/backends/gpu/hlo/transforms/collectives:collective_ops_utils",
         "//xla/backends/gpu/target_config",
         "//xla/hlo/ir:hlo",
@@ -897,7 +889,7 @@ xla_cc_binary(
         ":collective_perf_table_gen",
         "//xla:comparison_util",
         "//xla:xla_data_proto_cc",
-        "//xla/backends/gpu/cost_model:hlo_op_profile_proto_cc",
+        "//xla/backends/gpu/hlo/analysis/cost_model:hlo_op_profile_proto_cc",
         "//xla/tsl/util:command_line_flags",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/log",
@@ -971,7 +963,7 @@ xla_test(
     local_defines = if_cuda(["GOOGLE_CUDA"]),
     deps = [
         ":collective_perf_table_gen",
-        "//xla/backends/gpu/cost_model:hlo_op_profile_proto_cc",
+        "//xla/backends/gpu/hlo/analysis/cost_model:hlo_op_profile_proto_cc",
         "//xla/backends/gpu/hlo/transforms/collectives:collective_ops_utils",
         "//xla/backends/gpu/tests:hlo_pjrt_gpu_test_base",
         "@com_google_absl//absl/log",
@@ -1009,8 +1001,8 @@ xla_test(
         ":matmul_perf_table_gen",
         ":matmul_perf_table_gen_main_lib",
         "//xla:xla_data_proto_cc",
-        "//xla/backends/gpu/cost_model:hlo_op_profile_proto_cc",
-        "//xla/backends/gpu/cost_model:hlo_op_profiles",
+        "//xla/backends/gpu/hlo/analysis/cost_model:hlo_op_profile_proto_cc",
+        "//xla/backends/gpu/hlo/analysis/cost_model:hlo_op_profiles",
         "//xla/backends/gpu/target_config",
         "//xla/pjrt:pjrt_client",
         "//xla/pjrt/gpu:allocator_config",
@@ -1040,7 +1032,7 @@ xla_cc_binary(
     deps = [
         ":hlo_module_loader",
         "//xla:debug_options_flags",
-        "//xla/backends/gpu/cost_model:gpu_hlo_cost_analysis",
+        "//xla/backends/gpu/hlo/analysis/cost_model:gpu_hlo_cost_analysis",
         "//xla/hlo/ir:hlo",
         "//xla/service:hlo_cost_analysis",
         "//xla/tsl/util:command_line_flags",
@@ -1112,9 +1104,12 @@ cc_library(
     name = "xla_cpu_compile_lib",
     srcs = ["xla_cpu_compile_lib.cc"],
     hdrs = ["xla_cpu_compile_lib.h"],
+    compatible_with = [],
     visibility = ["//visibility:public"],
     deps = [
         "//xla/backends/cpu:target_machine_options",
+        "//xla/backends/cpu/codegen:ir_compiler",
+        "//xla/backends/cpu/codegen:shared_object_linker",
         "//xla/hlo/ir:hlo",
         "//xla/service:compiled_module",
         "//xla/service:compiler",
@@ -1122,10 +1117,13 @@ cc_library(
         "//xla/service:xla_compile_result_proto_cc",
         "//xla/service/cpu:cpu_aot_compilation_result",
         "//xla/service/cpu:cpu_compiler_pure",
+        "//xla/service/cpu:executable_proto_cc",
+        "@com_google_absl//absl/base",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:any_span",
         "@llvm-project//llvm:TargetParser",
     ],
 )
@@ -1134,6 +1132,7 @@ cc_library(
     name = "xla_compile_lib",
     srcs = ["xla_compile_lib.cc"],
     hdrs = ["xla_compile_lib.h"],
+    compatible_with = [],
     defines = if_llvm_aarch32_available(["XLA_LLVM_AARCH32_AVAILABLE=1"]) + if_llvm_aarch64_available([
         "XLA_LLVM_AARCH64_AVAILABLE=1",
     ]) + if_llvm_hexagon_available([
@@ -1225,6 +1224,7 @@ xla_test(
         ":xla_compile_lib",
         ":xla_cpu_compile_lib",
         "//xla:util",
+        "//xla:xla_proto_cc",
         "//xla/backends/cpu:target_machine_options",
         "//xla/hlo/ir:hlo",
         "//xla/service:symbol_repository",
@@ -1242,6 +1242,7 @@ xla_test(
         "//xla/tsl/protobuf:status_proto_cc",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/synchronization",
         "@com_google_googletest//:gtest",
@@ -1418,7 +1419,7 @@ xla_cc_binary(
         "//xla:debug_options_flags",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
-        "//xla/backends/gpu/cost_model:gpu_hlo_cost_analysis",
+        "//xla/backends/gpu/hlo/analysis/cost_model:gpu_hlo_cost_analysis",
         "//xla/hlo/ir:hlo",
         "//xla/service:hlo_cost_analysis",
         "//xla/tsl/util:command_line_flags",

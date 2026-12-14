@@ -485,13 +485,11 @@ InterpreterClient::CompileAndLoad(MaybeOwningMlirModule module,
 }
 
 absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> InterpreterClient::Load(
-    std::shared_ptr<PjRtExecutable> executable,
-    const LoadOptions& load_options) {
+    PjRtExecutableRef executable, const LoadOptions& load_options) {
   if (executable == nullptr) {
     return absl::InvalidArgumentError("executable cannot be null");
   }
-  auto* interpreter_executable =
-      dynamic_cast<InterpreterExecutable*>(executable.get());
+  auto* interpreter_executable = executable->down_cast<InterpreterExecutable>();
   if (interpreter_executable == nullptr) {
     return absl::InvalidArgumentError(
         "InterpreterClient::Load expects an InterpreterExecutable");

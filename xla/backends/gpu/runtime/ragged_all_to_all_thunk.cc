@@ -35,6 +35,7 @@ limitations under the License.
 #include "absl/log/vlog_is_on.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
@@ -45,7 +46,7 @@ limitations under the License.
 #include "xla/backends/gpu/collectives/gpu_collectives.h"
 #include "xla/backends/gpu/collectives/gpu_communicator.h"
 #include "xla/backends/gpu/collectives/gxl_communicator.h"
-#include "xla/backends/gpu/cost_model/ici_bandwidth.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/ici_bandwidth.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_ops_utils.h"
 #include "xla/backends/gpu/runtime/annotation.h"
 #include "xla/backends/gpu/runtime/collective_clique_requests.h"
@@ -66,7 +67,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/primitive_util.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/collective_ops_utils.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/rendezvous.h"
@@ -76,6 +77,7 @@ limitations under the License.
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/device_address_allocator.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/event.h"
 #include "xla/stream_executor/gpu/multi_gpu_barrier_kernel.h"
 #include "xla/stream_executor/gpu/ragged_all_to_all_device_kernel.h"
 #include "xla/stream_executor/gpu/ragged_all_to_all_kernel.h"
@@ -795,6 +797,18 @@ absl::Status RaggedAllToAllThunk::Initialize(const InitializeParams& params) {
         *state = RaggedAllToAllStreamState(executor->device_ordinal(),
                                            rank.value(), std::move(clique_key));
 
+        // The GXL communicator runs the whole op, so none of the kernel or
+        // fallback state below is needed; kernel_strategy stays kNone.
+        if (config_.enable_gxl) {
+          ABSL_ASSIGN_OR_RETURN(
+              auto* comm, params.collective_cliques->GetComm(state->clique_key,
+                                                             state->rank));
+          if (absl::down_cast<GpuCommunicator*>(comm)->gxl_communicator() !=
+              nullptr) {
+            return absl::OkStatus();
+          }
+        }
+
         // Allocate buffers only if fallback to NCCL is allowed. The fallback
         // should not be enabled, unless explicitly requested by the user.
         if (config_.allow_fallback_to_nccl) {
@@ -939,6 +953,18 @@ absl::StatusOr<const se::CommandBuffer::Command*> RaggedAllToAllThunk::Record(
       << "RaggedAllToAllThunk::Record: Current device is not part of the "
          "clique";
   RankId rank = rank_opt.value();
+
+  if (config_.enable_gxl) {
+    ABSL_ASSIGN_OR_RETURN(
+        Communicator * comm,
+        execute_params.collective_cliques->GetComm(clique_key, rank));
+    if (absl::down_cast<GpuCommunicator*>(comm)->gxl_communicator() !=
+        nullptr) {
+      // Traces RunCollective, which dispatches to the GXL communicator.
+      return CollectiveThunk::Record(execute_params, record_params,
+                                     record_action, command_buffer);
+    }
+  }
 
   ABSL_ASSIGN_OR_RETURN(
       std::vector<DeviceBufferPair> device_buffers,
@@ -1106,6 +1132,47 @@ absl::StatusOr<ThunkProto> RaggedAllToAllThunk::ToProto() const {
   return proto;
 }
 
+absl::StatusOr<bool> RaggedAllToAllThunk::SupportsLaunchCompletion(
+    const ExecuteParams& params) const {
+  ABSL_ASSIGN_OR_RETURN(GpuCliqueKey clique_key, GetCliqueKey(params));
+  ABSL_ASSIGN_OR_RETURN(
+      Communicator * comm,
+      params.collective_cliques->GetComm(
+          clique_key, params.collective_params->global_device_id));
+  auto* gpu_comm = absl::down_cast<GpuCommunicator*>(comm);
+  if (config_.enable_gxl && gpu_comm->gxl_communicator() != nullptr) {
+    return false;
+  }
+  RaggedAllToAllStreamState* state =
+      per_device_states_.Find(params.stream->parent()->device_ordinal());
+  if (state == nullptr) {
+    return false;
+  }
+  if (UsesDeviceKernel() && gpu_comm->SupportsDeviceComm() &&
+      params.collective_memory != nullptr && state->lsa_size.has_value()) {
+    ABSL_ASSIGN_OR_RETURN(
+        std::vector<DeviceBufferPair> device_buffers,
+        ConvertToDeviceBuffers(params.buffer_allocations, buffers(),
+                               config_.config.operand_element_type));
+    auto [input_sym, input_offset] =
+        params.collective_memory->FindSymmetricMemory(
+            clique_key, device_buffers[0].source_buffer);
+    auto [output_sym, output_offset] =
+        params.collective_memory->FindSymmetricMemory(
+            clique_key, device_buffers[1].destination_buffer);
+    if (input_sym != nullptr && output_sym != nullptr) {
+      ABSL_ASSIGN_OR_RETURN(int32_t num_ranks, comm->NumRanks());
+      const bool has_remote_peers = state->lsa_size.value() < num_ranks;
+      if (!has_remote_peers || gpu_comm->SupportsGin()) {
+        return true;
+      }
+    }
+  }
+  return state->kernel_strategy ==
+             RaggedAllToAllKernelStrategy::kSymmetricMemory ||
+         state->kernel_strategy == RaggedAllToAllKernelStrategy::kPeerAccess;
+}
+
 absl::Status RaggedAllToAllThunk::RunCollective(const ExecuteParams& params,
                                                 const GpuCliqueKey& clique_key,
                                                 se::Stream& stream,
@@ -1189,6 +1256,8 @@ absl::Status RaggedAllToAllThunk::RunCollective(const ExecuteParams& params,
         const RaggedAllToAllCostWeights cost_weights =
             RaggedAllToAllComputeCostWeights(device_description,
                                              config_.fabric_cost_weight);
+        ABSL_ASSIGN_OR_RETURN(se::Event * launch_event,
+                              params.TakeLaunchEvent(this, &stream));
         return RunDeviceRaggedAllToAllKernel(
             &stream, element_type, dev_comm, input_sym, output_sym,
             device_buffers[2].source_buffer, device_buffers[3].source_buffer,
@@ -1196,7 +1265,7 @@ absl::Status RaggedAllToAllThunk::RunCollective(const ExecuteParams& params,
             config_.num_row_elements, cta_count,
             static_cast<int64_t>(input_offset),
             static_cast<int64_t>(output_offset), cost_weights.local_write_cost,
-            cost_weights.remote_write_cost, cft_granted);
+            cost_weights.remote_write_cost, cft_granted, launch_event);
       }
     }
   }
@@ -1211,15 +1280,20 @@ absl::Status RaggedAllToAllThunk::RunCollective(const ExecuteParams& params,
           FindOutputSymmetricMemory(params.collective_memory, clique_key,
                                     device_buffers[1].destination_buffer));
       auto [output_sym_mem, output_sym_offset] = output_sym;
+      ABSL_ASSIGN_OR_RETURN(se::Event * launch_event,
+                            params.TakeLaunchEvent(this, &stream));
       return RunOneShotRaggedAllToAllWithNccl(
           clique_key, stream, state->rank, gpu_comm, state->sym_mem_kernel,
           output_sym_mem, output_sym_offset, config_.num_total_updates,
-          config_.num_input_rows, config_.num_row_elements, device_buffers);
+          config_.num_input_rows, config_.num_row_elements, device_buffers,
+          launch_event);
     }
-    case RaggedAllToAllKernelStrategy::kPeerAccess:
+    case RaggedAllToAllKernelStrategy::kPeerAccess: {
       TF_RET_CHECK(state->participants != nullptr)
           << "RaggedAllToAllThunk::RunCollective: participants were not "
              "exchanged during Initialize";
+      ABSL_ASSIGN_OR_RETURN(se::Event * launch_event,
+                            params.TakeLaunchEvent(this, &stream));
       return RunOneShotRaggedAllToAll(
           clique_key, stream, state->rank,
           state->barrier_signal_buffer
@@ -1227,7 +1301,9 @@ absl::Status RaggedAllToAllThunk::RunCollective(const ExecuteParams& params,
           state->barrier_signal_value
               ->address(),  // Local monotonic step counter
           config_.num_total_updates, config_.num_input_rows,
-          config_.num_row_elements, device_buffers, *state->participants);
+          config_.num_row_elements, device_buffers, *state->participants,
+          launch_event);
+    }
     case RaggedAllToAllKernelStrategy::kNone:
       break;
   }
@@ -1362,7 +1438,7 @@ absl::Status RunOneShotRaggedAllToAllWithNccl(
     GpuCommunicator* comm, RaggedAllToAllWithSymmetricMemoryKernelType& kernel,
     SymmetricMemory* output_sym_mem, size_t output_sym_offset,
     int64_t num_total_updates, int64_t num_input_rows, int64_t num_row_elements,
-    absl::Span<DeviceBufferPair const> buffers) {
+    absl::Span<DeviceBufferPair const> buffers, se::Event* launch_event) {
   int device_ordinal = stream.parent()->device_ordinal();
   const int64_t num_ranks = clique_key.num_devices();
 
@@ -1405,7 +1481,7 @@ absl::Status RunOneShotRaggedAllToAllWithNccl(
       &stream, kernel, element_type, input_buffer, output_sym_mem,
       output_sym_offset, buffers[2].source_buffer, buffers[3].source_buffer,
       buffers[4].source_buffer, num_ranks, num_updates_per_replica,
-      num_input_rows, num_row_elements));
+      num_input_rows, num_row_elements, launch_event));
 
   // 3. Barrier (Post-Kernel)
   // Global synchronization to ensure data consistency.
@@ -1455,7 +1531,8 @@ absl::Status RunOneShotRaggedAllToAll(
     const se::DeviceAddressBase& barrier_signal_value,
     int64_t num_total_updates, int64_t num_input_rows, int64_t num_row_elements,
     absl::Span<DeviceBufferPair const> buffers,
-    const std::vector<RaggedAllToAllRendezvousValue>& participants) {
+    const std::vector<RaggedAllToAllRendezvousValue>& participants,
+    se::Event* launch_event) {
   int device_ordinal = stream.parent()->device_ordinal();
   const int64_t num_ranks = clique_key.num_local_participants();
 
@@ -1485,7 +1562,7 @@ absl::Status RunOneShotRaggedAllToAll(
       &stream, element_type, input_buffer, output_ptrs,
       buffers[2].source_buffer, buffers[3].source_buffer,
       buffers[4].source_buffer, num_ranks, num_updates_per_replica,
-      num_input_rows, num_row_elements));
+      num_input_rows, num_row_elements, launch_event));
 
   // 3. Barrier (Post-Kernel)
   // Global synchronization to ensure data consistency.

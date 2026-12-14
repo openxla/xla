@@ -434,6 +434,20 @@ TEST(DumpTest, GetNonDefaultDebugOptionsKeepsExplicitValueOfUnsetDefault) {
           "xla_gpu_command_buffer_keep_collectives_out_of_outputs: false"));
 }
 
+TEST(DumpTest, DotReduceScatterRewriteHasExplicitDisabledDefault) {
+  DebugOptions options = DefaultDebugOptionsIgnoringFlags();
+  EXPECT_TRUE(options.has_xla_gpu_experimental_dot_reduce_scatter_rewrite());
+  EXPECT_FALSE(options.xla_gpu_experimental_dot_reduce_scatter_rewrite());
+  options.set_xla_gpu_experimental_dot_reduce_scatter_rewrite(false);
+  EXPECT_THAT(GetNonDefaultDebugOptions(options),
+              testing::Not(HasSubstr(
+                  "xla_gpu_experimental_dot_reduce_scatter_rewrite")));
+  options.set_xla_gpu_experimental_dot_reduce_scatter_rewrite(true);
+  EXPECT_THAT(
+      GetNonDefaultDebugOptions(options),
+      HasSubstr("xla_gpu_experimental_dot_reduce_scatter_rewrite: true"));
+}
+
 TEST(DumpTest, GetNonDefaultDebugOptions) {
   DebugOptions options = GetDebugOptionsFromFlags();
   DebugOptions default_options = DefaultDebugOptionsIgnoringFlags();
@@ -880,6 +894,25 @@ TEST(DumpEmitterFilterTest, EmitterFilterControlsDumping) {
   EXPECT_TRUE(DumpingEnabledForEmitter("llvm", options));
   EXPECT_TRUE(DumpingEnabledForEmitter("ptx", options));
   EXPECT_TRUE(DumpingEnabledForEmitter("triton-fusion", options));
+}
+
+TEST(DumpTest, FilenameForSanitizesPathComponents) {
+  std::string filename =
+      FilenameFor(1, "/../../evil_module", "pre/fix", "suf\\fix[0] ");
+  EXPECT_FALSE(absl::StrContains(filename, "/"));
+  EXPECT_FALSE(absl::StrContains(filename, "\\"));
+  EXPECT_FALSE(absl::StrContains(filename, "["));
+  EXPECT_FALSE(absl::StrContains(filename, "]"));
+  EXPECT_FALSE(absl::StrContains(filename, " "));
+  EXPECT_THAT(filename, HasSubstr("pre_fix."));
+  EXPECT_THAT(filename, HasSubstr("._.._.._evil_module"));
+  EXPECT_THAT(filename, HasSubstr(".suf_fix_0__"));
+
+  std::string truncated =
+      FilenameFor(1, std::string(300, '/'), "pre/fix", "suf/fix");
+  EXPECT_FALSE(absl::StrContains(truncated, "/"));
+  EXPECT_THAT(truncated, HasSubstr("pre_fix.module_0001"));
+  EXPECT_THAT(truncated, HasSubstr(".suf_fix"));
 }
 
 }  // namespace

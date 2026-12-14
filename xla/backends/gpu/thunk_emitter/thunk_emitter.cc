@@ -93,12 +93,17 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/triton/triton_kernel_source.h"
 #include "xla/backends/gpu/codegen/triton/triton_wrapper_result.h"
 #include "xla/backends/gpu/codegen/triton/xtile_compiler.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
+#include "xla/backends/gpu/core/metrics.h"
+#include "xla/backends/gpu/executable/dense_data_intermediate.h"
 #include "xla/backends/gpu/ffi/ffi_attributes_from_backend_config.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_hlo_ordering.h"
+#include "xla/backends/gpu/hlo/analysis/gpu_memory_space_assignment.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/dynamic_slice_copy.h"
 #include "xla/backends/gpu/hlo/transforms/dynamic_slice_fusion.h"
+#include "xla/backends/gpu/hlo/utils/determinism.h"
 #include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_emitter_context.h"
 #include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_registry.h"
 #include "xla/backends/gpu/runtime/all_gather_thunk.h"
@@ -123,6 +128,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/execution_stream_id.h"
 #include "xla/backends/gpu/runtime/fft_thunk.h"
 #include "xla/backends/gpu/runtime/gpu_constants.h"
+#include "xla/backends/gpu/runtime/gpu_conv_runner.h"
 #include "xla/backends/gpu/runtime/gpu_executable.h"
 #include "xla/backends/gpu/runtime/gpublas_lt_matmul_thunk.h"
 #include "xla/backends/gpu/runtime/host_execute_thunk.h"
@@ -185,14 +191,8 @@ limitations under the License.
 #include "xla/service/dump.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/cublas_cudnn.h"
-#include "xla/service/gpu/dense_data_intermediate.h"
-#include "xla/service/gpu/gpu_conv_runner.h"
-#include "xla/service/gpu/gpu_memory_space_assignment.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/service/gpu/matmul_utils.h"
-#include "xla/service/gpu/metrics.h"
-#include "xla/service/gpu/stream_executor_util.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/llvm_ir/buffer_assignment_util.h"
@@ -330,6 +330,7 @@ bool HasCollectivesGroupAttribute(const HloInstruction* instr) {
 // (--xla_gpu_hlo_custom_call_allowlist).
 bool IsInternalAotAllowlistedCustomCall(absl::string_view target_name) {
   static constexpr absl::string_view kInternalAotAllowlist[] = {
+      // Used on ROCm/SYCL (CUDA compilations lower to CustomKernelThunks).
       kCubDeviceRadixSortPairsTarget,
       kCubDeviceRadixSortKeysTarget,
       kTopKCustomCallTarget,
@@ -532,8 +533,6 @@ Future<ThunkSequence> ThunkEmitter::DispatchCustomCall(
   if (IsTriangularSolve(*hlo)) {
     return EmitTriangularSolveCustomCall(hlo);
   }
-  // CUB sort is handled as a generic FFI custom call via CustomCallThunk.
-  // See xla.gpu.ext.cub_sort_keys and xla.gpu.ext.cub_sort_pairs handlers.
   if (hlo->custom_call_target() == "PadToStatic") {
     return EmitPadToStatic(custom_call);
   }
@@ -550,15 +549,33 @@ Future<ThunkSequence> ThunkEmitter::DispatchCustomCall(
   if (hlo->custom_call_target() == "GetRngSeed") {
     return EmitRngSeed(hlo);
   }
-  // Custom calls that have registered a thunk-folding handler are lowered
-  // directly to a native ThunkSequence instead of a CustomCallThunk. This is
-  // checked last, so the built-in specialized emitters above always take
-  // precedence.
-  if (std::optional<NativeCustomCallHandlerRef> handler =
-          NativeCustomCallHandlerRegistry::GetGlobal().Lookup(
-              hlo->custom_call_target());
-      handler.has_value()) {
-    return EmitNativeCustomCallThunks(custom_call, *handler);
+  // Custom calls that have registered a thunk-folding handler (e.g.,
+  // xla.gpu.ext.cub_sort_{keys,pairs} registered by nvptx_compiler_impl on
+  // CUDA) are lowered directly to a native ThunkSequence instead of a
+  // CustomCallThunk. Gate the CUDA-only CUB sort native handler on IsCuda()
+  // so multi-backend builds linking nvptx_compiler_impl still let ROCm/SYCL
+  // fall through to EmitGenericCustomCall below.
+  // Checked last so built-in specialized emitters above always take precedence.
+  const bool is_cub_sort =
+      hlo->custom_call_target() == kCubDeviceRadixSortKeysTarget ||
+      hlo->custom_call_target() == kCubDeviceRadixSortPairsTarget;
+  const bool is_cuda =
+      thunk_emitter_context_->gpu_compute_capability().IsCuda();
+  if (!is_cub_sort || is_cuda) {
+    if (std::optional<NativeCustomCallHandlerRef> handler =
+            NativeCustomCallHandlerRegistry::GetGlobal().Lookup(
+                hlo->custom_call_target());
+        handler.has_value()) {
+      return EmitNativeCustomCallThunks(custom_call, *handler);
+    }
+  }
+  if (is_cub_sort && is_cuda) {
+    return Internal(
+        "CUDA CUB sort custom call '%s' requires the native custom-call "
+        "handler (cub_sort_thunk_emitter_registration) to be linked; "
+        "falling back to legacy FFI is incompatible with planner-sized "
+        "scratch buffers.",
+        hlo->custom_call_target());
   }
   return EmitGenericCustomCall(custom_call);
 }

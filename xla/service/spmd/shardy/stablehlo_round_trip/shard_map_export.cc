@@ -98,6 +98,22 @@ using sdy::TensorShardingPerValueAttr;
 using ManualComputationToParentManualAxes =
     llvm::SmallDenseMap<ManualComputationOp, SmallVector<AxisRefAttr>>;
 
+// Cache key for deduplicating exported manual computation functions that
+// originated from the same function and have matching manual axes, local
+// signature, and in/out shardings. Matches `UnflattenCallGraphPass`: if
+// propagation produced different interior shardings for the same boundary
+// contract (e.g., via differing user priorities or auto-partitioning), reusing
+// the first outlined body remains valid and trades those interior differences
+// for deduplication without O(body size) IR comparison.
+using ManualComputationKey = std::tuple<
+    StringAttr /*originalFuncName*/, ManualAxesAttr /*regionManualAxes*/,
+    mlir::FunctionType /*funcType*/, TensorShardingPerValueAttr /*inShardings*/,
+    TensorShardingPerValueAttr /*outShardings*/>;
+// Mapping from `ManualComputationKey` to the symbol name of the outlined
+// `FuncOp` created for that manual computation body.
+using ManualComputationCache =
+    llvm::SmallDenseMap<ManualComputationKey, StringAttr>;
+
 // Given an ManualComputationOp `op`, `op.getManualAxes()` is the local manual
 // axes. `parent` is the manual axes of its parent ManualComputationOp,
 // recursively. `region` is the concatenation of `parent` and
@@ -308,6 +324,69 @@ Operation* createShardingConstraint(mlir::IRRewriter& rewriter,
   return CopyOp::create(rewriter, loc, value);
 }
 
+// Outlines the body of `op` into a private `FuncOp` with the given local
+// `funcType` and cumulative `regionManualAxesAttr`, returning its symbol name.
+StringAttr outlineManualComputationBody(ManualComputationOp op,
+                                        mlir::IRRewriter& rewriter,
+                                        mlir::SymbolTable& symbolTable,
+                                        mlir::FunctionType funcType,
+                                        ArrayRef<AxisRefAttr> regionManualAxes,
+                                        ManualAxesAttr regionManualAxesAttr,
+                                        MeshAttr mesh) {
+  rewriter.setInsertionPointToEnd(
+      &op->getParentOfType<ModuleOp>().getRegion().front());
+  auto funcOp = FuncOp::create(rewriter, op.getLoc(),
+                               kInlineableManualComputationFuncName, funcType);
+  funcOp.setVisibility(mlir::SymbolTable::Visibility::Private);
+  StringAttr funcName = symbolTable.insert(funcOp);
+  sdy::inlineRegionAndConvertTerminatorOp<mlir::func::ReturnOp>(
+      op.getBody(), funcOp.getBody());
+  auto setShardingAndManualAxes = [&](ArrayRef<TensorShardingAttr> shardings) {
+    return [&, shardings](mlir::NamedAttrList& attrs, int64_t index) {
+      if (TensorShardingAttr sharding = shardings[index]) {
+        attrs.set(kShardingAttr,
+                  eraseManualAxes(sharding, regionManualAxes, mesh));
+        if (!regionManualAxesAttr.empty()) {
+          attrs.set(kManualAxes, regionManualAxesAttr);
+        }
+        return true;
+      }
+      return false;
+    };
+  };
+  sdy::modifyAllArgAttrs(
+      funcOp, setShardingAndManualAxes(op.getInShardings().getShardings()));
+  sdy::modifyAllResultAttrs(
+      funcOp, setShardingAndManualAxes(op.getOutShardings().getShardings()));
+  return funcName;
+}
+
+// Returns the symbol name of an existing outlined `FuncOp` matching `op` in
+// `manualCompCache`, or outlines `op`'s body into a new `FuncOp` and caches it
+// if `op` has an `sdy.original_func_name` attribute.
+StringAttr getOrOutlineManualComputationBody(
+    ManualComputationOp op, mlir::IRRewriter& rewriter,
+    mlir::SymbolTable& symbolTable, mlir::FunctionType funcType,
+    ArrayRef<AxisRefAttr> regionManualAxes, ManualAxesAttr regionManualAxesAttr,
+    MeshAttr mesh, ManualComputationCache& manualCompCache) {
+  auto originalFuncName = op->getAttrOfType<StringAttr>(sdy::kOriginalFuncName);
+  if (!originalFuncName) {
+    return outlineManualComputationBody(op, rewriter, symbolTable, funcType,
+                                        regionManualAxes, regionManualAxesAttr,
+                                        mesh);
+  }
+  ManualComputationKey cacheKey{originalFuncName, regionManualAxesAttr,
+                                funcType, op.getInShardings(),
+                                op.getOutShardings()};
+  auto [it, inserted] = manualCompCache.try_emplace(cacheKey);
+  if (inserted) {
+    it->second = outlineManualComputationBody(op, rewriter, symbolTable,
+                                              funcType, regionManualAxes,
+                                              regionManualAxesAttr, mesh);
+  }
+  return it->second;
+}
+
 // Converts `op` to the pattern that XLA recognizes.
 //
 // The pattern is:
@@ -325,7 +404,8 @@ Operation* createShardingConstraint(mlir::IRRewriter& rewriter,
 void convertManualComputationOp(
     ManualComputationOp op,
     const ManualComputationToParentManualAxes& parentManualCompAxes,
-    mlir::SymbolTable& symbolTable, bool createHloShardingConstraints) {
+    mlir::SymbolTable& symbolTable, bool createHloShardingConstraints,
+    ManualComputationCache& manualCompCache) {
   MLIRContext* context = op.getContext();
   mlir::IRRewriter rewriter(op);
   TensorShardingAttr sharding = getFirstSharding(op);
@@ -377,39 +457,17 @@ void convertManualComputationOp(
     fullToShardResults.push_back(fullToShard.getResult(0));
   }
 
-  rewriter.setInsertionPointToEnd(
-      &op->getParentOfType<ModuleOp>().getRegion().front());
   Operation* terminator = sdy::getBodyTerminator(op);
-  auto funcOp =
-      FuncOp::create(rewriter, loc, kInlineableManualComputationFuncName,
-                     rewriter.getFunctionType(op.getBody().getArgumentTypes(),
-                                              terminator->getOperandTypes()));
-  funcOp.setVisibility(mlir::SymbolTable::Visibility::Private);
-  mlir::StringAttr funcName = symbolTable.insert(funcOp);
+  mlir::FunctionType funcType = rewriter.getFunctionType(
+      op.getBody().getArgumentTypes(), terminator->getOperandTypes());
+  StringAttr funcName = getOrOutlineManualComputationBody(
+      op, rewriter, symbolTable, funcType, manualAxes.region,
+      regionManualAxesAttr, mesh, manualCompCache);
 
   rewriter.setInsertionPointAfter(op);
-  auto callOp = CallOp::create(rewriter, loc, terminator->getOperandTypes(),
-                               funcName, fullToShardResults);
+  auto callOp = CallOp::create(rewriter, loc, funcType.getResults(), funcName,
+                               fullToShardResults);
   setNonEmptyManualAxes(callOp, regionManualAxesAttr);
-  sdy::inlineRegionAndConvertTerminatorOp<mlir::func::ReturnOp>(
-      op.getBody(), funcOp.getBody());
-  auto setShardingAndManualAxes = [&](ArrayRef<TensorShardingAttr> shardings) {
-    return [&, shardings](mlir::NamedAttrList& attrs, int64_t index) {
-      if (TensorShardingAttr sharding = shardings[index]) {
-        attrs.set(kShardingAttr,
-                  eraseManualAxes(sharding, manualAxes.region, mesh));
-        if (!regionManualAxesAttr.empty()) {
-          attrs.set(kManualAxes, regionManualAxesAttr);
-        }
-        return true;
-      }
-      return false;
-    };
-  };
-  sdy::modifyAllArgAttrs(
-      funcOp, setShardingAndManualAxes(op.getInShardings().getShardings()));
-  sdy::modifyAllResultAttrs(
-      funcOp, setShardingAndManualAxes(op.getOutShardings().getShardings()));
 
   SmallVector<TensorShardingAttr> erasedManualAxisOutShardings;
   erasedManualAxisOutShardings.reserve(op.getNumResults());
@@ -488,9 +546,10 @@ class ShardMapExportPass
     // `ManualComputationOp`s. Inlining causes the walk order to change, which
     // invalidates the existing walk if it were a pre-order walk like the one
     // above.
+    ManualComputationCache manualCompCache;
     module->walk([&](ManualComputationOp op) {
       convertManualComputationOp(op, parentManualCompAxes, symbolTable,
-                                 createHloShardingConstraints);
+                                 createHloShardingConstraints, manualCompCache);
     });
   }
 

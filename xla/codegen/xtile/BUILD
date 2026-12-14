@@ -35,6 +35,7 @@ tf_proto_library(
     name = "xtile_config_proto",
     srcs = ["xtile_config.proto"],
     make_default_target_header_only = True,
+    deps = ["//xla:xla_data_proto"],
 )
 
 cc_library(
@@ -106,6 +107,75 @@ xla_cc_test(
     deps = [
         ":block_level_parameters",
         ":xtile_config_proto_cc",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "peer_ops",
+    hdrs = ["peer_ops.h"],
+    compatible_with = get_compatible_with_portable(),
+    deps = [
+        "//xla/hlo/ir:hlo",
+        "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+xla_cc_test(
+    name = "peer_ops_test",
+    srcs = ["peer_ops_test.cc"],
+    deps = [
+        ":peer_ops",
+        ":xtile_config_proto_cc",
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
+        "//xla/hlo/ir:hlo",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "phased_kernel_plan",
+    srcs = ["phased_kernel_plan.cc"],
+    hdrs = ["phased_kernel_plan.h"],
+    compatible_with = get_compatible_with_portable(),
+    deps = [
+        ":peer_ops",
+        ":xtile_config_proto_cc",
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
+        "//xla/hlo/ir:hlo",
+        "//xla/service:hlo_module_config",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+        "@llvm-project//llvm:Support",
+    ],
+)
+
+xla_cc_test(
+    name = "phased_kernel_plan_test",
+    srcs = ["phased_kernel_plan_test.cc"],
+    deps = [
+        ":peer_ops",
+        ":phased_kernel_plan",
+        "//xla:xla_data_proto_cc",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/hlo/testlib:verified_hlo_module",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
     ],
 )

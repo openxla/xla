@@ -56,8 +56,8 @@ cc_library(
         "//xla/backends/gpu/codegen/emitters:mlir_kernel_emitter",
         "//xla/backends/gpu/hlo/analysis:hlo_fusion_analysis",
         "//xla/hlo/ir:hlo",
-        "//xla/service/gpu:gpu_device_info_for_tests",
         "//xla/stream_executor:device_description",
+        "//xla/stream_executor:gpu_device_info_for_tests",
         "@com_google_absl//absl/status:statusor",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:VectorDialect",
@@ -177,6 +177,7 @@ py_binary(
     name = "ncu_rep",
     srcs = ["ncu_rep.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":ncu_rep_lib",
         "@absl_py//absl:app",
@@ -188,6 +189,7 @@ py_library(
     name = "ncu_rep_lib",
     srcs = ["ncu_rep_lib.py"],
     strict_deps = True,
+    type_checking = False,
     deps = ["@absl_py//absl:app"],
 )
 
@@ -195,6 +197,7 @@ py_test(
     name = "ncu_rep_test",
     srcs = ["ncu_rep_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":ncu_rep_lib",
         "@absl_py//absl/testing:absltest",

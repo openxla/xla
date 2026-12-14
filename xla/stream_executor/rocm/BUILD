@@ -24,7 +24,7 @@ load(
     "rocm_version_number",
 )
 load("//xla:xla.default.bzl", "xla_cc_test")
-load("//xla/service/gpu:build_defs.bzl", "get_cub_sort_kernel_types")
+load("//xla/backends/gpu/libraries/cub:build_defs.bzl", "get_cub_sort_kernel_types")
 load(
     "//xla/stream_executor:build_defs.bzl",
     "stream_executor_friends",
@@ -75,8 +75,8 @@ xla_cc_test(
     deps = [
         ":rocm_compute_capability",
         "//xla:xla_data_proto_cc",
-        "//xla/service/gpu:gpu_device_info_for_tests",
         "//xla/stream_executor:device_description",
+        "//xla/stream_executor:gpu_device_info_for_tests",
         "//xla/stream_executor/gpu:core_info",
         "@com_google_googletest//:gtest_main",
     ],
@@ -1857,6 +1857,7 @@ cc_library(
         "//xla/stream_executor:platform",
         "//xla/stream_executor:semantic_version",
         "//xla/stream_executor:stream_executor_h",
+        "//xla/tsl/util:env_var",
         "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/status",
@@ -1918,6 +1919,7 @@ xla_cc_test(
         "//xla/stream_executor:platform_manager",
         "//xla/stream_executor:stream",
         "//xla/stream_executor:stream_executor_h",
+        "//xla/tsl/platform:env",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
     ],
