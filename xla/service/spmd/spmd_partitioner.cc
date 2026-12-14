@@ -8875,7 +8875,10 @@ void SpmdPartitioningVisitor::SetPartitionedHlo(
     // Propagate the original value because replicated means all partitions have
     // the same value.
     partitioned_hlo.hlo()->set_original_value(hlo->original_value());
-  } else {
+  } else if (hlo->GetModule()
+                 ->config()
+                 .debug_options()
+                 .xla_enable_original_value_recovery_table()) {
     // Adds recovery computation to the original value recovery table.
     auto* module = const_cast<HloModule*>(hlo->parent()->parent());
     auto build_recovery_computation =

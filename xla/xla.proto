@@ -2168,7 +2168,11 @@ message DebugOptions {
   // buffers.
   optional bool xla_gpu_experimental_explicit_launch_ordering = 595;
 
-  // Next id: 597
+  // If true, enables creation of the original value recovery table during HLO
+  // passes to recover original values when shapes or shardings change.
+  optional bool xla_enable_original_value_recovery_table = 597;
+
+  // Next id: 598
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.

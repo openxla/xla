@@ -628,6 +628,7 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   opts.set_xla_gpu_enable_nontemporal_hints(false);
   opts.set_xla_gpu_disable_layout_normalization(false);
   opts.set_xla_gpu_async_copy_min_bytes(-1);
+  opts.set_xla_enable_original_value_recovery_table(false);
 
   // Disable float checks.
   opts.set_xla_gpu_detect_nan(DebugOptions::DETECTION_MODE_NONE);
@@ -3948,6 +3949,13 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         debug_options->xla_unsupported_crash_on_hlo_pass_noop_change(),
         "Crash if a pass reports that it did change the HLO but in fact it "
         "did not."));
+    flag_list->push_back(tsl::Flag(
+        "xla_enable_original_value_recovery_table",
+        bool_setter_for(
+            &DebugOptions::set_xla_enable_original_value_recovery_table),
+        debug_options->xla_enable_original_value_recovery_table(),
+        "If true, enables creation of the original value recovery table during "
+        "HLO passes."));
     flag_list->push_back(tsl::Flag(
         "xla_unsupported_crash_on_hlo_pass_silent_hlo_change",
         bool_setter_for(
