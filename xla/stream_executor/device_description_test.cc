@@ -286,6 +286,26 @@ TEST(DeviceDescription, SetDataCachesRejectsBadLevels) {
   EXPECT_THAT(desc.data_caches(), ElementsAre(l1, l2));
 }
 
+TEST(DeviceDescription, SetDataCachesRejectsNegativeValues) {
+  DeviceDescription desc;
+  EXPECT_THAT(desc.set_data_caches({DataCacheInfo{/*level=*/2,
+                                                  /*size_bytes=*/-1,
+                                                  /*num_instances=*/1}}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(desc.set_data_caches({DataCacheInfo{/*level=*/2,
+                                                  /*size_bytes=*/1024,
+                                                  /*num_instances=*/-1}}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(desc.data_caches(), IsEmpty());
+
+  GpuDeviceInfoProto proto;
+  DataCacheInfoProto* l2 = proto.add_data_caches();
+  l2->set_level(2);
+  l2->set_size_bytes(-1);
+  EXPECT_THAT(DeviceDescription::FromProto(proto),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
 TEST(DeviceDescription, DataCachesDefaultToEmpty) {
   DeviceDescription desc;
   EXPECT_THAT(desc.data_caches(), IsEmpty());
@@ -466,6 +486,11 @@ TEST(DeviceDescription, L2AccessorsUseDataCaches) {
   desc.set_l2_cache_size(8 * 1024 * 1024);
   EXPECT_EQ(desc.data_cache(2)->size_bytes, 8 * 1024 * 1024);
   EXPECT_EQ(desc.data_caches().size(), 3);
+
+  // A negative size removes the L2.
+  desc.set_l2_cache_size(-1);
+  EXPECT_THAT(desc.data_caches(), ElementsAre(l1, l3));
+  EXPECT_EQ(desc.l2_cache_size(), -1);
 }
 
 TEST(DeviceDescription, ProtoConversion) {

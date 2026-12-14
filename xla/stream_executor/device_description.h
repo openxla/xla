@@ -555,7 +555,7 @@ class DeviceDescription {
 
   void set_device_address_bits(int64_t value) { device_address_bits_ = value; }
   void set_device_memory_size(int64_t value) { device_memory_size_ = value; }
-  // Prefer set_data_caches().
+  // Prefer set_data_caches(). A negative value removes the L2.
   void set_l2_cache_size(int64_t value);
   absl::Status set_data_caches(std::vector<DataCacheInfo> value);
   void set_memory_bandwidth(int64_t value) { memory_bandwidth_ = value; }

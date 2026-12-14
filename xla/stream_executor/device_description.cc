@@ -392,6 +392,16 @@ absl::Status DeviceDescription::set_data_caches(
           "order, got level ",
           value[i].level, " after level ", value[i - 1].level));
     }
+    if (value[i].size_bytes < 0) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("data_caches size_bytes must not be negative, got ",
+                       value[i].size_bytes, " at level ", value[i].level));
+    }
+    if (value[i].num_instances.has_value() && *value[i].num_instances < 0) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("data_caches num_instances must not be negative, got ",
+                       *value[i].num_instances, " at level ", value[i].level));
+    }
   }
   data_caches_ = std::move(value);
   return absl::OkStatus();
@@ -440,7 +450,14 @@ void DeviceDescription::set_l2_cache_size(int64_t value) {
   auto it = absl::c_find_if(data_caches_, [](const DataCacheInfo& cache) {
     return cache.level >= 2;
   });
-  if (it != data_caches_.end() && it->level == 2) {
+  const bool has_l2 = it != data_caches_.end() && it->level == 2;
+  if (value < 0) {
+    if (has_l2) {
+      data_caches_.erase(it);
+    }
+    return;
+  }
+  if (has_l2) {
     it->size_bytes = value;
     return;
   }
