@@ -80,11 +80,12 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> EmitXTileModuleWithBody(
                                    xtile::EntryFuncOp)>
         emit_body);
 
-// Reorders ragged-dot program IDs to keep RHS blocks hot in L2 when group_size
-// > 1. Example: non-contracting ragged dot with group_size = 2 -> groups
-// consecutive M-tiles before advancing N.
+// Reorders ragged-dot program IDs to keep the column operand block hot in L2
+// when group_size > 1. Example: non-contracting ragged dot with group_size = 2
+// -> groups two consecutive M-tiles before advancing N.
 mlir::Value ApplyGroupSizeProgramIdRemapping(
     mlir::ImplicitLocOpBuilder& b, const HloFusionInstruction& fusion,
+    const ::xla::TiledHloComputation& tiled_computation,
     const ::xla::Schedule& schedule, mlir::Value program_id);
 
 }  // namespace xla::xtile

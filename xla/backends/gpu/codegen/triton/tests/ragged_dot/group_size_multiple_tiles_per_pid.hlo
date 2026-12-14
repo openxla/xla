@@ -1,10 +1,14 @@
 // RUN: fusion_to_triton %s | FileCheck %s
 
-// group_size is ignored if a program processes more than one tile.
+// group_size is ignored when a program handles more than one tile: no swizzled
+// id is produced and the tile offset fed to the root insert comes from %pid.
 // CHECK-LABEL: xtile.entry_func @triton_fn(
-// CHECK-NOT: arith.divsi
-// CHECK-NOT: arith.remsi
-// CHECK:     xtile.return
+// CHECK-SAME:    %[[PID:[a-zA-Z0-9]*]]: index {xla.range = [0 : index, 15 : index]})
+// CHECK-NOT:  arith.index_cast %{{.*}} {xla.range = {{.*}}} : i32 to index
+// CHECK:      scf.for
+// CHECK:      %[[OFFSET:.*]] = xla.apply_indexing #{{.*}}(%[[PID]])
+// CHECK:      xtile.insert %{{.*}} into %{{.*}}[%[[OFFSET]],
+// CHECK:      xtile.return
 
 fusion {
   lhs = f32[512,256] parameter(0)

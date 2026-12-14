@@ -1,5 +1,6 @@
 // RUN: fusion_to_triton %s | FileCheck %s
 
+// 4 G-slices x (2 K-tiles * 3 N-tiles), so the swizzle groups G with 6 columns.
 // CHECK-DAG: #xla.indexing_map<"(pid) -> (pid / 6), domain: pid in [0, 23]">
 // CHECK-LABEL: xtile.entry_func @triton_fn(
 // CHECK-SAME:    %[[PID:[a-zA-Z0-9]*]]: index {xla.range = [0 : index, 23 : index]})
@@ -10,10 +11,10 @@
 // CHECK:      %[[LEFT:.*]] = arith.subi %c4_i32, %[[FIRST]]
 // CHECK:      %[[SIZE:.*]] = arith.minsi %[[LEFT]], %c2_i32
 // CHECK:      %[[OFFSET:.*]] = arith.remsi %[[REM]], %[[SIZE]]
-// CHECK:      %[[OUTER:.*]] = arith.addi %[[FIRST]], %[[OFFSET]]
-// CHECK:      %[[INNER:.*]] = arith.divsi %[[REM]], %[[SIZE]]
-// CHECK:      %[[SCALED:.*]] = arith.muli %[[OUTER]], %c6_i32
-// CHECK:      %[[FLAT:.*]] = arith.addi %[[SCALED]], %[[INNER]]
+// CHECK:      %[[ROW:.*]] = arith.addi %[[FIRST]], %[[OFFSET]]
+// CHECK:      %[[COL:.*]] = arith.divsi %[[REM]], %[[SIZE]]
+// CHECK:      %[[SCALED:.*]] = arith.muli %[[ROW]], %c6_i32
+// CHECK:      %[[FLAT:.*]] = arith.addi %[[SCALED]], %[[COL]]
 // CHECK:      %[[REMAPPED:.*]] = arith.index_cast %[[FLAT]] {xla.range = [0 : index, 23 : index]} : i32 to index
 // CHECK-NOT:  xla.apply_indexing #{{.*}}(%[[PID]])
 // CHECK:      xla.apply_indexing #{{.*}}(%[[REMAPPED]])
