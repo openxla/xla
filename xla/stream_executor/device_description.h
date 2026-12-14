@@ -211,13 +211,7 @@ struct DataCacheInfo {
     return size_bytes * *num_instances;
   }
 
-  bool operator==(const DataCacheInfo& other) const {
-    return level == other.level && size_bytes == other.size_bytes &&
-           num_instances == other.num_instances;
-  }
-  bool operator!=(const DataCacheInfo& other) const {
-    return !(*this == other);
-  }
+  friend bool operator==(const DataCacheInfo&, const DataCacheInfo&) = default;
 
   DataCacheInfoProto ToProto() const {
     DataCacheInfoProto proto;
