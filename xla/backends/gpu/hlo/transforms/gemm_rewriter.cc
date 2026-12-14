@@ -2523,9 +2523,9 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
                                        gemm->user_count() > 1)
                                     : gemm->user_count() > 4;
 
-    // For grouped GEMM (Hipblaslt), aux output is not supported yet.
+    // For Hipblaslt, aux output is not supported yet.
     // Do not fuse activation if aux output is required.
-    if (has_aux && IsCublasLtGroupedMatmul(*gemm) && gpu_version_.IsRocm()) {
+    if (has_aux && gpu_version_.IsRocm()) {
       return absl::OkStatus();
     }
 
