@@ -1548,6 +1548,39 @@ ENTRY e {
       ErrorSpec{/*aabs=*/1e-3, /*arel=*/1e-3}));
 }
 
+TEST_F(TritonScaledDotTest, ScaledDotWithMultipleNonContractingDimensions) {
+  if (auto cc = GpuComputeCapability().cuda_compute_capability();
+      cc && !cc->IsAtLeastHopper()) {
+    GTEST_SKIP() << "Scaled dot isn't supported by Triton for pre-Hopper GPUs.";
+  }
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule ScaledDotWithMultipleNonContractingDimensions
+
+ENTRY e {
+  lhs = f8e4m3fn[8,16,128] parameter(0)
+  rhs = f8e4m3fn[128,2,64] parameter(1)
+  lhs_scale = f8e8m0fnu[8,16,4] parameter(2)
+  rhs_scale = f8e8m0fnu[4,2,64] parameter(3)
+  ROOT dot = f32[8,16,2,64] scaled-dot(lhs, rhs, lhs_scale, rhs_scale),
+    lhs_contracting_dims={2}, rhs_contracting_dims={0}
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> optimized_module,
+                       GetOptimizedModule(kHloText));
+  EXPECT_THAT(RunFileCheck(optimized_module->ToString(), R"(
+    CHECK: fusion
+    CHECK: ROOT {{.*}} scaled-dot
+    CHECK: ENTRY
+    CHECK: __triton_nested_gemm_fusion
+  )"),
+              IsOkAndHolds(true));
+  ASSERT_OK_AND_ASSIGN(std::vector<Literal> arguments,
+                       MakeScaledDotArguments(optimized_module.get()));
+  EXPECT_TRUE(RunAndCompareNoHloPasses(
+      std::move(optimized_module), LiteralUtil::MakePointers(arguments),
+      ErrorSpec{/*aabs=*/1e-3, /*arel=*/1e-3}));
+}
+
 }  // namespace
 }  // namespace gpu
 }  // namespace xla
