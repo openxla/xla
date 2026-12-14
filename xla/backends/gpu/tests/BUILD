@@ -770,6 +770,7 @@ xla_test(
     srcs = ["sorting_test.cc"],
     # HeapLeakChecker spinlock contention makes tests much slower.
     args = if_google(["--heap_check="]),
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 2}},
     backends = GPU_DEFAULT_BACKENDS,
     shard_count = 15,
     deps = [
@@ -1006,6 +1007,7 @@ xla_test(
     name = "gpu_cub_sort_test",
     size = "medium",
     srcs = ["gpu_cub_sort_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 2}},
     backends = GPU_DEFAULT_BACKENDS,
     shard_count = 15,
     tags = ["nodebug"],
@@ -1035,6 +1037,7 @@ xla_test(
 xla_test(
     name = "gpu_fused_mha_test",
     srcs = ["gpu_fused_mha_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 1}},
     backend_tags = {
         # TODO(b/445172709): Re-enable once fixed.
         "b200": ["broken"],
