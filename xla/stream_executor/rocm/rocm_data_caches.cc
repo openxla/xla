@@ -67,8 +67,8 @@ absl::StatusOr<std::vector<DataCacheInfo>> BuildDataCacheHierarchy(
   // KFD instance counts are unreliable (L2 and L3 are listed once per GPU, and
   // rocm_smi folds scalar caches into the L1 group), so take them from the
   // topology instead. One L1 per CU, one L2 per XCD, one device wide L3.
-  // Only consecutive levels from L1 are kept, so a broken SMI entry cannot
-  // produce a hierarchy that FromProto rejects.
+  // Only consecutive levels from L1 are kept, which drops levels above a gap
+  // and stray SMI levels such as 0xFFFFFFFF that would wrap negative as int.
   std::vector<DataCacheInfo> hierarchy;
   hierarchy.reserve(per_level.size());
   for (const auto& [level, cache] : per_level) {

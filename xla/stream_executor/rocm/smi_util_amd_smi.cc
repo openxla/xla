@@ -184,6 +184,8 @@ absl::StatusOr<std::vector<SmiDataCache>> QueryDataCaches(
       std::min<uint32_t>(cache_info.num_cache_types, AMDSMI_MAX_CACHE_TYPES);
   for (uint32_t i = 0; i < num_types; ++i) {
     const auto& cache = cache_info.cache[i];
+    // amd-smi on Linux never sets AMDSMI_CACHE_PROPERTY_ENABLED (KFD's sysfs
+    // cache type has no such bit), and KFD lists only enabled caches.
     if ((cache.cache_properties & AMDSMI_CACHE_PROPERTY_DATA_CACHE) == 0) {
       continue;
     }
