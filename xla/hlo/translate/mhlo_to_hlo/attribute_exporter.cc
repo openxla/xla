@@ -93,16 +93,28 @@ MeshAttr getSdyMeshAttr(mlir::sdy::TensorShardingAttr sharding,
   return nullptr;
 }
 
-std::optional<OpSharding> CreateOpShardingFromSdySharding(
+absl::StatusOr<OpSharding> CreateOpShardingFromSdySharding(
     mlir::sdy::TensorShardingAttr sdy_sharding,
     std::optional<mlir::DictionaryAttr> sdy_meshes,
     mlir::DictionaryAttr frontend_attrs) {
   // The mesh comes from the xla.sdy.meshes frontend attribute, which is
-  // user-controlled text: if it does not resolve to a MeshAttr, treat
-  // the sharding as absent instead of crashing in convertToHloSharding.
+  // user-controlled text. If it does not resolve to a MeshAttr (missing
+  // entry, wrong-typed entry, or a mesh reference that is neither an
+  // inlined MeshAttr nor a FlatSymbolRefAttr), fail loudly with
+  // InvalidArgument, matching FindMeshInFrontendAttributes, instead of
+  // crashing in convertToHloSharding or silently dropping the sharding.
   if (getSdyMeshAttr(sdy_sharding, sdy_meshes) == nullptr) {
-    return std::nullopt;
+    return InvalidArgument(
+        "Could not resolve mesh referenced by Shardy sharding: %s",
+        mlir::sdy::attributeToString(sdy_sharding.getMeshOrRef())
+            .c_str());
   }
+  // Contract: get_mesh_attr may return a null MeshAttr for a sharding
+  // whose mesh does not resolve. The guard above validates the
+  // top-level sharding, and convertToHloSharding currently only calls
+  // this once, on that same top-level sharding. Any future caller that
+  // hands it a different (e.g. nested/sub-) sharding must null-check
+  // the result before use.
   std::function<MeshAttr(mlir::sdy::TensorShardingAttr)> get_mesh_attr =
       [&](mlir::sdy::TensorShardingAttr sharding) {
         return getSdyMeshAttr(sharding, sdy_meshes);
@@ -912,7 +924,8 @@ absl::StatusOr<std::vector<int64_t>> ConvertMlirArrayAttrToInt64Array(
   return converted_array;
 }
 
-std::optional<xla::OpSharding> ExtractShardyArgShardingFromFrontendAttrs(
+absl::StatusOr<std::optional<xla::OpSharding>>
+ExtractShardyArgShardingFromFrontendAttrs(
     mlir::func::FuncOp function, int64_t arg_num,
     std::optional<mlir::DictionaryAttr> sdy_meshes) {
   if (mlir::DictionaryAttr arg_frontend_attrs =
@@ -923,15 +936,19 @@ std::optional<xla::OpSharding> ExtractShardyArgShardingFromFrontendAttrs(
             arg_frontend_attrs,
             xla::ToStringRef(HloSharding::kShardingFrontendAttrName));
     if (sdy_sharding != nullptr) {
-      return CreateOpShardingFromSdySharding(sdy_sharding, sdy_meshes,
-                                             arg_frontend_attrs);
+      ABSL_ASSIGN_OR_RETURN(
+          xla::OpSharding sharding,
+          CreateOpShardingFromSdySharding(sdy_sharding, sdy_meshes,
+                                          arg_frontend_attrs));
+      return sharding;
     }
   }
 
   return std::nullopt;
 }
 
-std::optional<xla::OpSharding> ExtractShardyResultShardingFromFrontendAttrs(
+absl::StatusOr<std::optional<xla::OpSharding>>
+ExtractShardyResultShardingFromFrontendAttrs(
     mlir::func::FuncOp function, int64_t res_num,
     std::optional<mlir::DictionaryAttr> sdy_meshes) {
   // If the result has a sharding, then the result will come from a custom call
@@ -959,8 +976,11 @@ std::optional<xla::OpSharding> ExtractShardyResultShardingFromFrontendAttrs(
       << "Failed to parse sharding from frontend attrs";
   CHECK_EQ(sharding_per_value_attr.size(), 1)
       << "Expected exactly one sharding per FuncResultSharding";
-  return CreateOpShardingFromSdySharding(sharding_per_value_attr.getSharding(0),
-                                         sdy_meshes, op_frontend_attrs);
+  ABSL_ASSIGN_OR_RETURN(
+      xla::OpSharding sharding,
+      CreateOpShardingFromSdySharding(sharding_per_value_attr.getSharding(0),
+                                      sdy_meshes, op_frontend_attrs));
+  return sharding;
 }
 
 mlir::FailureOr<xla::Shape> ExtractXlaShape(mlir::Operation* op) {

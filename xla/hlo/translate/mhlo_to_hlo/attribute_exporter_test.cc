@@ -116,8 +116,9 @@ TEST_F(AttributeExporterTest, ExtractShardyArgShardingFromFrontendAttrs) {
   ASSERT_TRUE(sdy_meshes.has_value());
 
   // Check the sharding on the first argument.
-  std::optional<OpSharding> sharding =
-      ExtractShardyArgShardingFromFrontendAttrs(main, 0, sdy_meshes);
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::optional<OpSharding> sharding,
+      ExtractShardyArgShardingFromFrontendAttrs(main, 0, sdy_meshes));
 
   TF_ASSERT_OK_AND_ASSIGN(
       xla::HloSharding expected_sharding,
@@ -125,7 +126,8 @@ TEST_F(AttributeExporterTest, ExtractShardyArgShardingFromFrontendAttrs) {
   EXPECT_THAT(sharding, Optional(EqualsProto(expected_sharding.ToProto())));
 
   // Check the sharding on the second argument.
-  sharding = ExtractShardyArgShardingFromFrontendAttrs(main, 1, sdy_meshes);
+  TF_ASSERT_OK_AND_ASSIGN(sharding,
+                          ExtractShardyArgShardingFromFrontendAttrs(main, 1, sdy_meshes));
 
   TF_ASSERT_OK_AND_ASSIGN(
       expected_sharding,
@@ -158,8 +160,9 @@ TEST_F(AttributeExporterTest,
           *module, xla::sdy::kMeshesRoundTripAttr);
 
   // Check the sharding on the first argument.
-  std::optional<OpSharding> sharding =
-      ExtractShardyArgShardingFromFrontendAttrs(main, 0, sdy_meshes);
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::optional<OpSharding> sharding,
+      ExtractShardyArgShardingFromFrontendAttrs(main, 0, sdy_meshes));
 
   TF_ASSERT_OK_AND_ASSIGN(
       xla::HloSharding expected_sharding,
@@ -167,7 +170,8 @@ TEST_F(AttributeExporterTest,
   EXPECT_THAT(sharding, Optional(EqualsProto(expected_sharding.ToProto())));
 
   // Check the sharding on the second argument.
-  sharding = ExtractShardyArgShardingFromFrontendAttrs(main, 1, sdy_meshes);
+  TF_ASSERT_OK_AND_ASSIGN(sharding,
+                          ExtractShardyArgShardingFromFrontendAttrs(main, 1, sdy_meshes));
 
   TF_ASSERT_OK_AND_ASSIGN(
       expected_sharding,
@@ -192,8 +196,9 @@ TEST_F(AttributeExporterTest,
   mlir::func::FuncOp main = module->lookupSymbol<mlir::func::FuncOp>("main");
   ASSERT_THAT(main, NotNull());
 
-  std::optional<OpSharding> sharding =
-      ExtractShardyArgShardingFromFrontendAttrs(main, 0, std::nullopt);
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::optional<OpSharding> sharding,
+      ExtractShardyArgShardingFromFrontendAttrs(main, 0, std::nullopt));
   EXPECT_FALSE(sharding.has_value());
 }
 
@@ -221,15 +226,17 @@ TEST_F(AttributeExporterTest, ExtractShardyResultShardingFromFrontendAttrs) {
   ASSERT_TRUE(sdy_meshes.has_value());
 
   // Check the sharding on the first result.
-  std::optional<OpSharding> sharding =
-      ExtractShardyResultShardingFromFrontendAttrs(main, 0, sdy_meshes);
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::optional<OpSharding> sharding,
+      ExtractShardyResultShardingFromFrontendAttrs(main, 0, sdy_meshes));
 
   TF_ASSERT_OK_AND_ASSIGN(xla::HloSharding expected_sharding,
                           xla::ParseSharding("{devices=[8,4]<=[32]}"));
   EXPECT_THAT(sharding, Optional(EqualsProto(expected_sharding.ToProto())));
 
   // Check the sharding on the second result.
-  sharding = ExtractShardyResultShardingFromFrontendAttrs(main, 1, sdy_meshes);
+  TF_ASSERT_OK_AND_ASSIGN(sharding,
+                          ExtractShardyResultShardingFromFrontendAttrs(main, 1, sdy_meshes));
 
   TF_ASSERT_OK_AND_ASSIGN(expected_sharding,
                           xla::ParseSharding("{replicated}"));
@@ -258,15 +265,17 @@ TEST_F(AttributeExporterTest,
           *module, xla::sdy::kMeshesRoundTripAttr);
 
   // Check the sharding on the first result.
-  std::optional<OpSharding> sharding =
-      ExtractShardyResultShardingFromFrontendAttrs(main, 0, sdy_meshes);
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::optional<OpSharding> sharding,
+      ExtractShardyResultShardingFromFrontendAttrs(main, 0, sdy_meshes));
 
   TF_ASSERT_OK_AND_ASSIGN(xla::HloSharding expected_sharding,
                           xla::ParseSharding("{devices=[8,4]<=[32]}"));
   EXPECT_THAT(sharding, Optional(EqualsProto(expected_sharding.ToProto())));
 
   // Check the sharding on the second result.
-  sharding = ExtractShardyResultShardingFromFrontendAttrs(main, 1, sdy_meshes);
+  TF_ASSERT_OK_AND_ASSIGN(sharding,
+                          ExtractShardyResultShardingFromFrontendAttrs(main, 1, sdy_meshes));
 
   TF_ASSERT_OK_AND_ASSIGN(expected_sharding,
                           xla::ParseSharding("{replicated}"));
@@ -289,9 +298,107 @@ TEST_F(AttributeExporterTest,
   mlir::func::FuncOp main = module->lookupSymbol<mlir::func::FuncOp>("main");
   ASSERT_THAT(main, NotNull());
 
-  std::optional<OpSharding> sharding =
-      ExtractShardyResultShardingFromFrontendAttrs(main, 0, std::nullopt);
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::optional<OpSharding> sharding,
+      ExtractShardyResultShardingFromFrontendAttrs(main, 0, std::nullopt));
   EXPECT_FALSE(sharding.has_value());
+}
+
+// Regression tests: xla.sdy.meshes is parsed from a free-form frontend
+// attribute string, so the entry a sharding references may be missing or
+// hold an attribute that is not a MeshAttr. Both must surface as
+// InvalidArgument, not crash on an unchecked cast and not silently drop
+// the sharding. (A mesh reference that is neither an inlined MeshAttr
+// nor a FlatSymbolRefAttr takes the same null path in getSdyMeshAttr;
+// the sdy.sharding parser only produces those two forms, so that branch
+// is not reachable through frontend attributes.)
+TEST_F(AttributeExporterTest,
+       ExtractShardyArgShardingFromFrontendAttrsMissingMesh) {
+  constexpr absl::string_view mlir_source = R"mlir(
+    module attributes {mhlo.frontend_attributes = {xla.sdy.meshes =
+      "{other = #sdy.mesh<[\"x\"=2, \"y\"=2]>}"
+    }} {
+      func.func @main(
+      %arg0: tensor<8x8xf32> {mhlo.frontend_attributes = {xla.sdy.sharding = "#sdy.sharding<@mesh, [{\"x\"}, {}]>"}}
+      ) -> tensor<8x8xf32> {
+        return %arg0 : tensor<8x8xf32>
+      }
+    }
+  )mlir";
+  TF_ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> module,
+                          ParseMlirModule(mlir_source));
+
+  mlir::func::FuncOp main = module->lookupSymbol<mlir::func::FuncOp>("main");
+  ASSERT_THAT(main, NotNull());
+
+  std::optional<mlir::DictionaryAttr> sdy_meshes =
+      xla::sdy::tryGetFrontendAttr<mlir::DictionaryAttr>(
+          *module, xla::sdy::kMeshesRoundTripAttr);
+  ASSERT_TRUE(sdy_meshes.has_value());
+
+  EXPECT_THAT(
+      ExtractShardyArgShardingFromFrontendAttrs(main, 0, sdy_meshes),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Could not resolve mesh")));
+}
+
+TEST_F(AttributeExporterTest,
+       ExtractShardyArgShardingFromFrontendAttrsWrongTypedMesh) {
+  constexpr absl::string_view mlir_source = R"mlir(
+    module attributes {mhlo.frontend_attributes = {xla.sdy.meshes =
+      "{mesh = 42 : i64}"
+    }} {
+      func.func @main(
+      %arg0: tensor<8x8xf32> {mhlo.frontend_attributes = {xla.sdy.sharding = "#sdy.sharding<@mesh, [{\"x\"}, {}]>"}}
+      ) -> tensor<8x8xf32> {
+        return %arg0 : tensor<8x8xf32>
+      }
+    }
+  )mlir";
+  TF_ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> module,
+                          ParseMlirModule(mlir_source));
+
+  mlir::func::FuncOp main = module->lookupSymbol<mlir::func::FuncOp>("main");
+  ASSERT_THAT(main, NotNull());
+
+  std::optional<mlir::DictionaryAttr> sdy_meshes =
+      xla::sdy::tryGetFrontendAttr<mlir::DictionaryAttr>(
+          *module, xla::sdy::kMeshesRoundTripAttr);
+  ASSERT_TRUE(sdy_meshes.has_value());
+
+  EXPECT_THAT(
+      ExtractShardyArgShardingFromFrontendAttrs(main, 0, sdy_meshes),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Could not resolve mesh")));
+}
+
+TEST_F(AttributeExporterTest,
+       ExtractShardyResultShardingFromFrontendAttrsMissingMesh) {
+  constexpr absl::string_view mlir_source = R"mlir(
+    module attributes {mhlo.frontend_attributes = {xla.sdy.meshes =
+      "{other = #sdy.mesh<[\"x\"=2, \"y\"=4, \"z\"=4]>}"
+    }} {
+      func.func @main(%arg0: tensor<8x8xf32>) -> tensor<8x8xf32> {
+        %0 = stablehlo.custom_call @xla.sdy.FuncResultSharding(%arg0) {has_side_effect = true, mhlo.frontend_attributes = {xla.sdy.sharding = "#sdy.sharding_per_value<[<@mesh, [{\"x\", \"y\", ?}, {\"z\"}]>]>"}} : (tensor<8x8xf32>) -> tensor<8x8xf32>
+        return %0 : tensor<8x8xf32>
+      }
+    }
+  )mlir";
+  TF_ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> module,
+                          ParseMlirModule(mlir_source));
+
+  mlir::func::FuncOp main = module->lookupSymbol<mlir::func::FuncOp>("main");
+  ASSERT_THAT(main, NotNull());
+
+  std::optional<mlir::DictionaryAttr> sdy_meshes =
+      xla::sdy::tryGetFrontendAttr<mlir::DictionaryAttr>(
+          *module, xla::sdy::kMeshesRoundTripAttr);
+  ASSERT_TRUE(sdy_meshes.has_value());
+
+  EXPECT_THAT(
+      ExtractShardyResultShardingFromFrontendAttrs(main, 0, sdy_meshes),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Could not resolve mesh")));
 }
 
 TEST_F(AttributeExporterTest, ConvertReplicaGroups_MeshAxesFromFrontendAttrs) {
