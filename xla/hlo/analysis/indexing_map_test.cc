@@ -18,6 +18,7 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -30,6 +31,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing_map_serialization.h"
 #include "xla/hlo/analysis/indexing_test_utils.h"
@@ -2054,6 +2056,90 @@ TEST_F(IndexingMapTest, ComputeResultRanges) {
   indexing_map.ClearConstraints();
   EXPECT_THAT(indexing_map.ComputeResultRanges(),
               ElementsAre(Interval{0, 16}, Interval{0, 63}));
+}
+
+TEST_F(IndexingMapTest,
+       RescaleSymbolsSkipsRTVarsAndMemoizesSharedDagSimplification) {
+  SymbolicExpr d0 = CreateDimExpr(0, &mlir_context_);
+  SymbolicExpr s0 = CreateSymbolExpr(0, /*num_dims=*/1, &mlir_context_);
+  SymbolicExpr rt0 = CreateSymbolExpr(1, /*num_dims=*/1, &mlir_context_);
+  IndexingMap map(SymbolicMap::Get(&mlir_context_, 1, 2, {d0 + s0 + rt0}),
+                  {IndexingMap::Variable{0, 7}}, {IndexingMap::Variable{0, 8}},
+                  {IndexingMap::Variable{0, 8}},
+                  {{s0 % 4, Interval{0, 0}}, {rt0 % 4, Interval{0, 0}}});
+  EXPECT_TRUE(map.RescaleSymbols());
+  EXPECT_EQ(map.GetSymbolBound(0), (Interval{0, 2}));
+  EXPECT_EQ(map.GetSymbolBound(1), (Interval{0, 8}));
+  EXPECT_EQ(map.GetConstraintsCount(), 1);
+
+  // Depth-50 diamond DAG over `mod` exercises `GetUsedParameters`,
+  // `RangeEvaluator`, and `SymbolicExprSimplifier` memoization without folding.
+  SymbolicExpr dag = d0 + s0;
+  for (int i = 0; i < 50; ++i) {
+    dag = (dag + dag) % (1000 + i);
+  }
+  UsedParameters used = GetUsedParameters({dag}, /*num_dims=*/1);
+  EXPECT_THAT(used.dimension_ids, ElementsAre(0));
+  EXPECT_THAT(used.symbol_ids, ElementsAre(0));
+
+  IndexingMap dag_map = IndexingMap::FromTensorSizes(
+      SymbolicMap::Get(&mlir_context_, 1, 1, {dag, dag % 4096}),
+      /*dim_upper_bounds=*/{8}, /*symbol_upper_bounds=*/{8});
+  EXPECT_EQ(dag_map.GetRangeEvaluator().ComputeExpressionRange(dag),
+            (Interval{0, 1048}));
+  EXPECT_TRUE(dag_map.Simplify());
+  EXPECT_EQ(dag_map.GetSymbolicMap().GetResult(1),
+            dag_map.GetSymbolicMap().GetResult(0));
+}
+
+TEST_F(IndexingMapTest, SplitSumForDivisorPeelsSuffixAndSignedCancellingTail) {
+  // `(d0 * 2^47 + d1 * 2^46 + ... + d47) // (3 * 2^45)` peels all 45 trailing
+  // dimensions in one step to `(d0 * 4 + d1 * 2 + d2) // 3`.
+  constexpr int kRank = 48;
+  std::vector<int64_t> dim_sizes(kRank, 2);
+  dim_sizes[0] = 3;
+  SymbolicExpr linear = CreateSymbolicConstant(0, &mlir_context_);
+  for (int i = 0; i < kRank; ++i) {
+    linear = linear +
+             CreateDimExpr(i, &mlir_context_) * (int64_t{1} << (kRank - 1 - i));
+  }
+  constexpr int64_t kDiv = int64_t{3} * (int64_t{1} << (kRank - 3));
+  IndexingMap suffix_map = IndexingMap::FromTensorSizes(
+      SymbolicMap::Get(&mlir_context_, kRank, 0,
+                       {linear.floorDiv(kDiv), linear % 24}),
+      /*dim_upper_bounds=*/dim_sizes, /*symbol_upper_bounds=*/{});
+  EXPECT_TRUE(suffix_map.Simplify());
+  SymbolicExpr d0 = CreateDimExpr(0, &mlir_context_);
+  SymbolicExpr d1 = CreateDimExpr(1, &mlir_context_);
+  SymbolicExpr d2 = CreateDimExpr(2, &mlir_context_);
+  EXPECT_EQ(suffix_map.GetSymbolicMap().GetResult(0),
+            (d0 * 4 + d1 * 2 + d2).floorDiv(3));
+
+  std::vector<int64_t> sample(kRank, 1);
+  sample[0] = 2;
+  EXPECT_EQ(suffix_map.GetSymbolicMap().Evaluate(sample, {}),
+            (llvm::SmallVector<int64_t>{3, 23}));
+
+  // Signed tail summands whose partial ranges exceed `[0, 5]` (or dip below 0)
+  // still split when the complete tail range cancels into `[0, 5]`:
+  // - `d1 * 2 - d2 * 2` in `[0, 4]` for `d1 in [2, 3], d2 in [1, 2]` (first
+  //   summand `[4, 6]`).
+  // - `d2 * -2 + d3 * 2` in `[0, 4]` for `d2 in [1, 2], d3 in [2, 3]` (first
+  //   summand `[-4, -2]`).
+  SymbolicExpr d3 = CreateDimExpr(3, &mlir_context_);
+  SymbolicExpr pos_first = d0 * 6 + d1 * 2 - d2 * 2;
+  SymbolicExpr neg_first = d0 * 6 - d2 * 2 + d3 * 2;
+  IndexingMap signed_tail_map(
+      SymbolicMap::Get(&mlir_context_, 4, 0,
+                       {pos_first.floorDiv(12), pos_first % 12,
+                        neg_first.floorDiv(12), neg_first % 12}),
+      {IndexingMap::Variable{0, 7}, IndexingMap::Variable{2, 3},
+       IndexingMap::Variable{1, 2}, IndexingMap::Variable{2, 3}},
+      /*range_vars=*/{}, /*rt_vars=*/{});
+  EXPECT_TRUE(signed_tail_map.Simplify());
+  EXPECT_THAT(signed_tail_map.GetSymbolicMap().GetResults(),
+              ElementsAre(d0.floorDiv(2), (d0 % 2) * 6 + d1 * 2 - d2 * 2,
+                          d0.floorDiv(2), (d0 % 2) * 6 - d2 * 2 + d3 * 2));
 }
 
 }  // namespace

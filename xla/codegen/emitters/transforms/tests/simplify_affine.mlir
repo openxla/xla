@@ -288,10 +288,47 @@ func.func @signed_clamp_of_floordiv(%arg0: index, %arg1: index) -> index {
 // CHECK-LABEL: @signed_clamp_of_floordiv
 // CHECK-NOT:   xla.apply_indexing
 // CHECK-NOT:   affine.apply
+// CHECK-NOT:   arith.floordivsi
+// CHECK:       arith.divui
+// CHECK:       %[[MAX:.*]] = arith.maxsi
+// CHECK:       %[[MIN:.*]] = arith.minui %[[MAX]]
+// CHECK-NEXT:  return %[[MIN]]
+
+// -----
+
+func.func @signed_clamp_of_unsimplifiable_floordiv(%arg0: index, %arg1: index) -> index {
+  %0 = xla.apply_indexing
+    #xla.indexing_map<
+      "(d0, d1) -> (min(max((-d1 - d0 * 5 + 35) floordiv 3, 0), 8)),"
+      "domain: d0 in [0, 7], d1 in [0, 10]">(%arg0, %arg1)
+  return %0 : index
+}
+// CHECK-LABEL: @signed_clamp_of_unsimplifiable_floordiv
+// CHECK-NOT:   xla.apply_indexing
+// CHECK-NOT:   affine.apply
 // CHECK:       %[[DIV:.*]] = arith.floordivsi
 // CHECK:       %[[MAX:.*]] = arith.maxsi %[[DIV]]
 // CHECK:       %[[MIN:.*]] = arith.minui %[[MAX]]
 // CHECK-NEXT:  return %[[MIN]]
+
+// -----
+
+// Shared subexpressions across multiple indexing results are emitted once.
+func.func @shared_subexpr_across_results(%arg0: index, %arg1: index) -> (index, index) {
+  %0:2 = xla.apply_indexing
+    #xla.indexing_map<
+      "(d0, d1) -> ((d0 * 7 + d1) floordiv 5, (d0 * 7 + d1) mod 5),"
+      "domain: d0 in [0, 15], d1 in [0, 6]">(%arg0, %arg1)
+  return %0#0, %0#1 : index, index
+}
+// CHECK-LABEL: @shared_subexpr_across_results
+// CHECK:       %[[MUL:.*]] = arith.muli
+// CHECK-NOT:   arith.muli
+// CHECK:       %[[SUM:.*]] = arith.addi
+// CHECK-NOT:   arith.addi
+// CHECK:       %[[DIV:.*]] = arith.divui %[[SUM]]
+// CHECK:       %[[REM:.*]] = arith.remui %[[SUM]]
+// CHECK:       return %[[DIV]], %[[REM]]
 
 // -----
 
