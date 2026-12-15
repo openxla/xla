@@ -34,6 +34,7 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/ascii.h"
+#include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
@@ -48,8 +49,6 @@ limitations under the License.
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Types.h"
 #include "mlir/Support/LLVM.h"
-#include "tsl/platform/cpu_info.h"
-#include "tsl/platform/logging.h"  // IWYU pragma: keep
 #include "xla/client/executable_build_options.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -66,10 +65,13 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
+#include "xla/stream_executor/gpu/locality_domain_memory.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
+#include "tsl/platform/cpu_info.h"
+#include "tsl/platform/logging.h"  // IWYU pragma: keep
 
 namespace xla {
 
@@ -249,6 +251,14 @@ absl::StatusOr<MemorySpaceColor> GetMemorySpaceColor(
     return InvalidArgument(
         "Memory kind '%s' cannot be used for compilation or execution",
         memory_kind);
+  }
+  if (absl::StartsWith(memory_kind,
+                       stream_executor::gpu::kLocalityDomainMemoryKindPrefix)) {
+    ABSL_ASSIGN_OR_RETURN(
+        int64_t locality_domain_id,
+        stream_executor::gpu::ParseLocalityDomainMemoryKind(memory_kind));
+    return stream_executor::gpu::EncodeLocalityDomainMemorySpace(
+        locality_domain_id);
   }
   return InvalidArgument("Unknown memory kind %s", memory_kind);
 }
