@@ -75,9 +75,9 @@ TEST_F(ConcatenateFusionTest, SplitsGridDimensionOnRocm) {
           fusion(p0, p1), kind=kInput, calls=fused_concatenate
     })"));
 
+  se::DeviceDescription device_info = TestGpuDeviceInfo::AMDMI300DeviceInfo();
   HloFusionAnalysis analysis = HloFusionAnalysis::Create(
-      *module->entry_computation()->root_instruction(),
-      TestGpuDeviceInfo::AMDMI300DeviceInfo());
+      *module->entry_computation()->root_instruction(), device_info);
   ConcatenateFusion concatenate_fusion(analysis);
 
   // ROCm limits the product of blocks.x and threads.x to uint32_t.
