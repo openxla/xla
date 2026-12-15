@@ -1768,6 +1768,13 @@ TEST_F(PassOrderTest,
       /*other_pass_regex=*/"comparison-expander");
 }
 
+TEST_F(PassOrderTest, EighExpanderRunsBeforeSortRewriterAndComparisonExpander) {
+  VerifyPassOrder(/*first_pass_regex=*/"eigh_expander",
+                  /*last_pass_regex=*/"sort-rewriter");
+  VerifyPassOrder(/*first_pass_regex=*/"eigh_expander",
+                  /*last_pass_regex=*/"comparison-expander");
+}
+
 TEST_F(PassOrderTest,
        AllGatherDynamicSliceSimplifierRunsAfterAllGatherOptimizer) {
   VerifyPassOrder(
