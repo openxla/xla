@@ -1505,6 +1505,7 @@ xla_cc_test(
         ":transpose_kernels",
         ":transpose_ops",
         ":transpose_plan",
+        "//third_party/gloop/util/gtl:c_memset",
         "//xla:array",
         "//xla:ef57",
         "//xla:permutation_util",
