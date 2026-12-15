@@ -2281,6 +2281,51 @@ ENTRY test {
       )");
 }
 
+TEST_F(CublasLtGemmRewriteTest, ApproxGeluActivationWithAuxNotFusedOnRocm) {
+  if (!IsRocm()) {
+    GTEST_SKIP() << "Only ROCm skips the GELU_AUX epilogue.";
+  }
+  const char* hlo_text = R"(
+HloModule test
+
+ENTRY test {
+  x = f32[2,3] parameter(0)
+  y = f32[3,4] parameter(1)
+  dot = f32[2,4] dot(x, y), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  mul.0 = f32[2,4] multiply(dot, dot)
+  mul.1 = f32[2,4] multiply(dot, mul.0)
+  const.0 = f32[] constant(0.044715)
+  bcast.0 = f32[2,4] broadcast(const.0), dimensions={}
+  mul.2 = f32[2,4] multiply(mul.1, bcast.0)
+  add.0 = f32[2,4] add(dot, mul.2)
+  const.1 = f32[] constant(0.797884583)
+  bcast.1 = f32[2,4] broadcast(const.1), dimensions={}
+  mul.3 = f32[2,4] multiply(add.0, bcast.1)
+  tanh = f32[2,4] tanh(mul.3)
+  const.2 = f32[] constant(1)
+  bcast.2 = f32[2,4] broadcast(const.2), dimensions={}
+  add.2 = f32[2,4] add(tanh, bcast.2)
+  const.3 = f32[] constant(0.5)
+  bcast.3 = f32[2,4] broadcast(const.3), dimensions={}
+  mul.4 = f32[2,4] multiply(add.2, bcast.3)
+  mul.5 = f32[2,4] multiply(dot, mul.4)
+  ROOT out = (f32[2,4], f32[2,4]) tuple(mul.5, dot)
+}
+
+)";
+
+  GemmRewriterOptions options;
+  GemmRewriter pass(Capability(), GetToolkitVersion(), options);
+  RunAndFilecheckHloRewrite(hlo_text, std::move(pass),
+                            R"(
+; CHECK-NOT:         GELU_AUX
+; CHECK:           custom_call_target="__cublas$lt$matmul",
+; CHECK-DAG:         "epilogue":"DEFAULT"
+; CHECK-NOT:         GELU
+; CHECK:           tanh
+      )");
+}
+
 TEST_F(CublasLtGemmRewriteTest, ApproxGeluActivationBF16) {
   if (IsCuda() &&
       !HasCudaComputeCapability(se::CudaComputeCapability::Ampere())) {
