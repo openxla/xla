@@ -68,6 +68,7 @@ limitations under the License.
 #include "xla/stream_executor/abi/runtime_abi_version.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/platform_manager.h"
+#include "xla/tsl/concurrency/ref_count.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
 
@@ -313,7 +314,9 @@ absl::StatusOr<PjRtExecutableRef> StreamExecutorGpuCompiler::Compile(
   HloModuleProto hlo_module_proto = computation.proto();
   ABSL_ASSIGN_OR_RETURN(
       std::unique_ptr<HloModule> hlo_module,
-      HloModule::CreateFromProto(hlo_module_proto, *hlo_config));
+      CreateModuleFromProto(
+          hlo_module_proto, *hlo_config,
+          options.executable_build_options.run_backend_only()));
   hlo_module->mutable_config()
       .mutable_debug_options()
       .set_xla_pjrt_allow_auto_layout_in_hlo(true);
@@ -374,7 +377,7 @@ absl::StatusOr<PjRtExecutableRef> StreamExecutorGpuCompiler::Compile(
         "CompileAheadOfTime returned multiple results, which is not supported "
         "by StreamExecutorExecutable.");
   }
-  return std::make_unique<StreamExecutorExecutable>(
+  return tsl::MakeRef<StreamExecutorExecutable>(
       pjrt_platform_id_, std::move(input_options),
       aot_results.empty() ? nullptr : std::move(aot_results[0]), num_replicas,
       num_partitions, name, fingerprint,

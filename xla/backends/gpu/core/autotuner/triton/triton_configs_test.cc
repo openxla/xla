@@ -20,13 +20,15 @@ limitations under the License.
 
 #include <vector>
 
-#include "xla/service/gpu/matmul_utils.h"
+#include "xla/backends/gpu/codegen/triton/triton_gemm_config.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
 
 namespace xla::gpu {
 namespace {
+
+namespace se = ::stream_executor;
 
 using ::testing::AnyOf;
 using ::testing::Contains;

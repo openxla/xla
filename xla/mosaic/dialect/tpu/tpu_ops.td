@@ -557,6 +557,43 @@ def TPU_VectorStoreIdxOp :TPU_Op<"vector_store_idx", [DefaultMemWrite, AttrSized
   let hasVerifier = 1;
 }
 
+def TPU_VectorLoadStoreIdxAddOp : TPU_Op<"vector_load_store_idx_add", [
+    DefaultMemRead, DefaultMemWrite, AttrSizedOperandSegments,
+    AllTypesMatch<["valueToAdd", "result"]>
+]> {
+  let summary = [{
+    Performs an indexed read-modify-write addition on a VMEM memref and returns
+    the unmodified loaded values.
+  }];
+  let description = [{
+    Loads elements from `base` at the locations specified by `indices`,
+    adds `valueToAdd` elementwise, stores the updated values back to the same
+    locations, and returns the unmodified pre-add values.
+
+    `valueToAdd` and `result` must have identical vector types. The number of
+    index vectors must equal the rank of `base`, and each index vector and the
+    optional `mask` vector must have the exact same shape as `valueToAdd`.
+
+    If multiple active elements target the same index, memory is updated by the
+    sum of all active elements targeting that index, and each colliding active
+    element receives the intermediate value including updates from earlier
+    active elements in row-major element order. Masked-off elements do not read
+    or modify memory and their returned values are unspecified.
+  }];
+  // TODO(b/594467738): Support sub-32-bit element types.
+  let arguments = (ins
+    VectorOfNonZeroRankOf<[I32, F32]>:$valueToAdd,
+    MemRefOf<[I32, F32]>:$base,
+    Variadic<VectorOfNonZeroRankOf<[I32]>>:$indices,
+    Optional<VectorOfNonZeroRankOf<[I1]>>:$mask
+  );
+  let results = (outs VectorOfNonZeroRankOf<[I32, F32]>:$result);
+  let assemblyFormat = [{
+    $base `[` $indices `]` `,` $valueToAdd (`masked` $mask^)? attr-dict `:` type($base) `[` type($indices) `]` `,` type($valueToAdd) `,` type($mask)
+  }];
+  let hasVerifier = 1;
+}
+
 def TPU_DynamicRotateOp : TPU_Op<"dynamic_rotate", [Pure, AllTypesMatch<["value", "result"]>]> {
   let arguments = (ins
     AnyVectorOfNonZeroRank:$value,
@@ -702,13 +739,22 @@ def TPU_BroadcastInSublanesOp : TPU_Op<"broadcast_in_sublanes", [Pure]> {
 //
 // Bits    28  24  20  16  12   8   4   0
 //       ------------abcd------------efgh
+//
+// `subelement_pairing` selects how 8-bit -> 16-bit interleaved subelements are
+// paired within each 32-bit word:
+//   - `strided` (default): index 0 extracts {s0, s2}, index 1 extracts
+//     {s1, s3}.
+//   - `contiguous`: index 0 extracts {s0, s1}, index 1 extracts {s2, s3}.
 def TPU_UnpackSubelementsOp : TPU_Op<"unpack_subelements", [Pure]> {
   let arguments = (ins
     AnyVectorOfNonZeroRank:$source,
     I32Attr:$index,
     TPU_PackFormatEnum:$pack_format,
     DefaultValuedAttr<BoolAttr, "true">:$integer_extended,
-    DefaultValuedAttr<BoolAttr, "false">:$unsigned_integers
+    DefaultValuedAttr<BoolAttr, "false">:$unsigned_integers,
+    DefaultValuedOptionalAttr<
+        TPU_SubelementPairingEnum,
+        "::mlir::tpu::SubelementPairing::kStrided">:$subelement_pairing
   );
   let results = (outs AnyVectorOfNonZeroRank:$output);
   let assemblyFormat = [{ $source `,` $index prop-dict attr-dict `:` type($source) `->` type($output) }];

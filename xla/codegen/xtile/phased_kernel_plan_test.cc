@@ -21,6 +21,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -28,15 +29,21 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/source_location.h"
 #include "absl/types/span.h"
+#include "mlir/IR/MLIRContext.h"
+#include "xla/codegen/tiling/tiled_hlo.h"
+#include "xla/codegen/tiling/tiling_space.h"
 #include "xla/codegen/xtile/peer_ops.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -48,8 +55,20 @@ namespace xla::xtile {
 namespace {
 
 using ::absl_testing::StatusIs;
+using ::testing::AllOf;
+using ::testing::Contains;
+using ::testing::Each;
 using ::testing::ElementsAre;
+using ::testing::ElementsAreArray;
+using ::testing::EndsWith;
 using ::testing::HasSubstr;
+using ::testing::IsEmpty;
+using ::testing::Not;
+using ::testing::Optional;
+using ::testing::Property;
+
+constexpr int64_t kTestMaxTileElements = int64_t{1} << 20;
+
 // Returns an AllToAllConfig in JSON with one group of GPUs 0..w-1.
 std::string GroupsJson(int64_t w, absl::string_view mode) {
   std::vector<int64_t> ids(w);
@@ -141,6 +160,35 @@ class PhasedKernelPlanTest : public HloHardwareIndependentTestBase {
     return ParseFusion(hlo, /*replica_count=*/1, /*num_partitions=*/1);
   }
 
+  // Parses a fused computation and wraps it in an entry that calls it, so
+  // tests only write the fusion's insides.
+  // Example: "ENTRY f { p0 = f32[2,8] parameter(0) ... }" ->
+  //   ENTRY e { p0 = f32[2,8] parameter(0)
+  //             ROOT f = f32[2,8] fusion(p0), kind=kCustom, calls=f }
+  //  - Other computations (e.g. `add` for a reduce) go before `ENTRY f`.
+  //  - The entry's parameters copy the fusion's parameters in order.
+  absl::StatusOr<const HloFusionInstruction*> ParseFusionBody(
+      absl::string_view hlo) {
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<VerifiedHloModule> module,
+                          ParseAndReturnVerifiedModule(hlo));
+    HloComputation* body = module->entry_computation();
+    HloComputation::Builder builder("e");
+    std::vector<HloInstruction*> params;
+    for (const HloInstruction* p : body->parameter_instructions()) {
+      params.push_back(builder.AddInstruction(HloInstruction::CreateParameter(
+          p->parameter_number(), p->shape(), p->name())));
+    }
+    auto* fusion = Cast<HloFusionInstruction>(
+        builder.AddInstruction(HloInstruction::CreateFusion(
+            body->root_instruction()->shape(),
+            HloInstruction::FusionKind::kCustom, params, body)));
+    module->ReplaceEntryComputation(
+        module->AddEmbeddedComputation(builder.Build()));
+    modules_.push_back(std::move(module));
+    return fusion;
+  }
+
+  mlir::MLIRContext mlir_context_;
   std::vector<std::unique_ptr<HloModule>> modules_;
 };
 
@@ -174,22 +222,26 @@ constexpr char kTwoExchangesHlo[] = R"(
     ROOT f = (f32[2,8], f32[2,8]) fusion(p0, p1), kind=kCustom, calls=f
   })";
 
+constexpr absl::string_view kSingleExchangeBodyHlo = R"(
+  ENTRY f {
+    p0 = %3$s parameter(0)
+    ROOT x = %3$s custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+  })";
+
+constexpr absl::string_view kDiamondAndTwoStageChainHlo = R"(
+  ENTRY f {
+    p0 = f32[64] parameter(0)
+    b0 = f32[2,64] broadcast(p0), dimensions={1}
+    x0 = f32[2,64] custom-call(b0), custom_call_target="%1$s", backend_config=%2$s
+    x1 = f32[2,64] custom-call(x0), custom_call_target="%1$s", backend_config=%2$s
+    sum = f32[2,64] add(x0, x1)
+    ROOT out = f32[128] reshape(sum)
+  })";
+
 TEST_F(PhasedKernelPlanTest, BuildsGraphForDiamondAndTwoStageChain) {
-  constexpr char kHlo[] = R"(
-    HloModule m
-    f {
-      p0 = f32[64] parameter(0)
-      b0 = f32[2,64] broadcast(p0), dimensions={1}
-      x0 = f32[2,64] custom-call(b0), custom_call_target="%1$s", backend_config=%2$s
-      x1 = f32[2,64] custom-call(x0), custom_call_target="%1$s", backend_config=%2$s
-      sum = f32[2,64] add(x0, x1)
-      ROOT out = f32[128] reshape(sum)
-    }
-    ENTRY e {
-      p0 = f32[64] parameter(0)
-      ROOT f = f32[128] fusion(p0), kind=kCustom, calls=f
-    })";
-  const HloFusionInstruction* fusion = ParseFusion(PeerHlo(kHlo, 2));
+  ASSERT_OK_AND_ASSIGN(
+      const HloFusionInstruction* fusion,
+      ParseFusionBody(PeerHlo(kDiamondAndTwoStageChainHlo, 2)));
   ASSERT_OK_AND_ASSIGN(PeerOpGraph graph, BuildPeerOpGraph(*fusion));
   EXPECT_EQ(graph.world_size, 2);
   EXPECT_EQ(graph.num_stages, 3);
@@ -209,6 +261,67 @@ TEST_F(PhasedKernelPlanTest, BuildsGraphForDiamondAndTwoStageChain) {
   ASSERT_EQ(graph.groups.device_list().replica_groups_size(), 1);
   EXPECT_THAT(graph.groups.device_list().replica_groups(0).replica_ids(),
               ElementsAre(0, 1));
+}
+
+TEST_F(PhasedKernelPlanTest, TilesDiamondAndTwoStageChain) {
+  ASSERT_OK_AND_ASSIGN(
+      const HloFusionInstruction* fusion,
+      ParseFusionBody(PeerHlo(kDiamondAndTwoStageChainHlo, 2)));
+  ASSERT_OK_AND_ASSIGN(PeerOpGraph graph, BuildPeerOpGraph(*fusion));
+  ASSERT_OK_AND_ASSIGN(
+      PeerOpTiling tiling,
+      TilePeerOpGraph(graph, {{16}}, kTestMaxTileElements, &mlir_context_));
+  ASSERT_EQ(tiling.nodes.size(), 3);
+  for (int i = 0; i < 3; ++i) {
+    EXPECT_THAT(tiling.nodes[i].peer_dim, Optional(0));
+    EXPECT_EQ(tiling.nodes[i].num_tiles, 8);
+  }
+  EXPECT_THAT(tiling.nodes[0].tile_sizes, ElementsAre(1, 16));
+  EXPECT_THAT(tiling.nodes[1].tile_sizes, ElementsAre(1, 16));
+  EXPECT_THAT(tiling.nodes[2].tile_sizes, ElementsAre(16));
+  EXPECT_THAT(tiling.nodes[0].dim_tile_counts, ElementsAre(1, 4));
+  EXPECT_THAT(tiling.nodes[1].dim_tile_counts, ElementsAre(1, 4));
+  EXPECT_THAT(tiling.nodes[2].dim_tile_counts, ElementsAre(4));
+  EXPECT_THAT(tiling.edge_needs,
+              ElementsAre(EdgePeerNeed::kOnePeer, EdgePeerNeed::kOnePeer,
+                          EdgePeerNeed::kOnePeer));
+
+  ASSERT_EQ(tiling.edge_tiled_loads.size(), graph.edges.size());
+  for (size_t e = 0; e < graph.edges.size(); ++e) {
+    const PeerOpEdge& edge = graph.edges[e];
+    ASSERT_EQ(tiling.edge_tiled_loads[e].size(), 1);
+    const gpu::TiledHloInstruction* load = tiling.edge_tiled_loads[e][0];
+    ASSERT_NE(load, nullptr);
+    EXPECT_EQ(load->hlo(), graph.nodes[edge.from].root);
+    EXPECT_THAT(tiling.nodes[edge.to].tiled.instructions(), Contains(load));
+  }
+}
+
+TEST_F(PhasedKernelPlanTest, TilesMultipleCompatibleLoadsInOneReader) {
+  constexpr absl::string_view kHlo = R"(
+    ENTRY f {
+      p0 = f32[2,8] parameter(0)
+      x = f32[2,8] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+      slice0 = f32[2,4] slice(x), slice={[0:2], [0:4]}
+      slice1 = f32[2,4] slice(x), slice={[0:2], [4:8]}
+      ROOT out = f32[2,4] add(slice0, slice1)
+    })";
+  ASSERT_OK_AND_ASSIGN(const HloFusionInstruction* fusion,
+                       ParseFusionBody(PeerHlo(kHlo, 2)));
+  ASSERT_OK_AND_ASSIGN(PeerOpGraph graph, BuildPeerOpGraph(*fusion));
+  ASSERT_EQ(graph.exchanges.size(), 1);
+  ASSERT_OK_AND_ASSIGN(
+      PeerOpTiling tiling,
+      TilePeerOpGraph(graph, {{1, 4}}, kTestMaxTileElements, &mlir_context_));
+  ASSERT_EQ(tiling.nodes.size(), 2);
+  EXPECT_THAT(tiling.nodes[0].tile_sizes, ElementsAre(1, 4));
+  ASSERT_EQ(tiling.edge_tiled_loads.size(), 1);
+  ASSERT_EQ(tiling.edge_tiled_loads[0].size(), 2);
+  ASSERT_NE(tiling.edge_tiled_loads[0][0], nullptr);
+  ASSERT_NE(tiling.edge_tiled_loads[0][1], nullptr);
+  EXPECT_NE(tiling.edge_tiled_loads[0][0], tiling.edge_tiled_loads[0][1]);
+  EXPECT_EQ(tiling.edge_tiled_loads[0][0]->hlo(), graph.exchanges[0]);
+  EXPECT_EQ(tiling.edge_tiled_loads[0][1]->hlo(), graph.exchanges[0]);
 }
 
 TEST_F(PhasedKernelPlanTest, CountsPartitionsInCrossReplicaAndPartitionMode) {
@@ -440,6 +553,602 @@ INSTANTIATE_TEST_SUITE_P(
          .err = "Invalid all-to-all",
          .replica_count = 2,
          .num_partitions = 2},
+    }),
+    [](const auto& info) { return info.param.name; });
+
+std::vector<std::optional<int64_t>> SequentialTileSizes(
+    const PeerOpTiling& tiling) {
+  std::vector<std::optional<int64_t>> sizes;
+  for (const gpu::TilingSpace::DimensionInfo& dim :
+       tiling.nodes.back().tiled.tiling_space().dimensions()) {
+    if (dim.type == gpu::TilingSpace::DimensionSemantics::kSequential) {
+      sizes.push_back(dim.tile_size);
+    }
+  }
+  return sizes;
+}
+
+struct PeerOpTilingCase {
+  std::string name;
+  std::string hlo;
+  std::vector<std::vector<int64_t>> out_tiles;
+  std::vector<std::vector<int64_t>> expected_tile_sizes;
+  std::optional<int64_t> expected_loop_tile;
+};
+class PeerOpTilingTest : public PhasedKernelPlanTest,
+                         public testing::WithParamInterface<PeerOpTilingCase> {
+};
+
+TEST_P(PeerOpTilingTest, TilesPeerOpGraph) {
+  const PeerOpTilingCase& tc = GetParam();
+  ASSERT_OK_AND_ASSIGN(const HloFusionInstruction* fusion,
+                       ParseFusionBody(tc.hlo));
+  ASSERT_OK_AND_ASSIGN(PeerOpGraph graph, BuildPeerOpGraph(*fusion));
+  ASSERT_OK_AND_ASSIGN(PeerOpTiling tiling,
+                       TilePeerOpGraph(graph, tc.out_tiles,
+                                       kTestMaxTileElements, &mlir_context_));
+  ASSERT_EQ(tiling.nodes.size(), tc.expected_tile_sizes.size());
+  for (size_t i = 0; i < tiling.nodes.size(); ++i) {
+    EXPECT_THAT(tiling.nodes[i].tile_sizes,
+                ElementsAreArray(tc.expected_tile_sizes[i]));
+  }
+  if (tc.expected_loop_tile.has_value()) {
+    EXPECT_THAT(SequentialTileSizes(tiling),
+                ElementsAre(Optional(*tc.expected_loop_tile)));
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    PeerOpTilingTests, PeerOpTilingTest,
+    testing::ValuesIn<PeerOpTilingCase>({
+        {.name = "RoundsOutputTileSizesUpToPowerOfTwo",
+         .hlo = PeerHlo(kSingleExchangeBodyHlo, 2, "f32[2,8]"),
+         .out_tiles = {{1, 3}},
+         .expected_tile_sizes = {{1, 4}, {1, 4}}},
+        {.name = "ZeroSizedReduceDim",
+         .hlo = PeerHlo(R"(
+           add {
+             a = f32[] parameter(0)
+             b = f32[] parameter(1)
+             ROOT s = f32[] add(a, b)
+           }
+           ENTRY f {
+             p0 = f32[2,4] parameter(0)
+             p1 = f32[2,0] parameter(1)
+             x = f32[2,4] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             z = f32[] constant(0)
+             r = f32[2] reduce(p1, z), dimensions={1}, to_apply=add
+             b = f32[2,4] broadcast(r), dimensions={0}
+             ROOT out = f32[2,4] add(x, b)
+           })",
+                        2),
+         .out_tiles = {{1, 4}},
+         .expected_tile_sizes = {{1, 4}, {1, 4}}},
+        {.name = "TupleRootWithIndependentOutput",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[2,8] parameter(0)
+             p1 = f32[2,8] parameter(1)
+             x = f32[2,8] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             neg_x = f32[2,8] negate(x)
+             neg_p1 = f32[2,8] negate(p1)
+             ROOT t = (f32[2,8], f32[2,8]) tuple(neg_x, neg_p1)
+           })",
+                        2),
+         .out_tiles = {{1, 4}, {2, 8}},
+         .expected_tile_sizes = {{1, 4}, {1, 4}, {2, 8}}},
+        {.name = "PreservesAndRoundsNonReduceSequentialTileSize",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[2,6] parameter(0)
+             x = f32[2,6] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             p1 = f32[6,4] parameter(1)
+             ROOT out = f32[2,4] dot(x, p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+           })",
+                        2),
+         .out_tiles = {{1, 4}},
+         .expected_tile_sizes = {{1, 8}, {1, 4}},
+         .expected_loop_tile = 8},
+        {.name = "AllowsCombinedSubgraphTileAboveMaxElements",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[2,512,16] parameter(0)
+             x = f32[2,512,16] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             p1 = f32[2,16,1024] parameter(1)
+             ROOT out = f32[2,512,1024] dot(x, p1), lhs_batch_dims={0},
+               lhs_contracting_dims={2}, rhs_batch_dims={0}, rhs_contracting_dims={1}
+           })",
+                        2),
+         .out_tiles = {{1, 512, 1024}},
+         .expected_tile_sizes = {{1, 512, 16}, {1, 512, 1024}},
+         .expected_loop_tile = 16},
+    }),
+    [](const auto& info) { return info.param.name; });
+
+struct ReduceTilingCase {
+  std::string name;
+  std::string hlo;
+  std::vector<int64_t> out_tile;
+  std::vector<int64_t> expected_send_tile;
+  std::vector<std::optional<int64_t>> expected_seq_tiles;
+};
+class ReducePeerOpTilingTest
+    : public PhasedKernelPlanTest,
+      public testing::WithParamInterface<ReduceTilingCase> {};
+
+TEST_P(ReducePeerOpTilingTest, PicksUnitTileOnlyWhenReducingGpuDim) {
+  const ReduceTilingCase& tc = GetParam();
+  ASSERT_OK_AND_ASSIGN(const HloFusionInstruction* fusion,
+                       ParseFusionBody(tc.hlo));
+  ASSERT_OK_AND_ASSIGN(PeerOpGraph graph, BuildPeerOpGraph(*fusion));
+  ASSERT_OK_AND_ASSIGN(PeerOpTiling tiling,
+                       TilePeerOpGraph(graph, {tc.out_tile},
+                                       kTestMaxTileElements, &mlir_context_));
+  EXPECT_THAT(tiling.nodes[0].tile_sizes,
+              ElementsAreArray(tc.expected_send_tile));
+  EXPECT_THAT(SequentialTileSizes(tiling),
+              ElementsAreArray(tc.expected_seq_tiles));
+}
+
+INSTANTIATE_TEST_SUITE_P(ReducePeerOpTilingTests, ReducePeerOpTilingTest,
+                         testing::ValuesIn<ReduceTilingCase>({
+                             {.name = "GpuDim",
+                              .hlo = PeerHlo(R"(
+           add {
+             a = f32[] parameter(0)
+             b = f32[] parameter(1)
+             ROOT s = f32[] add(a, b)
+           }
+           ENTRY f {
+             p0 = f32[256] parameter(0)
+             r = f32[4,64] reshape(p0)
+             ld = f32[4,64] custom-call(r), custom_call_target="%1$s", backend_config=%2$s
+             z = f32[] constant(0)
+             ROOT out = f32[64] reduce(ld, z), dimensions={0}, to_apply=add
+           })",
+                                             4),
+                              .out_tile = {16},
+                              .expected_send_tile = {1, 16},
+                              .expected_seq_tiles = {1}},
+                             {.name = "NonGpuDim",
+                              .hlo = PeerHlo(R"(
+           add {
+             a = f32[] parameter(0)
+             b = f32[] parameter(1)
+             ROOT s = f32[] add(a, b)
+           }
+           ENTRY f {
+             p0 = f32[128] parameter(0)
+             r = f32[2,64] reshape(p0)
+             x = f32[2,64] custom-call(r), custom_call_target="%1$s", backend_config=%2$s
+             z = f32[] constant(0)
+             ROOT out = f32[2] reduce(x, z), dimensions={1}, to_apply=add
+           })",
+                                             2),
+                              .out_tile = {1},
+                              .expected_send_tile = {1, 64},
+                              .expected_seq_tiles = {64}},
+                             {.name = "TransposedGpuDim",
+                              .hlo = PeerHlo(R"(
+           add {
+             a = f32[] parameter(0)
+             b = f32[] parameter(1)
+             ROOT s = f32[] add(a, b)
+           }
+           ENTRY f {
+             p0 = f32[256] parameter(0)
+             r = f32[4,64] reshape(p0)
+             x = f32[4,64] custom-call(r), custom_call_target="%1$s", backend_config=%2$s
+             t = f32[64,4] transpose(x), dimensions={1,0}
+             z = f32[] constant(0)
+             ROOT out = f32[64] reduce(t, z), dimensions={1}, to_apply=add
+           })",
+                                             4),
+                              .out_tile = {16},
+                              .expected_send_tile = {1, 16},
+                              .expected_seq_tiles = {1}},
+                             {.name = "GpuAndNonGpuDims",
+                              .hlo = PeerHlo(R"(
+           add {
+             a = f32[] parameter(0)
+             b = f32[] parameter(1)
+             ROOT s = f32[] add(a, b)
+           }
+           ENTRY f {
+             p0 = f32[4,8,16] parameter(0)
+             x = f32[4,8,16] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             z = f32[] constant(0)
+             ROOT out = f32[16] reduce(x, z), dimensions={0,1}, to_apply=add
+           })",
+                                             4),
+                              .out_tile = {8},
+                              .expected_send_tile = {1, 8, 8},
+                              .expected_seq_tiles = {1, 8}},
+                             {.name = "VariadicGpuDim",
+                              .hlo = PeerHlo(R"(
+           add2 {
+             a0 = f32[] parameter(0)
+             a1 = f32[] parameter(1)
+             b0 = f32[] parameter(2)
+             b1 = f32[] parameter(3)
+             sum0 = f32[] add(a0, b0)
+             sum1 = f32[] add(a1, b1)
+             ROOT t = (f32[], f32[]) tuple(sum0, sum1)
+           }
+           ENTRY f {
+             p0 = f32[256] parameter(0)
+             r = f32[4,64] reshape(p0)
+             ld = f32[4,64] custom-call(r), custom_call_target="%1$s", backend_config=%2$s
+             z = f32[] constant(0)
+             red = (f32[64], f32[64]) reduce(r, ld, z, z), dimensions={0}, to_apply=add2
+             ROOT out = f32[64] get-tuple-element(red), index=0
+           })",
+                                             4),
+                              .out_tile = {16},
+                              .expected_send_tile = {1, 16},
+                              .expected_seq_tiles = {1}},
+                         }),
+                         [](const auto& info) { return info.param.name; });
+
+struct PeerAlignmentCase {
+  std::string name;
+  std::string hlo;
+  std::vector<std::vector<int64_t>> out_tiles;
+  std::optional<int64_t> expected_peer_dim;
+  std::vector<EdgePeerNeed> expected_needs;
+  std::vector<int64_t> expected_dim_tile_counts;
+  int64_t expected_num_tiles;
+  std::optional<int64_t> expected_edge0_loads = std::nullopt;
+};
+class PeerOpTilingAlignmentTest
+    : public PhasedKernelPlanTest,
+      public testing::WithParamInterface<PeerAlignmentCase> {};
+
+TEST_P(PeerOpTilingAlignmentTest, ClassifiesPeerDimAndEdgeNeed) {
+  const PeerAlignmentCase& tc = GetParam();
+  ASSERT_OK_AND_ASSIGN(const HloFusionInstruction* fusion,
+                       ParseFusionBody(tc.hlo));
+  ASSERT_OK_AND_ASSIGN(PeerOpGraph graph, BuildPeerOpGraph(*fusion));
+  ASSERT_OK_AND_ASSIGN(PeerOpTiling tiling,
+                       TilePeerOpGraph(graph, tc.out_tiles,
+                                       kTestMaxTileElements, &mlir_context_));
+  EXPECT_EQ(tiling.nodes[0].peer_dim,
+            graph.world_size > 1 ? std::optional<int64_t>(0) : std::nullopt);
+  EXPECT_EQ(tiling.nodes.back().peer_dim, tc.expected_peer_dim);
+  EXPECT_THAT(tiling.nodes.back().dim_tile_counts,
+              ElementsAreArray(tc.expected_dim_tile_counts));
+  EXPECT_EQ(tiling.nodes.back().num_tiles, tc.expected_num_tiles);
+  EXPECT_THAT(tiling.edge_needs, ElementsAreArray(tc.expected_needs));
+  if (tc.expected_edge0_loads.has_value()) {
+    EXPECT_EQ(tiling.edge_tiled_loads[0].size(), *tc.expected_edge0_loads);
+  }
+}
+
+constexpr absl::string_view kWorldSizeOneHlo = R"(
+  ENTRY f {
+    p0 = f32[64] parameter(0)
+    b = f32[1,64] broadcast(p0), dimensions={1}
+    ld = f32[1,64] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+    ROOT out = f32[64] bitcast(ld)
+  })";
+
+constexpr absl::string_view kReduceScatterHlo = R"(
+  add {
+    a = f32[] parameter(0)
+    b = f32[] parameter(1)
+    ROOT s = f32[] add(a, b)
+  }
+  ENTRY f {
+    p0 = f32[256] parameter(0)
+    r = f32[4,64] reshape(p0)
+    ld = f32[4,64] custom-call(r), custom_call_target="%1$s", backend_config=%2$s
+    z = f32[] constant(0)
+    ROOT out = f32[64] reduce(ld, z), dimensions={0}, to_apply=add
+  })";
+
+INSTANTIATE_TEST_SUITE_P(
+    PeerOpTilingAlignmentTests, PeerOpTilingAlignmentTest,
+    testing::ValuesIn<PeerAlignmentCase>({
+        {.name = "AllGatherDim0",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[64,32] parameter(0)
+             b = f32[4,64,32] broadcast(p0), dimensions={1,2}
+             ld = f32[4,64,32] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+             ROOT out = f32[256,32] bitcast(ld)
+           })",
+                        4),
+         .out_tiles = {{16, 32}},
+         .expected_peer_dim = 0,
+         .expected_needs = {EdgePeerNeed::kOnePeer},
+         .expected_dim_tile_counts = {4, 1},
+         .expected_num_tiles = 16},
+        {.name = "AllGatherDim1",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[32,64] parameter(0)
+             b = f32[4,32,64] broadcast(p0), dimensions={1,2}
+             ld = f32[4,32,64] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+             tr = f32[32,4,64] transpose(ld), dimensions={1,0,2}
+             ROOT out = f32[32,256] reshape(tr)
+           })",
+                        4),
+         .out_tiles = {{32, 16}},
+         .expected_peer_dim = 1,
+         .expected_needs = {EdgePeerNeed::kOnePeer},
+         .expected_dim_tile_counts = {1, 4},
+         .expected_num_tiles = 16},
+        {.name = "ReduceScatterOverPeerDim",
+         .hlo = PeerHlo(kReduceScatterHlo, 4),
+         .out_tiles = {{16}},
+         .expected_peer_dim = std::nullopt,
+         .expected_needs = {EdgePeerNeed::kAllPeers},
+         .expected_dim_tile_counts = {4},
+         .expected_num_tiles = 4},
+        {.name = "ReversePeerDim",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[64] parameter(0)
+             b = f32[2,64] broadcast(p0), dimensions={1}
+             ld = f32[2,64] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+             rev = f32[2,64] reverse(ld), dimensions={0}
+             ROOT out = f32[128] reshape(rev)
+           })",
+                        2),
+         .out_tiles = {{16}},
+         .expected_peer_dim = std::nullopt,
+         .expected_needs = {EdgePeerNeed::kAllPeers},
+         .expected_dim_tile_counts = {8},
+         .expected_num_tiles = 8},
+        {.name = "InnerPeerReshape",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[64] parameter(0)
+             b = f32[2,64] broadcast(p0), dimensions={1}
+             ld = f32[2,64] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+             tr = f32[64,2] transpose(ld), dimensions={1,0}
+             ROOT out = f32[128] reshape(tr)
+           })",
+                        2),
+         .out_tiles = {{1}},
+         .expected_peer_dim = std::nullopt,
+         .expected_needs = {EdgePeerNeed::kAllPeers},
+         .expected_dim_tile_counts = {128},
+         .expected_num_tiles = 128},
+        {.name = "WorldSizeOne",
+         .hlo = PeerHlo(kWorldSizeOneHlo, 1),
+         .out_tiles = {{16}},
+         .expected_peer_dim = std::nullopt,
+         .expected_needs = {EdgePeerNeed::kAllPeers},
+         .expected_dim_tile_counts = {4},
+         .expected_num_tiles = 4},
+        {.name = "UnalignedPeerSlice",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[8] parameter(0)
+             p1 = f32[8] parameter(1)
+             b = f32[2,8] broadcast(p0), dimensions={1}
+             ld = f32[2,8] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+             r = f32[16] reshape(ld)
+             ROOT out = f32[24] concatenate(r, p1), dimensions={0}
+           })",
+                        2),
+         .out_tiles = {{8}},
+         .expected_peer_dim = std::nullopt,
+         .expected_needs = {EdgePeerNeed::kAllPeers},
+         .expected_dim_tile_counts = {3},
+         .expected_num_tiles = 3},
+        {.name = "TwoExchangesDifferentPeerDims",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[2,2,64] parameter(0)
+             p1 = f32[2,2,64] parameter(1)
+             x0 = f32[2,2,64] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             x1 = f32[2,2,64] custom-call(p1), custom_call_target="%1$s", backend_config=%2$s
+             tr = f32[2,2,64] transpose(x1), dimensions={1,0,2}
+             ROOT out = f32[2,2,64] add(x0, tr)
+           })",
+                        2),
+         .out_tiles = {{1, 1, 64}},
+         .expected_peer_dim = std::nullopt,
+         .expected_needs = {EdgePeerNeed::kAllPeers, EdgePeerNeed::kAllPeers},
+         .expected_dim_tile_counts = {2, 2, 1},
+         .expected_num_tiles = 4},
+        {.name = "OneEdgeTwoLoadsDifferentDims",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[2,2,64] parameter(0)
+             x0 = f32[2,2,64] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             tr = f32[2,2,64] transpose(x0), dimensions={1,0,2}
+             ROOT out = f32[2,2,64] add(x0, tr)
+           })",
+                        2),
+         .out_tiles = {{1, 1, 64}},
+         .expected_peer_dim = std::nullopt,
+         .expected_needs = {EdgePeerNeed::kAllPeers},
+         .expected_dim_tile_counts = {2, 2, 1},
+         .expected_num_tiles = 4,
+         .expected_edge0_loads = 2},
+        {.name = "TwoLoadsSamePeerDimOnOneEdge",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[2,2,64] parameter(0)
+             x0 = f32[2,2,64] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             sl0 = f32[2,1,64] slice(x0), slice={[0:2],[0:1],[0:64]}
+             sl1 = f32[2,1,64] slice(x0), slice={[0:2],[1:2],[0:64]}
+             ROOT out = f32[2,1,64] add(sl0, sl1)
+           })",
+                        2),
+         .out_tiles = {{1, 1, 64}},
+         .expected_peer_dim = 0,
+         .expected_needs = {EdgePeerNeed::kOnePeer},
+         .expected_dim_tile_counts = {1, 1, 1},
+         .expected_num_tiles = 2,
+         .expected_edge0_loads = 2},
+        {.name = "SendNodeReadsNonZeroPeerDim",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[2,2,64] parameter(0)
+             x0 = f32[2,2,64] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             tr = f32[2,2,64] transpose(x0), dimensions={1,0,2}
+             x1 = f32[2,2,64] custom-call(tr), custom_call_target="%1$s", backend_config=%2$s
+             ROOT out = f32[2,2,64] negate(x1)
+           })",
+                        2),
+         .out_tiles = {{1, 1, 64}},
+         .expected_peer_dim = 0,
+         .expected_needs = {EdgePeerNeed::kAllPeers, EdgePeerNeed::kOnePeer},
+         .expected_dim_tile_counts = {1, 2, 1},
+         .expected_num_tiles = 4},
+        {.name = "OneEdgeAlignedAndReversedLoads",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[2,64] parameter(0)
+             x = f32[2,64] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             rev = f32[2,64] reverse(x), dimensions={0}
+             ROOT out = f32[2,64] add(x, rev)
+           })",
+                        2),
+         .out_tiles = {{1, 64}},
+         .expected_peer_dim = std::nullopt,
+         .expected_needs = {EdgePeerNeed::kAllPeers},
+         .expected_dim_tile_counts = {2, 1},
+         .expected_num_tiles = 2},
+        {.name = "AlignedEdgeAndUnalignedEdge",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[2,64] parameter(0)
+             p1 = f32[2,64] parameter(1)
+             x0 = f32[2,64] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             x1 = f32[2,64] custom-call(p1), custom_call_target="%1$s", backend_config=%2$s
+             rev = f32[2,64] reverse(x1), dimensions={0}
+             ROOT out = f32[2,64] add(x0, rev)
+           })",
+                        2),
+         .out_tiles = {{1, 64}},
+         .expected_peer_dim = std::nullopt,
+         .expected_needs = {EdgePeerNeed::kAllPeers, EdgePeerNeed::kAllPeers},
+         .expected_dim_tile_counts = {2, 1},
+         .expected_num_tiles = 2},
+        {.name = "IndependentOutputHasNoPeerDim",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[2,64] parameter(0)
+             p1 = f32[2,64] parameter(1)
+             x = f32[2,64] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             n0 = f32[2,64] negate(x)
+             n1 = f32[2,64] negate(p1)
+             ROOT t = (f32[2,64], f32[2,64]) tuple(n0, n1)
+           })",
+                        2),
+         .out_tiles = {{1, 64}, {1, 64}},
+         .expected_peer_dim = std::nullopt,
+         .expected_needs = {EdgePeerNeed::kOnePeer},
+         .expected_dim_tile_counts = {2, 1},
+         .expected_num_tiles = 2},
+    }),
+    [](const auto& info) { return info.param.name; });
+struct InvalidTilingCase {
+  std::string name;
+  std::string hlo;
+  std::vector<std::vector<int64_t>> out_tiles;
+  std::string err;
+};
+class InvalidPeerOpTilingTest
+    : public PhasedKernelPlanTest,
+      public testing::WithParamInterface<InvalidTilingCase> {};
+
+TEST_P(InvalidPeerOpTilingTest, RejectsInvalidTiling) {
+  const InvalidTilingCase& tc = GetParam();
+  ASSERT_OK_AND_ASSIGN(const HloFusionInstruction* fusion,
+                       ParseFusionBody(tc.hlo));
+  ASSERT_OK_AND_ASSIGN(PeerOpGraph graph, BuildPeerOpGraph(*fusion));
+  absl::StatusOr<PeerOpTiling> tiling = TilePeerOpGraph(
+      graph, tc.out_tiles, kTestMaxTileElements, &mlir_context_);
+  EXPECT_THAT(tiling,
+              StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr(tc.err)));
+  if (tc.name == "TileExceedsMaxElements" && !tiling.ok()) {
+    EXPECT_THAT(tiling.status().GetSourceLocations(),
+                AllOf(Not(IsEmpty()),
+                      Each(Property(&absl::SourceLocation::file_name,
+                                    EndsWith("phased_kernel_plan.cc")))));
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    InvalidPeerOpTilingTests, InvalidPeerOpTilingTest,
+    testing::ValuesIn<InvalidTilingCase>({
+        {.name = "OutputTileCountMismatch",
+         .hlo = PeerHlo(kSingleExchangeBodyHlo, 2, "f32[2,8]"),
+         .out_tiles = {},
+         .err = "Expected one output tile per root."},
+        {.name = "OutputTileRankMismatch",
+         .hlo = PeerHlo(kSingleExchangeBodyHlo, 2, "f32[2,8]"),
+         .out_tiles = {{8}},
+         .err = "tile rank does not match array shape"},
+        {.name = "TileExceedsMaxElements",
+         .hlo = PeerHlo(kSingleExchangeBodyHlo, 2, "f32[2,2048,1024]"),
+         .out_tiles = {{1, 2048, 1024}},
+         .err = "1048576-element limit"},
+        {.name = "ZeroSizedDimension",
+         .hlo = PeerHlo(kSingleExchangeBodyHlo, 2, "f32[2,0]"),
+         .out_tiles = {{1, 1}},
+         .err = "shape dims must be > 0"},
+        {.name = "TileSpansMultiplePeers",
+         .hlo = PeerHlo(kSingleExchangeBodyHlo, 2, "f32[2,8]"),
+         .out_tiles = {{2, 8}},
+         .err = "Tile spans multiple peers"},
+        {.name = "TileSpansMultiplePeersOnSendNode",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[2,8] parameter(0)
+             x = f32[2,8] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             ROOT out = f32[2,8] negate(x)
+           })",
+                        2),
+         .out_tiles = {{2, 8}},
+         .err = "Tile spans multiple peers"},
+        {.name = "ConflictingTilesAcrossReaders",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[2,64] parameter(0)
+             x = f32[2,64] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             n0 = f32[2,64] negate(x)
+             n1 = f32[2,64] exponential(x)
+             ROOT t = (f32[2,64], f32[2,64]) tuple(n0, n1)
+           })",
+                        2),
+         .out_tiles = {{1, 16}, {1, 32}},
+         .err = "Conflicting tiles for"},
+        {.name = "ConflictingTilesWithinReader",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[2,8] parameter(0)
+             x = f32[2,8] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             tx = f32[8,2] transpose(x), dimensions={1,0}
+             ROOT out = f32[2,2] dot(x, tx), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+           })",
+                        2),
+         .out_tiles = {{1, 2}},
+         .err = "Conflicting tiles for"},
+        {.name = "UndefinedReduceIndexingMap",
+         .hlo = PeerHlo(R"(
+           add {
+             a = f32[] parameter(0)
+             b = f32[] parameter(1)
+             ROOT s = f32[] add(a, b)
+           }
+           ENTRY f {
+             p0 = f32[256] parameter(0)
+             r = f32[4,64] reshape(p0)
+             x = f32[4,64] custom-call(r), custom_call_target="%1$s", backend_config=%2$s
+             c = f32[4,64] custom-call(x), custom_call_target="opaque"
+             z = f32[] constant(0)
+             ROOT out = f32[64] reduce(c, z), dimensions={0}, to_apply=add
+           })",
+                        4),
+         .out_tiles = {{16}},
+         .err = "Undefined indexing map"},
     }),
     [](const auto& info) { return info.param.name; });
 

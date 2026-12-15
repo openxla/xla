@@ -36,6 +36,7 @@ limitations under the License.
 #include "mlir/IR/BuiltinAttributeInterfaces.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/DialectRegistry.h"
 #include "mlir/IR/Location.h"
@@ -979,6 +980,53 @@ TEST_F(TpuOpsVerificationTest, UnpackSubelementsInvalidIndex) {
           _, HasSubstr("Index must be between 0 and the packing factor (2)")));
 }
 
+TEST_F(TpuOpsVerificationTest, UnpackSubelementsContiguousPairing) {
+  Float8E4M3FNType f8_ty = Float8E4M3FNType::get(builder().getContext());
+  VectorType v64i4_ty = VectorType::get({64}, builder().getI4Type());
+  VectorType v32f8_ty = VectorType::get({32}, f8_ty);
+  VectorType v16i16_ty = VectorType::get({16}, builder().getI16Type());
+  VectorType v16bf16_ty = VectorType::get({16}, builder().getBF16Type());
+  VectorType v8i32_ty = VectorType::get({8}, i32());
+  Value src_i4 = Create<arith::ConstantOp>(
+      v64i4_ty,
+      DenseElementsAttr::get(
+          v64i4_ty, builder().getIntegerAttr(builder().getI4Type(), 0)));
+  Value src_i8 = ConstantI8Vector({32}, {0});
+  Value src_f8 = Create<arith::ConstantOp>(
+      v32f8_ty,
+      DenseElementsAttr::get(v32f8_ty, builder().getFloatAttr(f8_ty, 0.0)));
+
+  auto verify_contiguous = [&](Value src, VectorType result_ty,
+                               PackFormat format, bool integer_extended) {
+    return VerifyOp(
+        Create<UnpackSubelementsOp>(result_ty, src, 0, format, integer_extended,
+                                    false, SubelementPairing::kContiguous));
+  };
+
+  EXPECT_THAT(
+      verify_contiguous(src_i8, v16i16_ty, PackFormat::kInterleaved, true),
+      absl_testing::IsOk());
+  EXPECT_THAT(
+      verify_contiguous(src_f8, v16bf16_ty, PackFormat::kInterleaved, true),
+      absl_testing::IsOk());
+  EXPECT_THAT(
+      verify_contiguous(src_i8, v16i16_ty, PackFormat::kCompressed, true),
+      StatusIs(_,
+               HasSubstr("contiguous subelement_pairing is only supported")));
+  EXPECT_THAT(
+      verify_contiguous(src_i8, v8i32_ty, PackFormat::kInterleaved, true),
+      StatusIs(_,
+               HasSubstr("contiguous subelement_pairing is only supported")));
+  EXPECT_THAT(
+      verify_contiguous(src_i4, v16i16_ty, PackFormat::kInterleaved, true),
+      StatusIs(_,
+               HasSubstr("contiguous subelement_pairing is only supported")));
+  EXPECT_THAT(
+      verify_contiguous(src_i8, v16i16_ty, PackFormat::kInterleaved, false),
+      StatusIs(_,
+               HasSubstr("contiguous subelement_pairing is only supported")));
+}
+
 TEST_F(TpuOpsVerificationTest, VectorLoadIdxVerificationWorks) {
   Value memref = AllocaI32({8}, MemorySpace::kVmem);
   Value indices = ConstantI32Vector(/*shape=*/{8},
@@ -1190,6 +1238,161 @@ TEST_F(TpuOpsVerificationTest, VectorStoreIdxInvalidMaskShape) {
           _,
           HasSubstr(
               "Expected mask shape to match result shape: (8). Got: (4, 2).")));
+}
+
+TEST_F(TpuOpsVerificationTest, VectorLoadStoreIdxAddVerificationWorks) {
+  Value memref = AllocaI32({8}, MemorySpace::kVmem);
+  Value value_to_add = ConstantI32Vector(/*shape=*/{8}, /*values=*/{1});
+  Value indices = ConstantI32Vector(/*shape=*/{8},
+                                    /*values=*/{0, 1, 2, 3, 4, 5, 6, 7});
+  auto op = Create<VectorLoadStoreIdxAddOp>(
+      /*result=*/VectorType::get({8}, i32()),
+      /*valueToAdd=*/value_to_add,
+      /*base=*/memref,
+      /*indices=*/ValueRange{indices},
+      /*mask=*/nullptr);
+
+  ASSERT_OK(VerifyOp(op));
+}
+
+TEST_F(TpuOpsVerificationTest, VectorLoadStoreIdxAddValidMask) {
+  Value memref = AllocaI32({8}, MemorySpace::kVmem);
+  Value value_to_add = ConstantI32Vector(/*shape=*/{8}, /*values=*/{1});
+  Value indices = ConstantI32Vector(/*shape=*/{8}, /*values=*/{0});
+  Value mask = ConstantI1Vector(/*shape=*/{8}, /*values=*/{true});
+  auto op = Create<VectorLoadStoreIdxAddOp>(
+      /*result=*/VectorType::get({8}, i32()),
+      /*valueToAdd=*/value_to_add,
+      /*base=*/memref,
+      /*indices=*/ValueRange{indices},
+      /*mask=*/mask);
+
+  ASSERT_OK(VerifyOp(op));
+}
+
+TEST_F(TpuOpsVerificationTest, VectorLoadStoreIdxAddF32VerificationWorks) {
+  Value memref =
+      Create<memref::AllocaOp>(
+          GetMemRefType({8}, builder().getF32Type(), MemorySpace::kVmem))
+          .getMemref();
+  Value value_to_add = ConstantF32Vector(/*shape=*/{8}, /*values=*/{1.0f});
+  Value indices = ConstantI32Vector(/*shape=*/{8}, /*values=*/{0});
+  Value mask = ConstantI1Vector(/*shape=*/{8}, /*values=*/{true});
+  auto op = Create<VectorLoadStoreIdxAddOp>(
+      /*result=*/VectorType::get({8}, builder().getF32Type()),
+      /*valueToAdd=*/value_to_add,
+      /*base=*/memref,
+      /*indices=*/ValueRange{indices},
+      /*mask=*/mask);
+
+  ASSERT_OK(VerifyOp(op));
+}
+
+TEST_F(TpuOpsVerificationTest, VectorLoadStoreIdxAddMismatchedResultType) {
+  Value memref = AllocaI32({8}, MemorySpace::kVmem);
+  Value value_to_add = ConstantI32Vector(/*shape=*/{8}, /*values=*/{1});
+  Value indices = ConstantI32Vector(/*shape=*/{8}, /*values=*/{0});
+  auto op = Create<VectorLoadStoreIdxAddOp>(
+      /*result=*/VectorType::get({16}, i32()),
+      /*valueToAdd=*/value_to_add,
+      /*base=*/memref,
+      /*indices=*/ValueRange{indices},
+      /*mask=*/nullptr);
+
+  ASSERT_THAT(
+      VerifyOp(op),
+      StatusIs(
+          _, HasSubstr(
+                 "failed to verify that all of {valueToAdd, result} have same "
+                 "type")));
+}
+
+TEST_F(TpuOpsVerificationTest, VectorLoadStoreIdxAddInvalidMemorySpace) {
+  Value memref = AllocaI32({8}, MemorySpace::kHbm);
+  Value value_to_add = ConstantI32Vector(/*shape=*/{8}, /*values=*/{1});
+  Value indices = ConstantI32Vector(/*shape=*/{8}, /*values=*/{0});
+  auto op = Create<VectorLoadStoreIdxAddOp>(
+      /*result=*/VectorType::get({8}, i32()),
+      /*valueToAdd=*/value_to_add,
+      /*base=*/memref,
+      /*indices=*/ValueRange{indices},
+      /*mask=*/nullptr);
+
+  ASSERT_THAT(VerifyOp(op),
+              StatusIs(_, HasSubstr("Expected base memref to be in VMEM.")));
+}
+
+TEST_F(TpuOpsVerificationTest, VectorLoadStoreIdxAddInvalidElementType) {
+  Value memref =
+      Create<memref::AllocaOp>(
+          GetMemRefType({8}, builder().getF32Type(), MemorySpace::kVmem))
+          .getMemref();
+  Value value_to_add = ConstantI32Vector(/*shape=*/{8}, /*values=*/{1});
+  Value indices = ConstantI32Vector(/*shape=*/{8}, /*values=*/{0});
+  auto op = Create<VectorLoadStoreIdxAddOp>(
+      /*result=*/VectorType::get({8}, i32()),
+      /*valueToAdd=*/value_to_add,
+      /*base=*/memref,
+      /*indices=*/ValueRange{indices},
+      /*mask=*/nullptr);
+
+  ASSERT_THAT(
+      VerifyOp(op),
+      StatusIs(_,
+               HasSubstr("Expected base and result element type to match.")));
+}
+
+TEST_F(TpuOpsVerificationTest, VectorLoadStoreIdxAddInvalidIndicesDimension) {
+  Value memref = AllocaI32({8}, MemorySpace::kVmem);
+  Value value_to_add = ConstantI32Vector(/*shape=*/{8}, /*values=*/{1});
+  Value indices = ConstantI32Vector(/*shape=*/{8}, /*values=*/{0});
+  auto op = Create<VectorLoadStoreIdxAddOp>(
+      /*result=*/VectorType::get({8}, i32()),
+      /*valueToAdd=*/value_to_add,
+      /*base=*/memref,
+      /*indices=*/ValueRange{indices, indices},
+      /*mask=*/nullptr);
+
+  ASSERT_THAT(
+      VerifyOp(op),
+      StatusIs(_, HasSubstr("Expected one index vector for each dimension of "
+                            "the base memref with dimension: 1. Got: 2.")));
+}
+
+TEST_F(TpuOpsVerificationTest, VectorLoadStoreIdxAddInvalidIndicesShape) {
+  Value memref = AllocaI32({8}, MemorySpace::kVmem);
+  Value value_to_add = ConstantI32Vector(/*shape=*/{8}, /*values=*/{1});
+  Value indices = ConstantI32Vector(/*shape=*/{4, 2}, /*values=*/{0});
+  auto op = Create<VectorLoadStoreIdxAddOp>(
+      /*result=*/VectorType::get({8}, i32()),
+      /*valueToAdd=*/value_to_add,
+      /*base=*/memref,
+      /*indices=*/ValueRange{indices},
+      /*mask=*/nullptr);
+
+  ASSERT_THAT(
+      VerifyOp(op),
+      StatusIs(_, HasSubstr("Expected 8 elements in indices. Got 4, 2 in "
+                            "index #0.")));
+}
+
+TEST_F(TpuOpsVerificationTest, VectorLoadStoreIdxAddBroadcastMaskRejected) {
+  Value memref = AllocaI32({8}, MemorySpace::kVmem);
+  Value value_to_add = ConstantI32Vector(/*shape=*/{8}, /*values=*/{1});
+  Value indices = ConstantI32Vector(/*shape=*/{8}, /*values=*/{0});
+  Value mask = ConstantI1Vector(/*shape=*/{1}, /*values=*/{true});
+  auto op = Create<VectorLoadStoreIdxAddOp>(
+      /*result=*/VectorType::get({8}, i32()),
+      /*valueToAdd=*/value_to_add,
+      /*base=*/memref,
+      /*indices=*/ValueRange{indices},
+      /*mask=*/mask);
+
+  ASSERT_THAT(
+      VerifyOp(op),
+      StatusIs(
+          _, HasSubstr(
+                 "Expected mask shape to match result shape: (8). Got: (1).")));
 }
 
 TEST_F(TpuOpsVectorSubcoreVerificationTest, ScanVerificationWorksI32) {

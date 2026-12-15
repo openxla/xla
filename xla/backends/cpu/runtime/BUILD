@@ -698,6 +698,7 @@ cc_library(
     deps = [
         ":buffer_allocations",
         ":thunk",
+        ":work_queue",
         "//xla:shape_util",
         "//xla:util",
         "//xla/pjrt:transpose",
@@ -1225,6 +1226,7 @@ cc_library(
         ":function_library",
         ":sort_lib",
         ":thunk",
+        ":work_queue",
         "//xla:shape_util",
         "//xla:util",
         "//xla:xla_data_proto_cc",
@@ -1238,7 +1240,6 @@ cc_library(
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base",
         "@com_google_absl//absl/base:core_headers",
-        "@com_google_absl//absl/base:dynamic_annotations",
         "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/functional:any_invocable",
         "@com_google_absl//absl/memory",
@@ -1385,7 +1386,6 @@ cc_library(
     deps = [
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base",
-        "@com_google_absl//absl/base:dynamic_annotations",
     ],
 )
 

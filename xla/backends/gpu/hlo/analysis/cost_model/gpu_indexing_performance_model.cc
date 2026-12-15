@@ -59,8 +59,8 @@ limitations under the License.
 #include "xla/codegen/tiling/tile.h"
 #include "xla/codegen/tiling/tiled_hlo.h"
 #include "xla/codegen/tiling/tiling_space.h"
+#include "xla/codegen/tiling/tiling_util.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
-#include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/codegen/xtile/tiling_from_block_parameters.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -1333,12 +1333,18 @@ bool SatisfiesConstraints(
                         });
 }
 
-// Returns the largest power-of-two tile size <= `max_tile_size` that satisfies
+// Returns the largest power-of-two tile size in
+// [`min_power_of_two_tile_size`, `max_power_of_two_tile_size`] that satisfies
 // all `dim_constraints`, or std::nullopt if none does.
 std::optional<int64_t> FindLargestSatisfyingTileSize(
-    int64_t max_tile_size,
+    int64_t max_power_of_two_tile_size, int64_t min_power_of_two_tile_size,
     absl::Span<const ConstraintExpression> dim_constraints) {
-  for (int64_t ts = max_tile_size; ts >= 1; ts /= 2) {
+  CHECK(
+      absl::has_single_bit(static_cast<uint64_t>(max_power_of_two_tile_size)));
+  CHECK(
+      absl::has_single_bit(static_cast<uint64_t>(min_power_of_two_tile_size)));
+  for (int64_t ts = max_power_of_two_tile_size;
+       ts >= min_power_of_two_tile_size; ts /= 2) {
     if (SatisfiesConstraints(ts, dim_constraints)) {
       return ts;
     }
@@ -1372,8 +1378,12 @@ std::vector<int64_t> SelectReductionTileSizes(
     }
   }
 
-  std::optional<int64_t> largest_size =
-      FindLargestSatisfyingTileSize(padded_full_size, dim_constraints);
+  // TODO(b/592467685): Determine a reasonable minimum reduction tile size
+  // (e.g., 4 vs 16).
+  constexpr int64_t kMinReductionTileSize = 4;
+  std::optional<int64_t> largest_size = FindLargestSatisfyingTileSize(
+      padded_full_size, std::min(padded_full_size, kMinReductionTileSize),
+      dim_constraints);
   if (!largest_size.has_value()) {
     return {};
   }
@@ -1433,7 +1443,7 @@ absl::StatusOr<std::vector<int64_t>> SelectDimensionTileSizes(
                           GetPowerOf2TileSizesInRange(dim.dimension_size));
   }
   // Triton emitter requires powers of two sizes.
-  llvm::SmallVector<int64_t> padded = xla::xtile::GetPaddedTileSizes(sizes);
+  llvm::SmallVector<int64_t> padded = GetPaddedTileSizes(sizes);
   return std::vector<int64_t>(padded.begin(), padded.end());
 }
 
@@ -1843,8 +1853,8 @@ GpuPerformanceModelWithIndexingAnalysis::EstimateRunTimeForTiledFusion(
       GetTilingSpaceConcreteSizes(*tiling_space, block_level_parameters,
                                   enable_same_shape_multi_output_fusion_));
   // Assign padded tile size as that what is a Triton emitter requirement.
-  ABSL_RETURN_IF_ERROR(tiling_space->AssignTileSizes(
-      xla::xtile::GetPaddedTileSizes(tile_sizes)));
+  ABSL_RETURN_IF_ERROR(
+      tiling_space->AssignTileSizes(GetPaddedTileSizes(tile_sizes)));
 
   ABSL_ASSIGN_OR_RETURN(
       TiledHloComputation tiled_hlo_computation,

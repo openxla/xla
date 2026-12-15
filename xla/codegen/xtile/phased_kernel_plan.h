@@ -21,8 +21,12 @@ limitations under the License.
 #include <optional>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/status/statusor.h"
+#include "absl/types/span.h"
 #include "llvm/ADT/SmallVector.h"
+#include "mlir/IR/MLIRContext.h"
+#include "xla/codegen/tiling/tiled_hlo.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -34,8 +38,9 @@ namespace xla::xtile {
 // number of @all_to_all results. If a value feeds two writes (e.g. two
 // @all_to_all ops), each write gets its own node and the shared part is
 // computed by both.
-//  - stage: which phase the node runs in, counted from 0. A node that reads
-//    an @all_to_all runs one phase after that op's send node.
+//  - stage: which stage the node runs in, counted from 0. A node that reads
+//    an @all_to_all runs one stage after that op's send node. Stages are
+//    separated by barriers.
 //  - root: what the node writes. Either an @all_to_all (the node computes the
 //    op's operand and sends it to the peers), or fusion output
 //    `output_index`.
@@ -111,6 +116,66 @@ struct PeerOpGraph {
 // Builds the PeerOpGraph for `fusion`.
 absl::StatusOr<PeerOpGraph> BuildPeerOpGraph(
     const HloFusionInstruction& fusion);
+
+// What a block that reads an edge has to wait for.
+//  - kOnePeer: the block reads data from one GPU only. Example: in an
+//    all-gather, the blocks copying GPU 1's rows wait only for GPU 1.
+//  - kAllPeers: the block reads data from every GPU. Example: in a
+//    reduce-scatter on 4 GPUs, a block adds rows from all 4, so it waits
+//    for all of them.
+//  - kNone: not decided yet.
+enum class EdgePeerNeed { kNone, kOnePeer, kAllPeers };
+
+// Tile sizes and tile counts for one node.
+// Example: out = f32[256,128] on 2 GPUs with 16x16 tiles, where rows 0-127
+// come from GPU 0 and rows 128-255 from GPU 1:
+//   tile_sizes = {16, 16}, peer_dim = 0, dim_tile_counts = {8, 8},
+//   num_tiles = 2 * 8 * 8 = 128.
+//  - tile_sizes: output tile size per dim, rounded up to a power of two.
+//  - peer_dim: the output dim cut into one slice per GPU; the blocks for GPU
+//    g handle slice g. Unset if the node is not cut by GPU. When there is more
+//    than one GPU, a send node always has 0, because dim 0 of an @all_to_all is
+//    the destination GPU.
+//  - dim_tile_counts: tiles per dim inside one GPU's slice.
+//  - num_tiles: tiles over all slices.
+//  - tiled: the tiled computation, kept for code generation.
+struct TiledPeerOpNode {
+  std::vector<int64_t> tile_sizes;
+  int64_t num_tiles = 0;
+  std::optional<int64_t> peer_dim;
+  std::vector<int64_t> dim_tile_counts;
+  gpu::TiledHloComputation tiled;
+};
+
+// Tiling of every node in a PeerOpGraph, plus what each edge's reader waits
+// for.
+struct PeerOpTiling {
+  std::vector<TiledPeerOpNode> nodes;
+  std::vector<EdgePeerNeed> edge_needs;
+  // For each edge: where the reader loads that @all_to_all result inside
+  // its tiled computation (nodes[edge.to].tiled).
+  std::vector<llvm::SmallVector<const gpu::TiledHloInstruction*, 1>>
+      edge_tiled_loads;
+};
+
+// Picks tile sizes for every node and decides what each reader waits for. A
+// node is one write of the fusion: an @all_to_all send or one fusion output
+// (see PeerOpNode).
+//  - Output nodes use `output_tile_sizes`; each node tile product must not
+//    exceed `max_tile_elements`.
+//  - A send node gets the tile its reader loads from the @all_to_all. Dim 0
+//    of that tile is the GPU dim and must be 1.
+//  - A reduce over the GPU dim of an @all_to_all gets tile size 1 on that dim.
+//  - Readers get `peer_dim` and `EdgePeerNeed` (`kOnePeer` or `kAllPeers`).
+//  - `mlir_context` and the HLO ops inside `graph` must outlive the returned
+//    PeerOpTiling.
+// Example: 2 GPUs, out = f32[256,128] with 16x16 tiles reads
+// x = f32[2,128,128] -> x's send node gets tile [1,16,16], out gets
+// peer_dim 0, and its edge is kOnePeer.
+absl::StatusOr<PeerOpTiling> TilePeerOpGraph(
+    const PeerOpGraph& graph,
+    absl::Span<const std::vector<int64_t>> output_tile_sizes,
+    int64_t max_tile_elements, mlir::MLIRContext* absl_nonnull mlir_context);
 
 }  // namespace xla::xtile
 

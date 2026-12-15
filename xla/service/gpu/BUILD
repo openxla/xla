@@ -67,14 +67,6 @@ xla_cc_test(
     ],
 )
 
-cc_library(
-    name = "gpu_memory_space_assignment",
-    hdrs = ["gpu_memory_space_assignment.h"],
-    compatible_with = get_compatible_with_portable(),
-    tags = if_google(["avoid_dep"]),
-    deps = ["//xla/backends/gpu/hlo/analysis:gpu_memory_space_assignment"],
-)
-
 # Forwarding proto target kept temporarily for downstream consumers (e.g. JAX).
 tf_proto_library(
     name = "launch_dimensions_proto",
@@ -161,6 +153,7 @@ xla_cc_test(
         "//xla:permutation_util",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
+        "//xla/backends/gpu/hlo/analysis:hlo_fusion_analysis",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "//xla/hlo/utils:hlo_traversal",
@@ -191,66 +184,6 @@ cc_library(
 )
 
 cc_library(
-    name = "matmul_utils",
-    srcs = ["matmul_utils.cc"],
-    hdrs = ["matmul_utils.h"],
-    deps = [
-        ":backend_configs_cc",
-        "//xla:autotuning_proto_cc",
-        "//xla:shape_util",
-        "//xla:status_macros",
-        "//xla:types",
-        "//xla:util",
-        "//xla:xla_data_proto_cc",
-        "//xla/backends/gpu/hlo/transforms:dot_algorithm_rewriter",
-        "//xla/hlo/ir:hlo",
-        "//xla/service:algorithm_util",
-        "//xla/service:matmul_indexing_utils",
-        "//xla/stream_executor:blas",
-        "//xla/stream_executor:device_address",
-        "//xla/stream_executor:device_description",
-        "//xla/stream_executor:engine_options",
-        "//xla/stream_executor:stream",
-        "//xla/stream_executor:stream_executor_h",
-        "//xla/stream_executor/cuda:cuda_compute_capability",
-        "//xla/stream_executor/gpu:gpu_blas_lt",
-        "//xla/tsl/platform:errors",
-        "//xla/tsl/platform:statusor",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/log",
-        "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:span",
-    ],
-)
-
-xla_cc_test(
-    name = "matmul_utils_test",
-    srcs = ["matmul_utils_test.cc"],
-    deps = [
-        ":matmul_utils",
-        "//xla:autotuning_proto_cc",
-        "//xla:shape_util",
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/parser:hlo_parser",
-        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
-        "//xla/hlo/testlib:test",
-        "//xla/stream_executor:device_description",
-        "//xla/stream_executor/cuda:cuda_compute_capability",
-        "//xla/tests:xla_internal_test_main",  # build_cleaner: keep
-        "//xla/tsl/platform:statusor",
-        "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/status:status_matchers",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_googletest//:gtest",
-    ],
-)
-
-cc_library(
     name = "cudnn_support_utils",
     hdrs = ["cudnn_support_utils.h"],
     compatible_with = get_compatible_with_portable(),
@@ -262,60 +195,4 @@ cc_library(
     name = "gpu_transfer_manager",
     tags = if_google(["avoid_dep"]),
     deps = ["//xla/backends/gpu/runtime/transfer_manager:gpu_transfer_manager"],
-)
-
-cc_library(
-    name = "gpu_float_support",
-    srcs = ["gpu_float_support.cc"],
-    hdrs = ["gpu_float_support.h"],
-    deps = [
-        "//xla:shape_util",
-        "//xla:xla_data_proto_cc",
-        "//xla/backends/gpu/codegen/triton:support",
-        "//xla/hlo/ir:hlo",
-        "//xla/service:collective_ops_utils",
-        "//xla/service:float_support",
-        "//xla/stream_executor:device_description",
-        "//xla/stream_executor/cuda:cuda_compute_capability",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/log",
-        "@com_google_absl//absl/log:check",
-    ],
-)
-
-xla_cc_test(
-    name = "gpu_float_support_test",
-    srcs = ["gpu_float_support_test.cc"],
-    deps = [
-        ":backend_configs_cc",
-        ":gpu_float_support",
-        ":ir_emission_utils",
-        "//xla:shape_util",
-        "//xla:xla_data_proto_cc",
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
-        "//xla/hlo/testlib:test_helpers",
-        "//xla/hlo/transforms/simplifiers:float_normalization",
-        "//xla/service:hlo_verifier",
-        "//xla/stream_executor:device_description",
-        "//xla/stream_executor/cuda:cuda_compute_capability",
-        "//xla/stream_executor/rocm:rocm_compute_capability",
-        "//xla/tsl/platform:statusor",
-        "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:string_view",
-        "@com_google_googletest//:gtest_main",
-    ],
-)
-
-cc_library(
-    name = "gpu_symbol_repository",
-    hdrs = ["gpu_symbol_repository.h"],
-    compatible_with = get_compatible_with_portable(),
-    deps = [
-        "//xla:autotune_results_proto_cc",
-        "//xla:xla_proto_cc",
-        "//xla/service:symbol_repository",
-    ],
 )
