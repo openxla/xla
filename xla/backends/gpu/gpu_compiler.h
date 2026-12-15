@@ -195,7 +195,7 @@ class GpuCompiler : public LLVMCompiler {
   virtual absl::Status RunCudnnCompilerPasses(
       HloModule* module, se::StreamExecutor* stream_exec,
       const Compiler::GpuTargetConfig& gpu_target_config,
-      BinaryMap* dnn_compiled_graphs) {
+      DnnCompiledGraphs* dnn_compiled_graphs) {
     return absl::OkStatus();
   }
 

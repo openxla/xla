@@ -342,7 +342,8 @@ absl::Status NVPTXCompiler::AddConfigAssignerPass(
 
 absl::Status NVPTXCompiler::RunCudnnCompilerPasses(
     HloModule* module, se::StreamExecutor* stream_exec,
-    const GpuTargetConfig& gpu_target_config, BinaryMap* dnn_compiled_graphs) {
+    const GpuTargetConfig& gpu_target_config,
+    DnnCompiledGraphs* dnn_compiled_graphs) {
   const DebugOptions& debug_options = module->config().debug_options();
   if (debug_options.xla_gpu_experimental_disable_binary_libraries()) {
     return absl::OkStatus();

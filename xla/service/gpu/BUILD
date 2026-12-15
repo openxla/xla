@@ -128,6 +128,7 @@ cc_library(
         "//xla/hlo/utils:hlo_traversal",
         "//xla/service:buffer_assignment",
         "//xla/service:collective_ops_utils",
+        "//xla/service:hlo_proto_cc",
         "//xla/service:matmul_indexing_utils",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor:dnn",
