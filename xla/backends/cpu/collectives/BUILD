@@ -390,3 +390,20 @@ cc_library(
         "@mpitrampoline",
     ],
 )
+
+# Run under an MPI launcher with exactly three ranks.
+cc_binary(
+    name = "mpi_broadcast_smoke",
+    srcs = ["mpi_broadcast_smoke.cc"],
+    tags = ["manual"],
+    deps = [
+        ":mpi_communicator",
+        "//xla:xla_data_proto_cc",
+        "//xla/core/collectives:communicator",
+        "//xla/core/collectives:rank_id",
+        "//xla/stream_executor:device_address",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@mpitrampoline",
+    ],
+)
