@@ -2044,6 +2044,25 @@ int64_t PeakLiveAllGatherBytes(const HloInstructionSequence& sequence) {
     position.emplace(instructions[i], i);
   }
 
+  // Bitcasts share storage with their operands. Walk backwards so that each
+  // bitcast's last use is known before scoring the buffer that backs it.
+  std::vector<size_t> last_uses(instructions.size());
+  for (size_t end = instructions.size(); end > 0; --end) {
+    const size_t i = end - 1;
+    const HloInstruction* instruction = instructions[i];
+    size_t last_use = i;
+    for (const HloInstruction* user : instruction->users()) {
+      const size_t user_position = position.at(user);
+      last_use = std::max(last_use, user->opcode() == HloOpcode::kBitcast
+                                       ? last_uses[user_position]
+                                       : user_position);
+    }
+    if (instruction == instruction->parent()->root_instruction()) {
+      last_use = instructions.size() - 1;
+    }
+    last_uses[i] = last_use;
+  }
+
   std::vector<int64_t> births(instructions.size()), deaths(instructions.size());
   for (size_t i = 0; i < instructions.size(); ++i) {
     const HloInstruction* instruction = instructions[i];
@@ -2051,16 +2070,9 @@ int64_t PeakLiveAllGatherBytes(const HloInstructionSequence& sequence) {
         !instruction->shape().IsArray()) {
       continue;
     }
-    size_t last_use = i;
-    for (const HloInstruction* user : instruction->users()) {
-      last_use = std::max(last_use, position.at(user));
-    }
-    if (instruction == instruction->parent()->root_instruction()) {
-      last_use = instructions.size() - 1;
-    }
     const int64_t bytes = ShapeUtil::ByteSizeOfElements(instruction->shape());
     births[i] += bytes;
-    deaths[last_use] += bytes;
+    deaths[last_uses[i]] += bytes;
   }
 
   int64_t live = 0;
