@@ -13,17 +13,16 @@ limitations under the License.
 
 #include "xla/service/cpu/cpu_compiler.h"
 
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
-
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
 #include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
-#include "tsl/platform/platform.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_schedule.h"
@@ -34,12 +33,53 @@ limitations under the License.
 #include "xla/tests/hlo_pjrt_test_base.h"
 #include "xla/tsl/lib/monitoring/collected_metrics.h"
 #include "xla/tsl/lib/monitoring/collection_registry.h"
+#include "tsl/platform/platform.h"
 
 namespace xla {
 namespace cpu {
 namespace {
 
 using CpuCompilerTest = HloTestBase;
+
+TEST_F(CpuCompilerTest, CollectiveMemorySchedulePreservesGatherOrder) {
+  constexpr absl::string_view hlo = R"(
+    HloModule layered_gathers
+    ENTRY main {
+      w0 = f32[8] parameter(0)
+      w1 = f32[8] parameter(1)
+      g0 = f32[16] all-gather(w0), replica_groups={{0,1}}, dimensions={0}
+      g1 = f32[16] all-gather(w1), replica_groups={{0,1}}, dimensions={0}
+      layer0 = f32[16] negate(g0)
+      ROOT layer1 = f32[16] add(layer0, g1)
+    }
+  )";
+  HloModuleConfig config;
+  config.set_replica_count(2);
+  auto options = GetDebugOptionsForTest();
+  options.set_xla_cpu_scheduler_type(DebugOptions::CPU_SCHEDULER_TYPE_DEFAULT);
+  config.set_debug_options(options);
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo, config));
+  CpuCompiler compiler;
+  ASSERT_OK_AND_ASSIGN(auto baseline, compiler.CreateHloSchedule(*module));
+
+  module->mutable_config().mutable_debug_options().set_xla_cpu_scheduler_type(
+      DebugOptions::CPU_SCHEDULER_TYPE_COLLECTIVE_MEMORY_OPTIMIZED);
+  ASSERT_OK_AND_ASSIGN(auto optimized, compiler.CreateHloSchedule(*module));
+  ASSERT_OK(optimized.Verify());
+
+  auto gather_order = [&](const HloSchedule& schedule) {
+    std::vector<const HloInstruction*> order;
+    for (const auto* instruction :
+         schedule.sequence(module->entry_computation()).instructions()) {
+      if (instruction->opcode() == HloOpcode::kAllGather) {
+        order.push_back(instruction);
+      }
+    }
+    return order;
+  };
+  EXPECT_EQ(gather_order(baseline).size(), 2);
+  EXPECT_EQ(gather_order(optimized), gather_order(baseline));
+}
 
 using CpuCompilerBufferAssignmentTest = HloHardwareIndependentTestBase;
 

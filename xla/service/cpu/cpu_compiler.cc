@@ -67,10 +67,6 @@ limitations under the License.
 #include "llvm/Target/TargetOptions.h"
 #include "llvm/TargetParser/Host.h"
 #include "llvm/TargetParser/Triple.h"
-#include "tsl/platform/cpu_info.h"
-#include "tsl/platform/logging.h"  // IWYU pragma: keep
-#include "tsl/profiler/lib/traceme.h"
-#include "tsl/profiler/lib/traceme_encode.h"
 #include "xla/backends/cpu/alias_info.h"
 #include "xla/backends/cpu/alignment.h"
 #include "xla/backends/cpu/codegen/builtin_definition_generator.h"
@@ -192,6 +188,7 @@ limitations under the License.
 #include "xla/map_util.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/call_graph.h"
+#include "xla/service/collective_ops_utils.h"
 #include "xla/service/compiled_module.h"
 #include "xla/service/compiler.h"
 #include "xla/service/cpu/backend_config.pb.h"
@@ -238,6 +235,10 @@ limitations under the License.
 #include "xla/util.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
+#include "tsl/platform/cpu_info.h"
+#include "tsl/platform/logging.h"  // IWYU pragma: keep
+#include "tsl/profiler/lib/traceme.h"
+#include "tsl/profiler/lib/traceme_encode.h"
 
 #ifdef TF_LLVM_X86_AVAILABLE
 #include "llvm/TargetParser/X86TargetParser.h"
@@ -2016,21 +2017,96 @@ CpuCompiler::LoadAotCompilationResult(
                                                 LoadFunctionLibraryWithOrc);
 }
 
+namespace {
+
+// Compare explicit communication and side-effect ordering before selecting a
+// different legal schedule. Independent collectives can still need a matching
+// launch order on every rank.
+bool HasSameCommunicationOrder(const HloInstructionSequence& lhs,
+                               const HloInstructionSequence& rhs) {
+  auto communication = [](const HloInstructionSequence& sequence) {
+    std::vector<const HloInstruction*> instructions;
+    for (const HloInstruction* instruction : sequence.instructions()) {
+      if (IsCollective(instruction) || instruction->HasSideEffect()) {
+        instructions.push_back(instruction);
+      }
+    }
+    return instructions;
+  };
+  return communication(lhs) == communication(rhs);
+}
+
+int64_t PeakLiveAllGatherBytes(const HloInstructionSequence& sequence) {
+  const auto& instructions = sequence.instructions();
+  absl::flat_hash_map<const HloInstruction*, size_t> position;
+  position.reserve(instructions.size());
+  for (size_t i = 0; i < instructions.size(); ++i) {
+    position.emplace(instructions[i], i);
+  }
+
+  std::vector<int64_t> births(instructions.size()), deaths(instructions.size());
+  for (size_t i = 0; i < instructions.size(); ++i) {
+    const HloInstruction* instruction = instructions[i];
+    if (instruction->opcode() != HloOpcode::kAllGather ||
+        !instruction->shape().IsArray()) {
+      continue;
+    }
+    size_t last_use = i;
+    for (const HloInstruction* user : instruction->users()) {
+      last_use = std::max(last_use, position.at(user));
+    }
+    if (instruction == instruction->parent()->root_instruction()) {
+      last_use = instructions.size() - 1;
+    }
+    const int64_t bytes = ShapeUtil::ByteSizeOfElements(instruction->shape());
+    births[i] += bytes;
+    deaths[last_use] += bytes;
+  }
+
+  int64_t live = 0;
+  int64_t peak = 0;
+  for (size_t i = 0; i < instructions.size(); ++i) {
+    live += births[i];
+    peak = std::max(peak, live);
+    live -= deaths[i];
+  }
+  return peak;
+}
+
+}  // namespace
+
 absl::StatusOr<HloSchedule> CpuCompiler::CreateHloSchedule(
     HloModule& hlo_module) const {
   CpuAliasInfo alias_info;
-  auto scheduler =
-      hlo_module.config().debug_options().xla_cpu_scheduler_type() ==
-              DebugOptions::CPU_SCHEDULER_TYPE_MEMORY_OPTIMIZED
-          ? std::make_unique<DFSMemoryScheduler>(&alias_info,
-                                                 BufferSizeBytesFunction())
-          : std::unique_ptr<ModuleSchedulerAlgorithm>(
-                std::make_unique<BFScheduler>(&alias_info,
-                                              BufferSizeBytesFunction()));
-  // Select an order for emitting the HLO instructions for each
-  // computation. Using this sequence enables tighter buffer liveness analysis
-  // and reduced memory usage (as compared to using `DependencyHloOrdering`).
-  return ScheduleModule(&hlo_module, *scheduler);
+  const auto type =
+      hlo_module.config().debug_options().xla_cpu_scheduler_type();
+  if (type == DebugOptions::CPU_SCHEDULER_TYPE_MEMORY_OPTIMIZED) {
+    DFSMemoryScheduler scheduler(&alias_info, BufferSizeBytesFunction());
+    return ScheduleModule(&hlo_module, scheduler);
+  }
+  BFScheduler scheduler(&alias_info, BufferSizeBytesFunction());
+  if (type != DebugOptions::CPU_SCHEDULER_TYPE_COLLECTIVE_MEMORY_OPTIMIZED) {
+    return ScheduleModule(&hlo_module, scheduler);
+  }
+
+  ABSL_ASSIGN_OR_RETURN(auto schedule, ScheduleModule(&hlo_module, scheduler));
+  DFSMemoryScheduler memory_scheduler(&alias_info, BufferSizeBytesFunction());
+  ABSL_ASSIGN_OR_RETURN(auto candidate,
+                        ScheduleModule(&hlo_module, memory_scheduler));
+  for (const HloComputation* computation : hlo_module.computations()) {
+    if (!schedule.is_computation_scheduled(computation) ||
+        !candidate.is_computation_scheduled(computation)) {
+      continue;
+    }
+    const auto& original = schedule.sequence(computation);
+    const auto& alternative = candidate.sequence(computation);
+    if (HasSameCommunicationOrder(original, alternative) &&
+        PeakLiveAllGatherBytes(alternative) <
+            PeakLiveAllGatherBytes(original)) {
+      schedule.set_sequence(computation, alternative);
+    }
+  }
+  return schedule;
 }
 
 absl::StatusOr<std::unique_ptr<BufferAssignment>>

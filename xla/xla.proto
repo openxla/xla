@@ -229,6 +229,8 @@ message DebugOptions {
     CPU_SCHEDULER_TYPE_MEMORY_OPTIMIZED = 1;
     // Maximizes concurrency, which often increases memory footprint.
     CPU_SCHEDULER_TYPE_CONCURRENCY_OPTIMIZED = 2;
+    // Prefer a schedule with lower estimated peak live all-gather bytes.
+    CPU_SCHEDULER_TYPE_COLLECTIVE_MEMORY_OPTIMIZED = 3;
   }
 
   enum LibraryFusionType {
