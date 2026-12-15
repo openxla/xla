@@ -30,13 +30,19 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/STLExtras.h"
+#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/codegen/fusions.h"
 #include "xla/backends/gpu/codegen/thread_block_specialized.h"
 #include "xla/backends/gpu/codegen/triton/fusion.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
+#include "xla/backends/gpu/cost_model/fusion_analysis_cache.h"
+#include "xla/backends/gpu/cost_model/gpu_dot_fusion_cost_model.h"
+#include "xla/backends/gpu/cost_model/gpu_indexing_performance_model.h"
+#include "xla/backends/gpu/cost_model/gpu_performance_model_base.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/codegen/ir_emission_utils.h"
 #include "xla/hlo/analysis/hlo_reachability.h"
@@ -49,6 +55,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_schedule.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/ir_emission_utils.h"
+#include "xla/service/hlo_cost_analysis.h"
 #include "xla/service/tuple_util.h"
 #include "xla/shape.h"
 #include "xla/shape_tree.h"
@@ -59,14 +66,15 @@ limitations under the License.
 namespace xla::gpu {
 namespace {
 
+using ::xla::gpu::gpu_dot_fusion_cost_model::LaunchConfig;
+
 // Maximum total kernel arguments (deduplicated inputs + outputs).
 constexpr int64_t kMaxKernelArgs = 64;
 
 struct FusionBatch {
   std::vector<HloInstruction*> instructions;
   absl::flat_hash_set<const HloInstruction*> unique_operands;
-  int64_t total_blocks = 0;
-  int64_t max_effective_threads_per_block = 0;
+  LaunchConfig launch_config;
   int64_t total_outputs = 0;
 };
 
@@ -83,8 +91,9 @@ bool IsZeroCostOp(const HloInstruction* inst) {
   }
 }
 
-std::optional<LaunchDimensions> GetLaunchDimensions(
-    const HloInstruction* instr, const se::DeviceDescription& device_info) {
+absl::StatusOr<std::optional<LaunchConfig>> GetCandidateLaunchConfig(
+    const HloInstruction* instr, const se::DeviceDescription& device_info,
+    GpuPerformanceModelWithIndexingAnalysis& indexing_cost_model) {
   const auto* fusion = DynCast<HloFusionInstruction>(instr);
   if (fusion == nullptr) {
     return std::nullopt;
@@ -107,9 +116,23 @@ std::optional<LaunchDimensions> GetLaunchDimensions(
   }
 
   LaunchDimensions launch_dims;
+  int64_t shared_memory_bytes = 0;
   if (analysis.emitter_fusion_kind() ==
       HloFusionAnalysis::EmitterFusionKind::kThreadBlockSpecialized) {
     launch_dims = ThreadBlockSpecializedFusion(analysis).launch_dimensions();
+    for (const HloInstruction* nested :
+         fusion->fused_instructions_computation()->instructions()) {
+      if (nested->opcode() == HloOpcode::kFusion) {
+        ABSL_ASSIGN_OR_RETURN(
+            std::optional<LaunchConfig> nested_config,
+            GetCandidateLaunchConfig(nested, device_info, indexing_cost_model));
+        if (nested_config.has_value()) {
+          shared_memory_bytes =
+              std::max(shared_memory_bytes,
+                       nested_config->shared_memory_per_block_bytes);
+        }
+      }
+    }
   } else if (analysis.emitter_fusion_kind() ==
              HloFusionAnalysis::EmitterFusionKind::kTriton) {
     std::optional<TritonFusion::LaunchConfig> launch_config =
@@ -123,6 +146,16 @@ std::optional<LaunchDimensions> GetLaunchDimensions(
       return std::nullopt;
     }
     launch_dims = launch_config->launch_dimensions;
+    ABSL_ASSIGN_OR_RETURN(
+        EstimateRunTimeData estimate,
+        indexing_cost_model.EstimateRunTimeForTiledFusion(
+            analysis.fusion(), launch_config->block_level_parameters));
+    if (estimate.exec_time == absl::InfiniteDuration() ||
+        estimate.shared_memory_per_block_bytes >
+            device_info.shared_memory_per_block_optin()) {
+      return std::nullopt;
+    }
+    shared_memory_bytes = estimate.shared_memory_per_block_bytes;
   } else if (std::unique_ptr<MlirKernelEmitter> emitter =
                  ThreadBlockSpecializedFusion::CreateNativeNestedEmitter(
                      analysis)) {
@@ -143,10 +176,16 @@ std::optional<LaunchDimensions> GetLaunchDimensions(
     return std::nullopt;
   }
 
-  return launch_dims;
+  LaunchConfig config;
+  config.threadblock_count = launch_dims.num_blocks();
+  config.num_warps = CeilOfRatio<int64_t>(launch_dims.num_threads_per_block(),
+                                          WarpSize(device_info));
+  config.shared_memory_per_block_bytes = shared_memory_bytes;
+  return config;
 }
 
 bool TryAddToBatch(FusionBatch& batch, HloInstruction* candidate,
+                   const LaunchConfig& candidate_config,
                    const HloReachabilityMap& reachability,
                    const se::DeviceDescription& device_info,
                    const HorizontalFusion::Options& options) {
@@ -160,23 +199,19 @@ bool TryAddToBatch(FusionBatch& batch, HloInstruction* candidate,
     return false;
   }
 
-  std::optional<LaunchDimensions> candidate_dims =
-      GetLaunchDimensions(candidate, device_info);
-  if (!candidate_dims.has_value()) {
-    return false;
-  }
+  LaunchConfig merged = batch.launch_config;
+  merged.threadblock_count += candidate_config.threadblock_count;
+  merged.num_warps = std::max(merged.num_warps, candidate_config.num_warps);
+  merged.shared_memory_per_block_bytes =
+      std::max(merged.shared_memory_per_block_bytes,
+               candidate_config.shared_memory_per_block_bytes);
 
-  const int64_t total_blocks =
-      batch.total_blocks + candidate_dims->num_blocks();
-  const int64_t candidate_effective_threads = RoundUpTo<int64_t>(
-      candidate_dims->num_threads_per_block(), WarpSize(device_info));
-  const int64_t max_effective_threads = std::max(
-      batch.max_effective_threads_per_block, candidate_effective_threads);
-
-  const int64_t max_total_threads = static_cast<int64_t>(
-      options.max_waves * device_info.threads_per_core_limit() *
-      device_info.core_count());
-  if (total_blocks > max_total_threads / max_effective_threads) {
+  const int64_t active_blocks_per_sm =
+      gpu_dot_fusion_cost_model::CalculateSmOccupancy(merged, device_info)
+          .active_blocks_per_sm;
+  const int64_t max_blocks = static_cast<int64_t>(
+      options.max_waves * active_blocks_per_sm * device_info.core_count());
+  if (merged.threadblock_count > max_blocks) {
     return false;
   }
 
@@ -194,8 +229,7 @@ bool TryAddToBatch(FusionBatch& batch, HloInstruction* candidate,
 
   batch.instructions.push_back(candidate);
   batch.unique_operands = std::move(unique_operands);
-  batch.total_blocks = total_blocks;
-  batch.max_effective_threads_per_block = max_effective_threads;
+  batch.launch_config = merged;
   batch.total_outputs = num_outputs;
   return true;
 }
@@ -365,6 +399,15 @@ absl::StatusOr<bool> HorizontalFusion::RunImpl(
     return false;
   }
 
+  mlir::MLIRContext mlir_context;
+  HloFusionAnalysisCache fusion_analysis_cache(device_info_);
+  GpuPerformanceModelWithIndexingAnalysis indexing_cost_model(
+      &device_info_, &fusion_analysis_cache, HloCostAnalysis::DefaultShapeSize,
+      &mlir_context,
+      module->config()
+          .debug_options()
+          .xla_gpu_experimental_enable_same_shape_multi_output_fusion());
+
   bool changed = false;
   for (HloComputation* comp :
        module->MakeNonfusionComputations(execution_threads)) {
@@ -392,11 +435,19 @@ absl::StatusOr<bool> HorizontalFusion::RunImpl(
         continue;
       }
 
-      if (!TryAddToBatch(current_batch, instr, *reachability, device_info_,
-                         options_)) {
+      ABSL_ASSIGN_OR_RETURN(
+          std::optional<LaunchConfig> candidate_config,
+          GetCandidateLaunchConfig(instr, device_info_, indexing_cost_model));
+      if (!candidate_config.has_value()) {
         flush_batch();
-        TryAddToBatch(current_batch, instr, *reachability, device_info_,
-                      options_);
+        continue;
+      }
+
+      if (!TryAddToBatch(current_batch, instr, *candidate_config, *reachability,
+                         device_info_, options_)) {
+        flush_batch();
+        TryAddToBatch(current_batch, instr, *candidate_config, *reachability,
+                      device_info_, options_);
       }
     }
     flush_batch();
