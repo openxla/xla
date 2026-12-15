@@ -9808,6 +9808,22 @@ absl::Status AlgebraicSimplifierVisitor::HandleReduceWindow(
     }
 
     if (valid_pattern && reduction_dim != -1) {
+      // Skip the rewrite when the window size exceeds the finite range of the
+      // floating point element type (or when the type has no zero, such as
+      // F8E8M0FNU), which would otherwise emit inf, NaN, or a clamped count.
+      const PrimitiveType element_type = operand->shape().element_type();
+      const int64_t dim_size = window.dimensions(reduction_dim).size();
+      if (primitive_util::IsFloatingPointType(element_type) &&
+          (!primitive_util::HasPositiveZero(element_type) ||
+           !primitive_util::FloatingPointTypeSwitch(
+               [&](auto kType) {
+                 return static_cast<double>(dim_size) <=
+                        static_cast<double>(
+                            std::numeric_limits<NativeTypeOf<kType>>::max());
+               },
+               element_type))) {
+        return absl::OkStatus();
+      }
       TF_RET_CHECK(ShapeUtil::IsEffectiveScalar(val_const->shape()));
       // Use S64 iota for S64 inputs or when iota + 1 would overflow S32.
       PrimitiveType iota_type = S32;

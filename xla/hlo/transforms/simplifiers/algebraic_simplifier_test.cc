@@ -2219,6 +2219,116 @@ TEST_F(AlgebraicSimplifierTest,
               GmockMatch(m::ReduceWindow()));
 }
 
+TEST_F(AlgebraicSimplifierTest, ReduceWindowCumSumFloatOverflow) {
+  struct TestCase {
+    absl::string_view name, dtype;
+    int64_t size;
+    bool expect_rewrite;
+    PrimitiveType iota_type;
+  };
+  static constexpr TestCase kCases[] = {
+      {"f16_overflow_66000", "f16", 66000, false, S32},
+      {"f16_above_max_65505", "f16", 65505, false, S32},
+      {"f8e5m2_overflow_62000", "f8e5m2", 62000, false, S32},
+      {"f8e5m2_above_max_57345", "f8e5m2", 57345, false, S32},
+      {"f8e4m3fn_overflow_500", "f8e4m3fn", 500, false, S32},
+      {"f8e4m3fn_above_max_449", "f8e4m3fn", 449, false, S32},
+      {"f8e4m3b11fnuz_above_max_31", "f8e4m3b11fnuz", 31, false, S32},
+      {"f8e3m4_above_max_16", "f8e3m4", 16, false, S32},
+      {"f4e2m1fn_saturate_16", "f4e2m1fn", 16, false, S32},
+      {"f4e2m1fn_above_max_7", "f4e2m1fn", 7, false, S32},
+      {"f16_at_max_65504", "f16", 65504, true, S32},
+      {"f8e5m2_at_max_57344", "f8e5m2", 57344, true, S32},
+      {"f8e4m3fn_at_max_448", "f8e4m3fn", 448, true, S32},
+      {"f8e4m3b11fnuz_at_max_30", "f8e4m3b11fnuz", 30, true, S32},
+      {"f8e3m4_at_max_15", "f8e3m4", 15, true, S32},
+      {"f4e2m1fn_at_max_6", "f4e2m1fn", 6, true, S32},
+      {"bf16_large_70000", "bf16", 70000, true, S32},
+      {"f32_large_70000", "f32", 70000, true, S32},
+      {"f32_at_int32_max", "f32", 2147483647LL, true, S32},
+      {"f32_over_int32_max", "f32", 2147483648LL, true, S64},
+      {"u64_over_int32_max", "u64", 2147483648LL, true, S64},
+      {"s32_large_70000", "s32", 70000, true, S32},
+      {"s8_wrap_259", "s8", 259, true, S32},
+      {"u8_wrap_259", "u8", 259, true, S32},
+  };
+  for (const TestCase& tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    const std::string hlo_string =
+        absl::StrCat("HloModule m\nadd_fn { ROOT s = ", tc.dtype, "[] add(",
+                     tc.dtype, "[] parameter(0), ", tc.dtype,
+                     "[] parameter(1)) }\nENTRY main {\n  b = ", tc.dtype, "[",
+                     tc.size, "] broadcast(", tc.dtype,
+                     "[] constant(0)), dimensions={}\n  ROOT rw = ", tc.dtype,
+                     "[", tc.size, "] reduce-window(b, ", tc.dtype,
+                     "[] constant(0)), window={size=", tc.size,
+                     " pad=", tc.size - 1, "_0}, to_apply=add_fn\n}\n");
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(hlo_string));
+    const int64_t initial_count =
+        module->entry_computation()->instruction_count();
+    if (!tc.expect_rewrite) {
+      EXPECT_THAT(AlgebraicSimplifier(default_options_).Run(module.get()),
+                  absl_testing::IsOkAndHolds(false));
+      EXPECT_EQ(module->entry_computation()->instruction_count(),
+                initial_count);
+      EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
+                HloOpcode::kReduceWindow);
+    } else {
+      ASSERT_THAT(AlgebraicSimplifier(default_options_).Run(module.get()),
+                  absl_testing::IsOkAndHolds(true));
+      const HloInstruction* iota = nullptr;
+      auto sum = m::Add(m::Iota(&iota), m::Broadcast(m::ConstantScalar(1)));
+      if (tc.dtype == "s32") {
+        EXPECT_THAT(module->entry_computation()->root_instruction(),
+                    GmockMatch(m::Multiply(m::Broadcast(), sum)));
+      } else {
+        EXPECT_THAT(module->entry_computation()->root_instruction(),
+                    GmockMatch(m::Multiply(m::Broadcast(), m::Convert(sum))));
+      }
+      ASSERT_NE(iota, nullptr);
+      EXPECT_EQ(iota->shape().element_type(), tc.iota_type);
+    }
+  }
+
+  constexpr absl::string_view kNarrowConvertOverflowHlo = R"hlo(
+    HloModule m
+    add_fn { ROOT s = f16[] add(f16[] parameter(0), f16[] parameter(1)) }
+    ENTRY main {
+      cv = f16[] convert(s8[] constant(1))
+      b = f16[66000] broadcast(cv), dimensions={}
+      ROOT rw = f16[66000] reduce-window(b, f16[] constant(0)),
+          window={size=66000 pad=65999_0}, to_apply=add_fn
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> narrow_mod,
+                       ParseAndReturnVerifiedModule(kNarrowConvertOverflowHlo));
+  const int64_t narrow_initial_count =
+      narrow_mod->entry_computation()->instruction_count();
+  EXPECT_THAT(AlgebraicSimplifier(default_options_).Run(narrow_mod.get()),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_EQ(narrow_mod->entry_computation()->instruction_count(),
+            narrow_initial_count);
+
+  constexpr absl::string_view kWideningConvertPreservedHlo = R"hlo(
+    HloModule m
+    add_fn { ROOT s = f32[] add(f32[] parameter(0), f32[] parameter(1)) }
+    ENTRY main {
+      cv = f32[] convert(f8e4m3fn[] constant(0.5))
+      b = f32[500] broadcast(cv), dimensions={}
+      ROOT rw = f32[500] reduce-window(b, f32[] constant(0)),
+          window={size=500 pad=499_0}, to_apply=add_fn
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> wide_mod,
+      ParseAndReturnVerifiedModule(kWideningConvertPreservedHlo));
+  ASSERT_THAT(AlgebraicSimplifier(default_options_).Run(wide_mod.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_EQ(wide_mod->entry_computation()->root_instruction()->opcode(),
+            HloOpcode::kMultiply);
+}
+
 TEST_F(AlgebraicSimplifierTest,
        ReduceWindowCumSumBroadcastOfConstantLargeReductionDimUsesS64Iota) {
   constexpr absl::string_view kModuleTemplate = R"(
