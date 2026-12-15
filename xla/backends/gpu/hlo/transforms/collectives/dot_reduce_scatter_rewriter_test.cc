@@ -19,6 +19,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <initializer_list>
+#include <string>
 
 #include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
@@ -80,25 +81,33 @@ TEST_F(DotReduceScatterRewriterTest, SharesActivationExchangeAcrossGradients) {
   EXPECT_EQ(exchanges, 1);
 }
 
-TEST_F(DotReduceScatterRewriterTest, PreservesFloatingPointTypes) {
-  for (absl::string_view type : {"f16", "f32", "f64"}) {
-    SCOPED_TRACE(type);
-    const auto hlo = absl::StrReplaceAll(kGradients, {{"bf16", type}});
-    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
-    auto* entry = module->entry_computation();
-    const auto element_type =
-        entry->root_instruction()->operand(0)->shape().element_type();
-    ASSERT_OK_AND_ASSIGN(bool changed,
-                         RunHloPass(DotReduceScatterRewriter(), module.get()));
-    ASSERT_TRUE(changed);
-    for (const HloInstruction* op : entry->instructions()) {
-      if (op->shape().IsArray()) {
-        EXPECT_EQ(op->shape().element_type(), element_type) << op->name();
-      }
-      EXPECT_NE(op->opcode(), HloOpcode::kReduceScatter);
+class DotReduceScatterRewriterTypeTest
+    : public DotReduceScatterRewriterTest,
+      public ::testing::WithParamInterface<absl::string_view> {};
+
+TEST_P(DotReduceScatterRewriterTypeTest, PreservesFloatingPointTypes) {
+  const auto hlo = absl::StrReplaceAll(kGradients, {{"bf16", GetParam()}});
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
+  auto* entry = module->entry_computation();
+  const auto element_type =
+      entry->root_instruction()->operand(0)->shape().element_type();
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       RunHloPass(DotReduceScatterRewriter(), module.get()));
+  ASSERT_TRUE(changed);
+  for (const HloInstruction* op : entry->instructions()) {
+    if (op->shape().IsArray()) {
+      EXPECT_EQ(op->shape().element_type(), element_type) << op->name();
     }
+    EXPECT_NE(op->opcode(), HloOpcode::kReduceScatter);
   }
 }
+
+INSTANTIATE_TEST_SUITE_P(
+    FloatingPoint, DotReduceScatterRewriterTypeTest,
+    ::testing::Values("f16", "f32", "f64"),
+    [](const ::testing::TestParamInfo<absl::string_view>& info) {
+      return std::string(info.param);
+    });
 
 TEST_F(DotReduceScatterRewriterTest, SkipsIntegerDots) {
   const auto hlo = absl::StrReplaceAll(kGradients, {{"bf16", "s32"}});
@@ -491,6 +500,8 @@ ENTRY main {
            Case{8, 4, 4096, 4096, 1, false, "f16"},
            Case{8, 4, 4096, 4096, 1, true, "f32"},
            Case{8, 4, 4096, 4096, 1, true, "f64"},
+           Case{4, 4, 4096, 4096, 1, false, "f32"},  // 127.625 MiB saved.
+           Case{4, 4, 4096, 4096, 1, true, "f64"},   // 255.25 MiB saved.
            Case{9, 4, 4096, 4096, 1, true},
            Case{128, 256, 3072, 3072, 1, true},  // Exactly 75% less traffic.
            Case{128, 257, 3072, 3072, 1, false},

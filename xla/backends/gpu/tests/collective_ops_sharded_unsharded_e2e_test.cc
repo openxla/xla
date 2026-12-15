@@ -420,12 +420,12 @@ ENTRY main {
   }
 }
 
-// Scale the feature sizes to keep the gradient between 288 and 324 MiB.
+// Scale the feature sizes to keep the gradient between 272.25 and 288 MiB.
 INSTANTIATE_TEST_SUITE_P(
     FloatingPoint, DotReduceScatterRewriterExecutionTest,
     ::testing::Values(GradientType{BF16, "bf16", 4096},
                       GradientType{F16, "f16", 4096},
-                      GradientType{F32, "f32", 3072},
+                      GradientType{F32, "f32", 2816},
                       GradientType{F64, "f64", 2048}),
     [](const ::testing::TestParamInfo<GradientType>& info) {
       return std::string(info.param.name);
