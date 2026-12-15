@@ -13,7 +13,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -33,6 +32,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/service/compiler.h"
+#include "xla/service/gpu_topology.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/platform_util.h"
@@ -160,46 +160,6 @@ TEST_F(XlaDevicelessCompileLibTest, CompilesWithModuleConfig) {
   EXPECT_EQ(root->opcode(), HloOpcode::kCopy);
 }
 
-void ExpectSizes(const absl::StatusOr<DevicelessGpuTopologySizes>& sizes,
-                 int32_t num_hosts_per_partition,
-                 int32_t num_devices_per_host) {
-  ASSERT_THAT(sizes, absl_testing::IsOk());
-  EXPECT_EQ(sizes->num_hosts_per_partition, num_hosts_per_partition);
-  EXPECT_EQ(sizes->num_devices_per_host, num_devices_per_host);
-}
-
-TEST(DevicelessGpuTopologySizesTest, UnsetKeepsOneHostPerPartition) {
-  ExpectSizes(GetDevicelessGpuTopologySizes(/*num_partitions=*/16,
-                                            /*num_replicas=*/1,
-                                            /*devices_per_host=*/std::nullopt),
-              /*num_hosts_per_partition=*/1, /*num_devices_per_host=*/1);
-  ExpectSizes(GetDevicelessGpuTopologySizes(2, 4, std::nullopt), 1, 4);
-}
-
-TEST(DevicelessGpuTopologySizesTest, NonPositiveCountsAreTreatedAsOne) {
-  ExpectSizes(GetDevicelessGpuTopologySizes(0, 0, std::nullopt), 1, 1);
-  ExpectSizes(GetDevicelessGpuTopologySizes(-1, 4, std::nullopt), 1, 4);
-}
-
-TEST(DevicelessGpuTopologySizesTest, NonPositiveDevicesPerHostIsAnError) {
-  EXPECT_THAT(GetDevicelessGpuTopologySizes(16, 1, 0),
-              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
-  EXPECT_THAT(GetDevicelessGpuTopologySizes(16, 1, -8),
-              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
-}
-
-TEST(DevicelessGpuTopologySizesTest, SpmdPartitionsUseGivenDevicesPerHost) {
-  // A multi-node SPMD job: 16 partitions, one replica, 8 GPUs per node.
-  ExpectSizes(GetDevicelessGpuTopologySizes(16, 1, 8), 1, 8);
-}
-
-TEST(DevicelessGpuTopologySizesTest, ReplicasSpanHostsLikeJit) {
-  ExpectSizes(GetDevicelessGpuTopologySizes(1, 16, 8), 2, 8);
-  ExpectSizes(GetDevicelessGpuTopologySizes(1, 12, 8), 2, 8);
-  ExpectSizes(GetDevicelessGpuTopologySizes(2, 8, 8), 1, 8);
-  ExpectSizes(GetDevicelessGpuTopologySizes(1, 4, 8), 1, 8);
-}
-
 constexpr absl::string_view kAllReduceAcross16Partitions = R"hlo(
     HloModule module, num_partitions=16
 
@@ -216,26 +176,32 @@ constexpr absl::string_view kAllReduceAcross16Partitions = R"hlo(
         use_global_device_ids=true, to_apply=add
     })hlo";
 
-class DevicesPerHostCompileTest
-    : public testing::TestWithParam<std::optional<int32_t>> {};
-
-TEST_P(DevicesPerHostCompileTest, CompilesMultiHostAllReduceWithoutDevice) {
-  TF_ASSERT_OK_AND_ASSIGN(
+absl::StatusOr<std::string> CompileAllReduceAcross16Partitions(
+    std::optional<GpuTopology> gpu_topology, CompilationResult& result) {
+  ABSL_ASSIGN_OR_RETURN(
       std::unique_ptr<HloModule> module,
       ParseAndReturnUnverifiedModule(kAllReduceAcross16Partitions));
-  TF_ASSERT_OK_AND_ASSIGN(gpu::GpuTargetConfig target_config,
-                          GetGpuTargetConfig());
+  ABSL_ASSIGN_OR_RETURN(gpu::GpuTargetConfig target_config,
+                        GetGpuTargetConfig());
+  return CompileExecutable(std::move(module), BackendType::kGpu, target_config,
+                           /*cpu_target_config=*/std::nullopt,
+                           /*num_partitions=*/16, /*num_replicas=*/1, result,
+                           /*target_platform_version=*/"",
+                           /*use_attached_device=*/false,
+                           /*cpu_sanitizer_options=*/{},
+                           std::move(gpu_topology));
+}
 
+class GpuTopologyCompileTest : public testing::TestWithParam<std::string> {};
+
+TEST_P(GpuTopologyCompileTest, CompilesMultiHostAllReduceWithoutDevice) {
+  std::optional<GpuTopology> gpu_topology;
+  if (!GetParam().empty()) {
+    ASSERT_OK_AND_ASSIGN(gpu_topology, ParseGpuTopology(GetParam()));
+  }
   CompilationResult result;
-  ASSERT_THAT(
-      CompileExecutable(std::move(module), BackendType::kGpu, target_config,
-                        /*cpu_target_config=*/std::nullopt,
-                        /*num_partitions=*/16, /*num_replicas=*/1, result,
-                        /*target_platform_version=*/"",
-                        /*use_attached_device=*/false,
-                        /*cpu_sanitizer_options=*/{},
-                        /*devices_per_host=*/GetParam()),
-      absl_testing::IsOkAndHolds(Not(IsEmpty())));
+  ASSERT_THAT(CompileAllReduceAcross16Partitions(gpu_topology, result),
+              absl_testing::IsOkAndHolds(Not(IsEmpty())));
   ASSERT_TRUE(result.has_hlo_module()) << result.DebugString();
   bool has_all_reduce = false;
   for (const HloComputationProto& computation :
@@ -247,60 +213,123 @@ TEST_P(DevicesPerHostCompileTest, CompilesMultiHostAllReduceWithoutDevice) {
   EXPECT_TRUE(has_all_reduce) << result.hlo_module().DebugString();
 }
 
-TEST(DevicesPerHostCompileErrorTest, RejectsNonPositiveDevicesPerHost) {
+INSTANTIATE_TEST_SUITE_P(GpuTopology, GpuTopologyCompileTest,
+                         testing::Values("", "1x1x16", "1x2x8", "2x1x8",
+                                         "1x4x4"));
+
+TEST(GpuTopologyCompileErrorTest, RejectsTopologyWithOtherDeviceCount) {
+  // 8 devices for a module that runs on 16.
+  ASSERT_OK_AND_ASSIGN(GpuTopology gpu_topology, ParseGpuTopology("1x2x4"));
+  CompilationResult result;
+  EXPECT_THAT(CompileAllReduceAcross16Partitions(gpu_topology, result),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                     testing::HasSubstr("runs on 16 devices")));
+}
+
+TEST(GpuTopologyCompileErrorTest, RejectsTopologyWithoutTargetConfig) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<HloModule> module,
       ParseAndReturnUnverifiedModule(kAllReduceAcross16Partitions));
-  ASSERT_OK_AND_ASSIGN(gpu::GpuTargetConfig target_config,
-                       GetGpuTargetConfig());
-
+  ASSERT_OK_AND_ASSIGN(GpuTopology gpu_topology, ParseGpuTopology("1x2x8"));
   CompilationResult result;
   EXPECT_THAT(
-      CompileExecutable(std::move(module), BackendType::kGpu, target_config,
+      CompileExecutable(std::move(module), BackendType::kGpu,
+                        /*gpu_target_config=*/std::nullopt,
                         /*cpu_target_config=*/std::nullopt,
                         /*num_partitions=*/16, /*num_replicas=*/1, result,
                         /*target_platform_version=*/"",
                         /*use_attached_device=*/false,
-                        /*cpu_sanitizer_options=*/{},
-                        /*devices_per_host=*/0),
+                        /*cpu_sanitizer_options=*/{}, gpu_topology),
       absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
-INSTANTIATE_TEST_SUITE_P(DevicesPerHost, DevicesPerHostCompileTest,
-                         testing::Values(std::nullopt, 4, 8, 16));
+class XlaCompileMainGpuTopologyTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    std::string tmp_dir = tsl::testing::TmpDir();
+    options_.module_path = tsl::io::JoinPath(tmp_dir, "multi_host.hlo");
+    ASSERT_THAT(
+        tsl::WriteStringToFile(tsl::Env::Default(), options_.module_path,
+                               kAllReduceAcross16Partitions),
+        absl_testing::IsOk());
+    options_.platform = "gpu";
+    options_.num_partitions = 16;
+    options_.output_file = tsl::io::JoinPath(tmp_dir, "multi_host.executable");
+    options_.result_output_file =
+        tsl::io::JoinPath(tmp_dir, "multi_host_result.pb");
+  }
 
-TEST(XlaCompileMainDevicesPerHostTest, PassesFlagThroughToCompile) {
-  std::string tmp_dir = tsl::testing::TmpDir();
-  std::string hlo_path = tsl::io::JoinPath(tmp_dir, "multi_host.hlo");
-  ASSERT_THAT(tsl::WriteStringToFile(tsl::Env::Default(), hlo_path,
-                                     kAllReduceAcross16Partitions),
+  void UseTargetConfigFile() {
+    ASSERT_OK_AND_ASSIGN(gpu::GpuTargetConfig target_config,
+                         GetGpuTargetConfig());
+    options_.gpu_options.gpu_target_config_path = tsl::io::JoinPath(
+        tsl::testing::TmpDir(), "multi_host_target_config.txtpb");
+    ASSERT_THAT(tsl::WriteTextProto(tsl::Env::Default(),
+                                    options_.gpu_options.gpu_target_config_path,
+                                    target_config.ToProto()),
+                absl_testing::IsOk());
+  }
+
+  void ExpectExecutableWritten() {
+    std::string executable;
+    ASSERT_THAT(tsl::ReadFileToString(tsl::Env::Default(), options_.output_file,
+                                      &executable),
+                absl_testing::IsOk());
+    EXPECT_THAT(executable, Not(IsEmpty()));
+  }
+
+  XlaCompileOptions options_;
+};
+
+TEST_F(XlaCompileMainGpuTopologyTest, AcceptsInlineSpec) {
+  UseTargetConfigFile();
+  options_.gpu_options.gpu_topology = "1x2x8";
+  ASSERT_THAT(XlaCompileMain(options_), absl_testing::IsOk());
+  ExpectExecutableWritten();
+}
+
+TEST_F(XlaCompileMainGpuTopologyTest, AcceptsTopologyFile) {
+  UseTargetConfigFile();
+  options_.gpu_options.gpu_topology =
+      tsl::io::JoinPath(tsl::testing::TmpDir(), "multi_host_topology.txtpb");
+  ASSERT_THAT(tsl::WriteTextProto(tsl::Env::Default(),
+                                  options_.gpu_options.gpu_topology,
+                                  GpuTopology(/*platform_version=*/"",
+                                              /*num_partitions=*/2,
+                                              /*num_hosts_per_partition=*/1,
+                                              /*num_devices_per_host=*/8)
+                                      .ToProto()),
               absl_testing::IsOk());
+  ASSERT_THAT(XlaCompileMain(options_), absl_testing::IsOk());
+  ExpectExecutableWritten();
+}
 
-  ASSERT_OK_AND_ASSIGN(gpu::GpuTargetConfig target_config,
-                       GetGpuTargetConfig());
-  std::string target_config_path =
-      tsl::io::JoinPath(tmp_dir, "multi_host_target_config.txtpb");
-  ASSERT_THAT(tsl::WriteTextProto(tsl::Env::Default(), target_config_path,
-                                  target_config.ToProto()),
-              absl_testing::IsOk());
+TEST_F(XlaCompileMainGpuTopologyTest, TakesPlatformFromTargetPlatformVersion) {
+  if (PlatformUtil::CanonicalPlatformName("gpu").value_or("") != "cuda") {
+    GTEST_SKIP() << "The platform names used here are CUDA GPUs.";
+  }
+  options_.gpu_options.gpu_topology = "1x2x8";
+  options_.gpu_options.target_platform_version = "h100";
+  ASSERT_THAT(XlaCompileMain(options_), absl_testing::IsOk());
+  ExpectExecutableWritten();
+}
 
-  XlaCompileOptions options;
-  options.module_path = hlo_path;
-  options.platform = "gpu";
-  options.num_partitions = 16;
-  options.gpu_options.gpu_target_config_path = target_config_path;
-  options.gpu_options.num_devices_per_host = 8;
-  options.output_file = tsl::io::JoinPath(tmp_dir, "multi_host.executable");
-  options.result_output_file =
-      tsl::io::JoinPath(tmp_dir, "multi_host_result.pb");
+TEST_F(XlaCompileMainGpuTopologyTest, AcceptsSamePlatformSpelledDifferently) {
+  if (PlatformUtil::CanonicalPlatformName("gpu").value_or("") != "cuda") {
+    GTEST_SKIP() << "The platform names used here are CUDA GPUs.";
+  }
+  options_.gpu_options.gpu_topology = "h100:1x2x8";
+  options_.gpu_options.target_platform_version = "nvidia_h100";
+  ASSERT_THAT(XlaCompileMain(options_), absl_testing::IsOk());
+  ExpectExecutableWritten();
+}
 
-  ASSERT_THAT(XlaCompileMain(options), absl_testing::IsOk());
-
-  std::string executable;
-  ASSERT_THAT(tsl::ReadFileToString(tsl::Env::Default(), options.output_file,
-                                    &executable),
-              absl_testing::IsOk());
-  EXPECT_THAT(executable, Not(IsEmpty()));
+TEST_F(XlaCompileMainGpuTopologyTest, RejectsDifferentTargetPlatformVersion) {
+  options_.gpu_options.gpu_topology = "b200:1x2x8";
+  options_.gpu_options.target_platform_version = "h100";
+  EXPECT_THAT(XlaCompileMain(options_),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                     testing::HasSubstr("platform 'b200'")));
 }
 
 }  // namespace
