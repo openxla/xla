@@ -97,8 +97,8 @@ absl::Status UpdateCuptiTracerOptionsFromProfilerOptions(
                      }));
 
   ABSL_RETURN_IF_ERROR(SetValue<bool>(
-      profile_options, "gpu_enable_cupti_callback_graph_updates_trace",
-      input_keys, [&](bool value) {
+      profile_options, "gpu_enable_cupti_graph_updates_trace", input_keys,
+      [&](bool value) {
         if (value) {
           auto cbids = CuptiTracer::CreateCudaGraphNodeUpdateCallbackIds();
           tracer_options.cbids_selected.insert(
