@@ -722,6 +722,8 @@ absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
   // backend can support BF16/F8 operations without directly implementing a
   // BF16/F8 lowering for most ops.
   CpuFloatSupport bf16_support(BF16, call_library_for_instruction);
+  const bool preserve_bf16_multiply_reduce_rounding =
+      module->config().debug_options().xla_cpu_ftz();
 #ifdef XLA_ONEDNN
   bool use_onednn_graph =
       !is_host_offload &&
@@ -729,12 +731,15 @@ absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
       IsOneDnnCompatible(is_aot_compile);
   OneDnnFloatSupport onednn_bf16_support(BF16, call_library_for_instruction);
   if (use_onednn_custom_call || use_onednn_graph) {
-    pipeline.AddPass<FloatNormalization>(&onednn_bf16_support);
+    pipeline.AddPass<FloatNormalization>(
+        &onednn_bf16_support, preserve_bf16_multiply_reduce_rounding);
   } else {
-    pipeline.AddPass<FloatNormalization>(&bf16_support);
+    pipeline.AddPass<FloatNormalization>(
+        &bf16_support, preserve_bf16_multiply_reduce_rounding);
   }
 #else
-  pipeline.AddPass<FloatNormalization>(&bf16_support);
+  pipeline.AddPass<FloatNormalization>(&bf16_support,
+                                       preserve_bf16_multiply_reduce_rounding);
 #endif  // XLA_ONEDNN
   FloatSupport f8e5m2_support(F8E5M2, F16);
   pipeline.AddPass<FloatNormalization>(&f8e5m2_support);

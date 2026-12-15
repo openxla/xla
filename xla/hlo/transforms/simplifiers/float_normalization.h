@@ -34,11 +34,15 @@ namespace xla {
 // to the passed-in backend-specific FloatSupport instance.
 class FloatNormalization : public HloModulePass {
  public:
-  explicit FloatNormalization(const FloatSupport* float_support)
+  explicit FloatNormalization(
+      const FloatSupport* float_support,
+      bool preserve_bf16_multiply_reduce_rounding = false)
       : float_support_(float_support),
         name_("float-normalization-" +
               primitive_util::LowercasePrimitiveTypeName(
-                  float_support_->LowPrecisionType())) {}
+                  float_support_->LowPrecisionType())),
+        preserve_bf16_multiply_reduce_rounding_(
+            preserve_bf16_multiply_reduce_rounding) {}
 
   ~FloatNormalization() override = default;
   absl::string_view name() const override { return name_; }
@@ -53,6 +57,7 @@ class FloatNormalization : public HloModulePass {
  private:
   const FloatSupport* float_support_;
   std::string name_;
+  bool preserve_bf16_multiply_reduce_rounding_;
 };
 
 // A pass that unconditionally removes the mixed F32/BF16 uses in HLO

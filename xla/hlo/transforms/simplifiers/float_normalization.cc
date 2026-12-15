@@ -49,10 +49,13 @@ namespace {
 class FloatNormalizationVisitor : public DfsHloVisitorWithDefault {
  public:
   explicit FloatNormalizationVisitor(const FloatSupport* float_support,
-                                     FloatNormalization* float_normalization)
+                                     FloatNormalization* float_normalization,
+                                     bool preserve_bf16_multiply_reduce_rounding)
       : computation_(nullptr),
         float_support_(float_support),
-        float_normalization_(float_normalization) {}
+        float_normalization_(float_normalization),
+        preserve_bf16_multiply_reduce_rounding_(
+            preserve_bf16_multiply_reduce_rounding) {}
 
   bool changed() const { return changed_; }
   absl::Status DefaultAction(HloInstruction* hlo) override;
@@ -111,6 +114,7 @@ class FloatNormalizationVisitor : public DfsHloVisitorWithDefault {
   HloComputation* computation_;
   const FloatSupport* float_support_;
   FloatNormalization* float_normalization_;
+  const bool preserve_bf16_multiply_reduce_rounding_;
   bool changed_ = false;
 };
 
@@ -276,6 +280,26 @@ absl::Status FloatNormalizationVisitor::ChangeOutputTypeThenInsertConvertBack(
         to == HighPrecisionType() && from == LowPrecisionType()) {
       PrimitiveType user_type = user->shape().element_type();
       if (user_type == to) {
+        // On targets that flush subnormals, fusing the unrounded product
+        // into an FP32 sum can flush a partial sum that would stay normal
+        // if the product rounded to BF16 first.
+        bool preserve_rounding = false;
+        if (preserve_bf16_multiply_reduce_rounding_ && from == BF16 &&
+            to == F32 && hlo->opcode() == HloOpcode::kMultiply) {
+          for (const HloInstruction* consumer : user->users()) {
+            if (consumer->opcode() == HloOpcode::kReduce &&
+                consumer->operand_count() == 2 &&
+                consumer->to_apply()->root_instruction()->opcode() ==
+                    HloOpcode::kAdd) {
+              preserve_rounding = true;
+              break;
+            }
+          }
+        }
+        if (preserve_rounding) {
+          ABSL_RETURN_IF_ERROR(hlo->ReplaceUseWithDifferentShape(user, new_hlo));
+          continue;
+        }
         conversions_to_simplify.push_back(user);
         continue;
       }
@@ -700,7 +724,8 @@ absl::StatusOr<bool> FloatNormalization::RunImpl(
   auto computations_to_skip = CloneComputationsForNonNormalizingInstructions(
       module, execution_threads, float_support_);
 
-  FloatNormalizationVisitor visitor(float_support_, this);
+  FloatNormalizationVisitor visitor(float_support_, this,
+                                    preserve_bf16_multiply_reduce_rounding_);
   for (auto* comp : computations_to_visit) {
     if (computations_to_skip.contains(comp)) continue;
     ABSL_RETURN_IF_ERROR(comp->Accept(&visitor));

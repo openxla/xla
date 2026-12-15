@@ -79,6 +79,48 @@ class CpuFusionTest : public HloTestBase {
   }
 };
 
+class CpuBf16ReductionTest : public HloTestBase {
+  DebugOptions GetDebugOptionsForTest() const override {
+    DebugOptions options = HloTestBase::GetDebugOptionsForTest();
+    options.set_xla_cpu_ftz(true);
+    options.set_xla_allow_excess_precision(true);
+    return options;
+  }
+};
+
+TEST_F(CpuBf16ReductionTest, MultiplyRoundsBeforeFp32Sum) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule bf16_multiply_reduce
+    sum {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT add = f32[] add(lhs, rhs)
+    }
+    ENTRY main {
+      weights = bf16[2] parameter(0)
+      tangents = bf16[2] parameter(1)
+      products = bf16[2] multiply(weights, tangents)
+      wide = f32[2] convert(products)
+      zero = f32[] constant(0)
+      total = f32[] reduce(wide, zero), dimensions={0}, to_apply=sum
+      ROOT result = bf16[] convert(total)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  const Literal weights = LiteralUtil::CreateR1<bfloat16>(
+      {absl::bit_cast<bfloat16>(uint16_t{0x3f80}),
+       absl::bit_cast<bfloat16>(uint16_t{0x3913})});
+  const Literal tangents = LiteralUtil::CreateR1<bfloat16>(
+      {absl::bit_cast<bfloat16>(uint16_t{0x8080}),
+       absl::bit_cast<bfloat16>(uint16_t{0x00b0})});
+  ASSERT_OK_AND_ASSIGN(
+      const Literal result,
+      Execute(std::move(module), {&weights, &tangents}));
+  // The small positive product must not flush the negative normal result
+  // by making the fused accumulator subnormal.
+  EXPECT_EQ(absl::bit_cast<uint16_t>(result.Get<bfloat16>({})), 0x8080);
+}
+
 TEST_F(CpuFusionTest, FuseTwoElementwiseOps) {
   auto builder = HloComputation::Builder(TestName());
   auto input_literal1 = LiteralUtil::CreateR1<float>({1.0, 2.0, 3.0});
