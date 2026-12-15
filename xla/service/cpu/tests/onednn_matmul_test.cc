@@ -15,12 +15,27 @@ limitations under the License.
 
 #include <string>
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/strings/str_replace.h"
+#include "oneapi/dnnl/dnnl_threadpool.h"
+#include "xla/backends/cpu/transforms/onednn_contraction_rewriter.h"
 #include "xla/error_spec.h"
+#include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/test.h"
+#include "xla/literal.h"
+#include "xla/literal_util.h"
+#include "xla/pjrt/plugin/xla_cpu/cpu_client_options.h"
+#include "xla/pjrt/plugin/xla_cpu/xla_cpu_pjrt_client.h"
 #include "xla/service/cpu/onednn_util.h"
+#include "xla/service/hlo_runner.h"
 #include "xla/tests/hlo_interpreter_reference_mixin.h"
 #include "xla/tests/hlo_test_base.h"
+#include "xla/tsl/platform/env.h"
+#include "xla/tsl/platform/threadpool.h"
+
+#define EIGEN_USE_THREADS
+#include "unsupported/Eigen/CXX11/Tensor"
 
 namespace xla {
 namespace cpu {
@@ -1188,6 +1203,65 @@ TEST_F(MatmulTest, SimpleBiasTestF16_PARAM_F16) {
   EXPECT_TRUE(RunAndCompare(matmul_module_str, ErrorSpec{1e-2, 1e-2}));
   MatchOptimizedHlo(matmul_module_str, fused_matmul_bias_);
 }
+
+namespace {
+
+TEST_F(MatmulTest, PackedScratchSurvivesDifferentPools) {
+  if (DNNL_CPU_THREADING_RUNTIME != DNNL_RUNTIME_THREADPOOL) {
+    GTEST_SKIP() << "Requires the oneDNN threadpool runtime.";
+  }
+  int previous;
+  ASSERT_EQ(dnnl_threadpool_interop_get_max_concurrency(&previous),
+            dnnl_success);
+  absl::Cleanup restore = [previous] {
+    dnnl_threadpool_interop_set_max_concurrency(previous);
+  };
+  constexpr char kHlo[] = R"hlo(
+    ENTRY main {
+      x = bf16[512,512]{1,0} parameter(0)
+      rows = s32[512,512]{1,0} iota(), iota_dimension=0
+      cols = s32[512,512]{1,0} iota(), iota_dimension=1
+      diag = pred[512,512]{1,0} compare(rows, cols), direction=EQ
+      w = bf16[512,512]{1,0} convert(diag)
+      first = bf16[512,512]{1,0} custom-call(x, w),
+        custom_call_target="__onednn$matmul",
+        backend_config={"onednn_matmul_config":{}}
+      ROOT second = bf16[512,512]{1,0} custom-call(first, w),
+        custom_call_target="__onednn$matmul",
+        backend_config={"onednn_matmul_config":{}}
+    })hlo";
+  // A reorder on the one-thread pool must not change the next scratch plan.
+  tsl::thread::ThreadPool compile_pool(tsl::Env::Default(), "compile", 1);
+  OneDnnContractionRewriter pass(4, &compile_pool, /*graph_enabled=*/false);
+  ASSERT_OK_AND_ASSIGN(auto module, RunAndCheckHloRewrite(kHlo, &pass));
+  const auto calls = FindInstructions(module.get(), HloOpcode::kCustomCall);
+  ASSERT_EQ(calls.size(), 2);
+  for (const HloInstruction* call : calls) {
+    EXPECT_EQ(call->operand(1)->shape().dimensions().size(), 1);
+  }
+  ASSERT_OK_AND_ASSIGN(bool changed, pass.Run(module.get()));
+  EXPECT_FALSE(changed);
+
+  tsl::thread::ThreadPool pool(tsl::Env::Default(), "execute", 8);
+  Eigen::ThreadPoolDevice device(pool.AsEigenThreadPool(), pool.NumThreads());
+  CpuClientOptions options;
+  options.asynchronous = false;
+  options.intra_op_device = &device;
+  ASSERT_OK_AND_ASSIGN(auto client, GetXlaPjrtCpuClient(options));
+  HloRunner runner(std::move(client));
+  Literal input =
+      LiteralUtil::CreateFullWithDescendingLayout({512, 512}, bfloat16(0));
+  auto values = input.data<bfloat16>();
+  for (int i = 0; i < values.size(); ++i) {
+    values[i] = bfloat16(i % 7);
+  }
+  ASSERT_OK_AND_ASSIGN(
+      Literal output,
+      runner.Execute(std::move(module), {&input}, /*run_hlo_passes=*/false));
+  EXPECT_EQ(output, input);
+}
+
+}  // namespace
 
 TEST_F(MatmulTest, TestF32NonConstantWeights) {
   const char* matmul_module_str = R"(

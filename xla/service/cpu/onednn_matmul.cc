@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/service/cpu/onednn_matmul.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
@@ -34,7 +35,6 @@ limitations under the License.
 #include "oneapi/dnnl/dnnl.hpp"
 #include "oneapi/dnnl/dnnl_common.hpp"
 #include "oneapi/dnnl/dnnl_types.h"
-#include "tsl/platform/cpu_info.h"
 #include "unsupported/Eigen/CXX11/Tensor"
 #include "xla/executable_run_options.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -45,6 +45,7 @@ limitations under the License.
 #include "xla/service/cpu/backend_config.pb.h"
 #include "xla/service/cpu/onednn_config.pb.h"
 #include "xla/shape.h"
+#include "tsl/platform/cpu_info.h"
 
 #define EIGEN_USE_THREADS
 
@@ -241,6 +242,9 @@ void ExecuteOneDnnMatMul(OneDnnMatMulConfig matmul_config,
   if (matmul_config.optimization_config().user_scratchpad()) {
     MemrefInfo scratch_minfo(resources.result_memrefs[1].get());
     auto scratchpad_md = matmul_pd->scratchpad_desc();
+    const std::size_t provided_size = scratch_minfo.GetOneDnnDims()[0];
+    CHECK_LE(scratchpad_md.get_size(), provided_size)
+        << "XLA-provided oneDNN matmul scratchpad is too small.";
     resources.scratch_mem =
         memory(scratchpad_md, cpu_engine, scratch_minfo.Data());
     matmul_args.insert({DNNL_ARG_SCRATCHPAD, resources.scratch_mem});

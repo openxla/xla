@@ -120,6 +120,7 @@ TEST_F(OneDnnOpThunkSerdesTest, MatMul) {
   OneDnnMatMulConfig config;
   config.set_transpose_a(true);
   config.set_transpose_b(false);
+  config.set_primitive_concurrency(4);
 
   ASSERT_OK_AND_ASSIGN(auto thunk,
                        OneDnnOpThunk::Create("__onednn$matmul", Thunk::Info(),
