@@ -79,20 +79,12 @@ absl::StatusOr<ncclWindow_t> RegisterWindow(
   auto window = std::make_unique<ncclWindow_t>(nullptr);
   absl::Status status = XLA_NCCL_STATUS(ncclCommWindowRegister(
       comm_state.comm, addr.opaque(), addr.size(), window.get(), win_flags));
-  if (comm_state.blocking) {
-    ncclResult_t state = ncclInProgress;
-    if (ncclCommGetAsyncError(comm_state.comm, &state) == ncclSuccess &&
-        state == ncclSuccess) {
-      if (!status.ok()) {
-        return status;
-      }
-      return *window;
-    }
-  }
   if (status.ok()) {
     status = PollUntilDone(comm_state.comm, cancel);
   }
   if (!status.ok()) {
+    // The requested blocking mode can be overridden by NCCL, so it cannot
+    // establish whether NCCL has finished using the output storage.
     // Abort joins the pending NCCL work before its output storage is freed.
     // Clear the shared handle first to prevent reuse after a failed abort.
     ncclComm_t comm = comm_state.ReleaseComm();
@@ -103,8 +95,8 @@ absl::StatusOr<ncclWindow_t> RegisterWindow(
       LOG(WARNING) << "Leaking NCCL window output storage after failed abort";
       (void)window.release();
     }
-    return status;
   }
+  ABSL_RETURN_IF_ERROR(status);
   return *window;
 }
 

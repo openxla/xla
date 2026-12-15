@@ -37,6 +37,11 @@ struct NcclCommState {
     return num_symmetric_windows > 0;
   }
 
+  bool IsAborted() const ABSL_LOCKS_EXCLUDED(mutex) {
+    absl::MutexLock lock(mutex);
+    return comm == nullptr;
+  }
+
   // Detaches the handle for teardown and clears its window count.
   ncclComm_t ReleaseComm() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) {
     num_symmetric_windows = 0;
@@ -57,7 +62,7 @@ struct NcclCommState {
   // See:
   // https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/threadsafety.html
   // Therefore all NCCL API calls are guarded by this mutex.
-  absl::Mutex mutex;
+  mutable absl::Mutex mutex;
 };
 
 //===----------------------------------------------------------------------===//

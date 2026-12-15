@@ -372,17 +372,10 @@ NcclCommunicator::CreateSymmetricMemory(se::DeviceAddressBase addr,
         auto memory = NcclSymmetricMemory::Create(comm_, addr, executor_,
                                                   stream_executor_, *cancel_,
                                                   symmetric_window);
-        if (!memory.ok()) {
-          bool aborted = false;
-          {
-            absl::MutexLock lock(comm_->mutex);
-            aborted = comm_->comm == nullptr;
-          }
-          if (aborted) {
-            // Registration failed and the communicator can no longer be used.
-            // Cancel queued operations that would use it.
-            cancel_->Cancel();
-          }
+        if (!memory.ok() && comm_->IsAborted()) {
+          // Registration failed and the communicator can no longer be used.
+          // Cancel queued operations that would use it.
+          cancel_->Cancel();
         }
         return memory;
       });

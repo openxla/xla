@@ -53,6 +53,7 @@ limitations under the License.
 #include "xla/backends/gpu/collectives/gpu_collectives.h"
 #include "xla/backends/gpu/collectives/gpu_communicator.h"
 #include "xla/backends/gpu/collectives/nccl_symmetric_memory.h"
+#include "xla/backends/gpu/collectives/nccl_types.h"
 #include "xla/core/collectives/rank_id.h"
 #include "xla/core/collectives/reduction_kind.h"
 #include "xla/core/collectives/registered_memory.h"
@@ -318,6 +319,45 @@ TEST_P(NcclCommunicatorRegistrationTest, WindowAddressLookupFailsAfterAbort) {
   EXPECT_THAT(memory->multimem_addr(),
               StatusIs(absl::StatusCode::kFailedPrecondition,
                        HasSubstr("communicator has been torn down")));
+}
+
+// A registration error must invalidate existing windows and cancel later
+// operations even when the requested blocking mode differs from NCCL's mode.
+TEST_P(NcclCommunicatorRegistrationTest, RegistrationErrorAbortsCommunicator) {
+  ASSERT_OK_AND_ASSIGN(se::Platform * platform,
+                       se::PlatformManager::PlatformWithName("CUDA"));
+  ASSERT_OK_AND_ASSIGN(auto executors, CreateExecutors(platform, 1));
+  ASSERT_OK_AND_ASSIGN(
+      auto comms,
+      CreateCommunicators(executors, {kD0}, /*blocking=*/GetParam()));
+  if (!comms[0]->SupportsDeviceComm()) {
+    GTEST_SKIP() << "GPU communicator does not support symmetric memory";
+  }
+  ASSERT_OK_AND_ASSIGN(auto allocators, CreateMemoryAllocators(executors));
+  ASSERT_OK_AND_ASSIGN(auto allocs, Allocate(allocators, 1024));
+  ASSERT_OK_AND_ASSIGN(auto memory,
+                       comms[0]->CreateSymmetricMemory(allocs[0]->address()));
+  auto* comm = dynamic_cast<NcclCommunicator*>(comms[0].get());
+  ASSERT_NE(comm, nullptr);
+  const std::shared_ptr<NcclCommState> state = comm->comm_state();
+  EXPECT_FALSE(state->IsAborted());
+
+  EXPECT_THAT(
+      comms[0]->CreateSymmetricMemory(se::DeviceAddressBase(nullptr, 1024)),
+      StatusIs(absl::StatusCode::kInternal, HasSubstr("invalid argument")));
+
+  EXPECT_TRUE(state->IsAborted());
+  EXPECT_THAT(comm->HealthCheck(),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("NcclCommunicator aborted")));
+  EXPECT_THAT(comms[0]->CreateSymmetricMemory(allocs[0]->address()),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("NcclCommunicator aborted")));
+  EXPECT_THAT(memory->peer_addr(RankId(0)),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("communicator has been torn down")));
+  // Owner cleanup must tolerate the handle already being released.
+  EXPECT_OK(comm->Abort());
 }
 
 // Verify that the low-level registration rejects a pre-cancelled token

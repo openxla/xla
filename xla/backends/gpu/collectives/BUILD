@@ -537,6 +537,7 @@ xla_test(
         ":nccl_communicator",
         ":nccl_or_rccl_collectives",  # buildcleaner: keep
         ":nccl_symmetric_memory",
+        ":nccl_types",
         "//xla:debug_options_flags",
         "//xla:future",
         "//xla:xla_data_proto_cc",
