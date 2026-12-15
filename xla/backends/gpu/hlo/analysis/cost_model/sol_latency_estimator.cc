@@ -15,12 +15,14 @@ limitations under the License.
 
 #include "xla/backends/gpu/hlo/analysis/cost_model/sol_latency_estimator.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
 
+#include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -44,13 +46,17 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/transforms/hlo_scheduling/latency_hiding_scheduler.h"
 #include "xla/hlo/utils/hlo_query.h"
+#include "xla/primitive_util.h"
 #include "xla/service/collective_ops_utils.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/hlo_cost_analysis.h"
+#include "xla/shape.h"
+#include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/util.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla {
 namespace gpu {
@@ -591,6 +597,66 @@ LatencyEstimator::TimeCost SolLatencyEstimator::NodeCost(
     cost_in_us = absl::ToDoubleMicroseconds(total_estimated_time);
     VLOG(10) << "NodeCost: Fusion cost from gpu_performance_model for "
              << instr->name() << ": " << cost_in_us << " us";
+  } else if (instr->opcode() == HloOpcode::kCustomCall &&
+             (cost_analysis_->flop_count(*instr) > 0 ||
+              instr->IsCustomCall("mosaic_gpu_v2"))) {
+    // Estimate custom-call latency via roofline using explicit cost estimates
+    // (e.g. cost_estimate_json parsed by GpuHloCostAnalysis) or, for
+    // mosaic_gpu_v2 kernels without a cost estimate, an HBM bandwidth lower
+    // bound from operand/output sizes.
+    const double flops = cost_analysis_->flop_count(*instr);
+    double bytes_accessed = cost_analysis_->bytes_accessed(*instr);
+    if (bytes_accessed <= 0.0 && instr->IsCustomCall("mosaic_gpu_v2")) {
+      const auto* custom_call = Cast<HloCustomCallInstruction>(instr);
+      absl::flat_hash_set<int64_t> aliased_operands;
+      for (const auto& [output_idx, operand_pair] :
+           custom_call->output_to_operand_aliasing()) {
+        aliased_operands.insert(operand_pair.first);
+      }
+      auto accumulate_shape_bytes = [&](const Shape& shape) {
+        ShapeUtil::ForEachSubshape(
+            shape, [&](const Shape& subshape, const ShapeIndex&) {
+              if (subshape.IsArray()) {
+                bytes_accessed += shape_size_function_(subshape);
+              }
+            });
+      };
+      for (int64_t i = 0; i < instr->operand_count(); ++i) {
+        if (!aliased_operands.contains(i)) {
+          accumulate_shape_bytes(instr->operand(i)->shape());
+        }
+      }
+      accumulate_shape_bytes(instr->shape());
+    }
+    double compute_us = 0.0;
+    if (flops > 0.0) {
+      PrimitiveType compute_dtype = F32;
+      ShapeUtil::ForEachSubshape(
+          instr->shape(), [&](const Shape& subshape, const ShapeIndex&) {
+            if (compute_dtype == F32 && subshape.IsArray() &&
+                primitive_util::IsFloatingPointType(subshape.element_type())) {
+              compute_dtype = subshape.element_type();
+            }
+          });
+      int64_t peak_ops_per_ns =
+          GpuPerformanceModelBase::CalculatePeakMatrixOpsPerNs(gpu_info_,
+                                                               compute_dtype);
+      if (peak_ops_per_ns > 0) {
+        compute_us = (flops / static_cast<double>(peak_ops_per_ns)) / 1000.0;
+      }
+    }
+    double memory_us = 0.0;
+    if (bytes_accessed > 0.0 && gpu_info_.memory_bandwidth() > 0) {
+      memory_us =
+          (bytes_accessed / static_cast<double>(gpu_info_.memory_bandwidth())) *
+          1e6;
+    }
+    const double roofline_us = std::max(compute_us, memory_us);
+    cost_in_us = roofline_us > 0.0 ? roofline_us
+                                   : 0.01 * latency_estimator_->NodeCost(instr);
+    VLOG(10) << "NodeCost: Roofline cost for custom-call " << instr->name()
+             << " (flops=" << flops << ", bytes=" << bytes_accessed
+             << "): " << cost_in_us << " us";
   } else {
     cost_in_us = 0.01 * latency_estimator_->NodeCost(instr);
     VLOG(10) << "NodeCost: Fallback cost for " << instr->name() << ": "

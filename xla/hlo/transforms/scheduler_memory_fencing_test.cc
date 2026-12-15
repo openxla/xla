@@ -357,5 +357,44 @@ TEST_F(SchedulerMemoryFencingTest, SkipsWhenSlackExceedsRemainingWindows) {
   EXPECT_THAT(Instr(module.get(), "wg")->control_successors(), IsEmpty());
 }
 
+TEST_F(SchedulerMemoryFencingTest, DoesNotFenceAcrossIndependentBranches) {
+  // Reference memory-minimizing schedule executes all of Branch 1 (async depth
+  // up to 2) before starting Branch 2 (async depth 0). Fencing Branch 1's late
+  // large buffer user onto Branch 2's early async start would serialize the two
+  // independent branches.
+  constexpr absl::string_view kHlo = R"(
+HloModule m, is_scheduled=true
+
+ENTRY entry {
+  p0 = f32[16]{0} parameter(0)
+  p1 = f32[16]{0} parameter(1)
+  p_big = f32[1024,1024]{1,0} parameter(2)
+
+  b1_cp1s = (f32[16]{0}, f32[16]{0}) collective-permute-start(p0), source_target_pairs={{0,1},{1,0}}
+  b1_cp1d = f32[16]{0} collective-permute-done(b1_cp1s)
+  b1_cp2s = (f32[16]{0}, f32[16]{0}) collective-permute-start(b1_cp1d), source_target_pairs={{0,1},{1,0}}
+  b1_cp2d = f32[16]{0} collective-permute-done(b1_cp2s)
+  b1_s = f32[1]{0} slice(b1_cp2d), slice={[0:1]}
+  b1_r = f32[] reshape(b1_s)
+  b1_b = f32[1024,1024]{1,0} broadcast(b1_r), dimensions={}
+  b1_big = f32[1024,1024]{1,0} add(p_big, b1_b)
+  b1_out = f32[1024,1024]{1,0} multiply(b1_big, b1_big)
+
+  b2_cp1s = (f32[16]{0}, f32[16]{0}) collective-permute-start(p1), source_target_pairs={{0,1},{1,0}}
+  b2_cp1d = f32[16]{0} collective-permute-done(b2_cp1s)
+  b2_cp2s = (f32[16]{0}, f32[16]{0}) collective-permute-start(b2_cp1d), source_target_pairs={{0,1},{1,0}}
+  b2_cp2d = f32[16]{0} collective-permute-done(b2_cp2s)
+  ROOT r = (f32[1024,1024]{1,0}, f32[16]{0}) tuple(b1_out, b2_cp2d)
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(
+      bool changed, RunFencing(module.get(), /*size_threshold_bytes=*/kMebibyte,
+                               /*slack_windows=*/0));
+  EXPECT_FALSE(changed);
+  EXPECT_THAT(Instr(module.get(), "b1_out")->control_successors(), IsEmpty());
+  EXPECT_OK(module->schedule().Verify());
+}
+
 }  // namespace
 }  // namespace xla

@@ -24,6 +24,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "xla/hlo/analysis/hlo_reachability.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -431,12 +432,58 @@ TEST_F(CollectivePermuteCombinerTest,
 
   ASSERT_EQ(CollectivePermuteCount(*module), 4);
 
-  // Default behavior is break, so it should result in 3 ops.
+  // Default behavior does not serialize independent branches by combining
+  // cp_b (depth=1, height=0) with cp_c (depth=0, height=1), so all 4 ops stay
+  // uncombined and the critical path remains 2 instead of increasing to 3.
   CollectivePermuteCombiner combine(1024 * 1024, kMaxCombineCount);
   TF_ASSERT_OK_AND_ASSIGN(bool changed, combine.Run(module.get()));
 
+  EXPECT_FALSE(changed);
+  EXPECT_EQ(CollectivePermuteCount(*module), 4);
+}
+
+TEST_F(CollectivePermuteCombinerTest, DoesNotSerializeParallelBranches) {
+  // Two independent 2-layer branches where each layer has two independent
+  // collective-permutes (like K and V halo exchanges). Within each layer, K and
+  // V should combine, but Branch 1's layer 1 must NOT combine with Branch 2's
+  // layer 0 (which would serialize Branch 2 behind Branch 1).
+  constexpr absl::string_view kHlo = R"(
+HloModule ParallelBranches
+
+ENTRY main {
+  p0 = f32[256]{0} parameter(0)
+  p1 = f32[256]{0} parameter(1)
+
+  b1_l0_k = f32[256]{0} collective-permute(p0), source_target_pairs={{0,1}}
+  b1_l0_v = f32[256]{0} collective-permute(p0), source_target_pairs={{0,1}}
+  b1_l0 = f32[256]{0} add(b1_l0_k, b1_l0_v)
+  b1_l1_k = f32[256]{0} collective-permute(b1_l0), source_target_pairs={{0,1}}
+  b1_l1_v = f32[256]{0} collective-permute(b1_l0), source_target_pairs={{0,1}}
+  b1_out = f32[256]{0} add(b1_l1_k, b1_l1_v)
+
+  b2_l0_k = f32[256]{0} collective-permute(p1), source_target_pairs={{0,1}}
+  b2_l0_v = f32[256]{0} collective-permute(p1), source_target_pairs={{0,1}}
+  b2_l0 = f32[256]{0} add(b2_l0_k, b2_l0_v)
+  b2_l1_k = f32[256]{0} collective-permute(b2_l0), source_target_pairs={{0,1}}
+  b2_l1_v = f32[256]{0} collective-permute(b2_l0), source_target_pairs={{0,1}}
+  b2_out = f32[256]{0} add(b2_l1_k, b2_l1_v)
+
+  ROOT root = f32[256]{0} add(b1_out, b2_out)
+})";
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  CollectivePermuteCombiner combine(1024 * 1024, kMaxCombineCount);
+  TF_ASSERT_OK_AND_ASSIGN(bool changed, combine.Run(module.get()));
   EXPECT_TRUE(changed);
-  EXPECT_EQ(CollectivePermuteCount(*module), 3);
+  // 4 combined ops (one per layer per branch), no cross-branch serialization.
+  EXPECT_EQ(CollectivePermuteCount(*module), 4);
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  const HloInstruction* b1_out = root->operand(0);
+  const HloInstruction* b2_out = root->operand(1);
+  auto reachability = HloReachabilityMap::Build(module->entry_computation());
+  EXPECT_FALSE(reachability->IsReachable(b1_out->operand(0)->operand(0),
+                                         b2_out->operand(0)->operand(0)));
+  EXPECT_FALSE(reachability->IsReachable(b2_out->operand(0)->operand(0),
+                                         b1_out->operand(0)->operand(0)));
 }
 
 TEST_F(CollectivePermuteCombinerTest, DeduplicateCombinedOperandsEnabled) {

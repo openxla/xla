@@ -68,6 +68,10 @@ class AllGatherCombiner : public HloModulePass {
       absl::Span<HloInstruction* const>, HloInstruction*)>;
 
  protected:
+  static absl::Status CombineAllGathers(
+      absl::Span<HloInstruction* const> to_combine, bool combine_by_dim,
+      const PostCombineFn& post_combine);
+
   absl::StatusOr<bool> RunImpl(
       HloModule* module,
       const absl::flat_hash_set<absl::string_view>& execution_threads) override;

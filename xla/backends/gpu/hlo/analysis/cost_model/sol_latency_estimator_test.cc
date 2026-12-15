@@ -30,6 +30,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/collective_interpolator.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/sol_gpu_cost_model.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -1378,6 +1379,60 @@ TEST_F(TritonAllReduceSchedulerTest, AsyncNcclAllReduceNodeCostIsLow) {
   // kLowCost = 1.0 µs: async collective start is treated as negligible node
   // cost because its latency is hidden by GetLatencyBetween.
   EXPECT_EQ(node_cost, absl::Microseconds(1));
+}
+
+TEST_F(TritonAllReduceSchedulerTest, MosaicGpuCostEstimateRoofline) {
+  constexpr absl::string_view kHlo = R"(
+HloModule m
+
+ENTRY e {
+  q = bf16[5632,16,256] parameter(0)
+  k = bf16[45056,16,256] parameter(1)
+  v = bf16[45056,16,256] parameter(2)
+  ROOT out = bf16[5632,16,256] custom-call(q, k, v),
+    custom_call_target="mosaic_gpu_v2",
+    backend_config="{cost_estimate_json = \"{\\\"flops\\\": 4157302669312, \\\"bytes_accessed\\\": 876314624}\"}"
+})";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  const HloInstruction* mosaic =
+      module->entry_computation()->root_instruction();
+  absl::Duration node_cost = NodeCost(*mosaic, module->entry_computation());
+  const int64_t peak_ops_per_ns =
+      GpuPerformanceModelBase::CalculatePeakMatrixOpsPerNs(gpu_device_info_,
+                                                           BF16);
+  const int64_t expected_compute_us =
+      static_cast<int64_t>((4157302669312.0 / peak_ops_per_ns) / 1000.0);
+  // Roofline uses FLOPs from cost_estimate_json instead of the 10 µs fallback.
+  EXPECT_GT(node_cost, absl::Microseconds(1000));
+  EXPECT_NEAR(absl::ToDoubleMicroseconds(node_cost), expected_compute_us, 10.0);
+}
+
+TEST_F(TritonAllReduceSchedulerTest,
+       MosaicGpuWithoutCostEstimateUsesHbmLowerBound) {
+  constexpr absl::string_view kHlo = R"(
+HloModule m
+
+ENTRY e {
+  q = bf16[5632,16,256] parameter(0)
+  k = bf16[45056,16,256] parameter(1)
+  v = bf16[45056,16,256] parameter(2)
+  ROOT out = bf16[5632,16,256] custom-call(q, k, v),
+    custom_call_target="mosaic_gpu_v2"
+})";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  const HloInstruction* mosaic =
+      module->entry_computation()->root_instruction();
+  absl::Duration node_cost = NodeCost(*mosaic, module->entry_computation());
+  const double expected_bytes =
+      (5632.0 + 45056.0 + 45056.0 + 5632.0) * 16.0 * 256.0 * 2.0;
+  const double expected_us =
+      (expected_bytes /
+       static_cast<double>(gpu_device_info_.memory_bandwidth())) *
+      1e6;
+  // Without cost_estimate_json, mosaic_gpu_v2 falls back to its HBM lower bound
+  // rather than the 10 µs approximate fallback.
+  EXPECT_GT(node_cost, absl::Microseconds(100));
+  EXPECT_NEAR(absl::ToDoubleMicroseconds(node_cost), expected_us, 10.0);
 }
 
 }  // namespace
