@@ -3144,6 +3144,8 @@ EmitFullyTiledSequentialDimensions(
   return bindings;
 }
 
+namespace {
+
 // Splits the schedule's flat tile grid into `rows` x `n_tiles`, `n_tiles`
 // being the fastest-varying block count.
 //
@@ -3195,6 +3197,8 @@ bool GetRaggedContractingGrid(const TilingSpace& tiling_space,
   n_tiles = schedule.num_tiles / rows;
   return true;
 }
+
+}  // namespace
 
 // Applies the Triton GROUP_SIZE L2 swizzle to the program id of ragged-dot
 // fusions that set BlockLevelFusionConfig.group_size > 1. The swizzle walks
