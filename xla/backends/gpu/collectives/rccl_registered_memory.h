@@ -21,6 +21,7 @@ limitations under the License.
 
 #include "absl/status/statusor.h"
 #include "rocm/include/rccl/rccl.h"
+#include "xla/backends/gpu/collectives/rccl_types.h"
 #include "xla/core/collectives/registered_memory.h"
 #include "xla/stream_executor/device_address.h"
 
@@ -41,17 +42,18 @@ class RcclRegisteredMemory final : public RegisteredMemory {
   ~RcclRegisteredMemory() final;
 
   static absl::StatusOr<std::unique_ptr<RcclRegisteredMemory>> Create(
-      ncclComm_t comm, stream_executor::DeviceAddressBase addr);
+      std::shared_ptr<RcclCommState> comm_state,
+      stream_executor::DeviceAddressBase addr);
 
   stream_executor::DeviceAddressBase addr() const final;
 
   std::string ToString() const final;
 
  private:
-  RcclRegisteredMemory(ncclComm_t comm, void* handle,
+  RcclRegisteredMemory(std::shared_ptr<RcclCommState> comm, void* handle,
                        stream_executor::DeviceAddressBase addr);
 
-  ncclComm_t comm_;
+  std::shared_ptr<RcclCommState> comm_;
   void* handle_;
   stream_executor::DeviceAddressBase addr_;
 };
