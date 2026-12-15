@@ -19,9 +19,12 @@ limitations under the License.
 #include <optional>
 #include <string>
 
+#include "absl/functional/function_ref.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
@@ -40,6 +43,11 @@ limitations under the License.
 #include "xla/util.h"
 
 namespace xla::gpu {
+namespace {
+constexpr char kCollectiveSyncAttr[] = "sync_collective";
+constexpr char kSuggestedCombinerThresholdAttr[] =
+    "suggested_combiner_threshold";
+}  // namespace
 
 absl::Status AppendPipelinedInstruction(HloInstruction* instr,
                                         HloInstruction* new_while_instr) {
@@ -155,6 +163,72 @@ void AppendFrontendAttributesToCombinerKey(const HloInstruction* instruction,
     return;
   }
   append_attribute(kCollectiveGroupKeyAttr, *collective_group_key);
+}
+
+void AnnotateAsCombinableSyncCollective(HloInstruction* instr) {
+  instr->add_frontend_attribute(kCollectiveSyncAttr, "true");
+}
+
+bool IsCombinableSyncCollective(const HloInstruction& instr) {
+  return instr.get_frontend_attribute(kCollectiveSyncAttr).value_or("false") ==
+         "true";
+}
+
+bool ContainsCombinableSyncCollective(const HloModule& module) {
+  for (const HloComputation* computation : module.computations()) {
+    for (const HloInstruction* instr : computation->instructions()) {
+      if (IsCombinableSyncCollective(*instr)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+std::optional<int64_t> SuggestedCombinerThreshold(const HloModule& module) {
+  auto it =
+      module.frontend_attributes().map().find(kSuggestedCombinerThresholdAttr);
+  if (it == module.frontend_attributes().map().end()) {
+    return std::nullopt;
+  }
+  int64_t combiner_threshold;
+  if (!absl::SimpleAtoi(it->second, &combiner_threshold)) {
+    return std::nullopt;
+  }
+  return combiner_threshold;
+}
+
+void AnnotateWithSuggestedCombinerThreshold(HloModule* module,
+                                            int64_t combiner_threshold) {
+  module->add_frontend_attribute(kSuggestedCombinerThresholdAttr,
+                                 absl::StrCat(combiner_threshold));
+}
+
+absl::StatusOr<bool> RunGpuCollectiveCombiner(
+    const HloModule& module, int64_t* combine_threshold_in_bytes,
+    int64_t default_combine_threshold_in_bytes,
+    absl::FunctionRef<absl::StatusOr<bool>()> run_default_combiner,
+    absl::FunctionRef<absl::StatusOr<bool>()> run_custom_combiner) {
+  if (combine_threshold_in_bytes == nullptr) {
+    return absl::InvalidArgumentError(
+        "combine_threshold_in_bytes must not be null.");
+  }
+  if (*combine_threshold_in_bytes != default_combine_threshold_in_bytes) {
+    return run_default_combiner();
+  }
+  // Combine pipelined and sync collectives up to the suggested threshold first,
+  // then combine the remaining collectives up to the default threshold.
+  bool changed = false;
+  if (std::optional<int64_t> suggested_threshold =
+          SuggestedCombinerThreshold(module)) {
+    *combine_threshold_in_bytes = *suggested_threshold;
+    absl::StatusOr<bool> combined = run_custom_combiner();
+    *combine_threshold_in_bytes = default_combine_threshold_in_bytes;
+    ABSL_ASSIGN_OR_RETURN(bool custom_changed, combined);
+    changed |= custom_changed;
+  }
+  ABSL_ASSIGN_OR_RETURN(bool default_changed, run_default_combiner());
+  return changed || default_changed;
 }
 
 }  // namespace xla::gpu
