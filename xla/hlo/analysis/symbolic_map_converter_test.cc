@@ -177,5 +177,20 @@ TEST_F(SymbolicMapConverterTest, ConvertAffineToSymbolicExpr) {
             expected_symbolic_expr);
 }
 
+TEST_F(SymbolicMapConverterTest, SharedDagRoundTripIsLinearInUniqueNodes) {
+  // Depth-50 diamond DAG has 2^50 unfolded paths and 51 unique nodes; build
+  // with `mod` so MLIR's AffineExpr constructor does not fold the levels.
+  mlir::AffineExpr d0 = mlir::getAffineDimExpr(0, &context_);
+  mlir::AffineExpr affine_dag = d0;
+  for (int i = 0; i < 50; ++i) {
+    affine_dag = (affine_dag + affine_dag) % (1000 + i);
+  }
+  mlir::AffineMap affine_map =
+      mlir::AffineMap::get(/*dimCount=*/1, /*symbolCount=*/0,
+                           {affine_dag, affine_dag + 1}, &context_);
+  SymbolicMap symbolic_map = AffineMapToSymbolicMap(affine_map);
+  EXPECT_EQ(SymbolicMapToAffineMap(symbolic_map), affine_map);
+}
+
 }  // namespace
 }  // namespace xla

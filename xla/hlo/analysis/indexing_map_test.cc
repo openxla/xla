@@ -18,6 +18,7 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -2054,6 +2055,40 @@ TEST_F(IndexingMapTest, ComputeResultRanges) {
   indexing_map.ClearConstraints();
   EXPECT_THAT(indexing_map.ComputeResultRanges(),
               ElementsAre(Interval{0, 16}, Interval{0, 63}));
+}
+
+TEST_F(IndexingMapTest,
+       RescaleSymbolsSkipsRTVarsAndMemoizesSharedDagSimplification) {
+  SymbolicExpr d0 = CreateDimExpr(0, &mlir_context_);
+  SymbolicExpr s0 = CreateSymbolExpr(0, /*num_dims=*/1, &mlir_context_);
+  SymbolicExpr rt0 = CreateSymbolExpr(1, /*num_dims=*/1, &mlir_context_);
+  IndexingMap map(SymbolicMap::Get(&mlir_context_, 1, 2, {d0 + s0 + rt0}),
+                  {IndexingMap::Variable{0, 7}}, {IndexingMap::Variable{0, 8}},
+                  {IndexingMap::Variable{0, 8}},
+                  {{s0 % 4, Interval{0, 0}}, {rt0 % 4, Interval{0, 0}}});
+  EXPECT_TRUE(map.RescaleSymbols());
+  EXPECT_EQ(map.GetSymbolBound(0), (Interval{0, 2}));
+  EXPECT_EQ(map.GetSymbolBound(1), (Interval{0, 8}));
+  EXPECT_EQ(map.GetConstraintsCount(), 1);
+
+  // Depth-50 diamond DAG over `mod` exercises `GetUsedParameters`,
+  // `RangeEvaluator`, and `SymbolicExprSimplifier` memoization without folding.
+  SymbolicExpr dag = d0 + s0;
+  for (int i = 0; i < 50; ++i) {
+    dag = (dag + dag) % (1000 + i);
+  }
+  UsedParameters used = GetUsedParameters({dag}, /*num_dims=*/1);
+  EXPECT_THAT(used.dimension_ids, ElementsAre(0));
+  EXPECT_THAT(used.symbol_ids, ElementsAre(0));
+
+  IndexingMap dag_map = IndexingMap::FromTensorSizes(
+      SymbolicMap::Get(&mlir_context_, 1, 1, {dag, dag % 4096}),
+      /*dim_upper_bounds=*/{8}, /*symbol_upper_bounds=*/{8});
+  EXPECT_EQ(dag_map.GetRangeEvaluator().ComputeExpressionRange(dag),
+            (Interval{0, 1048}));
+  EXPECT_TRUE(dag_map.Simplify());
+  EXPECT_EQ(dag_map.GetSymbolicMap().GetResult(1),
+            dag_map.GetSymbolicMap().GetResult(0));
 }
 
 }  // namespace

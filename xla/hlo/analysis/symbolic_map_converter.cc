@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstdint>
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/AffineExpr.h"
 #include "mlir/IR/AffineMap.h"
@@ -27,105 +28,166 @@ limitations under the License.
 
 namespace xla {
 
-// Helper function to convert xla::SymbolicExpr to mlir::AffineExpr.
-mlir::AffineExpr SymbolicExprToAffineExpr(SymbolicExpr symbolic_expr,
-                                          int num_dims) {
+namespace {
+
+mlir::AffineExpr SymbolicExprToAffineExprImpl(
+    SymbolicExpr symbolic_expr, int num_dims,
+    llvm::DenseMap<SymbolicExpr, mlir::AffineExpr>& cache) {
   if (!symbolic_expr) {
     return mlir::AffineExpr();
   }
-  mlir::MLIRContext* context = symbolic_expr.GetContext();
-  mlir::AffineExpr lhs, rhs;
-  if (symbolic_expr.GetLHS() && symbolic_expr.GetRHS()) {
-    lhs = SymbolicExprToAffineExpr(symbolic_expr.GetLHS(), num_dims);
-    rhs = SymbolicExprToAffineExpr(symbolic_expr.GetRHS(), num_dims);
-    if (!lhs || !rhs) {
-      return mlir::AffineExpr();
-    }
+  if (auto it = cache.find(symbolic_expr); it != cache.end()) {
+    return it->second;
   }
-
+  mlir::MLIRContext* context = symbolic_expr.GetContext();
+  mlir::AffineExpr result;
   switch (symbolic_expr.GetType()) {
     case SymbolicExprType::kConstant:
-      return mlir::getAffineConstantExpr(symbolic_expr.GetValue(), context);
+      result = mlir::getAffineConstantExpr(symbolic_expr.GetValue(), context);
+      break;
     case SymbolicExprType::kVariable: {
       int64_t id = symbolic_expr.GetValue();
-      if (id < num_dims) {
-        return mlir::getAffineDimExpr(id, context);
-      }
-      return mlir::getAffineSymbolExpr(id - num_dims, context);
+      result = id < num_dims
+                   ? mlir::getAffineDimExpr(id, context)
+                   : mlir::getAffineSymbolExpr(id - num_dims, context);
+      break;
     }
     case SymbolicExprType::kAdd:
-      return lhs + rhs;
     case SymbolicExprType::kMul:
-      return lhs * rhs;
     case SymbolicExprType::kFloorDiv:
-      return mlir::getAffineBinaryOpExpr(mlir::AffineExprKind::FloorDiv, lhs,
-                                         rhs);
     case SymbolicExprType::kCeilDiv:
-      return mlir::getAffineBinaryOpExpr(mlir::AffineExprKind::CeilDiv, lhs,
-                                         rhs);
-    case SymbolicExprType::kMod:
-      return mlir::getAffineBinaryOpExpr(mlir::AffineExprKind::Mod, lhs, rhs);
+    case SymbolicExprType::kMod: {
+      mlir::AffineExpr lhs =
+          SymbolicExprToAffineExprImpl(symbolic_expr.GetLHS(), num_dims, cache);
+      if (!lhs) {
+        break;
+      }
+      mlir::AffineExpr rhs =
+          SymbolicExprToAffineExprImpl(symbolic_expr.GetRHS(), num_dims, cache);
+      if (!rhs) {
+        break;
+      }
+      switch (symbolic_expr.GetType()) {
+        case SymbolicExprType::kAdd:
+          result = lhs + rhs;
+          break;
+        case SymbolicExprType::kMul:
+          result = lhs * rhs;
+          break;
+        case SymbolicExprType::kFloorDiv:
+          result = mlir::getAffineBinaryOpExpr(mlir::AffineExprKind::FloorDiv,
+                                               lhs, rhs);
+          break;
+        case SymbolicExprType::kCeilDiv:
+          result = mlir::getAffineBinaryOpExpr(mlir::AffineExprKind::CeilDiv,
+                                               lhs, rhs);
+          break;
+        case SymbolicExprType::kMod:
+          result =
+              mlir::getAffineBinaryOpExpr(mlir::AffineExprKind::Mod, lhs, rhs);
+          break;
+        default:
+          break;
+      }
+      break;
+    }
     default:
       // kMax and kMin are not supported in mlir::AffineExpr.
-      return mlir::AffineExpr();
+      break;
   }
+  cache[symbolic_expr] = result;
+  return result;
+}
+
+SymbolicExpr AffineExprToSymbolicExprImpl(
+    mlir::AffineExpr affine_expr, int num_dims,
+    llvm::DenseMap<mlir::AffineExpr, SymbolicExpr>& cache) {
+  if (!affine_expr) {
+    return SymbolicExpr();
+  }
+  if (auto it = cache.find(affine_expr); it != cache.end()) {
+    return it->second;
+  }
+  mlir::MLIRContext* context = affine_expr.getContext();
+  SymbolicExpr result;
+  switch (affine_expr.getKind()) {
+    case mlir::AffineExprKind::Constant:
+      result = CreateSymbolicConstant(
+          mlir::cast<mlir::AffineConstantExpr>(affine_expr).getValue(),
+          context);
+      break;
+    case mlir::AffineExprKind::DimId:
+      result = CreateSymbolicVariable(
+          mlir::cast<mlir::AffineDimExpr>(affine_expr).getPosition(), context);
+      break;
+    case mlir::AffineExprKind::SymbolId:
+      result = CreateSymbolicVariable(
+          mlir::cast<mlir::AffineSymbolExpr>(affine_expr).getPosition() +
+              num_dims,
+          context);
+      break;
+    case mlir::AffineExprKind::Add: {
+      auto bin_op = mlir::cast<mlir::AffineBinaryOpExpr>(affine_expr);
+      result = AffineExprToSymbolicExprImpl(bin_op.getLHS(), num_dims, cache) +
+               AffineExprToSymbolicExprImpl(bin_op.getRHS(), num_dims, cache);
+      break;
+    }
+    case mlir::AffineExprKind::Mul: {
+      auto bin_op = mlir::cast<mlir::AffineBinaryOpExpr>(affine_expr);
+      result = AffineExprToSymbolicExprImpl(bin_op.getLHS(), num_dims, cache) *
+               AffineExprToSymbolicExprImpl(bin_op.getRHS(), num_dims, cache);
+      break;
+    }
+    case mlir::AffineExprKind::FloorDiv: {
+      auto bin_op = mlir::cast<mlir::AffineBinaryOpExpr>(affine_expr);
+      result = AffineExprToSymbolicExprImpl(bin_op.getLHS(), num_dims, cache)
+                   .floorDiv(AffineExprToSymbolicExprImpl(bin_op.getRHS(),
+                                                          num_dims, cache));
+      break;
+    }
+    case mlir::AffineExprKind::CeilDiv: {
+      auto bin_op = mlir::cast<mlir::AffineBinaryOpExpr>(affine_expr);
+      result = AffineExprToSymbolicExprImpl(bin_op.getLHS(), num_dims, cache)
+                   .ceilDiv(AffineExprToSymbolicExprImpl(bin_op.getRHS(),
+                                                         num_dims, cache));
+      break;
+    }
+    case mlir::AffineExprKind::Mod: {
+      auto bin_op = mlir::cast<mlir::AffineBinaryOpExpr>(affine_expr);
+      result = AffineExprToSymbolicExprImpl(bin_op.getLHS(), num_dims, cache) %
+               AffineExprToSymbolicExprImpl(bin_op.getRHS(), num_dims, cache);
+      break;
+    }
+  }
+  cache[affine_expr] = result;
+  return result;
+}
+
+}  // namespace
+
+// Helper function to convert xla::SymbolicExpr to mlir::AffineExpr.
+mlir::AffineExpr SymbolicExprToAffineExpr(SymbolicExpr symbolic_expr,
+                                          int num_dims) {
+  llvm::DenseMap<SymbolicExpr, mlir::AffineExpr> cache;
+  return SymbolicExprToAffineExprImpl(symbolic_expr, num_dims, cache);
 }
 
 llvm::SmallVector<SymbolicExpr> AffineExprsToSymbolicExprs(
     llvm::ArrayRef<mlir::AffineExpr> affine_exprs, int num_dims) {
   llvm::SmallVector<SymbolicExpr> symbolic_exprs;
   symbolic_exprs.reserve(affine_exprs.size());
+  llvm::DenseMap<mlir::AffineExpr, SymbolicExpr> cache;
   for (mlir::AffineExpr expr : affine_exprs) {
-    symbolic_exprs.push_back(AffineExprToSymbolicExpr(expr, num_dims));
+    symbolic_exprs.push_back(
+        AffineExprToSymbolicExprImpl(expr, num_dims, cache));
   }
   return symbolic_exprs;
 }
 
 SymbolicExpr AffineExprToSymbolicExpr(mlir::AffineExpr affine_expr,
                                       int num_dims) {
-  if (!affine_expr) {
-    return SymbolicExpr();
-  }
-  mlir::MLIRContext* context = affine_expr.getContext();
-  switch (affine_expr.getKind()) {
-    case mlir::AffineExprKind::Constant:
-      return CreateSymbolicConstant(
-          mlir::cast<mlir::AffineConstantExpr>(affine_expr).getValue(),
-          context);
-    case mlir::AffineExprKind::DimId:
-      return CreateSymbolicVariable(
-          mlir::cast<mlir::AffineDimExpr>(affine_expr).getPosition(), context);
-    case mlir::AffineExprKind::SymbolId:
-      return CreateSymbolicVariable(
-          mlir::cast<mlir::AffineSymbolExpr>(affine_expr).getPosition() +
-              num_dims,
-          context);
-    case mlir::AffineExprKind::Add: {
-      auto bin_op = mlir::cast<mlir::AffineBinaryOpExpr>(affine_expr);
-      return AffineExprToSymbolicExpr(bin_op.getLHS(), num_dims) +
-             AffineExprToSymbolicExpr(bin_op.getRHS(), num_dims);
-    }
-    case mlir::AffineExprKind::Mul: {
-      auto bin_op = mlir::cast<mlir::AffineBinaryOpExpr>(affine_expr);
-      return AffineExprToSymbolicExpr(bin_op.getLHS(), num_dims) *
-             AffineExprToSymbolicExpr(bin_op.getRHS(), num_dims);
-    }
-    case mlir::AffineExprKind::FloorDiv: {
-      auto bin_op = mlir::cast<mlir::AffineBinaryOpExpr>(affine_expr);
-      return AffineExprToSymbolicExpr(bin_op.getLHS(), num_dims)
-          .floorDiv(AffineExprToSymbolicExpr(bin_op.getRHS(), num_dims));
-    }
-    case mlir::AffineExprKind::CeilDiv: {
-      auto bin_op = mlir::cast<mlir::AffineBinaryOpExpr>(affine_expr);
-      return AffineExprToSymbolicExpr(bin_op.getLHS(), num_dims)
-          .ceilDiv(AffineExprToSymbolicExpr(bin_op.getRHS(), num_dims));
-    }
-    case mlir::AffineExprKind::Mod: {
-      auto bin_op = mlir::cast<mlir::AffineBinaryOpExpr>(affine_expr);
-      return AffineExprToSymbolicExpr(bin_op.getLHS(), num_dims) %
-             AffineExprToSymbolicExpr(bin_op.getRHS(), num_dims);
-    }
-  }
+  llvm::DenseMap<mlir::AffineExpr, SymbolicExpr> cache;
+  return AffineExprToSymbolicExprImpl(affine_expr, num_dims, cache);
 }
 
 SymbolicMap AffineMapToSymbolicMap(const mlir::AffineMap& affine_map) {
@@ -135,8 +197,9 @@ SymbolicMap AffineMapToSymbolicMap(const mlir::AffineMap& affine_map) {
   llvm::SmallVector<SymbolicExpr> results;
   results.reserve(affine_map.getNumResults());
   int num_dims = affine_map.getNumDims();
+  llvm::DenseMap<mlir::AffineExpr, SymbolicExpr> cache;
   for (mlir::AffineExpr expr : affine_map.getResults()) {
-    results.push_back(AffineExprToSymbolicExpr(expr, num_dims));
+    results.push_back(AffineExprToSymbolicExprImpl(expr, num_dims, cache));
   }
   return SymbolicMap::Get(affine_map.getContext(), num_dims,
                           affine_map.getNumSymbols(), results);
@@ -150,9 +213,10 @@ mlir::AffineMap SymbolicMapToAffineMap(SymbolicMap symbolic_map) {
   int num_symbols = symbolic_map.GetNumSymbols();
   llvm::SmallVector<mlir::AffineExpr> results;
   results.reserve(symbolic_map.GetNumResults());
+  llvm::DenseMap<SymbolicExpr, mlir::AffineExpr> cache;
   for (SymbolicExpr expr : symbolic_map.GetResults()) {
     mlir::AffineExpr affine_expr =
-        SymbolicExprToAffineExpr(expr, symbolic_map.GetNumDims());
+        SymbolicExprToAffineExprImpl(expr, num_dims, cache);
     if (!affine_expr) {
       // Conversion failed.
       return mlir::AffineMap();
@@ -169,8 +233,10 @@ ConvertAffineConstraintsToSymbolicConstraints(
     const llvm::MapVector<mlir::AffineExpr, Interval>& affine_constraints,
     int num_dims) {
   llvm::MapVector<SymbolicExpr, Interval> symbolic_constraints;
+  llvm::DenseMap<mlir::AffineExpr, SymbolicExpr> cache;
   for (const auto& [affine_expr, interval] : affine_constraints) {
-    SymbolicExpr expr = AffineExprToSymbolicExpr(affine_expr, num_dims);
+    SymbolicExpr expr =
+        AffineExprToSymbolicExprImpl(affine_expr, num_dims, cache);
     symbolic_constraints[expr] = interval;
   }
   return symbolic_constraints;
