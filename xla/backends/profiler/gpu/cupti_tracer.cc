@@ -656,8 +656,6 @@ void SetCuMemHostUnregisterEventUponApiExit(
 struct GraphResourceCreationInfo {
   uint32_t graph_id = 0;
   uint32_t orig_graph_id = 0;
-  // Whether a graph was created, cloned or instantiated since the last CUDA
-  // graph API callback, so graph_id belongs to the current API call.
   bool graph_created = false;
   absl::flat_hash_map<uint64_t, uint64_t> node_id_map = {};
 };
