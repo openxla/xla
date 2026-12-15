@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 // ==============================================================================
-// RUN: sdy_opt %s --split-input-file -xla-sdy-round-trip-import-pipeline='enable-hlo-sharding-v3=true' 2>&1 | FileCheck %s
+// RUN: sdy_opt %s --allow-unregistered-dialect --split-input-file -xla-sdy-round-trip-import-pipeline='enable-hlo-sharding-v3=true' 2>&1 | FileCheck %s
 
 // CHECK-LABEL: module @module_1
 module @module_1 {
@@ -369,5 +369,35 @@ module @fully_manual_sharding_module {
     // CHECK-NEXT: return %[[SHARDING]]
     %0 = stablehlo.custom_call @Sharding(%arg0) {mhlo.sharding = "{mesh['a'=2,'b'=2], manual}"} : (tensor<8x16xi32>) -> tensor<8x16xi32>
     return %0 : tensor<8x16xi32>
+  }
+}
+
+// -----
+
+// CHECK-LABEL: module @multi_block_v3_module
+module @multi_block_v3_module {
+  // CHECK: sdy.mesh @mesh = <["x"=2, "y"=3]>
+  // CHECK: sdy.mesh @mesh_0 = <["z"=5]>
+  // CHECK-LABEL: func private @v3_offload_callee(%arg0: tensor<30xf32>) -> tensor<30xf32> {
+  // CHECK-NEXT:    %[[BAR:.*]] = sdy.propagation_barrier %arg0 allowed_direction=FORWARD : tensor<30xf32>
+  // CHECK-NEXT:    %[[SC:.*]] = sdy.sharding_constraint %[[BAR]] <@mesh, [{}]> : tensor<30xf32>
+  // CHECK-NEXT:    return %[[SC]] : tensor<30xf32>
+  func.func private @v3_offload_callee(%arg0: tensor<30xf32>) -> tensor<30xf32> {
+    %0 = stablehlo.custom_call @Sharding(%arg0) {mhlo.sharding = "{mesh['x'=2,'y'=3], [{}]}"} : (tensor<30xf32>) -> tensor<30xf32>
+    return %0 : tensor<30xf32>
+  }
+
+  // CHECK-LABEL: func @multi_block_v3(%arg0: tensor<30xf32>) -> tensor<30xf32> {
+  // CHECK-NEXT:    "test.br"(%arg0)[^bb1] : (tensor<30xf32>) -> ()
+  // CHECK-NEXT:  ^bb1(%[[B1:.*]]: tensor<30xf32>):
+  // CHECK-NEXT:    %[[B1SC:.*]] = sdy.sharding_constraint %[[B1]] <@mesh_0, [{"z"}]> : tensor<30xf32>
+  // CHECK-NEXT:    %[[B1C:.*]] = call @v3_offload_callee(%[[B1SC]]) {mhlo.frontend_attributes = {_xla_compute_type = "sparseoffload"}} : (tensor<30xf32>) -> tensor<30xf32>
+  // CHECK-NEXT:    return %[[B1C]] : tensor<30xf32>
+  func.func @multi_block_v3(%arg0: tensor<30xf32>) -> tensor<30xf32> {
+    "test.br"(%arg0)[^bb1] : (tensor<30xf32>) -> ()
+  ^bb1(%arg1: tensor<30xf32>):
+    %1 = stablehlo.custom_call @Sharding(%arg1) {mhlo.sharding = "{mesh['z'=5], [{'z'}]}"} : (tensor<30xf32>) -> tensor<30xf32>
+    %2 = call @v3_offload_callee(%1) {mhlo.frontend_attributes = {_xla_compute_type = "sparseoffload"}} : (tensor<30xf32>) -> tensor<30xf32>
+    return %2 : tensor<30xf32>
   }
 }

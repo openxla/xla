@@ -510,3 +510,283 @@ module @x64_combine_flat_tuple_func_result_sharding attributes {
   }
 }
 
+// -----
+
+// CHECK-LABEL: module @inlined_func_result_sharding_preserves_reduction_op
+module @inlined_func_result_sharding_preserves_reduction_op attributes {
+  mhlo.frontend_attributes = {
+    xla.sdy.meshes = "{mesh = #sdy.mesh<[\"a\"=2, \"b\"=2]>}"
+  }
+} {
+  // CHECK-LABEL: func @unreduced_max_and_min(
+  // CHECK-SAME:      %arg0: tensor<8x8xf32>,
+  // CHECK-SAME:      %arg1: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}, {}], unreduced=max{"b"}>})
+  // CHECK-SAME:      -> (tensor<8x8xf32>,
+  // CHECK-SAME:          tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}, {}], unreduced=min{"b"}>},
+  // CHECK-SAME:          tensor<8x8xf32>) {
+  // CHECK-NEXT:    %[[MAX:.*]] = sdy.sharding_constraint %arg0 <@mesh, [{"a", ?}, {?}], unreduced=max{"b"}> : tensor<8x8xf32>
+  // CHECK-NEXT:    %[[ADD0:.*]] = stablehlo.add %[[MAX]], %[[MAX]] : tensor<8x8xf32>
+  // CHECK-NEXT:    %[[MIN:.*]] = sdy.sharding_constraint %arg0 <@mesh, [{"a", ?}, {?}], unreduced=min{"b"}> : tensor<8x8xf32>
+  // CHECK-NEXT:    %[[ADD1:.*]] = stablehlo.add %[[ADD0]], %[[MIN]] : tensor<8x8xf32>
+  // CHECK-NEXT:    %[[ANN:.*]] = sdy.sharding_constraint %arg1 <@mesh, [{"a", ?}, {?}], unreduced=max{"b"}> : tensor<8x8xf32>
+  // CHECK-NEXT:    %[[ADD2:.*]] = stablehlo.add %[[ANN]], %[[ANN]] : tensor<8x8xf32>
+  // CHECK-NEXT:    return %[[ADD1]], %[[MIN]], %[[ADD2]] : tensor<8x8xf32>, tensor<8x8xf32>, tensor<8x8xf32>
+  func.func @unreduced_max_and_min(
+      %arg0: tensor<8x8xf32>,
+      %arg1: tensor<8x8xf32> {mhlo.frontend_attributes = {
+        xla.sdy.sharding = "#sdy.sharding<@mesh, [{\"a\"}, {}], unreduced=max{\"b\"}>"}})
+      -> (tensor<8x8xf32>, tensor<8x8xf32>, tensor<8x8xf32>) {
+    %0 = stablehlo.custom_call @xla.sdy.FuncResultSharding(%arg0) {
+      has_side_effect = true,
+      mhlo.frontend_attributes = {
+        xla.sdy.sharding = "#sdy.sharding_per_value<[<@mesh, [{\"a\"}, {}], unreduced=max{\"b\"}>]>"
+      }
+    } : (tensor<8x8xf32>) -> tensor<8x8xf32>
+    %1 = stablehlo.add %0, %0 : tensor<8x8xf32>
+    %2 = stablehlo.custom_call @xla.sdy.FuncResultSharding(%arg0) {
+      has_side_effect = true,
+      mhlo.frontend_attributes = {
+        xla.sdy.sharding = "#sdy.sharding_per_value<[<@mesh, [{\"a\"}, {}], unreduced=min{\"b\"}>]>"
+      }
+    } : (tensor<8x8xf32>) -> tensor<8x8xf32>
+    %3 = stablehlo.add %1, %2 : tensor<8x8xf32>
+    %4 = stablehlo.custom_call @xla.sdy.FuncResultSharding(%arg1) {
+      has_side_effect = true,
+      mhlo.frontend_attributes = {
+        xla.sdy.sharding = "#sdy.sharding_per_value<[<@mesh, [{\"a\"}, {}], unreduced=max{\"b\"}>]>"
+      }
+    } : (tensor<8x8xf32>) -> tensor<8x8xf32>
+    %5 = stablehlo.add %4, %4 : tensor<8x8xf32>
+    return %3, %2, %5 : tensor<8x8xf32>, tensor<8x8xf32>, tensor<8x8xf32>
+  }
+}
+
+// -----
+
+// CHECK-LABEL: module @zero_sized_unused_func_result_shardings
+module @zero_sized_unused_func_result_shardings attributes {
+  mhlo.frontend_attributes = {
+    xla.sdy.meshes = "{mesh = #sdy.mesh<[\"a\"=2, \"b\"=2]>}"
+  }
+} {
+  // CHECK-LABEL: func @two_unused_sharing_const()
+  // CHECK-SAME:      -> (tensor<0x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"a"}]>},
+  // CHECK-SAME:          tensor<0x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"a"}]>}) {
+  // CHECK-NEXT:    %[[CST:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<0x8xf32>
+  // CHECK-NEXT:    return %[[CST]], %[[CST]] : tensor<0x8xf32>, tensor<0x8xf32>
+  func.func @two_unused_sharing_const() -> (tensor<0x8xf32>, tensor<0x8xf32>) {
+    %cst = stablehlo.constant dense<0.0> : tensor<0x8xf32>
+    %0 = stablehlo.custom_call @xla.sdy.FuncResultSharding(%cst) {
+      has_side_effect = true,
+      mhlo.frontend_attributes = {
+        xla.sdy.sharding = "#sdy.sharding_per_value<[<@mesh, [{}, {\"a\"}]>]>"
+      }
+    } : (tensor<0x8xf32>) -> tensor<0x8xf32>
+    %1 = stablehlo.custom_call @xla.sdy.FuncResultSharding(%cst) {
+      has_side_effect = true,
+      mhlo.frontend_attributes = {
+        xla.sdy.sharding = "#sdy.sharding_per_value<[<@mesh, [{}, {\"b\"}]>]>"
+      }
+    } : (tensor<0x8xf32>) -> tensor<0x8xf32>
+    return %cst, %cst : tensor<0x8xf32>, tensor<0x8xf32>
+  }
+
+  // CHECK-LABEL: func @direct_and_unused_with_other_user()
+  // CHECK-SAME:      -> (tensor<0x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"a"}]>},
+  // CHECK-SAME:          tensor<0x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"b"}]>},
+  // CHECK-SAME:          tensor<0x8xf32>) {
+  // CHECK-NEXT:    %[[CST:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<0x8xf32>
+  // CHECK-NEXT:    %[[ADD:.*]] = stablehlo.add %[[CST]], %[[CST]] : tensor<0x8xf32>
+  // CHECK-NEXT:    return %[[CST]], %[[CST]], %[[ADD]] : tensor<0x8xf32>, tensor<0x8xf32>, tensor<0x8xf32>
+  func.func @direct_and_unused_with_other_user()
+      -> (tensor<0x8xf32>, tensor<0x8xf32>, tensor<0x8xf32>) {
+    %cst = stablehlo.constant dense<0.0> : tensor<0x8xf32>
+    %0 = stablehlo.custom_call @xla.sdy.FuncResultSharding(%cst) {
+      has_side_effect = true,
+      mhlo.frontend_attributes = {
+        xla.sdy.sharding = "#sdy.sharding_per_value<[<@mesh, [{}, {\"a\"}]>]>"
+      }
+    } : (tensor<0x8xf32>) -> tensor<0x8xf32>
+    %1 = stablehlo.custom_call @xla.sdy.FuncResultSharding(%cst) {
+      has_side_effect = true,
+      mhlo.frontend_attributes = {
+        xla.sdy.sharding = "#sdy.sharding_per_value<[<@mesh, [{}, {\"b\"}]>]>"
+      }
+    } : (tensor<0x8xf32>) -> tensor<0x8xf32>
+    %2 = stablehlo.add %cst, %cst : tensor<0x8xf32>
+    return %0, %cst, %2 : tensor<0x8xf32>, tensor<0x8xf32>, tensor<0x8xf32>
+  }
+}
+
+// -----
+
+!dt0 = tensor<8xui32>
+!dt1 = tuple<!dt0, !dt0>
+!dt2 = tuple<!dt1, !dt1>
+!dt3 = tuple<!dt2, !dt2>
+!dt4 = tuple<!dt3, !dt3>
+!dt5 = tuple<!dt4, !dt4>
+!dt6 = tuple<!dt5, !dt5>
+
+// CHECK-LABEL: module @deep_shared_tuple_dag_memoized
+module @deep_shared_tuple_dag_memoized attributes {
+  mhlo.frontend_attributes = {
+    xla.sdy.meshes = "{mesh = #sdy.mesh<[\"a\"=2, \"b\"=2]>}"
+  }
+} {
+  // CHECK-LABEL: func @shared_tuple_chain(%arg0: tensor<8xui32>, %arg1: tensor<8xui32>)
+  // CHECK-SAME:      -> (tensor<8xui32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}]>},
+  // CHECK-SAME:          tensor<8xi64> {sdy.sharding = #sdy.sharding<@mesh, [{"b"}]>}) {
+  // CHECK-NEXT:    %[[SC:.*]] = sdy.sharding_constraint %arg0 <@mesh, [{"a", ?}]> : tensor<8xui32>
+  // CHECK:         %[[COMB:.*]] = stablehlo.custom_call @X64Combine
+  // CHECK-SAME:      {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"b"}]>]>}
+  // CHECK-NEXT:    return %[[SC]], %[[COMB]]
+  func.func @shared_tuple_chain(%arg0: tensor<8xui32>, %arg1: tensor<8xui32>)
+      -> (tensor<8xui32>, tensor<8xi64>) {
+    %s = stablehlo.custom_call @xla.sdy.FuncResultSharding(%arg0) {
+      has_side_effect = true,
+      mhlo.frontend_attributes = {
+        xla.sdy.sharding = "#sdy.sharding_per_value<[<@mesh, [{\"a\"}]>]>"
+      }
+    } : (!dt0) -> !dt0
+    %t1 = stablehlo.tuple %s, %s : !dt1
+    %t2 = stablehlo.tuple %t1, %t1 : !dt2
+    %t3 = stablehlo.tuple %t2, %t2 : !dt3
+    %t4 = stablehlo.tuple %t3, %t3 : !dt4
+    %t5 = stablehlo.tuple %t4, %t4 : !dt5
+    %t6 = stablehlo.tuple %t5, %t5 : !dt6
+    stablehlo.custom_call @sink(%t6) {has_side_effect = true} : (!dt6) -> ()
+    %lo = stablehlo.custom_call @xla.sdy.FuncResultSharding(%arg1) {
+      has_side_effect = true,
+      mhlo.frontend_attributes = {
+        xla.sdy.sharding = "#sdy.sharding_per_value<[<@mesh, [{\"b\"}]>]>"
+      }
+    } : (!dt0) -> !dt0
+    %p1 = stablehlo.tuple %arg0, %lo : !dt1
+    %p2 = stablehlo.tuple %p1, %p1 : !dt2
+    %p3 = stablehlo.tuple %p2, %p2 : !dt3
+    %g2 = stablehlo.get_tuple_element %p3[1] : (!dt3) -> !dt2
+    %g1 = stablehlo.get_tuple_element %g2[0] : (!dt2) -> !dt1
+    %g0 = stablehlo.get_tuple_element %g1[1] : (!dt1) -> !dt0
+    %c = stablehlo.custom_call @X64Combine(%g0, %arg1) : (!dt0, !dt0) -> tensor<8xi64>
+    return %s, %c : tensor<8xui32>, tensor<8xi64>
+  }
+}
+
+// -----
+
+// CHECK-LABEL: module @sparse_offload_exact_callee_and_degenerate_uses
+module @sparse_offload_exact_callee_and_degenerate_uses attributes {
+  mhlo.frontend_attributes = {
+    xla.sdy.meshes = "{mesh = #sdy.mesh<[\"a\"=2, \"b\"=2]>}"
+  }
+} {
+  func.func private @other(%arg0: tensor<8x8xf32>) -> tensor<8x8xf32> {
+    return %arg0 : tensor<8x8xf32>
+  }
+  func.func private @zero_arg() {
+    return
+  }
+
+  // CHECK-LABEL: func private @callee(
+  // CHECK-SAME:      %arg0: tensor<8x8xf32>, %arg1: tensor<8x8xf32>, %arg2: tensor<8x8xf32>, %arg3: !stablehlo.token) -> tensor<8x8xf32> {
+  // CHECK-NEXT:    %[[B0:.*]] = sdy.propagation_barrier %arg0 allowed_direction=FORWARD : tensor<8x8xf32>
+  // CHECK-NEXT:    %[[B2:.*]] = sdy.propagation_barrier %arg2 allowed_direction=FORWARD : tensor<8x8xf32>
+  // CHECK-NEXT:    %[[S0:.*]] = stablehlo.custom_call @Sharding(%[[B0]]) {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"a"}, {}]>]>} : (tensor<8x8xf32>) -> tensor<8x8xf32>
+  // CHECK-NEXT:    stablehlo.custom_call @Sharding(%arg1) {has_side_effect = true} : (tensor<8x8xf32>) -> ()
+  // CHECK-NEXT:    %[[S2:.*]] = stablehlo.custom_call @Sharding(%[[B2]]) : (tensor<8x8xf32>) -> tensor<8x8xf32>
+  // CHECK-NEXT:    %[[S3:.*]] = stablehlo.custom_call @Sharding(%arg3) : (!stablehlo.token) -> !stablehlo.token
+  // CHECK-NEXT:    %[[ADD:.*]] = stablehlo.add %[[S0]], %[[S2]] : tensor<8x8xf32>
+  // CHECK-NEXT:    return %[[ADD]] : tensor<8x8xf32>
+  func.func private @callee(
+      %arg0: tensor<8x8xf32>, %arg1: tensor<8x8xf32>, %arg2: tensor<8x8xf32>,
+      %arg3: !stablehlo.token) -> tensor<8x8xf32> {
+    %0 = stablehlo.custom_call @Sharding(%arg0) {
+      mhlo.frontend_attributes = {
+        xla.sdy.sharding = "#sdy.sharding_per_value<[<@mesh, [{\"a\"}, {}]>]>"
+      }
+    } : (tensor<8x8xf32>) -> tensor<8x8xf32>
+    stablehlo.custom_call @Sharding(%arg1) {has_side_effect = true}
+        : (tensor<8x8xf32>) -> ()
+    %2 = stablehlo.custom_call @Sharding(%arg2)
+        : (tensor<8x8xf32>) -> tensor<8x8xf32>
+    %3 = stablehlo.custom_call @Sharding(%arg3)
+        : (!stablehlo.token) -> !stablehlo.token
+    %4 = stablehlo.add %0, %2 : tensor<8x8xf32>
+    return %4 : tensor<8x8xf32>
+  }
+
+  func.func @main(
+      %arg0: tensor<8x8xf32> {mhlo.frontend_attributes = {
+        xla.sdy.sharding = "#sdy.sharding<@mesh, [{\"a\"}, {}]>"}},
+      %arg1: tensor<8x8xf32>, %arg2: !stablehlo.token) -> tensor<8x8xf32> {
+    call @zero_arg() {orig = @callee} : () -> ()
+    %u = call @other(%arg1) {orig = @callee} : (tensor<8x8xf32>) -> tensor<8x8xf32>
+    stablehlo.custom_call @"compute-on-start"() {
+      called_computations = [@callee],
+      has_side_effect = true,
+      mhlo.frontend_attributes = {_xla_compute_type = "sparseoffload"}
+    } : () -> ()
+    %0 = call @callee(%arg0, %u, %arg1, %arg2) {
+      mhlo.frontend_attributes = {_xla_compute_type = "sparseoffload"}
+    } : (tensor<8x8xf32>, tensor<8x8xf32>, tensor<8x8xf32>, !stablehlo.token) -> tensor<8x8xf32>
+    return %0 : tensor<8x8xf32>
+  }
+}
+
+// -----
+
+// CHECK-LABEL: module @multi_block_and_external_main
+module @multi_block_and_external_main attributes {
+  mhlo.frontend_attributes = {
+    xla.sdy.meshes = "{mesh = #sdy.mesh<[\"a\"=2, \"b\"=2]>}",
+    xla.sdy.tuple_args_shardings = "#sdy.sharding_per_value<[<@mesh, [{\"a\"}]>]>",
+    xla.sdy.tuple_results_shardings = "#sdy.sharding_per_value<[<@mesh, [{\"b\"}]>]>"
+  }
+} {
+  // CHECK-LABEL: func private @main(
+  // CHECK-SAME:      tensor<8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}]>})
+  // CHECK-SAME:      -> (tensor<8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"b"}]>})
+  func.func private @main(tensor<8xf32>) -> tensor<8xf32>
+
+  // CHECK-LABEL: func private @bb1_callee(%arg0: tensor<8x8xf32>) -> tensor<8x8xf32> {
+  // CHECK-NEXT:    %[[BAR:.*]] = sdy.propagation_barrier %arg0 allowed_direction=FORWARD : tensor<8x8xf32>
+  // CHECK-NEXT:    %[[SH:.*]] = stablehlo.custom_call @Sharding(%[[BAR]]) {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}]>]>} : (tensor<8x8xf32>) -> tensor<8x8xf32>
+  // CHECK-NEXT:    return %[[SH]] : tensor<8x8xf32>
+  func.func private @bb1_callee(%arg0: tensor<8x8xf32>) -> tensor<8x8xf32> {
+    %0 = stablehlo.custom_call @Sharding(%arg0) {
+      mhlo.frontend_attributes = {
+        xla.sdy.sharding = "#sdy.sharding_per_value<[<@mesh, [{}, {}]>]>"
+      }
+    } : (tensor<8x8xf32>) -> tensor<8x8xf32>
+    return %0 : tensor<8x8xf32>
+  }
+
+  // CHECK-LABEL: func @two_blocks(%arg0: tensor<8x8xf32>)
+  // CHECK-SAME:      -> (tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"b"}]>}) {
+  // CHECK-NEXT:    return %arg0 : tensor<8x8xf32>
+  // CHECK-NEXT:  ^bb1(%[[B1:.*]]: tensor<8x8xf32>):
+  // CHECK-NEXT:    %[[S:.*]] = stablehlo.custom_call @Sharding(%[[B1]]) {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"a"}, {}]>]>} : (tensor<8x8xf32>) -> tensor<8x8xf32>
+  // CHECK-NEXT:    %[[C:.*]] = call @bb1_callee(%[[S]]) {mhlo.frontend_attributes = {_xla_compute_type = "sparseoffload"}} : (tensor<8x8xf32>) -> tensor<8x8xf32>
+  // CHECK-NEXT:    return %[[C]] : tensor<8x8xf32>
+  func.func @two_blocks(%arg0: tensor<8x8xf32>) -> tensor<8x8xf32> {
+    return %arg0 : tensor<8x8xf32>
+  ^bb1(%arg1: tensor<8x8xf32>):
+    %0 = stablehlo.custom_call @Sharding(%arg1) {
+      mhlo.frontend_attributes = {
+        xla.sdy.sharding = "#sdy.sharding_per_value<[<@mesh, [{\"a\"}, {}]>]>"
+      }
+    } : (tensor<8x8xf32>) -> tensor<8x8xf32>
+    %1 = call @bb1_callee(%0) {
+      mhlo.frontend_attributes = {_xla_compute_type = "sparseoffload"}
+    } : (tensor<8x8xf32>) -> tensor<8x8xf32>
+    %2 = stablehlo.custom_call @xla.sdy.FuncResultSharding(%1) {
+      has_side_effect = true,
+      mhlo.frontend_attributes = {
+        xla.sdy.sharding = "#sdy.sharding_per_value<[<@mesh, [{}, {\"b\"}]>]>"
+      }
+    } : (tensor<8x8xf32>) -> tensor<8x8xf32>
+    return %2 : tensor<8x8xf32>
+  }
+}
+
