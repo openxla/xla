@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 
 #include "absl/base/no_destructor.h"
+#include "absl/types/span.h"
 #include "third_party/gpus/cuda/extras/CUPTI/include/cupti_driver_cbid.h"
 #include "xla/backends/profiler/gpu/cuda_version_variants.h"
 
@@ -31,22 +32,30 @@ const CbidCategoryMap& GetExtraCallbackIdCategories12030(int cuda_version) {
        CbidCategory::kGraphNode},
       {CUPTI_DRIVER_TRACE_CBID_cuGraphAddNode_v2 /* 723 */,
        CbidCategory::kGraphNode},
-      {CUPTI_DRIVER_TRACE_CBID_cuMulticastCreate /* 706 */,
-       CbidCategory::kGeneric},
+      {CUPTI_DRIVER_TRACE_CBID_cuMulticastCreate /* 706 */, CbidCategory::kVmm},
       {CUPTI_DRIVER_TRACE_CBID_cuMulticastAddDevice /* 707 */,
-       CbidCategory::kGeneric},
+       CbidCategory::kVmm},
       {CUPTI_DRIVER_TRACE_CBID_cuMulticastBindMem /* 708 */,
-       CbidCategory::kGeneric},
-      {CUPTI_DRIVER_TRACE_CBID_cuMulticastUnbind /* 710 */,
-       CbidCategory::kGeneric},
+       CbidCategory::kVmm},
+      {CUPTI_DRIVER_TRACE_CBID_cuMulticastUnbind /* 710 */, CbidCategory::kVmm},
       {CUPTI_DRIVER_TRACE_CBID_cuGraphExecNodeSetParams /* 714 */,
-       CbidCategory::kGraphNodeUpdate},
+       CbidCategory::kGraphNode},
       {CUPTI_DRIVER_TRACE_CBID_cuStreamBeginCaptureToGraph /* 720 */,
-       CbidCategory::kGeneric},
+       CbidCategory::kGraph},
       {CUPTI_DRIVER_TRACE_CBID_cuGraphConditionalHandleCreate /* 722 */,
-       CbidCategory::kGeneric},
+       CbidCategory::kGraphNode},
   });
   return *kCbidCategoryMap;
+}
+
+absl::Span<const CUpti_driver_api_trace_cbid>
+GetGraphNodeUpdateCallbackIds12030(int cuda_version) {
+  if (cuda_version < 12030) {
+    return {};
+  }
+  static constexpr CUpti_driver_api_trace_cbid kCbids[] = {
+      CUPTI_DRIVER_TRACE_CBID_cuGraphExecNodeSetParams /* 714 */};
+  return kCbids;
 }
 
 }  // namespace cuda_versions
