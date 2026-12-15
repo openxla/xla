@@ -41,6 +41,37 @@ namespace {
 
 using CpuCompilerTest = HloTestBase;
 
+TEST_F(CpuCompilerTest, AllGatherCombiningRespectsThreshold) {
+  constexpr absl::string_view hlo = R"(
+    HloModule all_gathers
+    ENTRY main {
+      lhs = f32[8] parameter(0)
+      rhs = f32[8] parameter(1)
+      a = f32[16] all-gather(lhs), replica_groups={{0,1}}, dimensions={0}
+      b = f32[16] all-gather(rhs), replica_groups={{0,1}}, dimensions={0}
+      ROOT result = (f32[16], f32[16]) tuple(a, b)
+    }
+  )";
+
+  for (int64_t threshold : {int64_t{0}, int64_t{1024}}) {
+    HloModuleConfig config;
+    config.set_replica_count(2);
+    auto options = GetDebugOptionsForTest();
+    options.set_xla_cpu_all_gather_combine_threshold_bytes(threshold);
+    config.set_debug_options(options);
+    ASSERT_OK_AND_ASSIGN(auto module, GetOptimizedModule(hlo, config));
+    int64_t gather_count = 0;
+    for (const auto* instruction :
+         module->entry_computation()->instructions()) {
+      if (instruction->opcode() == HloOpcode::kAllGather) {
+        ++gather_count;
+        EXPECT_EQ(instruction->operand_count(), threshold == 0 ? 1 : 2);
+      }
+    }
+    EXPECT_EQ(gather_count, threshold == 0 ? 2 : 1);
+  }
+}
+
 using CpuCompilerBufferAssignmentTest = HloHardwareIndependentTestBase;
 
 TEST_F(CpuCompilerBufferAssignmentTest,
