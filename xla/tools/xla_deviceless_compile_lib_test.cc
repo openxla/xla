@@ -243,6 +243,57 @@ TEST(GpuTopologyCompileErrorTest, RejectsTopologyWithoutTargetConfig) {
       absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
+absl::StatusOr<std::string> CompileAllReduceAcross16PartitionsForPlatform(
+    GpuTopology gpu_topology, absl::string_view target_platform_version,
+    CompilationResult& result) {
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<HloModule> module,
+      ParseAndReturnUnverifiedModule(kAllReduceAcross16Partitions));
+  return CompileExecutable(std::move(module), BackendType::kGpu,
+                           /*gpu_target_config=*/std::nullopt,
+                           /*cpu_target_config=*/std::nullopt,
+                           /*num_partitions=*/16, /*num_replicas=*/1, result,
+                           target_platform_version,
+                           /*use_attached_device=*/false,
+                           /*cpu_sanitizer_options=*/{},
+                           std::move(gpu_topology));
+}
+
+TEST(GpuTopologyPlatformTest, TakesPlatformFromTargetPlatformVersion) {
+  if (PlatformUtil::CanonicalPlatformName("gpu").value_or("") != "cuda") {
+    GTEST_SKIP() << "The platform names used here are CUDA GPUs.";
+  }
+  CompilationResult result;
+  EXPECT_THAT(CompileAllReduceAcross16PartitionsForPlatform(
+                  GpuTopology(/*platform_version=*/"", /*num_partitions=*/1,
+                              /*num_hosts_per_partition=*/2,
+                              /*num_devices_per_host=*/8),
+                  "h100", result),
+              absl_testing::IsOkAndHolds(Not(IsEmpty())));
+}
+
+TEST(GpuTopologyPlatformTest, KeepsTopologyNamingSamePlatform) {
+  if (PlatformUtil::CanonicalPlatformName("gpu").value_or("") != "cuda") {
+    GTEST_SKIP() << "The platform names used here are CUDA GPUs.";
+  }
+  ASSERT_OK_AND_ASSIGN(GpuTopology gpu_topology,
+                       ParseGpuTopology("h100:1x2x8"));
+  CompilationResult result;
+  EXPECT_THAT(CompileAllReduceAcross16PartitionsForPlatform(
+                  gpu_topology, "nvidia_h100", result),
+              absl_testing::IsOkAndHolds(Not(IsEmpty())));
+}
+
+TEST(GpuTopologyCompileErrorTest, RejectsTopologyForOtherPlatform) {
+  ASSERT_OK_AND_ASSIGN(GpuTopology gpu_topology,
+                       ParseGpuTopology("b200:1x2x8"));
+  CompilationResult result;
+  EXPECT_THAT(CompileAllReduceAcross16PartitionsForPlatform(gpu_topology,
+                                                            "h100", result),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                     testing::HasSubstr("platform 'b200'")));
+}
+
 class XlaCompileMainGpuTopologyTest : public testing::Test {
  protected:
   void SetUp() override {

@@ -170,6 +170,11 @@ static absl::StatusOr<std::string> CompileGpuExecutable(
     if (gpu_topology.has_value()) {
       // An explicit topology to describe a multi-host target.
       topology = *std::move(gpu_topology);
+      if (!target_platform_version.empty()) {
+        ABSL_ASSIGN_OR_RETURN(
+            topology, ApplyTargetPlatformVersion(*std::move(topology),
+                                                 target_platform_version));
+      }
       if (target_config.has_value()) {
         topology = topology->CopyWithNewTargetConfig(*target_config);
       }
@@ -687,12 +692,6 @@ absl::Status XlaCompileMain(const XlaCompileOptions& options) {
   if (!options.gpu_options.gpu_topology.empty()) {
     ABSL_ASSIGN_OR_RETURN(gpu_topology,
                           ParseGpuTopology(options.gpu_options.gpu_topology));
-    if (!options.gpu_options.target_platform_version.empty()) {
-      ABSL_ASSIGN_OR_RETURN(gpu_topology,
-                            ApplyTargetPlatformVersion(
-                                *std::move(gpu_topology),
-                                options.gpu_options.target_platform_version));
-    }
   }
 
   auto result = CompileExecutable(
