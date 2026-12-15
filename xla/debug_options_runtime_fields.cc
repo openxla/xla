@@ -27,17 +27,21 @@ namespace {
 
 // Sorted by field number; the number is in the comment.
 constexpr int kRuntimeFields[] = {
-    DebugOptions::kXlaForceHostPlatformDeviceCountFieldNumber,            // 102
-    DebugOptions::kXlaHloEvaluatorUseFastPathFieldNumber,                 // 106
-    DebugOptions::kXlaDumpToFieldNumber,                                  // 109
-    DebugOptions::kXlaGpuNcclTerminationTimeoutSecondsFieldNumber,        // 163
-    DebugOptions::kXlaGpuGraphMinGraphSizeFieldNumber,                    // 208
-    DebugOptions::kXlaGpuEnableHighestPriorityAsyncStreamFieldNumber,     // 216
-    DebugOptions::kXlaGpuEnableCommandBufferFieldNumber,                  // 258
-    DebugOptions::kXlaGpuEnableNcclCommSplittingFieldNumber,              // 272
-    DebugOptions::kXlaGpuNcclCollectiveMaxNchannelsFieldNumber,           // 273
-    DebugOptions::kXlaGpuNcclP2PMaxNchannelsFieldNumber,                  // 274
-    DebugOptions::kXlaGpuNcclInitMaxRankPerRootRatioFieldNumber,          // 277
+    DebugOptions::kXlaForceHostPlatformDeviceCountFieldNumber,  // 102
+    DebugOptions::kXlaHloEvaluatorUseFastPathFieldNumber,       // 106
+    DebugOptions::kXlaDumpToFieldNumber,                        // 109
+    // Read by cuDNN graph recompilation via RequireDeterminism.
+    DebugOptions::kXlaGpuDeterministicOpsFieldNumber,                  // 148
+    DebugOptions::kXlaGpuNcclTerminationTimeoutSecondsFieldNumber,     // 163
+    DebugOptions::kXlaGpuGraphMinGraphSizeFieldNumber,                 // 208
+    DebugOptions::kXlaGpuEnableHighestPriorityAsyncStreamFieldNumber,  // 216
+    DebugOptions::kXlaGpuEnableCommandBufferFieldNumber,               // 258
+    DebugOptions::kXlaGpuEnableNcclCommSplittingFieldNumber,           // 272
+    DebugOptions::kXlaGpuNcclCollectiveMaxNchannelsFieldNumber,        // 273
+    DebugOptions::kXlaGpuNcclP2PMaxNchannelsFieldNumber,               // 274
+    DebugOptions::kXlaGpuNcclInitMaxRankPerRootRatioFieldNumber,       // 277
+    // Read by cuDNN graph recompilation via RequireDeterminism.
+    DebugOptions::kXlaGpuExcludeNondeterministicOpsFieldNumber,           // 297
     DebugOptions::kXlaGpuNcclTerminateOnErrorFieldNumber,                 // 301
     DebugOptions::kXlaCmdBufferTraceCacheSizeFieldNumber,                 // 311
     DebugOptions::kXlaGpuTempBufferUseSeparateColorFieldNumber,           // 312

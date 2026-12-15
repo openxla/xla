@@ -1,0 +1,2190 @@
+# proto-file: third_party/tensorflow/compiler/xla/util/split_proto/human_readable_aot_executable.proto
+# proto-message: xla.HumanReadableAotExecutable
+executable_and_options {
+  compile_options {
+    argument_layouts {
+      element_type: F32
+      dimensions: 48
+      dimensions: 96
+      layout {
+        minor_to_major: 1
+        minor_to_major: 0
+        tail_padding_alignment_in_elements: 1
+      }
+      is_dynamic_dimension: false
+      is_dynamic_dimension: false
+    }
+    argument_layouts {
+      element_type: F32
+      dimensions: 96
+      dimensions: 64
+      layout {
+        minor_to_major: 1
+        minor_to_major: 0
+        tail_padding_alignment_in_elements: 1
+      }
+      is_dynamic_dimension: false
+      is_dynamic_dimension: false
+    }
+    executable_build_options {
+      device_ordinal: -1
+      result_layout {
+        element_type: F32
+        dimensions: 48
+        dimensions: 64
+        layout {
+          minor_to_major: 1
+          minor_to_major: 0
+          tail_padding_alignment_in_elements: 1
+        }
+        is_dynamic_dimension: false
+        is_dynamic_dimension: false
+      }
+      debug_options {
+        xla_disable_hlo_passes: "constant_folding"
+        xla_backend_optimization_level: 3
+        xla_eliminate_hlo_implicit_broadcast: true
+        xla_cpu_multi_thread_eigen: true
+        xla_gpu_cuda_data_dir: "./cuda_sdk_lib"
+        xla_llvm_enable_alias_scope_metadata: true
+        xla_llvm_enable_noalias_metadata: true
+        xla_llvm_disable_expensive_passes: false
+        xla_cpu_use_onednn: false
+        xla_cpu_enable_fast_math: false
+        xla_gpu_enable_fast_min_max: false
+        xla_force_host_platform_device_count: 1
+        xla_gpu_enable_dynamic_slice_fusion: true
+        xla_hlo_evaluator_use_fast_path: true
+        xla_dump_hlo_as_html: false
+        xla_cpu_fast_math_honor_nans: true
+        xla_cpu_fast_math_honor_infs: true
+        xla_allow_excess_precision: true
+        xla_gpu_autotune_level: 0
+        xla_cpu_fast_math_honor_division: true
+        xla_cpu_fast_math_honor_functions: true
+        xla_dump_include_timestamp: false
+        xla_dump_max_hlo_modules: -1
+        xla_cpu_enable_xprof_traceme: false
+        xla_gpu_unsafe_fallback_to_driver_on_ptxas_not_found: false
+        xla_cpu_enable_fast_min_max: true
+        xla_multiheap_size_constraint_per_heap: -1
+        xla_dump_module_metadata: false
+        xla_gpu_force_compilation_parallelism: 1
+        xla_dump_fusion_visualization: false
+        xla_gpu_all_reduce_combine_threshold_bytes: 31457287
+        xla_gpu_nccl_termination_timeout_seconds: -1
+        xla_dump_hlo_as_long_text: true
+        xla_gpu_enable_cublaslt: true
+        xla_gpu_shape_checks: RUNTIME
+        xla_gpu_use_runtime_fusion: false
+        xla_dump_latency_hiding_schedule: false
+        xla_dump_enable_mlir_pretty_form: true
+        xla_partitioning_algorithm: PARTITIONING_ALGORITHM_NOOP
+        xla_gpu_enable_triton_gemm: true
+        xla_gpu_enable_cudnn_int8x32_convolution_reordering: true
+        xla_gpu_triton_gemm_any: true
+        xla_gpu_enable_while_loop_reduce_scatter_code_motion: false
+        xla_gpu_collective_inflation_factor: 1
+        xla_gpu_graph_min_graph_size: 5
+        xla_gpu_enable_reassociation_for_converted_ar: true
+        xla_gpu_pgle_profile_file_or_directory_path: ""
+        xla_gpu_all_gather_combine_threshold_bytes: 31457287
+        xla_gpu_reduce_scatter_combine_threshold_bytes: 31457287
+        xla_gpu_enable_highest_priority_async_stream: true
+        xla_gpu_exhaustive_tiling_search: false
+        xla_gpu_auto_spmd_partitioning_memory_budget_gb: 0
+        xla_gpu_auto_spmd_partitioning_memory_budget_ratio: 1.1
+        xla_gpu_redzone_padding_bytes: 8388608
+        xla_gpu_collective_permute_decomposer_threshold: 9223372036854775807
+        xla_gpu_collect_cost_model_stats: false
+        xla_gpu_enable_pipelined_p2p: false
+        xla_gpu_cublas_fallback: true
+        xla_gpu_enable_while_loop_double_buffering: false
+        xla_gpu_filter_kernels_spilling_registers_on_autotuning: true
+        xla_debug_buffer_assignment_show_max: 15
+        xla_detailed_logging: true
+        xla_enable_dumping: true
+        xla_gpu_enable_all_gather_combine_by_dim: false
+        xla_gpu_enable_analytical_latency_estimator: false
+        xla_gpu_llvm_verification_level: 0
+        xla_gpu_enable_reduce_scatter_combine_by_dim: false
+        xla_gpu_enable_command_buffer: COLLECTIVES_KERNEL
+        xla_gpu_enable_command_buffer: CONDITIONAL
+        xla_gpu_enable_command_buffer: CUBLAS
+        xla_gpu_enable_command_buffer: CUBLASLT
+        xla_gpu_enable_command_buffer: CUDNN
+        xla_gpu_enable_command_buffer: CUSTOM_CALL
+        xla_gpu_enable_command_buffer: DYNAMIC_SLICE_FUSION
+        xla_gpu_enable_command_buffer: FUSION
+        xla_gpu_enable_cub_radix_sort: true
+        xla_gpu_memory_limit_slop_factor: 95
+        xla_gpu_target_config_filename: ""
+        xla_gpu_enable_cudnn_layer_norm: false
+        xla_gpu_threshold_for_windowed_einsum_mib: 100000
+        xla_gpu_enable_nccl_user_buffers: false
+        xla_gpu_enable_libnvptxcompiler: true
+        xla_gpu_enable_nccl_comm_splitting: true
+        xla_gpu_nccl_collective_max_nchannels: 0
+        xla_gpu_nccl_p2p_max_nchannels: 0
+        xla_gpu_nccl_init_max_rank_per_root_ratio: 0
+        xla_gpu_multi_streamed_windowed_einsum: true
+        xla_gpu_gemm_rewrite_size_threshold: 100
+        xla_gpu_require_complete_aot_autotune_results: false
+        xla_gpu_cudnn_gemm_fusion_level: 2
+        xla_gpu_use_memcpy_local_p2p: false
+        xla_gpu_autotune_max_solutions: 0
+        xla_dump_large_constants: false
+        xla_gpu_verify_triton_fusion_numerics: false
+        xla_reduce_window_rewrite_base_length: 16
+        xla_gpu_enable_while_loop_unrolling: WHILE_LOOP_UNROLLING_AUTO_UNROLL
+        xla_gpu_enable_host_memory_offloading: false
+        xla_gpu_exclude_nondeterministic_ops: true
+        xla_gpu_nccl_terminate_on_error: false
+        xla_gpu_shard_autotuning: true
+        xla_gpu_enable_approx_costly_collectives: false
+        xla_cpu_prefer_vector_width: 256
+        xla_gpu_per_fusion_autotune_cache_dir: ""
+        xla_cmd_buffer_trace_cache_size: 16
+        xla_gpu_temp_buffer_use_separate_color: false
+        xla_syntax_sugar_async_ops: false
+        xla_enable_command_buffers_during_profiling: false
+        xla_gpu_cudnn_gemm_max_plans: 5
+        xla_cpu_parallel_codegen_split_count: 32
+        xla_gpu_experimental_autotune_cache_mode: AUTOTUNE_CACHE_MODE_UPDATE
+        xla_gpu_executable_warn_stuck_timeout_seconds: 10
+        xla_gpu_executable_terminate_timeout_seconds: 30
+        xla_gpu_experimental_disable_binary_libraries: false
+        xla_gpu_dot_merger_threshold_mb: 64
+        xla_cpu_max_isa: ""
+        xla_enable_fast_math: false
+        xla_gpu_experimental_parallel_collective_overlap_limit: 1
+        xla_gpu_operand_bytes_threshold_for_windowed_einsum: -1
+        xla_gpu_experimental_enable_triton_heroless_priority_fusion: false
+        xla_gpu_pgle_accuracy_checker: PGLE_STRICTNESS_LEVEL_WARN
+        xla_gpu_experimental_stream_annotation: true
+        xla_gpu_libnvjitlink_mode: LIB_NV_JIT_LINK_MODE_AUTO
+        xla_pjrt_allow_auto_layout_in_hlo: false
+        xla_gpu_enable_scatter_determinism_expander: false
+        xla_gpu_require_exclusive_lock: false
+        xla_gpu_generate_debug_info: false
+        xla_gpu_generate_line_info: false
+        xla_gpu_unsupported_enable_ragged_all_to_all_decomposer: false
+        xla_gpu_experimental_pipeline_parallelism_opt_level: PIPELINE_PARALLELISM_OPT_LEVEL_DISABLE
+        xla_gpu_fail_ptx_compilation_on_register_spilling: false
+        xla_gpu_enable_analytical_sol_latency_estimator: true
+        xla_gpu_analytical_latency_estimator_options {
+          key: "chunk_prep_us"
+          value: "-1"
+        }
+        xla_gpu_analytical_latency_estimator_options {
+          key: "chunk_size_bytes"
+          value: "-1"
+        }
+        xla_gpu_analytical_latency_estimator_options {
+          key: "gpus_per_node"
+          value: "-1"
+        }
+        xla_gpu_analytical_latency_estimator_options {
+          key: "nccl_op_launch_us"
+          value: "-1"
+        }
+        xla_gpu_analytical_latency_estimator_options {
+          key: "nic_speed_gbps"
+          value: "-1"
+        }
+        xla_gpu_analytical_latency_estimator_options {
+          key: "rtt_us"
+          value: "-1"
+        }
+        xla_cpu_use_xnnpack: true
+        xla_gpu_experimental_pack_dot_operands_along_k_dimension: true
+        xla_unsupported_crash_on_hlo_pass_fix_max_iterations: false
+        xla_cpu_experimental_xnn_graph_fusion_mode: XNN_GRAPH_FUSION_MODE_DISABLED
+        xla_gpu_experimental_enable_heuristic_collective_combining: false
+        xla_gpu_experimental_enable_subchannel_dequantisation_fusion: false
+        xla_hlo_pass_fix_detect_cycles: false
+        xla_cpu_generate_unique_c_style_kernel_entry_points: false
+        xla_gpu_experimental_collective_cse_distance_threshold: 0
+        xla_gpu_unsupported_use_ragged_all_to_all_one_shot_kernel: true
+        xla_gpu_experimental_collective_perf_table_path: ""
+        xla_gpu_collective_permute_combine_threshold_bytes: 31457287
+        xla_unsupported_crash_on_hlo_pass_noop_change: false
+        xla_unsupported_crash_on_hlo_pass_silent_hlo_change: false
+        xla_dump_full_hlo_config: true
+        xla_gpu_unsupported_enable_triton_multi_output_fusion: false
+        xla_gpu_experimental_matmul_perf_table_path: ""
+        xla_gpu_unsupported_enable_all_reduce_decomposer: false
+        xla_gpu_nccl_blocking_communicators: true
+        xla_gpu_first_collective_call_warn_stuck_timeout_seconds: 20
+        xla_gpu_first_collective_call_terminate_timeout_seconds: 40
+        xla_gpu_nccl_async_execution: false
+        xla_cpu_emitter_verification_level: 1
+        xla_early_exit_with_layouts: false
+        xla_gpu_experimental_use_ragged_dot_fusion: true
+        xla_detect_unstable_reductions: DETECTION_MODE_NONE
+        xla_gpu_command_buffer_scheduling_mode: LHS
+        xla_gpu_experimental_enable_nccl_symmetric_buffers: false
+        xla_disable_automatic_host_compute_offload: false
+        xla_gpu_experimental_enable_fusion_autotuner: true
+        xla_gpu_experimental_scaled_dot_with_triton: true
+        xla_gpu_command_buffer_unroll_loops: false
+        xla_cpu_experimental_onednn_custom_call: false
+        xla_gpu_experimental_enable_checksum_tracing_on_thunks: false
+        xla_gpu_unsupported_enable_ragged_all_to_all_multi_host_decomposer: true
+        xla_cpu_collective_call_terminate_timeout_seconds: 400
+        xla_cpu_collective_call_warn_stuck_seconds: 200
+        xla_keep_shardings_after_spmd: false
+        xla_gpu_experimental_enable_triton_warp_specialization: false
+        xla_cpu_experimental_ynn_fusion_type: LIBRARY_FUSION_TYPE_INDIVIDUAL_DOT
+        xla_cpu_experimental_ynn_fusion_type: LIBRARY_FUSION_TYPE_INDIVIDUAL_CONVOLUTION
+        xla_cpu_experimental_ynn_fusion_type: LIBRARY_FUSION_TYPE_REDUCE
+        xla_cpu_enable_platform_dependent_math: true
+        xla_gpu_detect_nan: DETECTION_MODE_NONE
+        xla_gpu_detect_inf: DETECTION_MODE_NONE
+        xla_enable_enzyme_comms_opt: false
+        xla_gpu_experimental_enable_buffer_saver_on_thunks: false
+        xla_detect_unstable_reductions_post_optimizations: DETECTION_MODE_NONE
+        xla_enable_scoped_logging_timers: true
+        xla_gpu_executable_embed_debug_info: true
+        xla_cpu_collective_timeout_seconds: 18000
+        xla_allow_h2h_copy_when_automatic_host_compute_offload_disabled: false
+        xla_gpu_enable_pipelined_host_offloading: false
+        xla_gpu_default_to_alg_dot_bf16_bf16_f32: false
+        xla_gpu_experimental_all_fusions_with_triton: false
+        xla_cpu_scheduler_type: CPU_SCHEDULER_TYPE_DEFAULT
+        xla_gpu_rocm_max_trace_events: 4194304
+        xla_gpu_execution_terminate_timeout: "inf"
+        xla_enable_hlo_sharding_v3: true
+        xla_gpu_log_minmax: false
+        xla_gpu_print_compilation_stats: false
+        xla_gpu_experimental_enable_conv_fusion: false
+        xla_gpu_execution_progress_tracking: 0
+        xla_gpu_experimental_max_unroll_factor: 32
+        xla_gpu_enable_pdl: true
+        xla_gpu_collective_combine_threshold_count: 2048
+        xla_gpu_experimental_ragged_all_to_all_use_barrier_with_nccl: true
+        xla_recognize_reduction_optimization_level: 0
+        xla_gpu_experimental_parallel_async_compute_limit: 2
+        xla_dump_buffer_assignment_analysis: true
+        xla_gpu_command_buffer_update_mode: ALWAYS_UPDATE
+        xla_gpu_experimental_enable_collective_multi_streaming: false
+        xla_gpu_collective_permute_connected_components: false
+        xla_gpu_experimental_force_split_k: 0
+        xla_gpu_collective_permute_mode: COLLECTIVES_PRIVATE_MEMORY
+        xla_gpu_fusion_autotune_top_k_configs: 1
+        xla_gpu_native_emitter_tune_unroll_factor_for_loops: false
+        xla_enable_rgv3_materialization: true
+        xla_gpu_ragged_all_to_all_mode: COLLECTIVES_PRIVATE_MEMORY
+        xla_gpu_experimental_dynamic_slice_fusion_verify_offsets: false
+        xla_gpu_all_gather_mode: COLLECTIVES_PRIVATE_MEMORY
+        xla_gpu_executable_num_compute_streams: 0
+        xla_gpu_executable_num_communication_streams: 0
+        xla_gpu_experimental_collective_start_as_early_as_possible: false
+        xla_cpu_experimental_enable_tiling_propagation: true
+        xla_gpu_enable_dus_accumulator_zero_init_elimination: false
+        xla_gpu_experimental_thunk_buffer_debug_module_outputs: false
+        xla_cpu_ftz: true
+        xla_gpu_enable_allocator_spatial_partitioning: true
+        xla_dump_compact_gte: true
+        xla_gpu_enable_collectives_command_buffer_filter: ALLCOLLECTIVES
+        xla_dump_hlo_as_riegeli: false
+        xla_gpu_experimental_use_ragged_dot_grouped_gemm: true
+        xla_dump_hlo_to_subfolder: false
+        xla_gpu_enable_pdl_launch: true
+        xla_gpu_cudnn_deviceless_compilation_mode: CUDNN_DEVICELESS_COMPILATION_DISABLED
+        xla_gpu_enable_nccl_user_buffers_in_default_space: false
+        xla_gpu_cudnn_non_gemm_fusion_level: 0
+        xla_sdy_export_all_reduce_scatter: false
+        xla_gpu_enable_gxl_ragged_all_to_all: false
+        xla_gpu_gxl_scratch_size_bytes: 67108864
+        xla_gpu_use_new_autotune_cache_format: true
+        xla_gpu_experimental_use_collective_kernels: COLLECTIVE_KERNEL_ALL_REDUCE
+        xla_gpu_pipeline_all_gather: COLLECTIVE_PIPELINING_MODE_DEFAULT
+        xla_gpu_pipeline_all_reduce: COLLECTIVE_PIPELINING_MODE_DEFAULT
+        xla_gpu_pipeline_reduce_scatter: COLLECTIVE_PIPELINING_MODE_ON
+        xla_spmd_enable_dynamic_slice_collective_broadcast: false
+        xla_gpu_experimental_ragged_all_to_all_use_device_kernel: false
+        xla_gpu_async_copy_min_bytes: -1
+        xla_gpu_blas_max_algorithms: 0
+        xla_gpu_experimental_enable_selective_memcpy_overlap: false
+        xla_gpu_experimental_enable_same_shape_multi_output_fusion: false
+        xla_gpu_experimental_scheduler_memory_fencing_threshold_bytes: 0
+        xla_gpu_experimental_scheduler_memory_fencing_slack_windows: 1
+        xla_while_loop_all_reduce_dus_code_motion_max_size_bytes: 10240
+        xla_cpu_use_new_xtile_lowering: true
+        xla_gpu_trace_annotation_level: 0
+        xla_gpu_experimental_cost_model_gemm_tiling_default: false
+        xla_gpu_allow_ragged_all_to_all_nccl_send_recv_fallback: false
+        xla_gpu_all_reduce_splitter_ignore_profitability_check: false
+        xla_gpu_enable_cupti_multi_subscriber: true
+        xla_enable_hlo_modules_upload: true
+        xla_gpu_collective_domain_assignment: ""
+        xla_gpu_experimental_parallel_scale_up_collective_overlap_limit: 1
+        xla_compile_all_supported_configs: false
+        xla_gpu_unsupported_use_cross_host_one_shot_kernel: ALLCOLLECTIVES
+        xla_deduplicate_backend_configs_min_size: 9223372036854775807
+        xla_force_config: ""
+        xla_candidate_configs_file: ""
+        xla_gpu_enable_persistent_symmetric_memory: false
+        xla_gpu_experimental_enable_raft_for_stable_topk: true
+        xla_autotuner_preferred_backend: UNSPECIFIED_BACKEND
+        xla_gpu_experimental_early_exit: EARLY_EXIT_POINT_UNSET
+        xla_gpu_experimental_emit_collective_reduce: false
+        xla_gpu_experimental_vmm_disabled: false
+        xla_gpu_experimental_enable_dynamic_slice_table_offsets: false
+        xla_gpu_device_execution_terminate_timeout: "inf"
+        xla_gpu_topology_filename: ""
+        xla_gpu_experimental_enable_dynamic_slice_extended_offsets: false
+        xla_gpu_experimental_deterministic_ops_triton: DETERMINISTIC_OPS_TRITON_MODE_OFF
+        xla_gpu_experimental_enable_tensor_ir: false
+        xla_gpu_experimental_enable_reduction_dimension_tiling: true
+        xla_autotune_cache_require_strict_codegen_match: false
+        xla_gpu_memory_fraction_policy: ""
+        xla_gpu_experimental_nccl_window_symmetric: false
+        xla_gpu_enable_command_buffer_telemetry: false
+        xla_gpu_experimental_use_autotune_cache_also_for_deterministic_ops: false
+        xla_gpu_experimental_multi_phase_fusion: true
+        xla_gpu_temp_buffer_use_collective_color: true
+        xla_gpu_experimental_ragged_all_to_all_fabric_cost_weight: 0.22
+        xla_gpu_autotune_flush_l2_cache: true
+        xla_gpu_autotune_num_timed_runs: 3
+        xla_config_assigner_backends: CUDNN
+        xla_autotune_rtol: 0.1
+        xla_gpu_execution_warn_stuck_timeout: ""
+        xla_gpu_device_execution_warn_stuck_timeout: ""
+        xla_gpu_experimental_triton_ragged_dot: false
+        xla_gpu_experimental_cache_nccl_window_in_communicator: true
+        xla_gpu_enable_nontemporal_hints: false
+        xla_gpu_disable_layout_normalization: false
+        xla_gpu_experimental_temp_buffer_mode: ISOLATE_TEMPS_FROM_NON_DONATED_OUTPUTS
+        xla_cpu_aot_emit_shared_object: false
+      }
+      num_replicas: 1
+      num_partitions: 1
+      device_assignment {
+        replica_count: 1
+        computation_count: 1
+        computation_devices {
+          replica_device_ids: 0
+        }
+      }
+      allow_spmd_sharding_propagation_to_output: false
+      comp_envs {
+      }
+      allow_spmd_sharding_propagation_to_parameters: false
+      process_count: 1
+      memory_fitting_level: EFFORT_O2
+    }
+  }
+  pjrt_client_name: "PjRtStreamExecutorClient"
+}
+gpu_executable {
+  hlo_module_with_config {
+    hlo_module {
+      name: "test"
+      entry_computation_name: "main"
+      computations {
+        name: "fused_computation.2.gemm_fusion_dot_computation"
+        instructions {
+          name: "param_1.9"
+          opcode: "parameter"
+          shape {
+            element_type: F32
+            dimensions: 96
+            dimensions: 64
+            layout {
+              minor_to_major: 1
+              minor_to_major: 0
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          metadata {
+            scheduling_name: "param_1.9"
+          }
+          parameter_number: 1
+          id: 4294967302
+          frontend_attributes {
+          }
+          statistics_viz {
+          }
+        }
+        instructions {
+          name: "param_0.8"
+          opcode: "parameter"
+          shape {
+            element_type: F32
+            dimensions: 48
+            dimensions: 96
+            layout {
+              minor_to_major: 1
+              minor_to_major: 0
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          metadata {
+            scheduling_name: "param_0.8"
+          }
+          id: 4294967301
+          frontend_attributes {
+          }
+          statistics_viz {
+          }
+        }
+        instructions {
+          name: "dot.1"
+          opcode: "dot"
+          shape {
+            element_type: F32
+            dimensions: 64
+            dimensions: 48
+            layout {
+              minor_to_major: 0
+              minor_to_major: 1
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          metadata {
+            scheduling_name: "dot.1"
+          }
+          dot_dimension_numbers {
+            lhs_contracting_dimensions: 0
+            rhs_contracting_dimensions: 1
+          }
+          id: 4294967304
+          operand_ids: 4294967302
+          operand_ids: 4294967301
+          precision_config {
+            operand_precision: DEFAULT
+            operand_precision: DEFAULT
+          }
+          frontend_attributes {
+          }
+          statistics_viz {
+          }
+          sparsity_config {
+          }
+          block_scaling_config {
+          }
+        }
+        instructions {
+          name: "bitcast"
+          opcode: "bitcast"
+          shape {
+            element_type: F32
+            dimensions: 48
+            dimensions: 64
+            layout {
+              minor_to_major: 1
+              minor_to_major: 0
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          metadata {
+            scheduling_name: "bitcast"
+          }
+          id: 4294967305
+          operand_ids: 4294967304
+          frontend_attributes {
+          }
+          statistics_viz {
+          }
+        }
+        instructions {
+          name: "bias_3"
+          opcode: "constant"
+          shape {
+            element_type: F32
+            layout {
+              tail_padding_alignment_in_elements: 1
+            }
+          }
+          metadata {
+          }
+          literal {
+            shape {
+              element_type: F32
+              layout {
+                tail_padding_alignment_in_elements: 1
+              }
+            }
+            f32s: -0.5
+          }
+          id: 4294967299
+          frontend_attributes {
+          }
+          statistics_viz {
+          }
+        }
+        instructions {
+          name: "bias_bc.3"
+          opcode: "broadcast"
+          shape {
+            element_type: F32
+            dimensions: 48
+            dimensions: 64
+            layout {
+              minor_to_major: 1
+              minor_to_major: 0
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          metadata {
+            scheduling_name: "bias_bc.3"
+          }
+          id: 4294967298
+          operand_ids: 4294967299
+          frontend_attributes {
+          }
+          statistics_viz {
+          }
+        }
+        instructions {
+          name: "sum.3"
+          opcode: "add"
+          shape {
+            element_type: F32
+            dimensions: 48
+            dimensions: 64
+            layout {
+              minor_to_major: 1
+              minor_to_major: 0
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          metadata {
+            scheduling_name: "sum.3"
+          }
+          id: 4294967297
+          operand_ids: 4294967305
+          operand_ids: 4294967298
+          frontend_attributes {
+          }
+          statistics_viz {
+          }
+        }
+        instructions {
+          name: "zero_1"
+          opcode: "constant"
+          shape {
+            element_type: F32
+            layout {
+              tail_padding_alignment_in_elements: 1
+            }
+          }
+          metadata {
+          }
+          literal {
+            shape {
+              element_type: F32
+              layout {
+                tail_padding_alignment_in_elements: 1
+              }
+            }
+            f32s: 0
+          }
+          id: 4294967303
+          frontend_attributes {
+          }
+          statistics_viz {
+          }
+        }
+        instructions {
+          name: "zero_bc.1"
+          opcode: "broadcast"
+          shape {
+            element_type: F32
+            dimensions: 48
+            dimensions: 64
+            layout {
+              minor_to_major: 1
+              minor_to_major: 0
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          metadata {
+            scheduling_name: "zero_bc.1"
+          }
+          id: 4294967300
+          operand_ids: 4294967303
+          frontend_attributes {
+          }
+          statistics_viz {
+          }
+        }
+        instructions {
+          name: "relu.1"
+          opcode: "maximum"
+          shape {
+            element_type: F32
+            dimensions: 48
+            dimensions: 64
+            layout {
+              minor_to_major: 1
+              minor_to_major: 0
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          metadata {
+            scheduling_name: "relu.1"
+          }
+          id: 4294967296
+          operand_ids: 4294967297
+          operand_ids: 4294967300
+          frontend_attributes {
+          }
+          statistics_viz {
+          }
+        }
+        program_shape {
+          parameters {
+            element_type: F32
+            dimensions: 48
+            dimensions: 96
+            layout {
+              minor_to_major: 1
+              minor_to_major: 0
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          parameters {
+            element_type: F32
+            dimensions: 96
+            dimensions: 64
+            layout {
+              minor_to_major: 1
+              minor_to_major: 0
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          result {
+            element_type: F32
+            dimensions: 48
+            dimensions: 64
+            layout {
+              minor_to_major: 1
+              minor_to_major: 0
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          parameter_names: "param_0.8"
+          parameter_names: "param_1.9"
+        }
+        id: 1
+        root_id: 4294967296
+        is_fusion_computation: true
+      }
+      computations {
+        name: "main"
+        instructions {
+          name: "lhs"
+          opcode: "parameter"
+          shape {
+            element_type: F32
+            dimensions: 48
+            dimensions: 96
+            layout {
+              minor_to_major: 1
+              minor_to_major: 0
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          metadata {
+            scheduling_name: "lhs"
+          }
+          frontend_attributes {
+          }
+          statistics_viz {
+          }
+        }
+        instructions {
+          name: "rhs"
+          opcode: "parameter"
+          shape {
+            element_type: F32
+            dimensions: 96
+            dimensions: 64
+            layout {
+              minor_to_major: 1
+              minor_to_major: 0
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          metadata {
+            scheduling_name: "rhs"
+          }
+          parameter_number: 1
+          id: 1
+          frontend_attributes {
+          }
+          statistics_viz {
+          }
+        }
+        instructions {
+          name: "gemm_fusion_dot"
+          opcode: "fusion"
+          shape {
+            element_type: F32
+            dimensions: 48
+            dimensions: 64
+            layout {
+              minor_to_major: 1
+              minor_to_major: 0
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          metadata {
+            scheduling_name: "gemm_fusion_dot"
+          }
+          fusion_kind: "kCustom"
+          id: 2
+          operand_ids: 0
+          operand_ids: 1
+          called_computation_ids: 1
+          frontend_attributes {
+          }
+          statistics_viz {
+          }
+          backend_config_payload {
+            id: 0
+          }
+        }
+        program_shape {
+          parameters {
+            element_type: F32
+            dimensions: 48
+            dimensions: 96
+            layout {
+              minor_to_major: 1
+              minor_to_major: 0
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          parameters {
+            element_type: F32
+            dimensions: 96
+            dimensions: 64
+            layout {
+              minor_to_major: 1
+              minor_to_major: 0
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          result {
+            element_type: F32
+            dimensions: 48
+            dimensions: 64
+            layout {
+              minor_to_major: 1
+              minor_to_major: 0
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          parameter_names: "lhs"
+          parameter_names: "rhs"
+        }
+        root_id: 2
+      }
+      host_program_shape {
+        parameters {
+          element_type: F32
+          dimensions: 48
+          dimensions: 96
+          layout {
+            minor_to_major: 1
+            minor_to_major: 0
+            tail_padding_alignment_in_elements: 1
+          }
+          is_dynamic_dimension: false
+          is_dynamic_dimension: false
+        }
+        parameters {
+          element_type: F32
+          dimensions: 96
+          dimensions: 64
+          layout {
+            minor_to_major: 1
+            minor_to_major: 0
+            tail_padding_alignment_in_elements: 1
+          }
+          is_dynamic_dimension: false
+          is_dynamic_dimension: false
+        }
+        result {
+          element_type: F32
+          dimensions: 48
+          dimensions: 64
+          layout {
+            minor_to_major: 1
+            minor_to_major: 0
+            tail_padding_alignment_in_elements: 1
+          }
+          is_dynamic_dimension: false
+          is_dynamic_dimension: false
+        }
+        parameter_names: "p0"
+        parameter_names: "p1"
+      }
+      schedule {
+        sequences {
+          key: 0
+          value {
+            instruction_ids: 1
+            instruction_ids: 0
+            instruction_ids: 2
+          }
+        }
+      }
+      input_output_alias {
+      }
+      device_assignment {
+        replica_count: 1
+        computation_count: 1
+        computation_devices {
+          replica_device_ids: 0
+        }
+      }
+      buffer_donor {
+      }
+      frontend_attributes {
+        map {
+          key: "fingerprint_before_lhs"
+          value: "f8bd50a018eb7bf630a2a597819ced87"
+        }
+      }
+      payloads: "{\"device_type\":\"DEVICE_TYPE_INVALID\",\"force_earliest_schedule\":false,\"fusion_backend_config\":{\"cudnn_fusion_config\":{\"plan_id\":\"0\"},\"kind\":\"__cudnn$fusion\"},\"operation_queue_id\":\"0\",\"reification_cost\":[]}"
+    }
+    config {
+      entry_computation_layout {
+        parameters {
+          element_type: F32
+          dimensions: 48
+          dimensions: 96
+          layout {
+            minor_to_major: 1
+            minor_to_major: 0
+            tail_padding_alignment_in_elements: 1
+          }
+          is_dynamic_dimension: false
+          is_dynamic_dimension: false
+        }
+        parameters {
+          element_type: F32
+          dimensions: 96
+          dimensions: 64
+          layout {
+            minor_to_major: 1
+            minor_to_major: 0
+            tail_padding_alignment_in_elements: 1
+          }
+          is_dynamic_dimension: false
+          is_dynamic_dimension: false
+        }
+        result {
+          element_type: F32
+          dimensions: 48
+          dimensions: 64
+          layout {
+            minor_to_major: 1
+            minor_to_major: 0
+            tail_padding_alignment_in_elements: 1
+          }
+          is_dynamic_dimension: false
+          is_dynamic_dimension: false
+        }
+        parameter_names: "p0"
+        parameter_names: "p1"
+      }
+      replica_count: 1
+      num_partitions: 1
+      intra_op_parallelism_threads: -1
+      debug_options {
+        xla_disable_hlo_passes: "constant_folding"
+        xla_backend_optimization_level: 3
+        xla_eliminate_hlo_implicit_broadcast: true
+        xla_cpu_multi_thread_eigen: true
+        xla_gpu_cuda_data_dir: "./cuda_sdk_lib"
+        xla_llvm_enable_alias_scope_metadata: true
+        xla_llvm_enable_noalias_metadata: true
+        xla_llvm_disable_expensive_passes: false
+        xla_cpu_use_onednn: false
+        xla_cpu_enable_fast_math: false
+        xla_gpu_enable_fast_min_max: false
+        xla_force_host_platform_device_count: 1
+        xla_gpu_enable_dynamic_slice_fusion: true
+        xla_hlo_evaluator_use_fast_path: true
+        xla_dump_hlo_as_html: false
+        xla_cpu_fast_math_honor_nans: true
+        xla_cpu_fast_math_honor_infs: true
+        xla_allow_excess_precision: true
+        xla_gpu_autotune_level: 0
+        xla_cpu_fast_math_honor_division: true
+        xla_cpu_fast_math_honor_functions: true
+        xla_dump_include_timestamp: false
+        xla_dump_max_hlo_modules: -1
+        xla_cpu_enable_xprof_traceme: false
+        xla_gpu_unsafe_fallback_to_driver_on_ptxas_not_found: false
+        xla_cpu_enable_fast_min_max: true
+        xla_multiheap_size_constraint_per_heap: -1
+        xla_dump_module_metadata: false
+        xla_gpu_force_compilation_parallelism: 1
+        xla_dump_fusion_visualization: false
+        xla_gpu_all_reduce_combine_threshold_bytes: 31457287
+        xla_gpu_nccl_termination_timeout_seconds: -1
+        xla_dump_hlo_as_long_text: true
+        xla_gpu_enable_cublaslt: true
+        xla_gpu_shape_checks: RUNTIME
+        xla_gpu_use_runtime_fusion: false
+        xla_dump_latency_hiding_schedule: false
+        xla_dump_enable_mlir_pretty_form: true
+        xla_partitioning_algorithm: PARTITIONING_ALGORITHM_NOOP
+        xla_gpu_enable_triton_gemm: true
+        xla_gpu_enable_cudnn_int8x32_convolution_reordering: true
+        xla_gpu_triton_gemm_any: true
+        xla_gpu_enable_while_loop_reduce_scatter_code_motion: false
+        xla_gpu_collective_inflation_factor: 1
+        xla_gpu_graph_min_graph_size: 5
+        xla_gpu_enable_reassociation_for_converted_ar: true
+        xla_gpu_pgle_profile_file_or_directory_path: ""
+        xla_gpu_all_gather_combine_threshold_bytes: 31457287
+        xla_gpu_reduce_scatter_combine_threshold_bytes: 31457287
+        xla_gpu_enable_highest_priority_async_stream: true
+        xla_gpu_exhaustive_tiling_search: false
+        xla_gpu_auto_spmd_partitioning_memory_budget_gb: 0
+        xla_gpu_auto_spmd_partitioning_memory_budget_ratio: 1.1
+        xla_gpu_redzone_padding_bytes: 8388608
+        xla_gpu_collective_permute_decomposer_threshold: 9223372036854775807
+        xla_gpu_collect_cost_model_stats: false
+        xla_gpu_enable_pipelined_p2p: false
+        xla_gpu_cublas_fallback: true
+        xla_gpu_enable_while_loop_double_buffering: false
+        xla_gpu_filter_kernels_spilling_registers_on_autotuning: true
+        xla_debug_buffer_assignment_show_max: 15
+        xla_detailed_logging: true
+        xla_enable_dumping: true
+        xla_gpu_enable_all_gather_combine_by_dim: false
+        xla_gpu_enable_analytical_latency_estimator: false
+        xla_gpu_llvm_verification_level: 0
+        xla_gpu_enable_reduce_scatter_combine_by_dim: false
+        xla_gpu_enable_command_buffer: COLLECTIVES_KERNEL
+        xla_gpu_enable_command_buffer: CONDITIONAL
+        xla_gpu_enable_command_buffer: CUBLAS
+        xla_gpu_enable_command_buffer: CUBLASLT
+        xla_gpu_enable_command_buffer: CUDNN
+        xla_gpu_enable_command_buffer: CUSTOM_CALL
+        xla_gpu_enable_command_buffer: DYNAMIC_SLICE_FUSION
+        xla_gpu_enable_command_buffer: FUSION
+        xla_gpu_enable_cub_radix_sort: true
+        xla_gpu_memory_limit_slop_factor: 95
+        xla_gpu_target_config_filename: ""
+        xla_gpu_enable_cudnn_layer_norm: false
+        xla_gpu_threshold_for_windowed_einsum_mib: 100000
+        xla_gpu_enable_nccl_user_buffers: false
+        xla_gpu_enable_libnvptxcompiler: true
+        xla_gpu_enable_nccl_comm_splitting: true
+        xla_gpu_nccl_collective_max_nchannels: 0
+        xla_gpu_nccl_p2p_max_nchannels: 0
+        xla_gpu_nccl_init_max_rank_per_root_ratio: 0
+        xla_gpu_multi_streamed_windowed_einsum: true
+        xla_gpu_gemm_rewrite_size_threshold: 100
+        xla_gpu_require_complete_aot_autotune_results: false
+        xla_gpu_cudnn_gemm_fusion_level: 2
+        xla_gpu_use_memcpy_local_p2p: false
+        xla_gpu_autotune_max_solutions: 0
+        xla_dump_large_constants: false
+        xla_gpu_verify_triton_fusion_numerics: false
+        xla_reduce_window_rewrite_base_length: 16
+        xla_gpu_enable_while_loop_unrolling: WHILE_LOOP_UNROLLING_AUTO_UNROLL
+        xla_gpu_enable_host_memory_offloading: false
+        xla_gpu_exclude_nondeterministic_ops: true
+        xla_gpu_nccl_terminate_on_error: false
+        xla_gpu_shard_autotuning: true
+        xla_gpu_enable_approx_costly_collectives: false
+        xla_cpu_prefer_vector_width: 256
+        xla_gpu_per_fusion_autotune_cache_dir: ""
+        xla_cmd_buffer_trace_cache_size: 16
+        xla_gpu_temp_buffer_use_separate_color: false
+        xla_syntax_sugar_async_ops: false
+        xla_enable_command_buffers_during_profiling: false
+        xla_gpu_cudnn_gemm_max_plans: 5
+        xla_cpu_parallel_codegen_split_count: 32
+        xla_gpu_experimental_autotune_cache_mode: AUTOTUNE_CACHE_MODE_UPDATE
+        xla_gpu_executable_warn_stuck_timeout_seconds: 10
+        xla_gpu_executable_terminate_timeout_seconds: 30
+        xla_gpu_experimental_disable_binary_libraries: false
+        xla_gpu_dot_merger_threshold_mb: 64
+        xla_cpu_max_isa: ""
+        xla_enable_fast_math: false
+        xla_gpu_experimental_parallel_collective_overlap_limit: 1
+        xla_gpu_operand_bytes_threshold_for_windowed_einsum: -1
+        xla_gpu_experimental_enable_triton_heroless_priority_fusion: false
+        xla_gpu_pgle_accuracy_checker: PGLE_STRICTNESS_LEVEL_WARN
+        xla_gpu_experimental_stream_annotation: true
+        xla_gpu_libnvjitlink_mode: LIB_NV_JIT_LINK_MODE_AUTO
+        xla_pjrt_allow_auto_layout_in_hlo: false
+        xla_gpu_enable_scatter_determinism_expander: false
+        xla_gpu_require_exclusive_lock: false
+        xla_gpu_generate_debug_info: false
+        xla_gpu_generate_line_info: false
+        xla_gpu_unsupported_enable_ragged_all_to_all_decomposer: false
+        xla_gpu_experimental_pipeline_parallelism_opt_level: PIPELINE_PARALLELISM_OPT_LEVEL_DISABLE
+        xla_gpu_fail_ptx_compilation_on_register_spilling: false
+        xla_gpu_enable_analytical_sol_latency_estimator: true
+        xla_gpu_analytical_latency_estimator_options {
+          key: "chunk_prep_us"
+          value: "-1"
+        }
+        xla_gpu_analytical_latency_estimator_options {
+          key: "chunk_size_bytes"
+          value: "-1"
+        }
+        xla_gpu_analytical_latency_estimator_options {
+          key: "gpus_per_node"
+          value: "-1"
+        }
+        xla_gpu_analytical_latency_estimator_options {
+          key: "nccl_op_launch_us"
+          value: "-1"
+        }
+        xla_gpu_analytical_latency_estimator_options {
+          key: "nic_speed_gbps"
+          value: "-1"
+        }
+        xla_gpu_analytical_latency_estimator_options {
+          key: "rtt_us"
+          value: "-1"
+        }
+        xla_cpu_use_xnnpack: true
+        xla_gpu_experimental_pack_dot_operands_along_k_dimension: true
+        xla_unsupported_crash_on_hlo_pass_fix_max_iterations: false
+        xla_cpu_experimental_xnn_graph_fusion_mode: XNN_GRAPH_FUSION_MODE_DISABLED
+        xla_gpu_experimental_enable_heuristic_collective_combining: false
+        xla_gpu_experimental_enable_subchannel_dequantisation_fusion: false
+        xla_hlo_pass_fix_detect_cycles: false
+        xla_cpu_generate_unique_c_style_kernel_entry_points: false
+        xla_gpu_experimental_collective_cse_distance_threshold: 0
+        xla_gpu_unsupported_use_ragged_all_to_all_one_shot_kernel: true
+        xla_gpu_experimental_collective_perf_table_path: ""
+        xla_gpu_collective_permute_combine_threshold_bytes: 31457287
+        xla_unsupported_crash_on_hlo_pass_noop_change: false
+        xla_unsupported_crash_on_hlo_pass_silent_hlo_change: false
+        xla_dump_full_hlo_config: true
+        xla_gpu_unsupported_enable_triton_multi_output_fusion: false
+        xla_gpu_experimental_matmul_perf_table_path: ""
+        xla_gpu_unsupported_enable_all_reduce_decomposer: false
+        xla_gpu_nccl_blocking_communicators: true
+        xla_gpu_first_collective_call_warn_stuck_timeout_seconds: 20
+        xla_gpu_first_collective_call_terminate_timeout_seconds: 40
+        xla_gpu_nccl_async_execution: false
+        xla_cpu_emitter_verification_level: 1
+        xla_early_exit_with_layouts: false
+        xla_gpu_experimental_use_ragged_dot_fusion: true
+        xla_detect_unstable_reductions: DETECTION_MODE_NONE
+        xla_gpu_command_buffer_scheduling_mode: LHS
+        xla_gpu_experimental_enable_nccl_symmetric_buffers: false
+        xla_disable_automatic_host_compute_offload: false
+        xla_gpu_experimental_enable_fusion_autotuner: true
+        xla_gpu_experimental_scaled_dot_with_triton: true
+        xla_gpu_command_buffer_unroll_loops: false
+        xla_cpu_experimental_onednn_custom_call: false
+        xla_gpu_experimental_enable_checksum_tracing_on_thunks: false
+        xla_gpu_unsupported_enable_ragged_all_to_all_multi_host_decomposer: true
+        xla_cpu_collective_call_terminate_timeout_seconds: 400
+        xla_cpu_collective_call_warn_stuck_seconds: 200
+        xla_keep_shardings_after_spmd: false
+        xla_gpu_experimental_enable_triton_warp_specialization: false
+        xla_cpu_experimental_ynn_fusion_type: LIBRARY_FUSION_TYPE_INDIVIDUAL_DOT
+        xla_cpu_experimental_ynn_fusion_type: LIBRARY_FUSION_TYPE_INDIVIDUAL_CONVOLUTION
+        xla_cpu_experimental_ynn_fusion_type: LIBRARY_FUSION_TYPE_REDUCE
+        xla_cpu_enable_platform_dependent_math: true
+        xla_gpu_detect_nan: DETECTION_MODE_NONE
+        xla_gpu_detect_inf: DETECTION_MODE_NONE
+        xla_enable_enzyme_comms_opt: false
+        xla_gpu_experimental_enable_buffer_saver_on_thunks: false
+        xla_detect_unstable_reductions_post_optimizations: DETECTION_MODE_NONE
+        xla_enable_scoped_logging_timers: true
+        xla_gpu_executable_embed_debug_info: true
+        xla_cpu_collective_timeout_seconds: 18000
+        xla_allow_h2h_copy_when_automatic_host_compute_offload_disabled: false
+        xla_gpu_enable_pipelined_host_offloading: false
+        xla_gpu_default_to_alg_dot_bf16_bf16_f32: false
+        xla_gpu_experimental_all_fusions_with_triton: false
+        xla_cpu_scheduler_type: CPU_SCHEDULER_TYPE_DEFAULT
+        xla_gpu_rocm_max_trace_events: 4194304
+        xla_gpu_execution_terminate_timeout: "inf"
+        xla_enable_hlo_sharding_v3: true
+        xla_gpu_log_minmax: false
+        xla_gpu_print_compilation_stats: false
+        xla_gpu_experimental_enable_conv_fusion: false
+        xla_gpu_execution_progress_tracking: 0
+        xla_gpu_experimental_max_unroll_factor: 32
+        xla_gpu_enable_pdl: true
+        xla_gpu_collective_combine_threshold_count: 2048
+        xla_gpu_experimental_ragged_all_to_all_use_barrier_with_nccl: true
+        xla_recognize_reduction_optimization_level: 0
+        xla_gpu_experimental_parallel_async_compute_limit: 2
+        xla_dump_buffer_assignment_analysis: true
+        xla_gpu_command_buffer_update_mode: ALWAYS_UPDATE
+        xla_gpu_experimental_enable_collective_multi_streaming: false
+        xla_gpu_collective_permute_connected_components: false
+        xla_gpu_experimental_force_split_k: 0
+        xla_gpu_collective_permute_mode: COLLECTIVES_PRIVATE_MEMORY
+        xla_gpu_fusion_autotune_top_k_configs: 1
+        xla_gpu_native_emitter_tune_unroll_factor_for_loops: false
+        xla_enable_rgv3_materialization: true
+        xla_gpu_ragged_all_to_all_mode: COLLECTIVES_PRIVATE_MEMORY
+        xla_gpu_experimental_dynamic_slice_fusion_verify_offsets: false
+        xla_gpu_all_gather_mode: COLLECTIVES_PRIVATE_MEMORY
+        xla_gpu_executable_num_compute_streams: 0
+        xla_gpu_executable_num_communication_streams: 0
+        xla_gpu_experimental_collective_start_as_early_as_possible: false
+        xla_cpu_experimental_enable_tiling_propagation: true
+        xla_gpu_enable_dus_accumulator_zero_init_elimination: false
+        xla_gpu_experimental_thunk_buffer_debug_module_outputs: false
+        xla_cpu_ftz: true
+        xla_gpu_enable_allocator_spatial_partitioning: true
+        xla_dump_compact_gte: true
+        xla_gpu_enable_collectives_command_buffer_filter: ALLCOLLECTIVES
+        xla_dump_hlo_as_riegeli: false
+        xla_gpu_experimental_use_ragged_dot_grouped_gemm: true
+        xla_dump_hlo_to_subfolder: false
+        xla_gpu_enable_pdl_launch: true
+        xla_gpu_cudnn_deviceless_compilation_mode: CUDNN_DEVICELESS_COMPILATION_DISABLED
+        xla_gpu_enable_nccl_user_buffers_in_default_space: false
+        xla_gpu_cudnn_non_gemm_fusion_level: 0
+        xla_sdy_export_all_reduce_scatter: false
+        xla_gpu_enable_gxl_ragged_all_to_all: false
+        xla_gpu_gxl_scratch_size_bytes: 67108864
+        xla_gpu_use_new_autotune_cache_format: true
+        xla_gpu_experimental_use_collective_kernels: COLLECTIVE_KERNEL_ALL_REDUCE
+        xla_gpu_pipeline_all_gather: COLLECTIVE_PIPELINING_MODE_DEFAULT
+        xla_gpu_pipeline_all_reduce: COLLECTIVE_PIPELINING_MODE_DEFAULT
+        xla_gpu_pipeline_reduce_scatter: COLLECTIVE_PIPELINING_MODE_ON
+        xla_spmd_enable_dynamic_slice_collective_broadcast: false
+        xla_gpu_experimental_ragged_all_to_all_use_device_kernel: false
+        xla_gpu_async_copy_min_bytes: -1
+        xla_gpu_blas_max_algorithms: 0
+        xla_gpu_experimental_enable_selective_memcpy_overlap: false
+        xla_gpu_experimental_enable_same_shape_multi_output_fusion: false
+        xla_gpu_experimental_scheduler_memory_fencing_threshold_bytes: 0
+        xla_gpu_experimental_scheduler_memory_fencing_slack_windows: 1
+        xla_while_loop_all_reduce_dus_code_motion_max_size_bytes: 10240
+        xla_cpu_use_new_xtile_lowering: true
+        xla_gpu_trace_annotation_level: 0
+        xla_gpu_experimental_cost_model_gemm_tiling_default: false
+        xla_gpu_allow_ragged_all_to_all_nccl_send_recv_fallback: false
+        xla_gpu_all_reduce_splitter_ignore_profitability_check: false
+        xla_gpu_enable_cupti_multi_subscriber: true
+        xla_enable_hlo_modules_upload: true
+        xla_gpu_collective_domain_assignment: ""
+        xla_gpu_experimental_parallel_scale_up_collective_overlap_limit: 1
+        xla_compile_all_supported_configs: false
+        xla_gpu_unsupported_use_cross_host_one_shot_kernel: ALLCOLLECTIVES
+        xla_deduplicate_backend_configs_min_size: 9223372036854775807
+        xla_force_config: ""
+        xla_candidate_configs_file: ""
+        xla_gpu_enable_persistent_symmetric_memory: false
+        xla_gpu_experimental_enable_raft_for_stable_topk: true
+        xla_autotuner_preferred_backend: UNSPECIFIED_BACKEND
+        xla_gpu_experimental_early_exit: EARLY_EXIT_POINT_UNSET
+        xla_gpu_experimental_emit_collective_reduce: false
+        xla_gpu_experimental_vmm_disabled: false
+        xla_gpu_experimental_enable_dynamic_slice_table_offsets: false
+        xla_gpu_device_execution_terminate_timeout: "inf"
+        xla_gpu_topology_filename: ""
+        xla_gpu_experimental_enable_dynamic_slice_extended_offsets: false
+        xla_gpu_experimental_deterministic_ops_triton: DETERMINISTIC_OPS_TRITON_MODE_OFF
+        xla_gpu_experimental_enable_tensor_ir: false
+        xla_gpu_experimental_enable_reduction_dimension_tiling: true
+        xla_autotune_cache_require_strict_codegen_match: false
+        xla_gpu_memory_fraction_policy: ""
+        xla_gpu_experimental_nccl_window_symmetric: false
+        xla_gpu_enable_command_buffer_telemetry: false
+        xla_gpu_experimental_use_autotune_cache_also_for_deterministic_ops: false
+        xla_gpu_experimental_multi_phase_fusion: true
+        xla_gpu_temp_buffer_use_collective_color: true
+        xla_gpu_experimental_ragged_all_to_all_fabric_cost_weight: 0.22
+        xla_gpu_autotune_flush_l2_cache: true
+        xla_gpu_autotune_num_timed_runs: 3
+        xla_config_assigner_backends: CUDNN
+        xla_autotune_rtol: 0.1
+        xla_gpu_execution_warn_stuck_timeout: ""
+        xla_gpu_device_execution_warn_stuck_timeout: ""
+        xla_gpu_experimental_triton_ragged_dot: false
+        xla_gpu_experimental_cache_nccl_window_in_communicator: true
+        xla_gpu_enable_nontemporal_hints: false
+        xla_gpu_disable_layout_normalization: false
+        xla_gpu_experimental_temp_buffer_mode: ISOLATE_TEMPS_FROM_NON_DONATED_OUTPUTS
+        xla_cpu_aot_emit_shared_object: false
+      }
+      static_device_assignment {
+        replica_count: 1
+        computation_count: 1
+        computation_devices {
+          replica_device_ids: 0
+        }
+      }
+      allow_spmd_sharding_propagation_to_output: false
+      allow_spmd_sharding_propagation_to_parameters: false
+      sharding_config {
+      }
+      memory_fitting_level: EFFORT_O2
+      schedule_config {
+      }
+      partition_size: 1
+    }
+  }
+  buffer_assignment {
+    logical_buffers {
+      id: 9
+      size: 18432
+      defined_at {
+      }
+    }
+    logical_buffers {
+      id: 10
+      size: 24576
+      defined_at {
+        instruction_id: 1
+      }
+    }
+    logical_buffers {
+      id: 11
+      size: 12288
+      defined_at {
+        instruction_id: 2
+      }
+    }
+    buffer_allocations {
+      size: 24576
+      is_entry_computation_parameter: true
+      parameter_number: 1
+      assigned {
+        logical_buffer_id: 10
+        size: 24576
+        element_type: F32
+      }
+    }
+    buffer_allocations {
+      index: 1
+      size: 18432
+      is_entry_computation_parameter: true
+      assigned {
+        logical_buffer_id: 9
+        size: 18432
+        element_type: F32
+      }
+    }
+    buffer_allocations {
+      index: 2
+      size: 12288
+      maybe_live_out: true
+      assigned {
+        logical_buffer_id: 11
+        size: 12288
+        element_type: F32
+      }
+    }
+    peak_buffers {
+      logical_buffer_ids: 10
+    }
+    peak_buffers {
+      index: 1
+      logical_buffer_ids: 9
+    }
+    peak_buffers {
+      index: 2
+      logical_buffer_ids: 11
+    }
+  }
+  dnn_compiled_graphs {
+    key: "(){\n  tmp_0 = f32[96,64]{1,0} parameter(1)\n  tmp_1 = f32[48,96]{1,0} parameter(0)\n  tmp_2 = f32[64,48]{0,1} dot(tmp_0, tmp_1), lhs_contracting_dims={0}, rhs_contracting_dims={1}\n  tmp_3 = f32[48,64]{1,0} bitcast(tmp_2)\n  tmp_4 = f32[] constant(-0.5)\n  tmp_5 = f32[48,64]{1,0} broadcast(tmp_4), dimensions={}\n  tmp_6 = f32[48,64]{1,0} add(tmp_3, tmp_5)\n  tmp_7 = f32[] constant(0)\n  tmp_8 = f32[48,64]{1,0} broadcast(tmp_7), dimensions={}\n  ROOT tmp_9 = f32[48,64]{1,0} maximum(tmp_6, tmp_8)\n}"
+    value: "{i\020aligned_operands{}i\016behavior_notes[[Si\023RUNTIME_COMPILATIONSi\036SUPPORTS_CUDA_GRAPH_NATIVE_API]]i\007context{i\021compute_data_typeZi\026intermediate_data_typeSi\005FLOATi\014io_data_typeZi\030is_dynamic_shape_enabledFi\031is_override_shape_enabledFi\010sm_counti\377}i\022cudnn_backend_dataSl\000\000\257?{\"cudnnVersion\":91500,\"schemaVersion\":4,\"operationGraph\":{\"finalizeMode\":\"BLAS_MATMUL\",\"tensors\":[{\"name\":\"1\",\"dataType\":\"CUDNN_DATA_FLOAT\",\"dim\":[1,96,48],\"stride\":[4608,1,96],\"isVirtual\":false,\"isByValue\":false,\"vectCount\":1,\"vectDim\":-1,\"ptrAlignment\":16,\"reordering\":\"CUDNN_TENSOR_REORDERING_NONE\"},{\"name\":\"2\",\"dataType\":\"CUDNN_DATA_FLOAT\",\"dim\":[1,64,96],\"stride\":[6144,1,64],\"isVirtual\":false,\"isByValue\":false,\"vectCount\":1,\"vectDim\":-1,\"ptrAlignment\":16,\"reordering\":\"CUDNN_TENSOR_REORDERING_NONE\"},{\"name\":\"3\",\"dataType\":\"CUDNN_DATA_FLOAT\",\"dim\":[1,64,48],\"stride\":[3072,1,64],\"isVirtual\":false,\"isByValue\":false,\"vectCount\":1,\"vectDim\":-1,\"ptrAlignment\":16,\"reordering\":\"CUDNN_TENSOR_REORDERING_NONE\"},{\"name\":\"4\",\"dataType\":\"CUDNN_DATA_FLOAT\",\"dim\":[1,64,48],\"stride\":[3072,48,1],\"isVirtual\":true,\"isByValue\":false,\"vectCount\":1,\"vectDim\":-1,\"ptrAlignment\":16,\"reordering\":\"CUDNN_TENSOR_REORDERING_NONE\"},{\"name\":\"5\",\"dataType\":\"CUDNN_DATA_FLOAT\",\"dim\":[1,1,1],\"stride\":[1,1,1],\"isVirtual\":false,\"isByValue\":true,\"vectCount\":1,\"vectDim\":-1,\"ptrAlignment\":16,\"reordering\":\"CUDNN_TENSOR_REORDERING_NONE\"},{\"name\":\"6\",\"dataType\":\"CUDNN_DATA_FLOAT\",\"dim\":[1,64,48],\"stride\":[3072,48,1],\"isVirtual\":true,\"isByValue\":false,\"vectCount\":1,\"vectDim\":-1,\"ptrAlignment\":16,\"reordering\":\"CUDNN_TENSOR_REORDERING_NONE\"}],\"nodes\":[{\"operation\":\"CUDNN_BACKEND_OPERATION_MATMUL_DESCRIPTOR\",\"mathPrec\":\"CUDNN_DATA_FLOAT\",\"matA\":\"2\",\"matB\":\"1\",\"matC\":\"4\"},{\"operation\":\"CUDNN_BACKEND_OPERATION_POINTWISE_DESCRIPTOR\",\"pointwiseMode\":\"CUDNN_POINTWISE_ADD\",\"mathPrec\":\"CUDNN_DATA_FLOAT\",\"alpha1\":1.0,\"alpha2\":1.0,\"X\":\"4\",\"Y\":\"6\",\"B\":\"5\"},{\"operation\":\"CUDNN_BACKEND_OPERATION_POINTWISE_DESCRIPTOR\",\"pointwiseMode\":\"CUDNN_POINTWISE_RELU_FWD\",\"mathPrec\":\"CUDNN_DATA_FLOAT\",\"upperClip\":3.4028234663852887e38,\"lowerClip\":0.0,\"lowerClipSlope\":0.0,\"alpha1\":1.0,\"alpha2\":1.0,\"X\":\"6\",\"Y\":\"3\"}]},\"GPUProfile\":{\"maxGridSize\":[2147483647,65535,65535],\"maxBlockSize\":[1024,1024,64],\"regsPerBlock\":65536,\"multiProcessorCount\":16,\"warpSize\":32,\"maxSharedMemoryPerBlock\":49152,\"maxSharedMemoryPerBlockOptin\":232448,\"reservedSharedMemoryPerBlock\":1024,\"maxRegistersPerSM\":65536,\"maxCtasPerSM\":32,\"maxThreadsPerBlock\":1024,\"maxThreadsPerSM\":2048,\"pciDeviceId\":0,\"isTccDriver\":0,\"supportCoopLaunch\":1,\"totalGlobalMem\":10468982784,\"smClockRateKHz\":1980000,\"memClockRateKHz\":2619000,\"l2CacheSize\":6553600,\"cudaDeviceId\":0,\"deviceVer\":900,\"driverVer\":13020,\"deviceName\":\"NVIDIA H100 80GB HBM3 MIG 1g.10gb\"},\"engine\":{\"engineId\":4,\"smVersion\":900,\"knobChoices\":{\"CUDNN_KNOB_TYPE_SPLIT_K_SLC\":-1,\"CUDNN_KNOB_TYPE_KERNEL_CFG\":39},\"payload\":{\"kernels\":[{\"kernelName\":\"cudnn_generated_fort_native_sm90_matMul_pointwise_pointwise_knob_39_128x16x16_12_0\",\"kernelParams\":{\"offsets\":[{\"value\":0},{\"value\":4},{\"value\":8},{\"value\":12},{\"value\":16},{\"value\":64,\"uid\":1,\"update_as\":\"tma_desc\"},{\"value\":128,\"uid\":2,\"update_as\":\"tma_desc\"},{\"value\":192},{\"value\":196},{\"value\":208},{\"value\":220,\"uid\":5,\"size\":4,\"update_as\":\"value\"},{\"value\":224},{\"value\":256,\"uid\":3,\"update_as\":\"pointer\"},{\"value\":264}],\"rawData\":\"AQAAADAAAABAAAAAYAAAAAYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAokMBABgAAACABAAAAAAAAAAAAAAAAAAAXwAAAC8AAAAAAAAAAAAAAAAAAAAAAAAPfwAAAAAAAAACAAAAAAAAAKJDAQAQAAAAAAYAAAAAAAAAAAAAAAAAAD8AAABfAAAAAAAAAAAAAAAAAAAAAAAADw8AAAAAAAAABAAAAAQAAAACAAAAAAAAgAQAAAACAAAAAAAAgOhAa8EBAAAAAQAAAAEAAAD9fwAAAQAAAAAAAAAAAAAAAAAAAKhAa8H9fwAAAQAAADAAAABAAAAA/X8AAEAAAAAAAAAAAAAAAAAAAAA=\"},\"cubin\":\"f0VMRgIBAUEIAAAAAAAAAAIAvgABAAAAAAAAAAAAAADodwAAAAAAAKhyAAAAAAAABFoABkAAOAAGAEAAFQABAAAuc2hzdHJ0YWIALnN0cnRhYgAuc3ltdGFiAC5zeW10YWJfc2huZHgALm5vdGUubnYudGtpbmZvAC5ub3RlLm52LmN1aW5mbwAubnYuaW5mbwAubnYuY29tcGF0AC50ZXh0LmN1ZG5uX2dlbmVyYXRlZF9mb3J0X25hdGl2ZV9zbTkwX21hdE11bF9wb2ludHdpc2VfcG9pbnR3aXNlX2tub2JfMzlfMTI4eDE2eDE2XzEyXzAALm52LmluZm8uY3Vkbm5fZ2VuZXJhdGVkX2ZvcnRfbmF0aXZlX3NtOTBfbWF0TXVsX3BvaW50d2lzZV9wb2ludHdpc2Vfa25vYl8zOV8xMjh4MTZ4MTZfMTJfMAAubnYuc2hhcmVkLmN1ZG5uX2dlbmVyYXRlZF9mb3J0X25hdGl2ZV9zbTkwX21hdE11bF9wb2ludHdpc2VfcG9pbnR3aXNlX2tub2JfMzlfMTI4eDE2eDE2XzEyXzAALm52LnNoYXJlZC5yZXNlcnZlZC4wAC5udi5nbG9iYWwuaW5pdAAubnYuY29uc3RhbnQ0AAAAAC5udi5nbG9iYWwALnJlbC50ZXh0LmN1ZG5uX2dlbmVyYXRlZF9mb3J0X25hdGl2ZV9zbTkwX21hdE11bF9wb2ludHdpc2VfcG9pbnR3aXNlX2tub2JfMzlfMTI4eDE2eDE2XzEyXzAALnJlbGEudGV4dC5jdWRubl9nZW5lcmF0ZWRfZm9ydF9uYXRpdmVfc205MF9tYXRNdWxfcG9pbnR3aXNlX3BvaW50d2lzZV9rbm9iXzM5XzEyOHgxNngxNl8xMl8wAC5kZWJ1Z19mcmFtZQAucmVsLm52LmNvbnN0YW50LnBpYwAucmVsYS5udi5jb25zdGFudDQAAAAALnJlbC5kZWJ1Z19mcmFtZQAucmVsYS5kZWJ1Z19mcmFtZQAubnYuY2FsbGdyYXBoAC5udi5wcm90b3R5cGUALm52LmNvbnN0YW50MC5jdWRubl9nZW5lcmF0ZWRfZm9ydF9uYXRpdmVfc205MF9tYXRNdWxfcG9pbnR3aXNlX3BvaW50d2lzZV9rbm9iXzM5XzEyOHgxNngxNl8xMl8wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAuc2hzdHJ0YWIALnN0cnRhYgAuc3ltdGFiAC5zeW10YWJfc2huZHgALm5vdGUubnYudGtpbmZvAC5ub3RlLm52LmN1aW5mbwAubnYuaW5mbwAubnYuY29tcGF0AC50ZXh0LmN1ZG5uX2dlbmVyYXRlZF9mb3J0X25hdGl2ZV9zbTkwX21hdE11bF9wb2ludHdpc2VfcG9pbnR3aXNlX2tub2JfMzlfMTI4eDE2eDE2XzEyXzAALm52LmluZm8uY3Vkbm5fZ2VuZXJhdGVkX2ZvcnRfbmF0aXZlX3NtOTBfbWF0TXVsX3BvaW50d2lzZV9wb2ludHdpc2Vfa25vYl8zOV8xMjh4MTZ4MTZfMTJfMAAubnYuc2hhcmVkLmN1ZG5uX2dlbmVyYXRlZF9mb3J0X25hdGl2ZV9zbTkwX21hdE11bF9wb2ludHdpc2VfcG9pbnR3aXNlX2tub2JfMzlfMTI4eDE2eDE2XzEyXzAALm52LnJlc2VydmVkU21lbS5vZmZzZXQwAC5udi5zaGFyZWQucmVzZXJ2ZWQuMABfX252X3Jlc2VydmVkU01FTV9vZmZzZXRfMF9hbGlhcwAubnYuZ2xvYmFsLmluaXQAVEhSRUFEU19QRVJfV0FSUF8wAC5udi5jb25zdGFudDQAAAAAV0FSUFNfUEVSX0dST1VQXzAAVEhSRUFEU19QRVJfV0FSUF9HUk9VUF8wAEJJVFNfUEVSX1JFR0lTVEVSXzAAQllURVNfUEVSX1JFR0lTVEVSXzAAVEhSRUFEU19QRVJfR1JPVVBfMABCWVRFU19QRVJfQkFOS18yAE5VTV9HTU1BX0FfUkVHSVNURVJTXzIATlVNX0dNTUFfQl9SRUdJU1RFUlNfMgBCSVRTX1BFUl9FTEVNRU5UXzIAQllURVNfUEVSX0VMRU1FTlRfMgBFTEVNU19QRVJfVkVDVE9SXzIATlVNX0dNTUFfQV9FTEVNRU5UXzIATlVNX0dNTUFfQl9FTEVNRU5UXzIAUkVHSVNURVJTX1BFUl9WRUNUT1JfMgBCSVRTX1BFUl9BQ0NfMgBCWVRFU19QRVJfQUNDXzIAQ1RBX1RJTEVfTV8yAENUQV9USUxFX05fMgBDVEFfVElMRV9LXzIAR01NQV9USUxFX01fMgBHTU1BX1RJTEVfTl8yAEdNTUFfVElMRV9LXzIAR1JPVVBTX01fMgBYTU1BU19NXzIAWE1NQVNfS18yAENHQV9NXzIAQ0dBX05fMgBUSFJFQURTX1BFUl9DVEFfMgBCWVRFU19QRVJfU01FTV9BXzIAQllURVNfUEVSX1NNRU1fQl8yAFNUQUdFU18yAEdNTUFfU1RBR0VTXzIAUElQRUxJTkVfU01FTV9CWVRFU19BXzIAUElQRUxJTkVfU01FTV9CWVRFU19CXzIAQllURVNfUEVSX1NNRU1fQkFSUklFUl8yAEdNTUFfQUNDX1VQREFURV9DT1VOVF8yAFRJTEVfU1RFUF8yAE1BWF9UTUFfTE9BRF9ST1dfQllURVNfMgBTUExJVF9LX1NMSUNFU18yAFNQTElUX0tfQlVGRkVSU18yAFNQTElUX0tfU1RSSURFXzIAQUNDX0VMRU1TXzIAQUNDX0NPVU5UXzIALm52Lmdsb2JhbABTTUVNX0RNQV9CQVJfT0ZGU0VUAFNNRU1fTUFUSF9CQVJfT0ZGU0VUAFNNRU1fU0NIRURfT0ZGU0VUAFNNRU1fREFUQV9PRkZTRVQAU01FTV9UUkFOU0FDVElPTl9DT1VOVABFUElfTERTX0RPTkVfQkFSUklFUl9JRABFUElfU1RTX0RPTkVfQkFSUklFUl9JRABTQ0hFRFVMRVJfQkFSUklFUl9JRABTQ0hFRFVMRVJfRE9ORV9CQVJSSUVSX0lEAEVQSV9XQVJQX0JBUlJJRVJfSUQAU1BMSVRfS19CQVJSSUVSX0lEAENPUkVfTUFUUklYX0FfUk9XU18zAENPUkVfTUFUUklYX0FfQ09MU18zAFVOSVRfTUFUUklYX0FfUk9XU18zAFVOSVRfTUFUUklYX0FfQ09MU18zAENPUkVfTUFUUklYX0JfUk9XU18zAENPUkVfTUFUUklYX0JfQ09MU18zAFVOSVRfTUFUUklYX0JfUk9XU18zAFVOSVRfTUFUUklYX0JfQ09MU18zAENPUkVfTUFUUklYX0NfUk9XU18zAENPUkVfTUFUUklYX0NfQ09MU18zAFVOSVRfTUFUUklYX0NfUk9XU18zAFVOSVRfTUFUUklYX0NfQ09MU18zAE5VTV9MRFNNXzMAQkxPQ0tfU0laRV9BX05PTl9LXzQAQkxPQ0tfU0laRV9BX0tfNABCTE9DS19TSVpFX0JfTk9OX0tfNABCTE9DS19TSVpFX0JfS180AEFDQ19DT1VOVF82AEJZVEVTX1BFUl9HTU1BX0tfQV82AEJZVEVTX1BFUl9HTU1BX0tfQl82AEJZVEVTX1BFUl9HTU1BX0tfTk9fNExTQl9BXzYAQllURVNfUEVSX0dNTUFfS19OT180TFNCX0JfNgBnbW1hX2Rlc2NfYV82AGdtbWFfZGVzY19iXzYAQklUU19QRVJfRUxFTUVOVF83AEJZVEVTX1BFUl9FTEVNRU5UXzcAQllURVNfUEVSX1NNRU1fNwBQSVBFTElORV9TTUVNX0JZVEVTXzcAQklUU19QRVJfRUxFTUVOVF84AEJZVEVTX1BFUl9FTEVNRU5UXzgAQllURVNfUEVSX1NNRU1fOABQSVBFTElORV9TTUVNX0JZVEVTXzgAQklUU19QRVJfRUxFTUVOVF85AEJZVEVTX1BFUl9FTEVNRU5UXzkAUkVHSVNURVJTX1BFUl9WRUNUT1JfOQBCWVRFU19QRVJfU01FTV85AEJZVEVTX1BFUl9FTEVNRU5UXzEwAFJFR0lTVEVSU19QRVJfVkVDVE9SXzEwAEJZVEVTX1BFUl9TTUVNXzEwAFBJUEVMSU5FX1NNRU1fQllURVNfMTAAU01FTV9CVUZGRVJfT0ZGU0VUXzMAU01FTV9CVUZGRVJfT0ZGU0VUXzcAU01FTV9CVUZGRVJfT0ZGU0VUXzgAU01FTV9CVUZGRVJfT0ZGU0VUXzEwAFNNRU1fRVBJTE9HVUVfT0ZGU0VUXzMAQllURVNfUEVSX0JBTktfNQBMRFNfVElMRV9NXzUATERTX1RJTEVfTl81AEFDQ19DT1JFX01BVFJJWF9ST1dTXzUAQUNDX0NPUkVfTUFUUklYX0NPTFNfNQBFTEVNRU5UU19QRVJfVkVDVE9SXzUATERTX1BFUl9USUxFXzUATERTX1RJTEVTX05fNQBMRFNfVElMRVNfTV81AFZFQ1RPUlNfUEVSX0xEU19USUxFU181AFNUU19QRVJfT1VUUFVUX1RJTEVfTl81AFNUU01fWDRfUEVSX09VVFBVVF9USUxFX05fNQBCQU5LU19QRVJfUEFEX0xJTkVfNQBQQURESU5HX0JZVEVTXzUAQllURVNfUEVSX1NUU19QRVJfV0FSUF81AEJZVEVTX1BFUl9MRFNfVElMRV81AEJZVEVTX1BFUl9XQVJQXzUARUxFTVNfUEVSX1NUU19CTE9DS181AFNUR19USFJFQURTX1BFUl9USUxFX05fNQBFUElMT0dVRV9TTUVNX1NJWkVfUEVSX1hNTUFfTV81AEJJVFNfUEVSX0VMRU1FTlRfMTIAQllURVNfUEVSX0VMRU1FTlRfMTIAQklUU19QRVJfVkVDVE9SXzEyAEJZVEVTX1BFUl9WRUNUT1JfMTIAUkVHSVNURVJTX1BFUl9WRUNUT1JfMTIAQklUU19QRVJfRUxFTUVOVF8xNABCWVRFU19QRVJfRUxFTUVOVF8xNABCSVRTX1BFUl9WRUNUT1JfMTQAQllURVNfUEVSX1ZFQ1RPUl8xNABCSVRTX1BFUl9BQ0NFU1NfMTQAQllURVNfUEVSX0FDQ0VTU18xNABSRUdJU1RFUlNfUEVSX1ZFQ1RPUl8xNABSRUdJU1RFUlNfUEVSX0FDQ0VTU18xNABCSVRTX1BFUl9FTEVNRU5UXzEzAEJZVEVTX1BFUl9FTEVNRU5UXzEzAEJJVFNfUEVSX1ZFQ1RPUl8xMwBCWVRFU19QRVJfVkVDVE9SXzEzAFJFR0lTVEVSU19QRVJfVkVDVE9SXzEzAFJFR0lTVEVSU19QRVJfQ09NUFVURV9WRUNUT1JfMTMAQklUU19QRVJfRUxFTUVOVF8xNQBCWVRFU19QRVJfRUxFTUVOVF8xNQBCSVRTX1BFUl9WRUNUT1JfMTUAQllURVNfUEVSX1ZFQ1RPUl8xNQBSRUdJU1RFUlNfUEVSX1ZFQ1RPUl8xNQBSRUdJU1RFUlNfUEVSX0NPTVBVVEVfVkVDVE9SXzE1AEJJVFNfUEVSX0VMRU1FTlRfMTYAQllURVNfUEVSX0VMRU1FTlRfMTYAQklUU19QRVJfVkVDVE9SXzE2AEJZVEVTX1BFUl9WRUNUT1JfMTYAQklUU19QRVJfQUNDRVNTXzE2AEJZVEVTX1BFUl9BQ0NFU1NfMTYAUkVHSVNURVJTX1BFUl9WRUNUT1JfMTYAUkVHSVNURVJTX1BFUl9BQ0NFU1NfMTYAX1pOMjZfX252X2F0b21pY190cml2X2NwX2hlbHBlcklpRTVfX3ZhbEUAX1pOMTBMZHNfdGlsZV85MjBBQ1RVQUxfRUxFTVNfUEVSX1JPV0UAX1pOMTBMZHNfdGlsZV85MjNOX01BVFJJQ0VTX1BFUl9UTUFfTE9BREUAX1pONGZvcnQxN3RlbnNvcl9kZXNjcmlwdG9yOE1BWF9ESU1TRQBfWk4xMTZfSU5URVJOQUxfMDAwMDAwMDBfODVfY3Vkbm5fZ2VuZXJhdGVkX2ZvcnRfbmF0aXZlX3NtOTBfbWF0TXVsX3BvaW50d2lzZV9wb2ludHdpc2Vfa25vYl8zOV8xMjh4MTZ4MTZfMTJfMF9jdV9hMWNhOGMxODRmb3J0MjNBTVBFUkVfTUVNX0RFU0NfREVGQVVMVEUAX1pOMTE2X0lOVEVSTkFMXzAwMDAwMDAwXzg1X2N1ZG5uX2dlbmVyYXRlZF9mb3J0X25hdGl2ZV9zbTkwX21hdE11bF9wb2ludHdpc2VfcG9pbnR3aXNlX2tub2JfMzlfMTI4eDE2eDE2XzEyXzBfY3VfYTFjYThjMTg0Zm9ydDE2TUVNX0RFU0NfREVGQVVMVEUAX1pOMTE2X0lOVEVSTkFMXzAwMDAwMDAwXzg1X2N1ZG5uX2dlbmVyYXRlZF9mb3J0X25hdGl2ZV9zbTkwX21hdE11bF9wb2ludHdpc2VfcG9pbnR3aXNlX2tub2JfMzlfMTI4eDE2eDE2XzEyXzBfY3VfYTFjYThjMTg0Zm9ydDE3TU1BX1BFRVJfQklUX01BU0tFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAC5yZWwudGV4dC5jdWRubl9nZW5lcmF0ZWRfZm9ydF9uYXRpdmVfc205MF9tYXRNdWxfcG9pbnR3aXNlX3BvaW50d2lzZV9rbm9iXzM5XzEyOHgxNngxNl8xMl8wAC5yZWxhLnRleHQuY3Vkbm5fZ2VuZXJhdGVkX2ZvcnRfbmF0aXZlX3NtOTBfbWF0TXVsX3BvaW50d2lzZV9wb2ludHdpc2Vfa25vYl8zOV8xMjh4MTZ4MTZfMTJfMAAuZGVidWdfZnJhbWUALnJlbC5udi5jb25zdGFudC5waWMALnJlbGEubnYuY29uc3RhbnQucGljAC5yZWwuZGVidWdfZnJhbWUALnJlbGEuZGVidWdfZnJhbWUALm52LmNhbGxncmFwaAAubnYucHJvdG90eXBlAGN1ZG5uX2dlbmVyYXRlZF9mb3J0X25hdGl2ZV9zbTkwX21hdE11bF9wb2ludHdpc2VfcG9pbnR3aXNlX2tub2JfMzlfMTI4eDE2eDE2XzEyXzAALm52LmNvbnN0YW50MC5jdWRubl9nZW5lcmF0ZWRfZm9ydF9uYXRpdmVfc205MF9tYXRNdWxfcG9pbnR3aXNlX3BvaW50d2lzZV9rbm9iXzM5XzEyOHgxNngxNl8xMl8wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApAAAAAwAFAAAAAAAAAAAAAAAAAAAAAAA5AAAAAwAGAAAAAAAAAAAAAAAAAAAAAABdAAAAAwAPAAAAAAAAAAAAAAAAAAAAAABwAQAAIQAAAAAAAAAAAAAABAAAAAAAAACfAQAAIKASAAAAAAAAAAAAAAAAAAAAAADAAQAAAwAQAAAAAAAAAAAAAAAAAAAAAADQAQAAAQAQAOQAAAAAAAAABAAAAAAAAADjAQAAAwAOAAAAAAAAAAAAAAAAAAAAAAD0AQAAAQAQAHgBAAAAAAAABAAAAAAAAAAGAgAAAQAQAEwAAAAAAAAABAAAAAAAAAAfAgAAAQAQAOgBAAAAAAAABAAAAAAAAAAzAgAAAQAQAAwBAAAAAAAABAAAAAAAAABIAgAAAQAQAKABAAAAAAAABAAAAAAAAABcAgAAAQAQAHQAAAAAAAAABAAAAAAAAABtAgAAAQAQADQCAAAAAAAABAAAAAAAAACEAgAAAQAQAMAAAAAAAAAABAAAAAAAAACbAgAAAQAQAFQBAAAAAAAABAAAAAAAAACuAgAAAQAQACQAAAAAAAAABAAAAAAAAADCAgAAAQAQABACAAAAAAAABAAAAAAAAADVAgAAAQAQADQBAAAAAAAABAAAAAAAAADqAgAAAQAQAMgBAAAAAAAABAAAAAAAAAD/AgAAAQAQAJwAAAAAAAAABAAAAAAAAAAWAwAAAQAQAFwCAAAAAAAABAAAAAAAAAAlAwAAAQAQAPgAAAAAAAAABAAAAAAAAAA1AwAAAQAQAIwBAAAAAAAABAAAAAAAAABCAwAAAQAQAGAAAAAAAAAABAAAAAAAAABPAwAAAQAQAPwBAAAAAAAABAAAAAAAAABcAwAAAQAQACABAAAAAAAABAAAAAAAAABqAwAAAQAQALQBAAAAAAAABAAAAAAAAAB4AwAAAQAQAIgAAAAAAAAABAAAAAAAAACGAwAAAQAQAEgCAAAAAAAABAAAAAAAAACRAwAAAQAQANAAAAAAAAAABAAAAAAAAACbAwAAAQAQAGQBAAAAAAAABAAAAAAAAAClAwAAAQAQADgAAAAAAAAABAAAAAAAAACtAwAAAQAQACgCAAAAAAAABAAAAAAAAAC1AwAAAQAQAEgBAAAAAAAABAAAAAAAAADHAwAAAQAQANwBAAAAAAAABAAAAAAAAADaAwAAAQAQALQAAAAAAAAABAAAAAAAAADtAwAAAQAQAHQCAAAAAAAABAAAAAAAAAD2AwAAAQAQAOwAAAAAAAAABAAAAAAAAAAEBAAAAQAQAIABAAAAAAAABAAAAAAAAAAcBAAAAQAQAFQAAAAAAAAABAAAAAAAAAA0BAAAAQAQAPABAAAAAAAABAAAAAAAAABNBAAAAQAQABQBAAAAAAAABAAAAAAAAABlBAAAAQAQAKgBAAAAAAAABAAAAAAAAABxBAAAAQAQAHwAAAAAAAAABAAAAAAAAACKBAAAAQAQADwCAAAAAAAABAAAAAAAAACbBAAAAQAQAMgAAAAAAAAABAAAAAAAAACtBAAAAQAQAFwBAAAAAAAABAAAAAAAAAC+BAAAAQAQACwAAAAAAAAABAAAAAAAAADKBAAAAQAQABgCAAAAAAAABAAAAAAAAADWBAAAAwATAAAAAAAAAAAAAAAAAAAAAADhBAAAAQATAAAAAAAAAAAABAAAAAAAAAD1BAAAAQAQADgBAAAAAAAABAAAAAAAAAAKBQAAAQAQAMwBAAAAAAAABAAAAAAAAAAcBQAAAQAQAKQAAAAAAAAABAAAAAAAAAAtBQAAAQAQAGQCAAAAAAAABAAAAAAAAABEBQAAAQAQAAABAAAAAAAABAAAAAAAAABcBQAAAQAQAJQBAAAAAAAABAAAAAAAAAB0BQAAAQAQAGgAAAAAAAAABAAAAAAAAACJBQAAAQAQAAQCAAAAAAAABAAAAAAAAACjBQAAAQAQACgBAAAAAAAABAAAAAAAAAC3BQAAAQAQALwBAAAAAAAABAAAAAAAAADKBQAAAQAQAJAAAAAAAAAABAAAAAAAAADfBQAAAQAQAFACAAAAAAAABAAAAAAAAAD0BQAAAQAQANgAAAAAAAAABAAAAAAAAAAJBgAAAQAQAGwBAAAAAAAABAAAAAAAAAAeBgAAAQAQAEAAAAAAAAAABAAAAAAAAAAzBgAAAQAQACACAAAAAAAABAAAAAAAAABIBgAAAQAQAEABAAAAAAAABAAAAAAAAABdBgAAAQAQANQBAAAAAAAABAAAAAAAAAByBgAAAQAQAKwAAAAAAAAABAAAAAAAAACHBgAAAQAQAGwCAAAAAAAABAAAAAAAAACcBgAAAQAQAOgAAAAAAAAABAAAAAAAAACxBgAAAQAQAHwBAAAAAAAABAAAAAAAAADGBgAAAQAQAFAAAAAAAAAABAAAAAAAAADRBgAAAQAQAOwBAAAAAAAABAAAAAAAAADmBgAAAQAQABABAAAAAAAABAAAAAAAAAD3BgAAAQAQAKQBAAAAAAAABAAAAAAAAAAMBwAAAQAQAHgAAAAAAAAABAAAAAAAAAAdBwAAAQAQADgCAAAAAAAABAAAAAAAAAApBwAAAQAQAMQAAAAAAAAABAAAAAAAAAA+BwAAAQAQAFgBAAAAAAAABAAAAAAAAABTBwAAAQAQACgAAAAAAAAABAAAAAAAAABwBwAAAQAQABQCAAAAAAAABAAAAAAAAACNBwAAAQAQAAgAAAAAAAAACAAAAAAAAACbBwAAAQAQABgAAAAAAAAACAAAAAAAAACpBwAAAQAQAKAAAAAAAAAABAAAAAAAAAC8BwAAAQAQAGACAAAAAAAABAAAAAAAAADQBwAAAQAQAPwAAAAAAAAABAAAAAAAAADhBwAAAQAQAJABAAAAAAAABAAAAAAAAAD3BwAAAQAQAGQAAAAAAAAABAAAAAAAAAAKCAAAAQAQAAACAAAAAAAABAAAAAAAAAAeCAAAAQAQACQBAAAAAAAABAAAAAAAAAAvCAAAAQAQALgBAAAAAAAABAAAAAAAAABFCAAAAQAQAIwAAAAAAAAABAAAAAAAAABYCAAAAQAQAEwCAAAAAAAABAAAAAAAAABsCAAAAQAQANQAAAAAAAAABAAAAAAAAACDCAAAAQAQAGgBAAAAAAAABAAAAAAAAACUCAAAAQAQADwAAAAAAAAABAAAAAAAAACpCAAAAQAQACwCAAAAAAAABAAAAAAAAADBCAAAAQAQAEwBAAAAAAAABAAAAAAAAADTCAAAAQAQAOABAAAAAAAABAAAAAAAAADqCAAAAQAQALgAAAAAAAAABAAAAAAAAAD/CAAAAQAQAHgCAAAAAAAABAAAAAAAAAAUCQAAAQAQAPAAAAAAAAAABAAAAAAAAAApCQAAAQAQAIQBAAAAAAAABAAAAAAAAAA/CQAAAQAQAFgAAAAAAAAABAAAAAAAAABWCQAAAQAQAPQBAAAAAAAABAAAAAAAAABnCQAAAQAQABgBAAAAAAAABAAAAAAAAAB0CQAAAQAQAKwBAAAAAAAABAAAAAAAAACBCQAAAQAQAIAAAAAAAAAABAAAAAAAAACYCQAAAQAQAEACAAAAAAAABAAAAAAAAACvCQAAAQAQAMwAAAAAAAAABAAAAAAAAADFCQAAAQAQAGABAAAAAAAABAAAAAAAAADUCQAAAQAQADAAAAAAAAAABAAAAAAAAADiCQAAAQAQABwCAAAAAAAABAAAAAAAAADwCQAAAQAQADwBAAAAAAAABAAAAAAAAAAICgAAAQAQANABAAAAAAAABAAAAAAAAAAgCgAAAQAQAKgAAAAAAAAABAAAAAAAAAA8CgAAAQAQAGgCAAAAAAAABAAAAAAAAABRCgAAAQAQAAQBAAAAAAAABAAAAAAAAABhCgAAAQAQAJgBAAAAAAAABAAAAAAAAAB6CgAAAQAQAGwAAAAAAAAABAAAAAAAAACPCgAAAQAQAAgCAAAAAAAABAAAAAAAAACgCgAAAQAQACwBAAAAAAAABAAAAAAAAAC2CgAAAQAQAMABAAAAAAAABAAAAAAAAADPCgAAAQAQAJQAAAAAAAAABAAAAAAAAADvCgAAAQAQAFQCAAAAAAAABAAAAAAAAAADCwAAAQAQANwAAAAAAAAABAAAAAAAAAAYCwAAAQAQAHABAAAAAAAABAAAAAAAAAArCwAAAQAQAEQAAAAAAAAABAAAAAAAAAA/CwAAAQAQACQCAAAAAAAABAAAAAAAAABXCwAAAQAQAEQBAAAAAAAABAAAAAAAAABrCwAAAQAQANgBAAAAAAAABAAAAAAAAACACwAAAQAQALAAAAAAAAAABAAAAAAAAACTCwAAAQAQAHACAAAAAAAABAAAAAAAAACnCwAAAQAQAOAAAAAAAAAABAAAAAAAAAC6CwAAAQAQAHQBAAAAAAAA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AAAAAAAAAABgAAAAAAAAAAIAAAAUAAAAAAAAAAAAAABYAAAAAAAAAAIAAAATAAAAAAAAAAAAAABQAAAAAAAAAAIAAAASAAAAAAAAAAAAAABIAAAAAAAAAAIAAAARAAAAAAAAAAAAAABAAAAAAAAAAAIAAAAQAAAAAAAAAAAAAAA4AAAAAAAAAAIAAAAPAAAAAAAAAAAAAAAwAAAAAAAAAAIAAAAOAAAAAAAAAAAAAAAoAAAAAAAAAAIAAAANAAAAAAAAAAAAAAAgAAAAAAAAAAIAAAAMAAAAAAAAAAAAAAAYAAAAAAAAAAIAAAALAAAAAAAAAAAAAAAQAAAAAAAAAAIAAAAKAAAAAAAAAAAAAAAIAAAAAAAAAAIAAAAJAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAHAAAAAAAAAAAAAABEAAAAAAAAAAIAAACsAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgnsB/wAKAAAACAAAAOIPABl5BAAAAAAAACEAAAAiDgAveD8AAAAAAAAAgAMAzA8Aw3kHAAAAAAAAJgAAAGIOALl6BAAAVQAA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AMAPAAAAAAAAAAAQAAAAACAAAIAAAAAAAAAAEAAAAAAgAACAIAAAAAQAAAACAAAACAAAAAEAAAD////+AQAAAAQAAAAIAAAAIAAAAAEAAACAAAAAAQAAAAAwAAAA5AEAAAEAABAAAAAgAAAAAwAAAEAIAAAAAQAAEAAAAAEAAACAAAAACAAAAAgAAAAIAAAAIAAAAAgAAAAAIQAACAAAAAQAAAAgAAAAAAQAAAEAAAAIAAAAAAEAAAAEAAAABAAACAAAAAEAAAAgAAAAAQAAAAgAAAACAAAAAQAAABAAAAAEAAAAIAAAACAAAAAQAAAAAQAAAACEAQAgAAAABAAAAAAgAAABAAAAQAAAACAAAAAEAAAAAQAAAAQAAAAQAAAAgAAAAEAAAAAABAAABQAAABAAAAAAAQAABAAAAGAAAAACAAAAEAAAACAAAACAAQAAAAQAAAgAAAAgAAAAIAAAAAQAAAAEAAAAAgAAAAAEAAAIAAAAAAEAAAQAAAAEAAAAEAAAAACAAQAAtAEABAAAAIAAAAAAgAEAAgAAAAACAAAEAAAAgAAAAAEAAAAQAAAAIAAAABAAAAAQAAAAADAAAAYAAAAEAAAAIAAAAAEAAADAAAAAAgAAAAgAAAAEAAAAACAAAAAwAAABAAAAIAAAAAEAAAAIAAAAEAAAACAAAAAQAAAABAAAAAQAAABACAAABAAAAAEAAAACAAAACAAAAAIAAAAEAAAACAAAAAEAAAABAAAAIAAAAAQAAAAIAAAAAQAAAAgAAAAEAAAAAQAAAAQAAAAEAAAAIAAAAAgAAAAgAAAABAAAAAAkAAABAAAACAAAACAAAAAMAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAADAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAARQMAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAALAAAAAwAAAAAAAAAAAAAAAAAAAAAAAAD3AwAAAAAAABISAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAEwAAAAIAAAAAAAAAAAAAAAAAAAAAAAAAEBYAAAAAAABQEAAAAAAAAAIAAACuAAAACAAAAAAAAAAYAAAAAAAAAG0CAAABAAAAAAAAAAAAAAAAAAAAAAAAAGAmAAAAAAAAaAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAApAAAABwAAAAAAAAIAAAAAAAAAAAAAAADIJgAAAAAAALwAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAOQAAAAcAAABAAAABAAAAAAAAAAAAAAAAhCcAAAAAAAAgAAAAAAAAAAUAAAAIAAAABAAAAAAAAAAAAAAAAAAAAEkAAAAAAABwAAAAAAAAAAAAAAAAAAAAAKQnAAAAAAAAJAAAAAAAAAADAAAAAAAAAAQAAAAAAAAAAAAAAAAAAABSAAAAhgAAcAAAAAAAAAAAAAAAAAAAAADIJwAAAAAAABwAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAtgAAAAAAAHBAAAAAAAAAAAAAAAAAAAAA5CcAAAAAAAB4AgAAAAAAAAMAAAAPAAAABAAAAAAAAAAAAAAAAAAAAMgCAAABAABwAAAAAAAAAAAAAAAAAAAAAFwqAAAAAAAAIAAAAAAAAAADAAAAAAAAAAQAAAAAAAAACAAAAAAAAAAPAgAABAAAAEAAAAAAAAAAAAAAAAAAAACAKgAAAAAAAAAAAAAAAAAAAwAAAA8AAAAIAAAAAAAAABgAAAAAAAAAjwIAAAQAAABAAAAAAAAAAAAAAAAAAAAAgCoAAAAAAAAADwAAAAAAAAMAAAAOAAAACAAAAAAAAAAYAAAAAAAAALYCAAAEAAAAQAAAAAAAAAAAAAAAAAAAAIA5AAAAAAAAGAAAAAAAAAADAAAABAAAAAgAAAAAAAAAGAAAAAAAAACWAQAAAQAAAAIAAAAAAAAAAAAAAAAAAACYOQAAAAAAAAAFAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAAAAAAAAAAAXQAAAAEAAAAGAAAAAAAAAAAAAAAAAAAAAD8AAAAAAAAALgAAAAAAAAMAAACsAAAAgAAAAAAAAAAAAAAAAAAAAIYBAAABAAAAAwAAAAAAAAAAAAAAAAAAAABtAAAAAAAAfAIAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAASAQAACAAAAEMAAAAAAAAAAAAAAAAAAACAbwAAAAAAAAAEAAAAAAAAAAAAAA8AAAAQAAAAAAAAAAAAAAAAAAAAcAEAAAgAAAADAAAAAAAAAAAAAAAAAAAAgG8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAKcBAAAIAAAAAwAAAAAAAAAAAAAAAAAAAIBvAAAAAAAAEQAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAADkAgAAAQAAAEIAAAAAAAAAAAAAAAAAAACAbwAAAAAAACgDAAAAAAAAAAAAAA8AAAAEAAAAAAAAAAAAAAAAAAAABgAAAAQAAADodwAAAAAAAAAAAAAAAAAAAAAAAAAAAABQAQAAAAAAAFABAAAAAAAACAAAAAAAAAABAAAABAAAAOh3AAAAAAAAAAAAAAAAAAAAAAAAAAAAAFABAAAAAAAAUAEAAAAAAAAIAAAAAAAAAAEAAAAEAAAAmDkAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAUAAAAAAAAABQAAAAAAAAgAAAAAAAAAAQAAAAUAAAAAPwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAALgAAAAAAAAAuAAAAAAAACAAAAAAAAAABAAAABgAAAABtAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIACAAAAAAAAkQYAAAAAAAAIAAAAAAAAAAEAAAAEAAAAgG8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAKAMAAAAAAAAoAwAAAAAAAAgAAAAAAAAA\"}]}}}i\025cudnn_backend_versionSi\0069.15.0i\026cudnn_frontend_versionI3\364i\021fe_workspace_sizei\000i\003gidi\006i\014json_versionSi\0032.0i\005nodes[{i\021compute_data_typeSi\005FLOATi\006inputs{i\001Ai\002i\001Bi\001}i\004nameSi\0010i\007outputs{i\001Ci\004}i\rpadding_valueD\000\000\000\000\000\000\000\000i\003tagSi\006MATMUL}{i\004axisZi\021compute_data_typeSi\005FLOATi\telu_alphaZi\006inputs{i\004IN_0i\004i\004IN_1i\005}i\004modeSi\003ADDi\004nameSi\0011i\007outputs{i\005OUT_0i\006}i\017relu_lower_clipZi\025relu_lower_clip_slopeZi\017relu_upper_clipZi\rsoftplus_betaZi\nswish_betaZi\003tagSi\tPOINTWISE}{i\004axisZi\021compute_data_typeSi\005FLOATi\telu_alphaZi\006inputs{i\004IN_0i\006}i\004modeSi\010RELU_FWDi\004nameSi\0012i\007outputs{i\005OUT_0i\003}i\017relu_lower_clipZi\025relu_lower_clip_slopeZi\017relu_upper_clipZi\rsoftplus_betaZi\nswish_betaZi\003tagSi\tPOINTWISE}]i\016pass_by_values{i\0015{i\005indexi\003i\005valueSi\010BF000000}}i\007tensors[{i\tdata_typeSi\005FLOATi\003dim[i\001i`i0]i\020is_pass_by_valueFi\nis_virtualFi\004nameSi\tparam_0.8i\rpass_by_valueZi\017reordering_typeSi\004NONEi\006stride[I\022\000i\001i`]i\003uidi\001}{i\tdata_typeSi\005FLOATi\003dim[i\001i@i`]i\020is_pass_by_valueFi\nis_virtualFi\004nameSi\tparam_1.9i\rpass_by_valueZi\017reordering_typeSi\004NONEi\006stride[I\030\000i\001i@]i\003uidi\002}{i\tdata_typeSi\005FLOATi\003dim[i\001i@i0]i\020is_pass_by_valueFi\nis_virtualFi\004nameSi\006relu.1i\rpass_by_valueZi\017reordering_typeSi\004NONEi\006stride[I\014\000i\001i@]i\003uidi\003}{i\tdata_typeSi\005FLOATi\003dim[i\001i@i0]i\020is_pass_by_valueFi\nis_virtualTi\004nameSi\007bitcasti\rpass_by_valueZi\017reordering_typeSi\004NONEi\006stride[I\014\000i0i\001]i\003uidi\004}{i\tdata_typeSi\005FLOATi\003dim[i\001i\001i\001]i\020is_pass_by_valueTi\nis_virtualFi\004nameSi\tbias_bc.3i\rpass_by_value{i\005indexi\003i\005valueSi\010BF000000}i\017reordering_typeSi\004NONEi\006stride[i\001i\001i\001]i\003uidi\005}{i\tdata_typeSi\005FLOATi\003dim[i\001i@i0]i\020is_pass_by_valueFi\nis_virtualTi\004nameSi\005sum.3i\rpass_by_valueZi\017reordering_typeSi\004NONEi\006stride[I\014\000i0i\001]i\003uidi\006}]i\017tensors_to_dump[]i\031variant_pack_replacements[]i\021variant_pack_uids[i\003i\005i\002i\001]i\027workspace_modifications{}}"
+  }
+  gpu_compute_capability {
+    cuda_compute_capability {
+      major: 9
+      feature_extension: ACCELERATED_FEATURES
+    }
+  }
+  module_name: "test"
+  program_shape {
+    parameters {
+      element_type: F32
+      dimensions: 48
+      dimensions: 96
+      layout {
+        minor_to_major: 1
+        minor_to_major: 0
+        tail_padding_alignment_in_elements: 1
+      }
+      is_dynamic_dimension: false
+      is_dynamic_dimension: false
+    }
+    parameters {
+      element_type: F32
+      dimensions: 96
+      dimensions: 64
+      layout {
+        minor_to_major: 1
+        minor_to_major: 0
+        tail_padding_alignment_in_elements: 1
+      }
+      is_dynamic_dimension: false
+      is_dynamic_dimension: false
+    }
+    result {
+      element_type: F32
+      dimensions: 48
+      dimensions: 64
+      layout {
+        minor_to_major: 1
+        minor_to_major: 0
+        tail_padding_alignment_in_elements: 1
+      }
+      is_dynamic_dimension: false
+      is_dynamic_dimension: false
+    }
+    parameter_names: "p0"
+    parameter_names: "p1"
+  }
+  buffer_allocations {
+    values {
+      size: 24576
+      is_entry_computation_parameter: true
+      parameter_number: 1
+    }
+    values {
+      index: 1
+      size: 18432
+      is_entry_computation_parameter: true
+    }
+    values {
+      index: 2
+      size: 12288
+      maybe_live_out: true
+    }
+  }
+  output_info_map {
+    shape_index {
+    }
+    output_info {
+      allocation_index: 2
+    }
+  }
+  thunks {
+    thunk_info {
+      profile_annotation: "gemm_fusion_dot"
+      thunk_id: 1
+    }
+    cudnn_thunk {
+      fingerprint: "(){\n  tmp_0 = f32[96,64]{1,0} parameter(1)\n  tmp_1 = f32[48,96]{1,0} parameter(0)\n  tmp_2 = f32[64,48]{0,1} dot(tmp_0, tmp_1), lhs_contracting_dims={0}, rhs_contracting_dims={1}\n  tmp_3 = f32[48,64]{1,0} bitcast(tmp_2)\n  tmp_4 = f32[] constant(-0.5)\n  tmp_5 = f32[48,64]{1,0} broadcast(tmp_4), dimensions={}\n  tmp_6 = f32[48,64]{1,0} add(tmp_3, tmp_5)\n  tmp_7 = f32[] constant(0)\n  tmp_8 = f32[48,64]{1,0} broadcast(tmp_7), dimensions={}\n  ROOT tmp_9 = f32[48,64]{1,0} maximum(tmp_6, tmp_8)\n}"
+      args {
+        slice {
+          size: 18432
+          buffer_allocation_index: 1
+          element_type: F32
+        }
+        shape {
+          element_type: F32
+          dimensions: 48
+          dimensions: 96
+          layout {
+            minor_to_major: 1
+            minor_to_major: 0
+            tail_padding_alignment_in_elements: 1
+          }
+          is_dynamic_dimension: false
+          is_dynamic_dimension: false
+        }
+      }
+      args {
+        slice {
+          size: 24576
+          element_type: F32
+        }
+        shape {
+          element_type: F32
+          dimensions: 96
+          dimensions: 64
+          layout {
+            minor_to_major: 1
+            minor_to_major: 0
+            tail_padding_alignment_in_elements: 1
+          }
+          is_dynamic_dimension: false
+          is_dynamic_dimension: false
+        }
+      }
+      args {
+        slice {
+          size: 12288
+          buffer_allocation_index: 2
+          element_type: F32
+        }
+        shape {
+          element_type: F32
+          dimensions: 48
+          dimensions: 64
+          layout {
+            minor_to_major: 1
+            minor_to_major: 0
+            tail_padding_alignment_in_elements: 1
+          }
+          is_dynamic_dimension: false
+          is_dynamic_dimension: false
+        }
+      }
+      output_args: false
+      output_args: false
+      output_args: true
+      target_device {
+        core_count: 16
+        serialized_device_properties: "{\n  \"deviceVer\":900,\n  \"multiProcessorCount\":16,\n  \"warpSize\":32,\n  \"maxSharedMemoryPerBlock\":49152,\n  \"maxSharedMemoryPerBlockOptin\":232448,\n  \"oversizedSharedMemoryPerBlock\":0,\n  \"reservedSharedMemoryPerBlock\":1024,\n  \"maxRegistersPerSM\":65536,\n  \"maxCtasPerSM\":32,\n  \"maxThreadsPerBlock\":1024,\n  \"maxThreadsPerSM\":2048,\n  \"regsPerBlock\":65536,\n  \"totalGlobalMem\":10468982784,\n  \"smClockRateKHz\":1980000,\n  \"l2CacheSize\":6553600,\n  \"maxBlockSize\":[1024,1024,64],\n  \"memClockRateKHz\":2618999,\n  \"maxGridSize\":[2147483647,65535,65535],\n  \"supportCoopLaunch\":1,\n  \"pciDeviceId\":0,\n  \"isTccDriver\":0,\n  \"cudaDeviceId\":0,\n  \"driverVer\":13020,\n  \"deviceName\":\"NVIDIA H100 80GB HBM3 MIG 1g.10gb\"\n}"
+      }
+    }
+  }
+  executable_abi_version {
+    platform_name: "CUDA"
+    cuda_platform_version {
+      cuda_toolkit_version: "13.2.0"
+      cudnn_version: "9.15.0"
+      cub_version: "3.1.2"
+    }
+  }
+  buffer_allocations_debug_summary: "BufferAssignment OOM Debugging.\nBufferAssignment stats:\n             parameter allocation:    42.0KiB\n              constant allocation:         0B\n            persistent allocation:         0B\n        maybe_live_out allocation:    12.0KiB\n     preallocated temp allocation:         0B\n                 total allocation:    54.0KiB\n              total fragmentation:         0B (0.00%)\nPeak buffers:\n\tBuffer 1:\n\t\tSize: 24.0KiB\n\t\tEntry Parameter Subshape: f32[96,64]\n\t\t==========================\n\n\tBuffer 2:\n\t\tSize: 18.0KiB\n\t\tEntry Parameter Subshape: f32[48,96]\n\t\t==========================\n\n\tBuffer 3:\n\t\tSize: 12.0KiB\n\t\tXLA Label: fusion\n\t\tShape: f32[48,64]\n\t\t==========================\n"
+  gpu_topology {
+    platform_version: "Compute Capability 9.0a"
+    num_partitions: 1
+    num_hosts_per_partition: 1
+    num_devices_per_host: 1
+    gpu_target_config {
+      gpu_device_info {
+        threads_per_block_limit: 1024
+        threads_per_warp: 32
+        shared_memory_per_block: 49152
+        shared_memory_per_core: 233472
+        threads_per_core_limit: 2048
+        core_count: 16
+        fpus_per_core: 128
+        block_dim_limit_x: 2147483647
+        block_dim_limit_y: 65535
+        block_dim_limit_z: 65535
+        memory_bandwidth: 419040000000
+        l2_cache_size: 6553600
+        clock_rate_ghz: 1.98
+        device_memory_size: 10468982784
+        shared_memory_per_block_optin: 232448
+        cuda_compute_capability {
+          major: 9
+          feature_extension: ACCELERATED_FEATURES
+        }
+        registers_per_core_limit: 65536
+        registers_per_block_limit: 65536
+        scalar_unit_description {
+          rate_infos {
+            key: 4
+            value {
+              clock_rate_ghz: 1.98
+              units_per_core: 64
+              ops_per_clock: 1
+            }
+          }
+          rate_infos {
+            key: 8
+            value {
+              clock_rate_ghz: 1.98
+              units_per_core: 64
+              ops_per_clock: 1
+            }
+          }
+          rate_infos {
+            key: 10
+            value {
+              clock_rate_ghz: 1.98
+              units_per_core: 128
+              ops_per_clock: 2
+            }
+          }
+          rate_infos {
+            key: 11
+            value {
+              clock_rate_ghz: 1.98
+              units_per_core: 128
+              ops_per_clock: 1
+            }
+          }
+          rate_infos {
+            key: 12
+            value {
+              clock_rate_ghz: 1.98
+              units_per_core: 64
+              ops_per_clock: 1
+            }
+          }
+          rate_infos {
+            key: 16
+            value {
+              clock_rate_ghz: 1.98
+              units_per_core: 128
+              ops_per_clock: 2
+            }
+          }
+        }
+        matrix_unit_description {
+          rate_infos {
+            key: 2
+            value {
+              clock_rate_ghz: 1.8295201
+              units_per_core: 4
+              ops_per_clock: 1024
+            }
+          }
+          rate_infos {
+            key: 6
+            value {
+              clock_rate_ghz: 1.8295201
+              units_per_core: 4
+              ops_per_clock: 1024
+            }
+          }
+          rate_infos {
+            key: 10
+            value {
+              clock_rate_ghz: 1.8295201
+              units_per_core: 4
+              ops_per_clock: 512
+            }
+          }
+          rate_infos {
+            key: 11
+            value {
+              clock_rate_ghz: 1.8295201
+              units_per_core: 4
+              ops_per_clock: 256
+            }
+          }
+          rate_infos {
+            key: 12
+            value {
+              clock_rate_ghz: 1.98
+              units_per_core: 4
+              ops_per_clock: 32
+            }
+          }
+          rate_infos {
+            key: 16
+            value {
+              clock_rate_ghz: 1.8295201
+              units_per_core: 4
+              ops_per_clock: 512
+            }
+          }
+          rate_infos {
+            key: 19
+            value {
+              clock_rate_ghz: 1.8295201
+              units_per_core: 4
+              ops_per_clock: 1024
+            }
+          }
+          rate_infos {
+            key: 20
+            value {
+              clock_rate_ghz: 1.8295201
+              units_per_core: 4
+              ops_per_clock: 1024
+            }
+          }
+          rate_infos {
+            key: 23
+            value {
+              clock_rate_ghz: 1.8295201
+              units_per_core: 4
+              ops_per_clock: 1024
+            }
+          }
+          rate_infos {
+            key: 24
+            value {
+              clock_rate_ghz: 1.8295201
+              units_per_core: 4
+              ops_per_clock: 1024
+            }
+          }
+          rate_infos {
+            key: 25
+            value {
+              clock_rate_ghz: 1.8295201
+              units_per_core: 4
+              ops_per_clock: 1024
+            }
+          }
+          rate_infos {
+            key: 28
+            value {
+              clock_rate_ghz: 1.8295201
+              units_per_core: 4
+              ops_per_clock: 1024
+            }
+          }
+          rate_infos {
+            key: 29
+            value {
+              clock_rate_ghz: 1.8295201
+              units_per_core: 4
+              ops_per_clock: 1024
+            }
+          }
+          rate_infos {
+            key: 33
+            value {
+              clock_rate_ghz: 1.8295201
+              units_per_core: 4
+              ops_per_clock: 1024
+            }
+          }
+          rate_infos {
+            key: 35
+            value {
+              clock_rate_ghz: 1.8295201
+              units_per_core: 4
+              ops_per_clock: 1024
+            }
+          }
+          rate_infos {
+            key: 36
+            value {
+              clock_rate_ghz: 1.8295201
+              units_per_core: 4
+              ops_per_clock: 1024
+            }
+          }
+          rate_infos {
+            key: 37
+            value {
+              clock_rate_ghz: 1.8295201
+              units_per_core: 4
+              ops_per_clock: 1024
+            }
+          }
+        }
+        driver_version: "13.2.0"
+        kernel_mode_driver_version: "535.183.6"
+        runtime_version: "13.2.0"
+        compile_time_toolkit_version: "13.2.0"
+        dnn_version: "9.15.0"
+        cub_version: "3.1.2"
+        device_vendor: "NVIDIA Corporation"
+        platform_version: "Compute Capability 9.0a"
+        pci_bus_id: "<undefined>"
+        name: "NVIDIA H100 80GB HBM3 MIG 1g.10gb"
+        model_str: "sm_9.0a with 10468982784B RAM, 16 cores, 1980000KHz clock, 2619000KHz mem clock, 6553600B L2$"
+        numa_node: -1
+        thread_dim_limit_x: 1024
+        thread_dim_limit_y: 1024
+        thread_dim_limit_z: 64
+        device_address_bits: 64
+        pcie_bandwidth: 34359738368
+        ecc_enabled: true
+        mem_clock_ghz: 2.619
+        reserved_shared_memory_per_block: 1024
+        max_blocks_per_multiprocessor: 32
+        collective_memory_granularity: 2097152
+      }
+      platform_name: "CUDA"
+      device_description_str: "NVIDIA H100 80GB HBM3 MIG 1g.10gb"
+      runtime_version {
+        major: 13
+        minor: 2
+      }
+    }
+    host_target_machine_options {
+      triple: "x86_64-grtev4-linux-gnu"
+      cpu: "sapphirerapids"
+    }
+    num_devices_per_process: 1
+  }
+  dnn_compiled_graphs_hlo {
+    key: "(){\n  tmp_0 = f32[96,64]{1,0} parameter(1)\n  tmp_1 = f32[48,96]{1,0} parameter(0)\n  tmp_2 = f32[64,48]{0,1} dot(tmp_0, tmp_1), lhs_contracting_dims={0}, rhs_contracting_dims={1}\n  tmp_3 = f32[48,64]{1,0} bitcast(tmp_2)\n  tmp_4 = f32[] constant(-0.5)\n  tmp_5 = f32[48,64]{1,0} broadcast(tmp_4), dimensions={}\n  tmp_6 = f32[48,64]{1,0} add(tmp_3, tmp_5)\n  tmp_7 = f32[] constant(0)\n  tmp_8 = f32[48,64]{1,0} broadcast(tmp_7), dimensions={}\n  ROOT tmp_9 = f32[48,64]{1,0} maximum(tmp_6, tmp_8)\n}"
+    value {
+      name: "gemm_fusion_dot"
+      entry_computation_name: "entry_computation"
+      computations {
+        name: "fused_computation.2.gemm_fusion_dot_computation"
+        instructions {
+          name: "param_1.9"
+          opcode: "parameter"
+          shape {
+            element_type: F32
+            dimensions: 96
+            dimensions: 64
+            layout {
+              minor_to_major: 1
+              minor_to_major: 0
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          parameter_number: 1
+          id: 6
+          frontend_attributes {
+          }
+          statistics_viz {
+          }
+        }
+        instructions {
+          name: "param_0.8"
+          opcode: "parameter"
+          shape {
+            element_type: F32
+            dimensions: 48
+            dimensions: 96
+            layout {
+              minor_to_major: 1
+              minor_to_major: 0
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          id: 5
+          frontend_attributes {
+          }
+          statistics_viz {
+          }
+        }
+        instructions {
+          name: "dot.1"
+          opcode: "dot"
+          shape {
+            element_type: F32
+            dimensions: 64
+            dimensions: 48
+            layout {
+              minor_to_major: 0
+              minor_to_major: 1
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          dot_dimension_numbers {
+            lhs_contracting_dimensions: 0
+            rhs_contracting_dimensions: 1
+          }
+          id: 8
+          operand_ids: 6
+          operand_ids: 5
+          precision_config {
+            operand_precision: DEFAULT
+            operand_precision: DEFAULT
+          }
+          frontend_attributes {
+          }
+          statistics_viz {
+          }
+          sparsity_config {
+          }
+          block_scaling_config {
+          }
+        }
+        instructions {
+          name: "bitcast"
+          opcode: "bitcast"
+          shape {
+            element_type: F32
+            dimensions: 48
+            dimensions: 64
+            layout {
+              minor_to_major: 1
+              minor_to_major: 0
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          id: 9
+          operand_ids: 8
+          frontend_attributes {
+          }
+          statistics_viz {
+          }
+        }
+        instructions {
+          name: "bias_3"
+          opcode: "constant"
+          shape {
+            element_type: F32
+            layout {
+              tail_padding_alignment_in_elements: 1
+            }
+          }
+          literal {
+            shape {
+              element_type: F32
+              layout {
+                tail_padding_alignment_in_elements: 1
+              }
+            }
+            f32s: -0.5
+          }
+          id: 3
+          frontend_attributes {
+          }
+          statistics_viz {
+          }
+        }
+        instructions {
+          name: "bias_bc.3"
+          opcode: "broadcast"
+          shape {
+            element_type: F32
+            dimensions: 48
+            dimensions: 64
+            layout {
+              minor_to_major: 1
+              minor_to_major: 0
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          id: 2
+          operand_ids: 3
+          frontend_attributes {
+          }
+          statistics_viz {
+          }
+        }
+        instructions {
+          name: "sum.3"
+          opcode: "add"
+          shape {
+            element_type: F32
+            dimensions: 48
+            dimensions: 64
+            layout {
+              minor_to_major: 1
+              minor_to_major: 0
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          id: 1
+          operand_ids: 9
+          operand_ids: 2
+          frontend_attributes {
+          }
+          statistics_viz {
+          }
+        }
+        instructions {
+          name: "zero_1"
+          opcode: "constant"
+          shape {
+            element_type: F32
+            layout {
+              tail_padding_alignment_in_elements: 1
+            }
+          }
+          literal {
+            shape {
+              element_type: F32
+              layout {
+                tail_padding_alignment_in_elements: 1
+              }
+            }
+            f32s: 0
+          }
+          id: 7
+          frontend_attributes {
+          }
+          statistics_viz {
+          }
+        }
+        instructions {
+          name: "zero_bc.1"
+          opcode: "broadcast"
+          shape {
+            element_type: F32
+            dimensions: 48
+            dimensions: 64
+            layout {
+              minor_to_major: 1
+              minor_to_major: 0
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          id: 4
+          operand_ids: 7
+          frontend_attributes {
+          }
+          statistics_viz {
+          }
+        }
+        instructions {
+          name: "relu.1"
+          opcode: "maximum"
+          shape {
+            element_type: F32
+            dimensions: 48
+            dimensions: 64
+            layout {
+              minor_to_major: 1
+              minor_to_major: 0
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          operand_ids: 1
+          operand_ids: 4
+          frontend_attributes {
+          }
+          statistics_viz {
+          }
+        }
+        program_shape {
+          parameters {
+            element_type: F32
+            dimensions: 48
+            dimensions: 96
+            layout {
+              minor_to_major: 1
+              minor_to_major: 0
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          parameters {
+            element_type: F32
+            dimensions: 96
+            dimensions: 64
+            layout {
+              minor_to_major: 1
+              minor_to_major: 0
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          result {
+            element_type: F32
+            dimensions: 48
+            dimensions: 64
+            layout {
+              minor_to_major: 1
+              minor_to_major: 0
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          parameter_names: "param_0.8"
+          parameter_names: "param_1.9"
+        }
+        is_fusion_computation: true
+      }
+      computations {
+        name: "entry_computation"
+        instructions {
+          name: "lhs"
+          opcode: "parameter"
+          shape {
+            element_type: F32
+            dimensions: 48
+            dimensions: 96
+            layout {
+              minor_to_major: 1
+              minor_to_major: 0
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          id: 4294967296
+          frontend_attributes {
+          }
+          statistics_viz {
+          }
+        }
+        instructions {
+          name: "rhs"
+          opcode: "parameter"
+          shape {
+            element_type: F32
+            dimensions: 96
+            dimensions: 64
+            layout {
+              minor_to_major: 1
+              minor_to_major: 0
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          parameter_number: 1
+          id: 4294967297
+          frontend_attributes {
+          }
+          statistics_viz {
+          }
+        }
+        instructions {
+          name: "gemm_fusion_dot"
+          opcode: "fusion"
+          shape {
+            element_type: F32
+            dimensions: 48
+            dimensions: 64
+            layout {
+              minor_to_major: 1
+              minor_to_major: 0
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          fusion_kind: "kCustom"
+          id: 4294967298
+          operand_ids: 4294967296
+          operand_ids: 4294967297
+          called_computation_ids: 0
+          backend_config: "{\"device_type\":\"DEVICE_TYPE_INVALID\",\"force_earliest_schedule\":false,\"fusion_backend_config\":{\"cudnn_fusion_config\":{},\"kind\":\"__cudnn$fusion\"},\"operation_queue_id\":\"0\",\"reification_cost\":[]}"
+          frontend_attributes {
+          }
+          statistics_viz {
+          }
+        }
+        program_shape {
+          parameters {
+            element_type: F32
+            dimensions: 48
+            dimensions: 96
+            layout {
+              minor_to_major: 1
+              minor_to_major: 0
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          parameters {
+            element_type: F32
+            dimensions: 96
+            dimensions: 64
+            layout {
+              minor_to_major: 1
+              minor_to_major: 0
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          result {
+            element_type: F32
+            dimensions: 48
+            dimensions: 64
+            layout {
+              minor_to_major: 1
+              minor_to_major: 0
+              tail_padding_alignment_in_elements: 1
+            }
+            is_dynamic_dimension: false
+            is_dynamic_dimension: false
+          }
+          parameter_names: "lhs"
+          parameter_names: "rhs"
+        }
+        id: 1
+        root_id: 4294967298
+      }
+      host_program_shape {
+        parameters {
+          element_type: F32
+          dimensions: 48
+          dimensions: 96
+          layout {
+            minor_to_major: 1
+            minor_to_major: 0
+            tail_padding_alignment_in_elements: 1
+          }
+          is_dynamic_dimension: false
+          is_dynamic_dimension: false
+        }
+        parameters {
+          element_type: F32
+          dimensions: 96
+          dimensions: 64
+          layout {
+            minor_to_major: 1
+            minor_to_major: 0
+            tail_padding_alignment_in_elements: 1
+          }
+          is_dynamic_dimension: false
+          is_dynamic_dimension: false
+        }
+        result {
+          element_type: F32
+          dimensions: 48
+          dimensions: 64
+          layout {
+            minor_to_major: 1
+            minor_to_major: 0
+            tail_padding_alignment_in_elements: 1
+          }
+          is_dynamic_dimension: false
+          is_dynamic_dimension: false
+        }
+        parameter_names: "p0"
+        parameter_names: "p1"
+      }
+      entry_computation_id: 1
+      input_output_alias {
+      }
+      buffer_donor {
+      }
+      frontend_attributes {
+      }
+    }
+  }
+}

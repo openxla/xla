@@ -148,7 +148,12 @@ class GpuAotCompilationResultTest : public ::testing::Test {
       params.debug_module = std::move(hlo_module);
     }
     params.binary = {1, 2, 3};
-    params.dnn_compiled_graphs = {{"test_dnn_compiled_graph", "test_json"}};
+    params.dnn_compiled_graphs.graphs = {
+        {"test_dnn_compiled_graph", "test_json"}};
+    HloModuleProto snippet_proto;
+    snippet_proto.set_name("test_snippet");
+    params.dnn_compiled_graphs.hlo_snippets = {
+        {"test_dnn_compiled_graph", std::move(snippet_proto)}};
 
     thunk_info.thunk_id = 456;
     params.executable =
@@ -410,6 +415,65 @@ TEST_F(GpuAotCompilationResultTest, SerializeAndLoadWithConfigOnly) {
           .LoadExecutable(platform_.id(), GetDeviceDescription(),
                           DebugOptions()));
   EXPECT_FALSE(executable->has_module());
+}
+
+TEST_F(GpuAotCompilationResultTest,
+       LoadExecutableForwardsCudnnGraphRecompilerCallback) {
+  ASSERT_OK_AND_ASSIGN(GpuExecutableProto reference_executable,
+                       CreateGpuExecutableProto());
+  EnsureCudaSymbolIsRegistered();
+
+  bool called = false;
+  auto recompiler = [&](GpuExecutableProto& executable_proto,
+                        const DeviceDescription&,
+                        const DebugOptions&) -> absl::Status {
+    called = true;
+    EXPECT_TRUE(executable_proto.dnn_compiled_graphs_hlo().contains(
+        "test_dnn_compiled_graph"));
+    (*executable_proto
+          .mutable_dnn_compiled_graphs())["test_dnn_compiled_graph"] =
+        "recompiled_json";
+    return absl::OkStatus();
+  };
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<GpuAotCompilationResult> result,
+      GpuAotCompilationResult::FromProto(reference_executable, recompiler));
+  ASSERT_OK_AND_ASSIGN(std::string serialized_result,
+                       result->SerializeAsString());
+
+  // FromProto path.
+  {
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<Executable> executable,
+        std::move(*result).LoadExecutable(
+            platform_.id(), GetDeviceDescription(), DebugOptions()));
+    EXPECT_TRUE(called);
+    auto* gpu_exec = dynamic_cast<GpuExecutable*>(executable.get());
+    ASSERT_NE(gpu_exec, nullptr);
+    EXPECT_EQ(
+        gpu_exec->dnn_compiled_graphs().graphs.at("test_dnn_compiled_graph"),
+        "recompiled_json");
+  }
+
+  // FromSerialized path.
+  called = false;
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<GpuAotCompilationResult> deserialized,
+      GpuAotCompilationResult::FromSerialized(
+          std::make_unique<riegeli::StringReader<>>(serialized_result),
+          recompiler));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<Executable> executable,
+      std::move(*deserialized)
+          .LoadExecutable(platform_.id(), GetDeviceDescription(),
+                          DebugOptions()));
+  EXPECT_TRUE(called);
+  auto* gpu_exec = dynamic_cast<GpuExecutable*>(executable.get());
+  ASSERT_NE(gpu_exec, nullptr);
+  EXPECT_EQ(
+      gpu_exec->dnn_compiled_graphs().graphs.at("test_dnn_compiled_graph"),
+      "recompiled_json");
 }
 
 }  // namespace

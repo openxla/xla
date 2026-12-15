@@ -77,19 +77,11 @@ bool HasHloModule(const gpu::GpuExecutableProto& executable) {
          executable.hlo_module_with_config().has_hlo_module();
 }
 
-// Normalizes the backend config JSONs by sorting the keys to ensure
-// deterministic serialization, since the order of keys in JSON is not
-// guaranteed.
-//
-// For this we need to re-map the de-duped payload IDs since two configs that
-// were bit different before may become the same after normalization.
-absl::Status NormalizeBackendConfig(gpu::GpuExecutableProto& executable) {
-  if (!HasHloModule(executable)) {
-    // Don't create an empty `hlo_module` if there is no module.
-    return absl::OkStatus();
-  }
-  HloModuleProto* module =
-      executable.mutable_hlo_module_with_config()->mutable_hlo_module();
+// Normalizes an HloModuleProto by sorting JSON backend configs to ensure
+// deterministic serialization (and remapping deduplicated payload IDs when two
+// configs become identical after normalization) and clearing the
+// non-deterministic module ID.
+absl::Status NormalizeHloModuleProto(HloModuleProto* module) {
   std::vector<std::string> new_payloads;
 
   // Map from normalized string to its new payload ID.
@@ -155,7 +147,23 @@ absl::Status NormalizeBackendConfig(gpu::GpuExecutableProto& executable) {
   module->mutable_payloads()->Assign(
       std::make_move_iterator(new_payloads.begin()),
       std::make_move_iterator(new_payloads.end()));
+  // Module IDs are created via a static counter when deserializing, and they
+  // can cause non-determinism, so we don't preserve them.
+  module->clear_id();
 
+  return absl::OkStatus();
+}
+
+absl::Status NormalizeBackendConfig(gpu::GpuExecutableProto& executable) {
+  if (HasHloModule(executable)) {
+    // Don't create an empty `hlo_module` if there is no module.
+    ABSL_RETURN_IF_ERROR(NormalizeHloModuleProto(
+        executable.mutable_hlo_module_with_config()->mutable_hlo_module()));
+  }
+  for (auto& [fingerprint, snippet] :
+       *executable.mutable_dnn_compiled_graphs_hlo()) {
+    ABSL_RETURN_IF_ERROR(NormalizeHloModuleProto(&snippet));
+  }
   return absl::OkStatus();
 }
 
@@ -205,13 +213,6 @@ absl::Status WriteSplitGpuExecutable(gpu::GpuExecutableProto executable,
   TF_RETURN_WITH_CONTEXT_IF_ERROR(
       NormalizeBackendConfig(executable),
       "failed to normalize backend config in GpuExecutableProto split proto");
-  // Module IDs are created via a static counter when deserializing, and they
-  // can cause non-determinism, so we don't preserve them.
-  if (HasHloModule(executable)) {
-    executable.mutable_hlo_module_with_config()
-        ->mutable_hlo_module()
-        ->clear_id();
-  }
   TF_RETURN_WITH_CONTEXT_IF_ERROR(
       WriteRecord(record_writer, executable),
       "failed to serialize the rest of the fields in GpuExecutableProto "
