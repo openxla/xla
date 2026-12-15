@@ -13,14 +13,24 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <cstddef>
 #include <string>
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/strings/str_replace.h"
+#include "oneapi/dnnl/dnnl.hpp"
+#include "oneapi/dnnl/dnnl_threadpool.h"
+#include "tsl/platform/cpu_info.h"
 #include "xla/backends/cpu/libraries/onednn/onednn_util.h"
+#include "xla/backends/cpu/transforms/onednn_contraction_rewriter.h"
 #include "xla/error_spec.h"
+#include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/test.h"
 #include "xla/tests/hlo_interpreter_reference_mixin.h"
 #include "xla/tests/hlo_test_base.h"
+#include "xla/tsl/platform/env.h"
+#include "xla/tsl/platform/threadpool.h"
 
 namespace xla {
 namespace cpu {
@@ -1188,6 +1198,75 @@ TEST_F(MatmulTest, SimpleBiasTestF16_PARAM_F16) {
   EXPECT_TRUE(RunAndCompare(matmul_module_str, ErrorSpec{1e-2, 1e-2}));
   MatchOptimizedHlo(matmul_module_str, fused_matmul_bias_);
 }
+
+namespace {
+
+TEST_F(MatmulTest, PackedScratchUsesIntraOpParallelism) {
+  if (!IsSupportedType(PrimitiveType::BF16) &&
+      !tsl::port::TestCPUFeature(tsl::port::CPUFeature::AARCH64_BF16)) {
+    GTEST_SKIP() << "CPU does not support BF16.";
+  }
+  if (DNNL_CPU_THREADING_RUNTIME != DNNL_RUNTIME_THREADPOOL) {
+    GTEST_SKIP() << "Requires the oneDNN threadpool runtime.";
+  }
+  int previous = 0;
+  ASSERT_EQ(dnnl_threadpool_interop_get_max_concurrency(&previous),
+            dnnl_success);
+  absl::Cleanup restore = [previous] {
+    dnnl_threadpool_interop_set_max_concurrency(previous);
+  };
+  constexpr char kHlo[] = R"hlo(
+    ENTRY main {
+      x = bf16[512,512]{1,0} parameter(0)
+      one = bf16[] constant(1)
+      w = bf16[512,512]{1,0} broadcast(one), dimensions={}
+      first = bf16[512,512]{1,0} custom-call(x, w),
+        custom_call_target="__onednn$matmul",
+        backend_config={"onednn_matmul_config":{}}
+      ROOT second = bf16[512,512]{1,0} custom-call(first, w),
+        custom_call_target="__onednn$matmul",
+        backend_config={"onednn_matmul_config":{}}
+    })hlo";
+  constexpr int kIntraOpParallelism = 4;
+  ASSERT_EQ(dnnl_threadpool_interop_set_max_concurrency(kIntraOpParallelism),
+            dnnl_success);
+  const dnnl::engine engine(dnnl::engine::kind::cpu, 0);
+  const dnnl::memory::desc matrix({512, 512}, dnnl::memory::data_type::bf16,
+                                  dnnl::memory::format_tag::ab);
+  const dnnl::memory::desc weights({512, 512}, dnnl::memory::data_type::bf16,
+                                   dnnl::memory::format_tag::any);
+  dnnl::primitive_attr attr;
+  attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
+  const dnnl::matmul::primitive_desc descriptor(engine, matrix, weights, matrix,
+                                                attr);
+  const auto required_scratch = descriptor.scratchpad_desc().get_size();
+
+  // A reorder on the one-thread pool must not change the next scratch plan.
+  tsl::thread::ThreadPool compile_pool(tsl::Env::Default(), "compile", 1);
+  ASSERT_EQ(
+      dnnl_threadpool_interop_set_max_concurrency(compile_pool.NumThreads()),
+      dnnl_success);
+  OneDnnContractionRewriter pass(kIntraOpParallelism, &compile_pool,
+                                 /*graph_enabled=*/false);
+  ASSERT_OK_AND_ASSIGN(auto module, RunAndCheckHloRewrite(kHlo, &pass));
+  int concurrency = 0;
+  ASSERT_EQ(dnnl_threadpool_interop_get_max_concurrency(&concurrency),
+            dnnl_success);
+  EXPECT_EQ(concurrency, kIntraOpParallelism);
+  const auto calls = FindInstructions(module.get(), HloOpcode::kCustomCall);
+  ASSERT_EQ(calls.size(), 2);
+  for (const HloInstruction* call : calls) {
+    EXPECT_EQ(call->operand(1)->shape().dimensions().size(), 1);
+    ASSERT_EQ(call->shape().tuple_shapes_size(), 2);
+    const auto scratch_bytes = call->shape().tuple_shapes(1).dimensions(0);
+    ASSERT_GE(static_cast<std::size_t>(scratch_bytes), required_scratch)
+        << call->name();
+  }
+  ASSERT_OK_AND_ASSIGN(bool changed, pass.Run(module.get()));
+  EXPECT_FALSE(changed);
+}
+
+}  // namespace
 
 TEST_F(MatmulTest, TestF32NonConstantWeights) {
   const char* matmul_module_str = R"(

@@ -259,13 +259,19 @@ onednn_cc_test(
     deps = [
         ":onednn_util",
         "//xla:error_spec",
+        "//xla/backends/cpu/transforms:onednn_contraction_rewriter",
+        "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:test",
         "//xla/service:cpu_plugin",
         "//xla/tests:hlo_interpreter_reference_mixin",
         "//xla/tests:hlo_test_base",
         "//xla/tests:pjrt_cpu_client_registry",
         "//xla/tests:xla_internal_test_main",
+        "//xla/tsl/mkl:onednn",
+        "//xla/tsl/platform:env",
+        "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/strings",
+        "@tsl//tsl/platform:platform_port",
     ],
 )
 

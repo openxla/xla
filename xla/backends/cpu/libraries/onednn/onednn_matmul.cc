@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/backends/cpu/libraries/onednn/onednn_matmul.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
@@ -239,6 +240,9 @@ void ExecuteOneDnnMatMul(OneDnnMatMulConfig matmul_config,
   if (matmul_config.optimization_config().user_scratchpad()) {
     MemrefInfo scratch_minfo(resources.result_memrefs[1].get());
     auto scratchpad_md = matmul_pd->scratchpad_desc();
+    const std::size_t provided_size = scratch_minfo.GetOneDnnDims()[0];
+    CHECK_LE(scratchpad_md.get_size(), provided_size)
+        << "XLA-provided oneDNN matmul scratchpad is too small.";
     resources.scratch_mem =
         memory(scratchpad_md, cpu_engine, scratch_minfo.Data());
     matmul_args.insert({DNNL_ARG_SCRATCHPAD, resources.scratch_mem});
