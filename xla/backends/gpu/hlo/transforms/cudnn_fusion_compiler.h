@@ -16,6 +16,8 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_HLO_TRANSFORMS_CUDNN_FUSION_COMPILER_H_
 #define XLA_BACKENDS_GPU_HLO_TRANSFORMS_CUDNN_FUSION_COMPILER_H_
 
+#include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "absl/base/nullability.h"
@@ -23,6 +25,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "xla/backends/gpu/hlo/transforms/compiled_cudnn_graph_cache.h"
+#include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
@@ -51,6 +54,15 @@ class CuDnnFusionCompiler : public HloModulePass {
         cache_(cache) {}
 
   absl::string_view name() const override { return "cudnn-fusion-compiler"; }
+
+  // Compiles and serializes a single cuDNN fusion read-only for
+  // `gpu_device_info`, building the first execution plan that succeeds and
+  // ignoring any existing `plan_id` in `fusion`'s backend config.
+  static absl::StatusOr<SerializedCudnnGraph> CompileFusion(
+      se::dnn::DnnSupport& dnn_support,
+      const se::DeviceDescription& gpu_device_info,
+      const HloFusionInstruction& fusion,
+      std::optional<int64_t> max_workspace_size = std::nullopt);
 
   static absl::StatusOr<int> GetAvailablePlanCount(
       se::dnn::DnnSupport* dnn_support,
