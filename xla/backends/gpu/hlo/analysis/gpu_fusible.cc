@@ -868,22 +868,23 @@ FusionDecision FusionFitsInParameterLimit(const HloInstruction& instr1,
   operands.erase(&instr2);
   // Scalar constants are fused in after the priority queue is empty and emitted
   // inline: they never become kernel parameters.
-  absl::erase_if(operands, [](const HloInstruction* operand) {
-    return operand->opcode() == HloOpcode::kConstant &&
-           ShapeUtil::ElementsIn(operand->shape()) <= 1;
-  });
+  const int64_t num_scalar_constants =
+      absl::c_count_if(operands, [](const HloInstruction* operand) {
+        return operand->opcode() == HloOpcode::kConstant &&
+               ShapeUtil::IsEffectiveScalar(operand->shape());
+      });
+  const int64_t num_operands = operands.size() - num_scalar_constants;
 
   // If we generate the same numbers of inputs and outputs as
   // before, it won't be bigger after fusion. So accept the fusion.
   // As this is a consumer_producer fusion, this does not change the
   // consumer numbers of output. So no need to check it.
-  if (is_consumer_producer_fusion &&
-      operands.size() <= instr1.operands().size()) {
+  if (is_consumer_producer_fusion && num_operands <= instr1.operand_count()) {
     return FusionDecision::Allow();
   }
 
   // Does the new fusion have more operands and outputs than the max?
-  if (operands.size() + num_output_buffers > MaxOperandsAndOutputsPerFusion()) {
+  if (num_operands + num_output_buffers > MaxOperandsAndOutputsPerFusion()) {
     return FusionDecision::Forbid(
         "Number of operands and output buffers is larger than allowed budget "
         "per fusion");
