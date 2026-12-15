@@ -85,6 +85,28 @@ bool IsNvtxActivityEvent(const CuptiTracerEvent& event) {
          event.type == CuptiTracerEventType::ThreadMarkerRange;
 }
 
+bool IsDeviceStreamActivityEventType(CuptiTracerEventType type) {
+  switch (type) {
+    case CuptiTracerEventType::Kernel:
+    case CuptiTracerEventType::MemcpyH2D:
+    case CuptiTracerEventType::MemcpyD2H:
+    case CuptiTracerEventType::MemcpyD2D:
+    case CuptiTracerEventType::MemcpyP2P:
+    case CuptiTracerEventType::MemcpyOther:
+    case CuptiTracerEventType::Memset:
+    case CuptiTracerEventType::CudaGraph:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool IsDeviceStreamActivityEvent(const CuptiTracerEvent& event) {
+  return event.source == CuptiTracerEventSource::Activity &&
+         IsDeviceStreamActivityEventType(event.type) &&
+         event.stream_id != CuptiTracerEvent::kInvalidStreamId;
+}
+
 bool IsCudaGraphLaunchCallback(const CuptiTracerEvent& event) {
   return event.source == CuptiTracerEventSource::DriverCallback &&
          event.type == CuptiTracerEventType::CudaGraph &&
@@ -470,12 +492,23 @@ class PerDeviceCollector {
       graph_launch_streams_[event.correlation_id] = event.stream_id;
     }
     if (aggregated_tracing && event.type != CuptiTracerEventType::Environment) {
-      if (event.start_time_ns < start_gpu_ns_) {
+      if (event.start_time_ns < start_gpu_ns_ ||
+          event.end_time_ns < event.start_time_ns) {
         return;
       }
       if (event.annotation.empty()) {
         event.name = "Non-XLA Event";
         event.type = CuptiTracerEventType::Overhead;
+      }
+      if (IsDeviceStreamActivityEvent(event)) {
+        min_device_event_start_ns_ =
+            min_device_event_start_ns_.has_value()
+                ? std::min(*min_device_event_start_ns_, event.start_time_ns)
+                : event.start_time_ns;
+        max_device_event_end_ns_ =
+            max_device_event_end_ns_.has_value()
+                ? std::max(*max_device_event_end_ns_, event.end_time_ns)
+                : event.end_time_ns;
       }
       std::string key = absl::StrCat(static_cast<int>(event.type), ":",
                                      static_cast<int>(event.source), ":",
@@ -529,7 +562,9 @@ class PerDeviceCollector {
       line.SetTimestampNs(start_gpu_ns_);
       CreateXEvent(event, plane, end_gpu_ns, &line, num_occurrences,
                    aggregated_tracing);
-      events_types_per_line[line_id].emplace(event.type);
+      if (plane == device_plane) {
+        events_types_per_line[line_id].emplace(event.type);
+      }
     };
     for (xla::profiler::CuptiTracerEvent& event : events_) {
       size_t index = &event - &events_[0];
@@ -636,10 +671,24 @@ class PerDeviceCollector {
       }
     }
 
+    const int64_t device_duration_ps =
+        (aggregated_tracing && min_device_event_start_ns_.has_value() &&
+         *max_device_event_end_ns_ > *min_device_event_start_ns_)
+            ? tsl::profiler::NanoToPico(*max_device_event_end_ns_ -
+                                        *min_device_event_start_ns_)
+            : 0;
     device_plane->ForEachLine([&](XLineBuilder line) {
+      auto types_it = events_types_per_line.find(line.Id());
+      if (types_it == events_types_per_line.end()) {
+        return;
+      }
       // If the line name is already set, we should not override it.
-      line.SetNameIfEmpty(
-          GetDeviceXLineName(line.Id(), events_types_per_line[line.Id()]));
+      line.SetNameIfEmpty(GetDeviceXLineName(line.Id(), types_it->second));
+      if (device_duration_ps > 0 && line.Id() != kThreadIdOverhead &&
+          !types_it->second.contains(CuptiTracerEventType::Overhead) &&
+          absl::c_any_of(types_it->second, IsDeviceStreamActivityEventType)) {
+        line.SetDurationPs(device_duration_ps);
+      }
     });
     host_plane->ForEachLine([&](XLineBuilder line) {
       line.SetName(absl::StrCat("Host Threads/", line.Id()));
@@ -652,6 +701,8 @@ class PerDeviceCollector {
     size_t num_events = events_.size();
     VLOG(4) << "Flush: num_events: " << num_events;
     events_.clear();
+    min_device_event_start_ns_.reset();
+    max_device_event_end_ns_.reset();
     graph_launch_streams_.clear();
     aggregated_event_index_map_.clear();
     aggregated_event_occurrence_count_.clear();
@@ -779,6 +830,8 @@ class PerDeviceCollector {
   absl::flat_hash_map<std::string, size_t> aggregated_event_index_map_
       TF_GUARDED_BY(m_);
   std::vector<int64_t> aggregated_event_occurrence_count_ TF_GUARDED_BY(m_);
+  std::optional<uint64_t> min_device_event_start_ns_ TF_GUARDED_BY(m_);
+  std::optional<uint64_t> max_device_event_end_ns_ TF_GUARDED_BY(m_);
 
   cudaOccDeviceProp device_properties_;
   absl::flat_hash_map<DeviceOccupancyParams, OccupancyStats> occupancy_cache_;

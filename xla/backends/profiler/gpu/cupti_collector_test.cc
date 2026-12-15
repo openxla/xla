@@ -1225,6 +1225,274 @@ TEST(CuptiCollectorTest,
   EXPECT_EQ(gpu_plane->lines(0).events_size(), 2);
 }
 
+TEST(CuptiCollectorTest, AggregatedTracingSetsDeviceLineDurationFromEventSpan) {
+  CuptiTracerCollectorOptions options;
+  options.num_gpus = 1;
+  options.aggregated_tracing = true;
+  std::unique_ptr<CuptiTraceCollector> collector =
+      CreateCuptiCollector(options, /*start_walltime_ns=*/1000,
+                           /*start_gputime_ns=*/50);
+
+  // Pre-start event must be ignored.
+  collector->AddEvent(MakeAggregatedKernelEvent(
+      "pre_start", "Thunk:#hlo_op=pre#", /*start_time_ns=*/40,
+      /*end_time_ns=*/80, /*correlation_id=*/1));
+
+  // Stream #2 (default stream_id=2): [100..200] and [250..300].
+  collector->AddEvent(MakeAggregatedKernelEvent(
+      "kernel1", "Thunk:#hlo_op=foo#", /*start_time_ns=*/100,
+      /*end_time_ns=*/200, /*correlation_id=*/2));
+  collector->AddEvent(MakeAggregatedKernelEvent(
+      "kernel1", "Thunk:#hlo_op=foo#", /*start_time_ns=*/250,
+      /*end_time_ns=*/300, /*correlation_id=*/3));
+
+  // Non-kernel device activity (MemcpyD2D) on Stream #3: [150..400].
+  CuptiTracerEvent stream3_event = MakeAggregatedKernelEvent(
+      "memcpy_d2d", "Thunk:#hlo_op=bar#", /*start_time_ns=*/150,
+      /*end_time_ns=*/400, /*correlation_id=*/4);
+  stream3_event.type = CuptiTracerEventType::MemcpyD2D;
+  stream3_event.stream_id = 3;
+  collector->AddEvent(std::move(stream3_event));
+
+  XSpace space;
+  // Pass a large end_gpu_ns (simulating slow teardown) to verify line
+  // duration uses [100..400] = 300 ns (300,000 ps), not end_gpu_ns.
+  collector->Export(&space, /*end_gpu_ns=*/50000);
+
+  const tensorflow::profiler::XPlane* gpu_plane =
+      tsl::profiler::FindPlaneWithName(space, tsl::profiler::GpuPlaneName(0));
+  ASSERT_NE(gpu_plane, nullptr);
+  absl::flat_hash_map<int64_t, int64_t> line_durations_ps;
+  for (const auto& line : gpu_plane->lines()) {
+    line_durations_ps[line.id()] = line.duration_ps();
+  }
+  EXPECT_THAT(line_durations_ps,
+              UnorderedElementsAre(Pair(2, 300000), Pair(3, 300000)));
+}
+
+TEST(CuptiCollectorTest,
+     AggregatedTracingExcludesNonDeviceAndInvertedEventsFromLineDuration) {
+  CuptiTracerCollectorOptions options;
+  options.num_gpus = 1;
+  options.aggregated_tracing = true;
+  std::unique_ptr<CuptiTraceCollector> collector =
+      CreateCuptiCollector(options, /*start_walltime_ns=*/1000,
+                           /*start_gputime_ns=*/50);
+
+  // Valid kernel on stream 2: [200..350] => 150,000 ps.
+  collector->AddEvent(MakeAggregatedKernelEvent(
+      "kernel1", "Thunk:#hlo_op=foo#", /*start_time_ns=*/200,
+      /*end_time_ns=*/350, /*correlation_id=*/1));
+
+  // Inverted timestamp kernel on its own stream should be dropped without
+  // creating a line or contributing to the span.
+  CuptiTracerEvent inverted_event = MakeAggregatedKernelEvent(
+      "inverted", "Thunk:#hlo_op=bad#", /*start_time_ns=*/500,
+      /*end_time_ns=*/400, /*correlation_id=*/2);
+  inverted_event.stream_id = 4;
+  collector->AddEvent(std::move(inverted_event));
+
+  // Activity with kInvalidStreamId should not widen the span.
+  CuptiTracerEvent invalid_stream_event = MakeAggregatedKernelEvent(
+      "invalid_stream", "Thunk:#hlo_op=inv#", /*start_time_ns=*/60,
+      /*end_time_ns=*/950, /*correlation_id=*/9);
+  invalid_stream_event.stream_id = CuptiTracerEvent::kInvalidStreamId;
+  collector->AddEvent(std::move(invalid_stream_event));
+
+  // Annotated MemoryResidency on stream 0: excluded from span and line
+  // duration.
+  CuptiTracerEvent mem_residency_event = MakeAggregatedKernelEvent(
+      "mem_residency", "Thunk:#hlo_op=mem#", /*start_time_ns=*/70,
+      /*end_time_ns=*/980, /*correlation_id=*/10);
+  mem_residency_event.type = CuptiTracerEventType::MemoryResidency;
+  mem_residency_event.stream_id = 0;
+  collector->AddEvent(std::move(mem_residency_event));
+
+  // Annotated UnifiedMemory on pseudo-stream 0x10000000: excluded from span and
+  // line duration.
+  CuptiTracerEvent unified_mem_event = MakeAggregatedKernelEvent(
+      "unified_mem", "Thunk:#hlo_op=um#", /*start_time_ns=*/80,
+      /*end_time_ns=*/990, /*correlation_id=*/11);
+  unified_mem_event.type = CuptiTracerEventType::UnifiedMemory;
+  unified_mem_event.stream_id = 0x10000000;
+  collector->AddEvent(std::move(unified_mem_event));
+
+  // Unannotated DriverCallback on thread_id == 2 (matching GPU stream_id == 2):
+  // becomes Overhead on host_plane only, must not mark GPU stream 2 Overhead.
+  collector->AddEvent(CuptiTracerEvent{
+      /*type=*/CuptiTracerEventType::Generic,
+      /*source=*/CuptiTracerEventSource::DriverCallback,
+      /*name=*/"cuStreamSynchronize",
+      /*annotation=*/"",
+      /*nvtx_range=*/"",
+      /*start_time_ns=*/55,
+      /*end_time_ns=*/995,
+      /*device_id=*/0,
+      /*correlation_id=*/12,
+      /*thread_id=*/2,
+      /*context_id=*/1,
+      /*stream_id=*/2,
+      /*graph_id=*/0,
+  });
+
+  // Unannotated overhead event (maps to CUPTI overhead line, stream_id=3).
+  CuptiTracerEvent overhead_event = MakeAggregatedKernelEvent(
+      "unannotated", "", /*start_time_ns=*/800, /*end_time_ns=*/900,
+      /*correlation_id=*/3);
+  overhead_event.stream_id = 3;
+  collector->AddEvent(std::move(overhead_event));
+
+  // Host driver callback: [50..1000].
+  collector->AddEvent(CuptiTracerEvent{
+      /*type=*/CuptiTracerEventType::Generic,
+      /*source=*/CuptiTracerEventSource::DriverCallback,
+      /*name=*/"cuLaunchKernel",
+      /*annotation=*/"Thunk:#hlo_op=foo#",
+      /*nvtx_range=*/"",
+      /*start_time_ns=*/50,
+      /*end_time_ns=*/1000,
+      /*device_id=*/0,
+      /*correlation_id=*/4,
+      /*thread_id=*/100,
+      /*context_id=*/1,
+      /*stream_id=*/2,
+      /*graph_id=*/0,
+  });
+
+  // Activity NVTX marker: [50..1000].
+  collector->AddEvent(CuptiTracerEvent{
+      /*type=*/CuptiTracerEventType::ThreadMarkerRange,
+      /*source=*/CuptiTracerEventSource::Activity,
+      /*name=*/"NVTX::Range",
+      /*annotation=*/"Thunk:#hlo_op=foo#",
+      /*nvtx_range=*/"",
+      /*start_time_ns=*/50,
+      /*end_time_ns=*/1000,
+      /*device_id=*/0,
+      /*correlation_id=*/0,
+      /*thread_id=*/100,
+      /*context_id=*/1,
+      /*stream_id=*/2,
+      /*graph_id=*/0,
+  });
+
+  // Environment counter event at 900 ns.
+  collector->AddEvent(MakeEnvironmentEvent("power_mw", /*start_time_ns=*/900,
+                                           /*metric_value=*/1000));
+
+  XSpace space;
+  collector->Export(&space, /*end_gpu_ns=*/2000);
+
+  const tensorflow::profiler::XPlane* gpu_plane =
+      tsl::profiler::FindPlaneWithName(space, tsl::profiler::GpuPlaneName(0));
+  ASSERT_NE(gpu_plane, nullptr);
+  absl::flat_hash_map<std::string, int64_t> gpu_line_durations_ps;
+  for (const auto& line : gpu_plane->lines()) {
+    gpu_line_durations_ps[line.name()] = line.duration_ps();
+  }
+  EXPECT_THAT(
+      gpu_line_durations_ps,
+      UnorderedElementsAre(Pair("Stream #2(Compute)", 150000),
+                           Pair("Stream #0(MemoryResidency)", 0),
+                           Pair("Stream #268435456(UnifiedMemory)", 0),
+                           Pair("CUPTI overhead", 0),
+                           Pair(tsl::profiler::kCounterEventsLineName, 0)));
+
+  const tensorflow::profiler::XPlane* host_plane =
+      tsl::profiler::FindPlaneWithName(space,
+                                       tsl::profiler::kCuptiDriverApiPlaneName);
+  ASSERT_NE(host_plane, nullptr);
+  ASSERT_EQ(host_plane->lines_size(), 2);
+  for (const auto& line : host_plane->lines()) {
+    EXPECT_EQ(line.duration_ps(), 0);
+  }
+
+  const tensorflow::profiler::XPlane* nvtx_plane =
+      tsl::profiler::FindPlaneWithName(
+          space, tsl::profiler::kCuptiActivityNvtxPlaneName);
+  ASSERT_NE(nvtx_plane, nullptr);
+  ASSERT_EQ(nvtx_plane->lines_size(), 1);
+  EXPECT_EQ(nvtx_plane->lines(0).duration_ps(), 0);
+}
+
+TEST(CuptiCollectorTest, NonAggregatedTracingLeavesDeviceLineDurationZero) {
+  CuptiTracerCollectorOptions options;
+  options.num_gpus = 1;
+  options.aggregated_tracing = false;
+  std::unique_ptr<CuptiTraceCollector> collector =
+      CreateCuptiCollector(options, /*start_walltime_ns=*/1000,
+                           /*start_gputime_ns=*/50);
+
+  collector->AddEvent(MakeAggregatedKernelEvent(
+      "kernel1", "Thunk:#hlo_op=foo#", /*start_time_ns=*/100,
+      /*end_time_ns=*/300, /*correlation_id=*/1));
+
+  XSpace space;
+  collector->Export(&space, /*end_gpu_ns=*/400);
+
+  const tensorflow::profiler::XPlane* gpu_plane =
+      tsl::profiler::FindPlaneWithName(space, tsl::profiler::GpuPlaneName(0));
+  ASSERT_NE(gpu_plane, nullptr);
+  ASSERT_EQ(gpu_plane->lines_size(), 1);
+  EXPECT_EQ(gpu_plane->lines(0).duration_ps(), 0);
+}
+
+TEST(CuptiCollectorTest, AggregatedTracingResetsLineDurationSpanOnFlush) {
+  CuptiTracerCollectorOptions options;
+  options.num_gpus = 1;
+  options.aggregated_tracing = true;
+  std::unique_ptr<CuptiTraceCollector> collector =
+      CreateCuptiCollector(options, /*start_walltime_ns=*/1000,
+                           /*start_gputime_ns=*/50);
+
+  collector->AddEvent(MakeAggregatedKernelEvent(
+      "kernel1", "Thunk:#hlo_op=foo#", /*start_time_ns=*/100,
+      /*end_time_ns=*/500, /*correlation_id=*/1));
+  XSpace first_space;
+  collector->Export(&first_space, /*end_gpu_ns=*/600);
+  const tensorflow::profiler::XPlane* first_gpu_plane =
+      tsl::profiler::FindPlaneWithName(first_space,
+                                       tsl::profiler::GpuPlaneName(0));
+  ASSERT_NE(first_gpu_plane, nullptr);
+  ASSERT_EQ(first_gpu_plane->lines_size(), 1);
+  EXPECT_EQ(first_gpu_plane->lines(0).duration_ps(), 400000);
+
+  collector->AddEvent(MakeAggregatedKernelEvent(
+      "kernel2", "Thunk:#hlo_op=bar#", /*start_time_ns=*/600,
+      /*end_time_ns=*/700, /*correlation_id=*/2));
+  XSpace second_space;
+  collector->Export(&second_space, /*end_gpu_ns=*/800);
+  const tensorflow::profiler::XPlane* second_gpu_plane =
+      tsl::profiler::FindPlaneWithName(second_space,
+                                       tsl::profiler::GpuPlaneName(0));
+  ASSERT_NE(second_gpu_plane, nullptr);
+  ASSERT_EQ(second_gpu_plane->lines_size(), 1);
+  EXPECT_EQ(second_gpu_plane->lines(0).duration_ps(), 100000);
+}
+
+TEST(CuptiCollectorTest,
+     AggregatedTracingZeroDurationEventLeavesLineDurationZero) {
+  CuptiTracerCollectorOptions options;
+  options.num_gpus = 1;
+  options.aggregated_tracing = true;
+  std::unique_ptr<CuptiTraceCollector> collector =
+      CreateCuptiCollector(options, /*start_walltime_ns=*/1000,
+                           /*start_gputime_ns=*/50);
+
+  collector->AddEvent(MakeAggregatedKernelEvent(
+      "zero_dur", "Thunk:#hlo_op=foo#", /*start_time_ns=*/200,
+      /*end_time_ns=*/200, /*correlation_id=*/1));
+
+  XSpace space;
+  collector->Export(&space, /*end_gpu_ns=*/500);
+
+  const tensorflow::profiler::XPlane* gpu_plane =
+      tsl::profiler::FindPlaneWithName(space, tsl::profiler::GpuPlaneName(0));
+  ASSERT_NE(gpu_plane, nullptr);
+  ASSERT_EQ(gpu_plane->lines_size(), 1);
+  EXPECT_EQ(gpu_plane->lines(0).duration_ps(), 0);
+}
+
 }  // namespace
 }  // namespace profiler
 }  // namespace xla
