@@ -346,6 +346,22 @@ TEST_F(ShapeTest, IgnoreSplitsComparison) {
   EXPECT_TRUE(Shape::Equal().IgnoreSplitConfigInLayout()(shape, other_shape));
 }
 
+TEST_F(ShapeTest, IgnoreBitPlanesComparison) {
+  Shape shape =
+      ShapeUtil::MakeShapeWithDenseLayout(F6E3M2FN, {16, 128}, {1, 0});
+  Shape bp_shape = ShapeUtil::MakeShapeWithDenseLayout(
+      F6E3M2FN, {16, 128}, {1, 0}, {Tile({16, 128})},
+      /*tail_padding_alignment_in_elements=*/1, /*element_size_in_bits=*/0,
+      /*memory_space=*/0, /*split_configs=*/{},
+      {BitPlane(0, 4, {Tile({8, 1})}), BitPlane(4, 2, {Tile({16, 1})})});
+
+  EXPECT_FALSE(Shape::Equal()(shape, bp_shape));
+  EXPECT_FALSE(Shape::Equal().IgnoreTilesInLayout()(shape, bp_shape));
+  EXPECT_TRUE(Shape::Equal().IgnoreTilesInLayout().IgnoreBitPlanesInLayout()(
+      shape, bp_shape));
+  EXPECT_TRUE(Shape::Equal().MinorToMajorOnlyInLayout()(shape, bp_shape));
+}
+
 TEST_F(ShapeTest, SupportsAbslHash) {
   EXPECT_TRUE(absl::VerifyTypeImplementsAbslHashCorrectly(
       {opaque_, token_, scalar_, scalar_with_tile_, matrix_, matrix2_,
