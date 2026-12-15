@@ -32,6 +32,7 @@ limitations under the License.
 #include "absl/synchronization/blocking_counter.h"
 #include "absl/synchronization/notification.h"
 #include "absl/types/span.h"
+#include "third_party/gloop/util/gtl/c_memcpy.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/cuda/cuda_fatbin.h"
 #include "xla/tsl/platform/env.h"
@@ -112,8 +113,7 @@ std::vector<uint8_t> CreateSyntheticFatbin(
     const size_t offset = body.size();
     body.resize(offset + sizeof(ehdr) + payload.size());
     std::memcpy(body.data() + offset, &ehdr, sizeof(ehdr));
-    std::memcpy(body.data() + offset + sizeof(ehdr), payload.data(),
-                payload.size());
+    gtl::c_memcpy(absl::MakeSpan(body).subspan(offset + sizeof(ehdr)), payload);
   }
 
   FatHeader fhdr{};
@@ -124,7 +124,7 @@ std::vector<uint8_t> CreateSyntheticFatbin(
 
   std::vector<uint8_t> fatbin(sizeof(fhdr) + body.size());
   std::memcpy(fatbin.data(), &fhdr, sizeof(fhdr));
-  std::memcpy(fatbin.data() + sizeof(fhdr), body.data(), body.size());
+  gtl::c_memcpy(absl::MakeSpan(fatbin).subspan(sizeof(fhdr)), body);
   return fatbin;
 }
 
