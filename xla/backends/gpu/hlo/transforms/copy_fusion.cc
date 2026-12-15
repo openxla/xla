@@ -17,88 +17,101 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
-#include <queue>
+#include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/analysis/reduction_utils.h"
 #include "xla/codegen/ir_emission_utils.h"
+#include "xla/hlo/analysis/alias_info.h"
+#include "xla/hlo/analysis/hlo_alias_analysis.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instruction_utils.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_original_value.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/service/call_graph.h"
-#include "xla/tsl/platform/errors.h"
+#include "xla/service/hlo_buffer.h"
+#include "xla/shape.h"
+#include "xla/shape_util.h"
+#include "xla/status_macros.h"
+#include "xla/stream_executor/device_description.h"
 
 namespace xla {
 namespace gpu {
+namespace {
 
-bool OnlyElementwiseOpsReachableFromParams(HloComputation* fused_computation) {
-  std::queue<const HloInstruction*> q;
-  absl::flat_hash_set<const HloInstruction*> visited;
-  for (auto param : fused_computation->parameter_instructions()) {
-    q.push(param);
-    visited.insert(param);
-  }
-  while (!q.empty()) {
-    const HloInstruction* hlo = q.front();
-    q.pop();
-    for (auto user : hlo->users()) {
-      if ((!user->IsElementwiseOnOperand(user->operand_index(hlo)) ||
-           HloPredicateIsOp<HloOpcode::kCopy>(user)) &&
-          !(HloPredicateIsOp<HloOpcode::kBitcast>(user) &&
-            hlo_instruction_utils::KeepsBitwidth(*user)) &&
-          HloPredicateIsNotOp<HloOpcode::kTuple>(user)) {
-        return false;
-      }
-      if (visited.insert(user).second) {
-        q.push(user);
-      }
-    }
-  }
-  return true;
+struct FusionRewrite {
+  HloInstruction* fusion;
+  std::vector<HloInstruction*> copies;
+  std::vector<HloInstruction*> other_users;
+};
+
+void AddBufferIds(const HloAliasAnalysis& alias_analysis,
+                  const HloInstruction* instr,
+                  absl::flat_hash_set<HloBuffer::Id>& ids) {
+  ShapeUtil::ForEachLeafShape(
+      instr->shape(), [&](const Shape&, const ShapeIndex& index) {
+        for (const HloBuffer* buffer :
+             alias_analysis.ComputeBuffersAt(instr, index)) {
+          ids.insert(buffer->id());
+        }
+      });
 }
 
-absl::StatusOr<bool> CopyFusion::DoCopyFusion(
-    HloComputation* computation, std::unique_ptr<CallGraph> call_graph) {
-  bool changed = false;
+absl::Status CollectCopyFusions(
+    HloModule* module, HloComputation* computation,
+    const se::DeviceDescription& device_description,
+    const AliasInfo* alias_info,
+    std::unique_ptr<HloAliasAnalysis>& alias_analysis,
+    std::vector<FusionRewrite>& rewrites) {
   std::vector<HloInstruction*> defs_before_uses =
       computation->MakeInstructionPostOrder();
 
   for (HloInstruction* hlo : defs_before_uses) {
-    if (HloPredicateIsNotOp<HloOpcode::kFusion>(hlo) || hlo->IsCustomFusion()) {
+    if (hlo->IsDead() || hlo->IsRoot() ||
+        HloPredicateIsNotOp<HloOpcode::kFusion>(hlo) || hlo->IsCustomFusion()) {
       continue;
     }
-    std::vector<HloInstruction*> copies;
+    if ((hlo->shape().IsTuple() && !hlo->IsMultiOutputFusion()) ||
+        ShapeUtil::IsNestedTuple(hlo->shape()) ||
+        (hlo->IsMultiOutputFusion() &&
+         absl::c_any_of(hlo->users(),
+                        HloPredicateIsNotOp<HloOpcode::kGetTupleElement>))) {
+      continue;
+    }
+    std::vector<std::pair<HloInstruction*, HloInstruction*>> candidate_copies;
     std::vector<HloInstruction*> other_users;
     HloComputation* fused_computation = hlo->fused_instructions_computation();
-    if (!OnlyElementwiseOpsReachableFromParams(fused_computation)) {
-      continue;
-    }
     HloInstruction* root = fused_computation->root_instruction();
-    if (IsReductionFromOrToContiguousDimensions(*root, device_description_) ||
-        HloPredicateIsOp<HloOpcode::kScatter>(root) ||
+    if (IsReductionFromOrToContiguousDimensions(FindNonTrivialHero(*root),
+                                                device_description) ||
+        HloPredicateIsOp<HloOpcode::kScatter, HloOpcode::kSort>(root) ||
         (hlo->IsMultiOutputFusion() &&
          absl::c_all_of(root->operands(),
                         HloPredicateIsOp<HloOpcode::kSlice>))) {
       continue;
     }
-    for (auto user : hlo->users()) {
+    for (HloInstruction* user : hlo->users()) {
       HloInstruction* copy_user = user;
       // Skip get-tuple-element ops.
       if (HloPredicateIsOp<HloOpcode::kGetTupleElement>(copy_user) &&
           copy_user->user_count() == 1) {
-        if (IsReductionFromOrToContiguousDimensions(
-                *(root->operand(copy_user->tuple_index())),
-                device_description_)) {
+        if (copy_user->HasControlDependencies() ||
+            IsReductionFromOrToContiguousDimensions(
+                FindNonTrivialHero(*(root->operand(copy_user->tuple_index()))),
+                device_description)) {
           other_users.push_back(user);
           continue;
         }
@@ -107,6 +120,7 @@ absl::StatusOr<bool> CopyFusion::DoCopyFusion(
       // Skip bitcast ops that keep the bitwidth.
       if (HloPredicateIsOp<HloOpcode::kBitcast>(copy_user) &&
           copy_user->user_count() == 1 &&
+          !copy_user->HasControlDependencies() &&
           hlo_instruction_utils::KeepsBitwidth(*copy_user)) {
         copy_user = copy_user->users()[0];
       }
@@ -114,13 +128,13 @@ absl::StatusOr<bool> CopyFusion::DoCopyFusion(
           copy_user->shape() == copy_user->operand(0)->shape() &&
           !copy_user->shape().IsTuple() &&
           !copy_user->HasControlDependencies() &&
-          FusionFitsInBudget(*hlo, *copy_user, device_description_)) {
-        copies.push_back(copy_user);
+          FusionFitsInBudget(*hlo, *copy_user, device_description)) {
+        candidate_copies.emplace_back(copy_user, user);
       } else {
         other_users.push_back(user);
       }
     }
-    if (copies.empty()) {
+    if (candidate_copies.empty()) {
       continue;
     }
     auto fusion_adaptor = HloFusionAdaptor::ForComputation(fused_computation);
@@ -130,6 +144,46 @@ absl::StatusOr<bool> CopyFusion::DoCopyFusion(
     if (!dynamic_update_slices.empty() &&
         (HloPredicateIsNotOp<HloOpcode::kTuple>(root) ||
          dynamic_update_slices.size() == root->shape().tuple_shapes().size())) {
+      continue;
+    }
+
+    // Lazy-initialize the alias analysis.
+    if (alias_analysis == nullptr) {
+      TF_RET_CHECK(alias_info != nullptr);
+      ABSL_ASSIGN_OR_RETURN(alias_analysis,
+                            HloAliasAnalysis::Run(module, alias_info));
+    }
+
+    // Collect all buffers already read or written by the fusion (its operands,
+    // existing outputs, and any copies already selected to fold in). A copy
+    // that aliases any of these buffers cannot be folded without introducing a
+    // read-write or write-write race inside the fusion kernel.
+    absl::flat_hash_set<HloBuffer::Id> forbidden_buffers;
+    AddBufferIds(*alias_analysis, hlo, forbidden_buffers);
+    for (const HloInstruction* operand : hlo->operands()) {
+      AddBufferIds(*alias_analysis, operand, forbidden_buffers);
+    }
+
+    std::vector<HloInstruction*> copies;
+    for (auto [copy, direct_user] : candidate_copies) {
+      std::vector<const HloBuffer*> copy_buffers =
+          alias_analysis->ComputeBuffersAt(copy, {});
+      // Skip copies that alias any of the fusion's operands or existing
+      // outputs.
+      if (absl::c_any_of(copy_buffers, [&](const HloBuffer* buffer) {
+            return forbidden_buffers.contains(buffer->id());
+          })) {
+        other_users.push_back(direct_user);
+        continue;
+      }
+
+      // Mark the copy's buffers as forbidden for subsequent copies.
+      for (const HloBuffer* buffer : copy_buffers) {
+        forbidden_buffers.insert(buffer->id());
+      }
+      copies.push_back(copy);
+    }
+    if (copies.empty()) {
       continue;
     }
 
@@ -144,10 +198,24 @@ absl::StatusOr<bool> CopyFusion::DoCopyFusion(
       continue;
     }
 
-    changed = true;
+    rewrites.push_back({hlo, std::move(copies), std::move(other_users)});
+  }
+  return absl::OkStatus();
+}
+
+absl::Status ApplyCopyFusions(const HloModule* module,
+                              const std::vector<FusionRewrite>& rewrites) {
+  std::unique_ptr<CallGraph> call_graph = CallGraph::Build(module);
+  for (const FusionRewrite& rewrite : rewrites) {
+    HloInstruction* hlo = rewrite.fusion;
+    HloComputation* computation = hlo->parent();
+    HloComputation* fused_computation = hlo->fused_instructions_computation();
+    HloInstruction* root = fused_computation->root_instruction();
+    int64_t num_outputs =
+        hlo->IsMultiOutputFusion() ? root->operand_count() : int64_t{1};
 
     HloInstruction::InstructionVector tuple_elements;
-    tuple_elements.reserve(copies.size() + num_outputs);
+    tuple_elements.reserve(rewrite.copies.size() + num_outputs);
     if (hlo->IsMultiOutputFusion()) {
       for (HloInstruction* operand : root->operands()) {
         tuple_elements.push_back(operand);
@@ -156,7 +224,7 @@ absl::StatusOr<bool> CopyFusion::DoCopyFusion(
       tuple_elements.push_back(root);
     }
 
-    for (auto copy : copies) {
+    for (HloInstruction* copy : rewrite.copies) {
       HloInstruction* user = copy;
       std::vector<HloInstruction*> operand_chain;
       operand_chain.push_back(user);
@@ -206,28 +274,42 @@ absl::StatusOr<bool> CopyFusion::DoCopyFusion(
       auto get_tuple_element_root = computation->AddInstruction(
           HloInstruction::CreateGetTupleElement(hlo, 0));
       ABSL_RETURN_IF_ERROR(hlo->ReplaceAllUsesWithDifferentShape(
-          other_users, get_tuple_element_root));
+          rewrite.other_users, get_tuple_element_root));
     }
-    for (int64_t i = 0; i < copies.size(); ++i) {
+    for (int64_t i = 0; i < rewrite.copies.size(); ++i) {
       auto get_tuple_element = computation->AddInstruction(
           HloInstruction::CreateGetTupleElement(hlo, num_outputs + i));
-      ABSL_RETURN_IF_ERROR(
-          computation->ReplaceInstruction(copies[i], get_tuple_element));
+      ABSL_RETURN_IF_ERROR(computation->ReplaceInstruction(rewrite.copies[i],
+                                                           get_tuple_element));
     }
   }
-  return changed;
+  return absl::OkStatus();
 }
+
+}  // namespace
 
 absl::StatusOr<bool> CopyFusion::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
-  // Only for the entry computation we can be sure that the copies do not share
-  // a buffer with a parameter of the fusion that it will be fused with. For
-  // example while loop computations have tuple parameters that need to share
-  // the buffers with the output tuples, and copies inserted by the
-  // CopyInsertion pass will share a buffer with the tuple output (and thus
-  // with the tuple input as well).
-  return DoCopyFusion(module->entry_computation(), CallGraph::Build(module));
+  // HloAliasAnalysis is expensive, so we only create it if there are any
+  // eligible rewrites.
+  std::unique_ptr<HloAliasAnalysis> alias_analysis;
+
+  // Collect all eligible rewrites before mutating the module so that a single
+  // HloAliasAnalysis remains valid across all computations and chained fusions.
+  std::vector<FusionRewrite> rewrites;
+  for (HloComputation* computation :
+       module->MakeNonfusionComputations(execution_threads)) {
+    ABSL_RETURN_IF_ERROR(CollectCopyFusions(module, computation,
+                                            device_description_, alias_info_,
+                                            alias_analysis, rewrites));
+  }
+  if (rewrites.empty()) {
+    return false;
+  }
+
+  ABSL_RETURN_IF_ERROR(ApplyCopyFusions(module, rewrites));
+  return true;
 }
 
 }  // namespace gpu

@@ -22,8 +22,11 @@ limitations under the License.
 #include <memory>
 #include <vector>
 
+#include "absl/status/status_matchers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/string_view.h"
+#include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -47,8 +50,10 @@ class CopyFusionTest : public HloHardwareIndependentTestBase {
  public:
   CopyFusionTest()
       : device_description_(TestGpuDeviceInfo::RTXA6000DeviceInfo()),
-        cf_(device_description_) {}
+        alias_info_(device_description_),
+        cf_(device_description_, &alias_info_) {}
   const stream_executor::DeviceDescription device_description_;
+  GpuAliasInfo alias_info_;
   CopyFusion cf_;
 
   // Helper function to create a fusion with a specified number of operands.
@@ -207,7 +212,14 @@ TEST_F(CopyFusionTest, CopyFusionTransposeTwoCopies) {
       ROOT t = (f32[32,16]{1,0}, f32[32,16]{1,0}) tuple(copy.2, copy.1)
     })"))
                     .value();
-  ASSERT_FALSE(cf_.Run(module.get()).value());
+  EXPECT_THAT(cf_.Run(module.get()), ::absl_testing::IsOkAndHolds(true));
+  SCOPED_TRACE(module->ToString());
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  const HloInstruction* fusion = nullptr;
+  ASSERT_THAT(root, GmockMatch(m::Tuple(m::GetTupleElement(m::Fusion(&fusion)),
+                                        m::GetTupleElement())));
+  EXPECT_THAT(fusion->fused_expression_root(),
+              GmockMatch(m::Tuple(m::Transpose(), m::Copy(), m::Copy())));
 }
 
 TEST_F(CopyFusionTest, CopyFusionNegateAndTwoCopies) {
@@ -325,7 +337,7 @@ TEST_F(CopyFusionTest, CopyFusionShouldNotRunWithScatter) {
   ASSERT_FALSE(cf_.Run(module.get()).value());
 }
 
-TEST_F(CopyFusionTest, CopyFusionShouldNotRunOutsideEntryComputation) {
+TEST_F(CopyFusionTest, CopyFusionShouldNotFuseAliasedCopyInWhileBody) {
   auto module = ParseAndReturnVerifiedModule(absl::StrCat(kModulePrefix, R"(
 fused_computation.549 {
   param_0.8511 = bf16[15,1,2,2048,48,128]{3,5,4,2,1,0} parameter(0)
@@ -721,5 +733,251 @@ TEST_F(CopyFusionTest, CopyFusionBitcastConvertDifferentBitwidthIsNotFused) {
   EXPECT_FALSE(changed);
 }
 
+TEST_F(CopyFusionTest, CopyFusionSkipsAliasedEntryOutputCopy) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule m, input_output_alias={ {0}: (0, {}, may-alias) }
+
+fused_computation {
+  p0 = f32[16,16]{1,0} parameter(0)
+  s = f32[16,16]{1,0} sqrt(p0)
+  ROOT t = f32[16,16]{1,0} transpose(s), dimensions={1,0}
+}
+
+ENTRY main {
+  p = f32[16,16]{1,0} parameter(0)
+  fusion = f32[16,16]{1,0} fusion(p), kind=kInput, calls=fused_computation
+  copy_aliased = f32[16,16]{1,0} copy(fusion)
+  copy_unaliased = f32[16,16]{1,0} copy(fusion)
+  ROOT out = (f32[16,16]{1,0}, f32[16,16]{1,0})
+      tuple(copy_aliased, copy_unaliased)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  EXPECT_THAT(cf_.Run(module.get()), ::absl_testing::IsOkAndHolds(true));
+  SCOPED_TRACE(module->ToString());
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  const HloInstruction* fusion = nullptr;
+  ASSERT_THAT(root, GmockMatch(m::Tuple(
+                        m::Copy(m::GetTupleElement(m::Fusion(&fusion), 0)),
+                        m::GetTupleElement(m::Fusion(), 1))));
+  EXPECT_THAT(fusion->fused_expression_root(),
+              GmockMatch(m::Tuple(m::Transpose(), m::Copy())));
+}
+
+TEST_F(CopyFusionTest, CopyFusionRunsInWhileBodyForUnaliasedCopy) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+
+fused_computation {
+  p0 = f32[16,16]{1,0} parameter(0)
+  ROOT t = f32[16,16]{1,0} transpose(p0), dimensions={1,0}
+}
+
+condition {
+  state = (f32[16,16]{1,0}, f32[16,16]{1,0}, s32[]) parameter(0)
+  i = s32[] get-tuple-element(state), index=2
+  limit = s32[] constant(4)
+  ROOT cmp = pred[] compare(i, limit), direction=LT
+}
+
+body {
+  state = (f32[16,16]{1,0}, f32[16,16]{1,0}, s32[]) parameter(0)
+  p0 = f32[16,16]{1,0} get-tuple-element(state), index=0
+  i = s32[] get-tuple-element(state), index=2
+  fusion = f32[16,16]{1,0} fusion(p0), kind=kInput, calls=fused_computation
+  copy_unaliased = f32[16,16]{1,0} copy(fusion)
+  one = s32[] constant(1)
+  next_i = s32[] add(i, one)
+  ROOT out = (f32[16,16]{1,0}, f32[16,16]{1,0}, s32[])
+      tuple(p0, copy_unaliased, next_i)
+}
+
+ENTRY main {
+  p0 = f32[16,16]{1,0} parameter(0)
+  p1 = f32[16,16]{1,0} parameter(1)
+  zero = s32[] constant(0)
+  init = (f32[16,16]{1,0}, f32[16,16]{1,0}, s32[]) tuple(p0, p1, zero)
+  ROOT loop = (f32[16,16]{1,0}, f32[16,16]{1,0}, s32[])
+      while(init), condition=condition, body=body
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  EXPECT_THAT(cf_.Run(module.get()), ::absl_testing::IsOkAndHolds(true));
+  SCOPED_TRACE(module->ToString());
+
+  const HloInstruction* while_op =
+      module->entry_computation()->root_instruction();
+  const HloInstruction* body_root = while_op->while_body()->root_instruction();
+  const HloInstruction* fusion = nullptr;
+  ASSERT_THAT(body_root,
+              GmockMatch(m::Tuple(m::GetTupleElement(),
+                                  m::GetTupleElement(m::Fusion(&fusion), 1),
+                                  m::Add())));
+  EXPECT_THAT(fusion->fused_expression_root(),
+              GmockMatch(m::Tuple(m::Transpose(), m::Copy())));
+}
+
+TEST_F(CopyFusionTest, CopyFusionShouldNotRunWithSort) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+
+compare_lt {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT lt = pred[] compare(lhs, rhs), direction=LT
+}
+
+fused_computation {
+  p0 = f32[16,32]{1,0} parameter(0)
+  ROOT s = f32[16,32]{1,0} sort(p0), dimensions={1}, to_apply=compare_lt
+}
+
+ENTRY main {
+  p0 = f32[16,32]{1,0} parameter(0)
+  fusion = f32[16,32]{1,0} fusion(p0), kind=kLoop, calls=fused_computation
+  copy.1 = f32[16,32]{1,0} copy(fusion)
+  copy.2 = f32[16,32]{1,0} copy(fusion)
+  ROOT out = (f32[16,32]{1,0}, f32[16,32]{1,0}) tuple(copy.1, copy.2)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  EXPECT_THAT(cf_.Run(module.get()), ::absl_testing::IsOkAndHolds(false));
+}
+
+TEST_F(CopyFusionTest, CopyFusionShouldNotRunWithReductionEpilogue) {
+  ASSERT_OK_AND_ASSIGN(
+      auto module, ParseAndReturnVerifiedModule(absl::StrCat(kModulePrefix, R"(
+    fused_computation {
+      p0 = f32[128,512,28,28]{3,2,1,0} parameter(0)
+      zero = f32[] constant(0.0)
+      reduce.1 = f32[512]{0} reduce(p0, zero), dimensions={0,2,3},
+        to_apply=scalar_add_computation
+      ROOT neg = f32[512]{0} negate(reduce.1)
+    }
+
+    ENTRY main {
+      p0 = f32[128,512,28,28]{3,2,1,0} parameter(0)
+      fusion = f32[512]{0} fusion(p0), kind=kInput, calls=fused_computation
+      copy.1 = f32[512]{0} copy(fusion)
+      copy.2 = f32[512]{0} copy(fusion)
+      ROOT out = (f32[512]{0}, f32[512]{0}) tuple(copy.1, copy.2)
+    })")));
+  EXPECT_THAT(cf_.Run(module.get()), ::absl_testing::IsOkAndHolds(false));
+}
+
+TEST_F(CopyFusionTest, CopyFusionSkipsBitcastWithControlDependencies) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+
+fused_computation {
+  p0 = f32[16,32]{1,0} parameter(0)
+  ROOT neg = f32[16,32]{1,0} negate(p0)
+}
+
+ENTRY main {
+  p0 = f32[16,32]{1,0} parameter(0)
+  other = f32[16,32]{1,0} abs(p0)
+  fusion = f32[16,32]{1,0} fusion(p0), kind=kLoop, calls=fused_computation
+  bitcast = s32[16,32]{1,0} bitcast(fusion), control-predecessors={other}
+  copy = s32[16,32]{1,0} copy(bitcast)
+  ROOT out = (f32[16,32]{1,0}, s32[16,32]{1,0}) tuple(other, copy)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  EXPECT_THAT(cf_.Run(module.get()), ::absl_testing::IsOkAndHolds(false));
+}
+
+TEST_F(CopyFusionTest, CopyFusionSkipsGteWithControlDependencies) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+
+fused_computation {
+  p0 = f32[16,32]{1,0} parameter(0)
+  n = f32[16,32]{1,0} negate(p0)
+  a = f32[16,32]{1,0} abs(p0)
+  ROOT t = (f32[16,32]{1,0}, f32[16,32]{1,0}) tuple(n, a)
+}
+
+ENTRY main {
+  p0 = f32[16,32]{1,0} parameter(0)
+  other = f32[16,32]{1,0} exponential(p0)
+  fusion = (f32[16,32]{1,0}, f32[16,32]{1,0}) fusion(p0), kind=kLoop,
+    calls=fused_computation
+  gte = f32[16,32]{1,0} get-tuple-element(fusion), index=0,
+    control-predecessors={other}
+  copy = f32[16,32]{1,0} copy(gte)
+  ROOT out = (f32[16,32]{1,0}, f32[16,32]{1,0}) tuple(other, copy)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  EXPECT_THAT(cf_.Run(module.get()), ::absl_testing::IsOkAndHolds(false));
+}
+
+TEST_F(CopyFusionTest, CopyFusionChainedFusionsTracksAliasesAcrossRewrites) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+
+fused_0 {
+  p0 = f32[16,16]{1,0} parameter(0)
+  ROOT neg = f32[16,16]{1,0} negate(p0)
+}
+
+fused_1 {
+  p0 = f32[16,16]{1,0} parameter(0)
+  ROOT t = f32[16,16]{1,0} transpose(p0), dimensions={1,0}
+}
+
+fused_2 {
+  p0 = f32[16,16]{1,0} parameter(0)
+  ROOT t = f32[16,16]{1,0} transpose(p0), dimensions={1,0}
+}
+
+ENTRY main {
+  p0 = f32[16,16]{1,0} parameter(0)
+  f0 = f32[16,16]{1,0} fusion(p0), kind=kLoop, calls=fused_0
+  c0 = f32[16,16]{1,0} copy(f0)
+  f1 = f32[16,16]{1,0} fusion(f0), kind=kInput, calls=fused_1
+  c1 = f32[16,16]{1,0} copy(f1)
+  f2 = f32[16,16]{1,0} fusion(c0), kind=kInput, calls=fused_2
+  c2 = f32[16,16]{1,0} copy(f2)
+  ROOT out = (f32[16,16]{1,0}, f32[16,16]{1,0}) tuple(c1, c2)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  EXPECT_THAT(cf_.Run(module.get()), ::absl_testing::IsOkAndHolds(true));
+  SCOPED_TRACE(module->ToString());
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_THAT(root, GmockMatch(m::Tuple(m::GetTupleElement(m::Fusion(), 1),
+                                        m::GetTupleElement(m::Fusion(), 1))));
+}
+
+TEST_F(CopyFusionTest, CopyFusionRespectsExecutionThreads) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+
+fused_computation {
+  p0 = f32[16,32]{1,0} parameter(0)
+  ROOT neg = f32[16,32]{1,0} negate(p0)
+}
+
+ENTRY main {
+  p0 = f32[16,32]{1,0} parameter(0)
+  fusion = f32[16,32]{1,0} fusion(p0), kind=kLoop, calls=fused_computation
+  ROOT copy = f32[16,32]{1,0} copy(fusion)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  EXPECT_THAT(cf_.Run(module.get(), {"other"}),
+              ::absl_testing::IsOkAndHolds(false));
+}
 }  // namespace gpu
 }  // namespace xla

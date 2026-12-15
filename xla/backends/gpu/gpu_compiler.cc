@@ -2034,7 +2034,7 @@ absl::Status GpuCompiler::RunPreSchedulingCopyInsertion(
   pipeline.AddPass<CopyInsertion>(alias_info);
 
   pipeline.AddPass<ConstantFillCopyRewriter>();
-  pipeline.AddPass<CopyFusion>(device_description);
+  pipeline.AddPass<CopyFusion>(device_description, alias_info);
   pipeline.AddPass<SanitizeConstantNames>();
 
   // Computations wrapped by the stream-annotation async wrappers run on the

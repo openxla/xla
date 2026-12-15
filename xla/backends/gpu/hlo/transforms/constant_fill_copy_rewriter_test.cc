@@ -107,7 +107,8 @@ TEST_F(ConstantFillCopyRewriterTest, RematerializesFillForItsOwnConsumer) {
 
   // The following pipeline pass must leave the independent fills intact.
   const auto device = TestGpuDeviceInfo::RTXA6000DeviceInfo();
-  CopyFusion copy_fusion(device);
+  GpuAliasInfo alias_info(device);
+  CopyFusion copy_fusion(device, &alias_info);
   ASSERT_OK_AND_ASSIGN(changed, RunHloPass(&copy_fusion, module.get()));
   EXPECT_FALSE(changed);
 }
@@ -138,7 +139,8 @@ ENTRY main {
   EXPECT_EQ(module->computation_count(), 3);
 
   const auto device = TestGpuDeviceInfo::RTXA6000DeviceInfo();
-  CopyFusion copy_fusion(device);
+  GpuAliasInfo alias_info(device);
+  CopyFusion copy_fusion(device, &alias_info);
   ASSERT_OK_AND_ASSIGN(changed, RunHloPass(&copy_fusion, module.get()));
   EXPECT_FALSE(changed);
 }
@@ -168,7 +170,8 @@ TEST_F(ConstantFillCopyRewriterTest,
   EXPECT_EQ(late->operand(2)->operand(0), fill);
 
   const auto device = TestGpuDeviceInfo::RTXA6000DeviceInfo();
-  CopyFusion copy_fusion(device);
+  GpuAliasInfo alias_info(device);
+  CopyFusion copy_fusion(device, &alias_info);
   ASSERT_OK_AND_ASSIGN(changed, RunHloPass(&copy_fusion, module.get()));
   EXPECT_TRUE(changed);
   ASSERT_EQ(late->operand(1)->opcode(), HloOpcode::kGetTupleElement);
@@ -203,7 +206,8 @@ TEST_F(ConstantFillCopyRewriterTest, LooksThroughBitcastLikeCopyFusion) {
   EXPECT_EQ(module->computation_count(), 3);
 
   const auto device = TestGpuDeviceInfo::RTXA6000DeviceInfo();
-  CopyFusion copy_fusion(device);
+  GpuAliasInfo alias_info(device);
+  CopyFusion copy_fusion(device, &alias_info);
   ASSERT_OK_AND_ASSIGN(changed, RunHloPass(&copy_fusion, module.get()));
   EXPECT_FALSE(changed);
 }
@@ -260,7 +264,7 @@ ENTRY main {
   auto baseline = module->Clone();
   const auto device = TestGpuDeviceInfo::RTXA6000DeviceInfo();
   GpuAliasInfo alias_info(device);
-  CopyFusion copy_fusion(device);
+  CopyFusion copy_fusion(device, &alias_info);
   ASSERT_OK_AND_ASSIGN(bool baseline_changed,
                        RunHloPass(&copy_fusion, baseline.get()));
   EXPECT_TRUE(baseline_changed);
@@ -315,7 +319,7 @@ ENTRY main {
   auto baseline = module->Clone();
   const auto device = TestGpuDeviceInfo::RTXA6000DeviceInfo();
   GpuAliasInfo alias_info(device);
-  CopyFusion copy_fusion(device);
+  CopyFusion copy_fusion(device, &alias_info);
   ASSERT_OK_AND_ASSIGN(bool baseline_changed,
                        RunHloPass(&copy_fusion, baseline.get()));
   EXPECT_TRUE(baseline_changed);
