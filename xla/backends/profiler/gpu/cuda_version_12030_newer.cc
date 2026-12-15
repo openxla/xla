@@ -21,7 +21,7 @@ namespace xla {
 namespace profiler {
 namespace cuda_versions {
 
-// Polymorphic graph node callbacks are available with CUDA 12.3.
+// Previous impacted version is 12.0, Cbids supported here are [701, 724).
 const CbidCategoryMap& GetExtraCallbackIdCategories12030(int cuda_version) {
   if (cuda_version < 12030) {
     return EmptyCallbackIdCategories();
@@ -31,6 +31,20 @@ const CbidCategoryMap& GetExtraCallbackIdCategories12030(int cuda_version) {
        CbidCategory::kGraphNode},
       {CUPTI_DRIVER_TRACE_CBID_cuGraphAddNode_v2 /* 723 */,
        CbidCategory::kGraphNode},
+      {CUPTI_DRIVER_TRACE_CBID_cuMulticastCreate /* 706 */,
+       CbidCategory::kGeneric},
+      {CUPTI_DRIVER_TRACE_CBID_cuMulticastAddDevice /* 707 */,
+       CbidCategory::kGeneric},
+      {CUPTI_DRIVER_TRACE_CBID_cuMulticastBindMem /* 708 */,
+       CbidCategory::kGeneric},
+      {CUPTI_DRIVER_TRACE_CBID_cuMulticastUnbind /* 710 */,
+       CbidCategory::kGeneric},
+      {CUPTI_DRIVER_TRACE_CBID_cuGraphExecNodeSetParams /* 714 */,
+       CbidCategory::kGeneric},
+      {CUPTI_DRIVER_TRACE_CBID_cuStreamBeginCaptureToGraph /* 720 */,
+       CbidCategory::kGeneric},
+      {CUPTI_DRIVER_TRACE_CBID_cuGraphConditionalHandleCreate /* 722 */,
+       CbidCategory::kGeneric},
   });
   return *kCbidCategoryMap;
 }

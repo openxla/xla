@@ -855,6 +855,47 @@ void SetGenericEventUponApiExit(CuptiTracerEvent& event, uint32_t device_id,
           << " name=" << cbdata->functionName;
 }
 
+// Records the stream of cuEventRecord, cuStreamWaitEvent, cuStreamSynchronize
+// and cuLaunchHostFunc, which order work across streams and the host.
+void SetStreamEventUponApiExit(CuptiTracerEvent& event,
+                               CuptiInterface* cupti_interface,
+                               uint32_t device_id, CUpti_CallbackId cbid,
+                               const CUpti_CallbackData* cbdata,
+                               uint64_t start_time, uint64_t end_time) {
+  SetGenericEventUponApiExit(event, device_id, cbid, cbdata, start_time,
+                             end_time);
+  CUstream stream = nullptr;
+  switch (cbid) {
+    case CUPTI_DRIVER_TRACE_CBID_cuEventRecord:
+      stream = static_cast<const cuEventRecord_params*>(cbdata->functionParams)
+                   ->hStream;
+      break;
+    case CUPTI_DRIVER_TRACE_CBID_cuStreamWaitEvent:
+      stream =
+          static_cast<const cuStreamWaitEvent_params*>(cbdata->functionParams)
+              ->hStream;
+      break;
+    case CUPTI_DRIVER_TRACE_CBID_cuStreamSynchronize:
+      stream =
+          static_cast<const cuStreamSynchronize_params*>(cbdata->functionParams)
+              ->hStream;
+      break;
+    case CUPTI_DRIVER_TRACE_CBID_cuLaunchHostFunc:
+      stream =
+          static_cast<const cuLaunchHostFunc_params*>(cbdata->functionParams)
+              ->hStream;
+      break;
+    default:
+      return;
+  }
+  uint32_t stream_id = 0;
+  if (cupti_interface->GetStreamIdEx(cbdata->context, stream,
+                                     /*perThreadStream=*/0,
+                                     &stream_id) == CUPTI_SUCCESS) {
+    event.stream_id = stream_id;
+  }
+}
+
 // CUDA 11.0 callbacks are handled by the switch below. Later callbacks are
 // categorized by the CUDA 12.0 and 12.3 version helpers.
 
@@ -1007,6 +1048,13 @@ void SetCallbackEventUponApiExit(
     case CUPTI_DRIVER_TRACE_CBID_cuGraphAddHostNode:        // 530
       SetCudaGraphNodeEventUponApiExit(event, cupti_interface, device_id, cbid,
                                        cbdata, start_tsc, end_tsc);
+      break;
+    case CUPTI_DRIVER_TRACE_CBID_cuEventRecord:        // 119
+    case CUPTI_DRIVER_TRACE_CBID_cuStreamSynchronize:  // 126
+    case CUPTI_DRIVER_TRACE_CBID_cuStreamWaitEvent:    // 295
+    case CUPTI_DRIVER_TRACE_CBID_cuLaunchHostFunc:     // 527
+      SetStreamEventUponApiExit(event, cupti_interface, device_id, cbid, cbdata,
+                                start_tsc, end_tsc);
       break;
     default:
       SetGenericEventUponApiExit(event, device_id, cbid, cbdata, start_tsc,
@@ -1536,6 +1584,52 @@ CuptiTracer::CreateDefaultCallbackIds() {
       CUPTI_DRIVER_TRACE_CBID_cuGraphAddChildGraphNode,  // 525
       CUPTI_DRIVER_TRACE_CBID_cuGraphAddEmptyNode,       // 526
       CUPTI_DRIVER_TRACE_CBID_cuGraphAddHostNode,        // 530
+      /* SetStreamEventUponApiExit() */
+      CUPTI_DRIVER_TRACE_CBID_cuEventRecord,        // 119
+      CUPTI_DRIVER_TRACE_CBID_cuStreamSynchronize,  // 126
+      CUPTI_DRIVER_TRACE_CBID_cuStreamWaitEvent,    // 295
+      CUPTI_DRIVER_TRACE_CBID_cuLaunchHostFunc,     // 527
+      /* Other driver APIs that StreamExecutor calls. Context switches, polling
+         and attribute queries are not traced: they run around every call or
+         in loops and would use up the callback event budget. */
+      CUPTI_DRIVER_TRACE_CBID_cuInit,                          // 1
+      CUPTI_DRIVER_TRACE_CBID_cuCtxSynchronize,                // 17
+      CUPTI_DRIVER_TRACE_CBID_cuModuleLoadData,                // 19
+      CUPTI_DRIVER_TRACE_CBID_cuModuleLoadDataEx,              // 20
+      CUPTI_DRIVER_TRACE_CBID_cuModuleUnload,                  // 22
+      CUPTI_DRIVER_TRACE_CBID_cuModuleGetFunction,             // 23
+      CUPTI_DRIVER_TRACE_CBID_cuEventCreate,                   // 118
+      CUPTI_DRIVER_TRACE_CBID_cuEventSynchronize,              // 121
+      CUPTI_DRIVER_TRACE_CBID_cuStreamCreate,                  // 124
+      CUPTI_DRIVER_TRACE_CBID_cuCtxSetLimit,                   // 136
+      CUPTI_DRIVER_TRACE_CBID_cuModuleGetGlobal_v2,            // 241
+      CUPTI_DRIVER_TRACE_CBID_cuCtxEnablePeerAccess,           // 313
+      CUPTI_DRIVER_TRACE_CBID_cuCtxDestroy_v2,                 // 322
+      CUPTI_DRIVER_TRACE_CBID_cuEventDestroy_v2,               // 325
+      CUPTI_DRIVER_TRACE_CBID_cuStreamDestroy_v2,              // 326
+      CUPTI_DRIVER_TRACE_CBID_cuLinkComplete,                  // 365
+      CUPTI_DRIVER_TRACE_CBID_cuLinkDestroy,                   // 366
+      CUPTI_DRIVER_TRACE_CBID_cuStreamCreateWithPriority,      // 367
+      CUPTI_DRIVER_TRACE_CBID_cuLinkCreate_v2,                 // 381
+      CUPTI_DRIVER_TRACE_CBID_cuLinkAddData_v2,                // 382
+      CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxRetain,        // 386
+      CUPTI_DRIVER_TRACE_CBID_cuFuncSetAttribute,              // 481
+      CUPTI_DRIVER_TRACE_CBID_cuStreamEndCapture,              // 497
+      CUPTI_DRIVER_TRACE_CBID_cuGraphExecDestroy,              // 516
+      CUPTI_DRIVER_TRACE_CBID_cuGraphDestroy,                  // 517
+      CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxRelease_v2,    // 544
+      CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxSetFlags_v2,   // 546
+      CUPTI_DRIVER_TRACE_CBID_cuMemAddressReserve,             // 547
+      CUPTI_DRIVER_TRACE_CBID_cuMemAddressFree,                // 548
+      CUPTI_DRIVER_TRACE_CBID_cuMemCreate,                     // 549
+      CUPTI_DRIVER_TRACE_CBID_cuMemRelease,                    // 550
+      CUPTI_DRIVER_TRACE_CBID_cuMemMap,                        // 551
+      CUPTI_DRIVER_TRACE_CBID_cuMemUnmap,                      // 552
+      CUPTI_DRIVER_TRACE_CBID_cuMemSetAccess,                  // 553
+      CUPTI_DRIVER_TRACE_CBID_cuMemExportToShareableHandle,    // 554
+      CUPTI_DRIVER_TRACE_CBID_cuMemImportFromShareableHandle,  // 555
+      CUPTI_DRIVER_TRACE_CBID_cuMemRetainAllocationHandle,     // 565
+      CUPTI_DRIVER_TRACE_CBID_cuGraphKernelNodeSetAttribute,   // 571
   };
 
   // Adding default Callback cbids according to the CUDA version, considering

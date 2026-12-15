@@ -68,12 +68,28 @@ TEST(CudaVersionVariantsTest, GetExtraCallbackIdCategories12030) {
         GetExtraCallbackIdCategories12030(cuda_version);
     if (CUDA_VERSION >= 12030 && cuda_version >= 12030) {
 #if CUDA_VERSION >= 12030
-      EXPECT_THAT(map,
-                  testing::UnorderedElementsAre(
-                      testing::Pair(CUPTI_DRIVER_TRACE_CBID_cuGraphAddNode,
-                                    CbidCategory::kGraphNode),
-                      testing::Pair(CUPTI_DRIVER_TRACE_CBID_cuGraphAddNode_v2,
-                                    CbidCategory::kGraphNode)))
+      EXPECT_THAT(
+          map,
+          testing::UnorderedElementsAre(
+              testing::Pair(CUPTI_DRIVER_TRACE_CBID_cuGraphAddNode,
+                            CbidCategory::kGraphNode),
+              testing::Pair(CUPTI_DRIVER_TRACE_CBID_cuGraphAddNode_v2,
+                            CbidCategory::kGraphNode),
+              testing::Pair(CUPTI_DRIVER_TRACE_CBID_cuMulticastCreate,
+                            CbidCategory::kGeneric),
+              testing::Pair(CUPTI_DRIVER_TRACE_CBID_cuMulticastAddDevice,
+                            CbidCategory::kGeneric),
+              testing::Pair(CUPTI_DRIVER_TRACE_CBID_cuMulticastBindMem,
+                            CbidCategory::kGeneric),
+              testing::Pair(CUPTI_DRIVER_TRACE_CBID_cuMulticastUnbind,
+                            CbidCategory::kGeneric),
+              testing::Pair(CUPTI_DRIVER_TRACE_CBID_cuGraphExecNodeSetParams,
+                            CbidCategory::kGeneric),
+              testing::Pair(CUPTI_DRIVER_TRACE_CBID_cuStreamBeginCaptureToGraph,
+                            CbidCategory::kGeneric),
+              testing::Pair(
+                  CUPTI_DRIVER_TRACE_CBID_cuGraphConditionalHandleCreate,
+                  CbidCategory::kGeneric)))
           << "CUDA_VERSION: " << CUDA_VERSION;
 #endif
     } else {

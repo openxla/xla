@@ -15,16 +15,17 @@ limitations under the License.
 
 #include "xla/backends/profiler/gpu/cupti_tracer.h"
 
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
-
 #include <chrono>  // NOLINT(build/c++11)
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <thread>  // NOLINT(build/c++11)
 #include <utility>
+#include <vector>
 
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
 #include "absl/base/log_severity.h"
 #include "absl/log/scoped_mock_log.h"
 #include "absl/status/status.h"
@@ -37,8 +38,6 @@ limitations under the License.
 #include "third_party/gpus/cuda/extras/CUPTI/include/cupti_result.h"
 #include "third_party/gpus/cuda/include/cuda.h"
 #include "third_party/gpus/cuda/include/driver_types.h"
-#include "tsl/profiler/lib/scoped_annotation.h"
-#include "tsl/profiler/protobuf/xplane.pb.h"
 #include "xla/backends/profiler/gpu/cuda_test.h"
 #include "xla/backends/profiler/gpu/cupti_buffer_events.h"
 #include "xla/backends/profiler/gpu/cupti_collector.h"
@@ -50,6 +49,8 @@ limitations under the License.
 #include "xla/tsl/profiler/utils/time_utils.h"
 #include "xla/tsl/profiler/utils/xplane_schema.h"
 #include "xla/tsl/profiler/utils/xplane_utils.h"
+#include "tsl/profiler/lib/scoped_annotation.h"
+#include "tsl/profiler/protobuf/xplane.pb.h"
 
 namespace xla {
 namespace profiler {
@@ -63,9 +64,11 @@ using ::testing::_;
 using ::testing::DoAll;
 using ::testing::HasSubstr;
 using ::testing::Invoke;
+using ::testing::Pair;
 using ::testing::Return;
 using ::testing::SetArgPointee;
 using ::testing::StrictMock;
+using ::testing::UnorderedElementsAre;
 
 auto SetTimestampAndReturnSuccess(uint64_t timestamp) {
   return DoAll(SetArgPointee<1>(timestamp), Return(CUPTI_SUCCESS));
@@ -831,6 +834,112 @@ TEST_F(CuptiTracerTest, CuGraphLaunchRecordsLaunchStreamId) {
   ASSERT_EQ(gpu_plane->lines_size(), 1);
   EXPECT_EQ(gpu_plane->lines(0).id(), 99);
   EXPECT_EQ(gpu_plane->lines(0).events_size(), 2);
+}
+
+// Host events of stream APIs carry the id of the stream they were called on.
+TEST_F(CuptiTracerTest, StreamApis) {
+  auto* const subscriber =
+      reinterpret_cast<CUpti_SubscriberHandle>(uintptr_t{1});
+  CuptiTracerOptions options;
+  options.activities_selected = {CUPTI_ACTIVITY_KIND_KERNEL};
+  options.cbids_selected = {CUPTI_DRIVER_TRACE_CBID_cuStreamWaitEvent,
+                            CUPTI_DRIVER_TRACE_CBID_cuLaunchHostFunc};
+
+  ::testing::InSequence in_sequence;
+  EXPECT_CALL(*mock_, SubscribeV2(_, _, _))
+      .WillOnce(DoAll(SetArgPointee<0>(subscriber), Return(CUPTI_SUCCESS)));
+  EXPECT_CALL(*mock_, GetTimestampV2(subscriber, _))
+      .WillOnce(SetTimestampAndReturnSuccess(1));
+  ExpectV2ResourceCallbacks(subscriber, /*enable=*/1);
+  for (CUpti_driver_api_trace_cbid cbid : options.cbids_selected) {
+    EXPECT_CALL(*mock_,
+                EnableCallback(1, subscriber, CUPTI_CB_DOMAIN_DRIVER_API, cbid))
+        .WillOnce(Return(CUPTI_SUCCESS));
+  }
+  EXPECT_CALL(*mock_, ActivityUseSystemThreadIdV2(subscriber))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, ActivityUsePerThreadBufferV2())
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, ActivityRegisterCallbacksV2(subscriber, _, _))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_,
+              ActivityEnableV2(subscriber, CUPTI_ACTIVITY_KIND_KERNEL, _))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EnableProfiling(options);
+
+  const uint64_t start_ns = cupti_collector_->GetProfileStartTimeNs();
+  auto* const context = reinterpret_cast<CUcontext>(uintptr_t{1});
+  auto* const stream = reinterpret_cast<CUstream>(uintptr_t{2});
+  auto* const cuda_event = reinterpret_cast<CUevent>(uintptr_t{3});
+  cuStreamWaitEvent_params wait_params{stream, cuda_event, /*Flags=*/0};
+  cuLaunchHostFunc_params host_func_params{stream, /*fn=*/nullptr,
+                                           /*userData=*/nullptr};
+
+  auto handle_api_exit = [&](CUpti_driver_api_trace_cbid cbid, const char* name,
+                             const void* params, uint32_t idx) {
+    uint64_t enter_ts = start_ns + 10 + idx * 20;
+    CUpti_CallbackData cbdata{};
+    cbdata.callbackSite = CUPTI_API_EXIT;
+    cbdata.context = context;
+    cbdata.functionName = name;
+    cbdata.functionParams = params;
+    cbdata.correlationData = &enter_ts;
+    cbdata.correlationId = 10 + idx;
+
+    EXPECT_CALL(*mock_, GetDeviceId(context, _))
+        .WillOnce(DoAll(SetArgPointee<1>(0), Return(CUPTI_SUCCESS)));
+    EXPECT_CALL(*mock_, GetTimestampV2(subscriber, _))
+        .WillOnce(SetTimestampAndReturnSuccess(enter_ts + 10));
+    EXPECT_CALL(*mock_, GetStreamIdEx(context, stream, 0, _))
+        .WillOnce(DoAll(SetArgPointee<3>(42), Return(CUPTI_SUCCESS)));
+    EXPECT_OK(cupti_tracer_->HandleCallback(CUPTI_CB_DOMAIN_DRIVER_API, cbid,
+                                            &cbdata));
+  };
+  handle_api_exit(CUPTI_DRIVER_TRACE_CBID_cuStreamWaitEvent,
+                  "cuStreamWaitEvent", &wait_params, /*idx=*/0);
+  handle_api_exit(CUPTI_DRIVER_TRACE_CBID_cuLaunchHostFunc, "cuLaunchHostFunc",
+                  &host_func_params, /*idx=*/1);
+
+  EXPECT_CALL(*mock_, GetTimestampV2(subscriber, _))
+      .WillOnce(SetTimestampAndReturnSuccess(start_ns + 50));
+  EXPECT_CALL(*mock_, GetTimestampV2(subscriber, _))
+      .WillOnce(SetTimestampAndReturnSuccess(start_ns + 60));
+  ExpectV2ResourceCallbacks(subscriber, /*enable=*/0);
+  for (CUpti_driver_api_trace_cbid cbid : options.cbids_selected) {
+    EXPECT_CALL(*mock_,
+                EnableCallback(0, subscriber, CUPTI_CB_DOMAIN_DRIVER_API, cbid))
+        .WillOnce(Return(CUPTI_SUCCESS));
+  }
+  EXPECT_CALL(*mock_,
+              ActivityDisableV2(subscriber, CUPTI_ACTIVITY_KIND_KERNEL, _))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, ActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, Unsubscribe(subscriber)).WillOnce(Return(CUPTI_SUCCESS));
+  DisableProfiling();
+
+  tensorflow::profiler::XSpace space;
+  cupti_collector_->Export(&space, /*end_gpu_ns=*/start_ns + 60);
+  const tensorflow::profiler::XPlane* host_plane =
+      tsl::profiler::FindPlaneWithName(space,
+                                       tsl::profiler::kCuptiDriverApiPlaneName);
+  ASSERT_NE(host_plane, nullptr);
+  std::vector<std::pair<std::string, int64_t>> event_streams;
+  for (const tensorflow::profiler::XLine& line : host_plane->lines()) {
+    for (const tensorflow::profiler::XEvent& event : line.events()) {
+      for (const tensorflow::profiler::XStat& stat : event.stats()) {
+        if (host_plane->stat_metadata().at(stat.metadata_id()).name() ==
+            tsl::profiler::GetStatTypeStr(tsl::profiler::StatType::kStream)) {
+          event_streams.emplace_back(
+              host_plane->event_metadata().at(event.metadata_id()).name(),
+              stat.int64_value());
+        }
+      }
+    }
+  }
+  EXPECT_THAT(event_streams,
+              UnorderedElementsAre(Pair("cuStreamWaitEvent", 42),
+                                   Pair("cuLaunchHostFunc", 42)));
 }
 
 TEST_F(CuptiTracerTest,

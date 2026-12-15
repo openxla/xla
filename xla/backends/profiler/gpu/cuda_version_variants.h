@@ -37,6 +37,8 @@ enum CbidCategory {
   kKernel,
   kGraph,
   kGraphNode,
+  // Recorded with the API name and timing only.
+  kGeneric,
 };
 
 using CbidCategoryMap =
