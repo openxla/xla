@@ -63,11 +63,13 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/cudnn_custom_call_compiler.h"
 #include "xla/backends/gpu/hlo/transforms/cudnn_fused_conv_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/cudnn_fusion_compiler.h"
+#include "xla/backends/gpu/hlo/transforms/cudnn_graph_recompiler.h"
 #include "xla/backends/gpu/hlo/transforms/cudnn_norm_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/cudnn_pad_for_convolutions.h"
 #include "xla/backends/gpu/hlo/transforms/cudnn_simplify_padding.h"
 #include "xla/backends/gpu/hlo/transforms/ragged_dot_cudnn_support.h"
 #include "xla/backends/gpu/hlo/transforms/triangular_solve_rewriter.h"
+#include "xla/backends/gpu/runtime/gpu_executable.h"
 #include "xla/backends/gpu/target_lowering/nvptx_backend.h"
 #include "xla/backends/gpu/target_lowering/ptx_compile_options_from_debug_options.h"
 #include "xla/backends/gpu/target_lowering/target_constants.h"
@@ -342,7 +344,8 @@ absl::Status NVPTXCompiler::AddConfigAssignerPass(
 
 absl::Status NVPTXCompiler::RunCudnnCompilerPasses(
     HloModule* module, se::StreamExecutor* stream_exec,
-    const GpuTargetConfig& gpu_target_config, BinaryMap* dnn_compiled_graphs) {
+    const GpuTargetConfig& gpu_target_config,
+    DnnCompiledGraphs* dnn_compiled_graphs) {
   const DebugOptions& debug_options = module->config().debug_options();
   if (debug_options.xla_gpu_experimental_disable_binary_libraries()) {
     return absl::OkStatus();
@@ -365,6 +368,11 @@ absl::Status NVPTXCompiler::RunCudnnCompilerPasses(
   CuDnnCustomCallCompiler call_compiler(stream_exec, gpu_device_info,
                                         *dnn_compiled_graphs);
   return call_compiler.Run(module, execution_threads).status();
+}
+
+GpuAotCompilationResult::CudnnGraphRecompilerFn
+NVPTXCompiler::GetCudnnGraphRecompiler() const {
+  return RecompileCudnnGraphsIfNeeded;
 }
 
 namespace {

@@ -37,6 +37,8 @@ limitations under the License.
 #include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/codegen/gpu_kernel_spec.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
+#include "xla/backends/gpu/runtime/gpu_aot_compilation_result.h"
+#include "xla/backends/gpu/runtime/gpu_executable.h"
 #include "xla/backends/gpu/thunk_emitter/thunk_emitter.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -195,8 +197,13 @@ class GpuCompiler : public LLVMCompiler {
   virtual absl::Status RunCudnnCompilerPasses(
       HloModule* module, se::StreamExecutor* stream_exec,
       const Compiler::GpuTargetConfig& gpu_target_config,
-      BinaryMap* dnn_compiled_graphs) {
+      DnnCompiledGraphs* dnn_compiled_graphs) {
     return absl::OkStatus();
+  }
+
+  virtual GpuAotCompilationResult::CudnnGraphRecompilerFn
+  GetCudnnGraphRecompiler() const {
+    return nullptr;
   }
 
  private:
