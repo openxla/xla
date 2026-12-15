@@ -15,13 +15,14 @@ limitations under the License.
 
 #include "xla/backends/gpu/collectives/rccl_symmetric_memory.h"
 
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
+
 #include <cstddef>
 #include <memory>
 #include <string>
 #include <utility>
 
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
 #include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
@@ -33,6 +34,7 @@ limitations under the License.
 #include "xla/backends/gpu/collectives/rccl_communicator.h"
 #include "xla/backends/gpu/collectives/rccl_types.h"
 #include "xla/core/collectives/rank_id.h"
+#include "xla/core/collectives/registered_memory.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/tsl/concurrency/executor.h"
 
@@ -355,6 +357,32 @@ TEST_F(RcclSymmetricMemoryTest, DestroyAfterCommunicatorAbort) {
   EXPECT_THAT(symm_mem->peer_addr(RankId(0)),
               StatusIs(absl::StatusCode::kFailedPrecondition));
   symm_mem.reset();
+}
+
+// Same, for a plain (non-symmetric) registration: ~RcclRegisteredMemory must
+// not deregister through the ncclComm_t freed by Abort().
+TEST_F(RcclSymmetricMemoryTest, DeregisterAfterCommunicatorAbort) {
+  ncclComm_t raw_comm = ReleaseComm();
+  auto cancel = std::make_shared<CancellationToken>();
+  ASSERT_OK_AND_ASSIGN(auto comm,
+                       RcclCommunicator::Create([raw_comm] { return raw_comm; },
+                                                cancel, /*is_async=*/false));
+
+  se::DeviceAddressBase addr(buf_ptr_, buf_size_);
+  auto result = comm->CreateRegisteredMemory(addr);
+  if (!result.ok()) {
+    GTEST_SKIP() << "Buffer registration is unavailable for this communicator: "
+                 << result.status();
+  }
+  std::unique_ptr<RegisteredMemory> reg = *std::move(result);
+
+  ASSERT_OK(comm->Abort());
+  // Under ASan a regression back to a raw comm pointer shows up here.
+  reg.reset();
+
+  // A new registration must be refused rather than run on the freed comm.
+  EXPECT_THAT(comm->CreateRegisteredMemory(addr),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
 }
 
 }  // namespace

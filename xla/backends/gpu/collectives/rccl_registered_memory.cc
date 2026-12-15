@@ -21,6 +21,7 @@ limitations under the License.
 
 #include "absl/log/log.h"
 #include "absl/memory/memory.h"
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
 #include "absl/synchronization/mutex.h"
@@ -43,6 +44,10 @@ RcclRegisteredMemory::Create(std::shared_ptr<RcclCommState> comm_state,
   void* handle = nullptr;
   {
     absl::MutexLock lock(comm_state->mutex);
+    if (comm_state->comm == nullptr) {
+      return absl::FailedPreconditionError(
+          "RCCL communicator has been aborted or destroyed.");
+    }
     VLOG(3) << absl::StrFormat(
         "Create RCCL registered memory on comm=%p from: ptr=%p; size=%ld",
         comm_state->comm, addr.opaque(), addr.size());

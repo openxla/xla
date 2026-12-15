@@ -700,7 +700,15 @@ RcclCommunicator::CreateSymmetricMemory(se::DeviceAddressBase addr,
 
 absl::StatusOr<std::unique_ptr<RegisteredMemory>>
 RcclCommunicator::CreateRegisteredMemory(se::DeviceAddressBase addr) {
-  return RcclRegisteredMemory::Create(comm_, addr);
+  // ncclCommRegister must run on the communicator's owning thread, like the
+  // symmetric window registration above.
+  return ExecuteAwait<std::unique_ptr<RegisteredMemory>>(
+      [this, addr]() -> absl::StatusOr<std::unique_ptr<RegisteredMemory>> {
+        if (cancel_->IsCancelled()) {
+          return FailedPrecondition("RcclCommunicator aborted");
+        }
+        return RcclRegisteredMemory::Create(comm_, addr);
+      });
 }
 
 std::string RcclCommunicator::ToString() const {
