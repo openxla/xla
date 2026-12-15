@@ -96,6 +96,16 @@ absl::Status UpdateCuptiTracerOptionsFromProfilerOptions(
                        }
                      }));
 
+  ABSL_RETURN_IF_ERROR(SetValue<bool>(
+      profile_options, "gpu_trace_cuda_graph_node_updates", input_keys,
+      [&](bool value) {
+        if (value) {
+          auto cbids = CuptiTracer::CreateCudaGraphNodeUpdateCallbackIds();
+          tracer_options.cbids_selected.insert(
+              tracer_options.cbids_selected.end(), cbids.begin(), cbids.end());
+        }
+      }));
+
   ABSL_RETURN_IF_ERROR(SetValue<std::string>(
       profile_options, "gpu_pm_sample_counters", input_keys,
       [&](const std::string& value) {

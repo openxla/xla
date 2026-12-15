@@ -84,7 +84,7 @@ TEST(CudaVersionVariantsTest, GetExtraCallbackIdCategories12030) {
               testing::Pair(CUPTI_DRIVER_TRACE_CBID_cuMulticastUnbind,
                             CbidCategory::kGeneric),
               testing::Pair(CUPTI_DRIVER_TRACE_CBID_cuGraphExecNodeSetParams,
-                            CbidCategory::kGeneric),
+                            CbidCategory::kGraphNodeUpdate),
               testing::Pair(CUPTI_DRIVER_TRACE_CBID_cuStreamBeginCaptureToGraph,
                             CbidCategory::kGeneric),
               testing::Pair(

@@ -56,6 +56,7 @@ constexpr absl::string_view kUnimplementedOnRocm[] = {
     "gpu_enable_nvtx_tracking",
     "gpu_aggregated_tracing",
     "gpu_enable_cupti_activity_graph_trace",
+    "gpu_trace_cuda_graph_node_updates",
     "gpu_pm_sample_counters",
     "gpu_pm_sample_interval_us",
     "gpu_pm_sample_buffer_size_per_gpu_mb",

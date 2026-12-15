@@ -40,7 +40,7 @@ const CbidCategoryMap& GetExtraCallbackIdCategories12030(int cuda_version) {
       {CUPTI_DRIVER_TRACE_CBID_cuMulticastUnbind /* 710 */,
        CbidCategory::kGeneric},
       {CUPTI_DRIVER_TRACE_CBID_cuGraphExecNodeSetParams /* 714 */,
-       CbidCategory::kGeneric},
+       CbidCategory::kGraphNodeUpdate},
       {CUPTI_DRIVER_TRACE_CBID_cuStreamBeginCaptureToGraph /* 720 */,
        CbidCategory::kGeneric},
       {CUPTI_DRIVER_TRACE_CBID_cuGraphConditionalHandleCreate /* 722 */,

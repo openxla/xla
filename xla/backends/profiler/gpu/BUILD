@@ -329,6 +329,28 @@ xla_test(
     ],
 )
 
+xla_cc_test(
+    name = "cupti_tracer_options_utils_test",
+    srcs = ["cupti_tracer_options_utils_test.cc"],
+    tags = [
+        "cuda-only",
+        "gpu",
+        "no_mac",
+        "nomsan",  # Disable  msan for cuda related tests.
+        "requires-gpu-sm90",
+    ],
+    deps = [
+        ":cupti_collector",
+        ":cupti_tracer",
+        ":cupti_tracer_options_utils",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
+        "@local_config_cuda//cuda:cuda_runtime",
+        "@local_config_cuda//cuda:cupti_headers",
+        "@tsl//tsl/profiler/protobuf:profiler_options_proto_cc",
+    ],
+)
+
 cc_library(
     name = "cupti_tracer_options_utils",
     srcs = ["cupti_tracer_options_utils.cc"],

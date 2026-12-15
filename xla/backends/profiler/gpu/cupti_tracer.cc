@@ -1591,7 +1591,9 @@ CuptiTracer::CreateDefaultCallbackIds() {
       CUPTI_DRIVER_TRACE_CBID_cuLaunchHostFunc,     // 527
       /* Other driver APIs that StreamExecutor calls. Context switches, polling
          and attribute queries are not traced: they run around every call or
-         in loops and would use up the callback event budget. */
+         in loops and would use up the callback event budget. CUDA graph node
+         updates are only traced on request, see
+         CreateCudaGraphNodeUpdateCallbackIds(). */
       CUPTI_DRIVER_TRACE_CBID_cuInit,                          // 1
       CUPTI_DRIVER_TRACE_CBID_cuCtxSynchronize,                // 17
       CUPTI_DRIVER_TRACE_CBID_cuModuleLoadData,                // 19
@@ -1613,7 +1615,6 @@ CuptiTracer::CreateDefaultCallbackIds() {
       CUPTI_DRIVER_TRACE_CBID_cuLinkCreate_v2,                 // 381
       CUPTI_DRIVER_TRACE_CBID_cuLinkAddData_v2,                // 382
       CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxRetain,        // 386
-      CUPTI_DRIVER_TRACE_CBID_cuFuncSetAttribute,              // 481
       CUPTI_DRIVER_TRACE_CBID_cuStreamEndCapture,              // 497
       CUPTI_DRIVER_TRACE_CBID_cuGraphExecDestroy,              // 516
       CUPTI_DRIVER_TRACE_CBID_cuGraphDestroy,                  // 517
@@ -1629,7 +1630,6 @@ CuptiTracer::CreateDefaultCallbackIds() {
       CUPTI_DRIVER_TRACE_CBID_cuMemExportToShareableHandle,    // 554
       CUPTI_DRIVER_TRACE_CBID_cuMemImportFromShareableHandle,  // 555
       CUPTI_DRIVER_TRACE_CBID_cuMemRetainAllocationHandle,     // 565
-      CUPTI_DRIVER_TRACE_CBID_cuGraphKernelNodeSetAttribute,   // 571
   };
 
   // Adding default Callback cbids according to the CUDA version, considering
@@ -1638,12 +1638,30 @@ CuptiTracer::CreateDefaultCallbackIds() {
        {cuda_versions::GetExtraCallbackIdCategories12030(),
         cuda_versions::GetExtraCallbackIdCategories12000()}) {
     for (const auto& [cbid, category] : id_categories) {
-      if (category != cuda_versions::CbidCategory::kNone) {
+      if (category != cuda_versions::CbidCategory::kNone &&
+          category != cuda_versions::CbidCategory::kGraphNodeUpdate) {
         cbids.push_back(cbid);
       }
     }
   }
 
+  return cbids;
+}
+
+/*static*/ std::vector<CUpti_driver_api_trace_cbid_enum>
+CuptiTracer::CreateCudaGraphNodeUpdateCallbackIds() {
+  std::vector<CUpti_driver_api_trace_cbid_enum> cbids = {
+      CUPTI_DRIVER_TRACE_CBID_cuGraphKernelNodeSetAttribute,  // 571
+  };
+  for (const auto& id_categories :
+       {cuda_versions::GetExtraCallbackIdCategories12030(),
+        cuda_versions::GetExtraCallbackIdCategories12000()}) {
+    for (const auto& [cbid, category] : id_categories) {
+      if (category == cuda_versions::CbidCategory::kGraphNodeUpdate) {
+        cbids.push_back(cbid);
+      }
+    }
+  }
   return cbids;
 }
 

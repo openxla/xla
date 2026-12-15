@@ -39,6 +39,9 @@ enum CbidCategory {
   kGraphNode,
   // Recorded with the API name and timing only.
   kGeneric,
+  // Recorded like kGeneric, but only traced on request: these run for every
+  // updated command buffer node.
+  kGraphNodeUpdate,
 };
 
 using CbidCategoryMap =
