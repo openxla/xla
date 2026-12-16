@@ -899,8 +899,8 @@ void SetStreamEventUponApiExit(CuptiTracerEvent& event,
       return;
   }
   uint32_t stream_id = 0;
-  if (cupti_interface->GetStreamIdEx(cbdata->context, stream,
-                                     /*perThreadStream=*/0,
+  if (cupti_interface->GetStreamIdEx(/*context=*/nullptr, stream,
+                                     /*per_thread_stream=*/0,
                                      &stream_id) == CUPTI_SUCCESS) {
     event.stream_id = stream_id;
   }
@@ -1611,31 +1611,28 @@ CuptiTracer::CreateDefaultCallbackIds() {
          in loops and would use up the callback event budget. CUDA graph node
          updates are only traced on request, see
          CreateCudaGraphNodeUpdateCallbackIds(). */
-      CUPTI_DRIVER_TRACE_CBID_cuInit,                         // 1
-      CUPTI_DRIVER_TRACE_CBID_cuCtxSynchronize,               // 17
-      CUPTI_DRIVER_TRACE_CBID_cuModuleLoadData,               // 19
-      CUPTI_DRIVER_TRACE_CBID_cuModuleLoadDataEx,             // 20
-      CUPTI_DRIVER_TRACE_CBID_cuModuleUnload,                 // 22
-      CUPTI_DRIVER_TRACE_CBID_cuModuleGetFunction,            // 23
-      CUPTI_DRIVER_TRACE_CBID_cuEventCreate,                  // 118
-      CUPTI_DRIVER_TRACE_CBID_cuEventSynchronize,             // 121
-      CUPTI_DRIVER_TRACE_CBID_cuStreamCreate,                 // 124
-      CUPTI_DRIVER_TRACE_CBID_cuCtxSetLimit,                  // 136
-      CUPTI_DRIVER_TRACE_CBID_cuModuleGetGlobal_v2,           // 241
-      CUPTI_DRIVER_TRACE_CBID_cuCtxEnablePeerAccess,          // 313
-      CUPTI_DRIVER_TRACE_CBID_cuCtxDestroy_v2,                // 322
-      CUPTI_DRIVER_TRACE_CBID_cuEventDestroy_v2,              // 325
-      CUPTI_DRIVER_TRACE_CBID_cuStreamDestroy_v2,             // 326
-      CUPTI_DRIVER_TRACE_CBID_cuLinkComplete,                 // 365
-      CUPTI_DRIVER_TRACE_CBID_cuLinkDestroy,                  // 366
-      CUPTI_DRIVER_TRACE_CBID_cuStreamCreateWithPriority,     // 367
-      CUPTI_DRIVER_TRACE_CBID_cuLinkCreate_v2,                // 381
-      CUPTI_DRIVER_TRACE_CBID_cuLinkAddData_v2,               // 382
-      CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxRetain,       // 386
-      CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxRelease_v2,   // 544
-      CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxSetFlags_v2,  // 546
+      CUPTI_DRIVER_TRACE_CBID_cuCtxSynchronize,            // 17
+      CUPTI_DRIVER_TRACE_CBID_cuModuleLoadData,            // 19
+      CUPTI_DRIVER_TRACE_CBID_cuModuleLoadDataEx,          // 20
+      CUPTI_DRIVER_TRACE_CBID_cuModuleUnload,              // 22
+      CUPTI_DRIVER_TRACE_CBID_cuModuleGetFunction,         // 23
+      CUPTI_DRIVER_TRACE_CBID_cuEventCreate,               // 118
+      CUPTI_DRIVER_TRACE_CBID_cuEventSynchronize,          // 121
+      CUPTI_DRIVER_TRACE_CBID_cuStreamCreate,              // 124
+      CUPTI_DRIVER_TRACE_CBID_cuCtxSetLimit,               // 136
+      CUPTI_DRIVER_TRACE_CBID_cuModuleGetGlobal_v2,        // 241
+      CUPTI_DRIVER_TRACE_CBID_cuCtxEnablePeerAccess,       // 313
+      CUPTI_DRIVER_TRACE_CBID_cuEventDestroy_v2,           // 325
+      CUPTI_DRIVER_TRACE_CBID_cuStreamDestroy_v2,          // 326
+      CUPTI_DRIVER_TRACE_CBID_cuLinkComplete,              // 365
+      CUPTI_DRIVER_TRACE_CBID_cuLinkDestroy,               // 366
+      CUPTI_DRIVER_TRACE_CBID_cuStreamCreateWithPriority,  // 367
+      CUPTI_DRIVER_TRACE_CBID_cuLinkCreate_v2,             // 381
+      CUPTI_DRIVER_TRACE_CBID_cuLinkAddData_v2,            // 382
       /* Virtual memory management, see also CbidCategory::kVmm. These calls
-         are expensive, so they are traced to find them on hot paths. */
+         are expensive, so they are traced to find them on hot paths. Calls
+         on a thread without a current CUDA context are not recorded, e.g.
+         some fabric handle and multicast calls in CudaExecutor. */
       CUPTI_DRIVER_TRACE_CBID_cuMemAddressReserve,             // 547
       CUPTI_DRIVER_TRACE_CBID_cuMemAddressFree,                // 548
       CUPTI_DRIVER_TRACE_CBID_cuMemCreate,                     // 549
