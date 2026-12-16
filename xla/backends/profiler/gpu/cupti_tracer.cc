@@ -1631,8 +1631,7 @@ CuptiTracer::CreateDefaultCallbackIds() {
       CUPTI_DRIVER_TRACE_CBID_cuLinkAddData_v2,            // 382
       /* Virtual memory management, see also CbidCategory::kVmm. These calls
          are expensive, so they are traced to find them on hot paths. Calls
-         on a thread without a current CUDA context are not recorded, e.g.
-         some fabric handle and multicast calls in CudaExecutor. */
+         on a thread without a current CUDA context are not recorded. */
       CUPTI_DRIVER_TRACE_CBID_cuMemAddressReserve,             // 547
       CUPTI_DRIVER_TRACE_CBID_cuMemAddressFree,                // 548
       CUPTI_DRIVER_TRACE_CBID_cuMemCreate,                     // 549
