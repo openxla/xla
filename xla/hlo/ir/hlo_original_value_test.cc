@@ -486,6 +486,78 @@ ENTRY main {
   EXPECT_EQ(p0->original_value(), clone->original_value());
 }
 
+TEST_F(OriginalValueHloTest, CopyOriginalValueBitcastChecksLayout) {
+  const char* hlo_string = R"(
+HloModule test
+
+ENTRY main {
+  p0 = f32[2,3]{1,0} parameter(0), origin={{"p0"}}
+  relayout_bitcast = f32[2,3]{0,1} bitcast(p0)
+  tiled_bitcast = f32[2,3]{1,0:T(2,2)} bitcast(p0)
+  prefix_bitcast = f32[<=2,3]{1,0:M(16)} bitcast(p0)
+  memspace_bitcast = f32[2,3]{1,0:S(1)} bitcast(p0)
+  relayout_copy = f32[2,3]{0,1} copy(p0)
+  p1 = f32[2,3]{1,0} parameter(1)
+  rev_bitcast = f32[2,3]{0,1} bitcast(p1), origin={{"rev"}}
+  other_bitcast = f32[2,3]{0,1} bitcast(p1)
+  ROOT tuple = tuple(relayout_bitcast, tiled_bitcast, prefix_bitcast,
+                     memspace_bitcast, relayout_copy, rev_bitcast,
+                     other_bitcast)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  HloInstruction* p0 = FindInstruction(module.get(), "p0");
+  HloInstruction* relayout_bitcast =
+      FindInstruction(module.get(), "relayout_bitcast");
+  HloInstruction* tiled_bitcast =
+      FindInstruction(module.get(), "tiled_bitcast");
+  HloInstruction* prefix_bitcast =
+      FindInstruction(module.get(), "prefix_bitcast");
+  HloInstruction* memspace_bitcast =
+      FindInstruction(module.get(), "memspace_bitcast");
+  HloInstruction* relayout_copy =
+      FindInstruction(module.get(), "relayout_copy");
+  HloInstruction* p1 = FindInstruction(module.get(), "p1");
+  HloInstruction* rev_bitcast = FindInstruction(module.get(), "rev_bitcast");
+  HloInstruction* other_bitcast =
+      FindInstruction(module.get(), "other_bitcast");
+
+  // Layout-changing direct bitcasts do not preserve the logical tensor value.
+  CopyOriginalValue(p0, relayout_bitcast, /*clone=*/false,
+                    /*issue_warning=*/false);
+  EXPECT_EQ(relayout_bitcast->original_value(), nullptr);
+
+  CopyOriginalValue(p0, tiled_bitcast, /*clone=*/false,
+                    /*issue_warning=*/false);
+  EXPECT_EQ(tiled_bitcast->original_value(), nullptr);
+
+  CopyOriginalValue(p0, prefix_bitcast, /*clone=*/false,
+                    /*issue_warning=*/false);
+  EXPECT_EQ(prefix_bitcast->original_value(), nullptr);
+
+  // Reverse direction (from a layout-changing bitcast to its operand) is also
+  // blocked.
+  CopyOriginalValue(rev_bitcast, p1, /*clone=*/false, /*issue_warning=*/false);
+  EXPECT_EQ(p1->original_value(), nullptr);
+
+  // A bitcast differing only in memory space preserves the logical value.
+  CopyOriginalValue(p0, memspace_bitcast, /*clone=*/false,
+                    /*issue_warning=*/false);
+  EXPECT_EQ(memspace_bitcast->original_value(), p0->original_value());
+
+  // Non-bitcast layout-changing ops (like copy) still preserve the logical
+  // value and copy the original value.
+  CopyOriginalValue(p0, relayout_copy, /*clone=*/false,
+                    /*issue_warning=*/false);
+  EXPECT_EQ(relayout_copy->original_value(), p0->original_value());
+
+  // Copying between two distinct bitcasts (neither is the operand of the other)
+  // is unaffected.
+  CopyOriginalValue(rev_bitcast, other_bitcast, /*clone=*/false,
+                    /*issue_warning=*/false);
+  EXPECT_EQ(other_bitcast->original_value(), rev_bitcast->original_value());
+}
+
 TEST_F(OriginalValueHloTest, DeduplicateOriginalValues) {
   const char* hlo_string = R"(
 HloModule test
