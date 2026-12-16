@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/pjrt/gpu/se_gpu_pjrt_client.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -22,6 +23,7 @@ limitations under the License.
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -37,10 +39,12 @@ limitations under the License.
 #include "absl/base/thread_annotations.h"
 #include "absl/container/btree_map.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/memory/memory.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -2278,6 +2282,14 @@ absl::StatusOr<PjRtDevicesAndTopology> BuildDistributedDevices(
           is_addressable);
       absl::flat_hash_map<std::string, PjRtDeviceAttribute> attributes =
           device->description().Attributes();
+      const int raw_locality_domain_count =
+          gpu_target_config->device_description.locality_domain_count();
+      const int64_t usable_locality_domain_count =
+          (platform_name == CudaName() && raw_locality_domain_count > 1)
+              ? std::min(raw_locality_domain_count,
+                         static_cast<int>(se::gpu::kMaxLocalityDomains))
+              : 0;
+      attributes["locality_domain_count"] = usable_locality_domain_count;
       if (device_proto.numa_node() != tsl::port::kNUMANoAffinity) {
         attributes["numa_node"] =
             static_cast<int64_t>(device_proto.numa_node());
@@ -2388,6 +2400,8 @@ std::unique_ptr<PjRtClient> MakeStreamExecutorGpuClient(
   attrs.attributes["dump_on_deserialize"] = true;
   attrs.attributes["should_stage_host_to_device_transfers"] =
       raw_client->should_stage_host_to_device_transfers();
+  StreamExecutorGpuRawClient* gpu_raw_client = raw_client.get();
+  xla::StreamExecutorGpuTopologyDescription* se_topology = topology.get();
   auto result = std::make_unique<CommonPjRtClient>(
       tsl::Fingerprint64(platform_name), platform_name, platform_version,
       process_index, std::move(topology), std::move(raw_client),
@@ -2398,6 +2412,54 @@ std::unique_ptr<PjRtClient> MakeStreamExecutorGpuClient(
   const int basePinnedId = devices.size();
   const int baseUnpinnedId = 2 * devices.size();
   const int baseSwapId = 3 * devices.size();
+  const int baseLocalityDomainId = 4 * devices.size();
+  auto* allocator_adapter =
+      dynamic_cast<se::MultiDeviceAdapter*>(gpu_raw_client->allocator());
+  const int max_locality_domains =
+      se_topology != nullptr ? se_topology->usable_locality_domain_count()
+                             : static_cast<int>(se::gpu::kMaxLocalityDomains);
+  bool has_addressable_device = false;
+  std::optional<absl::flat_hash_set<int>> common_locality_domains;
+  for (const auto& device : devices) {
+    if (!device->IsAddressable()) {
+      continue;
+    }
+    has_addressable_device = true;
+    absl::flat_hash_set<int> device_locality_domains;
+    LocalDeviceState* local_device_state =
+        gpu_raw_client->device_state(device->local_device_id());
+    if (platform_name == CudaName() && allocator_adapter != nullptr &&
+        local_device_state != nullptr) {
+      se::StreamExecutor* executor = local_device_state->executor();
+      const int domain_count =
+          std::min(executor->GetDeviceDescription().locality_domain_count(),
+                   max_locality_domains);
+      if (domain_count > 1) {
+        for (int domain = 0; domain < domain_count; ++domain) {
+          absl::StatusOr<int64_t> encoded_memory_space =
+              se::gpu::EncodeLocalityDomainMemorySpace(domain);
+          CHECK_OK(encoded_memory_space);
+          if (allocator_adapter->HasAllocator(
+                  local_device_state->local_device_id().value(),
+                  *encoded_memory_space)) {
+            device_locality_domains.insert(domain);
+          }
+        }
+      }
+    }
+    if (!common_locality_domains.has_value()) {
+      common_locality_domains = std::move(device_locality_domains);
+    } else {
+      absl::erase_if(*common_locality_domains, [&](int domain) {
+        return !device_locality_domains.contains(domain);
+      });
+    }
+  }
+  const absl::flat_hash_set<int> attached_locality_domains =
+      common_locality_domains.value_or(absl::flat_hash_set<int>{});
+  if (has_addressable_device && se_topology != nullptr) {
+    se_topology->SetAttachedLocalityDomains(attached_locality_domains);
+  }
   for (auto& device : devices) {
     device->SetClient(result.get());
     if (device->IsAddressable()) {
@@ -2420,6 +2482,42 @@ std::unique_ptr<PjRtClient> MakeStreamExecutorGpuClient(
           std::make_unique<SwapMemorySpace>(baseSwapId + id, device.get());
       device->AttachMemorySpace(swap.get());
       memory_spaces.push_back(std::move(swap));
+
+      // Locality-domain memory spaces are exposed only for domains that have a
+      // dedicated pool on every addressable device, matching the topology.
+      if (!attached_locality_domains.empty()) {
+        CHECK_GE(id, 0);
+        for (int domain = 0; domain < max_locality_domains; ++domain) {
+          if (!attached_locality_domains.contains(domain)) {
+            continue;
+          }
+          const int64_t memory_space_id64 =
+              baseLocalityDomainId +
+              static_cast<int64_t>(domain) *
+                  static_cast<int64_t>(devices.size()) +
+              id;
+          CHECK_LE(memory_space_id64, std::numeric_limits<int>::max());
+          const int memory_space_id = static_cast<int>(memory_space_id64);
+          absl::StatusOr<
+              std::unique_ptr<StreamExecutorGpuLocalityDomainMemorySpace>>
+              domain_memory =
+                  StreamExecutorGpuLocalityDomainMemorySpace::Create(
+                      memory_space_id, device.get(), domain);
+          CHECK_OK(domain_memory);
+          for (const std::unique_ptr<PjRtMemorySpace>& existing :
+               memory_spaces) {
+            CHECK_NE(existing->id(), memory_space_id)
+                << "Duplicate PjRT memory-space object id";
+          }
+          for (PjRtMemorySpace* existing : device->memory_spaces()) {
+            CHECK_NE(existing->kind_id(), (*domain_memory)->kind_id())
+                << "PjRT memory-space kind-id collision between "
+                << existing->kind() << " and " << (*domain_memory)->kind();
+          }
+          device->AttachMemorySpace(domain_memory->get());
+          memory_spaces.push_back(std::move(*domain_memory));
+        }
+      }
     }
     devices_copy.push_back(std::move(device));
   }
@@ -2452,6 +2550,25 @@ static gpu::ExecutionTimeoutHandler AbortCollectivesOnTimeout(
   };
   return {scope, abort_timeout, std::move(abort)};
 }
+
+absl::StatusOr<std::unique_ptr<StreamExecutorGpuLocalityDomainMemorySpace>>
+StreamExecutorGpuLocalityDomainMemorySpace::Create(int id, PjRtDevice* device,
+                                                   int locality_domain_id) {
+  ABSL_ASSIGN_OR_RETURN(absl::string_view kind,
+                        se::gpu::LocalityDomainMemoryKind(locality_domain_id));
+  ABSL_ASSIGN_OR_RETURN(
+      int kind_id, se::gpu::LocalityDomainMemoryKindId(locality_domain_id));
+  return absl::WrapUnique(new StreamExecutorGpuLocalityDomainMemorySpace(
+      id, device, locality_domain_id, kind, kind_id));
+}
+
+StreamExecutorGpuLocalityDomainMemorySpace::
+    StreamExecutorGpuLocalityDomainMemorySpace(int id, PjRtDevice* device,
+                                               int locality_domain_id,
+                                               absl::string_view kind,
+                                               int kind_id)
+    : PjRtStreamExecutorMemorySpace(id, device, kind, kind_id),
+      locality_domain_id_(locality_domain_id) {}
 
 absl::StatusOr<std::unique_ptr<PjRtClient>> GetStreamExecutorGpuClient(
     const GpuClientOptions& options) {

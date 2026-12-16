@@ -418,6 +418,17 @@ TEST(StreamExecutorGpuClientTest, MemorySpacesUniqueIds) {
   }
 }
 
+TEST(StreamExecutorGpuClientTest, LocalityDomainMemorySpacesUnsupported) {
+  ASSERT_OK_AND_ASSIGN(auto client,
+                       GetStreamExecutorGpuClient(GetTestGpuClientOptions()));
+  if (client->platform_id() == CudaId()) {
+    GTEST_SKIP() << "Locality-domain memory spaces are supported on CUDA.";
+  }
+  for (PjRtDevice* device : client->addressable_devices()) {
+    EXPECT_FALSE(device->memory_space_by_kind("locality_domain:0").ok());
+  }
+}
+
 #if GOOGLE_CUDA
 PjRtStreamExecutorRawClient* GetSeRawClient(PjRtClient* client) {
   return absl::down_cast<CommonPjRtClient*>(client)
@@ -428,6 +439,145 @@ PjRtStreamExecutorRawClient* GetSeRawClient(PjRtClient* client) {
 bool IsUnavailableLocalityIntegrationStatus(const absl::Status& status) {
   return absl::IsFailedPrecondition(status) || absl::IsUnimplemented(status) ||
          absl::IsNotFound(status);
+}
+
+TEST(StreamExecutorGpuClientTest, LocalityDomainMemorySpaceRoundTrip) {
+  absl::StatusOr<std::unique_ptr<PjRtClient>> client =
+      GetStreamExecutorGpuClient(GetTestLocalityDomainGpuClientOptions());
+  if (!client.ok()) {
+    if (absl::IsUnimplemented(client.status()) ||
+        absl::IsFailedPrecondition(client.status())) {
+      GTEST_SKIP() << "Locality-domain pools are unavailable: "
+                   << client.status();
+    }
+    ASSERT_OK(client.status());
+  }
+  ASSERT_FALSE((*client)->addressable_devices().empty());
+  PjRtDevice* device = (*client)->addressable_devices()[0];
+
+  const auto count_it = device->Attributes().find("locality_domain_count");
+  ASSERT_NE(count_it, device->Attributes().end());
+  const int64_t* count = std::get_if<int64_t>(&count_it->second);
+  ASSERT_NE(count, nullptr);
+  const int64_t locality_domain_count = *count;
+  absl::StatusOr<PjRtMemorySpace*> domain0 =
+      device->memory_space_by_kind("locality_domain:0");
+  if (!domain0.ok()) {
+    GTEST_SKIP() << "Device and allocator do not expose usable multiple "
+                    "locality domains: "
+                 << domain0.status();
+  }
+  EXPECT_GT(locality_domain_count, 1);
+  ASSERT_OK_AND_ASSIGN(int expected_kind_id,
+                       se::gpu::LocalityDomainMemoryKindId(0));
+  EXPECT_EQ((*domain0)->kind_id(), expected_kind_id);
+  EXPECT_THAT((*domain0)->devices(), ElementsAre(device));
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * domain1,
+                       device->memory_space_by_kind("locality_domain:1"));
+  ASSERT_OK_AND_ASSIGN(int domain1_kind_id,
+                       se::gpu::LocalityDomainMemoryKindId(1));
+  EXPECT_EQ(domain1->kind_id(), domain1_kind_id);
+  EXPECT_THAT(domain1->devices(), ElementsAre(device));
+  absl::flat_hash_set<int> seen_memory_space_ids;
+  for (PjRtDevice* client_device : (*client)->devices()) {
+    for (PjRtMemorySpace* memory_space : client_device->memory_spaces()) {
+      EXPECT_TRUE(seen_memory_space_ids.insert(memory_space->id()).second)
+          << "Duplicate memory space id " << memory_space->id();
+    }
+  }
+
+  Shape shape = ShapeUtil::MakeShape(S32, {4});
+  ASSERT_OK_AND_ASSIGN(const PjRtTopologyDescription* topology,
+                       (*client)->GetTopologyDescription());
+  ASSERT_OK_AND_ASSIGN(
+      Shape canonical,
+      topology->MakeCanonicalShapeForMemorySpace((*domain0)->kind_id(), shape,
+                                                 /*layout=*/nullptr));
+  ASSERT_OK_AND_ASSIGN(int64_t expected_color,
+                       se::gpu::EncodeLocalityDomainMemorySpace(0));
+  EXPECT_EQ(canonical.layout().memory_space(), expected_color);
+
+  Literal literal = LiteralUtil::CreateR1<int32_t>({1, 2, 3, 4});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> buffer,
+                       (*client)->BufferFromHostLiteral(literal, *domain0));
+  EXPECT_EQ(buffer->memory_space(), *domain0);
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> received,
+                       buffer->ToLiteral().Await());
+  EXPECT_TRUE(LiteralTestUtil::Equal(literal, *received));
+
+  ASSERT_OK_AND_ASSIGN(
+      auto transfer_manager,
+      (*client)->CreateBuffersForAsyncHostToDevice({shape}, *domain0));
+  std::unique_ptr<PjRtBuffer> async_buffer =
+      transfer_manager->RetrieveBuffer(0);
+  ASSERT_OK(transfer_manager->TransferLiteralToBuffer(0, literal, []() {}));
+  EXPECT_EQ(async_buffer->memory_space(), *domain0);
+  ASSERT_OK_AND_ASSIGN(received, async_buffer->ToLiteral().Await());
+  EXPECT_TRUE(LiteralTestUtil::Equal(literal, *received));
+
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * default_memory,
+                       device->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> default_buffer,
+                       buffer->CopyToMemorySpace(default_memory));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> copied,
+                       default_buffer->CopyToMemorySpace(*domain0));
+  EXPECT_EQ(copied->memory_space(), *domain0);
+  ASSERT_OK_AND_ASSIGN(received, copied->ToLiteral().Await());
+  EXPECT_TRUE(LiteralTestUtil::Equal(literal, *received));
+}
+
+TEST(StreamExecutorGpuClientTest,
+     LocalityDomainMemorySpacesAbsentWhenSizeZero) {
+  GpuClientOptions options = GetTestGpuClientOptions();
+  options.allocator_config.kind = GpuAllocatorConfig::Kind::kBFC;
+  options.allocator_config.locality_domain_memory_size = 0;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(options));
+  ASSERT_OK_AND_ASSIGN(int domain0_kind_id,
+                       se::gpu::LocalityDomainMemoryKindId(0));
+  ASSERT_OK_AND_ASSIGN(int64_t domain0_color,
+                       se::gpu::EncodeLocalityDomainMemorySpace(0));
+  Shape domain0_shape = ShapeUtil::MakeShapeWithDenseLayout(F32, {4}, {0});
+  domain0_shape.mutable_layout()->set_memory_space(domain0_color);
+  ASSERT_OK_AND_ASSIGN(const PjRtTopologyDescription* topology,
+                       client->GetTopologyDescription());
+  EXPECT_THAT(topology->GetMemorySpaceKindIds(),
+              ::testing::Not(::testing::Contains(domain0_kind_id)));
+  EXPECT_FALSE(topology
+                   ->MakeCanonicalShapeForMemorySpace(
+                       domain0_kind_id, ShapeUtil::MakeShape(F32, {4}),
+                       /*layout=*/nullptr)
+                   .ok());
+  EXPECT_FALSE(topology->GetMemorySpaceKindForShape(domain0_shape).ok());
+  for (PjRtDevice* device : client->addressable_devices()) {
+    EXPECT_FALSE(device->memory_space_by_kind("locality_domain:0").ok());
+  }
+}
+
+TEST(StreamExecutorGpuClientTest,
+     LocalityDomainMemorySpacesAbsentUnderVmmAndPlatform) {
+  for (GpuAllocatorConfig::Kind kind :
+       {GpuAllocatorConfig::Kind::kVmm, GpuAllocatorConfig::Kind::kPlatform}) {
+    GpuClientOptions options = GetTestGpuClientOptions();
+    options.allocator_config.kind = kind;
+    absl::StatusOr<std::unique_ptr<PjRtClient>> client =
+        GetStreamExecutorGpuClient(options);
+    if (!client.ok() && kind == GpuAllocatorConfig::Kind::kVmm &&
+        (absl::IsUnimplemented(client.status()) ||
+         absl::IsFailedPrecondition(client.status()))) {
+      continue;
+    }
+    ASSERT_OK(client.status());
+    ASSERT_OK_AND_ASSIGN(int domain0_kind_id,
+                         se::gpu::LocalityDomainMemoryKindId(0));
+    ASSERT_OK_AND_ASSIGN(const PjRtTopologyDescription* topology,
+                         (*client)->GetTopologyDescription());
+    EXPECT_THAT(topology->GetMemorySpaceKindIds(),
+                ::testing::Not(::testing::Contains(domain0_kind_id)));
+    for (PjRtDevice* device : (*client)->addressable_devices()) {
+      EXPECT_FALSE(device->memory_space_by_kind("locality_domain:0").ok());
+    }
+  }
 }
 
 TEST(StreamExecutorGpuClientTest, LocalityDomainPoolsComeOutOfDefaultBudget) {
