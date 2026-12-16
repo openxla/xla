@@ -243,8 +243,9 @@ absl::StatusOr<HloInstruction*> ReplaceTupleWithImpl(
                   << "; inserting a bitcast.";
           HloInstruction* bitcast = computation->AddInstruction(
               HloInstruction::CreateBitcast(subshape, new_instruction));
-          // The bitcast holds the value of `new_instruction` if their shapes
-          // are compatible (e.g. differ only in layout).
+          // The bitcast holds the value of `new_instruction` only if it does
+          // not change the logical-to-physical layout (e.g. differs only in
+          // memory space or split configs), which CopyOriginalValue checks.
           CopyOriginalValue(new_instruction, bitcast, /*clone=*/false,
                             /*issue_warning=*/false);
           new_instruction = bitcast;
