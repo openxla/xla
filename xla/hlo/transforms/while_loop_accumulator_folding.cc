@@ -657,9 +657,12 @@ absl::StatusOr<bool> WhileLoopAccumulatorFolding::RunImpl(
         adds.push_back(instr);
       }
     }
-    // Folding removes only the add and the chain feeding it, so the remaining
-    // candidates stay valid.
+    // Folding also removes the operands that become unused, which can include
+    // a later candidate. Skip candidates that were already removed.
     for (HloInstruction* add : adds) {
+      if (comp->IsMarkedAsDead(add)) {
+        continue;
+      }
       for (int64_t i = 0; i < 2; ++i) {
         ABSL_ASSIGN_OR_RETURN(bool folded, TryFold(add, i));
         if (folded) {
