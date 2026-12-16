@@ -220,5 +220,31 @@ ENTRY f {
   EXPECT_TRUE(found_parameter_with_different_layout);
 }
 
+TEST_F(XlaCompileLibTest, MainForGpuWithPlatformlessTopology) {
+  const std::string module_file =
+      tsl::io::JoinPath(tsl::testing::TmpDir(), "module_topo.txt");
+  ASSERT_OK(tsl::WriteStringToFile(tsl::Env::Default(), module_file,
+                                   module_->ToString()));
+
+  const std::string output_file =
+      tsl::io::JoinPath(tsl::testing::TmpDir(), "gpu_topo_output");
+  const std::string result_file =
+      tsl::io::JoinPath(tsl::testing::TmpDir(), "gpu_topo_result.pb");
+
+  XlaCompileOptions options;
+  options.module_path = module_file;
+  options.output_file = output_file;
+  options.platform = "gpu";
+  options.result_output_file = result_file;
+  options.gpu_options.use_attached_device = true;
+  options.gpu_options.gpu_topology = "1x1x1";
+  EXPECT_OK(XlaCompileMain(options));
+
+  CompilationResult result;
+  ASSERT_OK(tsl::ReadBinaryProto(tsl::Env::Default(), result_file, &result));
+  EXPECT_TRUE(result.has_status());
+  EXPECT_EQ(result.status().code(), tensorflow::error::OK);
+}
+
 }  // namespace
 }  // namespace xla
