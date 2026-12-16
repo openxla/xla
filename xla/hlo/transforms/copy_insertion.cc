@@ -168,78 +168,17 @@ bool IsWhileLoopCopyDisabled(const HloInstruction* instruction,
   return false;
 }
 
-// Deep copy the given instructions 'from' and 'to' at the ShapeIndexes given in
-// 'indices_to_copy'. Add control edges from the respective kCopy instructions
-// in deep copy of 'from' to the respective kCopy instruction in the deep copy
-// of 'to'. These control edges are necessary to prevent live range interference
-// between the kCopy instructions in the deep copy of 'from' and the kCopy
-// instructions in the deep copy of 'to'.
-//
-// Requirements: 'from' and 'to' must have compatible shapes.
-//
-// For example, suppose 'from' and 'to' are two-element tuples where index 0 is
-// the only index to copy. Prior to deep-copying we have:
-//
-//
-//       'from'
-//          |
-//         ...
-//          |
-//        'to'
-//
-// DeepCopyAndAddControlEdges produces:
-//
-//       'from'
-//        /   \
-//      GTE   GTE
-//       |     |
-//     Copy    |
-//    /   \   /
-//   |    Tuple
-//   |      |
-//  ctrl   ...
-//  edge    |
-//   |      |
-//   |    'to'
-//   |    /   \
-//   |  GTE   GTE
-//    \  |     |
-//     Copy    |
-//        \   /
-//        Tuple
-//
-absl::StatusOr<std::pair<HloInstruction*, HloInstruction*>>
-DeepCopyAndAddControlEdges(HloInstruction* from, HloInstruction* to,
-                           const ShapeTree<bool>& indices_to_copy) {
-  DCHECK(ShapeUtil::Compatible(from->shape(), to->shape()));
-  // to/from_copy_tree hold the kCopy instruction produces by the deep
-  // copies. Elements which are not copied (indices_to_copy.element(index) ==
-  // false) have nullptr at that index.
-  ShapeTree<HloInstruction*> from_copy_tree(from->shape(),
-                                            /*init_value=*/nullptr);
-  ABSL_ASSIGN_OR_RETURN(HloInstruction * from_deep_copy,
-                        from->parent()->DeepCopyInstruction(
-                            from, &indices_to_copy, &from_copy_tree));
-
-  ShapeTree<HloInstruction*> to_copy_tree(to->shape(), /*init_value=*/nullptr);
-  ABSL_ASSIGN_OR_RETURN(
-      HloInstruction * to_deep_copy,
-      to->parent()->DeepCopyInstruction(to, &indices_to_copy, &to_copy_tree));
-
-  // Add control edges between the respective kCopy instructions.
-  for (const auto& pair : from_copy_tree) {
-    const ShapeIndex& index = pair.first;
-    HloInstruction* from_copy = pair.second;
-    HloInstruction* to_copy = to_copy_tree.element(index);
-    if (from_copy == nullptr) {
-      TF_RET_CHECK(to_copy == nullptr);
+// Returns whether any leaf under `root` in `tree` is true.
+bool AnyTrueUnder(const ShapeTree<bool>& tree, const ShapeIndex& root) {
+  for (const auto& [idx, val] : tree) {
+    if (!val || idx.size() < root.size()) {
       continue;
     }
-    TF_RET_CHECK(to_copy != nullptr);
-    ABSL_RETURN_IF_ERROR(from_copy->AddControlDependencyTo(to_copy));
+    if (std::equal(root.begin(), root.end(), idx.begin())) {
+      return true;
+    }
   }
-
-  return std::make_pair(from_deep_copy, to_deep_copy);
+  return false;
 }
 
 // Returns whether the instruction is an asynchronous operation that produces
@@ -645,11 +584,85 @@ bool HasWhileWithDisabledCopies(const HloModule& module) {
 }
 // LINT.ThenChange(:disabled_copies_buffer_reads)
 
+// Removes any control dependencies to or from the given instruction.
+absl::Status StripControlDependenciesFrom(HloInstruction* instruction) {
+  while (!instruction->control_successors().empty()) {
+    ABSL_RETURN_IF_ERROR(instruction->RemoveControlDependencyTo(
+        instruction->control_successors().front()));
+  }
+
+  while (!instruction->control_predecessors().empty()) {
+    ABSL_RETURN_IF_ERROR(
+        instruction->control_predecessors().front()->RemoveControlDependencyTo(
+            instruction));
+  }
+
+  return absl::OkStatus();
+}
+
+}  // namespace
+
+absl::StatusOr<HloInstruction*> CopyInsertion::DeepCopyForOperand(
+    HloInstruction* user, int64_t operand_number,
+    const ShapeTree<bool>* indices_to_copy,
+    ShapeTree<HloInstruction*>* copies_added) {
+  TF_RET_CHECK(user != nullptr && operand_number >= 0 &&
+               operand_number < user->operand_count());
+  HloInstruction* operand = user->mutable_operand(operand_number);
+  if (indices_to_copy != nullptr && !AnyTrueUnder(*indices_to_copy, {})) {
+    return operand;
+  }
+  ABSL_ASSIGN_OR_RETURN(HloInstruction * deep_copy,
+                        user->parent()->DeepCopyInstruction(
+                            operand, indices_to_copy, copies_added));
+  ABSL_RETURN_IF_ERROR(
+      operand->ReplaceUseWith(user, operand_number, deep_copy));
+  return deep_copy;
+}
+
+absl::StatusOr<HloInstruction*> CopyInsertion::DeepCopyForRoot(
+    HloComputation* computation, const ShapeTree<bool>* indices_to_copy,
+    ShapeTree<HloInstruction*>* copies_added) {
+  TF_RET_CHECK(computation != nullptr);
+  HloInstruction* root = computation->root_instruction();
+  if (indices_to_copy != nullptr && !AnyTrueUnder(*indices_to_copy, {})) {
+    return root;
+  }
+  ABSL_ASSIGN_OR_RETURN(
+      HloInstruction * deep_copy,
+      computation->DeepCopyInstruction(root, indices_to_copy, copies_added));
+  computation->set_root_instruction(deep_copy);
+  return deep_copy;
+}
+
+absl::StatusOr<HloInstruction*> CopyInsertion::DeepCopyForUsers(
+    HloInstruction* instruction, const ShapeTree<bool>* indices_to_copy,
+    bool update_root, ShapeTree<HloInstruction*>* copies_added) {
+  TF_RET_CHECK(instruction != nullptr);
+  HloComputation* comp = instruction->parent();
+  if (indices_to_copy != nullptr && !AnyTrueUnder(*indices_to_copy, {})) {
+    return instruction;
+  }
+  std::vector<HloInstruction*> users(instruction->users().begin(),
+                                     instruction->users().end());
+  ABSL_ASSIGN_OR_RETURN(
+      HloInstruction * deep_copy,
+      comp->DeepCopyInstruction(instruction, indices_to_copy, copies_added));
+  if (update_root) {
+    ABSL_RETURN_IF_ERROR(instruction->ReplaceUsesWith(users, deep_copy));
+  } else {
+    for (HloInstruction* user : users) {
+      ABSL_RETURN_IF_ERROR(instruction->ReplaceUseWith(user, deep_copy));
+    }
+  }
+  return deep_copy;
+}
+
 // `alias_analysis` is only consulted for a while annotated with
 // xla_disable_while_loop_copies and may be null otherwise.
-absl::Status AddCopiesForWhile(const HloDataflowAnalysis& dataflow,
-                               const HloAliasAnalysis* alias_analysis,
-                               HloInstruction* xla_while) {
+absl::Status CopyInsertion::AddCopiesForWhile(
+    const HloDataflowAnalysis& dataflow, const HloAliasAnalysis* alias_analysis,
+    HloInstruction* xla_while) {
   VLOG(2) << "Adding copies for kWhile instruction " << xla_while->name();
   TF_RET_CHECK(xla_while->opcode() == HloOpcode::kWhile);
 
@@ -698,11 +711,8 @@ absl::Status AddCopiesForWhile(const HloDataflowAnalysis& dataflow,
             }
           });
       if (need_copy) {
-        ABSL_ASSIGN_OR_RETURN(HloInstruction * while_init_copy,
-                              xla_while->parent()->DeepCopyInstruction(
-                                  while_init, &init_indices_to_copy));
         ABSL_RETURN_IF_ERROR(
-            while_init->ReplaceUseWith(xla_while, while_init_copy));
+            DeepCopyForOperand(xla_while, 0, &init_indices_to_copy).status());
       }
     }
   }
@@ -728,57 +738,56 @@ absl::Status AddCopiesForWhile(const HloDataflowAnalysis& dataflow,
   }
 
   // Deep copy init.
-  HloInstruction* while_init = xla_while->mutable_operand(0);
-  ABSL_ASSIGN_OR_RETURN(
-      HloInstruction * while_init_copy,
-      xla_while->parent()->DeepCopyInstruction(while_init, &indices_to_copy));
-  ABSL_RETURN_IF_ERROR(while_init->ReplaceUseWith(xla_while, while_init_copy));
+  ABSL_RETURN_IF_ERROR(
+      DeepCopyForOperand(xla_while, 0, &indices_to_copy).status());
 
   // Deep copy the parameter and the root. Extend a control edge from the copy
   // of the parameter value to the corresponding copy value of the root.
   HloComputation* body = xla_while->while_body();
   HloInstruction* param = body->parameter_instruction(0);
-  HloInstruction* root = body->root_instruction();
 
   // If param is the root then all indices should have been passed through the
   // while body and we should have returned early above.
-  TF_RET_CHECK(param != root);
+  TF_RET_CHECK(param != body->root_instruction());
 
-  // Copy users before making a deep copy of the parameter as the deep copy
-  // will create new users of the parameter (eg, the GTE instructions of the
-  // deep copy).
-  std::vector<HloInstruction*> param_users = param->users();
+  ShapeTree<HloInstruction*> from_copy_tree(param->shape(),
+                                            /*init_value=*/nullptr);
+  ABSL_RETURN_IF_ERROR(DeepCopyForUsers(param, &indices_to_copy,
+                                        /*update_root=*/false, &from_copy_tree)
+                           .status());
 
-  ABSL_ASSIGN_OR_RETURN(
-      auto pair, DeepCopyAndAddControlEdges(param, root, indices_to_copy));
+  ShapeTree<HloInstruction*> to_copy_tree(body->root_instruction()->shape(),
+                                          /*init_value=*/nullptr);
+  ABSL_RETURN_IF_ERROR(
+      DeepCopyForRoot(body, &indices_to_copy, &to_copy_tree).status());
 
-  HloInstruction* param_copy = pair.first;
-  HloInstruction* root_copy = pair.second;
-
-  ABSL_RETURN_IF_ERROR(param->ReplaceUsesWith(param_users, param_copy));
-
-  body->set_root_instruction(root_copy);
+  for (const auto& pair : from_copy_tree) {
+    const ShapeIndex& index = pair.first;
+    HloInstruction* from_copy = pair.second;
+    HloInstruction* to_copy = to_copy_tree.element(index);
+    if (from_copy == nullptr) {
+      TF_RET_CHECK(to_copy == nullptr);
+      continue;
+    }
+    TF_RET_CHECK(to_copy != nullptr);
+    ABSL_RETURN_IF_ERROR(from_copy->AddControlDependencyTo(to_copy));
+  }
   return absl::OkStatus();
 }
 
 // Add copies for the operands of in-place operations. RemoveUnnecessaryCopies
 // will remove the unnecessary copies.
-absl::Status AddCopiesForInPlaceOperation(HloInstruction* in_place_op,
-                                          int64_t operand_number) {
+absl::Status CopyInsertion::AddCopiesForInPlaceOperation(
+    HloInstruction* in_place_op, int64_t operand_number) {
   VLOG(2) << "Adding copies for in-place operation " << in_place_op->name();
-  HloInstruction* operand = in_place_op->mutable_operand(operand_number);
-  ABSL_ASSIGN_OR_RETURN(HloInstruction * deep_copy,
-                        in_place_op->parent()->DeepCopyInstruction(operand));
-  ABSL_RETURN_IF_ERROR(
-      operand->ReplaceUseWith(in_place_op, operand_number, deep_copy));
-  return absl::OkStatus();
+  return DeepCopyForOperand(in_place_op, operand_number).status();
 }
 
 // Conservatively adds copies before root instruction of entry computation and
 // each aliased parameter to resolve interference of aliased input and output
 // buffer. We later rely on RemoveUnnecessaryCopies to drop the unnecessary
 // ones.
-absl::Status AddCopiesForAliasedInputOutputs(
+absl::Status CopyInsertion::AddCopiesForAliasedInputOutputs(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
   HloComputation* entry = module->entry_computation();
@@ -815,19 +824,12 @@ absl::Status AddCopiesForAliasedInputOutputs(
     TF_RET_CHECK(!copied_parameters[param->parameter_number()]);
 
     has_alias = true;
-    // Store a snapshot of users before DeepCopyInstruction, as
-    // DeepCopyInstruction introduces new users of the instruction.
-    std::vector<HloInstruction*> users = param->users();
     ShapeTree<HloInstruction*> param_copy_tree(param->shape(),
                                                /*init_value=*/nullptr);
-    ABSL_ASSIGN_OR_RETURN(HloInstruction * copied,
-                          entry->DeepCopyInstruction(
-                              param, &param_indices_to_copy, &param_copy_tree));
-    if (param == root) {
-      entry->set_root_instruction(copied);
-      root = copied;
-    }
-    ABSL_RETURN_IF_ERROR(param->ReplaceUsesWith(users, copied));
+    ABSL_RETURN_IF_ERROR(DeepCopyForUsers(param, &param_indices_to_copy,
+                                          /*update_root=*/true,
+                                          &param_copy_tree)
+                             .status());
 
     copied_parameters[param->parameter_number()] = param_copy_tree;
   }
@@ -837,12 +839,11 @@ absl::Status AddCopiesForAliasedInputOutputs(
   }
 
   // Add copies before root instruction.
-  ShapeTree<HloInstruction*> output_copy_tree(root->shape(),
-                                              /*init_value=*/nullptr);
-
-  ABSL_ASSIGN_OR_RETURN(HloInstruction * root_copied,
-                        root->parent()->DeepCopyInstruction(
-                            root, &output_indices_to_copy, &output_copy_tree));
+  ShapeTree<HloInstruction*> output_copy_tree(
+      entry->root_instruction()->shape(), /*init_value=*/nullptr);
+  ABSL_RETURN_IF_ERROR(
+      DeepCopyForRoot(entry, &output_indices_to_copy, &output_copy_tree)
+          .status());
 
   // Add control dependencies between the input/output copies.
   ABSL_RETURN_IF_ERROR(
@@ -863,28 +864,8 @@ absl::Status AddCopiesForAliasedInputOutputs(
             return absl::OkStatus();
           }));
 
-  entry->set_root_instruction(root_copied);
-
   return absl::OkStatus();
 }
-
-// Removes any control dependencies to or from the given instruction.
-absl::Status StripControlDependenciesFrom(HloInstruction* instruction) {
-  while (!instruction->control_successors().empty()) {
-    ABSL_RETURN_IF_ERROR(instruction->RemoveControlDependencyTo(
-        instruction->control_successors().front()));
-  }
-
-  while (!instruction->control_predecessors().empty()) {
-    ABSL_RETURN_IF_ERROR(
-        instruction->control_predecessors().front()->RemoveControlDependencyTo(
-            instruction));
-  }
-
-  return absl::OkStatus();
-}
-
-}  // namespace
 
 // We add copies for all phi indices of the true and false computation
 // roots, in order to resolve interference. We later rely on
@@ -902,13 +883,10 @@ absl::Status CopyInsertion::AddCopiesForConditional(
   }
 
   for (HloComputation* computation : conditional->branch_computations()) {
-    HloInstruction* root = computation->root_instruction();
-    std::vector<HloInstruction*> users = root->users();
-    ABSL_ASSIGN_OR_RETURN(
-        HloInstruction * deep_copy,
-        computation->DeepCopyInstruction(root, &indices_to_copy));
-    // ReplaceUsesWith also updates the computation root.
-    ABSL_RETURN_IF_ERROR(root->ReplaceUsesWith(users, deep_copy));
+    ABSL_RETURN_IF_ERROR(DeepCopyForUsers(computation->root_instruction(),
+                                          &indices_to_copy,
+                                          /*update_root=*/true)
+                             .status());
   }
   return absl::OkStatus();
 }
@@ -1187,64 +1165,6 @@ std::optional<RotatedChainInfo> FindRotatedChainInfo(
                           second_part_start};
 }
 
-// Adds copies for a rotated explicit non-copyable chain to transition in and
-// out of non-copyable values.
-absl::Status AddCopiesForNonCopyableTransitionsRotatedCase(
-    const RotatedChainInfo& chain) {
-  HloInstruction* start_op = chain.second_part_start;
-  HloInstruction* end_op = chain.first_part_end;
-  HloComputation* while_body = start_op->parent();
-  // Handle aliasing input for the op, where we transition from copyable to
-  // non-copyable.
-  if (!chain.second_part_start->operands().empty()) {
-    HloInstruction* operand = start_op->mutable_operand(0);
-    HloInstruction* copied_operand =
-        while_body->AddInstruction(HloInstruction::CreateUnary(
-            operand->shape(), HloOpcode::kCopy, operand));
-    VLOG(2) << "Transition from copyable to non-copyable:  copy "
-            << operand->ToString() << " for " << start_op->ToString()
-            << " output_index ";
-    ABSL_RETURN_IF_ERROR(operand->ReplaceUseWith(start_op, copied_operand));
-    ABSL_RETURN_IF_ERROR(end_op->AddControlDependencyTo(copied_operand));
-  }
-
-  // Add a control dependency from the rotated end_op of the chain to the
-  // start_op of the chain guarantee disjoint live times of the buffer.
-  ABSL_RETURN_IF_ERROR(end_op->AddControlDependencyTo(start_op));
-
-  // Insert copies for the result produced by the end_op of the chain where we
-  // transition from non-copyable to copyable.
-
-  PtrVec<HloInstruction*> users = end_op->users();
-  if (users.empty()) {
-    return absl::OkStatus();
-  }
-
-  if (!end_op->shape().IsTuple()) {
-    HloInstruction* copy = while_body->AddInstruction(
-        HloInstruction::CreateUnary(end_op->shape(), HloOpcode::kCopy, end_op));
-    ABSL_RETURN_IF_ERROR(copy->AddControlDependencyTo(start_op));
-    return end_op->ReplaceAllUsesWith(copy);
-  }
-
-  for (auto user : users) {
-    if (user->opcode() != HloOpcode::kGetTupleElement) {
-      return FailedPrecondition("Expect user to be a GetTupleElement: %s",
-                                user->ToString());
-    }
-    if (user->tuple_index() == chain.output_index) {
-      VLOG(2) << "Transition from non-copyable to copyable: copy "
-              << user->ToString() << " for all users";
-      HloInstruction* copy = while_body->AddInstruction(
-          HloInstruction::CreateUnary(user->shape(), HloOpcode::kCopy, user));
-      ABSL_RETURN_IF_ERROR(copy->AddControlDependencyTo(start_op));
-      ABSL_RETURN_IF_ERROR(user->ReplaceAllUsesWith(copy));
-    }
-  }
-
-  return absl::OkStatus();
-}
-
 // The output with index `output_index` of `chain_start` and the input with
 // index `operand_index` of `start_op` are explicit non-copyable values. If
 // `chain_start` is the beginning of a non-copyable chain, we add copies to
@@ -1258,21 +1178,67 @@ absl::Status CopyInsertion::AddCopiesForExplicitNonCopyableTransitions(
     std::optional<RotatedChainInfo> rotated_chain_info =
         FindRotatedChainInfo(parent, chain_start);
     if (rotated_chain_info.has_value()) {
-      return AddCopiesForNonCopyableTransitionsRotatedCase(
-          rotated_chain_info.value());
+      HloInstruction* start_op = rotated_chain_info->second_part_start;
+      HloInstruction* end_op = rotated_chain_info->first_part_end;
+      if (!start_op->operands().empty()) {
+        ShapeTree<HloInstruction*> op_copy_tree(start_op->operand(0)->shape(),
+                                                /*init_value=*/nullptr);
+        ABSL_RETURN_IF_ERROR(DeepCopyForOperand(start_op, 0,
+                                                /*indices_to_copy=*/nullptr,
+                                                &op_copy_tree)
+                                 .status());
+        for (const auto& [idx, copy] : op_copy_tree) {
+          if (copy != nullptr) {
+            ABSL_RETURN_IF_ERROR(end_op->AddControlDependencyTo(copy));
+          }
+        }
+      }
+      ABSL_RETURN_IF_ERROR(end_op->AddControlDependencyTo(start_op));
+      PtrVec<HloInstruction*> users = end_op->users();
+      if (users.empty()) {
+        return absl::OkStatus();
+      }
+      if (!end_op->shape().IsTuple()) {
+        ShapeTree<HloInstruction*> copy_tree(end_op->shape(),
+                                             /*init_value=*/nullptr);
+        ABSL_RETURN_IF_ERROR(DeepCopyForUsers(end_op,
+                                              /*indices_to_copy=*/nullptr,
+                                              /*update_root=*/true, &copy_tree)
+                                 .status());
+        for (const auto& [idx, copy] : copy_tree) {
+          if (copy != nullptr) {
+            ABSL_RETURN_IF_ERROR(copy->AddControlDependencyTo(start_op));
+          }
+        }
+        return absl::OkStatus();
+      }
+      for (HloInstruction* user : users) {
+        if (user->opcode() != HloOpcode::kGetTupleElement) {
+          return FailedPrecondition("Expect user to be a GetTupleElement: %s",
+                                    user->ToString());
+        }
+        if (user->tuple_index() == rotated_chain_info->output_index) {
+          ShapeTree<HloInstruction*> copy_tree(user->shape(),
+                                               /*init_value=*/nullptr);
+          ABSL_RETURN_IF_ERROR(
+              DeepCopyForUsers(user, /*indices_to_copy=*/nullptr,
+                               /*update_root=*/true, &copy_tree)
+                  .status());
+          for (const auto& [idx, copy] : copy_tree) {
+            if (copy != nullptr) {
+              ABSL_RETURN_IF_ERROR(copy->AddControlDependencyTo(start_op));
+            }
+          }
+        }
+      }
+      return absl::OkStatus();
     }
   }
 
   // For non-rotated cases, we only need to add a copy for the operand going
   // into chain_start, to transition from copyable to non-copyable.
   if (!chain_start->operands().empty()) {
-    HloInstruction* operand = chain_start->mutable_operand(0);
-    VLOG(2) << "Transition from copyable to non-copyable:  copy "
-            << operand->ToString() << " for " << chain_start->ToString();
-    HloInstruction* copied_operand =
-        parent->AddInstruction(HloInstruction::CreateUnary(
-            operand->shape(), HloOpcode::kCopy, operand));
-    ABSL_RETURN_IF_ERROR(operand->ReplaceUseWith(chain_start, copied_operand));
+    ABSL_RETURN_IF_ERROR(DeepCopyForOperand(chain_start, 0).status());
   }
 
   return absl::OkStatus();
@@ -1312,62 +1278,6 @@ HloInstruction* FindEndOpForRotatedNonCopyableChain(
     }
   }
   return nullptr;
-}
-
-// Adds copies for non-copyable transitioning between copyable and non-copyable
-// for a chain start with `chain_start` and part of the chain is rotated to the
-// next iteration that ends with `chain_end`.
-absl::Status AddCopiesForNonCopyableTransitionsRotatedCase(
-    HloInstruction* chain_start, HloInstruction* chain_end) {
-  HloComputation* while_body = chain_start->parent();
-  bool disable_loop_copies = false;
-  for (const HloInstruction* caller :
-       while_body->caller_instructions(HloOpcode::kWhile)) {
-    if (frontend::HasDisableWhileLoopCopiesAttr(caller)) {
-      disable_loop_copies = true;
-      break;
-    }
-  }
-  // Handle aliasing input for the op, where we transition from copyable to
-  // non-copyable.
-  if (!chain_start->operands().empty() && !disable_loop_copies) {
-    // A chain_start may have multiple operands, but we assume only the first
-    // operand is a buffer aliasing with the output, which is true currently.
-    HloInstruction* operand = chain_start->mutable_operand(0);
-    HloInstruction* copied_operand =
-        while_body->AddInstruction(HloInstruction::CreateUnary(
-            operand->shape(), HloOpcode::kCopy, operand));
-    ABSL_RETURN_IF_ERROR(operand->ReplaceUseWith(chain_start, copied_operand));
-    ABSL_RETURN_IF_ERROR(chain_end->AddControlDependencyTo(copied_operand));
-  }
-
-  // The chain_end is rotated and semantically paired with the chain_start of
-  // the previous iteration. We add a control dependency from the chain_end to
-  // the chain_start to in the same lexical iteration guarantee disjoint live
-  // times of the buffers involved.
-  ABSL_RETURN_IF_ERROR(chain_end->AddControlDependencyTo(chain_start));
-
-  // If chain_end has users, insert copies for the result produced by the
-  // chain_end with aliasing input and output buffers, where we transition from
-  // non-copyable to copyable.
-  PtrVec<HloInstruction*> users = chain_end->users();
-  if (users.empty()) {
-    return absl::OkStatus();
-  }
-  ShapeTree<HloInstruction*> copies_added(chain_end->shape());
-  ABSL_ASSIGN_OR_RETURN(
-      HloInstruction * copy,
-      while_body->DeepCopyInstruction(chain_end, /*indices_to_copy=*/nullptr,
-                                      &copies_added));
-  for (auto [shape_index, instr] : copies_added) {
-    if (instr != nullptr) {
-      ABSL_RETURN_IF_ERROR(instr->AddControlDependencyTo(chain_start));
-    }
-  }
-  for (HloInstruction* it : users) {
-    ABSL_RETURN_IF_ERROR(chain_end->ReplaceUseWith(it, copy));
-  }
-  return absl::OkStatus();
 }
 
 // Adds the needed copies for transitioning into and out of non-copyable values,
@@ -1452,12 +1362,7 @@ absl::Status CopyInsertion::AddCopiesForNonCopyableTransitions(
     if (frontend::HasDisableWhileLoopCopiesAttr(unique_user->users().front())) {
       return absl::OkStatus();
     }
-    HloInstruction* operand = chain_start->mutable_operand(0);
-    HloInstruction* copied_operand =
-        parent->AddInstruction(HloInstruction::CreateUnary(
-            operand->shape(), HloOpcode::kCopy, operand));
-    ABSL_RETURN_IF_ERROR(operand->ReplaceUseWith(chain_start, copied_operand));
-    return absl::OkStatus();
+    return DeepCopyForOperand(chain_start, 0).status();
   }
 
   // For other cases where a non-copyable chain is outside of the while loop,
@@ -1470,8 +1375,42 @@ absl::Status CopyInsertion::AddCopiesForNonCopyableTransitions(
   HloInstruction* chain_end =
       FindEndOpForRotatedNonCopyableChain(parent, chain_start);
   if (chain_end) {
-    return AddCopiesForNonCopyableTransitionsRotatedCase(chain_start,
-                                                         chain_end);
+    bool disable_loop_copies = false;
+    for (const HloInstruction* caller :
+         parent->caller_instructions(HloOpcode::kWhile)) {
+      if (frontend::HasDisableWhileLoopCopiesAttr(caller)) {
+        disable_loop_copies = true;
+        break;
+      }
+    }
+    if (!chain_start->operands().empty() && !disable_loop_copies) {
+      ShapeTree<HloInstruction*> op_copy_tree(chain_start->operand(0)->shape(),
+                                              /*init_value=*/nullptr);
+      ABSL_RETURN_IF_ERROR(DeepCopyForOperand(chain_start, 0,
+                                              /*indices_to_copy=*/nullptr,
+                                              &op_copy_tree)
+                               .status());
+      for (const auto& [idx, copy] : op_copy_tree) {
+        if (copy != nullptr) {
+          ABSL_RETURN_IF_ERROR(chain_end->AddControlDependencyTo(copy));
+        }
+      }
+    }
+    ABSL_RETURN_IF_ERROR(chain_end->AddControlDependencyTo(chain_start));
+    if (chain_end->users().empty()) {
+      return absl::OkStatus();
+    }
+    ShapeTree<HloInstruction*> copies_added(chain_end->shape(),
+                                            /*init_value=*/nullptr);
+    ABSL_RETURN_IF_ERROR(DeepCopyForUsers(chain_end,
+                                          /*indices_to_copy=*/nullptr,
+                                          /*update_root=*/false, &copies_added)
+                             .status());
+    for (auto [shape_index, instr] : copies_added) {
+      if (instr != nullptr) {
+        ABSL_RETURN_IF_ERROR(instr->AddControlDependencyTo(chain_start));
+      }
+    }
   }
   return absl::OkStatus();
 }
@@ -1829,14 +1768,9 @@ absl::Status CopyInsertion::InsertSpecialCaseCopies(
   for (const auto& pair : instructions_to_copy) {
     HloInstruction* instruction = pair.first;
     const ShapeTree<bool>& indices_to_copy = pair.second;
-
-    ShapeTree<HloInstruction*> copies_added(indices_to_copy.shape());
-    std::vector<HloInstruction*> users = instruction->users();
-    ABSL_ASSIGN_OR_RETURN(HloInstruction * deep_copy,
-                          instruction->parent()->DeepCopyInstruction(
-                              instruction, &indices_to_copy, &copies_added));
-    // ReplaceUsesWith also updates the computation root if needed.
-    ABSL_RETURN_IF_ERROR(instruction->ReplaceUsesWith(users, deep_copy));
+    ABSL_RETURN_IF_ERROR(DeepCopyForUsers(instruction, &indices_to_copy,
+                                          /*update_root=*/true)
+                             .status());
   }
   return absl::OkStatus();
 }

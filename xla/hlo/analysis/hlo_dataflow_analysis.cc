@@ -450,22 +450,6 @@ absl::flat_hash_map<HloInstruction*, int64_t> CalculatePostOrderSchedule(
   return map;
 }
 
-// Mirrors `MayUseOperandValue` in `hlo_value.cc`: instructions that pass nested
-// or tuple values through transparently do not record an `HloUse` unless they
-// are a computation root holding `operand_value`.
-bool MayUseOperandValue(const ShapeIndex& operand_index,
-                        const HloInstruction* user) {
-  switch (user->opcode()) {
-    case HloOpcode::kGetTupleElement:
-    case HloOpcode::kCopy:
-      return operand_index.empty();
-    case HloOpcode::kTuple:
-      return false;
-    default:
-      return true;
-  }
-}
-
 }  // namespace
 using absl::StrAppend;
 using absl::StrCat;
@@ -2758,7 +2742,8 @@ bool HloDataflowAnalysis::CanShareOperandValueBufferWithUser(
     if (!user->IsUserOf(position.instruction)) {
       continue;
     }
-    if (!MayUseOperandValue(position.index, user) && !is_root_position()) {
+    if (!HloValue::MayUseOperandValue(position.index, user) &&
+        !is_root_position()) {
       continue;
     }
     if (!CanShareOperandBufferWithUser(position.instruction, position.index,

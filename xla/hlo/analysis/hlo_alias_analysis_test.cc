@@ -26,6 +26,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_ordering.h"
+#include "xla/hlo/analysis/passthrough_invariance_test_utils.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -1768,12 +1769,12 @@ ENTRY main {
   // special; it is only used here so the test predicate below can identify
   // which custom calls to treat as passthroughs.
   ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(hlo_string));
+  auto is_passthrough = [](const HloInstruction* inst) {
+    return inst->IsCustomCall("passthrough");
+  };
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<HloAliasAnalysis> analysis,
-      HloAliasAnalysis::Run(module_.get(), &alias_info_,
-                            [](const HloInstruction* inst) {
-                              return inst->IsCustomCall("passthrough");
-                            }));
+      HloAliasAnalysis::Run(module_.get(), &alias_info_, is_passthrough));
 
   const HloInstruction* p0 = FindInstruction(module_.get(), "p0");
   const HloInstruction* next = FindInstruction(module_.get(), "next");
@@ -1784,6 +1785,7 @@ ENTRY main {
   EXPECT_EQ(&analysis->GetUniqueBufferAt(p0), &analysis->GetUniqueBufferAt(w));
   EXPECT_EQ(&analysis->GetUniqueBufferAt(p0),
             &analysis->GetUniqueBufferAt(dus));
+  ExpectPassthroughAnalysisInvariance(*module_, &alias_info_, is_passthrough);
 }
 
 }  // namespace

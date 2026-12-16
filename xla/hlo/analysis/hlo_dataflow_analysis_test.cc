@@ -40,6 +40,7 @@ limitations under the License.
 #include "xla/hlo/analysis/hlo_alias_analysis.h"
 #include "xla/hlo/analysis/hlo_operand_index.h"
 #include "xla/hlo/analysis/hlo_ordering.h"
+#include "xla/hlo/analysis/passthrough_invariance_test_utils.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -5709,6 +5710,7 @@ ENTRY main {
                                                             {1}, &alias_info));
   EXPECT_FALSE(analysis->CanShareOperandValueBufferWithUser(
       val_tanh, nonroot_tup_m0, {0}, &alias_info));
+  ExpectPassthroughAnalysisInvariance(*module_, &alias_info, is_passthrough);
 }
 
 // Verifies loop-crossing `async-start` / `async-update` / `async-done` value
@@ -5758,16 +5760,16 @@ ENTRY main {
 )";
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> async_mod,
                        ParseAndReturnVerifiedModule(async_hlo));
+  auto is_passthrough = [](const HloInstruction* inst) {
+    return inst->IsCustomCall("Sharding");
+  };
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<HloDataflowAnalysis> async_analysis,
       HloDataflowAnalysis::Run(
           *async_mod, /*ssa_form=*/false, /*bitcast_defines_value=*/false,
           /*execution_threads=*/{}, /*propagate_through_calls=*/true,
           /*precompute_uses=*/std::nullopt,
-          /*propagate_through_control_flow=*/true,
-          [](const HloInstruction* inst) {
-            return inst->IsCustomCall("Sharding");
-          }));
+          /*propagate_through_control_flow=*/true, is_passthrough));
   HloInstruction* p = FindInstruction(async_mod.get(), "p");
   HloInstruction* start = FindInstruction(async_mod.get(), "start");
   HloInstruction* upd = FindInstruction(async_mod.get(), "upd");
@@ -5776,6 +5778,9 @@ ENTRY main {
   EXPECT_EQ(&async_analysis->GetUniqueValueAt(start, {1}), &p_val);
   EXPECT_EQ(&async_analysis->GetUniqueValueAt(upd, {1}), &p_val);
   EXPECT_EQ(&async_analysis->GetUniqueValueAt(done, {}), &p_val);
+  AliasInfo alias_info;
+  ExpectPassthroughAnalysisInvariance(*async_mod, &alias_info, is_passthrough,
+                                      {.ssa_form = false});
 }
 
 // Verifies custom AliasInfo::MayAlias handling when multiple operand slots
@@ -5970,6 +5975,10 @@ ENTRY main {
                                                       &test_alias_info));
   EXPECT_FALSE(analysis->CanShareOperandBufferWithUser(ms0, {}, fus_second_bad,
                                                        {}, &test_alias_info));
+  ExpectPassthroughAnalysisInvariance(
+      *alias_mod, &test_alias_info, [](const HloInstruction* inst) {
+        return inst->IsCustomCall("passthrough");
+      });
 }
 
 // Verifies that `kCall` unwraps passthrough wrappers on the callee root when
@@ -5992,21 +6001,22 @@ ENTRY main {
 }
 )";
   ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(hlo_str));
+  auto is_passthrough = [](const HloInstruction* inst) {
+    return inst->IsCustomCall("passthrough");
+  };
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<HloDataflowAnalysis> analysis,
       HloDataflowAnalysis::Run(
           *module_, /*ssa_form=*/true, /*bitcast_defines_value=*/false,
           /*execution_threads=*/{}, /*propagate_through_calls=*/true,
           /*precompute_uses=*/std::nullopt,
-          /*propagate_through_control_flow=*/true,
-          [](const HloInstruction* inst) {
-            return inst->IsCustomCall("passthrough");
-          }));
+          /*propagate_through_control_flow=*/true, is_passthrough));
   AliasInfo alias_info;
   HloInstruction* p_tup = FindInstruction(module_.get(), "p_tup");
   HloInstruction* call_tup = FindInstruction(module_.get(), "call_tup");
   EXPECT_TRUE(analysis->CanShareOperandBufferWithUser(p_tup, {0}, call_tup, {},
                                                       &alias_info));
+  ExpectPassthroughAnalysisInvariance(*module_, &alias_info, is_passthrough);
 }
 
 // Verifies that `IsPassthrough` respects `execution_threads` filtering.
@@ -6037,20 +6047,25 @@ ENTRY main {
 }
 )";
   ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(hlo_str));
+  auto is_passthrough = [](const HloInstruction* inst) {
+    return inst->IsCustomCall("passthrough");
+  };
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<HloDataflowAnalysis> main_analysis,
       HloDataflowAnalysis::Run(
           *module_, /*ssa_form=*/true, /*bitcast_defines_value=*/false,
           /*execution_threads=*/{HloInstruction::kMainExecutionThread},
           /*propagate_through_calls=*/true, /*precompute_uses=*/std::nullopt,
-          /*propagate_through_control_flow=*/true,
-          [](const HloInstruction* inst) {
-            return inst->IsCustomCall("passthrough");
-          }));
+          /*propagate_through_control_flow=*/true, is_passthrough));
   HloInstruction* m_main = FindInstruction(module_.get(), "m_main");
   HloInstruction* m_par = FindInstruction(module_.get(), "m_par");
   EXPECT_TRUE(main_analysis->IsPassthrough(m_main));
   EXPECT_FALSE(main_analysis->IsPassthrough(m_par));
+  AliasInfo alias_info;
+  PassthroughAnalysisInvarianceOptions options;
+  options.execution_threads = {HloInstruction::kMainExecutionThread};
+  ExpectPassthroughAnalysisInvariance(*module_, &alias_info, is_passthrough,
+                                      options);
 }
 
 // Verifies that passing a non-null `is_passthrough` predicate on a module where

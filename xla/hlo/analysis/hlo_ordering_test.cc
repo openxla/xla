@@ -23,6 +23,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_dataflow_analysis.h"
+#include "xla/hlo/analysis/passthrough_invariance_test_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -935,6 +936,7 @@ ENTRY %main {
   EXPECT_TRUE(ordering.UsesBeforeValueDefinition(
       {&cond_true_use, &cond_false_use, &fb_use}, tb_value, *dataflow,
       &alias_info_));
+  ExpectPassthroughAnalysisInvariance(*module, &alias_info_, is_passthrough);
 }
 }  // namespace
 }  // namespace xla
