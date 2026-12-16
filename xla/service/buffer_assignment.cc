@@ -3380,6 +3380,8 @@ absl::Status WalkHeapTrace(const HeapSimulatorTrace& trace,
                            ReservationSize reservation_size,
                            ObserveUsage observe_usage) {
   ABSL_RETURN_IF_ERROR(ValidateAsyncReservations(trace));
+  // Reservation ends can be sparse. Store one entry per distinct end event
+  // to avoid allocating a slot for every event in the trace.
   absl::flat_hash_map<int, PeakMemorySizes> ending_bytes;
   int region_index = 0;
   PeakMemorySizes reserved{};
@@ -3392,6 +3394,8 @@ absl::Status WalkHeapTrace(const HeapSimulatorTrace& trace,
         trace.async_reservations(region_index).first_local_event() == i) {
       const auto& region = trace.async_reservations(region_index++);
       const int local_end = i + region.local_event_count();
+      // reservation_size processes the local events separately. Replaying
+      // them in the parent would double-count the reserved scratch space.
       ABSL_ASSIGN_OR_RETURN(PeakMemorySizes size,
                             reservation_size(i, local_end, region.size()));
       reserved.padded += size.padded;
@@ -3432,10 +3436,12 @@ absl::StatusOr<HeapSimulatorTrace> RemapPresetHeapTrace(
   HeapSimulatorTrace remapped_trace = trace;
   remapped_trace.clear_events();
   ABSL_RETURN_IF_ERROR(ValidateAsyncReservations(trace));
-  std::vector<int> retained_at_boundary;
-  if (!trace.async_reservations().empty()) {
-    retained_at_boundary.reserve(trace.events_size() + 1);
-    retained_at_boundary.push_back(0);
+  const bool has_async_reservations = !trace.async_reservations().empty();
+  // Entry i counts the events kept from [0, i) in the original trace.
+  std::vector<int> remapped_event_offsets;
+  if (has_async_reservations) {
+    remapped_event_offsets.reserve(trace.events_size() + 1);
+    remapped_event_offsets.push_back(0);
   }
   const HloDataflowAnalysis& dataflow = assignment.dataflow_analysis();
   absl::flat_hash_map<int64_t, int64_t> id_cache;
@@ -3460,31 +3466,35 @@ absl::StatusOr<HeapSimulatorTrace> RemapPresetHeapTrace(
                                      buffer_id_to_position, color, dataflow,
                                      *module_instructions, id_cache));
     }
-    bool is_local = region < trace.async_reservations_size() &&
-                    i >= trace.async_reservations(region).first_local_event();
+    const auto* reservation = region < trace.async_reservations_size()
+                                  ? &trace.async_reservations(region)
+                                  : nullptr;
+    const bool is_local =
+        reservation != nullptr && i >= reservation->first_local_event();
     if (ApplyRemappedTraceEvent(event, new_canonical_id,
                                 is_local ? local_states : states)) {
       *remapped_trace.add_events() = std::move(event);
     }
-    if (!retained_at_boundary.empty()) {
-      retained_at_boundary.push_back(remapped_trace.events_size());
+    if (has_async_reservations) {
+      remapped_event_offsets.push_back(remapped_trace.events_size());
     }
-    if (is_local) {
-      const auto& reservation = trace.async_reservations(region);
-      if (i + 1 ==
-          reservation.first_local_event() + reservation.local_event_count()) {
-        local_states.clear();
-        ++region;
-      }
+    if (!is_local) {
+      continue;
+    }
+    const int local_end =
+        reservation->first_local_event() + reservation->local_event_count();
+    if (i + 1 == local_end) {
+      local_states.clear();
+      ++region;
     }
   }
   for (auto& reservation : *remapped_trace.mutable_async_reservations()) {
     const int start = reservation.first_local_event();
     const int local_end = start + reservation.local_event_count();
-    reservation.set_local_event_count(retained_at_boundary[local_end] -
-                                      retained_at_boundary[start]);
-    reservation.set_first_local_event(retained_at_boundary[start]);
-    reservation.set_end_event(retained_at_boundary[reservation.end_event()]);
+    reservation.set_local_event_count(remapped_event_offsets[local_end] -
+                                      remapped_event_offsets[start]);
+    reservation.set_first_local_event(remapped_event_offsets[start]);
+    reservation.set_end_event(remapped_event_offsets[reservation.end_event()]);
   }
   return remapped_trace;
 }
@@ -3878,18 +3888,19 @@ absl::StatusOr<std::vector<const HloValue*>> ComputePeakMemoryLogicalBuffers(
   // that point, include the logical values at its earliest local peak.
   LiveSet live_values;
   LiveSet active_values;
-  int begin = 0;
+  int parent_begin = 0;
   for (const auto& region : heap_trace.async_reservations()) {
-    const int start = region.first_local_event();
-    if (start > peak_event) {
+    const int local_begin = region.first_local_event();
+    if (local_begin > peak_event) {
       break;
     }
-    apply_range(begin, start, live_values);
-    begin = start + region.local_event_count();
+    apply_range(parent_begin, local_begin, live_values);
+    const int local_end = local_begin + region.local_event_count();
+    parent_begin = local_end;
     if (peak_event < region.end_event()) {
-      int peak_end = start;
+      int peak_end = local_begin;
       int64_t local_size = 0, local_peak = 0;
-      for (int i = start; i < begin; ++i) {
+      for (int i = local_begin; i < local_end; ++i) {
         local_size += deltas[i];
         if (local_size > local_peak) {
           local_peak = local_size;
@@ -3897,11 +3908,11 @@ absl::StatusOr<std::vector<const HloValue*>> ComputePeakMemoryLogicalBuffers(
         }
       }
       LiveSet local;
-      apply_range(start, peak_end, local);
+      apply_range(local_begin, peak_end, local);
       active_values.insert(local.begin(), local.end());
     }
   }
-  apply_range(begin, peak_event + 1, live_values);
+  apply_range(parent_begin, peak_event + 1, live_values);
   // Later parent events can allocate or free IDs in the local peaks.
   live_values.insert(active_values.begin(), active_values.end());
 
