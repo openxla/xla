@@ -5326,7 +5326,7 @@ HloModule module
 
 ENTRY entry {
   %param0 = f32[12] parameter(0), sharding={devices=[4]<=[4]}
-  ROOT %custom-call = f32[20] custom-call(%param0),
+  ROOT %custom-call = f32[14] custom-call(%param0),
     custom_call_target="_SPMDInternalOp_Wrap",
     backend_config="dimension=0,left_amount=1,right_amount=1",
     sharding={devices=[4]<=[4]}
@@ -5344,7 +5344,43 @@ ENTRY entry {
   auto super_shard = op::Concatenate(op::CollectivePermute(_), op::Parameter(0),
                                      op::CollectivePermute(_));
   EXPECT_THAT(root, AllOf(op::DynamicSlice(op::Pad(super_shard, _), slice_idx),
-                          op::Shape("f32[5]")));
+                          op::Shape("f32[4]")));
+}
+
+// Regression test for https://github.com/openxla/xla/issues/55602: when the
+// wrapped dimension does not divide evenly among the shards, the
+// second-to-last shard needs more than right_amount elements from its right
+// neighbor. Fetching only right_amount silently read zero padding.
+TEST_P(SpmdPartitioningTest, CustomCallWrapUnevenShards) {
+  absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[8] parameter(0), sharding={devices=[4]<=[4]}
+  ROOT %custom-call = f32[10] custom-call(%param0),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=1,right_amount=1",
+    sharding={devices=[4]<=[4]}
+})";
+
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4));
+  VLOG(1) << module->ToString();
+
+  const auto root = module->entry_computation()->root_instruction();
+  auto slice_idx = op::Multiply(
+      op::Reshape(op::DynamicSlice(op::Constant(), op::PartitionId())),
+      op::Constant());
+
+  // The right halo must contain 2 elements (not right_amount=1), so the
+  // super shard is 1 (left) + 2 (local) + 2 (right) = 5 elements, padded
+  // to 6 for the dynamic slice.
+  auto super_shard =
+      AllOf(op::Concatenate(op::CollectivePermute(_), op::Parameter(0),
+                            op::CollectivePermute(_)),
+            op::Shape("f32[5]"));
+  EXPECT_THAT(root, AllOf(op::DynamicSlice(op::Pad(super_shard, _), slice_idx),
+                          op::Shape("f32[3]")));
 }
 
 TEST_P(SpmdPartitioningTest, CustomCallMultiSlice) {

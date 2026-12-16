@@ -1332,10 +1332,27 @@ absl::Status SpmdPartitioningVisitor::HandleCustomCallSPMDInternal_Wrap(
       CeilOfRatio(hlo->shape().dimensions(dim), participating_shards);
   int64_t max_start_index =
       (post_wrap_shard_size - shard_size) * (participating_shards - 1);
+  // Result shard i starts i * (post_wrap_shard_size - shard_size) elements
+  // into its super shard, so the second-to-last shard needs
+  // max_start_index - left_amount elements from the right neighbor. When
+  // the wrapped dimension does not divide evenly among the shards this can
+  // exceed right_amount; fetching only right_amount would silently read
+  // the zero padding instead.
+  const int64_t right_halo_amount =
+      std::max(right_amount, max_start_index - left_amount);
+  const int64_t max_right_halo_amount =
+      full_pre_wrap_size % participating_shards == 0
+          ? shard_size
+          : full_pre_wrap_size - (participating_shards - 1) * shard_size;
+  TF_RET_CHECK(right_halo_amount <= max_right_halo_amount)
+      << "SPMD wrap requires " << right_halo_amount
+      << " elements from the right neighbor shard, but only "
+      << max_right_halo_amount
+      << " can be fetched from a single neighboring shard";
   ABSL_ASSIGN_OR_RETURN(
       auto super_shard_and_offset,
       ConstructHaloExchangeSuperShard(
-          hlo->operand(0), dim, left_amount, right_amount,
+          hlo->operand(0), dim, left_amount, right_halo_amount,
           /*handle_last_shard=*/true, max_start_index, post_wrap_shard_size));
   auto&& [super_shard, shard_offset] = super_shard_and_offset;
   HloInstruction* zero_offset = b_.AddInstruction(
