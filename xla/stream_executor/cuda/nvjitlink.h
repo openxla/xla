@@ -43,8 +43,9 @@ struct NvJitLinkInput {
 // Compiles and links the given inputs using libnvjitlink.
 // Compilation takes only place for inputs of type Type::kPtx.
 absl::StatusOr<cuda::Assembly> CompileAndLinkUsingLibNvJitLink(
-    const CudaComputeCapability& cc, absl::Span<const NvJitLinkInput> inputs,
-    GpuAsmOpts options, bool cancel_if_reg_spill, bool dump_compilation_log);
+    const TargetCudaComputeCapability& cc,
+    absl::Span<const NvJitLinkInput> inputs, GpuAsmOpts options,
+    bool cancel_if_reg_spill, bool dump_compilation_log);
 
 // Returns the latest PTX ISA version supported by the underlying version of
 // libnvjitlink.

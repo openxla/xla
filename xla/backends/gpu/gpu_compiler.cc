@@ -2617,7 +2617,8 @@ static void NullDiagnosticHandler(const llvm::DiagnosticInfo* diag_info,
 absl::StatusOr<GpuCompiler::BackendCompileResult>
 GpuCompiler::CompileSingleModule(
     const HloModuleConfig& module_config,
-    const stream_executor::DeviceDescription& device_description,
+    const stream_executor::TargetGpuComputeCapability&
+        target_compute_capability,
     const HloModule* debug_module, llvm::Module* llvm_module,
     absl::optional_ref<const GpuKernelSpec> spec,
     absl::string_view kernel_fingerprint, bool relocatable,
@@ -2661,7 +2662,7 @@ GpuCompiler::CompileSingleModule(
   ABSL_ASSIGN_OR_RETURN(
       BackendCompileResult result,
       CompileTargetBinary(module_config, llvm_module, kernel_fingerprint,
-                          device_description, relocatable, debug_module,
+                          target_compute_capability, relocatable, debug_module,
                           shard_number));
 
   bool dumping_enabled = DumpingEnabledForHloModule(
@@ -2798,8 +2799,9 @@ GpuCompiler::CompileToBackendResult(
       ABSL_ASSIGN_OR_RETURN(
           BackendCompileResult result,
           CompileSingleModule(
-              module->config(), descr, module, &llvm_module, spec,
-              kernel_fingerprint, false,
+              module->config(),
+              gpu_topology.gpu_target_config().target_compute_capability,
+              module, &llvm_module, spec, kernel_fingerprint, false,
               shard_number.fetch_add(1, std::memory_order_relaxed)));
 
       absl::MutexLock lock(module_stats_m_);
@@ -3018,7 +3020,9 @@ absl::StatusOr<std::unique_ptr<Executable>> GpuCompiler::RunBackend(
           std::move(buffer_allocations_debug_summary),
           /*gpu_topology=*/gpu_topology,
           /*expose_buffer_assignment_proto=*/embed_debug_info &&
-              options.embed_hlo_module}));
+              options.embed_hlo_module,
+          /*target_compute_capability=*/
+          gpu_topology.gpu_target_config().target_compute_capability}));
   IncrementCompiledProgramsCount();
 
   if (buffer_assignment_proto_for_upload.has_value()) {

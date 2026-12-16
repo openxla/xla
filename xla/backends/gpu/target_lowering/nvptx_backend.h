@@ -44,19 +44,19 @@ absl::StatusOr<stream_executor::SemanticVersion> GetPtxVersionForCompilation(
     const llvm::Triple& target_triple, std::optional<int> max_ptx_isa_version);
 
 // Resolves the compute capability that XLA actually compiles for given the
-// compute capability of the target device. If the device's compute capability
-// is not directly supported by the bundled LLVM/ptxas, this returns the most
-// advanced supported compute capability that the device can run, potentially
-// with the family ("f") feature extension enabled.
-stream_executor::CudaComputeCapability ResolveSupportedComputeCapability(
-    stream_executor::CudaComputeCapability compute_capability,
+// requested compilation target. If the requested compute capability is not
+// directly supported by the bundled LLVM/ptxas, this returns the most
+// advanced supported compute capability that the target device can run,
+// potentially with the family ("f") feature extension enabled.
+stream_executor::TargetCudaComputeCapability ResolveSupportedComputeCapability(
+    stream_executor::TargetCudaComputeCapability compute_capability,
     std::optional<stream_executor::SemanticVersion> ptx_version = std::nullopt);
 
-// Gets the GPU name as it's known to LLVM for a given compute
-// capability.  If we see an unrecognized compute capability, we
+// Gets the GPU name as it's known to LLVM for a given target compute
+// capability. If we see an unrecognized compute capability, we
 // return the highest one that is known and below the selected device.
 std::string GetSmName(
-    stream_executor::CudaComputeCapability compute_capability,
+    stream_executor::TargetCudaComputeCapability compute_capability,
     std::optional<stream_executor::SemanticVersion> ptx_version = std::nullopt);
 
 // Compiles the argument module and returns it. libdevice_dir_path is the
@@ -66,6 +66,17 @@ std::string GetSmName(
 // The Compile.* interfaces each create their own llvm::LLVMContext objects
 // for thread safety, but note that LLVM's multithreaded support is very
 // preliminary; multithreaded use is not recommended at this time.
+absl::StatusOr<std::string> CompileToPtx(
+    llvm::Module* module,
+    stream_executor::TargetCudaComputeCapability target_compute_capability,
+    const DebugOptions& debug_options,
+    std::function<void(llvm::TargetMachine*)> configure_target = nullptr,
+    std::optional<int> max_ptx_isa_version = std::nullopt);
+
+// Temporary migration overload for external callers that still pass
+// GpuComputeCapability (b/592571332).
+// TODO(b/592571332): Remove once external callers migrate to
+// TargetCudaComputeCapability.
 absl::StatusOr<std::string> CompileToPtx(
     llvm::Module* module, stream_executor::GpuComputeCapability gpu_version,
     const DebugOptions& debug_options,

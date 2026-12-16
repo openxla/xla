@@ -47,7 +47,7 @@ bool CachingCompilationProvider::SupportsCompileAndLink() const {
 }
 
 absl::StatusOr<Assembly> CachingCompilationProvider::Compile(
-    const CudaComputeCapability& cc, absl::string_view ptx,
+    const TargetCudaComputeCapability& cc, absl::string_view ptx,
     const CompilationOptions& options) const {
   CacheKey cache_key{cc, std::string{ptx}, options};
   {
@@ -80,7 +80,7 @@ absl::StatusOr<Assembly> CachingCompilationProvider::Compile(
 
 absl::StatusOr<RelocatableModule>
 CachingCompilationProvider::CompileToRelocatableModule(
-    const CudaComputeCapability& cc, absl::string_view ptx,
+    const TargetCudaComputeCapability& cc, absl::string_view ptx,
     const CompilationOptions& options) const {
   CacheKey cache_key{cc, std::string{ptx}, options};
   {
@@ -112,7 +112,7 @@ CachingCompilationProvider::CompileToRelocatableModule(
 }
 
 absl::StatusOr<Assembly> CachingCompilationProvider::CompileAndLink(
-    const CudaComputeCapability& cc,
+    const TargetCudaComputeCapability& cc,
     absl::Span<const RelocatableModuleOrPtx> inputs,
     const CompilationOptions& options) const {
   if (!SupportsCompileToRelocatableModule()) {

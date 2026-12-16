@@ -27,7 +27,6 @@ limitations under the License.
 #include "xla/backends/gpu/target_lowering/nvptx_backend.h"
 #include "xla/debug_options_flags.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
-#include "xla/stream_executor/device_description.h"
 #include "xla/tsl/util/command_line_flags.h"
 #include "xla/xla.pb.h"
 
@@ -48,22 +47,24 @@ absl::Status Run(const std::string& arch, const std::string& input_ll_path) {
         absl::StrCat("Failed to load module from ", input_ll_path));
   }
 
-  // Create a GpuComputeCapability from the arch flag.
-  auto cuda_compute_capability =
-      stream_executor::CudaComputeCapability::FromString(arch);
-  if (!cuda_compute_capability.ok()) {
+  // Create a TargetCudaComputeCapability from the arch flag.
+  auto target_compute_capability =
+      stream_executor::TargetCudaComputeCapability::FromString(arch);
+  if (!target_compute_capability.ok()) {
     return absl::InvalidArgumentError(
         absl::StrCat("Invalid GPU architecture: ", arch));
   }
-
-  stream_executor::GpuComputeCapability gpu_version(*cuda_compute_capability);
 
   // Get DebugOptions.
   DebugOptions debug_options = xla::GetDebugOptionsFromFlags();
   auto llvm_opts = GetNVPTXBackendOptions(debug_options);
 
   // Compile to PTX.
-  auto ptx_or = CompileToPtx(module.get(), gpu_version, debug_options);
+  auto ptx_or =
+      CompileToPtx(module.get(), *target_compute_capability, debug_options);
+  if (!ptx_or.ok()) {
+    return ptx_or.status();
+  }
   std::cout << *ptx_or << std::endl;
   return absl::OkStatus();
 }

@@ -54,97 +54,102 @@ TEST(UtilsTest, LlvmSupportsMinimumPtxVersionForSm107a) {
 }
 
 TEST(UtilsTest, TestGetSmName) {
-  using FeatureExtension = se::CudaComputeCapability::FeatureExtension;
-  ASSERT_EQ(nvptx::GetSmName(
-                se::CudaComputeCapability{9, 0, FeatureExtension::kNone}),
+  using FeatureExtension = se::TargetCudaComputeCapability::FeatureExtension;
+  ASSERT_EQ(nvptx::GetSmName(se::TargetCudaComputeCapability::Hopper()),
             "sm_90");
-  ASSERT_EQ(nvptx::GetSmName(se::CudaComputeCapability{
-                9, 0, FeatureExtension::kAcceleratedFeatures}),
-            "sm_90a");
-  ASSERT_EQ(nvptx::GetSmName(se::CudaComputeCapability{
-                10, 0, FeatureExtension::kAcceleratedFeatures}),
-            "sm_100a");
-  ASSERT_EQ(nvptx::GetSmName(se::CudaComputeCapability{
-                10, 0, FeatureExtension::kFamilyCompatibleFeatures}),
-            "sm_100f");
-  ASSERT_EQ(nvptx::GetSmName(se::CudaComputeCapability{
-                10, 3, FeatureExtension::kAcceleratedFeatures}),
+  ASSERT_EQ(
+      nvptx::GetSmName(se::TargetCudaComputeCapability::H100Accelerated()),
+      "sm_90a");
+  ASSERT_EQ(
+      nvptx::GetSmName(se::TargetCudaComputeCapability::B200Accelerated()),
+      "sm_100a");
+  ASSERT_EQ(
+      nvptx::GetSmName(se::TargetCudaComputeCapability::BlackwellFamily()),
+      "sm_100f");
+  ASSERT_EQ(nvptx::GetSmName(se::TargetCudaComputeCapability::Create<
+                             10, 3, FeatureExtension::kAcceleratedFeatures>()),
             "sm_103a");
-  ASSERT_EQ(nvptx::GetSmName(se::CudaComputeCapability::Rubin()), "sm_107");
-  ASSERT_EQ(nvptx::GetSmName(se::CudaComputeCapability{
-                10, 7, FeatureExtension::kAcceleratedFeatures}),
+  ASSERT_EQ(nvptx::GetSmName(se::TargetCudaComputeCapability::Rubin()),
+            "sm_107");
+  ASSERT_EQ(nvptx::GetSmName(se::TargetCudaComputeCapability::Create<
+                             10, 7, FeatureExtension::kAcceleratedFeatures>()),
             "sm_107a");
-  ASSERT_EQ(nvptx::GetSmName(se::CudaComputeCapability{
-                10, 7, FeatureExtension::kFamilyCompatibleFeatures}),
-            "sm_107f");
-  ASSERT_EQ(nvptx::GetSmName(se::CudaComputeCapability{
-                11, 0, FeatureExtension::kAcceleratedFeatures}),
+  ASSERT_EQ(
+      nvptx::GetSmName(se::TargetCudaComputeCapability::Create<
+                       10, 7, FeatureExtension::kFamilyCompatibleFeatures>()),
+      "sm_107f");
+  ASSERT_EQ(nvptx::GetSmName(se::TargetCudaComputeCapability::Create<
+                             11, 0, FeatureExtension::kAcceleratedFeatures>()),
             "sm_110a");
-  ASSERT_EQ(nvptx::GetSmName(se::CudaComputeCapability{
-                12, 0, FeatureExtension::kAcceleratedFeatures}),
+  ASSERT_EQ(nvptx::GetSmName(se::TargetCudaComputeCapability::Create<
+                             12, 0, FeatureExtension::kAcceleratedFeatures>()),
             "sm_120a");
-  ASSERT_EQ(nvptx::GetSmName(se::CudaComputeCapability{
-                12, 1, FeatureExtension::kAcceleratedFeatures}),
+  ASSERT_EQ(nvptx::GetSmName(se::TargetCudaComputeCapability::Create<
+                             12, 1, FeatureExtension::kAcceleratedFeatures>()),
             "sm_121a");
   // Do not use the extension for a yet-unknown compute capability.
   // https://docs.nvidia.com/cuda/parallel-thread-execution/#release-notes-ptx-release-history
-  ASSERT_EQ(nvptx::GetSmName(se::CudaComputeCapability{10, 9}), "sm_107f");
-  ASSERT_EQ(nvptx::GetSmName(se::CudaComputeCapability{
-                10, 9, FeatureExtension::kAcceleratedFeatures}),
+  ASSERT_EQ(nvptx::GetSmName(se::TargetCudaComputeCapability::Create<10, 9>()),
             "sm_107f");
-  ASSERT_EQ(nvptx::GetSmName(se::CudaComputeCapability{12, 9}), "sm_121f");
-  ASSERT_EQ(nvptx::GetSmName(se::CudaComputeCapability{13, 0}), "sm_121");
+  ASSERT_EQ(nvptx::GetSmName(se::TargetCudaComputeCapability::Create<
+                             10, 9, FeatureExtension::kAcceleratedFeatures>()),
+            "sm_107f");
+  ASSERT_EQ(nvptx::GetSmName(se::TargetCudaComputeCapability::Create<12, 9>()),
+            "sm_121f");
+  ASSERT_EQ(nvptx::GetSmName(se::TargetCudaComputeCapability::Create<13, 0>()),
+            "sm_121");
 }
 
 TEST(UtilsTest, UnknownCapabilityFallsBackToFamilyCompatible) {
-  using FeatureExtension = se::CudaComputeCapability::FeatureExtension;
+  using FeatureExtension = se::TargetCudaComputeCapability::FeatureExtension;
   // Directly supported compute capabilities keep their feature extension.
-  EXPECT_EQ(nvptx::ResolveSupportedComputeCapability(se::CudaComputeCapability{
-                10, 0, FeatureExtension::kAcceleratedFeatures}),
-            (se::CudaComputeCapability{
-                10, 0, FeatureExtension::kAcceleratedFeatures}));
+  EXPECT_EQ(nvptx::ResolveSupportedComputeCapability(
+                se::TargetCudaComputeCapability::B200Accelerated()),
+            se::TargetCudaComputeCapability::B200Accelerated());
   // An unknown compute capability within a known major version falls back to
   // the latest supported minor version with the family compatible extension.
   // This mirrors a yet-unreleased device (e.g. sm_1099a) where ptxas only knows
   // about sm_107f.
-  EXPECT_EQ(nvptx::ResolveSupportedComputeCapability(se::CudaComputeCapability{
-                10, 99, FeatureExtension::kAcceleratedFeatures}),
-            (se::CudaComputeCapability{
-                10, 7, FeatureExtension::kFamilyCompatibleFeatures}));
+  EXPECT_EQ(nvptx::ResolveSupportedComputeCapability(
+                se::TargetCudaComputeCapability::Create<
+                    10, 99, FeatureExtension::kAcceleratedFeatures>()),
+            (se::TargetCudaComputeCapability::Create<
+                10, 7, FeatureExtension::kFamilyCompatibleFeatures>()));
   // When no family-compatible extension is available, don't use any.
-  EXPECT_EQ(nvptx::ResolveSupportedComputeCapability(se::CudaComputeCapability{
-                9, 99, FeatureExtension::kAcceleratedFeatures}),
-            (se::CudaComputeCapability{9, 0, FeatureExtension::kNone}));
+  EXPECT_EQ(nvptx::ResolveSupportedComputeCapability(
+                se::TargetCudaComputeCapability::Create<
+                    9, 99, FeatureExtension::kAcceleratedFeatures>()),
+            se::TargetCudaComputeCapability::Hopper());
 }
 
 TEST(UtilsTest, SM107FallsBackWhenPtxVersionTooLow) {
-  using FeatureExtension = se::CudaComputeCapability::FeatureExtension;
+  using FeatureExtension = se::TargetCudaComputeCapability::FeatureExtension;
   // SM107 requires PTX 9.4. With PTX 8.8 (e.g. CUDA 12.9), it falls back to
   // sm_103f.
   EXPECT_EQ(nvptx::ResolveSupportedComputeCapability(
-                se::CudaComputeCapability{
-                    10, 7, FeatureExtension::kAcceleratedFeatures},
+                se::TargetCudaComputeCapability::Create<
+                    10, 7, FeatureExtension::kAcceleratedFeatures>(),
                 se::SemanticVersion{8, 8, 0}),
-            (se::CudaComputeCapability{
-                10, 3, FeatureExtension::kFamilyCompatibleFeatures}));
+            (se::TargetCudaComputeCapability::Create<
+                10, 3, FeatureExtension::kFamilyCompatibleFeatures>()));
   // With PTX 9.4, SM107 remains sm_107a.
   EXPECT_EQ(nvptx::ResolveSupportedComputeCapability(
-                se::CudaComputeCapability{
-                    10, 7, FeatureExtension::kAcceleratedFeatures},
+                se::TargetCudaComputeCapability::Create<
+                    10, 7, FeatureExtension::kAcceleratedFeatures>(),
                 se::SemanticVersion{9, 4, 0}),
-            (se::CudaComputeCapability{
-                10, 7, FeatureExtension::kAcceleratedFeatures}));
+            (se::TargetCudaComputeCapability::Create<
+                10, 7, FeatureExtension::kAcceleratedFeatures>()));
 
-  EXPECT_EQ(nvptx::GetSmName(
-                se::CudaComputeCapability{
-                    10, 7, FeatureExtension::kAcceleratedFeatures},
-                se::SemanticVersion{8, 8, 0}),
-            "sm_103f");
-  EXPECT_EQ(nvptx::GetSmName(
-                se::CudaComputeCapability{
-                    10, 7, FeatureExtension::kAcceleratedFeatures},
-                se::SemanticVersion{9, 4, 0}),
-            "sm_107a");
+  EXPECT_EQ(
+      nvptx::GetSmName(se::TargetCudaComputeCapability::Create<
+                           10, 7, FeatureExtension::kAcceleratedFeatures>(),
+                       se::SemanticVersion{8, 8, 0}),
+      "sm_103f");
+  EXPECT_EQ(
+      nvptx::GetSmName(se::TargetCudaComputeCapability::Create<
+                           10, 7, FeatureExtension::kAcceleratedFeatures>(),
+                       se::SemanticVersion{9, 4, 0}),
+      "sm_107a");
 }
 
 using VersionPair = std::pair<se::SemanticVersion, se::SemanticVersion>;
@@ -209,8 +214,8 @@ TEST_P(CompileToPtxVersionTest, UsesMinimumOfLlvmAndProviderVersions) {
       llvm::ConstantInt::get(llvm::Type::getInt32Ty(context), 0), "gv");
 
   absl::StatusOr<std::string> ptx = nvptx::CompileToPtx(
-      &module, se::GpuComputeCapability(se::CudaComputeCapability::Ampere()),
-      DebugOptions(), /*configure_target=*/nullptr,
+      &module, se::TargetCudaComputeCapability::Ampere(), DebugOptions(),
+      /*configure_target=*/nullptr,
       /*max_ptx_isa_version=*/GetParam().max_ptx_isa_version);
   ASSERT_THAT(ptx, ::absl_testing::IsOk());
   std::string expected_ptx_version;
@@ -240,6 +245,44 @@ INSTANTIATE_TEST_SUITE_P(
                  ? absl::StrCat("provider_", *data.param.max_ptx_isa_version)
                  : "no_provider_limit";
     });
+
+TEST(UtilsTest, CompileToPtxTargetFeatureExtensions) {
+  auto compile = [](se::TargetCudaComputeCapability target_cc) {
+    llvm::LLVMContext context;
+    llvm::Module module("test", context);
+    new llvm::GlobalVariable(
+        module, llvm::Type::getInt32Ty(context), true,
+        llvm::GlobalValue::ExternalLinkage,
+        llvm::ConstantInt::get(llvm::Type::getInt32Ty(context), 0), "gv");
+    return nvptx::CompileToPtx(&module, target_cc, DebugOptions());
+  };
+
+  EXPECT_THAT(
+      compile(se::TargetCudaComputeCapability::H100Accelerated()),
+      ::absl_testing::IsOkAndHolds(::testing::HasSubstr(".target sm_90a")));
+  EXPECT_THAT(
+      compile(se::TargetCudaComputeCapability::BlackwellFamily()),
+      ::absl_testing::IsOkAndHolds(::testing::HasSubstr(".target sm_100f")));
+  EXPECT_THAT(
+      compile(se::TargetCudaComputeCapability::Create<12, 0>()),
+      ::absl_testing::IsOkAndHolds(::testing::HasSubstr(".target sm_120")));
+}
+
+TEST(UtilsTest, CompileToPtxLegacyGpuComputeCapabilityOverload) {
+  llvm::LLVMContext context;
+  llvm::Module module("test", context);
+  new llvm::GlobalVariable(
+      module, llvm::Type::getInt32Ty(context), true,
+      llvm::GlobalValue::ExternalLinkage,
+      llvm::ConstantInt::get(llvm::Type::getInt32Ty(context), 0), "gv");
+
+  EXPECT_THAT(
+      nvptx::CompileToPtx(&module,
+                          se::GpuComputeCapability(
+                              se::CudaComputeCapability::H100Accelerated()),
+                          DebugOptions()),
+      ::absl_testing::IsOkAndHolds(::testing::HasSubstr(".target sm_90a")));
+}
 
 }  // namespace
 }  // namespace gpu
