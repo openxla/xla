@@ -466,7 +466,8 @@ message DebugOptions {
     RAGGED_ALL_TO_ALL_IMPL_REFERENCE_DECOMPOSER = 3;
 
     // GXL vendor backend, for testing. Requires a GxlCommunicator; a missing
-    // communicator is an error. The multi-host decomposer stays enabled.
+    // communicator is an error. The multi-host decomposer is not run, because
+    // GXL provides a GIN-like interface where NCCL GIN is unavailable.
     RAGGED_ALL_TO_ALL_IMPL_GXL = 4;
   }
 
@@ -1455,9 +1456,9 @@ message DebugOptions {
   // Paths to files with ptx code.
   repeated string xla_gpu_ptx_file = 127;
 
-  // Deprecated: still honored. Memory mode for the ragged-all-to-all
-  // operation. In symmetric mode, the put/signal path is used. See
-  // CollectivesMode for details.
+  // Deprecated: use xla_gpu_ragged_all_to_all_impl. Still honored until July
+  // 2027. Memory mode for the ragged-all-to-all operation. In symmetric mode,
+  // the put/signal path is used. See CollectivesMode for details.
   optional CollectivesMode xla_gpu_ragged_all_to_all_mode = 482;
 
   // Selects the ragged-all-to-all implementation. Default is one_shot.
@@ -1557,8 +1558,8 @@ message DebugOptions {
   optional bool xla_gpu_unsupported_enable_ragged_all_to_all_decomposer = 350;
 
   // Deprecated: chosen by xla_gpu_ragged_all_to_all_impl. Off for
-  // device_kernel so inter-slice traffic stays on GIN. On for one_shot,
-  // nccl_fallback, and gxl.
+  // device_kernel and gxl so inter-slice traffic stays on GIN. On for
+  // one_shot and nccl_fallback.
   // Internal testing flag to switch RaggedAllToAllMultiHostDecomposer on or
   // off.
   optional bool

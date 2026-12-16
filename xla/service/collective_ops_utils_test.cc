@@ -1770,7 +1770,7 @@ TEST(ResolveRaggedAllToAllImplTest, GxlImplRequiresCommunicatorPath) {
   EXPECT_FALSE(selection.use_device_kernel);
   EXPECT_FALSE(selection.allow_nccl_fallback);
   EXPECT_FALSE(selection.reference_decomposer);
-  EXPECT_TRUE(selection.multi_host_decomposer);
+  EXPECT_FALSE(selection.multi_host_decomposer);
   EXPECT_FALSE(selection.force_symmetric_buffer);
 }
 

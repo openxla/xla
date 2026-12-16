@@ -1025,6 +1025,20 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         return true;
       };
 
+  auto setter_for_xla_gpu_ragged_all_to_all_impl =
+      [debug_options](const std::string& value) {
+        std::string upper = absl::AsciiStrToUpper(value);
+        if (!absl::StartsWith(upper, "RAGGED_ALL_TO_ALL_IMPL_")) {
+          upper = absl::StrCat("RAGGED_ALL_TO_ALL_IMPL_", upper);
+        }
+        DebugOptions::RaggedAllToAllImpl impl;
+        if (!DebugOptions::RaggedAllToAllImpl_Parse(upper, &impl)) {
+          return false;
+        }
+        debug_options->set_xla_gpu_ragged_all_to_all_impl(impl);
+        return true;
+      };
+
   // Generic setter for CollectivesMode enum fields. Accepts case-insensitive
   // values: "private", "symmetric", "peer".
   auto collectives_mode_setter_for =
@@ -3847,8 +3861,8 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         debug_options
             ->xla_gpu_unsupported_enable_ragged_all_to_all_multi_host_decomposer(),  // NOLINT(whitespace/line_length)
         "DEPRECATED: chosen by --xla_gpu_ragged_all_to_all_impl. Off for "
-        "device_kernel, so the device kernel's inter-slice traffic stays on "
-        "GIN. On for one_shot, nccl_fallback, and gxl. Internal: Enable the "
+        "device_kernel and gxl, so inter-slice traffic stays on GIN. On for "
+        "one_shot and nccl_fallback. Internal: Enable the "
         "RaggedAllToAllMultiHostDecomposer, an experimental pass to decompose "
         "ragged-all-to-all operation in intra-host and inter-host parts."));
     flag_list->push_back(tsl::Flag(
@@ -4062,37 +4076,20 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
                   collectives_mode_setter_for(
                       &DebugOptions::set_xla_gpu_ragged_all_to_all_mode),
                   absl::StrCat(debug_options->xla_gpu_ragged_all_to_all_mode()),
-                  "DEPRECATED: still honored. Memory mode for "
-                  "ragged-all-to-all: private, symmetric, peer. In symmetric "
-                  "mode, the put/signal path is used. See CollectivesMode for "
-                  "details."));
+                  "DEPRECATED: use --xla_gpu_ragged_all_to_all_impl. Still "
+                  "honored until July 2027. Memory mode for ragged-all-to-all: "
+                  "private, symmetric, peer. In symmetric mode, the put/signal "
+                  "path is used. See CollectivesMode for details."));
     flag_list->push_back(tsl::Flag(
         "xla_gpu_ragged_all_to_all_impl",
-        [debug_options](const std::string& value) {
-          std::string upper = absl::AsciiStrToUpper(value);
-          if (!absl::StartsWith(upper, "RAGGED_ALL_TO_ALL_IMPL_")) {
-            upper = absl::StrCat("RAGGED_ALL_TO_ALL_IMPL_", upper);
-          }
-          DebugOptions::RaggedAllToAllImpl impl;
-          if (!DebugOptions::RaggedAllToAllImpl_Parse(upper, &impl)) {
-            return false;
-          }
-          debug_options->set_xla_gpu_ragged_all_to_all_impl(impl);
-          return true;
-        },
-        [](DebugOptions::RaggedAllToAllImpl impl) {
-          constexpr absl::string_view kPrefix = "RAGGED_ALL_TO_ALL_IMPL_";
-          std::string name = DebugOptions::RaggedAllToAllImpl_Name(impl);
-          if (absl::StartsWith(name, kPrefix)) {
-            name.erase(0, kPrefix.size());
-          }
-          return absl::AsciiStrToLower(name);
-        }(debug_options->xla_gpu_ragged_all_to_all_impl()),
+        setter_for_xla_gpu_ragged_all_to_all_impl,
+        DebugOptions::RaggedAllToAllImpl_Name(
+            debug_options->xla_gpu_ragged_all_to_all_impl()),
         "Ragged-all-to-all implementation: one_shot (default; one-shot kernel, "
         "NCCL barrier, multi-host decomposer), device_kernel (opt-in; LSA "
         "local and GIN remote, multi-host decomposer off), nccl_fallback "
         "(opt-in host NCCL Send/Recv, multi-host decomposer on), gxl "
-        "(testing; requires a GXL communicator, multi-host decomposer on), or "
+        "(testing; requires a GXL communicator, multi-host decomposer off), or "
         "reference_decomposer (debug HLO rewrite). Deprecated per-kernel flags "
         "are still honored when impl is one_shot."));
     flag_list->push_back(

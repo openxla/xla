@@ -783,7 +783,8 @@ TEST(RaggedAllToAllImplParsingTest, CaseInsensitive) {
 
   const std::string usage = tsl::Flags::Usage("", flag_objects);
   EXPECT_THAT(usage,
-              HasSubstr("--xla_gpu_ragged_all_to_all_impl=\"one_shot\""));
+              HasSubstr("--xla_gpu_ragged_all_to_all_impl=\"RAGGED_ALL_TO_ALL_"
+                        "IMPL_ONE_SHOT\""));
 }
 
 TEST(CollectivesModeParsingTest, CaseInsensitive) {

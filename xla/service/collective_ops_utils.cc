@@ -965,6 +965,7 @@ void WarnDeprecatedRaggedAllToAllFlags(absl::Span<const std::string> flags,
       "Deprecated ragged-all-to-all flag(s) ", absl::StrJoin(flags, ", "),
       honored ? " are still honored. "
               : " are ignored because xla_gpu_ragged_all_to_all_impl is set. ",
+      "They will be removed in July 2027. "
       "Use --xla_gpu_ragged_all_to_all_impl=one_shot|device_kernel|"
       "nccl_fallback|gxl|reference_decomposer.");
   if (disabled_multi_host_decomposer) {
@@ -988,9 +989,9 @@ void WarnDeprecatedRaggedAllToAllMode(const DebugOptions& opts) {
   static absl::once_flag once;
   absl::call_once(once, [] {
     LOG(WARNING)
-        << "Deprecated flag xla_gpu_ragged_all_to_all_mode is still honored. "
-           "Use --xla_gpu_ragged_all_to_all_impl to select the "
-           "ragged-all-to-all implementation.";
+        << "Deprecated flag xla_gpu_ragged_all_to_all_mode is still honored "
+           "until July 2027. Use --xla_gpu_ragged_all_to_all_impl to select "
+           "the ragged-all-to-all implementation.";
   });
 }
 
@@ -1032,7 +1033,7 @@ void ApplyRaggedAllToAllImpl(RaggedAllToAllImplSelection& selection) {
       selection.use_device_kernel = false;
       selection.allow_nccl_fallback = false;
       selection.reference_decomposer = false;
-      selection.multi_host_decomposer = true;
+      selection.multi_host_decomposer = false;
       selection.force_symmetric_buffer = false;
       selection.enable_gxl = true;
       break;
