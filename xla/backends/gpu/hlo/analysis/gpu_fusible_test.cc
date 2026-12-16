@@ -2310,6 +2310,44 @@ ENTRY main {
               Optional(32));
 }
 
+TEST_F(GpuFusibleTest, InlinedOperandsDoNotHideKernelParameters) {
+  // A consumer with many scalar constant operands, and a producer that brings
+  // the number of array operands over MaxOperandsAndOutputsPerFusion().
+  const int num_consumer_arrays = MaxOperandsAndOutputsPerFusion() / 2 + 12;
+  const int num_producer_arrays = MaxOperandsAndOutputsPerFusion() / 2 + 2;
+  std::string hlo = "HloModule m\n\nENTRY main {\n";
+  std::string consumer_operands = "%producer";
+  std::string producer_operands;
+  for (int i = 0; i < num_consumer_arrays; ++i) {
+    absl::StrAppend(&hlo, "  %p", i, " = f32[1] parameter(", i, ")\n  %c", i,
+                    " = f32[1] constant({", i, "})\n");
+    absl::StrAppend(&consumer_operands, ", %p", i, ", %c", i);
+  }
+  for (int i = 0; i < num_producer_arrays; ++i) {
+    absl::StrAppend(&hlo, "  %q", i, " = f32[1] parameter(",
+                    num_consumer_arrays + i, ")\n");
+    absl::StrAppend(&producer_operands, i > 0 ? ", %q" : "%q", i);
+  }
+  absl::StrAppend(
+      &hlo, "  %producer = f32[", num_producer_arrays, "] concatenate(",
+      producer_operands, "), dimensions={0}\n  ROOT %consumer = f32[",
+      num_producer_arrays + 2 * num_consumer_arrays, "] concatenate(",
+      consumer_operands, "), dimensions={0}\n}\n");
+  auto module = ParseAndReturnVerifiedModule(hlo).value();
+  const HloInstruction* consumer =
+      module->entry_computation()->root_instruction();
+  const HloInstruction* producer = consumer->operand(0);
+  auto is_constant = [](const HloInstruction* operand) {
+    return operand->opcode() == HloOpcode::kConstant;
+  };
+
+  EXPECT_TRUE(FusionFitsInParameterLimit(*consumer, *consumer->operand(1),
+                                         /*is_consumer_producer_fusion=*/true,
+                                         is_constant));
+  EXPECT_FALSE(FusionFitsInParameterLimit(
+      *consumer, *producer, /*is_consumer_producer_fusion=*/true, is_constant));
+}
+
 }  // namespace
 }  // namespace gpu
 }  // namespace xla
