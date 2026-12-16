@@ -38,6 +38,7 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api_memory_descriptions_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_shardings_extension.h"
 #include "xla/pjrt/distributed/key_value_store_interface.h"
+#include "xla/pjrt/pjrt_abi_version.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_device_description.h"
@@ -288,6 +289,14 @@ struct PJRT_PhaseCompiler {
 
 struct PJRT_AsyncTrackingEvent {
   std::unique_ptr<xla::ScopedAsyncTrackingEvent> event;
+};
+
+struct PJRT_RuntimeAbiVersion {
+  std::unique_ptr<xla::PjRtRuntimeAbiVersion> version;
+};
+
+struct PJRT_ExecutableAbiVersion {
+  std::unique_ptr<xla::PjRtExecutableAbiVersion> version;
 };
 
 namespace pjrt {

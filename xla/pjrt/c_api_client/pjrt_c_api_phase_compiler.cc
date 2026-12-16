@@ -34,6 +34,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
+#include "xla/pjrt/c/pjrt_c_api_abi_version_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_helpers.h"
 #include "xla/pjrt/c/pjrt_c_api_layouts_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_phase_compile_extension.h"
@@ -42,6 +43,7 @@ limitations under the License.
 #include "xla/pjrt/maybe_owning_mlir_module.h"
 #include "xla/pjrt/mlir_to_hlo.h"
 #include "xla/pjrt/partial_program_utils.h"
+#include "xla/pjrt/pjrt_abi_version.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_executable.h"
@@ -120,6 +122,23 @@ absl::Status RequireV2PhaseCompileExtension(
   if (!HasV2PhaseCompileExtension(phase_compile_extension)) {
     return absl::UnimplementedError(
         "PhaseCompile extension does not implement v2.");
+  }
+  return absl::OkStatus();
+}
+
+bool HasV3PhaseCompileExtension(
+    const PJRT_PhaseCompile_Extension* phase_compile_extension) {
+  return phase_compile_extension != nullptr &&
+         phase_compile_extension->base.struct_size >=
+             PJRT_STRUCT_SIZE(PJRT_PhaseCompile_Extension,
+                              relocatable_get_abi_version);
+}
+
+absl::Status RequireV3PhaseCompileExtension(
+    const PJRT_PhaseCompile_Extension* phase_compile_extension) {
+  if (!HasV3PhaseCompileExtension(phase_compile_extension)) {
+    return absl::UnimplementedError(
+        "PhaseCompile extension does not implement v3.");
   }
   return absl::OkStatus();
 }
@@ -753,6 +772,46 @@ PjRtCApiRelocatable::GetParameterOutputAliases() const {
     out.emplace_back(args.parameter_indices[i], args.output_indices[i]);
   }
   return out;
+}
+
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI
+absl::StatusOr<std::unique_ptr<PjRtExecutableAbiVersion>>
+PjRtCApiRelocatable::GetAbiVersion() const {
+  ABSL_RETURN_IF_ERROR(
+      RequireV3PhaseCompileExtension(phase_compile_extension_));
+  if (phase_compile_extension_->relocatable_get_abi_version == nullptr) {
+    return absl::UnimplementedError(
+        "PhaseCompile extension does not implement "
+        "relocatable_get_abi_version.");
+  }
+  PJRT_AbiVersion_Extension* abi_version_extension =
+      pjrt::FindExtension<PJRT_AbiVersion_Extension>(
+          c_api_, PJRT_Extension_Type::PJRT_Extension_Type_AbiVersion);
+  if (abi_version_extension == nullptr) {
+    return absl::UnimplementedError(
+        "AbiVersion extension not implemented in this PJRT plugin.");
+  }
+  if (abi_version_extension->base.struct_size <
+          PJRT_STRUCT_SIZE(PJRT_AbiVersion_Extension,
+                           executable_abi_version_platform_id) ||
+      abi_version_extension->executable_abi_version_destroy == nullptr ||
+      abi_version_extension->executable_abi_version_to_proto == nullptr ||
+      abi_version_extension->executable_abi_version_platform_id == nullptr) {
+    return absl::UnimplementedError(
+        "AbiVersion extension does not implement required executable ABI "
+        "version callbacks.");
+  }
+
+  PJRT_Relocatable_GetAbiVersion_Args args;
+  args.struct_size = PJRT_Relocatable_GetAbiVersion_Args_STRUCT_SIZE;
+  args.extension_start = nullptr;
+  args.relocatable = c_relocatable();
+  args.abi_version = nullptr;
+
+  RETURN_STATUS_IF_PJRT_ERROR(
+      phase_compile_extension_->relocatable_get_abi_version(&args), c_api_);
+  return std::make_unique<PjRtCApiExecutableAbiVersion>(
+      args.abi_version, c_api_, abi_version_extension);
 }
 
 }  // namespace xla

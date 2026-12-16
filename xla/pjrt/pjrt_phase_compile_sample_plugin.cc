@@ -52,20 +52,25 @@ limitations under the License.
 #include "xla/hlo/translate/stablehlo.h"
 #include "xla/layout_util.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
+#include "xla/pjrt/c/pjrt_c_api_abi_version_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_helpers.h"
 #include "xla/pjrt/c/pjrt_c_api_layouts_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_phase_compile_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_phase_compile_internal.h"
 #include "xla/pjrt/c/pjrt_c_api_status_utils.h"
 #include "xla/pjrt/c/pjrt_c_api_wrapper_impl.h"
+#include "xla/pjrt/extensions/abi_version/abi_version_extension.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
+#include "xla/pjrt/pjrt_abi_version.h"
 #include "xla/pjrt/pjrt_client.h"
+#include "xla/pjrt/pjrt_common.h"
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/pjrt/pjrt_layout.h"
 #include "xla/pjrt/pjrt_relocatable.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_client_options.h"
 #include "xla/pjrt/plugin/xla_cpu/xla_cpu_pjrt_client.h"
+#include "xla/pjrt/proto/pjrt_abi_version.pb.h"
 #include "xla/pjrt/proto/pjrt_partial_program.pb.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -384,6 +389,51 @@ SampleRelocatable::GetOutputLayouts() const {
   return layouts;
 }
 
+namespace {
+
+class SampleExecutableAbiVersion final : public xla::PjRtExecutableAbiVersion {
+ public:
+  absl::StatusOr<xla::PjRtExecutableAbiVersionProto> ToProto() const override {
+    xla::PjRtExecutableAbiVersionProto proto;
+    proto.set_platform(xla::CpuId());
+    proto.set_version("sample_relocatable_abi_v1");
+    return proto;
+  }
+
+  xla::PjRtPlatformId platform_id() const override { return xla::CpuId(); }
+};
+
+PJRT_Error* SampleRuntimeAbiVersionFromProto(
+    PJRT_RuntimeAbiVersion_FromProto_Args* args) {
+  return pjrt::CommonRuntimeAbiVersionFromProto(
+      [](const xla::PjRtRuntimeAbiVersionProto&) {
+        return absl::UnimplementedError(
+            "SampleRuntimeAbiVersionFromProto is not implemented.");
+      },
+      args);
+}
+
+PJRT_Error* SampleExecutableAbiVersionFromProto(
+    PJRT_ExecutableAbiVersion_FromProto_Args* args) {
+  return pjrt::CommonExecutableAbiVersionFromProto(
+      [](const xla::PjRtExecutableAbiVersionProto& proto)
+          -> absl::StatusOr<std::unique_ptr<xla::PjRtExecutableAbiVersion>> {
+        if (proto.platform() != xla::CpuId()) {
+          return absl::InvalidArgumentError(
+              "Unexpected platform in SampleExecutableAbiVersion.");
+        }
+        return std::make_unique<SampleExecutableAbiVersion>();
+      },
+      args);
+}
+
+}  // namespace
+
+absl::StatusOr<std::unique_ptr<xla::PjRtExecutableAbiVersion>>
+SampleRelocatable::GetAbiVersion() const {
+  return std::make_unique<SampleExecutableAbiVersion>();
+}
+
 absl::Status SamplePhaseCompiler::RegisterAllPhases() {
   xla::CompilationPhaseFunctions phase_functions;
   phase_functions.compiler = PhaseCompiler;
@@ -491,8 +541,12 @@ PJRT_Error* PJRT_CpuDeviceTopology_Create(
 const PJRT_Api* GetSamplePhaseCompilePjrtApi() {
   static PJRT_PhaseCompile_Extension phase_compile_extension =
       pjrt::phase_compile_sample_plugin::CreateSamplePhaseCompileExtension();
+  static PJRT_AbiVersion_Extension abi_version_extension =
+      pjrt::CreateAbiVersionExtension(SampleRuntimeAbiVersionFromProto,
+                                      SampleExecutableAbiVersionFromProto,
+                                      &phase_compile_extension.base);
   static PJRT_Layouts_Extension layouts_extension =
-      pjrt::CreateLayoutsExtension(&phase_compile_extension.base);
+      pjrt::CreateLayoutsExtension(&abi_version_extension.base);
 
   static const PJRT_Api pjrt_api = pjrt::CreatePjrtApi(
       PJRT_Client_Create, nullptr, PJRT_CpuDeviceTopology_Create,

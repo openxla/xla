@@ -233,6 +233,7 @@ cc_library(
     hdrs = ["pjrt_c_api_phase_compile_extension.h"],
     visibility = ["//visibility:public"],
     deps = [
+        ":pjrt_c_api_abi_version_extension_hdrs",
         ":pjrt_c_api_hdrs",
         ":pjrt_c_api_layouts_extension_hdrs",
     ],
@@ -244,6 +245,7 @@ cc_library(
     hdrs = ["pjrt_c_api_phase_compile_internal.h"],
     visibility = ["//visibility:public"],
     deps = [
+        ":pjrt_c_api_abi_version_extension_hdrs",
         ":pjrt_c_api_hdrs",
         ":pjrt_c_api_helpers",
         ":pjrt_c_api_layouts_extension_hdrs",
@@ -255,6 +257,7 @@ cc_library(
         "//xla/pjrt:maybe_owning_mlir_module",
         "//xla/pjrt:mlir_to_hlo",
         "//xla/pjrt:partial_program_utils",
+        "//xla/pjrt:pjrt_abi_version",
         "//xla/pjrt:pjrt_client",
         "//xla/pjrt:pjrt_compiler",
         "//xla/pjrt:pjrt_executable",
@@ -485,6 +488,7 @@ cc_library(
         "//xla/hlo/ir:hlo",
         "//xla/pjrt:maybe_owning_mlir_module",
         "//xla/pjrt:mlir_to_hlo",
+        "//xla/pjrt:pjrt_abi_version",
         "//xla/pjrt:pjrt_client",
         "//xla/pjrt:pjrt_common",
         "//xla/pjrt:pjrt_compiler",
