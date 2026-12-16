@@ -266,7 +266,6 @@ class CudaExecutor : public GpuExecutor {
     friend class CudaExecutor;
     absl::Status Initialize(uint64_t size, int num_devices,
                             const GpuExecutor* gpu_executor);
-    // Context of the executor that created the multicast object.
     CudaContext* context_;
     CUmemGenericAllocationHandle handle_;
     uint64_t padded_size_;
