@@ -50,11 +50,13 @@ TEST(CachingCompilationProviderTest, CachingCompileCallsWorks) {
   CachingCompilationProvider caching_compilation_provider(
       std::move(mock_compilation_provider));
 
-  EXPECT_THAT(caching_compilation_provider.Compile(CudaComputeCapability{10, 0},
-                                                   "ptx", CompilationOptions()),
+  EXPECT_THAT(caching_compilation_provider.Compile(
+                  TargetCudaComputeCapability::Blackwell(), "ptx",
+                  CompilationOptions()),
               absl_testing::IsOkAndHolds(kAssembly));
-  EXPECT_THAT(caching_compilation_provider.Compile(CudaComputeCapability{10, 0},
-                                                   "ptx", CompilationOptions()),
+  EXPECT_THAT(caching_compilation_provider.Compile(
+                  TargetCudaComputeCapability::Blackwell(), "ptx",
+                  CompilationOptions()),
               absl_testing::IsOkAndHolds(kAssembly));
 }
 
@@ -73,10 +75,12 @@ TEST(CachingCompilationProviderTest,
       std::move(mock_compilation_provider));
 
   EXPECT_THAT(caching_compilation_provider.CompileToRelocatableModule(
-                  CudaComputeCapability{10, 0}, "ptx", CompilationOptions()),
+                  TargetCudaComputeCapability::Blackwell(), "ptx",
+                  CompilationOptions()),
               absl_testing::IsOkAndHolds(kModule));
   EXPECT_THAT(caching_compilation_provider.CompileToRelocatableModule(
-                  CudaComputeCapability{10, 0}, "ptx", CompilationOptions()),
+                  TargetCudaComputeCapability::Blackwell(), "ptx",
+                  CompilationOptions()),
               absl_testing::IsOkAndHolds(kModule));
 }
 
@@ -95,11 +99,13 @@ TEST(CachingCompilationProviderTest, ComputeCapabilityMattersInCompileCall) {
   CachingCompilationProvider caching_compilation_provider(
       std::move(mock_compilation_provider));
 
-  EXPECT_THAT(caching_compilation_provider.Compile(CudaComputeCapability{10, 0},
-                                                   "ptx", CompilationOptions()),
+  EXPECT_THAT(caching_compilation_provider.Compile(
+                  TargetCudaComputeCapability::Blackwell(), "ptx",
+                  CompilationOptions()),
               absl_testing::IsOkAndHolds(kAssembly1));
-  EXPECT_THAT(caching_compilation_provider.Compile(CudaComputeCapability{11, 0},
-                                                   "ptx", CompilationOptions()),
+  EXPECT_THAT(caching_compilation_provider.Compile(
+                  TargetCudaComputeCapability::Create<11, 0>(), "ptx",
+                  CompilationOptions()),
               absl_testing::IsOkAndHolds(kAssembly2));
 }
 
@@ -120,10 +126,12 @@ TEST(CachingCompilationProviderTest,
       std::move(mock_compilation_provider));
 
   EXPECT_THAT(caching_compilation_provider.CompileToRelocatableModule(
-                  CudaComputeCapability{10, 0}, "ptx", CompilationOptions()),
+                  TargetCudaComputeCapability::Blackwell(), "ptx",
+                  CompilationOptions()),
               absl_testing::IsOkAndHolds(kModule1));
   EXPECT_THAT(caching_compilation_provider.CompileToRelocatableModule(
-                  CudaComputeCapability{11, 0}, "ptx", CompilationOptions()),
+                  TargetCudaComputeCapability::Create<11, 0>(), "ptx",
+                  CompilationOptions()),
               absl_testing::IsOkAndHolds(kModule2));
 }
 
@@ -143,10 +151,12 @@ TEST(CachingCompilationProviderTest, PtxMattersInCompileCall) {
       std::move(mock_compilation_provider));
 
   EXPECT_THAT(caching_compilation_provider.Compile(
-                  CudaComputeCapability{10, 0}, "ptx1", CompilationOptions()),
+                  TargetCudaComputeCapability::Blackwell(), "ptx1",
+                  CompilationOptions()),
               absl_testing::IsOkAndHolds(kAssembly1));
   EXPECT_THAT(caching_compilation_provider.Compile(
-                  CudaComputeCapability{10, 0}, "ptx2", CompilationOptions()),
+                  TargetCudaComputeCapability::Blackwell(), "ptx2",
+                  CompilationOptions()),
               absl_testing::IsOkAndHolds(kAssembly2));
 }
 
@@ -167,10 +177,12 @@ TEST(CachingCompilationProviderTest,
       std::move(mock_compilation_provider));
 
   EXPECT_THAT(caching_compilation_provider.CompileToRelocatableModule(
-                  CudaComputeCapability{10, 0}, "ptx1", CompilationOptions()),
+                  TargetCudaComputeCapability::Blackwell(), "ptx1",
+                  CompilationOptions()),
               absl_testing::IsOkAndHolds(kModule1));
   EXPECT_THAT(caching_compilation_provider.CompileToRelocatableModule(
-                  CudaComputeCapability{10, 0}, "ptx2", CompilationOptions()),
+                  TargetCudaComputeCapability::Blackwell(), "ptx2",
+                  CompilationOptions()),
               absl_testing::IsOkAndHolds(kModule2));
 }
 
@@ -190,14 +202,14 @@ TEST(CachingCompilationProviderTest, CompileOptionsMatterInCompileCall) {
       std::move(mock_compilation_provider));
 
   CompilationOptions options1;
-  EXPECT_THAT(caching_compilation_provider.Compile(CudaComputeCapability{10, 0},
-                                                   "ptx", options1),
+  EXPECT_THAT(caching_compilation_provider.Compile(
+                  TargetCudaComputeCapability::Blackwell(), "ptx", options1),
               absl_testing::IsOkAndHolds(kAssembly1));
 
   CompilationOptions options2;
   options2.cancel_if_reg_spill = true;
-  EXPECT_THAT(caching_compilation_provider.Compile(CudaComputeCapability{10, 0},
-                                                   "ptx", options2),
+  EXPECT_THAT(caching_compilation_provider.Compile(
+                  TargetCudaComputeCapability::Blackwell(), "ptx", options2),
               absl_testing::IsOkAndHolds(kAssembly2));
 }
 
@@ -219,13 +231,13 @@ TEST(CachingCompilationProviderTest,
 
   CompilationOptions options1;
   EXPECT_THAT(caching_compilation_provider.CompileToRelocatableModule(
-                  CudaComputeCapability{10, 0}, "ptx", options1),
+                  TargetCudaComputeCapability::Blackwell(), "ptx", options1),
               absl_testing::IsOkAndHolds(kModule1));
 
   CompilationOptions options2;
   options2.cancel_if_reg_spill = true;
   EXPECT_THAT(caching_compilation_provider.CompileToRelocatableModule(
-                  CudaComputeCapability{10, 0}, "ptx", options2),
+                  TargetCudaComputeCapability::Blackwell(), "ptx", options2),
               absl_testing::IsOkAndHolds(kModule2));
 }
 
@@ -256,12 +268,12 @@ TEST(CachingCompilationProviderTest, CompileAndLinkCachesCompilationStep) {
 
   EXPECT_THAT(
       caching_compilation_provider.CompileAndLink(
-          CudaComputeCapability{10, 0},
+          TargetCudaComputeCapability::Blackwell(),
           {Ptx{"ptx"}, kPrecompiledRelocatableModule}, CompilationOptions()),
       absl_testing::IsOkAndHolds(kAssembly));
   EXPECT_THAT(
       caching_compilation_provider.CompileAndLink(
-          CudaComputeCapability{10, 0},
+          TargetCudaComputeCapability::Blackwell(),
           {Ptx{"ptx"}, kPrecompiledRelocatableModule}, CompilationOptions()),
       absl_testing::IsOkAndHolds(kAssembly));
 }
@@ -287,10 +299,10 @@ TEST(CachingCompilationProviderTest, ParallelCompilationWorks) {
 
   for (int i = 0; i < pool.NumThreads(); ++i) {
     pool.Schedule([&]() {
-      EXPECT_THAT(
-          caching_compilation_provider.Compile(CudaComputeCapability{10, 0},
-                                               "ptx", CompilationOptions()),
-          absl_testing::IsOkAndHolds(kAssembly));
+      EXPECT_THAT(caching_compilation_provider.Compile(
+                      TargetCudaComputeCapability::Blackwell(), "ptx",
+                      CompilationOptions()),
+                  absl_testing::IsOkAndHolds(kAssembly));
     });
   }
 }
@@ -317,10 +329,10 @@ TEST(CachingCompilationProviderTest,
 
   for (int i = 0; i < pool.NumThreads(); ++i) {
     pool.Schedule([&]() {
-      EXPECT_THAT(
-          caching_compilation_provider.CompileToRelocatableModule(
-              CudaComputeCapability{10, 0}, "ptx", CompilationOptions()),
-          absl_testing::IsOkAndHolds(kModule));
+      EXPECT_THAT(caching_compilation_provider.CompileToRelocatableModule(
+                      TargetCudaComputeCapability::Blackwell(), "ptx",
+                      CompilationOptions()),
+                  absl_testing::IsOkAndHolds(kModule));
     });
   }
 }
@@ -349,7 +361,8 @@ TEST(CachingCompilationProviderTest, CompilationInterlockWorks) {
 
   pool.Schedule([&]() {
     EXPECT_THAT(caching_compilation_provider.Compile(
-                    CudaComputeCapability{10, 0}, "ptx", CompilationOptions()),
+                    TargetCudaComputeCapability::Blackwell(), "ptx",
+                    CompilationOptions()),
                 absl_testing::IsOkAndHolds(kAssembly));
   });
   pool.Schedule([&]() {
@@ -362,7 +375,8 @@ TEST(CachingCompilationProviderTest, CompilationInterlockWorks) {
     // This call makes sure we mutate the cache while the other compilation is
     // still running.
     EXPECT_THAT(caching_compilation_provider.Compile(
-                    CudaComputeCapability{10, 0}, "ptx2", CompilationOptions()),
+                    TargetCudaComputeCapability::Blackwell(), "ptx2",
+                    CompilationOptions()),
                 absl_testing::IsOkAndHolds(kAssembly));
     // Then we let the other compilation finish
     absl::MutexLock lock(mutex);
@@ -395,7 +409,8 @@ TEST(CachingCompilationProviderTest,
 
   pool.Schedule([&]() {
     EXPECT_THAT(caching_compilation_provider.CompileToRelocatableModule(
-                    CudaComputeCapability{10, 0}, "ptx", CompilationOptions()),
+                    TargetCudaComputeCapability::Blackwell(), "ptx",
+                    CompilationOptions()),
                 absl_testing::IsOkAndHolds(kModule));
   });
   pool.Schedule([&]() {
@@ -408,12 +423,36 @@ TEST(CachingCompilationProviderTest,
     // This call makes sure we mutate the cache while the other compilation is
     // still running.
     EXPECT_THAT(caching_compilation_provider.CompileToRelocatableModule(
-                    CudaComputeCapability{10, 0}, "ptx2", CompilationOptions()),
+                    TargetCudaComputeCapability::Blackwell(), "ptx2",
+                    CompilationOptions()),
                 absl_testing::IsOkAndHolds(kModule));
     // Then we let the other compilation finish
     absl::MutexLock lock(mutex);
     compilation_supposed_to_be_done = true;
   });
+}
+
+TEST(CachingCompilationProviderTest, FeatureExtensionMattersInCompileCall) {
+  auto mock_compilation_provider = std::make_unique<MockCompilationProvider>();
+  const Assembly kAssembly1{std::vector<uint8_t>{0x01, 0x02, 0x03}};
+  const Assembly kAssembly2{std::vector<uint8_t>{0x04, 0x05, 0x06}};
+
+  EXPECT_CALL(*mock_compilation_provider, Compile)
+      .Times(2)
+      .WillOnce(Return(kAssembly1))
+      .WillOnce(Return(kAssembly2));
+
+  CachingCompilationProvider caching_compilation_provider(
+      std::move(mock_compilation_provider));
+
+  EXPECT_THAT(
+      caching_compilation_provider.Compile(
+          TargetCudaComputeCapability::Hopper(), "ptx", CompilationOptions()),
+      absl_testing::IsOkAndHolds(kAssembly1));
+  EXPECT_THAT(caching_compilation_provider.Compile(
+                  TargetCudaComputeCapability::H100Accelerated(), "ptx",
+                  CompilationOptions()),
+              absl_testing::IsOkAndHolds(kAssembly2));
 }
 
 TEST(CachingCompilationProviderTest,

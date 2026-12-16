@@ -60,7 +60,7 @@ TEST(SelectKThunkProtoDeserializationTest, SelectKThunkBackwardCompatibility) {
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<Thunk> deserialized,
       DeserializeSelectKThunkProto(thunk_info, proto, buffer_allocations,
-                                   "CUDA", se::GpuComputeCapability()));
+                                   "CUDA", se::TargetGpuComputeCapability()));
   EXPECT_EQ(deserialized->kind(), Thunk::kCustomCall);
   const auto* custom_call_thunk =
       dynamic_cast<const CustomCallThunk*>(deserialized.get());
