@@ -103,7 +103,8 @@ void AppendSPMDPartitionerPasses(
       config, layout_insensitive_algsimp_opts);
 
   if (config.use_shardy_partitioner()) {
-    spmd_pipeline.AppendPass("shardy-xla");
+    spmd_pipeline.AppendPass(
+        "shardy-xla", {{"enable_explicit_gather_scatter_batching", true}});
   } else {
     spmd_pipeline.AppendPass("hlo-constant-splitter");
     spmd_pipeline.AppendPass("sharding-propagation", {{"is_spmd", true}});

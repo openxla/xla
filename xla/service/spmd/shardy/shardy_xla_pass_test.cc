@@ -53,6 +53,9 @@ limitations under the License.
 #include "xla/hlo/ir/mesh_and_axis.h"
 #include "xla/hlo/ir/named_sharding.h"
 #include "xla/hlo/ir/tile_assignment.h"
+#include "xla/hlo/pass/hlo_pass_interface.h"
+#include "xla/hlo/pass/hlo_pass_options.h"
+#include "xla/hlo/pass/hlo_pass_registry.h"
 #include "xla/hlo/testlib/filecheck.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
@@ -83,6 +86,7 @@ namespace {
 using ::absl_testing::IsOk;
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
+using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::Not;
@@ -3638,6 +3642,120 @@ TEST_P(ShardyXLATest, DceSinkPreservesOperandShardingAndAttributes) {
   EXPECT_TRUE(out->has_sharding());
   EXPECT_EQ(add->sharding(), out->sharding());
   EXPECT_EQ(add->get_frontend_attribute("_xla_other_attribute"), "keep_me");
+}
+
+TEST_F(ShardyXLATestBase, FactoryEnableExplicitGatherScatterBatchingOption) {
+  constexpr absl::string_view kHloString = R"(
+    HloModule main,
+      frontend_attributes={xla.sdy.meshes={mesh = #sdy.mesh<["batch"=4]>}}
+
+    add_region {
+      %a = s32[] parameter(0)
+      %b = s32[] parameter(1)
+      ROOT %sum = s32[] add(%a, %b)
+    }
+
+    ENTRY %main (
+        x: s32[8,16], idx: s32[8], val: s32[8]) -> (s32[8,16], s32[8]) {
+      %x = s32[8,16] parameter(0), frontend_attributes={
+        xla.sdy.sharding="#sdy.sharding<@mesh, [{\"batch\"}, {}]>"
+      }
+      %idx = s32[8] parameter(1), frontend_attributes={
+        xla.sdy.sharding="#sdy.sharding<@mesh, [{\"batch\"}]>"
+      }
+      %val = s32[8] parameter(2), frontend_attributes={
+        xla.sdy.sharding="#sdy.sharding<@mesh, [{\"batch\"}]>"
+      }
+      %iota = s32[8] iota(), iota_dimension=0
+      %iota_sharded = s32[8] custom-call(%iota), custom_call_target="Sharding",
+        frontend_attributes={
+          xla.sdy.sharding="#sdy.sharding_per_value<[<@mesh, [{\"batch\"}]>]>"
+        }
+      %b0 = s32[8,1] broadcast(%iota_sharded), dimensions={0}
+      %b1 = s32[8,1] broadcast(%idx), dimensions={0}
+      %indices = s32[8,2] concatenate(%b0, %b1), dimensions={1}
+      %indices_sharded = s32[8,2] custom-call(%indices),
+        custom_call_target="Sharding",
+        frontend_attributes={
+          xla.sdy.sharding="#sdy.sharding_per_value<[<@mesh, [{\"batch\"}, {}]>]>"
+        }
+      %scatter = s32[8,16] scatter(%x, %indices_sharded, %val),
+        update_window_dims={}, inserted_window_dims={0,1},
+        scatter_dims_to_operand_dims={0,1}, index_vector_dim=1,
+        to_apply=add_region,
+        frontend_attributes={
+          xla.sdy.sharding="#sdy.sharding_per_value<[<@mesh, [{\"batch\"}, {}]>]>"
+        }
+      %gather = s32[8] gather(%x, %indices_sharded),
+        offset_dims={}, collapsed_slice_dims={0,1},
+        start_index_map={0,1}, index_vector_dim=1, slice_sizes={1,1},
+        frontend_attributes={
+          xla.sdy.sharding="#sdy.sharding_per_value<[<@mesh, [{\"batch\"}]>]>"
+        }
+      ROOT %out = (s32[8,16], s32[8]) tuple(%scatter, %gather)
+    })";
+
+  auto find_op = [](const HloModule& module,
+                    HloOpcode opcode) -> const HloInstruction* {
+    for (const HloInstruction* inst :
+         module.entry_computation()->instructions()) {
+      if (inst->opcode() == opcode) {
+        return inst;
+      }
+    }
+    return nullptr;
+  };
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> default_module,
+                       ParseAndReturnVerifiedModule(kHloString));
+  std::unique_ptr<HloModule> enabled_module = default_module->Clone();
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloPassInterface> default_pass,
+                       HloPassRegistry::Global().Create("shardy-xla", {}, {}));
+  EXPECT_THAT(default_pass->Run(default_module.get()), IsOkAndHolds(true));
+  const HloInstruction* default_scatter =
+      find_op(*default_module, HloOpcode::kScatter);
+  ASSERT_NE(default_scatter, nullptr);
+  EXPECT_THAT(Cast<HloScatterInstruction>(default_scatter)
+                  ->scatter_dimension_numbers()
+                  .input_batching_dims(),
+              IsEmpty());
+  const HloInstruction* default_gather =
+      find_op(*default_module, HloOpcode::kGather);
+  ASSERT_NE(default_gather, nullptr);
+  EXPECT_THAT(Cast<HloGatherInstruction>(default_gather)
+                  ->gather_dimension_numbers()
+                  .operand_batching_dims(),
+              IsEmpty());
+
+  HloPassOptions enabled_options = {
+      {"enable_explicit_gather_scatter_batching", true}};
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloPassInterface> enabled_pass,
+      HloPassRegistry::Global().Create("shardy-xla", {}, enabled_options));
+  EXPECT_THAT(enabled_pass->Run(enabled_module.get()), IsOkAndHolds(true));
+  const HloInstruction* enabled_scatter =
+      find_op(*enabled_module, HloOpcode::kScatter);
+  ASSERT_NE(enabled_scatter, nullptr);
+  EXPECT_THAT(Cast<HloScatterInstruction>(enabled_scatter)
+                  ->scatter_dimension_numbers()
+                  .input_batching_dims(),
+              ElementsAre(0));
+  EXPECT_THAT(Cast<HloScatterInstruction>(enabled_scatter)
+                  ->scatter_dimension_numbers()
+                  .scatter_indices_batching_dims(),
+              ElementsAre(0));
+  const HloInstruction* enabled_gather =
+      find_op(*enabled_module, HloOpcode::kGather);
+  ASSERT_NE(enabled_gather, nullptr);
+  EXPECT_THAT(Cast<HloGatherInstruction>(enabled_gather)
+                  ->gather_dimension_numbers()
+                  .operand_batching_dims(),
+              ElementsAre(0));
+  EXPECT_THAT(Cast<HloGatherInstruction>(enabled_gather)
+                  ->gather_dimension_numbers()
+                  .start_indices_batching_dims(),
+              ElementsAre(0));
 }
 
 // NOLINTEND(misc-override-with-different-visibility)

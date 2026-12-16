@@ -67,6 +67,7 @@ limitations under the License.
 #include "llvm/Target/TargetOptions.h"
 #include "llvm/TargetParser/Host.h"
 #include "llvm/TargetParser/Triple.h"
+#include "shardy/dialect/sdy/transforms/common/propagation_options.h"
 #include "tsl/platform/cpu_info.h"
 #include "tsl/platform/logging.h"  // IWYU pragma: keep
 #include "tsl/profiler/lib/traceme.h"
@@ -536,7 +537,10 @@ absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
     spmd_pipeline.AddPass<ZeroSizedHloElimination>();
     spmd_pipeline.AddPass<ConditionalCanonicalizer>();
     if (use_shardy_partitioner) {
-      spmd_pipeline.AddPass<sdy::ShardyXLA>();
+      mlir::sdy::PropagationOptions propagation_options;
+      propagation_options.enableExplicitGatherScatterBatching = true;
+      spmd_pipeline.AddPass<sdy::ShardyXLA>(
+          /*runSdyShardingPropagation=*/true, std::move(propagation_options));
     } else {
       spmd_pipeline.AddPass<ShardingPropagation>(
           /*is_spmd=*/true, /*propagate_metadata=*/false);
