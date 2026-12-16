@@ -238,7 +238,8 @@ int64_t DeviceChunkSizeBytes(const TransposePlan& plan, bool is_h2d,
 }
 
 // Pipelines multi-chunk host<->staging transposes and staging<->device DMAs
-// across at most `kMaxStages` staging buffer slots:
+// across at most `CommonPjRtClient::chunked_transfer_max_inflight_chunks()`
+// staging buffer slots:
 //   - H2D: Stage 1 transposes `host_ptr_ -> slot`; Stage 2 DMAs `slot ->
 //     raw_buffer_`.
 //   - D2H: Stage 1 DMAs `raw_buffer_ -> slot`; Stage 2 transposes `slot ->
@@ -250,7 +251,6 @@ int64_t DeviceChunkSizeBytes(const TransposePlan& plan, bool is_h2d,
 // slab boundary).
 class PipelinedChunkedTransfer {
  public:
-  static constexpr int kMaxStages = 4;
   using HostPtr = std::variant<const void*, void*>;
 
   PipelinedChunkedTransfer(
@@ -281,7 +281,7 @@ class PipelinedChunkedTransfer {
       return Finish(*error);
     }
     uint8_t* base_ptr = staging_buf_->data().data();
-    const bool exact_slots = total_chunks_ <= kMaxStages;
+    const bool exact_slots = total_chunks_ <= num_stages;
     for (int s = 0; s < num_stages; ++s) {
       uint8_t* slot = nullptr;
       if (base_ptr != nullptr) {
@@ -538,7 +538,7 @@ void RunPipelinedChunkedTransfer(
   const bool is_h2d = std::holds_alternative<const void*>(host_ptr);
   const int total_chunks = plan->Parallelism();
   const int num_stages =
-      std::min(total_chunks, PipelinedChunkedTransfer::kMaxStages);
+      std::min(total_chunks, client->chunked_transfer_max_inflight_chunks());
   const int num_planes = plan->NumChunkPlanes();
   const size_t slot_bytes =
       num_planes * (is_h2d ? plan->MaxOutputChunkSizeBytes()
@@ -553,10 +553,9 @@ void RunPipelinedChunkedTransfer(
     staging = LinearizeThrottler::StagingReservation(
         PjRtStagingBuffer::Create(absl::Span<uint8_t>(), []() {}));
   } else {
-    const size_t staging_bytes =
-        total_chunks <= PipelinedChunkedTransfer::kMaxStages
-            ? total_device_bytes
-            : num_stages * slot_bytes;
+    const size_t staging_bytes = total_chunks <= num_stages
+                                     ? total_device_bytes
+                                     : num_stages * slot_bytes;
     if (is_h2d) {
       absl::StatusOr<LinearizeThrottler::StagingReservation> reservation =
           client->AllocateLinearizeDest(sync, staging_bytes, raw_buffer);
@@ -7289,6 +7288,14 @@ CommonPjRtClient::CommonPjRtClient(
     if (it != plugin_attributes_->attributes.end()) {
       if (const int64_t* v = std::get_if<int64_t>(&it->second)) {
         chunked_transfer_target_bytes_ = *v;
+      }
+    }
+    it = plugin_attributes_->attributes.find(
+        "chunked_transfer_max_inflight_chunks");
+    if (it != plugin_attributes_->attributes.end()) {
+      if (const int64_t* v = std::get_if<int64_t>(&it->second)) {
+        chunked_transfer_max_inflight_chunks_ =
+            static_cast<int>(std::clamp<int64_t>(*v, 1, 256));
       }
     }
   }
