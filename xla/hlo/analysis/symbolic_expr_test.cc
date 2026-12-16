@@ -28,6 +28,9 @@ limitations under the License.
 #include "absl/container/flat_hash_set.h"
 #include "absl/strings/string_view.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallBitVector.h"
+#include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/AffineExpr.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing_test_utils.h"
@@ -37,6 +40,8 @@ limitations under the License.
 namespace xla {
 namespace {
 using ::testing::Combine;
+using ::testing::ElementsAre;
+using ::testing::UnorderedElementsAre;
 using ::testing::Values;
 
 // Test fixture to hold the context for all tests.
@@ -139,6 +144,8 @@ TEST_F(SymbolicExprDeathTest, SafeEvaluateInvalid) {
                "SafeEvaluate has not provided a value for VariableID 1.");
   EXPECT_DEATH(CreateSymbolicVariable(-1, &ctx).SafeEvaluate({5}),
                "SafeEvaluate has not provided a value for VariableID -1.");
+  EXPECT_DEATH(((v0 / 0) + v1).SafeEvaluate({5}),
+               "SafeEvaluate has not provided a value for VariableID 1.");
 }
 
 class SymbolicExprEvaluateDivModTest
@@ -490,6 +497,80 @@ TEST_F(SymbolicExprTest, TryGetAndIsConstantValue) {
   EXPECT_FALSE((v0 + 1).IsConstantValue(1));
 }
 
+TEST_F(SymbolicExprTest, CanonicalizeDeeplyNestedMinMaxIsLinear) {
+  SymbolicExpr expr = CreateSymbolicConstant(100, &ctx);
+  for (int i = 0; i < 30; ++i) {
+    SymbolicExpr offset = CreateSymbolicVariable(i, &ctx);
+    expr = (expr - offset).min(64).max(0);
+  }
+  EXPECT_EQ(expr.TryGetConstantValue(), std::nullopt);
+  SymbolicExpr canonical = expr.Canonicalize();
+  EXPECT_EQ(canonical.GetType(), SymbolicExprType::kMax);
+  // With all offsets = 1: step 0 clamps 100 - 1 = 99 to 64, then 29 steps
+  // subtract 1 each -> 64 - 29 = 35.
+  EXPECT_EQ(canonical.Evaluate(std::vector<int64_t>(30, 1)), 35);
+  // With all offsets = 3: drops below 0 and clamps to 0.
+  EXPECT_EQ(canonical.Evaluate(std::vector<int64_t>(30, 3)), 0);
+}
+
+TEST_F(SymbolicExprTest, CanonicalizeDeeplyNestedSymbolicMinMaxIsLinear) {
+  SymbolicExpr upper = v1;
+  SymbolicExpr lower = CreateSymbolicVariable(2, &ctx);
+  SymbolicExpr expr = CreateSymbolicConstant(100, &ctx);
+  for (int i = 0; i < 30; ++i) {
+    expr = (expr - v0).min(upper).max(lower);
+  }
+  SymbolicExpr canonical = expr.Canonicalize();
+  EXPECT_EQ(canonical.GetType(), SymbolicExprType::kMax);
+  EXPECT_EQ(canonical.Evaluate({1, 64, 0}), 35);
+  EXPECT_EQ(canonical.Evaluate({3, 64, 0}), 0);
+}
+
+TEST_F(SymbolicExprTest, WalkVisitsUniqueNodesInPostorder) {
+  SymbolicExpr shared = v0 + 1;
+  SymbolicExpr expr = shared + shared;
+  std::vector<std::string> visited_exprs;
+  expr.Walk([&](SymbolicExpr e) { visited_exprs.push_back(e.ToString()); });
+
+  EXPECT_THAT(visited_exprs,
+              ElementsAre("v0", "1", "v0 + 1", "v0 + 1 + v0 + 1"));
+}
+
+TEST_F(SymbolicExprTest, SharedDagTraversalsAreLinear) {
+  // Build a depth-50 shared DAG (2^50 paths if traversed as a tree).
+  SymbolicExpr expr = v0 * 2;
+  for (int i = 0; i < 50; ++i) {
+    expr = expr.max(expr);
+  }
+
+  EXPECT_EQ(expr.Canonicalize(), v0 * 2);
+  EXPECT_EQ(expr.Evaluate({3}), 6);
+  EXPECT_EQ(expr.SafeEvaluate({3}), 6);
+  EXPECT_TRUE(expr.IsFunctionOfVariable(0));
+  EXPECT_FALSE(expr.IsFunctionOfVariable(1));
+
+  llvm::DenseSet<VariableID> used_vars;
+  expr.GetUsedVariables(used_vars);
+  EXPECT_THAT(used_vars, UnorderedElementsAre(0));
+
+  int visited_count = 0;
+  expr.Walk([&](SymbolicExpr) { ++visited_count; });
+  EXPECT_EQ(visited_count, 53);
+
+  EXPECT_TRUE(expr.IsMultipleOf(2));
+  EXPECT_FALSE(expr.IsMultipleOf(3));
+
+  SymbolicExpr replaced = expr.ReplaceVariables({v1});
+  EXPECT_EQ(replaced.Evaluate({0, 5}), 10);
+  SymbolicExpr replaced_single = expr.Replace(v0, v1);
+  EXPECT_EQ(replaced_single.Evaluate({0, 7}), 14);
+  llvm::DenseMap<SymbolicExpr, SymbolicExpr> replacements{{v0, v1}};
+  SymbolicExpr replaced_map = expr.Replace(replacements);
+  EXPECT_EQ(replaced_map.Evaluate({0, 9}), 18);
+  SymbolicExpr expr_copy = expr;
+  EXPECT_FALSE(expr < expr_copy);
+}
+
 TEST_F(SymbolicExprTest, Hashing) {
   absl::flat_hash_set<SymbolicExpr> set;
 
@@ -519,6 +600,74 @@ TEST_F(SymbolicExprTest, Hashing) {
   set.insert(add2);
   set.insert(add3);
   EXPECT_EQ(set.size(), 6);
+}
+
+TEST_F(SymbolicExprTest, WalkVisitsSharedDagNodesOnceInPostorder) {
+  SymbolicExpr shared = v0 + c2;
+  SymbolicExpr expr = (shared * v1) + shared;
+  std::vector<SymbolicExpr> visited_exprs;
+  expr.Walk([&](SymbolicExpr e) { visited_exprs.push_back(e); });
+  EXPECT_THAT(visited_exprs,
+              ElementsAre(v0, c2, shared, v1, shared * v1, expr));
+}
+
+TEST_F(SymbolicExprTest, IsFunctionOfVariableReusesVisitedSet) {
+  SymbolicExpr shared = v0 + c2;
+  SymbolicExpr with_v1 = shared + v1;
+  SymbolicExpr::VisitedSet visited;
+  EXPECT_FALSE(shared.IsFunctionOfVariable(1, visited));
+  EXPECT_TRUE((with_v1 * c2).IsFunctionOfVariable(1, visited));
+  EXPECT_TRUE((with_v1 + c2).IsFunctionOfVariable(1, visited));
+  EXPECT_FALSE((shared * c2).IsFunctionOfVariable(1, visited));
+}
+
+TEST_F(SymbolicExprTest, SharedDagTraversalsAreLinearInUniqueNodes) {
+  // Depth-50 additive diamond has 2^50 unfolded leaves and 51 unique nodes.
+  SymbolicExpr add_dag = v0;
+  for (int i = 0; i < 50; ++i) {
+    add_dag = add_dag + add_dag;
+  }
+  constexpr int64_t kScale = int64_t{1} << 50;
+  EXPECT_EQ(add_dag.Evaluate({3}), 3 * kScale);
+  EXPECT_EQ(add_dag.SafeEvaluate({3}), 3 * kScale);
+  EXPECT_EQ(add_dag.Replace(v0, v1).Evaluate({0, 2}), 2 * kScale);
+  EXPECT_EQ(add_dag.ReplaceDimsAndSymbols({v1}, {}, 2, 2).Evaluate({0, 2}),
+            2 * kScale);
+  EXPECT_TRUE(add_dag.IsFunctionOfVariable(0));
+  EXPECT_FALSE(add_dag.IsFunctionOfVariable(1));
+  SymbolicExpr add_dag_copy = add_dag;
+  EXPECT_FALSE(add_dag < add_dag_copy);
+
+  llvm::DenseSet<VariableID> used_vars;
+  add_dag.GetUsedVariables(used_vars);
+  EXPECT_EQ(used_vars.size(), 1);
+  EXPECT_TRUE(used_vars.contains(0));
+
+  int64_t visited = 0;
+  add_dag.Walk([&](SymbolicExpr) { ++visited; });
+  EXPECT_EQ(visited, 51);
+
+  SymbolicMap map = SymbolicMap::Get(&ctx, 2, 0, {add_dag, add_dag + 1});
+  EXPECT_EQ(map.Evaluate({3, 0}),
+            (llvm::SmallVector<int64_t>{3 * kScale, 3 * kScale + 1}));
+  EXPECT_EQ(map.Replace(v0, v1).Evaluate({0, 2}),
+            (llvm::SmallVector<int64_t>{2 * kScale, 2 * kScale + 1}));
+  EXPECT_TRUE(map.IsFunctionOfDim(0));
+  EXPECT_FALSE(map.IsFunctionOfDim(1));
+  EXPECT_TRUE(
+      SymbolicMap::Get(&ctx, 2, 0, {add_dag, add_dag + v1}).IsFunctionOfDim(1));
+  llvm::SmallBitVector unused_dims = GetUnusedDimensionsBitVector(map);
+  EXPECT_FALSE(unused_dims[0]);
+  EXPECT_TRUE(unused_dims[1]);
+
+  // Depth-50 additive diamond over a multiple of 6 exercises memoized
+  // `GetLargestKnownDivisor` without unfolding 2^50 paths.
+  SymbolicExpr even_dag = v0 * 6;
+  for (int i = 0; i < 50; ++i) {
+    even_dag = even_dag + even_dag;
+  }
+  EXPECT_TRUE(even_dag.IsMultipleOf(6));
+  EXPECT_FALSE(even_dag.IsMultipleOf(5));
 }
 
 }  // namespace

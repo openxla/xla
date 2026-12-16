@@ -1359,6 +1359,11 @@ message DebugOptions {
   optional bool xla_gpu_graph_enable_concurrent_region = 215
       [deprecated = true];
 
+  // This number determines how many moved instructions like fusion kernels a
+  // region captured as a GPU graph can contain before it is split. 0 means no
+  // limit; otherwise it must be at least `xla_gpu_graph_min_graph_size`.
+  optional int32 xla_gpu_graph_max_graph_size = 600;
+
   // This number determines how many moved instructions like fusion kernels are
   // required for a region to be captured as a function to be launched as a GPU
   // graph.
@@ -1465,7 +1470,7 @@ message DebugOptions {
   // device_kernel, nccl_fallback, and gxl are opt-in. When this is left at
   // one_shot, deprecated per-kernel flags that differ from their historical
   // defaults are still honored. Any other value overrides those flags.
-  optional RaggedAllToAllImpl xla_gpu_ragged_all_to_all_impl = 600;
+  optional RaggedAllToAllImpl xla_gpu_ragged_all_to_all_impl = 601;
 
   // Size threshold (in bytes) for the GPU reduce-scatter combiner.
   optional int64 xla_gpu_reduce_scatter_combine_threshold_bytes = 213;
@@ -2228,7 +2233,7 @@ message DebugOptions {
 
   optional bool xla_gpu_enable_miopen_fused_convs = 599;
 
-  // Next id: 601
+  // Next id: 602
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.
