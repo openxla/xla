@@ -42,7 +42,6 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/optional_ref.h"
-#include "google/protobuf/text_format.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/AsmParser/Parser.h"
 #include "llvm/IR/DataLayout.h"
@@ -56,15 +55,9 @@ limitations under the License.
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Support/LLVM.h"
+#include "google/protobuf/text_format.h"
 #include "riegeli/bytes/string_reader.h"
 #include "riegeli/bytes/string_writer.h"
-#include "tsl/platform/cpu_info.h"
-#include "tsl/platform/numbers.h"
-#include "tsl/platform/path.h"
-#include "tsl/platform/platform.h"
-#include "tsl/platform/protobuf.h"  // IWYU pragma: keep
-#include "tsl/profiler/lib/scoped_annotation.h"
-#include "tsl/profiler/lib/traceme.h"
 #include "xla/backends/core/autotuner/backends.pb.h"
 #include "xla/backends/core/autotuner/codegen_backend.h"
 #include "xla/backends/core/autotuner/in_memory_store.h"
@@ -301,6 +294,7 @@ limitations under the License.
 #include "xla/hlo/transforms/simplifiers/while_loop_simplifier.h"
 #include "xla/hlo/transforms/simplifiers/zero_sized_hlo_elimination.h"
 #include "xla/hlo/transforms/topk_rewriter.h"
+#include "xla/hlo/transforms/while_loop_accumulator_folding.h"
 #include "xla/hlo/transforms/while_loop_trip_count_annotator.h"
 #include "xla/pjrt/distributed/key_value_store_interface.h"
 #include "xla/service/buffer_assignment.h"
@@ -359,6 +353,13 @@ limitations under the License.
 #include "xla/util/split_proto/split_proto_reader.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
+#include "tsl/platform/cpu_info.h"
+#include "tsl/platform/numbers.h"
+#include "tsl/platform/path.h"
+#include "tsl/platform/platform.h"
+#include "tsl/platform/protobuf.h"  // IWYU pragma: keep
+#include "tsl/profiler/lib/scoped_annotation.h"
+#include "tsl/profiler/lib/traceme.h"
 
 namespace xla {
 namespace gpu {
@@ -1162,6 +1163,16 @@ absl::Status RunCollectiveOptimizationPasses(
   collectives_pipeline.AddPass<WhileLoopAllReduceCodeMotion>(
       /*enable_reduce_scatter=*/debug_options
           .xla_gpu_enable_while_loop_reduce_scatter_code_motion());
+
+  // Runs after WhileLoopAllReduceCodeMotion, which then sees the original
+  // `dus(buf, all-reduce(x), i)` and applies its size cap
+  // (xla_while_loop_all_reduce_dus_code_motion_max_size_bytes); the folded
+  // `dus(acc, add(ds(acc, i), all-reduce(x)), i)` would match its uncapped
+  // accumulation pattern instead. Runs before CollectivePipeliner, so that the
+  // collectives feeding the folded update can still be pipelined.
+  if (debug_options.xla_gpu_enable_while_loop_accumulator_folding()) {
+    collectives_pipeline.AddPass<WhileLoopAccumulatorFolding>();
+  }
 
   // Moves collectives' subsequent quantization before the collective to
   // minimize data transfers.
