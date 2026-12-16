@@ -713,6 +713,7 @@ cc_library(
         "//xla/backends/gpu/hlo/transforms:triangular_solve_rewriter",
         "//xla/backends/gpu/libraries/cub:cub_sort_thunk_emitter_registration",
         "//xla/backends/gpu/target_lowering:nvptx_backend",
+        "//xla/backends/gpu/target_lowering:nvptx_compilation_target",
         "//xla/backends/gpu/target_lowering:ptx_compile_options_from_debug_options",
         "//xla/backends/gpu/target_lowering:target_constants",
         "//xla/hlo/analysis:alias_info",
