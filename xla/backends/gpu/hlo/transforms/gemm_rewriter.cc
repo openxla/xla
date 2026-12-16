@@ -2175,31 +2175,38 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
     // Cublas gemm overwrites the bias matrix, so fusion is only possible if the
     // gemm is the only user. CublasLt gemm can operate out-of-place.
     bool can_overwrite_bias = [bias]() {
-      if (bias->user_count() > 1) {
-        // There is another user of the data, do not overwrite it.
-        return false;
+      const HloInstruction* underlying_bias = bias;
+      while (true) {
+        if (underlying_bias->user_count() > 1 || underlying_bias->IsRoot()) {
+          // There is another user of the data, do not overwrite it.
+          return false;
+        }
+        if (underlying_bias->opcode() != HloOpcode::kBitcast) {
+          break;
+        }
+        underlying_bias = underlying_bias->operand(0);
       }
 
-      if (HloPredicateIsNotOp<HloOpcode::kParameter>(bias)) {
+      if (HloPredicateIsNotOp<HloOpcode::kParameter>(underlying_bias)) {
         // Not a parameter; can overwrite.
         return true;
       }
 
       // The bias is a parameter of the computation; check if it is aliased.
-      if (!bias->parent()->IsEntryComputation()) {
+      if (!underlying_bias->parent()->IsEntryComputation()) {
         // Only the HloModule has input/output aliasing, since this is not the
         // entry computation, there are no guarantees about aliasing; do not
         // overwrite.
         return false;
       }
       const auto& in_out_alias_config =
-          bias->GetModule()->input_output_alias_config();
+          underlying_bias->GetModule()->input_output_alias_config();
       // If the parameter is aliased, we can overwrite it.
       // TODO(victorstone): The assumption when calling ParameterHasAlias is
       // that bias is not a tuple. This is why we pass {} as the argument for
       // param_index.
-      return in_out_alias_config.ParameterHasAlias(bias->parameter_number(),
-                                                   /*param_index=*/{});
+      return in_out_alias_config.ParameterHasAlias(
+          underlying_bias->parameter_number(), /*param_index=*/{});
     }();
     bool want_to_fuse_bias =
         IsCublasLtMatmulF8(*gemm) || IsCublasLtMatmul(*gemm) ||
