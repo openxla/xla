@@ -22,8 +22,8 @@
 
 namespace xla::cpu {
 
-// Estimates the peak bytes held by array all-gather results in a legal
-// schedule, including uses through bitcasts of those results.
+// Estimates the peak bytes held by all-gather result arrays in a legal
+// schedule, including variadic outputs and their uses through bitcasts.
 int64_t PeakLiveAllGatherBytes(const HloInstructionSequence& sequence);
 
 }  // namespace xla::cpu

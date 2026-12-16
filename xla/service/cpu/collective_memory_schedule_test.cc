@@ -27,6 +27,15 @@
 namespace xla::cpu {
 namespace {
 
+HloInstructionSequence MakeSequence(
+    HloComputation& computation, std::initializer_list<const char*> names) {
+  HloInstructionSequence schedule;
+  for (const char* name : names) {
+    schedule.push_back(computation.GetInstructionWithName(name));
+  }
+  return schedule;
+}
+
 TEST(CollectiveMemoryScheduleTest, BitcastKeepsGatherStorageLive) {
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(R"(
     HloModule layers, replica_count=2
@@ -40,20 +49,41 @@ TEST(CollectiveMemoryScheduleTest, BitcastKeepsGatherStorageLive) {
       ROOT result = (f32[4,4], f32[16]) tuple(matrix, g1)
     }
   )"));
-  auto* computation = module->entry_computation();
-  auto sequence = [&](std::initializer_list<const char*> names) {
-    HloInstructionSequence schedule;
-    for (const char* name : names) {
-      schedule.push_back(computation->GetInstructionWithName(name));
-    }
-    return schedule;
-  };
-  EXPECT_EQ(PeakLiveAllGatherBytes(
-                sequence({"p0", "p1", "g0", "view", "g1", "matrix", "result"})),
+  auto& computation = *module->entry_computation();
+  EXPECT_EQ(PeakLiveAllGatherBytes(MakeSequence(
+                computation,
+                {"p0", "p1", "g0", "view", "g1", "matrix", "result"})),
             128);
-  EXPECT_EQ(PeakLiveAllGatherBytes(
-                sequence({"p0", "p1", "g0", "view", "matrix", "g1", "result"})),
+  EXPECT_EQ(PeakLiveAllGatherBytes(MakeSequence(
+                computation,
+                {"p0", "p1", "g0", "view", "matrix", "g1", "result"})),
             64);
+}
+
+TEST(CollectiveMemoryScheduleTest, VariadicResultsHaveIndependentLifetimes) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(R"(
+    HloModule variadic_layers, replica_count=2
+    ENTRY main {
+      p0 = f32[8] parameter(0)
+      p1 = f32[8] parameter(1)
+      pair = (f32[16], f32[16]) all-gather(p0, p1),
+          replica_groups={{0,1}}, dimensions={0}
+      first = f32[16] get-tuple-element(pair), index=0
+      second = f32[16] get-tuple-element(pair), index=1
+      early = f32[16] negate(first)
+      next = f32[16] all-gather(p0), replica_groups={{0,1}}, dimensions={0}
+      ROOT result = (f32[16], f32[16], f32[16]) tuple(early, second, next)
+    }
+  )"));
+  auto& computation = *module->entry_computation();
+  EXPECT_EQ(PeakLiveAllGatherBytes(MakeSequence(
+                computation, {"p0", "p1", "pair", "first", "second", "next",
+                              "early", "result"})),
+            192);
+  EXPECT_EQ(PeakLiveAllGatherBytes(MakeSequence(
+                computation, {"p0", "p1", "pair", "first", "second", "early",
+                              "next", "result"})),
+            128);
 }
 
 }  // namespace

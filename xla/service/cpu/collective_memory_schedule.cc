@@ -25,6 +25,7 @@
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_schedule.h"
+#include "xla/shape.h"
 #include "xla/shape_util.h"
 
 namespace xla::cpu {
@@ -59,13 +60,39 @@ int64_t PeakLiveAllGatherBytes(const HloInstructionSequence& sequence) {
   std::vector<int64_t> births(instructions.size()), deaths(instructions.size());
   for (size_t i = 0; i < instructions.size(); ++i) {
     const HloInstruction* instruction = instructions[i];
-    if (instruction->opcode() != HloOpcode::kAllGather ||
-        !instruction->shape().IsArray()) {
+    if (instruction->opcode() != HloOpcode::kAllGather) {
       continue;
     }
-    const int64_t bytes = ShapeUtil::ByteSizeOfElements(instruction->shape());
-    births[i] += bytes;
-    deaths[last_uses[i]] += bytes;
+    auto account_result = [&](const Shape& shape, size_t last_use) {
+      const int64_t bytes = ShapeUtil::ByteSizeOfElements(shape);
+      births[i] += bytes;
+      deaths[last_use] += bytes;
+    };
+    const Shape& shape = instruction->shape();
+    if (shape.IsArray()) {
+      account_result(shape, last_uses[i]);
+      continue;
+    }
+
+    // Variadic gathers produce a flat tuple of arrays. Track each result
+    // independently when users extract individual elements. If the whole
+    // tuple escapes, any of its result buffers can stay live until the end.
+    std::vector<size_t> element_last_uses(shape.tuple_shapes_size(), i);
+    bool tuple_escapes =
+        instruction == instruction->parent()->root_instruction();
+    for (const HloInstruction* user : instruction->users()) {
+      if (user->opcode() != HloOpcode::kGetTupleElement) {
+        tuple_escapes = true;
+        break;
+      }
+      size_t& last_use = element_last_uses[user->tuple_index()];
+      last_use = std::max(last_use, last_uses[position.at(user)]);
+    }
+    for (size_t element = 0; element < element_last_uses.size(); ++element) {
+      account_result(shape.tuple_shapes(element),
+                     tuple_escapes ? instructions.size() - 1
+                                   : element_last_uses[element]);
+    }
   }
 
   int64_t live = 0;
