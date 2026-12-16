@@ -52,11 +52,14 @@ TEST(CollectiveMemoryScheduleTest, BitcastKeepsGatherStorageLive) {
   )"));
   auto& computation = *module->entry_computation();
   const auto baseline = MakeSequence(
-      computation, {"p0", "p1", "g0", "view", "g1", "matrix", "vector", "result"});
+      computation,
+      {"p0", "p1", "g0", "view", "g1", "matrix", "vector", "result"});
   const auto candidate = MakeSequence(
-      computation, {"p0", "p1", "g0", "view", "matrix", "g1", "vector", "result"});
+      computation,
+      {"p0", "p1", "g0", "view", "matrix", "g1", "vector", "result"});
   const auto reordered = MakeSequence(
-      computation, {"p0", "p1", "g1", "vector", "g0", "view", "matrix", "result"});
+      computation,
+      {"p0", "p1", "g1", "vector", "g0", "view", "matrix", "result"});
   EXPECT_EQ(PeakLiveAllGatherBytes(baseline), 128);
   EXPECT_EQ(PeakLiveAllGatherBytes(candidate), 64);
   EXPECT_EQ(PeakLiveAllGatherBytes(reordered), 64);

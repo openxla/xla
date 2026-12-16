@@ -106,8 +106,9 @@ int64_t PeakLiveAllGatherBytes(const HloInstructionSequence& sequence) {
   return peak;
 }
 
-bool ShouldUseCollectiveMemorySchedule(const HloInstructionSequence& baseline,
-                                       const HloInstructionSequence& candidate) {
+bool ShouldUseCollectiveMemorySchedule(
+    const HloInstructionSequence& baseline,
+    const HloInstructionSequence& candidate) {
   // Independent collectives can still need a matching launch order across
   // ranks. Side-effecting operations must also retain their relative order.
   auto communication = [](const HloInstructionSequence& sequence) {
