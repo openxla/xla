@@ -15,11 +15,12 @@ limitations under the License.
 
 #include "xla/backends/gpu/hlo/transforms/ragged_dot_backend_selector.h"
 
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
+
 #include <functional>
 #include <memory>
 
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
