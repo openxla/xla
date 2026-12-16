@@ -25,6 +25,7 @@
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_schedule.h"
+#include "xla/service/collective_ops_utils.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 
@@ -103,6 +104,23 @@ int64_t PeakLiveAllGatherBytes(const HloInstructionSequence& sequence) {
     live -= deaths[i];
   }
   return peak;
+}
+
+bool ShouldUseCollectiveMemorySchedule(const HloInstructionSequence& baseline,
+                                       const HloInstructionSequence& candidate) {
+  // Independent collectives can still need a matching launch order across
+  // ranks. Side-effecting operations must also retain their relative order.
+  auto communication = [](const HloInstructionSequence& sequence) {
+    std::vector<const HloInstruction*> instructions;
+    for (const HloInstruction* instruction : sequence.instructions()) {
+      if (IsCollective(instruction) || instruction->HasSideEffect()) {
+        instructions.push_back(instruction);
+      }
+    }
+    return instructions;
+  };
+  return communication(baseline) == communication(candidate) &&
+         PeakLiveAllGatherBytes(candidate) < PeakLiveAllGatherBytes(baseline);
 }
 
 }  // namespace xla::cpu

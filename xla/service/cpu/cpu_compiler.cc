@@ -188,7 +188,6 @@ limitations under the License.
 #include "xla/map_util.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/call_graph.h"
-#include "xla/service/collective_ops_utils.h"
 #include "xla/service/cpu/collective_memory_schedule.h"
 #include "xla/service/compiled_module.h"
 #include "xla/service/compiler.h"
@@ -2018,27 +2017,6 @@ CpuCompiler::LoadAotCompilationResult(
                                                 LoadFunctionLibraryWithOrc);
 }
 
-namespace {
-
-// Compare explicit communication and side-effect ordering before selecting a
-// different legal schedule. Independent collectives can still need a matching
-// launch order on every rank.
-bool HasSameCommunicationOrder(const HloInstructionSequence& lhs,
-                               const HloInstructionSequence& rhs) {
-  auto communication = [](const HloInstructionSequence& sequence) {
-    std::vector<const HloInstruction*> instructions;
-    for (const HloInstruction* instruction : sequence.instructions()) {
-      if (IsCollective(instruction) || instruction->HasSideEffect()) {
-        instructions.push_back(instruction);
-      }
-    }
-    return instructions;
-  };
-  return communication(lhs) == communication(rhs);
-}
-
-}  // namespace
-
 absl::StatusOr<HloSchedule> CpuCompiler::CreateHloSchedule(
     HloModule& hlo_module) const {
   CpuAliasInfo alias_info;
@@ -2064,9 +2042,7 @@ absl::StatusOr<HloSchedule> CpuCompiler::CreateHloSchedule(
     }
     const auto& original = schedule.sequence(computation);
     const auto& alternative = candidate.sequence(computation);
-    if (HasSameCommunicationOrder(original, alternative) &&
-        PeakLiveAllGatherBytes(alternative) <
-            PeakLiveAllGatherBytes(original)) {
+    if (ShouldUseCollectiveMemorySchedule(original, alternative)) {
       schedule.set_sequence(computation, alternative);
     }
   }

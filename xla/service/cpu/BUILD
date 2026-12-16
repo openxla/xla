@@ -132,6 +132,7 @@ cc_library(
     deps = [
         "//xla:shape_util",
         "//xla/hlo/ir:hlo",
+        "//xla/service:collective_ops_utils",
         "@com_google_absl//absl/container:flat_hash_map",
     ],
 )
@@ -295,7 +296,6 @@ cc_library(
         "//xla/hlo/transforms/simplifiers:zero_sized_hlo_elimination",
         "//xla/service:buffer_assignment",
         "//xla/service:call_graph",
-        "//xla/service:collective_ops_utils",
         "//xla/service:compiled_module",
         "//xla/service:compiler",
         "//xla/service:cpu_gpu_shape_verifier",

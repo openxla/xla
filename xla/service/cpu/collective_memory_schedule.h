@@ -26,6 +26,10 @@ namespace xla::cpu {
 // schedule, including variadic outputs and their uses through bitcasts.
 int64_t PeakLiveAllGatherBytes(const HloInstructionSequence& sequence);
 
+// Both sequences must be legal schedules for the same computation.
+bool ShouldUseCollectiveMemorySchedule(const HloInstructionSequence& baseline,
+                                       const HloInstructionSequence& candidate);
+
 }  // namespace xla::cpu
 
 #endif  // XLA_SERVICE_CPU_COLLECTIVE_MEMORY_SCHEDULE_H_

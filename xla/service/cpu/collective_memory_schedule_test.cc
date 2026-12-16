@@ -46,18 +46,23 @@ TEST(CollectiveMemoryScheduleTest, BitcastKeepsGatherStorageLive) {
       view = f32[4,4] bitcast(g0)
       matrix = f32[4,4] negate(view)
       g1 = f32[16] all-gather(p1), replica_groups={{0,1}}, dimensions={0}
-      ROOT result = (f32[4,4], f32[16]) tuple(matrix, g1)
+      vector = f32[16] negate(g1)
+      ROOT result = (f32[4,4], f32[16]) tuple(matrix, vector)
     }
   )"));
   auto& computation = *module->entry_computation();
-  EXPECT_EQ(PeakLiveAllGatherBytes(MakeSequence(
-                computation,
-                {"p0", "p1", "g0", "view", "g1", "matrix", "result"})),
-            128);
-  EXPECT_EQ(PeakLiveAllGatherBytes(MakeSequence(
-                computation,
-                {"p0", "p1", "g0", "view", "matrix", "g1", "result"})),
-            64);
+  const auto baseline = MakeSequence(
+      computation, {"p0", "p1", "g0", "view", "g1", "matrix", "vector", "result"});
+  const auto candidate = MakeSequence(
+      computation, {"p0", "p1", "g0", "view", "matrix", "g1", "vector", "result"});
+  const auto reordered = MakeSequence(
+      computation, {"p0", "p1", "g1", "vector", "g0", "view", "matrix", "result"});
+  EXPECT_EQ(PeakLiveAllGatherBytes(baseline), 128);
+  EXPECT_EQ(PeakLiveAllGatherBytes(candidate), 64);
+  EXPECT_EQ(PeakLiveAllGatherBytes(reordered), 64);
+  EXPECT_TRUE(ShouldUseCollectiveMemorySchedule(baseline, candidate));
+  EXPECT_FALSE(ShouldUseCollectiveMemorySchedule(baseline, reordered));
+  EXPECT_FALSE(ShouldUseCollectiveMemorySchedule(baseline, baseline));
 }
 
 TEST(CollectiveMemoryScheduleTest, VariadicResultsHaveIndependentLifetimes) {
