@@ -20,8 +20,8 @@ limitations under the License.
 
 #include "absl/status/status_matchers.h"
 #include "absl/strings/substitute.h"
-#include "xla/backends/core/autotuner/backends.pb.h"
 #include "xla/backends/gpu/tests/gpu_pjrt_codegen_test.h"
+#include "xla/core/autotuner/backends.pb.h"
 #include "xla/debug_options_flags.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
