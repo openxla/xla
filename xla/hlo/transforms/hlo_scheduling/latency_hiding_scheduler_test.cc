@@ -8003,5 +8003,75 @@ ENTRY %main (x: f32[4]) -> ((f32[4], f32[4]), f32[4]) {
   EXPECT_LE(no_rerun_result.final_memory_peak, 25000);
 }
 
+TEST_F(LatencyHidingSchedulerTest, RefreshAnnotationsUpdatesSingleComputation) {
+  constexpr absl::string_view kHlo = R"(
+HloModule refresh_core_annotations, is_scheduled=true
+
+ENTRY main {
+  p0 = f32[8] parameter(0)
+  p1 = f32[8] parameter(1)
+  ar-start = f32[8] all-reduce-start(p0), replica_groups={}, to_apply={
+    x = f32[] parameter(0)
+    y = f32[] parameter(1)
+    ROOT sum = f32[] add(x, y)
+  }
+  c0 = f32[8] add(p1, p1)
+  c1 = f32[8] multiply(p1, p1)
+  ar-done = f32[8] all-reduce-done(ar-start)
+  t0 = f32[8] add(ar-done, c0)
+  ROOT root = f32[8] add(t0, c1)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseHloText(kHlo));
+  HloComputation* entry = module->entry_computation();
+  HloInstruction* ar_start = entry->GetInstructionWithName("ar-start");
+  HloInstruction* ar_done = entry->GetInstructionWithName("ar-done");
+  HloInstruction* c0 = entry->GetInstructionWithName("c0");
+  ASSERT_NE(ar_start, nullptr);
+  ASSERT_NE(ar_done, nullptr);
+  ASSERT_NE(c0, nullptr);
+
+  SchedulerConfig config = GetDefaultSchedConfig();
+  auto estimator = std::make_unique<ApproximateLatencyEstimator>();
+  auto async_tracker = std::make_unique<AsyncTracker>(config);
+  auto context = std::make_shared<const SchedulingContext>(
+      module.get(), std::move(estimator), std::move(async_tracker),
+      &alias_info_);
+  DefaultSchedulerCore core(context, config);
+  ASSERT_THAT(core.InitializeScheduler(module.get()), ::absl_testing::IsOk());
+  const ModulePressureState* initial_pressure_state =
+      core.GetModulePressureState();
+
+  // Attach an annotation group binding {ar-start, c0, ar-done} and refresh
+  // annotations without re-initializing the scheduler.
+  ar_start->set_frontend_attribute(kXlaSchedulingGroupIdAttr, "7");
+  c0->set_frontend_attribute(kXlaSchedulingGroupIdAttr, "7");
+  ar_done->set_frontend_attribute(kXlaSchedulingGroupIdAttr, "7");
+  core.RefreshAnnotations(entry);
+  EXPECT_EQ(core.GetModulePressureState(), initial_pressure_state);
+
+  ASSERT_OK_AND_ASSIGN(std::vector<HloInstruction*> annotated_seq,
+                       core.ScheduleComputation(entry));
+  int pos_start = PositionInVector(annotated_seq, ar_start);
+  int pos_c0 = PositionInVector(annotated_seq, c0);
+  int pos_done = PositionInVector(annotated_seq, ar_done);
+  // All three annotated instructions must form a contiguous group.
+  EXPECT_EQ(std::max({pos_start, pos_c0, pos_done}) -
+                std::min({pos_start, pos_c0, pos_done}),
+            2);
+
+  // Removing the annotation group and refreshing should allow scheduling
+  // without the group while still reusing `ModulePressureState`.
+  ar_start->erase_frontend_attribute(kXlaSchedulingGroupIdAttr);
+  c0->erase_frontend_attribute(kXlaSchedulingGroupIdAttr);
+  ar_done->erase_frontend_attribute(kXlaSchedulingGroupIdAttr);
+  core.RefreshAnnotations(entry);
+  EXPECT_EQ(core.GetModulePressureState(), initial_pressure_state);
+
+  ASSERT_OK_AND_ASSIGN(std::vector<HloInstruction*> unannotated_seq,
+                       core.ScheduleComputation(entry));
+  EXPECT_EQ(unannotated_seq.size(), entry->instruction_count());
+}
+
 }  // namespace
 }  // namespace xla
