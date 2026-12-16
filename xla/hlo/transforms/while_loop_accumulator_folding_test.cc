@@ -84,7 +84,7 @@ class WhileLoopAccumulatorFoldingTest : public HloHardwareIndependentTestBase {
 
 // A reverse scan (as emitted for the backward pass of jax.lax.scan) writing
 // one row per iteration, whose output is added to an accumulator.
-constexpr absl::string_view kBasic = R"(
+constexpr absl::string_view kBasic = R"hlo(
 HloModule m
 
 body {
@@ -121,7 +121,7 @@ ENTRY e {
   out = f32[4,3] get-tuple-element(w), index=1
   ROOT r = f32[4,3] add(acc, out)
 }
-)";
+)hlo";
 
 TEST_F(WhileLoopAccumulatorFoldingTest, FoldsReverseScan) {
   ASSERT_THAT(RunAndCheck(kBasic), IsOkAndHolds(true));
@@ -165,7 +165,7 @@ TEST_F(WhileLoopAccumulatorFoldingTest, FoldsForwardScanWithOperandsSwapped) {
 // param_scan_axis != 0 and a wider accumulator: the loop buffer is converted
 // and transposed before the add.
 TEST_F(WhileLoopAccumulatorFoldingTest, FoldsThroughConvertAndTranspose) {
-  constexpr absl::string_view hlo = R"(
+  constexpr absl::string_view hlo = R"hlo(
 HloModule m
 
 body {
@@ -204,7 +204,7 @@ ENTRY e {
   cv = f32[2,4,3] convert(tr)
   ROOT r = f32[2,4,3] add(acc, cv)
 }
-)";
+)hlo";
   ASSERT_THAT(RunAndCheck(hlo), IsOkAndHolds(true));
   HloInstruction* while_instr =
       module_->entry_computation()->root_instruction()->mutable_operand(0);
@@ -222,7 +222,7 @@ ENTRY e {
 // jax.lax.scan(..., unroll=2): two layers are written per iteration into a
 // [L/2, 2, ...] buffer that is reshaped to [L, ...].
 TEST_F(WhileLoopAccumulatorFoldingTest, FoldsThroughReshape) {
-  constexpr absl::string_view hlo = R"(
+  constexpr absl::string_view hlo = R"hlo(
 HloModule m
 
 body {
@@ -260,7 +260,7 @@ ENTRY e {
   rs = f32[4,3] reshape(out)
   ROOT r = f32[4,3] add(acc, rs)
 }
-)";
+)hlo";
   ASSERT_THAT(RunAndCheck(hlo), IsOkAndHolds(true));
   HloInstruction* while_instr =
       module_->entry_computation()->root_instruction()->mutable_operand(0);
@@ -274,7 +274,7 @@ ENTRY e {
 
 // The microbatch loop of gradient accumulation around the layer loop.
 TEST_F(WhileLoopAccumulatorFoldingTest, FoldsInsideOuterLoop) {
-  constexpr absl::string_view hlo = R"(
+  constexpr absl::string_view hlo = R"hlo(
 HloModule m
 
 inner_body {
@@ -335,7 +335,7 @@ ENTRY e {
   w = (s32[], f32[4,8], f32[3,4,8]) while(init), condition=outer_cond, body=outer_body
   ROOT out = f32[4,8] get-tuple-element(w), index=1
 }
-)";
+)hlo";
   ASSERT_THAT(RunAndCheck(hlo), IsOkAndHolds(true));
   HloComputation* outer_body = module_->GetComputationWithName("outer_body");
   EXPECT_THAT(outer_body->root_instruction()->operand(1),
@@ -352,7 +352,7 @@ ENTRY e {
 
 // A reshape (scan unroll=2) between the loop and the add.
 TEST_F(WhileLoopAccumulatorFoldingTest, FoldsThroughReshapeOfUnrolledScan) {
-  constexpr absl::string_view hlo = R"(
+  constexpr absl::string_view hlo = R"hlo(
 HloModule m
 
 body {
@@ -390,7 +390,7 @@ ENTRY e {
   rs = f32[4,8] reshape(out)
   ROOT r = f32[4,8] add(acc, rs)
 }
-)";
+)hlo";
   ASSERT_THAT(RunAndCheck(hlo), IsOkAndHolds(true));
 }
 
@@ -421,10 +421,12 @@ TEST_F(WhileLoopAccumulatorFoldingTest, PreservesMetadataAndOriginalValues) {
   const std::string hlo = absl::StrReplaceAll(
       kBasic,
       {{"p = (s32[], f32[4,3], f32[4,3]) parameter(0)\n  i = s32[] "
-        "get-tuple-element(p), index=0\n  buf",
+        "get-tuple-element(p), index=0\n  buf = f32[4,3] "
+        "get-tuple-element(p), index=1",
         "p = (s32[], f32[4,3], f32[4,3]) parameter(0), "
         "origin={({\"bp0\"}, {\"bp1\"}, {\"bp2\"})}\n  i = s32[] "
-        "get-tuple-element(p), index=0\n  buf"},
+        "get-tuple-element(p), index=0\n  buf = f32[4,3] "
+        "get-tuple-element(p), index=1, origin={{\"bg\"}}"},
        {"buf2 = f32[4,3] dynamic-update-slice(buf, g, idx, z)",
         "buf2 = f32[4,3] dynamic-update-slice(buf, g, idx, z), "
         "metadata={op_name=\"dus\"}, frontend_attributes={attr=\"dus\"}"},
@@ -458,6 +460,8 @@ TEST_F(WhileLoopAccumulatorFoldingTest, PreservesMetadataAndOriginalValues) {
   EXPECT_EQ(sum->operand(1)->metadata().op_name(), "cv");
   EXPECT_EQ(sum->original_value(), nullptr);
   EXPECT_EQ(dus->original_value(), nullptr);
+  // The slot's get-tuple-element reads the accumulator now, not the buffer.
+  EXPECT_EQ(dus->operand(0)->original_value(), nullptr);
 
   ASSERT_NE(root->original_value(), nullptr);
   EXPECT_EQ(root->original_value()->ToString(), R"({"r"})");
@@ -522,7 +526,7 @@ TEST_F(WhileLoopAccumulatorFoldingTest, KeepsAccumulatorThatDependsOnLoop) {
 // The update has a zero extent along the dynamic dimension, so the trip count
 // times the slice covers the (empty) dimension and every offset is 0.
 TEST_F(WhileLoopAccumulatorFoldingTest, KeepsZeroExtentUpdate) {
-  constexpr absl::string_view kHlo = R"(
+  constexpr absl::string_view kHlo = R"hlo(
 HloModule m
 
 body {
@@ -556,14 +560,14 @@ ENTRY e {
   out = f32[0,3] get-tuple-element(w), index=1
   ROOT r = f32[0,3] add(acc, out)
 }
-)";
+)hlo";
   EXPECT_THAT(RunAndCheck(kHlo), IsOkAndHolds(false));
 }
 
 // The dynamic dimension has a non-zero extent but another dimension is zero,
 // and the reshape to the accumulator's shape splits the dynamic dimension.
 TEST_F(WhileLoopAccumulatorFoldingTest, KeepsZeroExtentOutsideDynamicDim) {
-  constexpr absl::string_view kHlo = R"(
+  constexpr absl::string_view kHlo = R"hlo(
 HloModule m
 
 body {
@@ -597,7 +601,7 @@ ENTRY e {
   rs = f32[4,2,0] reshape(out)
   ROOT r = f32[4,2,0] add(acc, rs)
 }
-)";
+)hlo";
   EXPECT_THAT(RunAndCheck(kHlo), IsOkAndHolds(false));
 }
 
@@ -656,7 +660,7 @@ TEST_F(WhileLoopAccumulatorFoldingTest, FoldsSumOfTwoLoops) {
 
 // Copies around the loop's dynamic-update-slice and the accumulator, with the
 // layer axis moved to position 1 (MaxText's param_scan_axis=1) before the add.
-constexpr absl::string_view kCopies = R"(
+constexpr absl::string_view kCopies = R"hlo(
 HloModule m
 
 body {
@@ -699,7 +703,7 @@ ENTRY e {
   tr = f32[2,4,8] transpose(outc), dimensions={1,0,2}
   ROOT r = f32[2,4,8] add(acc, tr)
 }
-)";
+)hlo";
 
 TEST_F(WhileLoopAccumulatorFoldingTest, FoldsThroughCopies) {
   ASSERT_THAT(RunAndCheck(kCopies), IsOkAndHolds(true));
@@ -734,7 +738,7 @@ TEST_F(WhileLoopAccumulatorFoldingTest, KeepsAccumulatorWithOtherUsers) {
 
 // Two rows per iteration of an [8,3] buffer, reshaped to [4,6]: the offset into
 // the accumulator is the loop offset divided by 2.
-constexpr absl::string_view kMergeRows = R"(
+constexpr absl::string_view kMergeRows = R"hlo(
 HloModule m
 
 body {
@@ -772,7 +776,7 @@ ENTRY e {
   rs = f32[4,6] reshape(out)
   ROOT r = f32[4,6] add(acc, rs)
 }
-)";
+)hlo";
 
 TEST_F(WhileLoopAccumulatorFoldingTest, FoldsReshapeThatMergesRows) {
   ASSERT_THAT(RunAndCheck(kMergeRows), IsOkAndHolds(true));
@@ -806,7 +810,7 @@ TEST_F(WhileLoopAccumulatorFoldingTest, KeepsOffsetTypeTooNarrow) {
 
 // A loop state with a tuple before the slot.
 TEST_F(WhileLoopAccumulatorFoldingTest, FoldsWithNestedTupleInLoopState) {
-  constexpr absl::string_view hlo = R"(
+  constexpr absl::string_view hlo = R"hlo(
 HloModule m
 
 body {
@@ -842,7 +846,7 @@ ENTRY e {
   out = f32[4,8] get-tuple-element(w), index=2
   ROOT r = f32[4,8] add(acc, out)
 }
-)";
+)hlo";
   ASSERT_THAT(RunAndCheck(hlo), IsOkAndHolds(true));
   EXPECT_THAT(module_->entry_computation()->root_instruction(),
               op::GetTupleElement(op::While(
@@ -887,6 +891,80 @@ TEST_F(WhileLoopAccumulatorFoldingTest, ClonedInitKeepsControlDependencies) {
   EXPECT_NE(init->name(), "init");
   EXPECT_THAT(init->control_predecessors(),
               ::testing::ElementsAre(op::Constant()));
+}
+
+// Values that the computation returns are observable outside of their users,
+// and folding would change them.
+TEST_F(WhileLoopAccumulatorFoldingTest, KeepsLoopOutputThatIsRoot) {
+  std::string hlo = absl::StrReplaceAll(
+      kBasic,
+      {{"out = f32[4,3] get-tuple-element(w), index=1",
+        "ROOT out = f32[4,3] get-tuple-element(w), index=1"},
+       {"ROOT r = f32[4,3] add(acc, out)", "r = f32[4,3] add(acc, out)"}});
+  EXPECT_THAT(RunAndCheck(hlo), IsOkAndHolds(false));
+}
+
+TEST_F(WhileLoopAccumulatorFoldingTest, KeepsLoopThatIsRoot) {
+  std::string hlo = absl::StrReplaceAll(
+      kBasic,
+      {{"w = (s32[], f32[4,3], f32[4,3]) while(init), condition=cond, "
+        "body=body",
+        "ROOT w = (s32[], f32[4,3], f32[4,3]) while(init), condition=cond, "
+        "body=body"},
+       {"ROOT r = f32[4,3] add(acc, out)", "r = f32[4,3] add(acc, out)"}});
+  EXPECT_THAT(RunAndCheck(hlo), IsOkAndHolds(false));
+}
+
+// An init tuple that is the computation's root is cloned for the loop, so the
+// root keeps the original value of the slot.
+TEST_F(WhileLoopAccumulatorFoldingTest, ClonesInitThatIsRoot) {
+  std::string hlo = absl::StrReplaceAll(
+      kBasic,
+      {{"init = (s32[], f32[4,3], f32[4,3]) tuple(c0, b, xs)",
+        "ROOT init = (s32[], f32[4,3], f32[4,3]) tuple(c0, b, xs)"},
+       {"ROOT r = f32[4,3] add(acc, out)", "r = f32[4,3] add(acc, out)"}});
+  ASSERT_THAT(RunAndCheck(hlo), IsOkAndHolds(true));
+  EXPECT_THAT(module_->entry_computation()->root_instruction(),
+              op::Tuple(op::Constant(), op::Broadcast(), op::Parameter(1)));
+}
+
+// Shardings on the copies around the dynamic-update-slice are not kept, so a
+// loop that has them is left alone.
+TEST_F(WhileLoopAccumulatorFoldingTest, KeepsLoopWithShardedCopies) {
+  for (const auto& [from, to] :
+       std::vector<std::pair<absl::string_view, absl::string_view>>{
+           {"bufc = f32[4,2,8] copy(buf)",
+            "bufc = f32[4,2,8] copy(buf), sharding={replicated}"},
+           {"buf3 = f32[4,2,8] copy(buf2)",
+            "buf3 = f32[4,2,8] copy(buf2), sharding={replicated}"},
+           {"buf4 = f32[4,2,8] copy(buf3)",
+            "buf4 = f32[4,2,8] copy(buf3), sharding={replicated}"}}) {
+    std::string hlo = absl::StrReplaceAll(kCopies, {{from, to}});
+    ASSERT_NE(hlo, kCopies) << from;
+    EXPECT_THAT(RunAndCheck(hlo), IsOkAndHolds(false)) << to;
+  }
+}
+
+// Dropping the init's operand of the slot would drop the ordering that its
+// side effects give the loop.
+TEST_F(WhileLoopAccumulatorFoldingTest, KeepsLoopWhoseInitSlotHasSideEffects) {
+  std::string hlo = absl::StrReplaceAll(
+      kBasic, {{"b = f32[4,3] broadcast(zero), dimensions={}",
+                "b = f32[4,3] custom-call(), custom_call_target=\"Init\", "
+                "custom_call_has_side_effect=true"}});
+  ASSERT_NE(hlo, kBasic);
+  EXPECT_THAT(RunAndCheck(hlo), IsOkAndHolds(false));
+}
+
+// Shape inference accepts one vector of indices for a dynamic-update-slice of
+// any rank; the pass only handles one scalar index per dimension.
+TEST_F(WhileLoopAccumulatorFoldingTest, KeepsUpdateWithIndexVector) {
+  std::string hlo = absl::StrReplaceAll(
+      kBasic, {{"buf2 = f32[4,3] dynamic-update-slice(buf, g, idx, z)",
+                "ixv = s32[2] broadcast(idx), dimensions={}\n"
+                "  buf2 = f32[4,3] dynamic-update-slice(buf, g, ixv)"}});
+  ASSERT_NE(hlo, kBasic);
+  EXPECT_THAT(RunAndCheck(hlo), IsOkAndHolds(false));
 }
 
 }  // namespace

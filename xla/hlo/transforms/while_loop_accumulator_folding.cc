@@ -144,9 +144,17 @@ std::optional<SlotWrite> MatchCoveringSlotWrite(HloInstruction* while_instr,
   // all other dimensions.
   const Shape& buffer_shape = dus->shape();
   const Shape& update_shape = dus->operand(1)->shape();
+  // Shape inference also accepts a single rank-1 vector of indices: require
+  // one scalar index per dimension.
+  if (dus->operand_count() != 2 + buffer_shape.dimensions().size()) {
+    return std::nullopt;
+  }
   int64_t dim = -1;
   for (int64_t d = 0; d < buffer_shape.dimensions().size(); ++d) {
     const HloInstruction* offset = dus->operand(2 + d);
+    if (!ShapeUtil::IsScalar(offset->shape())) {
+      return std::nullopt;
+    }
     if (offset->opcode() == HloOpcode::kConstant) {
       if (!offset->literal().IsAll(0) ||
           update_shape.dimensions(d) != buffer_shape.dimensions(d)) {
@@ -287,6 +295,32 @@ bool MapThrough(const HloInstruction* op, SlabMap& map) {
   return true;
 }
 
+// Whether `instr` is the root of its computation, so its value is observable
+// outside of its users.
+bool IsComputationRoot(const HloInstruction* instr) {
+  return instr->parent()->root_instruction() == instr;
+}
+
+// Whether `start` or one of its transitive operands has a side effect.
+bool HasSideEffectInOperands(const HloInstruction* start) {
+  std::vector<const HloInstruction*> stack = {start};
+  absl::flat_hash_set<const HloInstruction*> visited;
+  while (!stack.empty()) {
+    const HloInstruction* instr = stack.back();
+    stack.pop_back();
+    if (!visited.insert(instr).second) {
+      continue;
+    }
+    if (instr->HasSideEffect()) {
+      return true;
+    }
+    for (const HloInstruction* operand : instr->operands()) {
+      stack.push_back(operand);
+    }
+  }
+  return false;
+}
+
 // Returns true if `target` is `start` or one of its transitive operands.
 bool DependsOn(const HloInstruction* start, const HloInstruction* target) {
   std::vector<const HloInstruction*> stack = {start};
@@ -385,7 +419,8 @@ absl::StatusOr<bool> TryFold(HloInstruction* add, int64_t operand_index) {
          instr->opcode() == HloOpcode::kTranspose ||
          instr->opcode() == HloOpcode::kReshape) {
     // The fold removes the chain, which control dependencies would keep alive.
-    if (instr->user_count() != 1 || instr->HasControlDependencies()) {
+    if (instr->user_count() != 1 || instr->HasControlDependencies() ||
+        IsComputationRoot(instr)) {
       return false;
     }
     chain.push_back(instr);
@@ -393,7 +428,7 @@ absl::StatusOr<bool> TryFold(HloInstruction* add, int64_t operand_index) {
   }
   std::reverse(chain.begin(), chain.end());
   if (instr->opcode() != HloOpcode::kGetTupleElement ||
-      instr->user_count() != 1 ||
+      instr->user_count() != 1 || IsComputationRoot(instr) ||
       instr->operand(0)->opcode() != HloOpcode::kWhile) {
     return false;
   }
@@ -406,7 +441,13 @@ absl::StatusOr<bool> TryFold(HloInstruction* add, int64_t operand_index) {
   // The slot's initial value is not checked: the loop overwrites every element
   // (see MatchCoveringSlotWrite), so the loop output does not depend on it.
   if (init->opcode() != HloOpcode::kTuple || !out_gtes.has_value() ||
-      out_gtes->size() != 1) {
+      out_gtes->size() != 1 || IsComputationRoot(while_instr)) {
+    return false;
+  }
+  // The fold drops the init's operand of the slot, and with it any ordering
+  // that operand's side effects gave the loop.
+  if (HasSideEffectInOperands(init->operand(k))) {
+    VLOG(3) << "Loop's init slot has side effects: " << add->ToString();
     return false;
   }
   if (DependsOn(acc, while_instr)) {
@@ -453,6 +494,16 @@ absl::StatusOr<bool> TryFold(HloInstruction* add, int64_t operand_index) {
       write->gte,
       write->dus};
   rewritten.insert(rewritten.end(), chain.begin(), chain.end());
+  // The copies on either side of the dynamic-update-slice are removed too.
+  for (const HloInstruction* c = write->gte; c != write->dus;
+       c = c->users().front()) {
+    rewritten.push_back(c);
+  }
+  for (const HloInstruction* c = write->dus; c != write->tail;
+       c = c->users().front()) {
+    rewritten.push_back(c);
+  }
+  rewritten.push_back(write->tail);
   for (const HloInstruction* instr : rewritten) {
     if (instr->has_sharding()) {
       VLOG(3) << "Not folding into a loop with shardings: "
@@ -547,6 +598,8 @@ absl::StatusOr<bool> TryFold(HloInstruction* add, int64_t operand_index) {
 
   const Shape slot_shape = acc->shape();
   *gte->mutable_shape() = slot_shape;
+  // It now reads the accumulator and its partial sums, not the scan buffer.
+  gte->set_original_value(nullptr);
   SetTupleElement(body->parameter_instruction(0), k, slot_shape);
   HloInstruction* old = body->AddInstruction(HloInstruction::CreateDynamicSlice(
       update->shape(), gte, offsets, update->shape().dimensions()));
@@ -570,7 +623,7 @@ absl::StatusOr<bool> TryFold(HloInstruction* add, int64_t operand_index) {
   // Rewrite the condition's parameter, the loop and its init.
   SetTupleElement(cond->parameter_instruction(0), k, slot_shape);
   SetTupleElementOriginalValue(cond->parameter_instruction(0), k, nullptr);
-  if (init->user_count() > 1) {
+  if (init->user_count() > 1 || IsComputationRoot(init)) {
     HloInstruction* clone = comp->AddInstruction(init->Clone());
     clone->set_original_value(init->original_value());
     ABSL_RETURN_IF_ERROR(clone->CopyAllControlDepsFrom(init));
