@@ -151,7 +151,8 @@ TEST_F(OpLookupTest, CustomOpLookupOverridesGlobalAndDispatchesUnregisteredOp) {
     recorded_error = failure.str();
   };
   EXPECT_THAT(Run(kAddSubMlir, 3, 2, std::move(default_options)),
-              StatusIs(absl::StatusCode::kInvalidArgument));
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("unsupported op: arith.subi")));
   EXPECT_THAT(recorded_error, HasSubstr("unsupported op: arith.subi"));
 }
 
@@ -168,7 +169,8 @@ TEST_F(OpLookupTest, ReturningNullptrFailsWithoutGlobalFallbackOrBeforeOp) {
   };
 
   EXPECT_THAT(Run(kAddMlir, 1, 2, std::move(options)),
-              StatusIs(absl::StatusCode::kInvalidArgument));
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("unsupported op: arith.addi")));
   EXPECT_THAT(recorded_error, HasSubstr("unsupported op: arith.addi"));
   EXPECT_FALSE(listener.called);
 }
@@ -183,8 +185,26 @@ TEST_F(OpLookupTest, NullOpLookupPreservesDefaultGlobalRegistryBehavior) {
     recorded_error = failure.str();
   };
   EXPECT_THAT(Run(kAddSubMlir, 3, 4, std::move(options)),
-              StatusIs(absl::StatusCode::kInvalidArgument));
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("unsupported op: arith.subi")));
   EXPECT_THAT(recorded_error, HasSubstr("unsupported op: arith.subi"));
+}
+
+TEST_F(OpLookupTest, TypedHandlerTypeConversionFailureReturnsInternalError) {
+  OpRegistry registry;
+  registry.Register(
+      +[](InterpreterState&, arith::AddIOp, OpaqueHandle,
+          OpaqueHandle) -> InterpreterValue { return InterpreterValue{0}; });
+
+  InterpreterOptions options;
+  options.error_handler = [](llvm::StringRef) {};
+  options.op_lookup = [&registry](llvm::StringRef name) {
+    return registry.GetFunction(name);
+  };
+
+  EXPECT_THAT(Run(kAddMlir, 1, 2, std::move(options)),
+              StatusIs(absl::StatusCode::kInternal,
+                       HasSubstr("Unable to convert argument")));
 }
 
 }  // namespace
