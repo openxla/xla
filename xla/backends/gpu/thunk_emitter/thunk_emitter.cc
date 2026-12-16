@@ -104,7 +104,10 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/dynamic_slice_copy.h"
 #include "xla/backends/gpu/hlo/transforms/dynamic_slice_fusion.h"
 #include "xla/backends/gpu/hlo/utils/determinism.h"
+#include "xla/backends/gpu/libraries/cub/cub_support_utils.h"
+#include "xla/backends/gpu/libraries/cublas/cublas_support_utils.h"
 #include "xla/backends/gpu/libraries/cublas/gemm_config.h"
+#include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 #include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_emitter_context.h"
 #include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_registry.h"
 #include "xla/backends/gpu/runtime/all_gather_thunk.h"
@@ -191,7 +194,6 @@ limitations under the License.
 #include "xla/service/collective_opt_utils.h"
 #include "xla/service/dump.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/cublas_cudnn.h"
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo.pb.h"
@@ -2188,9 +2190,6 @@ Future<ThunkSequence> ThunkEmitter::EmitRngGetAndUpdateState(
 }
 
 Future<ThunkSequence> ThunkEmitter::EmitSort(const HloSortInstruction* sort) {
-  if (sort->is_stable()) {
-    return Internal("Stable sort not supported. Did stable_sort_expander run?");
-  }
   std::string op_name(sort->name());
   const Shape& keys_shape = sort->operand(0)->shape();
   ThunkSequence thunks;

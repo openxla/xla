@@ -320,14 +320,15 @@ double TritonDotFusionSearchSpace::GetRidgePoint() const {
   return operand_bitwidth_ > 0 ? 4800.0 / operand_bitwidth_ : 300.0;
 }
 
+double TritonDotFusionSearchSpace::GetComputeIntensityRatio() const {
+  const double ridge_point = GetRidgePoint();
+  CHECK_GT(ridge_point, 0.0);
+  return std::clamp(GetArithmeticIntensity() / ridge_point, 0.0, 1.0);
+}
+
 int TritonDotFusionSearchSpace::GetDesiredTotalWarps() const {
   constexpr int kSchedulersPerCore = 4;
-  const double arithmetic_intensity = GetArithmeticIntensity();
-  const double ridge_point = GetRidgePoint();
-  const double compute_intensity_ratio =
-      ridge_point > 0.0
-          ? std::clamp(arithmetic_intensity / ridge_point, 0.0, 1.0)
-          : 1.0;
+  const double compute_intensity_ratio = GetComputeIntensityRatio();
 
   // Memory-bound dots benefit from higher warp oversubscription (up to
   // kMaxWarpsPerScheduler) to overlap memory latency, while compute-bound dots
@@ -455,15 +456,17 @@ int TritonDotFusionSearchSpace::GetMaxWarpsPerCta(OutputTile tile) const {
 }
 
 int TritonDotFusionSearchSpace::GetMinContractingTileSize() const {
-  // The number of bits that both MMA and WGMMA instructions expect to have in
-  // the contracting dimension. See
-  // https://docs.nvidia.com/cuda/parallel-thread-execution/#asynchronous-warpgroup-level-matrix-shape
-  constexpr int kMmaContractingBitwidth = 128;
+  // Minimum contracting dimension bitwidth expected by matrix instructions:
+  // Triton's NVIDIA MMA/WGMMA/tcgen05 lowering requires 256 bits
+  // (https://docs.nvidia.com/cuda/parallel-thread-execution/#asynchronous-warpgroup-level-matrix-shape),
+  // whereas AMD 32x32 MFMA instructions use a 128-bit K step.
+  const int mma_contracting_bitwidth =
+      device_description_.gpu_compute_capability().IsRocm() ? 128 : 256;
   /// TODO: b/395572776 - Triton currently requires at least 16 elements, but we
   // should be able to relax this and remove this limit here.
   constexpr int kTritonLowerLimit = 16;
   const int min_contracting_tile_size =
-      std::max(kMmaContractingBitwidth / operand_bitwidth_, kTritonLowerLimit);
+      std::max(mma_contracting_bitwidth / operand_bitwidth_, kTritonLowerLimit);
   VLOG(5) << "Computing min_contracting_tile_size: Based on bitwidth of "
           << operand_bitwidth_
           << ", min_contracting_tile_size = " << min_contracting_tile_size;
@@ -529,6 +532,10 @@ void TritonDotFusionSearchSpace::AddOutputTilings(
     const ConfigWithNotes& config,
     std::vector<ConfigWithNotes>& updated_configs) const {
   ConfigWithNotes new_config = config;
+  // Roofline: with t busy cores the math dominates the memory traffic only
+  // while t < core_count * arithmetic_intensity / ridge_point.
+  const int64_t min_result_tiles = static_cast<int64_t>(
+      std::ceil(device_description_.core_count() * GetComputeIntensityRatio()));
   for (int m = min_out_tile_.lhs_dim; m <= max_out_tile_.lhs_dim; m *= 2) {
     int min_n = min_out_tile_.rhs_dim;
     int max_n = max_out_tile_.rhs_dim;
@@ -561,8 +568,7 @@ void TritonDotFusionSearchSpace::AddOutputTilings(
     }
     for (int n = min_n; n <= max_n; n *= 2) {
       OutputTile tile = {m, n};
-      new_config.not_enough_tiles =
-          GetNumResultTiles(tile) < device_description_.core_count();
+      new_config.not_enough_tiles = GetNumResultTiles(tile) < min_result_tiles;
       new_config.config.block_m = m;
       new_config.config.block_n = n;
       VLOG(10) << "Adding output tiling: config = " << new_config.ToString();
@@ -677,7 +683,7 @@ void TritonDotFusionSearchSpace::EliminateLowOccupancyConfigs(
   ConfigWithNotes last_config = configs.back();
   auto has_too_few_tiles = [](const ConfigWithNotes& config) {
     if (config.not_enough_tiles) {
-      VLOG(10) << "Skipping due to fewer tiles than cores, config = "
+      VLOG(10) << "Skipping due to too few result tiles, config = "
                << config.ToString();
     }
     return config.not_enough_tiles;
