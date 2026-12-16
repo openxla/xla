@@ -378,9 +378,10 @@ bool IsChangeTilingCopyFusion(const HloInstruction* instr) {
   absl::Span<const Tile> operand_tiles = operand_layout.tiles();
   absl::Span<const Tile> output_tiles = output_layout.tiles();
   return fusion_root->opcode() == HloOpcode::kCopy &&
-         Layout::Equal().IgnoreTiles().IgnoreMemorySpace()(operand_layout,
-                                                           output_layout) &&
-         operand_tiles != output_tiles;
+         Layout::Equal().IgnoreTiles().IgnoreBitPlanes().IgnoreMemorySpace()(
+             operand_layout, output_layout) &&
+         (operand_tiles != output_tiles ||
+          operand_layout.bit_planes() != output_layout.bit_planes());
 }
 
 bool IsStandardAssociativeScan(const HloInstruction* instruction) {

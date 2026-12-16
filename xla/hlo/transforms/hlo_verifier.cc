@@ -1927,8 +1927,10 @@ absl::Status ShapeVerifier::HandleFusion(HloInstruction* fusion) {
         // Nested fusions can have aliasing that does not require the
         // tiling/memory space assignment to be the same in order to alias.
         TF_RET_CHECK(
-            Shape::Equal().IgnoreTilesInLayout().IgnoreMemorySpaceInLayout()(
-                operand_subshape, output_subshape))
+            Shape::Equal()
+                .IgnoreTilesInLayout()
+                .IgnoreBitPlanesInLayout()
+                .IgnoreMemorySpaceInLayout()(operand_subshape, output_subshape))
             << "Different aliasing shapes: "
             << operand_subshape.ToString(/*print_layout=*/true) << " vs "
             << output_subshape.ToString(/*print_layout=*/true);
@@ -2926,7 +2928,9 @@ absl::Status ShapeVerifier::CheckShape(
           // memory spaces all the way, causing possible mismatches. Relax the
           // constraint in that condition. Tiling also is not necessarily
           // meaningful within fusions, so we can relax this as well.
-          equal.IgnoreMemorySpaceInLayout().IgnoreTilesInLayout();
+          equal.IgnoreMemorySpaceInLayout()
+              .IgnoreTilesInLayout()
+              .IgnoreBitPlanesInLayout();
         }
         return ShapesSame(instruction->shape(), inferred_shape, equal);
       }
@@ -3037,6 +3041,7 @@ absl::Status ShapeVerifier::VerifyEntryComputationLayout(
                   result_layout.shape(),
                   Shape::Equal()
                       .IgnoreTilesInLayout()
+                      .IgnoreBitPlanesInLayout()
                       .IgnoreTailPaddingAlignmentInElements()
                       .IgnoreMemorySpaceInLayout())) {
     return Internal(
@@ -3062,6 +3067,7 @@ absl::Status ShapeVerifier::VerifyEntryComputationLayout(
     if (!ShapesSame(parameter->shape(), layout.parameter_shape(i),
                     Shape::Equal()
                         .IgnoreTilesInLayout()
+                        .IgnoreBitPlanesInLayout()
                         .IgnoreTailPaddingAlignmentInElements()
                         .IgnoreMemorySpaceInLayout())) {
       return Internal(
@@ -5115,9 +5121,15 @@ absl::Status InstructionVerifier::Postprocess(HloInstruction* instruction) {
             (instruction->opcode() == HloOpcode::kSelect &&
              operand_shape.element_type() == PRED) ||
             instruction->opcode() == HloOpcode::kScatter) {
-          // Some instructions can change element_size_in_bits
-          // Select instructions ignore element_size_in_bits for predicate
-          equal_predicate.IgnoreElementSize();
+          // Some instructions can change element_size_in_bits and bit_planes.
+          // Select instructions ignore element_size_in_bits and bit_planes for
+          // predicate.
+          equal_predicate.IgnoreElementSize().IgnoreBitPlanes();
+        } else if (instruction->opcode() == HloOpcode::kBitcastConvert) {
+          if (!result_layout.bit_planes().empty() ||
+              !operand_layout.bit_planes().empty()) {
+            equal_predicate.IgnoreElementSize().IgnoreBitPlanes();
+          }
         } else if (instruction->opcode() == HloOpcode::kDynamicSlice ||
                    instruction->opcode() == HloOpcode::kDynamicUpdateSlice ||
                    instruction->opcode() == HloOpcode::kCopy) {
