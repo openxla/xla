@@ -3261,7 +3261,7 @@ cc_library(
         "//xla/hlo/ir:dfs_hlo_visitor_with_default",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/pass:hlo_pass",
-        "//xla/hlo/transforms/expanders:scatter_simplifier",
+        "//xla/hlo/utils:hlo_invariants",
         "//xla/service:hlo_creation_utils",
         "//xla/tsl/platform:errors",
         "//xla/tsl/platform:statusor",
@@ -4854,5 +4854,37 @@ xla_cc_test(
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+cc_library(
+    name = "post_canonicalization_checker",
+    srcs = ["post_canonicalization_checker.cc"],
+    hdrs = ["post_canonicalization_checker.h"],
+    deps = [
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/pass:hlo_pass_registry",
+        "//xla/hlo/transforms:hlo_invariant_checker",
+        "//xla/hlo/utils:hlo_invariants",
+        "@com_google_absl//absl/base:no_destructor",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+    alwayslink = True,
+)
+
+xla_cc_test(
+    name = "post_canonicalization_checker_test",
+    srcs = ["post_canonicalization_checker_test.cc"],
+    deps = [
+        ":post_canonicalization_checker",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/pass:hlo_pass",
+        "//xla/hlo/pass:hlo_pass_registry",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
     ],
 )
