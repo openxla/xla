@@ -3961,6 +3961,663 @@ ENTRY main {
 )");
 }
 
+TEST_F(GemmRewriteTest, HoistsPerChannelScaleIntoWideningConvertAndFusesAdd) {
+  if (SkipGpuBlasLtTest()) {
+    GTEST_SKIP() << "BlasLt is not supported on this GPU architecture";
+  }
+
+  constexpr absl::string_view kHloText = R"(
+HloModule module
+
+ENTRY main {
+  p0 = f32[32,16]{1,0} parameter(0)
+  p1 = bf16[16,64]{0,1} parameter(1)
+  w = f32[16,64]{0,1} convert(p1)
+  dot = f32[32,64]{1,0} dot(p0, w),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  bc = f32[1,32,64]{2,1,0} bitcast(dot)
+  scale = f32[64]{0} parameter(2)
+  bcast = f32[1,32,64]{2,1,0} broadcast(scale), dimensions={2}
+  mul = f32[1,32,64]{2,1,0} multiply(bc, bcast)
+  res = f32[1,32,64]{2,1,0} parameter(3)
+  ROOT out = f32[1,32,64]{2,1,0} add(res, mul)
+}
+)";
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options().set_xla_enable_fast_math(true);
+  RunAndFilecheckHloRewrite(
+      kHloText,
+      GemmRewriter(se::CudaComputeCapability::Hopper(),
+                   stream_executor::SemanticVersion{12, 4, 0}),
+      R"(
+; CHECK-DAG: %[[W:.*]] = f32[16,64]{0,1} convert(%p1)
+; CHECK-DAG: %[[SBCAST:.*]] = f32[16,64]{0,1} broadcast(%scale), dimensions={1}
+; CHECK-DAG: %[[SCALED_W:.*]] = f32[16,64]{0,1} multiply(%[[W]], %[[SBCAST]])
+; CHECK: custom-call(%p0, %[[SCALED_W]], {{.*}}), custom_call_target="__cublas$lt$matmul"
+; CHECK-SAME: "beta":1
+)",
+      /*after_pass_checks=*/nullptr, &config);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule module
+
+ENTRY main {
+  p0 = f32[1,32,16] parameter(0)
+  p1 = bf16[16,64] parameter(1)
+  w = f32[16,64] convert(p1)
+  dot = f32[1,32,64] dot(p0, w),
+      lhs_contracting_dims={2}, rhs_contracting_dims={0}
+  scale = f32[64] parameter(2)
+  bcast = f32[1,32,64] broadcast(scale), dimensions={2}
+  mul = f32[1,32,64] multiply(dot, bcast)
+  res = f32[1,32,64] parameter(3)
+  ROOT out = f32[1,32,64] add(res, mul)
+}
+)",
+                                                    config));
+  EXPECT_TRUE(RunAndCompare(std::move(module), ErrorSpec{1e-2, 1e-2}));
+}
+
+TEST_F(GemmRewriteTest, HoistsPerChannelScaleIntoLhsWideningConvert) {
+  if (SkipGpuBlasLtTest()) {
+    GTEST_SKIP() << "BlasLt is not supported on this GPU architecture";
+  }
+
+  constexpr absl::string_view kHloText = R"(
+HloModule module
+
+ENTRY main {
+  p0 = bf16[32,16]{1,0} parameter(0)
+  a = f32[32,16]{1,0} convert(p0)
+  p1 = f32[16,64]{0,1} parameter(1)
+  dot = f32[32,64]{1,0} dot(a, p1),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  scale = f32[32]{0} parameter(2)
+  bcast = f32[32,64]{1,0} broadcast(scale), dimensions={0}
+  ROOT mul = f32[32,64]{1,0} multiply(dot, bcast)
+}
+)";
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options().set_xla_enable_fast_math(true);
+  RunAndFilecheckHloRewrite(
+      kHloText,
+      GemmRewriter(se::CudaComputeCapability::Hopper(),
+                   stream_executor::SemanticVersion{12, 4, 0}),
+      R"(
+; CHECK-DAG: %[[A:.*]] = f32[32,16]{1,0} convert(%p0)
+; CHECK-DAG: %[[SBCAST:.*]] = f32[32,16]{1,0} broadcast(%scale), dimensions={0}
+; CHECK-DAG: %[[SCALED_A:.*]] = f32[32,16]{1,0} multiply(%[[A]], %[[SBCAST]])
+; CHECK: custom-call(%[[SCALED_A]], %p1), custom_call_target="__cublas$lt$matmul"
+; CHECK-NOT: multiply
+)",
+      /*after_pass_checks=*/nullptr, &config);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText, config));
+  EXPECT_TRUE(RunAndCompare(std::move(module), ErrorSpec{1e-2, 1e-2}));
+}
+
+TEST_F(GemmRewriteTest, HoistsPerChannelScaleWhenMIsOne) {
+  if (SkipGpuBlasLtTest()) {
+    GTEST_SKIP() << "BlasLt is not supported on this GPU architecture";
+  }
+
+  constexpr absl::string_view kHloText = R"(
+HloModule module
+
+ENTRY main {
+  p0 = f32[1,16]{1,0} parameter(0)
+  p1 = bf16[16,64]{0,1} parameter(1)
+  w = f32[16,64]{0,1} convert(p1)
+  dot = f32[1,64]{1,0} dot(p0, w),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  bc = f32[1,1,64]{2,1,0} bitcast(dot)
+  scale = f32[64]{0} parameter(2)
+  bcast = f32[1,1,64]{2,1,0} broadcast(scale), dimensions={2}
+  ROOT mul = f32[1,1,64]{2,1,0} multiply(bc, bcast)
+}
+)";
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options().set_xla_enable_fast_math(true);
+  RunAndFilecheckHloRewrite(
+      kHloText,
+      GemmRewriter(se::CudaComputeCapability::Hopper(),
+                   stream_executor::SemanticVersion{12, 4, 0}),
+      R"(
+; CHECK-DAG: %[[W:.*]] = f32[16,64]{0,1} convert(%p1)
+; CHECK-DAG: %[[SBCAST:.*]] = f32[16,64]{0,1} broadcast(%scale), dimensions={1}
+; CHECK-DAG: %[[SCALED_W:.*]] = f32[16,64]{0,1} multiply(%[[W]], %[[SBCAST]])
+; CHECK: custom-call(%p0, %[[SCALED_W]]), custom_call_target="__cublas$lt$matmul"
+; CHECK-NOT: multiply
+)",
+      /*after_pass_checks=*/nullptr, &config);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule module
+
+ENTRY main {
+  p0 = f32[1,16] parameter(0)
+  p1 = bf16[16,64] parameter(1)
+  w = f32[16,64] convert(p1)
+  dot = f32[1,64] dot(p0, w),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  bc = f32[1,1,64] reshape(dot)
+  scale = f32[64] parameter(2)
+  bcast = f32[1,1,64] broadcast(scale), dimensions={2}
+  ROOT mul = f32[1,1,64] multiply(bc, bcast)
+}
+)",
+                                                    config));
+  EXPECT_TRUE(RunAndCompare(std::move(module), ErrorSpec{1e-2, 1e-2}));
+}
+
+TEST_F(GemmRewriteTest, HoistsMultiDimPerChannelScaleIntoWideningConvert) {
+  if (SkipGpuBlasLtTest()) {
+    GTEST_SKIP() << "BlasLt is not supported on this GPU architecture";
+  }
+
+  constexpr absl::string_view kHloText = R"(
+HloModule module
+
+ENTRY main {
+  p0 = f32[32,16]{1,0} parameter(0)
+  p1 = bf16[16,64]{0,1} parameter(1)
+  w = f32[16,64]{0,1} convert(p1)
+  dot = f32[32,64]{1,0} dot(p0, w),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  bc = f32[32,4,16]{2,1,0} bitcast(dot)
+  scale = f32[4,16]{1,0} parameter(2)
+  bcast = f32[32,4,16]{2,1,0} broadcast(scale), dimensions={1,2}
+  ROOT mul = f32[32,4,16]{2,1,0} multiply(bc, bcast)
+}
+)";
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options().set_xla_enable_fast_math(true);
+  RunAndFilecheckHloRewrite(
+      kHloText,
+      GemmRewriter(se::CudaComputeCapability::Hopper(),
+                   stream_executor::SemanticVersion{12, 4, 0}),
+      R"(
+; CHECK-DAG: %[[W:.*]] = f32[16,64]{0,1} convert(%p1)
+; CHECK-DAG: %[[FLAT_SCALE:.*]] = f32[64]{0} bitcast(%scale)
+; CHECK-DAG: %[[SBCAST:.*]] = f32[16,64]{0,1} broadcast(%[[FLAT_SCALE]]), dimensions={1}
+; CHECK-DAG: %[[SCALED_W:.*]] = f32[16,64]{0,1} multiply(%[[W]], %[[SBCAST]])
+; CHECK: custom-call(%p0, %[[SCALED_W]]), custom_call_target="__cublas$lt$matmul"
+; CHECK-NOT: multiply
+)",
+      /*after_pass_checks=*/nullptr, &config);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule module
+
+ENTRY main {
+  p0 = f32[32,16] parameter(0)
+  p1 = bf16[16,64] parameter(1)
+  w = f32[16,64] convert(p1)
+  dot = f32[32,64] dot(p0, w),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  bc = f32[32,4,16] reshape(dot)
+  scale = f32[4,16] parameter(2)
+  bcast = f32[32,4,16] broadcast(scale), dimensions={1,2}
+  ROOT mul = f32[32,4,16] multiply(bc, bcast)
+}
+)",
+                                                    config));
+  EXPECT_TRUE(RunAndCompare(std::move(module), ErrorSpec{1e-2, 1e-2}));
+}
+
+TEST_F(GemmRewriteTest, HoistsRuntimeScalarScaleIntoWideningConvert) {
+  if (SkipGpuBlasLtTest()) {
+    GTEST_SKIP() << "BlasLt is not supported on this GPU architecture";
+  }
+
+  constexpr absl::string_view kHloText = R"(
+HloModule module
+
+ENTRY main {
+  p0 = f32[32,16]{1,0} parameter(0)
+  p1 = bf16[16,64]{0,1} parameter(1)
+  w = f32[16,64]{0,1} convert(p1)
+  dot = f32[32,64]{1,0} dot(p0, w),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  scale = f32[] parameter(2)
+  bcast = f32[32,64]{1,0} broadcast(scale), dimensions={}
+  ROOT mul = f32[32,64]{1,0} multiply(dot, bcast)
+}
+)";
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options().set_xla_enable_fast_math(true);
+  RunAndFilecheckHloRewrite(
+      kHloText,
+      GemmRewriter(se::CudaComputeCapability::Hopper(),
+                   stream_executor::SemanticVersion{12, 4, 0}),
+      R"(
+; CHECK-DAG: %[[W:.*]] = f32[16,64]{0,1} convert(%p1)
+; CHECK-DAG: %[[SBCAST:.*]] = f32[16,64]{0,1} broadcast(%scale), dimensions={}
+; CHECK-DAG: %[[SCALED_W:.*]] = f32[16,64]{0,1} multiply(%[[W]], %[[SBCAST]])
+; CHECK: custom-call(%p0, %[[SCALED_W]]), custom_call_target="__cublas$lt$matmul"
+; CHECK-NOT: multiply
+)",
+      /*after_pass_checks=*/nullptr, &config);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText, config));
+  EXPECT_TRUE(RunAndCompare(std::move(module), ErrorSpec{1e-2, 1e-2}));
+}
+
+TEST_F(GemmRewriteTest, HoistsPerChannelScaleWithExtremeScales) {
+  if (SkipGpuBlasLtTest()) {
+    GTEST_SKIP() << "BlasLt is not supported on this GPU architecture";
+  }
+
+  constexpr absl::string_view kHloText = R"(
+HloModule module
+
+ENTRY main {
+  p0 = f32[16,32]{1,0} parameter(0)
+  p1 = bf16[32,4]{0,1} parameter(1)
+  w = f32[32,4]{0,1} convert(p1)
+  dot = f32[16,4]{1,0} dot(p0, w),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0},
+      algorithm=dot_f32_f32_f32
+  p2 = f32[4]{0} parameter(2)
+  extreme = f32[4]{0} constant({1e-20, -1e-20, 1e20, -1e20})
+  scale = f32[4]{0} multiply(p2, extreme)
+  bcast = f32[16,4]{1,0} broadcast(scale), dimensions={1}
+  ROOT mul = f32[16,4]{1,0} multiply(dot, bcast)
+}
+)";
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options().set_xla_enable_fast_math(true);
+  RunAndFilecheckHloRewrite(
+      kHloText,
+      GemmRewriter(se::CudaComputeCapability::Hopper(),
+                   stream_executor::SemanticVersion{12, 4, 0}),
+      R"(
+; CHECK-DAG: %[[W:.*]] = f32[32,4]{0,1} convert(%p1)
+; CHECK-DAG: %[[SBCAST:.*]] = f32[32,4]{0,1} broadcast(%scale), dimensions={1}
+; CHECK-DAG: %[[SCALED_W:.*]] = f32[32,4]{0,1} multiply(%[[W]], %[[SBCAST]])
+; CHECK: custom-call(%p0, %[[SCALED_W]]), custom_call_target="__cublas$lt$matmul"
+)",
+      /*after_pass_checks=*/nullptr, &config);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText, config));
+  EXPECT_TRUE(RunAndCompare(std::move(module), ErrorSpec{1e-5, 1e-5}));
+}
+
+TEST_F(GemmRewriteTest, DoesNotHoistScaleWhenFastMathDisabled) {
+  if (SkipGpuBlasLtTest()) {
+    GTEST_SKIP() << "BlasLt is not supported on this GPU architecture";
+  }
+
+  constexpr absl::string_view kHloText = R"(
+HloModule module
+
+ENTRY main {
+  p0 = f32[32,16]{1,0} parameter(0)
+  p1 = bf16[16,64]{0,1} parameter(1)
+  w = f32[16,64]{0,1} convert(p1)
+  dot = f32[32,64]{1,0} dot(p0, w),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  scale = f32[64]{0} parameter(2)
+  bcast = f32[32,64]{1,0} broadcast(scale), dimensions={1}
+  ROOT mul = f32[32,64]{1,0} multiply(dot, bcast)
+}
+)";
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options().set_xla_enable_fast_math(false);
+  RunAndFilecheckHloRewrite(
+      kHloText,
+      GemmRewriter(se::CudaComputeCapability::Hopper(),
+                   stream_executor::SemanticVersion{12, 4, 0}),
+      R"(
+; CHECK: %[[GEMM:.*]] = {{.*}} custom-call(%p0, %w), custom_call_target="__cublas$lt$matmul"
+; CHECK: %[[GTE:.*]] = f32[32,64]{1,0} get-tuple-element(%[[GEMM]]), index=0
+; CHECK: ROOT {{.*}} = f32[32,64]{1,0} multiply(%[[GTE]], %bcast)
+)",
+      /*after_pass_checks=*/nullptr, &config);
+}
+
+TEST_F(GemmRewriteTest, DoesNotHoistScaleWithHighestOperandPrecision) {
+  if (SkipGpuBlasLtTest()) {
+    GTEST_SKIP() << "BlasLt is not supported on this GPU architecture";
+  }
+
+  constexpr absl::string_view kHloText = R"(
+HloModule module
+
+ENTRY main {
+  p0 = f32[32,16]{1,0} parameter(0)
+  p1 = bf16[16,64]{0,1} parameter(1)
+  w = f32[16,64]{0,1} convert(p1)
+  dot = f32[32,64]{1,0} dot(p0, w),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0},
+      operand_precision={highest,highest}
+  scale = f32[64]{0} parameter(2)
+  bcast = f32[32,64]{1,0} broadcast(scale), dimensions={1}
+  ROOT mul = f32[32,64]{1,0} multiply(dot, bcast)
+}
+)";
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options().set_xla_enable_fast_math(true);
+  RunAndFilecheckHloRewrite(
+      kHloText,
+      GemmRewriter(se::CudaComputeCapability::Hopper(),
+                   stream_executor::SemanticVersion{12, 4, 0}),
+      R"(
+; CHECK: %[[GEMM:.*]] = {{.*}} custom-call(%p0, %w), custom_call_target="__cublas$lt$matmul"
+; CHECK: %[[GTE:.*]] = f32[32,64]{1,0} get-tuple-element(%[[GEMM]]), index=0
+; CHECK: ROOT {{.*}} = f32[32,64]{1,0} multiply(%[[GTE]], %bcast)
+)",
+      /*after_pass_checks=*/nullptr, &config);
+}
+
+TEST_F(GemmRewriteTest, DoesNotHoistScaleWithoutWideningConvert) {
+  if (SkipGpuBlasLtTest()) {
+    GTEST_SKIP() << "BlasLt is not supported on this GPU architecture";
+  }
+
+  constexpr absl::string_view kHloText = R"(
+HloModule module
+
+ENTRY main {
+  p0 = f32[32,16]{1,0} parameter(0)
+  p1 = f32[16,64]{0,1} parameter(1)
+  dot = f32[32,64]{1,0} dot(p0, p1),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  scale = f32[64]{0} parameter(2)
+  bcast = f32[32,64]{1,0} broadcast(scale), dimensions={1}
+  ROOT mul = f32[32,64]{1,0} multiply(dot, bcast)
+}
+)";
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options().set_xla_enable_fast_math(true);
+  RunAndFilecheckHloRewrite(
+      kHloText,
+      GemmRewriter(se::CudaComputeCapability::Hopper(),
+                   stream_executor::SemanticVersion{12, 4, 0}),
+      R"(
+; CHECK: %[[GEMM:.*]] = {{.*}} custom-call(%p0, %p1), custom_call_target="__cublas$lt$matmul"
+; CHECK: %[[GTE:.*]] = f32[32,64]{1,0} get-tuple-element(%[[GEMM]]), index=0
+; CHECK: ROOT {{.*}} = f32[32,64]{1,0} multiply(%[[GTE]], %bcast)
+)",
+      /*after_pass_checks=*/nullptr, &config);
+}
+
+TEST_F(GemmRewriteTest, DoesNotHoistScaleIntoBf16WideningConvert) {
+  if (SkipGpuBlasLtTest()) {
+    GTEST_SKIP() << "BlasLt is not supported on this GPU architecture";
+  }
+
+  constexpr absl::string_view kHloText = R"(
+HloModule module
+
+ENTRY main {
+  p0 = bf16[32,16]{1,0} parameter(0)
+  p1 = s8[16,64]{0,1} parameter(1)
+  w = bf16[16,64]{0,1} convert(p1)
+  dot = bf16[32,64]{1,0} dot(p0, w),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  scale = bf16[64]{0} parameter(2)
+  bcast = bf16[32,64]{1,0} broadcast(scale), dimensions={1}
+  ROOT mul = bf16[32,64]{1,0} multiply(dot, bcast)
+}
+)";
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options().set_xla_enable_fast_math(true);
+  RunAndFilecheckHloRewrite(
+      kHloText,
+      GemmRewriter(se::CudaComputeCapability::Hopper(),
+                   stream_executor::SemanticVersion{12, 4, 0}),
+      R"(
+; CHECK: %[[GEMM:.*]] = {{.*}} custom-call(%p0, %w), custom_call_target="__cublas$lt$matmul"
+; CHECK: %[[GTE:.*]] = bf16[32,64]{1,0} get-tuple-element(%[[GEMM]]), index=0
+; CHECK: ROOT {{.*}} = bf16[32,64]{1,0} multiply(%[[GTE]], %bcast)
+)",
+      /*after_pass_checks=*/nullptr, &config);
+}
+
+TEST_F(GemmRewriteTest, DoesNotHoistScaleIntoF16WideningConvert) {
+  if (SkipGpuBlasLtTest()) {
+    GTEST_SKIP() << "BlasLt is not supported on this GPU architecture";
+  }
+
+  constexpr absl::string_view kHloText = R"(
+HloModule module
+
+ENTRY main {
+  p0 = f16[32,16]{1,0} parameter(0)
+  p1 = s8[16,64]{0,1} parameter(1)
+  w = f16[16,64]{0,1} convert(p1)
+  dot = f16[32,64]{1,0} dot(p0, w),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  scale = f16[64]{0} parameter(2)
+  bcast = f16[32,64]{1,0} broadcast(scale), dimensions={1}
+  ROOT mul = f16[32,64]{1,0} multiply(dot, bcast)
+}
+)";
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options().set_xla_enable_fast_math(true);
+  RunAndFilecheckHloRewrite(
+      kHloText,
+      GemmRewriter(se::CudaComputeCapability::Hopper(),
+                   stream_executor::SemanticVersion{12, 4, 0}),
+      R"(
+; CHECK: %[[GEMM:.*]] = {{.*}} custom-call(%p0, %w), custom_call_target="__cublas$lt$matmul"
+; CHECK: %[[GTE:.*]] = f16[32,64]{1,0} get-tuple-element(%[[GEMM]]), index=0
+; CHECK: ROOT {{.*}} = f16[32,64]{1,0} multiply(%[[GTE]], %bcast)
+)",
+      /*after_pass_checks=*/nullptr, &config);
+}
+
+TEST_F(GemmRewriteTest, DoesNotHoistScaleForEmulatedDotAlgorithm) {
+  if (SkipGpuBlasLtTest()) {
+    GTEST_SKIP() << "BlasLt is not supported on this GPU architecture";
+  }
+
+  constexpr absl::string_view kHloText = R"(
+HloModule module
+
+ENTRY main {
+  p0 = f32[32,16]{1,0} parameter(0)
+  p1 = bf16[16,64]{0,1} parameter(1)
+  w = f32[16,64]{0,1} convert(p1)
+  dot = f32[32,64]{1,0} dot(p0, w),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0},
+      algorithm=dot_bf16_bf16_f32_x3
+  scale = f32[64]{0} parameter(2)
+  bcast = f32[32,64]{1,0} broadcast(scale), dimensions={1}
+  ROOT mul = f32[32,64]{1,0} multiply(dot, bcast)
+}
+)";
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options().set_xla_enable_fast_math(true);
+  RunAndFilecheckHloRewrite(
+      kHloText,
+      GemmRewriter(se::CudaComputeCapability::Hopper(),
+                   stream_executor::SemanticVersion{12, 4, 0}),
+      R"(
+; CHECK: %[[GEMM:.*]] = {{.*}} custom-call(%p0, %w), custom_call_target="__cublas$lt$matmul"
+; CHECK: %[[GTE:.*]] = f32[32,64]{1,0} get-tuple-element(%[[GEMM]]), index=0
+; CHECK: ROOT {{.*}} = f32[32,64]{1,0} multiply(%[[GTE]], %bcast)
+)",
+      /*after_pass_checks=*/nullptr, &config);
+}
+
+TEST_F(GemmRewriteTest, DoesNotHoistScaleForLowPrecisionDotAlgorithm) {
+  if (SkipGpuBlasLtTest()) {
+    GTEST_SKIP() << "BlasLt is not supported on this GPU architecture";
+  }
+
+  constexpr absl::string_view kHloText = R"(
+HloModule module
+
+ENTRY main {
+  p0 = f32[32,16]{1,0} parameter(0)
+  p1 = bf16[16,64]{0,1} parameter(1)
+  w = f32[16,64]{0,1} convert(p1)
+  dot = f32[32,64]{1,0} dot(p0, w),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0},
+      algorithm=dot_bf16_bf16_f32
+  scale = f32[64]{0} parameter(2)
+  bcast = f32[32,64]{1,0} broadcast(scale), dimensions={1}
+  ROOT mul = f32[32,64]{1,0} multiply(dot, bcast)
+}
+)";
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options().set_xla_enable_fast_math(true);
+  RunAndFilecheckHloRewrite(
+      kHloText,
+      GemmRewriter(se::CudaComputeCapability::Hopper(),
+                   stream_executor::SemanticVersion{12, 4, 0}),
+      R"(
+; CHECK: %[[GEMM:.*]] = {{.*}} custom-call({{.*}}, {{.*}}), custom_call_target="__cublas$lt$matmul"
+; CHECK: %[[GTE:.*]] = f32[32,64]{1,0} get-tuple-element(%[[GEMM]]), index=0
+; CHECK: ROOT {{.*}} = f32[32,64]{1,0} multiply(%[[GTE]], %bcast)
+)",
+      /*after_pass_checks=*/nullptr, &config);
+}
+
+TEST_F(GemmRewriteTest, DoesNotHoistScaleWhenDefaultToBf16Dot) {
+  if (SkipGpuBlasLtTest()) {
+    GTEST_SKIP() << "BlasLt is not supported on this GPU architecture";
+  }
+
+  constexpr absl::string_view kHloText = R"(
+HloModule module
+
+ENTRY main {
+  p0 = f32[32,16]{1,0} parameter(0)
+  p1 = bf16[16,64]{0,1} parameter(1)
+  w = f32[16,64]{0,1} convert(p1)
+  dot = f32[32,64]{1,0} dot(p0, w),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  scale = f32[64]{0} parameter(2)
+  bcast = f32[32,64]{1,0} broadcast(scale), dimensions={1}
+  ROOT mul = f32[32,64]{1,0} multiply(dot, bcast)
+}
+)";
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options().set_xla_enable_fast_math(true);
+  config.mutable_debug_options().set_xla_gpu_default_to_alg_dot_bf16_bf16_f32(
+      true);
+  RunAndFilecheckHloRewrite(
+      kHloText,
+      GemmRewriter(se::CudaComputeCapability::Hopper(),
+                   stream_executor::SemanticVersion{12, 4, 0}),
+      R"(
+; CHECK: %[[GEMM:.*]] = {{.*}} custom-call(%p0, %w), custom_call_target="__cublas$lt$matmul"
+; CHECK: %[[GTE:.*]] = f32[32,64]{1,0} get-tuple-element(%[[GEMM]]), index=0
+; CHECK: ROOT {{.*}} = f32[32,64]{1,0} multiply(%[[GTE]], %bcast)
+)",
+      /*after_pass_checks=*/nullptr, &config);
+}
+
+TEST_F(GemmRewriteTest, DoesNotHoistScaleWithNonDefaultMemorySpace) {
+  if (SkipGpuBlasLtTest()) {
+    GTEST_SKIP() << "BlasLt is not supported on this GPU architecture";
+  }
+
+  constexpr absl::string_view kHloText = R"(
+HloModule module
+
+ENTRY main {
+  p0 = f32[32,16]{1,0} parameter(0)
+  p1 = bf16[16,64]{0,1} parameter(1)
+  w = f32[16,64]{0,1} convert(p1)
+  dot = f32[32,64]{1,0} dot(p0, w),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  scale = f32[4,16]{1,0:S(1)} parameter(2)
+  bc = f32[32,4,16]{2,1,0} bitcast(dot)
+  bcast = f32[32,4,16]{2,1,0} broadcast(scale), dimensions={1,2}
+  ROOT mul = f32[32,4,16]{2,1,0} multiply(bc, bcast)
+}
+)";
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options().set_xla_enable_fast_math(true);
+  RunAndFilecheckHloRewrite(
+      kHloText,
+      GemmRewriter(se::CudaComputeCapability::Hopper(),
+                   stream_executor::SemanticVersion{12, 4, 0}),
+      R"(
+; CHECK: %[[GEMM:.*]] = {{.*}} custom-call(%p0, %w), custom_call_target="__cublas$lt$matmul"
+; CHECK: %[[GTE:.*]] = f32[32,64]{1,0} get-tuple-element(%[[GEMM]]), index=0
+; CHECK: %[[BC:.*]] = f32[32,4,16]{2,1,0} bitcast(%[[GTE]])
+; CHECK: ROOT {{.*}} = f32[32,4,16]{2,1,0} multiply(%[[BC]], %bcast)
+)",
+      /*after_pass_checks=*/nullptr, &config);
+}
+
+TEST_F(GemmRewriteTest, DoesNotHoistScaleWithZeroSizedDimension) {
+  if (SkipGpuBlasLtTest()) {
+    GTEST_SKIP() << "BlasLt is not supported on this GPU architecture";
+  }
+
+  constexpr absl::string_view kHloText = R"(
+HloModule module
+
+ENTRY main {
+  p0 = f32[0,16]{1,0} parameter(0)
+  p1 = bf16[16,64]{0,1} parameter(1)
+  w = f32[16,64]{0,1} convert(p1)
+  dot = f32[0,64]{1,0} dot(p0, w),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  scale = f32[0,64]{1,0} parameter(2)
+  bcast = f32[0,64]{1,0} broadcast(scale), dimensions={0,1}
+  ROOT mul = f32[0,64]{1,0} multiply(dot, bcast)
+}
+)";
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options().set_xla_enable_fast_math(true);
+  RunAndFilecheckHloRewrite(
+      kHloText,
+      GemmRewriter(se::CudaComputeCapability::Hopper(),
+                   stream_executor::SemanticVersion{12, 4, 0}),
+      R"(
+; CHECK: %[[GEMM:.*]] = {{.*}} custom-call(%p0, %w), custom_call_target="__cublas$lt$matmul"
+; CHECK: %[[GTE:.*]] = f32[0,64]{1,0} get-tuple-element(%[[GEMM]]), index=0
+; CHECK: ROOT {{.*}} = f32[0,64]{1,0} multiply(%[[GTE]], %bcast)
+)",
+      /*after_pass_checks=*/nullptr, &config);
+}
+
+TEST_F(GemmRewriteTest, DoesNotHoistScaleWithNonDefaultOperandMemorySpace) {
+  if (SkipGpuBlasLtTest()) {
+    GTEST_SKIP() << "BlasLt is not supported on this GPU architecture";
+  }
+
+  constexpr absl::string_view kHloText = R"(
+HloModule module
+
+ENTRY main {
+  p0 = f32[32,16]{1,0} parameter(0)
+  p1 = bf16[16,64]{0,1} parameter(1)
+  w = f32[16,64]{0,1:S(1)} convert(p1)
+  dot = f32[32,64]{1,0} dot(p0, w),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  scale = f32[64]{0} parameter(2)
+  bcast = f32[32,64]{1,0} broadcast(scale), dimensions={1}
+  ROOT mul = f32[32,64]{1,0} multiply(dot, bcast)
+}
+)";
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options().set_xla_enable_fast_math(true);
+  RunAndFilecheckHloRewrite(
+      kHloText,
+      GemmRewriter(se::CudaComputeCapability::Hopper(),
+                   stream_executor::SemanticVersion{12, 4, 0}),
+      R"(
+; CHECK: %[[GEMM:.*]] = {{.*}} custom-call(%p0, %w), custom_call_target="__cublas$lt$matmul"
+; CHECK: %[[GTE:.*]] = f32[32,64]{1,0} get-tuple-element(%[[GEMM]]), index=0
+; CHECK: ROOT {{.*}} = f32[32,64]{1,0} multiply(%[[GTE]], %bcast)
+)",
+      /*after_pass_checks=*/nullptr, &config);
+}
+
 }  // namespace
 }  // namespace gpu
 }  // namespace xla

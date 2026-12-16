@@ -488,6 +488,105 @@ auto CublasLtMatmul(HloInstruction** instr) {
   return m::CustomCall(instr, {kCublasLtMatmulCallTarget});
 }
 
+bool IsSingleUserWideningConvert(const HloInstruction* operand,
+                                 PrimitiveType dst_type) {
+  const HloInstruction* cur = operand;
+  while (cur->opcode() == HloOpcode::kBitcast) {
+    if (cur->user_count() != 1 || cur->IsRoot() ||
+        cur->HasControlDependencies() ||
+        cur->shape().element_type() != dst_type) {
+      return false;
+    }
+    cur = cur->operand(0);
+  }
+  if (cur->opcode() != HloOpcode::kConvert || cur->user_count() != 1 ||
+      cur->IsRoot() || cur->HasControlDependencies()) {
+    return false;
+  }
+  return cur->shape().element_type() == dst_type &&
+         primitive_util::BitWidth(cur->operand(0)->shape().element_type()) <
+             primitive_util::BitWidth(dst_type);
+}
+
+// Restricts scale hoisting to full-range F32/TF32 dot algorithms. 16-bit dot
+// algorithms (BF16/F16) truncate hoisted `weight * scale` products before
+// K-accumulation (and F16's 5-bit exponent risks subnormal underflow/overflow).
+bool IsSupportedScaleHoistPrecisionAlgorithm(PrecisionConfig::Algorithm alg) {
+  switch (alg) {
+    case PrecisionConfig::ALG_UNSET:
+    case PrecisionConfig::ALG_DOT_TF32_TF32_F32:
+    case PrecisionConfig::ALG_DOT_F32_F32_F32:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool HasPlainStaticDefaultMemoryLayout(const Shape& shape) {
+  if (!shape.is_static() || !shape.has_layout()) {
+    return false;
+  }
+  const Layout& layout = shape.layout();
+  return layout.tiles().empty() &&
+         layout.memory_space() == Layout::kDefaultMemorySpace &&
+         layout.element_size_in_bits() == 0 &&
+         layout.tail_padding_alignment_in_elements() == 1 &&
+         layout.split_configs().empty() &&
+         layout.dynamic_shape_metadata_prefix_bytes() == 0;
+}
+
+// Checks whether broadcasting `scale_shape` onto `bcast_dims` of `mul_shape`
+// (which is bitcast-equivalent to 2D `gemm_shape`) scales exclusively along
+// output dim 0 (LHS non-contracting, returns 0) or output dim 1 (RHS
+// non-contracting, returns 1) with matching physical order.
+std::optional<int64_t> MatchNonContractingOutputDimForScale(
+    const Shape& gemm_shape, const Shape& mul_shape, const Shape& scale_shape,
+    absl::Span<const int64_t> bcast_dims) {
+  if (!gemm_shape.has_layout() || !mul_shape.has_layout() ||
+      !scale_shape.has_layout() || gemm_shape.dimensions().size() != 2 ||
+      ShapeUtil::IsZeroElementArray(gemm_shape) ||
+      ShapeUtil::IsZeroElementArray(mul_shape) ||
+      ShapeUtil::IsZeroElementArray(scale_shape)) {
+    return std::nullopt;
+  }
+
+  std::vector<int64_t> mul_non_trivial_m2m;
+  for (int64_t dim : mul_shape.layout().minor_to_major()) {
+    if (mul_shape.dimensions(dim) > 1) {
+      mul_non_trivial_m2m.push_back(dim);
+    }
+  }
+
+  std::vector<int64_t> mapped_scale_m2m;
+  int64_t scale_elements = 1;
+  for (int64_t input_dim : scale_shape.layout().minor_to_major()) {
+    int64_t dim_size = scale_shape.dimensions(input_dim);
+    if (dim_size > 1) {
+      mapped_scale_m2m.push_back(bcast_dims[input_dim]);
+      scale_elements *= dim_size;
+    }
+  }
+  if (mapped_scale_m2m.empty() ||
+      mapped_scale_m2m.size() > mul_non_trivial_m2m.size()) {
+    return std::nullopt;
+  }
+
+  const int64_t minor_out_dim = gemm_shape.layout().minor_to_major()[0];
+  const int64_t major_out_dim = gemm_shape.layout().minor_to_major()[1];
+
+  if (gemm_shape.dimensions(minor_out_dim) == scale_elements &&
+      absl::c_equal(mapped_scale_m2m, absl::MakeConstSpan(mul_non_trivial_m2m)
+                                          .first(mapped_scale_m2m.size()))) {
+    return minor_out_dim;
+  }
+  if (gemm_shape.dimensions(major_out_dim) == scale_elements &&
+      absl::c_equal(mapped_scale_m2m, absl::MakeConstSpan(mul_non_trivial_m2m)
+                                          .last(mapped_scale_m2m.size()))) {
+    return major_out_dim;
+  }
+  return std::nullopt;
+}
+
 auto CublasLtMatmulF8(HloInstruction** instr) {
   return m::CustomCall(instr, {kCublasLtMatmulF8CallTarget});
 }
@@ -1181,7 +1280,163 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
         return FuseSwishActivation(instr, existing_gemm, slice_or_bitcast);
       }
     }
+
+    HloInstruction* optional_bitcast = nullptr;
+    HloInstruction* broadcast = nullptr;
+    if (Match(instr,
+              m::MultiplyAnyOrder(
+                  OptionalBitcast(&optional_bitcast,
+                                  CublasLtMatmul(&existing_gemm).WithOneUser())
+                      .WithOneUser(),
+                  m::Broadcast(&broadcast, m::Op())))) {
+      ABSL_ASSIGN_OR_RETURN(
+          bool hoisted, TryHoistBroadcastScaleIntoConvert(
+                            instr, existing_gemm, optional_bitcast, broadcast));
+      if (hoisted) {
+        return absl::OkStatus();
+      }
+    }
     return absl::OkStatus();
+  }
+
+  // Hoists a post-GEMM scalar or per-channel broadcast scale multiply into a
+  // single-user widening convert operand of an F32 cuBLASLt matmul when
+  // `xla_enable_fast_math` is enabled, so that the scale fuses into the convert
+  // prologue and subsequent residual adds can fuse with beta = 1.0.
+  absl::StatusOr<bool> TryHoistBroadcastScaleIntoConvert(
+      HloInstruction* instr, HloInstruction* gemm, HloInstruction* opt_bitcast,
+      HloInstruction* broadcast) {
+    const DebugOptions& debug_options =
+        instr->GetModule()->config().debug_options();
+    if (!debug_options.xla_enable_fast_math()) {
+      return false;
+    }
+    if (gemm->operand_count() != 2 || gemm->operand(0) == gemm->operand(1) ||
+        gemm->IsRoot() || gemm->HasControlDependencies() ||
+        instr->HasControlDependencies() ||
+        broadcast->HasControlDependencies() ||
+        (opt_bitcast != nullptr &&
+         (opt_bitcast->IsRoot() || opt_bitcast->HasControlDependencies()))) {
+      return false;
+    }
+    HloInstruction* gemm_out = opt_bitcast != nullptr ? opt_bitcast : gemm;
+    if (!ShapeUtil::Equal(gemm_out->shape(), instr->shape())) {
+      return false;
+    }
+
+    // Only hoist scales into F32 widening converts. For BF16/F16 dots (e.g.,
+    // s8/f8 -> bf16/f16), the widening convert is exact and the dot accumulates
+    // in F32 before applying the scale once; hoisting would round every weight
+    // product to BF16/F16 before K-accumulation (and risk F16 underflow or
+    // overflow).
+    const PrimitiveType out_type = gemm->shape().element_type();
+    if (out_type != F32) {
+      return false;
+    }
+    HloInstruction* scale = broadcast->mutable_operand(0);
+    if (scale->HasControlDependencies() ||
+        scale->shape().element_type() != out_type ||
+        instr->shape().element_type() != out_type ||
+        gemm->operand(0)->shape().element_type() != out_type ||
+        gemm->operand(1)->shape().element_type() != out_type ||
+        !HasPlainStaticDefaultMemoryLayout(scale->shape()) ||
+        !HasPlainStaticDefaultMemoryLayout(gemm->shape()) ||
+        !HasPlainStaticDefaultMemoryLayout(gemm_out->shape()) ||
+        !HasPlainStaticDefaultMemoryLayout(gemm->operand(0)->shape()) ||
+        !HasPlainStaticDefaultMemoryLayout(gemm->operand(1)->shape())) {
+      return false;
+    }
+
+    ABSL_ASSIGN_OR_RETURN(auto gpu_config,
+                          gemm->backend_config<GpuBackendConfig>());
+    const GemmBackendConfig& config = gpu_config.gemm_backend_config();
+    const PrecisionConfig& precision_config = config.precision_config();
+    if (absl::c_any_of(precision_config.operand_precision(), [](int precision) {
+          return precision == PrecisionConfig::HIGHEST;
+        })) {
+      return false;
+    }
+    const PrecisionConfig::Algorithm alg = precision_config.algorithm();
+    if (config.beta() != 0.0 ||
+        config.epilogue() != GemmBackendConfig::DEFAULT ||
+        !IsSupportedScaleHoistPrecisionAlgorithm(alg) ||
+        (alg == PrecisionConfig::ALG_UNSET &&
+         debug_options.xla_gpu_default_to_alg_dot_bf16_bf16_f32())) {
+      return false;
+    }
+
+    const DotDimensionNumbers& dot_dims = config.dot_dimension_numbers();
+    if (dot_dims.lhs_batch_dimensions_size() != 0 ||
+        dot_dims.rhs_batch_dimensions_size() != 0 ||
+        dot_dims.lhs_contracting_dimensions_size() != 1 ||
+        dot_dims.rhs_contracting_dimensions_size() != 1 ||
+        gemm->shape().dimensions().size() != 2 ||
+        gemm->operand(0)->shape().dimensions().size() != 2 ||
+        gemm->operand(1)->shape().dimensions().size() != 2) {
+      return false;
+    }
+
+    int64_t operand_idx = -1;
+    HloInstruction* scale_for_operand = nullptr;
+    std::vector<int64_t> bcast_dims_for_operand;
+
+    if (ShapeUtil::IsEffectiveScalar(scale->shape())) {
+      bool lhs_ok = IsSingleUserWideningConvert(gemm->operand(0), out_type);
+      bool rhs_ok = IsSingleUserWideningConvert(gemm->operand(1), out_type);
+      if (!lhs_ok && !rhs_ok) {
+        return false;
+      }
+      if (lhs_ok && rhs_ok) {
+        operand_idx = ShapeUtil::ElementsIn(gemm->operand(0)->shape()) <=
+                              ShapeUtil::ElementsIn(gemm->operand(1)->shape())
+                          ? 0
+                          : 1;
+      } else {
+        operand_idx = lhs_ok ? 0 : 1;
+      }
+      Shape scalar_shape = ShapeUtil::MakeShape(out_type, {});
+      scale_for_operand = ShapeUtil::Equal(scale->shape(), scalar_shape)
+                              ? scale
+                              : MakeBitcastHlo(scale, scalar_shape);
+    } else {
+      std::optional<int64_t> out_dim = MatchNonContractingOutputDimForScale(
+          gemm->shape(), gemm_out->shape(), scale->shape(),
+          broadcast->dimensions());
+      if (!out_dim.has_value()) {
+        return false;
+      }
+      operand_idx = *out_dim;
+      if (!IsSingleUserWideningConvert(gemm->operand(operand_idx), out_type)) {
+        return false;
+      }
+      int64_t contracting_dim = operand_idx == 0
+                                    ? dot_dims.lhs_contracting_dimensions(0)
+                                    : dot_dims.rhs_contracting_dimensions(0);
+      int64_t nc_dim = 1 - contracting_dim;
+      int64_t nc_size = gemm->shape().dimensions(*out_dim);
+      if (gemm->operand(operand_idx)->shape().dimensions(nc_dim) != nc_size) {
+        return false;
+      }
+      Shape flat_scale_shape =
+          ShapeUtil::MakeShapeWithDescendingLayout(out_type, {nc_size});
+      scale_for_operand = ShapeUtil::Equal(scale->shape(), flat_scale_shape)
+                              ? scale
+                              : MakeBitcastHlo(scale, flat_scale_shape);
+      bcast_dims_for_operand = {nc_dim};
+    }
+
+    HloComputation* comp = gemm->parent();
+    HloInstruction* gemm_operand = gemm->mutable_operand(operand_idx);
+    HloInstruction* bcast_scale =
+        comp->AddInstruction(HloInstruction::CreateBroadcast(
+            gemm_operand->shape(), scale_for_operand, bcast_dims_for_operand));
+    HloInstruction* scaled_operand =
+        comp->AddInstruction(HloInstruction::CreateBinary(
+            gemm_operand->shape(), HloOpcode::kMultiply, gemm_operand,
+            bcast_scale));
+    ABSL_RETURN_IF_ERROR(gemm->ReplaceOperandWith(operand_idx, scaled_operand));
+    ABSL_RETURN_IF_ERROR(ReplaceInstruction(instr, gemm_out));
+    return true;
   }
 
   // Fuse the scaling of an FP8 GEMM into the Custom Call.
