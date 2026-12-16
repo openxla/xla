@@ -64,6 +64,8 @@ xla_cc_test(
     deps = [
         ":abi_version_extension",
         "//xla/pjrt:pjrt_abi_version",
+        "//xla/pjrt:pjrt_common",
+        "//xla/pjrt:pjrt_compiler",
         "//xla/pjrt/c:pjrt_c_api_abi_version_extension_hdrs",
         "//xla/pjrt/c:pjrt_c_api_hdrs",
         "//xla/pjrt/c:pjrt_c_api_wrapper_impl",

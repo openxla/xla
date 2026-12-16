@@ -25,7 +25,7 @@ limitations under the License.
 extern "C" {
 #endif
 
-#define PJRT_API_ABI_VERSION_EXTENSION_VERSION 1
+#define PJRT_API_ABI_VERSION_EXTENSION_VERSION 2
 
 typedef struct PJRT_RuntimeAbiVersion PJRT_RuntimeAbiVersion;
 typedef struct PJRT_ExecutableAbiVersion PJRT_ExecutableAbiVersion;
@@ -164,6 +164,19 @@ PJRT_DEFINE_STRUCT_TRAITS(PJRT_ExecutableAbiVersion_FromProto_Args,
 typedef PJRT_Error* PJRT_ExecutableAbiVersion_FromProto(
     PJRT_ExecutableAbiVersion_FromProto_Args* args);
 
+// Returns the target runtime ABI version without requiring a live client.
+// When `topology` is non-null, scopes the ABI version to that target topology.
+struct PJRT_Plugin_TargetRuntimeAbiVersion_Args {
+  size_t struct_size;
+  const PJRT_TopologyDescription* topology;
+  PJRT_RuntimeAbiVersion* abi_version;  // out
+};
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_Plugin_TargetRuntimeAbiVersion_Args,
+                          abi_version);
+
+typedef PJRT_Error* PJRT_Plugin_TargetRuntimeAbiVersion(
+    PJRT_Plugin_TargetRuntimeAbiVersion_Args* args);
+
 typedef struct PJRT_AbiVersion_Extension {
   PJRT_Extension_Base base;
   PJRT_NO_DISCARD PJRT_Client_RuntimeAbiVersion* client_runtime_abi_version;
@@ -186,9 +199,11 @@ typedef struct PJRT_AbiVersion_Extension {
       runtime_abi_version_from_proto;
   PJRT_NO_DISCARD PJRT_ExecutableAbiVersion_FromProto*
       executable_abi_version_from_proto;
+  PJRT_NO_DISCARD PJRT_Plugin_TargetRuntimeAbiVersion*
+      plugin_target_runtime_abi_version;
 } PJRT_AbiVersion_Extension;
 PJRT_DEFINE_STRUCT_TRAITS(PJRT_AbiVersion_Extension,
-                          executable_abi_version_from_proto);
+                          plugin_target_runtime_abi_version);
 
 #ifdef __cplusplus
 }
