@@ -56,9 +56,12 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
+#include "xla/service/compiled_module.h"
+#include "xla/service/cpu/cpu_aot_compilation_result.h"
 #include "xla/service/cpu/cpu_compiler.h"
 #include "xla/service/cpu/cpu_executable.h"
 #include "xla/service/cpu/cpu_options.h"
+#include "xla/service/cpu/test_target_triple_helper.h"
 #include "xla/service/cpu/thunk_emitter.h"
 #include "xla/service/executable.h"
 #include "xla/service/llvm_compiler.h"
@@ -831,6 +834,40 @@ TEST_F(CpuCompilerInternalsTest, PicLevelPreservedOnAotLinking) {
   EXPECT_THAT(pic_levels, Not(IsEmpty()));
   EXPECT_THAT(pic_levels, Each(llvm::PICLevel::SmallPIC));
   EXPECT_THAT(direct_access_external_data, Each(false));
+}
+
+TEST_F(CpuCompilerInternalsTest, AotCompilationRejectsStorageComplexTypes) {
+  for (bool is_scheduled : {false, true}) {
+    for (const char* type : {"c32", "bc32"}) {
+      SCOPED_TRACE(absl::StrCat("type=", type,
+                                ", is_scheduled=", is_scheduled ? "true"
+                                                                : "false"));
+      const std::string text = absl::StrCat(
+          "HloModule storage_complex_aot",
+          is_scheduled ? ", is_scheduled=true" : "", R"hlo(
+
+      ENTRY main {
+        ROOT root = )hlo",
+          type,
+          R"hlo([2] constant({(0.5, -0.25), (1.5, 2)})
+      }
+    )hlo");
+      ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                           ParseAndReturnVerifiedModule(text));
+      CpuCompiler cpu_compiler;
+
+      CpuAotCompilationOptions aot_compilation_options(
+          /*triple=*/kTargetTripleForHost, /*cpu_name=*/kTargetCpuForHost,
+          /*features=*/"",
+          /*entry_point_name=*/"main",
+          CpuAotCompilationOptions::RelocationModel::BigPic);
+
+      EXPECT_THAT(cpu_compiler.CompileAheadOfTime(std::move(hlo_module),
+                                                  aot_compilation_options),
+                  absl_testing::StatusIs(absl::StatusCode::kUnimplemented,
+                                         ::testing::HasSubstr(type)));
+    }
+  }
 }
 
 }  // namespace

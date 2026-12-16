@@ -18,6 +18,7 @@ limitations under the License.
 #include <algorithm>
 #include <bit>
 #include <climits>
+#include <cmath>
 #include <complex>
 #include <cstdint>
 #include <cstring>
@@ -31,7 +32,6 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "Eigen/Core"
 #include "absl/algorithm/container.h"
 #include "absl/base/casts.h"
 #include "absl/base/no_destructor.h"
@@ -45,9 +45,8 @@ limitations under the License.
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "Eigen/Core"
 #include "hwy/highway.h"
-#include "tsl/platform/mem.h"
-#include "tsl/platform/ml_dtypes.h"
 #include "xla/index_util.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
@@ -69,6 +68,8 @@ limitations under the License.
 #include "xla/types.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
+#include "tsl/platform/mem.h"
+#include "tsl/platform/ml_dtypes.h"
 
 namespace xla {
 namespace {
@@ -108,8 +109,9 @@ bool LiteralProtoHasValues(const LiteralProto& proto) {
          !proto.f8e5m2fnuzs().empty() || !proto.f8e4m3fnuzs().empty() ||
          !proto.f8e3m4s().empty() || !proto.f8e5m3fnus().empty() ||
          !proto.f16s().empty() || !proto.bf16s().empty() || proto.f32s_size() ||
-         proto.f64s_size() || proto.c64s_size() || proto.c128s_size() ||
-         proto.preds_size() || proto.tuple_literals_size();
+         proto.f64s_size() || !proto.c32s().empty() || !proto.bc32s().empty() ||
+         proto.c64s_size() || proto.c128s_size() || proto.preds_size() ||
+         proto.tuple_literals_size();
 }
 
 // Lazy getter for the interned scalar shape in static storage. We reuse this
@@ -1555,7 +1557,7 @@ std::optional<complex128> LiteralBase::GetAsComplex128(
           using NativeT = NativeTypeOf<primitive_type_constant>;
           if constexpr (primitive_util::IsComplexType(
                             primitive_type_constant)) {
-            return {Get<NativeT>(multi_index)};
+            return {static_cast<complex128>(Get<NativeT>(multi_index))};
           }
           if constexpr (primitive_util::IsFloatingPointType(
                             primitive_type_constant)) {
@@ -2264,6 +2266,7 @@ bool LiteralBase::Equal(const LiteralBase& other, bool layout_sensitive) const {
 }
 
 template <typename NativeT>
+  requires(!is_complex_v<NativeT>)
 static bool EqualIncludingNan(NativeT a, NativeT b) {
   if constexpr (std::numeric_limits<NativeT>::has_quiet_NaN ||
                 std::numeric_limits<NativeT>::has_signaling_NaN) {
@@ -2275,7 +2278,8 @@ static bool EqualIncludingNan(NativeT a, NativeT b) {
 }
 
 template <typename T>
-static bool EqualIncludingNan(std::complex<T> a, std::complex<T> b) {
+  requires is_complex_v<T>
+static bool EqualIncludingNan(T a, T b) {
   return EqualIncludingNan(a.real(), b.real()) &&
          EqualIncludingNan(a.imag(), b.imag());
 }
@@ -2362,6 +2366,10 @@ template <>
 inline constexpr bool is_padding_free_v<complex64> = true;
 template <>
 inline constexpr bool is_padding_free_v<complex128> = true;
+template <>
+inline constexpr bool is_padding_free_v<complex32> = true;
+template <>
+inline constexpr bool is_padding_free_v<bcomplex32> = true;
 
 template <>
 inline constexpr bool is_padding_free_v<bool> = true;
@@ -2484,12 +2492,11 @@ bool LiteralBase::IsAllComplex(complex64 value) const {
   if (!primitive_util::IsComplexType(ty)) {
     return false;
   }
-  Literal scalar(ShapeUtil::MakeScalarShape(ty));
   return primitive_util::ComplexTypeSwitch(
       [&](auto primitive_type_constant) -> bool {
         using NativeT = NativeTypeOf<primitive_type_constant>;
-        scalar.Set<NativeT>({}, static_cast<NativeT>(value));
-        return root_piece().IsAll(scalar);
+        return AllElementsEqualValue(data<NativeT>(),
+                                     static_cast<NativeT>(value));
       },
       ty);
 }
@@ -2542,7 +2549,7 @@ bool LiteralBase::IsR1Iota() const {
             }
           } else if constexpr (primitive_util::IsComplexType(
                                    primitive_type_constant)) {
-            if (Get<NativeT>({idx}) != NativeT(idx, 0.0f)) {
+            if (Get<NativeT>({idx}) != NativeT(idx)) {
               return false;
             }
           } else {
@@ -2795,6 +2802,22 @@ void LiteralBase::Piece::WriteToProto(LiteralProto* proto) const {
       break;
     case F64:
       CopyToRepeatedField(proto->mutable_f64s(), data<double>());
+      break;
+    case C32:
+      *proto->mutable_c32s() = std::string(
+          tsl::safe_reinterpret_cast<const char*>(data<complex32>().data()),
+          size_bytes_dense());
+      if (!kLittleEndian) {
+        ConvertEndianShort(proto->mutable_c32s());
+      }
+      break;
+    case BC32:
+      *proto->mutable_bc32s() = std::string(
+          tsl::safe_reinterpret_cast<const char*>(data<bcomplex32>().data()),
+          size_bytes_dense());
+      if (!kLittleEndian) {
+        ConvertEndianShort(proto->mutable_bc32s());
+      }
       break;
     case C64:
       for (complex64 value : data<complex64>()) {
@@ -3060,6 +3083,26 @@ absl::Status LiteralBase::Piece::CopyFromProto(const LiteralProto& proto) {
     case F64:
       ABSL_RETURN_IF_ERROR(CopyFromRepeatedField(data<double>(), proto.f64s()));
       break;
+    case C32: {
+      const std::string& s = proto.c32s();
+      TF_RET_CHECK(data<complex32>().size() * sizeof(complex32) == s.size());
+      memcpy(untyped_data(), s.data(), s.size());
+      if (!kLittleEndian) {
+        ConvertEndianShort(tsl::safe_reinterpret_cast<char*>(untyped_data()),
+                           s.size());
+      }
+      break;
+    }
+    case BC32: {
+      const std::string& s = proto.bc32s();
+      TF_RET_CHECK(data<bcomplex32>().size() * sizeof(bcomplex32) == s.size());
+      memcpy(untyped_data(), s.data(), s.size());
+      if (!kLittleEndian) {
+        ConvertEndianShort(tsl::safe_reinterpret_cast<char*>(untyped_data()),
+                           s.size());
+      }
+      break;
+    }
     case C64: {
       auto complex_data = data<complex64>();
       TF_RET_CHECK(proto.c64s_size() == complex_data.size() * 2);

@@ -27,6 +27,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include <gmock/gmock.h>
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
@@ -468,6 +469,103 @@ TEST_F(HloEvaluatorTest, DoesAddDifferentResultLayout) {
   TestBinaryOp(HloOpcode::kAdd, std::move(expected), std::move(lhs),
                std::move(rhs));
 }
+
+TEST_F(HloEvaluatorTest, AddC32ReturnsError) {
+  auto literal = LiteralUtil::CreateR0<complex32>({half(3.0f), half(4.0f)});
+  EXPECT_THAT(
+      evaluator_.EvaluateElementwiseBinaryOp(HloOpcode::kAdd, literal, literal),
+      absl_testing::StatusIs(absl::StatusCode::kUnimplemented,
+                             ::testing::HasSubstr("C32")));
+}
+
+TEST_F(HloEvaluatorTest, AddBc32ReturnsError) {
+  auto literal =
+      LiteralUtil::CreateR0<bcomplex32>({bfloat16(3.0f), bfloat16(4.0f)});
+  EXPECT_THAT(
+      evaluator_.EvaluateElementwiseBinaryOp(HloOpcode::kAdd, literal, literal),
+      absl_testing::StatusIs(absl::StatusCode::kUnimplemented,
+                             ::testing::HasSubstr("BC32")));
+}
+
+TEST_F(HloEvaluatorTest, AbsC32ReturnsError) {
+  auto literal = LiteralUtil::CreateR0<complex32>({half(3.0f), half(4.0f)});
+  EXPECT_THAT(evaluator_.EvaluateElementwiseUnaryOp(HloOpcode::kAbs, literal),
+              StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("C32")));
+}
+
+TEST_F(HloEvaluatorTest, AbsBc32ReturnsError) {
+  auto literal =
+      LiteralUtil::CreateR0<bcomplex32>({bfloat16(3.0f), bfloat16(4.0f)});
+  EXPECT_THAT(evaluator_.EvaluateElementwiseUnaryOp(HloOpcode::kAbs, literal),
+              StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("BC32")));
+}
+
+TEST_F(HloEvaluatorTest, DotLikeOpsWithC32ReturnError) {
+  const std::vector<std::pair<std::string, absl::string_view>> cases = {
+      {"ordinary_dot_c32_result",
+       R"(
+HloModule dot_c32
+ENTRY main {
+  lhs = c32[1,1] constant({{(1, 0)}})
+  rhs = c32[1,1] constant({{(1, 0)}})
+  ROOT d = c32[1,1] dot(lhs, rhs), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+}
+)"},
+      {"dot_c32_operands_f32_result",
+       R"(
+HloModule dot_c32_f32
+ENTRY main {
+  lhs = c32[2,2] constant({{(1, 0), (0, 0)}, {(0, 0), (1, 0)}})
+  rhs = c32[2,2] constant({{(1, 0), (0, 0)}, {(0, 0), (1, 0)}})
+  ROOT r = f32[2,2] dot(lhs, rhs), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+}
+)"},
+      {"ragged_dot_c32",
+       R"(
+HloModule ragged_dot_c32
+ENTRY main {
+  lhs = c32[4,2] constant({{(1, 0), (2, 0)}, {(3, 0), (4, 0)},
+                           {(5, 0), (6, 0)}, {(7, 0), (8, 0)}})
+  rhs = c32[1,2,3] constant({{{(1, 0), (1, 0), (1, 0)},
+                              {(1, 0), (1, 0), (1, 0)}}})
+  gs = s32[1] constant({4})
+  ROOT rd = c32[4,3] ragged-dot(lhs, rhs, gs),
+      lhs_contracting_dims={1}, rhs_contracting_dims={1},
+      lhs_ragged_dims={0}, rhs_group_dims={0}
+}
+)"},
+      {"convolution_c32_operands_f32_result",
+       R"(
+HloModule conv_c32_f32
+ENTRY main {
+  lhs = c32[1,1,2,2] constant({{{{(1, 0), (1, 0)}, {(1, 0), (1, 0)}}}})
+  rhs = c32[1,1,1,1] constant({{{{(1, 0)}}}})
+  ROOT r = f32[1,1,2,2] convolution(lhs, rhs), window={size=1x1}, dim_labels=bf01_oi01->bf01
+}
+)"},
+      {"scaled_dot_bf16_operands_c32_result",
+       R"(
+HloModule scaled_dot_c32
+ENTRY main {
+  lhs = bf16[2,2] constant({{1, 2}, {3, 4}})
+  rhs = bf16[2,2] constant({{1, 2}, {3, 4}})
+  lhs_scale = bf16[1,1] constant({{1}})
+  rhs_scale = bf16[1,1] constant({{1}})
+  ROOT r = c32[2,2] scaled-dot(lhs, rhs, lhs_scale, rhs_scale),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+}
+)"}};
+  for (const auto& [name, hlo] : cases) {
+    SCOPED_TRACE(name);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(hlo));
+    HloEvaluator evaluator;
+    EXPECT_THAT(evaluator.Evaluate(*module, {}),
+                absl_testing::StatusIs(absl::StatusCode::kUnimplemented,
+                                       ::testing::HasSubstr("C32")));
+  }
+}
+
 // Verifies that HloEvaluator evaluates a HLO instruction that performs
 // element-wise and with 2 operands.
 TEST_P(HloEvaluatorBf16Test, DoesAnd) {
@@ -809,10 +907,60 @@ TEST_F(HloEvaluatorTest, DoesNotR2) {
   TestUnaryOp(HloOpcode::kNot, std::move(expected), std::move(operand));
 }
 
+TEST_F(HloEvaluatorTest, DoesComplexC32) {
+  auto real = LiteralUtil::CreateR1<half>({half(1), half(-100)});
+  auto imag = LiteralUtil::CreateR1<half>({half(0), half(4)});
+  auto expected = LiteralUtil::CreateR1<complex32>(
+      {complex32(1, 0), complex32(-100, 4)});
+  TestBinaryOp(HloOpcode::kComplex, std::move(expected), std::move(real),
+               std::move(imag));
+}
+
+TEST_F(HloEvaluatorTest, DoesComplexBc32) {
+  auto real = LiteralUtil::CreateR1<bfloat16>({bfloat16(1), bfloat16(-100)});
+  auto imag = LiteralUtil::CreateR1<bfloat16>({bfloat16(0), bfloat16(4)});
+  auto expected = LiteralUtil::CreateR1<bcomplex32>(
+      {bcomplex32(1, 0), bcomplex32(-100, 4)});
+  TestBinaryOp(HloOpcode::kComplex, std::move(expected), std::move(real),
+               std::move(imag));
+}
+
+TEST_F(HloEvaluatorTest, DoesRealC32) {
+  auto x = LiteralUtil::CreateR1<complex32>(
+      {complex32(1, 0), complex32(-100, 4)});
+  ASSERT_EQ(x.shape().element_type(), C32);
+  auto expected_real = LiteralUtil::CreateR1<half>({half(1), half(-100)});
+  TestUnaryOp(HloOpcode::kReal, std::move(expected_real), std::move(x));
+}
+
+TEST_F(HloEvaluatorTest, DoesRealBc32) {
+  auto x = LiteralUtil::CreateR1<bcomplex32>(
+      {bcomplex32(1, 0), bcomplex32(-100, 4)});
+  ASSERT_EQ(x.shape().element_type(), BC32);
+  auto expected_real =
+      LiteralUtil::CreateR1<bfloat16>({bfloat16(1), bfloat16(-100)});
+  TestUnaryOp(HloOpcode::kReal, std::move(expected_real), std::move(x));
+}
+
 TEST_F(HloEvaluatorTest, DoesRealC128) {
   auto x = LiteralUtil::CreateR1<complex128>({{1, 0}, {-100, 4}});
   auto expected_real = LiteralUtil::CreateR1<double>({1, -100});
   TestUnaryOp(HloOpcode::kReal, std::move(expected_real), std::move(x));
+}
+
+TEST_F(HloEvaluatorTest, DoesImagC32) {
+  auto x = LiteralUtil::CreateR1<complex32>(
+      {complex32(1, 0), complex32(-100, 4)});
+  auto expected_imag = LiteralUtil::CreateR1<half>({half(0), half(4)});
+  TestUnaryOp(HloOpcode::kImag, std::move(expected_imag), std::move(x));
+}
+
+TEST_F(HloEvaluatorTest, DoesImagBc32) {
+  auto x = LiteralUtil::CreateR1<bcomplex32>(
+      {bcomplex32(1, 0), bcomplex32(-100, 4)});
+  auto expected_imag =
+      LiteralUtil::CreateR1<bfloat16>({bfloat16(0), bfloat16(4)});
+  TestUnaryOp(HloOpcode::kImag, std::move(expected_imag), std::move(x));
 }
 
 TEST_F(HloEvaluatorTest, DoesImagC128) {
@@ -10375,6 +10523,231 @@ static void BM_MapScalar(benchmark::State& state) {
   }
 }
 BENCHMARK(BM_MapScalar);
+
+// Tests that an error (e.g. an unsupported opcode like partition-id) inside a
+// nested computation is propagated as a status instead of crashing the
+// evaluator.
+
+TEST_F(HloEvaluatorTest, NestedMapPropagatesError) {
+  constexpr absl::string_view kModule = R"(
+HloModule nested_map_error
+child {
+  q = f16[] parameter(0)
+  pid = u32[] partition-id()
+  c = f16[] convert(pid)
+  ROOT s = f16[] add(q, c)
+}
+ENTRY main {
+  p = f16[4] constant({1, 2, 3, 4})
+  ROOT r = f16[4] map(p), dimensions={0}, to_apply=child
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModule));
+  EXPECT_THAT(evaluator_.Evaluate(*module, {}),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented,
+                                     ::testing::HasSubstr("partition-id")));
+}
+
+TEST_F(HloEvaluatorTest, NestedReduceWindowPropagatesError) {
+  constexpr absl::string_view kModule = R"(
+HloModule nested_reduce_window_error
+reduce_f16 {
+  a = f16[] parameter(0)
+  b = f16[] parameter(1)
+  pid = u32[] partition-id()
+  c = f16[] convert(pid)
+  ROOT s = f16[] add(a, add(b, c))
+}
+ENTRY main {
+  p = f16[4] constant({1, 2, 3, 4})
+  init = f16[] constant(0)
+  ROOT r = f16[4] reduce-window(p, init), window={size=3 pad=1_1}, to_apply=reduce_f16
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModule));
+  EXPECT_THAT(evaluator_.Evaluate(*module, {}),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented,
+                                     ::testing::HasSubstr("partition-id")));
+}
+
+TEST_F(HloEvaluatorTest, NestedSelectAndScatterSelectPropagatesError) {
+  constexpr absl::string_view kModule = R"(
+HloModule nested_select_and_scatter_select_error
+select_f16 {
+  a = f16[] parameter(0)
+  b = f16[] parameter(1)
+  pid = u32[] partition-id()
+  c = f16[] convert(pid)
+  ROOT ge = pred[] compare(add(a, c), b), direction=GE
+}
+scatter_f16 {
+  s = f16[] parameter(0)
+  d = f16[] parameter(1)
+  ROOT add = f16[] add(s, d)
+}
+ENTRY main {
+  operand = f16[4] constant({1, 2, 3, 4})
+  source = f16[2] constant({10, 20})
+  init = f16[] constant(0)
+  ROOT r = f16[4] select-and-scatter(operand, source, init), window={size=2 stride=2}, select=select_f16, scatter=scatter_f16
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModule));
+  EXPECT_THAT(evaluator_.Evaluate(*module, {}),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented,
+                                     ::testing::HasSubstr("partition-id")));
+}
+
+TEST_F(HloEvaluatorTest, NestedSelectAndScatterScatterPropagatesError) {
+  constexpr absl::string_view kModule = R"(
+HloModule nested_select_and_scatter_scatter_error
+select_f16 {
+  a = f16[] parameter(0)
+  b = f16[] parameter(1)
+  ROOT ge = pred[] compare(a, b), direction=GE
+}
+scatter_f16 {
+  s = f16[] parameter(0)
+  d = f16[] parameter(1)
+  pid = u32[] partition-id()
+  c = f16[] convert(pid)
+  ROOT add = f16[] add(add(s, d), c)
+}
+ENTRY main {
+  operand = f16[4] constant({1, 2, 3, 4})
+  source = f16[2] constant({10, 20})
+  init = f16[] constant(0)
+  ROOT r = f16[4] select-and-scatter(operand, source, init), window={size=2 stride=2}, select=select_f16, scatter=scatter_f16
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModule));
+  EXPECT_THAT(evaluator_.Evaluate(*module, {}),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented,
+                                     ::testing::HasSubstr("partition-id")));
+}
+
+TEST_F(HloEvaluatorTest, NestedReduceWindowParallelPropagatesError) {
+  constexpr absl::string_view kModule = R"(
+HloModule nested_reduce_window_parallel_error
+reduce_f16 {
+  a = f16[] parameter(0)
+  b = f16[] parameter(1)
+  pid = u32[] partition-id()
+  c = f16[] convert(pid)
+  ROOT s = f16[] add(a, add(b, c))
+}
+ENTRY main {
+  p = f16[64] iota(), iota_dimension=0
+  init = f16[] constant(0)
+  ROOT r = f16[64] reduce-window(p, init), window={size=3 pad=1_1}, to_apply=reduce_f16
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModule));
+  EXPECT_THAT(evaluator_.Evaluate(*module, {}),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented,
+                                     ::testing::HasSubstr("partition-id")));
+}
+
+TEST_F(HloEvaluatorTest, NestedReduceWindowTuplePropagatesError) {
+  constexpr absl::string_view kModule = R"(
+HloModule nested_reduce_window_tuple_error
+reduce_tuple {
+  a0 = f16[] parameter(0)
+  a1 = f16[] parameter(1)
+  b0 = f16[] parameter(2)
+  b1 = f16[] parameter(3)
+  pid = u32[] partition-id()
+  c = f16[] convert(pid)
+  ROOT s = (f16[], f16[]) tuple(add(a0, b0), add(add(a1, b1), c))
+}
+ENTRY main {
+  x = f16[4] constant({1, 2, 3, 4})
+  y = f16[4] constant({5, 6, 7, 8})
+  init0 = f16[] constant(0)
+  init1 = f16[] constant(0)
+  ROOT r = (f16[4], f16[4]) reduce-window(x, y, init0, init1), window={size=3 pad=1_1}, to_apply=reduce_tuple
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModule));
+  EXPECT_THAT(evaluator_.Evaluate(*module, {}),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented,
+                                     ::testing::HasSubstr("partition-id")));
+}
+
+TEST_F(HloEvaluatorTest, MapC64NoOutputLayout) {
+  constexpr absl::string_view kModule = R"(
+HloModule map_no_layout
+negate {
+  x = c64[] parameter(0)
+  ROOT y = c64[] negate(x)
+}
+ENTRY main {
+  p = c64[4] constant({(1, 2), (3, 4), (5, 6), (7, 8)})
+  ROOT r = c64[4] map(p), dimensions={0}, to_apply=negate
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModule));
+  // Layout assignment may leave the map without a layout when it is nested in
+  // a fusion; evaluation must still work.
+  module->entry_computation()
+      ->root_instruction()
+      ->mutable_shape()
+      ->clear_layout();
+  ASSERT_OK_AND_ASSIGN(Literal result, evaluator_.Evaluate(*module, {}));
+  EXPECT_TRUE(LiteralTestUtil::Equal(
+      LiteralUtil::CreateR1<complex64>(
+          {{-1.0, -2.0}, {-3.0, -4.0}, {-5.0, -6.0}, {-7.0, -8.0}}),
+      result));
+}
+
+TEST_F(HloEvaluatorTest, MapMixedPrecisionConvertsResult) {
+  constexpr absl::string_view kModule = R"(
+HloModule map_mixed_precision
+negate_f32 {
+  x = bf16[] parameter(0)
+  xf = f32[] convert(x)
+  ROOT y = f32[] negate(xf)
+}
+ENTRY main {
+  p = bf16[4] constant({1, 2, 3, 4})
+  ROOT r = bf16[4] map(p), dimensions={0}, to_apply=negate_f32
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModule));
+  ASSERT_OK_AND_ASSIGN(Literal result, evaluator_.Evaluate(*module, {}));
+  EXPECT_TRUE(LiteralTestUtil::Equal(
+      LiteralUtil::CreateR1<bfloat16>({bfloat16(-1.0f), bfloat16(-2.0f),
+                                       bfloat16(-3.0f), bfloat16(-4.0f)}),
+      result));
+}
+
+TEST_F(HloEvaluatorTest, MapPredNormalizesRawBytes) {
+  constexpr absl::string_view kModule = R"(
+HloModule map_pred_normalize
+child {
+  x = pred[] parameter(0)
+  two = u8[] constant(2)
+  ROOT y = pred[] bitcast-convert(two)
+}
+ENTRY main {
+  p = pred[1] constant({1})
+  ROOT r = pred[1] map(p), dimensions={0}, to_apply=child
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModule));
+  ASSERT_OK_AND_ASSIGN(Literal result, evaluator_.Evaluate(*module, {}));
+  ASSERT_EQ(result.element_count(), 1);
+  EXPECT_EQ(static_cast<const uint8_t*>(result.untyped_data())[0], 1);
+}
 
 }  // namespace
 }  // namespace xla

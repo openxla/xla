@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <complex>
 #include <concepts>
 #include <cstdint>
@@ -350,10 +351,15 @@ class LiteralBase {
   // Returns false if this literal is not a floating-point / complex value, or
   // if it's not an array.
   //
-  // This casts value to the type of literal, then compares using ==, with the
-  // caveat that NaNs are considered equal. Unlike IsAll, this does not
-  // necessarily return false if the value does not fit in this literal's type.
+  // IsAllFloat casts value to the literal's type and compares the stored
+  // elements bitwise (consistent with operator== and IsAll), so the cast may
+  // round, and NaN payloads and the sign of zero participate in the result.
   bool IsAllFloat(float value) const;
+  //
+  // IsAllComplex casts value to the literal's component type and compares the
+  // stored elements bitwise (consistent with operator== and IsAll), so the
+  // cast may round, and NaN payloads and the sign of zero participate in the
+  // result.
   bool IsAllComplex(complex64 value) const;
 
   // Determines if this literal consists entirely of the first element of the
@@ -366,13 +372,15 @@ class LiteralBase {
   // Returns 0 if value does not fit in this literal's type or if the literal
   // is not an array.
   template <typename T>
+    requires(!is_complex_v<T>)
   int64_t CountEqual(T value) const;
 
   // Returns the number of elements that have value equal to the given complex
   // value. Returns 0 if value does not fit in this literal's type or if the
   // literal is not an array.
   template <typename T>
-  int64_t CountEqual(std::complex<T> value) const;
+    requires is_complex_v<T>
+  int64_t CountEqual(T value) const;
 
   // Literal consists entirely of an iota.
   bool IsR1Iota() const;
@@ -590,6 +598,47 @@ class LiteralBase {
   // Recursively builds the subtree for the given piece and sets the subshapes
   // of the given piece with the given shape.
   void BuildPieceSubtree(const Shape& shape, Piece* piece);
+
+  // Returns true when a query component `value` may be narrowed to the
+  // literal's component type `ComponentT`. A finite value outside its range
+  // is rejected before any conversion to `ComponentT`, because casting it
+  // to `ComponentT` would be undefined behavior. Comparisons are made in long
+  // double.
+  template <typename ComponentT, typename T>
+  static bool FitsInComplexComponent(T value) {
+    if constexpr (is_specialized_floating_point_v<T>) {
+      const long double value_as_long_double = static_cast<long double>(value);
+      if (!std::isfinite(value_as_long_double)) {
+        return true;
+      }
+      const long double component_lowest =
+          static_cast<long double>(std::numeric_limits<ComponentT>::lowest());
+      const long double component_highest =
+          static_cast<long double>(std::numeric_limits<ComponentT>::max());
+      if (value_as_long_double < component_lowest ||
+          value_as_long_double > component_highest) {
+        return false;
+      }
+      return static_cast<T>(static_cast<ComponentT>(value)) == value;
+    } else {
+      const ComponentT component = static_cast<ComponentT>(value);
+      const double component_as_double = static_cast<double>(component);
+      if (!std::isfinite(component_as_double)) {
+        return false;
+      }
+      const double limit = std::ldexp(1.0, std::numeric_limits<T>::digits);
+      if constexpr (std::numeric_limits<T>::is_signed) {
+        if (component_as_double < -limit || component_as_double >= limit) {
+          return false;
+        }
+      } else {
+        if (component_as_double < 0 || component_as_double >= limit) {
+          return false;
+        }
+      }
+      return static_cast<T>(component) == value;
+    }
+  }
 
   template <typename OutputIterator>
   absl::Status SerializeWithShapeProto(const ShapeProto& proto,
@@ -1994,10 +2043,26 @@ NativeT LiteralBase::GetFirstElement() const {
 }
 
 template <typename T>
+  requires(!is_complex_v<T>)
 int64_t LiteralBase::CountEqual(T value) const {
   PrimitiveType ty = shape().element_type();
   if (!primitive_util::IsArrayType(ty)) {
     return 0;
+  }
+  if (primitive_util::IsComplexType(ty)) {
+    return primitive_util::ComplexTypeSwitch(
+        [&](auto primitive_type_constant) -> int64_t {
+          using NativeT = primitive_util::NativeTypeOf<primitive_type_constant>;
+          using ComponentT = typename NativeT::value_type;
+          if (!FitsInComplexComponent<ComponentT>(value)) {
+            return 0;
+          }
+          Literal scalar(ShapeUtil::MakeScalarShape(ty));
+          scalar.Set<NativeT>({}, NativeT(static_cast<ComponentT>(value),
+                                          static_cast<ComponentT>(0)));
+          return root_piece().CountAll(scalar);
+        },
+        ty);
   }
   Literal scalar(ShapeUtil::MakeScalarShape(ty));
   return primitive_util::ArrayTypeSwitch(
@@ -2010,7 +2075,8 @@ int64_t LiteralBase::CountEqual(T value) const {
 }
 
 template <typename T>
-int64_t LiteralBase::CountEqual(std::complex<T> value) const {
+  requires is_complex_v<T>
+int64_t LiteralBase::CountEqual(T value) const {
   PrimitiveType ty = shape().element_type();
   if (!primitive_util::IsComplexType(ty)) {
     return 0;
@@ -2019,6 +2085,11 @@ int64_t LiteralBase::CountEqual(std::complex<T> value) const {
   return primitive_util::ComplexTypeSwitch(
       [&](auto primitive_type_constant) -> int64_t {
         using NativeT = primitive_util::NativeTypeOf<primitive_type_constant>;
+        using ComponentT = typename NativeT::value_type;
+        if (!FitsInComplexComponent<ComponentT>(value.real()) ||
+            !FitsInComplexComponent<ComponentT>(value.imag())) {
+          return 0;
+        }
         scalar.Set<NativeT>({}, static_cast<NativeT>(value));
         return root_piece().CountAll(scalar);
       },

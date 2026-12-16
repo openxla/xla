@@ -1484,7 +1484,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleAllReduceOrReduceScatter(
                 new_literal = LiteralUtil::CreateR0<T>(acc.value_or(val));
               }
             }
-            if constexpr (primitive_util::IsComplexType(type_constant)) {
+            if constexpr (primitive_util::IsComplexType(type_constant) &&
+                          type_constant != C32 && type_constant != BC32) {
               T val = literal.Get<T>({});
               T result = val * static_cast<typename T::value_type>(group_size);
               new_literal = LiteralUtil::CreateR0<T>(result);
@@ -2711,10 +2712,12 @@ absl::Status AlgebraicSimplifierVisitor::HandleDivide(HloInstruction* divide) {
     Literal new_literal(result_shape);
     return primitive_util::PrimitiveTypeSwitch<absl::Status>(
         [&](auto primitive_type_constant) -> absl::Status {
-          if constexpr (primitive_util::IsFloatingPointType(
-                            primitive_type_constant) ||
-                        primitive_util::IsComplexType(
-                            primitive_type_constant)) {
+          if constexpr ((primitive_util::IsFloatingPointType(
+                             primitive_type_constant) ||
+                         primitive_util::IsComplexType(
+                             primitive_type_constant)) &&
+                        primitive_type_constant != C32 &&
+                        primitive_type_constant != BC32) {
             using NativeT = NativeTypeOf<primitive_type_constant>;
             ABSL_RETURN_IF_ERROR(InvertConstant<NativeT>(*c, &new_literal));
 
@@ -10375,8 +10378,9 @@ absl::Status AlgebraicSimplifierVisitor::HandleSqrt(HloInstruction* sqrt) {
       sqrt_operand->opcode() == HloOpcode::kMultiply &&
       sqrt_operand->operand(0) == sqrt_operand->operand(1)) {
     PrimitiveType element_type = sqrt_operand->shape().element_type();
-    // For 'A' of type C{64,128}, |A| has type F{32,64}, and the transformation
-    // requires an additional cast.
+    // For 'A' of complex type, |A| has the component type (F16/BF16 for
+    // C32/BC32 and F32/F64 for C64/C128), so the transformation requires an
+    // additional cast.
     if (primitive_util::IsComplexType(element_type)) {
       auto abs_shape = sqrt_operand->shape();
       abs_shape.set_element_type(

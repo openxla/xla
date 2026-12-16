@@ -20,8 +20,13 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <utility>
 
+#include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/service/hlo_module_config.h"
@@ -97,6 +102,35 @@ TEST_F(CpuGpuShapeVerifierTest, Int4ShardingCustomCall) {
 
   auto status = verifier().Run(module.get()).status();
   EXPECT_OK(status);
+}
+
+TEST_F(CpuGpuShapeVerifierTest, StorageComplexTypes) {
+  const struct {
+    absl::string_view hlo;
+    bool ok;
+    absl::string_view type;
+  } cases[] = {
+      {"p0 = b(c32[4]) parameter(0)", false, "c32"},
+      {"p0 = b(f32[4]) parameter(0)", true, ""},
+      {"p0 = (f32[4], b(bc32[2])) parameter(0)", false, "bc32"},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.hlo);
+    const std::string text = absl::StrCat(
+        "HloModule Module\n\nENTRY main {\n  ", c.hlo, "\n}\n");
+    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(text));
+    absl::Status status =
+        VerifyNoUnsupportedStorageComplexTypes(*module, "CPU");
+    if (c.ok) {
+      EXPECT_OK(status);
+    } else {
+      EXPECT_THAT(
+          status,
+          absl_testing::StatusIs(
+              absl::StatusCode::kUnimplemented,
+              ::testing::HasSubstr(absl::StrCat("element type ", c.type))));
+    }
+  }
 }
 
 }  // namespace

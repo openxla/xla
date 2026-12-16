@@ -1054,6 +1054,18 @@ TEST_F(LiteralUtilTest, IsAllComplex) {
                    .IsAllComplex({8.0f, 9.0f}));
   EXPECT_FALSE(LiteralUtil::CreateR2<complex64>({{c8_9}, {c7_9}})
                    .IsAllComplex({8.0f, 9.0f}));
+
+  complex64 c1_0 = {1, 0};
+  complex64 c1_0001_0 = {1.0001f, 0};
+  auto c32 =
+      LiteralUtil::CreateR0<complex32>(complex32(half(1.0f), half(0.0f)));
+  EXPECT_TRUE(c32.IsAllComplex(c1_0));
+  // IsAllComplex rounds the input scalar to the literal's component type.
+  EXPECT_TRUE(c32.IsAllComplex(c1_0001_0));
+  const bcomplex32 bc32_one(bfloat16(1.0f), bfloat16(0.0f));
+  auto bc32 = LiteralUtil::CreateR0<bcomplex32>(bc32_one);
+  EXPECT_TRUE(bc32.IsAllComplex(c1_0));
+  EXPECT_TRUE(bc32.IsAllComplex(c1_0001_0));
 }
 
 TEST_F(LiteralUtilTest, IsAllFirst) {
@@ -1124,12 +1136,68 @@ TEST_F(LiteralUtilTest, CountEqualBool) {
             1);
 }
 
-TEST_F(LiteralUtilTest, CountEqualComplex) {
-  EXPECT_EQ(LiteralUtil::CreateR1<std::complex<double>>(
-                {std::complex<float>(1, 2), std::complex<float>(3, 4),
-                 std::complex<float>(5, 6), std::complex<float>(6, 7)})
-                .CountEqual<float>(std::complex<float>(5, 6)),
-            1);
+template <typename T>
+class CountEqualComplexTest : public ::testing::Test {};
+
+using CountEqualComplexTypes =
+    ::testing::Types<complex32, bcomplex32, complex64, complex128>;
+TYPED_TEST_SUITE(CountEqualComplexTest, CountEqualComplexTypes);
+
+TYPED_TEST(CountEqualComplexTest, MatchesAcrossQueryTypes) {
+  const Literal literal = LiteralUtil::CreateR1<TypeParam>(
+      {TypeParam(0.5f, -0.25f), TypeParam(1.5f, 2.0f),
+       TypeParam(0.5f, -0.25f)});
+  EXPECT_EQ(literal.CountEqual(TypeParam(0.5f, -0.25f)), 2);
+  EXPECT_EQ(literal.CountEqual(complex32(0.5f, -0.25f)), 2);
+  EXPECT_EQ(literal.CountEqual(bcomplex32(0.5f, -0.25f)), 2);
+  EXPECT_EQ(literal.CountEqual(complex64(0.5f, -0.25f)), 2);
+  EXPECT_EQ(literal.CountEqual(complex128(0.5f, -0.25f)), 2);
+  EXPECT_EQ(literal.CountEqual(TypeParam(0.25f, -0.25f)), 0);
+  EXPECT_EQ(literal.CountEqual(complex64(0.25f, -0.25f)), 0);
+  EXPECT_EQ(literal.CountEqual(complex128(0.25f, -0.25f)), 0);
+}
+
+TEST_F(LiteralUtilTest, CountEqualComplexNotRepresentable) {
+  const Literal c32 =
+      LiteralUtil::CreateR1<complex32>({complex32(half(1), half(0))});
+  EXPECT_EQ(c32.CountEqual(std::complex<float>(1.0001f, 0.0f)), 0);
+  EXPECT_EQ(c32.CountEqual(std::complex<float>(1.0f, 0.0f)), 1);
+  const Literal bc32 = LiteralUtil::CreateR1<bcomplex32>(
+      {bcomplex32(bfloat16(1), bfloat16(0))});
+  EXPECT_EQ(bc32.CountEqual(std::complex<float>(1.0001f, 0.0f)), 0);
+  EXPECT_EQ(bc32.CountEqual(std::complex<float>(1.0f, 0.0f)), 1);
+  EXPECT_EQ(c32.CountEqual(1.0f), 1);
+  EXPECT_EQ(c32.CountEqual(1.0001f), 0);
+  EXPECT_EQ(bc32.CountEqual(1.0f), 1);
+  EXPECT_EQ(bc32.CountEqual(1.0001f), 0);
+
+  constexpr int64_t k2Pow53 = int64_t{1} << 53;
+  const Literal bc32_big = LiteralUtil::CreateR1<bcomplex32>(
+      {bcomplex32(bfloat16(9007199254740992.0f), bfloat16(0))});
+  EXPECT_EQ(bc32_big.CountEqual(k2Pow53), 1);
+  EXPECT_EQ(bc32_big.CountEqual(k2Pow53 + 1), 0);
+
+  {
+    const Literal bc32_eight = LiteralUtil::CreateR1<bcomplex32>(
+        {bcomplex32(bfloat16(8.0f), bfloat16(0.0f))});
+    EXPECT_EQ(bc32_eight.CountEqual(tsl::float8_e4m3fn(8.0f)), 1);
+    const Literal c32_four = LiteralUtil::CreateR1<complex32>(
+        {complex32(half(4.0f), half(0.0f))});
+    EXPECT_EQ(c32_four.CountEqual(tsl::float4_e2m1fn(4.0f)), 1);
+
+    const Literal c32_inf = LiteralUtil::CreateR1<complex32>(
+        {complex32(half(std::numeric_limits<float>::infinity()), half(0))});
+    EXPECT_EQ(c32_inf.CountEqual(std::numeric_limits<long double>::max()), 0);
+    EXPECT_EQ(c32_inf.CountEqual(std::complex<long double>(
+                  std::numeric_limits<long double>::max(), 0)),
+              0);
+    // 65504 is the largest finite value of `half`, so it is inside the range.
+    // 65505 is outside it.
+    const Literal c32_max =
+        LiteralUtil::CreateR1<complex32>({complex32(half(65504.0f), half(0))});
+    EXPECT_EQ(c32_max.CountEqual(65504.0f), 1);
+    EXPECT_EQ(c32_max.CountEqual(65505.0f), 0);
+  }
 }
 
 TEST_F(LiteralUtilTest, CountEqualMismatched) {
@@ -1143,6 +1211,9 @@ TEST_F(LiteralUtilTest, CountEqualMismatched) {
                 {std::complex<float>(1, 2), std::complex<float>(3, 4),
                  std::complex<float>(5, 6), std::complex<float>(6, 7)})
                 .CountEqual<float>(1),
+            0);
+  EXPECT_EQ(LiteralUtil::CreateR1<float>({1.0f})
+                .CountEqual(complex32(1.0f, 0.0f)),
             0);
 }
 
@@ -2023,6 +2094,20 @@ TEST_F(LiteralUtilTest, ConvertIfTypesMatch) {
     {{0.0, 19.0, 0.0, 21.0}, {22.0, 0.0, 24.0, 0.0}},
     {{26.0, 0.0, 28.0, 0.0}, {0.0, 31.0, 0.0, 33.0}},
   }}, layout_r4_dim0major_);  // clang-format on
+  auto c32 = LiteralUtil::CreateR4WithLayout<complex32>(
+      {{{{complex32(half(0.5f), half(0.25f)),
+          complex32(half(-1.0f), half(2.0f))}}}},
+      layout_r4_dim0major_);
+  auto c64_from_c32 = LiteralUtil::CreateR4WithLayout<complex64>(
+      {{{{complex64(0.5f, 0.25f), complex64(-1.0f, 2.0f)}}}},
+      layout_r4_dim0major_);
+  auto bc32 = LiteralUtil::CreateR4WithLayout<bcomplex32>(
+      {{{{bcomplex32(bfloat16(0.5f), bfloat16(0.25f)),
+          bcomplex32(bfloat16(-1.0f), bfloat16(2.0f))}}}},
+      layout_r4_dim0major_);
+  auto c128_from_bc32 = LiteralUtil::CreateR4WithLayout<complex128>(
+      {{{{complex128(0.5, 0.25), complex128(-1.0, 2.0)}}}},
+      layout_r4_dim0major_);
   Literal conv;
 
   conv = s8.Convert(U16).value();
@@ -2096,6 +2181,18 @@ TEST_F(LiteralUtilTest, ConvertIfTypesMatch) {
 
   conv = f16.Convert(C128).value();
   EXPECT_EQ(conv, c128);
+
+  conv = c32.Convert(C64).value();
+  EXPECT_EQ(conv, c64_from_c32);
+
+  conv = bc32.Convert(C128).value();
+  EXPECT_EQ(conv, c128_from_bc32);
+
+  conv = c32.Convert(BC32).value();
+  EXPECT_EQ(conv, bc32);
+
+  conv = bc32.Convert(C32).value();
+  EXPECT_EQ(conv, c32);
 
   EXPECT_EQ(s32.Convert(TUPLE).status().code(), tsl::error::UNIMPLEMENTED);
   EXPECT_EQ(c64.Convert(F32).status().code(), tsl::error::UNIMPLEMENTED);
@@ -2756,6 +2853,10 @@ TEST_F(LiteralUtilTest, ProtoRoundTrip) {
   auto two_f32 = LiteralUtil::CreateR0<float>(2.0);
   auto vector_int8 = LiteralUtil::CreateR1<int8_t>({-128, 0, 2, 4, 7, 56, 127});
   auto vector_uint8 = LiteralUtil::CreateR1<uint8_t>({128, 0, 2, 56, 127, 255});
+  auto vector_c32 = LiteralUtil::CreateR1<complex32>(
+      {{half(1.0f), half(2.0f)}, {half(3.0f), half(4.0f)}});
+  auto vector_bc32 = LiteralUtil::CreateR1<bcomplex32>(
+      {{bfloat16(1.0f), bfloat16(2.0f)}, {bfloat16(3.0f), bfloat16(4.0f)}});
   auto vector_c64 = LiteralUtil::CreateR1<complex64>({{1.0, 2.0}, {3.0, 4.0}});
   auto vector_c128 =
       LiteralUtil::CreateR1<complex128>({{1.0, 2.0}, {3.0, 4.0}});
@@ -2815,6 +2916,8 @@ TEST_F(LiteralUtilTest, ProtoRoundTrip) {
   EXPECT_EQ(one_f32, to_from_proto(one_f32));
   EXPECT_EQ(vector_int8, to_from_proto(vector_int8));
   EXPECT_EQ(vector_uint8, to_from_proto(vector_uint8));
+  EXPECT_EQ(vector_c32, to_from_proto(vector_c32));
+  EXPECT_EQ(vector_bc32, to_from_proto(vector_bc32));
   EXPECT_EQ(vector_c64, to_from_proto(vector_c64));
   EXPECT_EQ(vector_c128, to_from_proto(vector_c128));
   EXPECT_EQ(vector_bfloat16, to_from_proto(vector_bfloat16));
@@ -2839,6 +2942,36 @@ TEST_F(LiteralUtilTest, ProtoRoundTrip) {
 
   EXPECT_NE(one_f32, two_f32);
   EXPECT_NE(one_f32, to_from_proto(two_f32));
+}
+
+TEST_F(LiteralUtilTest, ProtoRoundTripC32Bc32PreservesBitPatterns) {
+  // Special bit patterns that random values never produce. Real and imaginary
+  // halves differ so that swapped components are caught.
+  const auto expect_round_trip = [](auto carrier, auto component,
+                                    const std::vector<uint16_t>& patterns) {
+    using Carrier = decltype(carrier);
+    using Component = decltype(component);
+    const int n = patterns.size();
+    std::vector<Carrier> values;
+    for (int i = 0; i < n; ++i) {
+      values.push_back(Carrier(absl::bit_cast<Component>(patterns[i]),
+                               absl::bit_cast<Component>(patterns[n - 1 - i])));
+    }
+    const Literal literal = LiteralUtil::CreateR1<Carrier>(values);
+    ASSERT_OK_AND_ASSIGN(Literal roundtrip,
+                         Literal::CreateFromProto(literal.ToProto()));
+    const auto data = roundtrip.data<Carrier>();
+    ASSERT_EQ(data.size(), n);
+    for (int i = 0; i < n; ++i) {
+      EXPECT_EQ(absl::bit_cast<uint16_t>(data[i].real()), patterns[i]);
+      EXPECT_EQ(absl::bit_cast<uint16_t>(data[i].imag()), patterns[n - 1 - i]);
+    }
+  };
+
+  expect_round_trip(complex32(), half(),
+                    {0x0000, 0x8000, 0x0001, 0x7bff, 0x7c00, 0x7e00, 0x1234});
+  expect_round_trip(bcomplex32(), bfloat16(),
+                    {0x0000, 0x8000, 0x0001, 0x7f7f, 0x7f80, 0x7fc0, 0x1234});
 }
 
 TEST_F(LiteralUtilTest, InvalidProtoNoValues) {
@@ -3605,7 +3738,7 @@ class LiteralSerializationTest : public ::testing::Test,
           U16,           S32,      U32,        S64,      U64,        F16,
           F32,           F64,      BF16,       F4E2M1FN, F8E3M4,     F8E4M3,
           F8E4M3B11FNUZ, F8E4M3FN, F8E4M3FNUZ, F8E5M2,   F8E5M2FNUZ, F8E5M3FNU,
-          F8E8M0FNU,     C64,      C128}) {
+          F8E8M0FNU,     C32,      BC32,       C64,      C128}) {
       for (const DimensionVector& dimensions : {
                DimensionVector{},
                DimensionVector{0},

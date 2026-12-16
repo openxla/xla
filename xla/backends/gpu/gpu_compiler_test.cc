@@ -4766,6 +4766,24 @@ TEST_F(GpuCompilerTest, EarlyExitAfterConfigAssignment) {
                                     "config-assigner"}));
 }
 
+TEST_F(GpuCompilerTest, EarlyExitRejectsScheduledC32Module) {
+  // A scheduled module skips RunHloPasses; the early exit skips RunBackend.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule storage_complex_aot, is_scheduled=true
+ENTRY main {
+  ROOT root = c32[2] constant({(0.5, -0.25), (1.5, 2)})
+}
+)"));
+  ASSERT_TRUE(module->has_schedule());
+  AotCompilationOptions aot_options(compiler()->PlatformId());
+  aot_options.set_early_exit_point(
+      AotCompilationOptions::EarlyExitPoint::kAfterConfigAssignment);
+  EXPECT_THAT(compiler()->CompileAheadOfTime(std::move(module), aot_options),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented,
+                                     HasSubstr("GPU backend")));
+}
+
 TEST_F(GpuCompilerTest, DevicelessCollectiveFusionWithTopologyFlag) {
   if (device_description().gpu_compute_capability().IsRocm()) {
     GTEST_SKIP() << "Test requires CUDA backend.";
