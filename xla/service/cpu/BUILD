@@ -126,6 +126,30 @@ cc_library(
 )
 
 cc_library(
+    name = "collective_memory_schedule",
+    srcs = ["collective_memory_schedule.cc"],
+    hdrs = ["collective_memory_schedule.h"],
+    deps = [
+        "//xla:shape_util",
+        "//xla/hlo/ir:hlo",
+        "@com_google_absl//absl/container:flat_hash_map",
+    ],
+)
+
+xla_cc_test(
+    name = "collective_memory_schedule_test",
+    srcs = ["collective_memory_schedule_test.cc"],
+    deps = [
+        ":collective_memory_schedule",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/parser:hlo_parser",
+        "//xla/tsl/platform:test_main",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+cc_library(
     name = "cpu_compiler_pure",
     srcs = [
         "cpu_compiler.cc",
@@ -136,6 +160,7 @@ cc_library(
     copts = tsl_copts(),
     deps = [
         ":backend_config_proto_cc",
+        ":collective_memory_schedule",
         ":cpu_aot_compilation_result",
         ":cpu_aot_loader",
         ":cpu_executable",

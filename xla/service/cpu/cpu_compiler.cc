@@ -189,6 +189,7 @@ limitations under the License.
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/call_graph.h"
 #include "xla/service/collective_ops_utils.h"
+#include "xla/service/cpu/collective_memory_schedule.h"
 #include "xla/service/compiled_module.h"
 #include "xla/service/compiler.h"
 #include "xla/service/cpu/backend_config.pb.h"
@@ -2034,55 +2035,6 @@ bool HasSameCommunicationOrder(const HloInstructionSequence& lhs,
     return instructions;
   };
   return communication(lhs) == communication(rhs);
-}
-
-int64_t PeakLiveAllGatherBytes(const HloInstructionSequence& sequence) {
-  const auto& instructions = sequence.instructions();
-  absl::flat_hash_map<const HloInstruction*, size_t> position;
-  position.reserve(instructions.size());
-  for (size_t i = 0; i < instructions.size(); ++i) {
-    position.emplace(instructions[i], i);
-  }
-
-  // Bitcasts share storage with their operands. Walk backwards so that each
-  // bitcast's last use is known before scoring the buffer that backs it.
-  std::vector<size_t> last_uses(instructions.size());
-  for (size_t end = instructions.size(); end > 0; --end) {
-    const size_t i = end - 1;
-    const HloInstruction* instruction = instructions[i];
-    size_t last_use = i;
-    for (const HloInstruction* user : instruction->users()) {
-      const size_t user_position = position.at(user);
-      last_use = std::max(last_use, user->opcode() == HloOpcode::kBitcast
-                                       ? last_uses[user_position]
-                                       : user_position);
-    }
-    if (instruction == instruction->parent()->root_instruction()) {
-      last_use = instructions.size() - 1;
-    }
-    last_uses[i] = last_use;
-  }
-
-  std::vector<int64_t> births(instructions.size()), deaths(instructions.size());
-  for (size_t i = 0; i < instructions.size(); ++i) {
-    const HloInstruction* instruction = instructions[i];
-    if (instruction->opcode() != HloOpcode::kAllGather ||
-        !instruction->shape().IsArray()) {
-      continue;
-    }
-    const int64_t bytes = ShapeUtil::ByteSizeOfElements(instruction->shape());
-    births[i] += bytes;
-    deaths[last_uses[i]] += bytes;
-  }
-
-  int64_t live = 0;
-  int64_t peak = 0;
-  for (size_t i = 0; i < instructions.size(); ++i) {
-    live += births[i];
-    peak = std::max(peak, live);
-    live -= deaths[i];
-  }
-  return peak;
 }
 
 }  // namespace
