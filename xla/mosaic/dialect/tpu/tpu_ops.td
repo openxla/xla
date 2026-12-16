@@ -227,6 +227,10 @@ def TPU_LoadOp : TPU_Op<"load", [DefaultMemRead]> {
 }
 
 // TODO(jevinjiang): migrate tpu.strided_store to general vector store op.
+//
+//  strides: Per dimension step between stored elements. When empty, the stride
+//           is implicitly 1 along each dimension. Otherwise, strides must match
+//           the rank of base and valueToStore, with each entry >= 1.
 def TPU_VectorStoreOp :TPU_Op<"vector_store", [DefaultMemWrite, AttrSizedOperandSegments]> {
   let arguments = (ins
     AnyVectorOfNonZeroRank:$valueToStore,
@@ -414,9 +418,9 @@ def TPU_VectorExpandLoadOp : TPU_Op<"vector_expand_load", [DefaultMemRead]> {
 //  indices: Scalar indices into base. indices must be of the same rank as the
 //           base memref shape.
 //  strides: The stride to use for calculating the address of subsequent
-//           elements. If left unspecified, the stride is implicitly 1 along
-//           each dimension. Otherwise the stride must match the rank of the
-//           memref shape.
+//           elements. If left unspecified (empty), the stride is implicitly 1
+//           along each dimension. Otherwise strides must match the rank of both
+//           the base memref and the result vector, with each entry >= 0.
 //  mask   : Elementwise vector mask. Must be broadcastable to the shape of the
 //           result vector. Depending on the core type, this may be a dynamic
 //           (lane) mask consumed from a register or a static (sublane) mask
