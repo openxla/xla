@@ -26,6 +26,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/service/compiler.h"
+#include "xla/service/gpu_topology.h"
 #include "xla/service/symbol_repository.h"
 #include "xla/service/xla_compile_result.pb.h"
 #include "xla/tools/xla_cpu_compile_lib.h"
@@ -34,10 +35,16 @@ limitations under the License.
 namespace xla {
 
 // Compiles the provided module for the given platform.
-// When compiling for GPU, if the target config or target platform version is
-// provided, the compilation will be  deviceless AOT. If use_attached_device is
-// set to true, we still compile AOT but provide access to the attached GPU. If
-// none of the above is provided, an attached GPU will be used.
+// When compiling for GPU, if `gpu_target_config`, `gpu_topology`, or
+// `target_platform_version` is provided, the compilation will be deviceless AOT
+// (unless `use_attached_device` is true, in which case an attached GPU is used
+// while preserving any geometry from `gpu_topology`). When `gpu_topology` is
+// provided for GPU, it supplies the physical topology (slices x hosts_per_slice
+// x gpus_per_host) and optional embedded target config / host options; if it
+// lacks a platform or target config, `target_platform_version`,
+// `gpu_target_config`, or `use_attached_device` must supply it (conflicting
+// platforms or target configs are rejected). If none of the above is provided,
+// an attached GPU will be used.
 
 // When compiling for CPU, the compilation will always be AOT. If a result is
 // provided, the post-optimization module will be stored in it.
@@ -52,7 +59,8 @@ absl::StatusOr<std::string> CompileExecutable(
     int32_t num_partitions, int32_t num_replicas, CompilationResult& result,
     absl::string_view target_platform_version = "",
     bool use_attached_device = false,
-    const CpuSanitizerOptions& cpu_sanitizer_options = {});
+    const CpuSanitizerOptions& cpu_sanitizer_options = {},
+    std::optional<GpuTopology> gpu_topology = std::nullopt);
 
 // Merges the measured duration into compilation_result and writes
 // compilation_result to result_output_file in the wire format.
@@ -90,6 +98,11 @@ struct XlaCompileOptions {
     bool use_attached_device = false;
     std::string autotune_results_path;
     std::string target_platform_version;
+    // Target GPU topology for AOT compilation, as accepted by
+    // ParseGpuTopology: an inline spec
+    // `[<platform>:]<slices>x<hosts_per_slice>x<gpus_per_host>` or a
+    // GpuTopologyProto file. A slice is a fast-interconnect(NVlink) domain.
+    std::string gpu_topology;
   };
 
   // CPU-specific options.
@@ -111,6 +124,17 @@ struct XlaCompileOptions {
 // correspond to fields in XlaCompileOptions.
 absl::Status XlaCompileMain(const XlaCompileOptions& compile_options);
 
+namespace internal {
+
+// Combines `topology` with `target_platform_version`: a topology that names no
+// platform takes it from `target_platform_version` (preserving
+// `num_devices_per_process` and `host_target_machine_options`), and one that
+// names a different platform or conflicts with an embedded `gpu_target_config`
+// is an error.
+absl::StatusOr<GpuTopology> ApplyTargetPlatformVersion(
+    GpuTopology topology, absl::string_view target_platform_version);
+
+}  // namespace internal
 }  // namespace xla
 
 #endif  // XLA_TOOLS_XLA_COMPILE_LIB_H_
