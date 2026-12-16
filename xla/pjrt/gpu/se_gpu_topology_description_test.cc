@@ -18,8 +18,10 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -37,8 +39,11 @@ limitations under the License.
 #include "xla/pjrt/se/pjrt_stream_executor_device_description.h"
 #include "xla/runtime/process_id.h"
 #include "xla/service/gpu_topology.h"
+#include "xla/service/gpu_topology.pb.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/stream_executor/device_description.pb.h"
+#include "xla/tsl/lib/strings/proto_serialization.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/xla_data.pb.h"
 
@@ -316,6 +321,59 @@ TEST(StreamExecutorGpuTopologyDescriptionTest, SwapMemorySpaceProperties) {
           PinnedHostMemorySpace::kKindId, shape, &custom_layout));
   EXPECT_EQ(swap_shape, pinned_shape);
   EXPECT_EQ(swap_shape.layout().memory_space(), Layout::kHostMemorySpace);
+}
+
+TEST(StreamExecutorGpuTopologyDescriptionTest,
+     ToProtoPacksTopologyDeterministically) {
+  GpuTopologyProto gpu_topology_proto;
+  gpu_topology_proto.set_platform_version("NVIDIA GB300");
+  gpu_topology_proto.set_num_partitions(1);
+  gpu_topology_proto.set_num_hosts_per_partition(8);
+  gpu_topology_proto.set_num_devices_per_host(4);
+  for (PrimitiveType type : {F16, BF16, F32, F64, S8, S16, S32, S64, U8, U16,
+                             U32, U64, F8E4M3FN, F8E5M2, C64, C128}) {
+    (*gpu_topology_proto.mutable_gpu_target_config()
+          ->mutable_gpu_device_info()
+          ->mutable_scalar_unit_description()
+          ->mutable_rate_infos())[type]
+        .set_units_per_core(static_cast<int32_t>(type));
+  }
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<const GpuTopology> gpu_topology,
+                       GpuTopology::FromProto(gpu_topology_proto));
+  StreamExecutorGpuTopologyDescription topology(
+      CudaId(), CudaName(), "cuda 12080", std::move(gpu_topology));
+
+  ASSERT_OK_AND_ASSIGN(PjRtTopologyDescriptionProto first_proto,
+                       topology.ToProto());
+  ASSERT_TRUE(first_proto.platform_specific_topology().Is<GpuTopologyProto>());
+  GpuTopologyProto unpacked_topology;
+  ASSERT_TRUE(
+      first_proto.platform_specific_topology().UnpackTo(&unpacked_topology));
+  ASSERT_EQ(unpacked_topology.gpu_target_config()
+                .gpu_device_info()
+                .scalar_unit_description()
+                .rate_infos()
+                .size(),
+            16);
+  std::string expected_bytes;
+  ASSERT_TRUE(
+      tsl::SerializeToStringDeterministic(unpacked_topology, &expected_bytes));
+  EXPECT_EQ(first_proto.platform_specific_topology().value(), expected_bytes);
+
+  constexpr int kNumSerializationTrials = 32;
+  for (int i = 0; i < kNumSerializationTrials; ++i) {
+    ASSERT_OK_AND_ASSIGN(PjRtTopologyDescriptionProto trial_proto,
+                         topology.ToProto());
+    EXPECT_EQ(trial_proto.platform_specific_topology().type_url(),
+              first_proto.platform_specific_topology().type_url());
+    EXPECT_EQ(trial_proto.platform_specific_topology().value(), expected_bytes);
+  }
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<StreamExecutorGpuTopologyDescription> restored,
+      StreamExecutorGpuTopologyDescription::FromProto(first_proto));
+  EXPECT_EQ(*restored, topology);
 }
 
 }  // namespace

@@ -39,6 +39,7 @@ limitations under the License.
 #include "xla/pjrt/plugin/xla_cpu/cpu_topology.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_topology_description.h"
 #include "xla/pjrt/proto/topology_description.pb.h"
+#include "xla/tsl/lib/strings/proto_serialization.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/threadpool.h"
 #include "xla/xla_data.pb.h"
@@ -140,6 +141,69 @@ TEST(PjRtTopologyDescriptionRegistryTest,
   EXPECT_THAT(PjRtTopologyDescriptionFromProto(unregistered_proto),
               StatusIs(AnyOf(absl::StatusCode::kFailedPrecondition,
                              absl::StatusCode::kNotFound)));
+}
+
+TEST(PjRtTopologyDescriptionRegistryTest,
+     MakePjRtTopologyDescriptionProtoPacksDeterministically) {
+  class SubsliceTestTopologyDescription : public TestTopologyDescription {
+   public:
+    bool is_subslice_topology() const override { return true; }
+  };
+
+  constexpr int kNumAttributes = 16;
+  FrontendAttributes attrs_forward;
+  for (int i = 0; i < kNumAttributes; ++i) {
+    (*attrs_forward.mutable_map())[absl::StrCat("attr_", i)] =
+        absl::StrCat("val_", i);
+  }
+  FrontendAttributes attrs_backward;
+  for (int i = kNumAttributes - 1; i >= 0; --i) {
+    (*attrs_backward.mutable_map())[absl::StrCat("attr_", i)] =
+        absl::StrCat("val_", i);
+  }
+
+  SubsliceTestTopologyDescription subslice_topology;
+  ASSERT_OK_AND_ASSIGN(
+      PjRtTopologyDescriptionProto proto_forward,
+      MakePjRtTopologyDescriptionProto(subslice_topology, attrs_forward));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtTopologyDescriptionProto proto_backward,
+      MakePjRtTopologyDescriptionProto(subslice_topology, attrs_backward));
+
+  EXPECT_EQ(proto_forward.platform_id(), subslice_topology.platform_id());
+  EXPECT_EQ(proto_forward.platform_name(), subslice_topology.platform_name());
+  EXPECT_EQ(proto_forward.platform_version(),
+            subslice_topology.platform_version());
+  EXPECT_TRUE(proto_forward.is_subslice_topology());
+
+  std::string expected_serialized;
+  ASSERT_TRUE(
+      tsl::SerializeToStringDeterministic(attrs_forward, &expected_serialized));
+  EXPECT_EQ(proto_forward.platform_specific_topology().value(),
+            expected_serialized);
+  EXPECT_EQ(proto_forward.platform_specific_topology().value(),
+            proto_backward.platform_specific_topology().value());
+  EXPECT_EQ(proto_forward.platform_specific_topology().type_url(),
+            "type.googleapis.com/xla.FrontendAttributes");
+  EXPECT_EQ(proto_forward.platform_specific_topology().type_url(),
+            proto_backward.platform_specific_topology().type_url());
+
+  ASSERT_TRUE(
+      proto_forward.platform_specific_topology().Is<FrontendAttributes>());
+  FrontendAttributes unpacked;
+  ASSERT_TRUE(proto_forward.platform_specific_topology().UnpackTo(&unpacked));
+  EXPECT_EQ(unpacked.map().size(), kNumAttributes);
+  for (int i = 0; i < kNumAttributes; ++i) {
+    auto it = unpacked.map().find(absl::StrCat("attr_", i));
+    ASSERT_NE(it, unpacked.map().end());
+    EXPECT_EQ(it->second, absl::StrCat("val_", i));
+  }
+
+  TestTopologyDescription full_topology;
+  ASSERT_OK_AND_ASSIGN(
+      PjRtTopologyDescriptionProto full_proto,
+      MakePjRtTopologyDescriptionProto(full_topology, attrs_forward));
+  EXPECT_FALSE(full_proto.is_subslice_topology());
 }
 
 TEST(PjRtTopologyDescriptionRegistryTest, ToProtoAndFromProtoSymmetry) {

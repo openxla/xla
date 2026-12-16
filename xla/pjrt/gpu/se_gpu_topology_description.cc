@@ -391,15 +391,7 @@ StreamExecutorGpuTopologyDescription::GetDefaultDeviceAssignment(
 
 absl::StatusOr<xla::PjRtTopologyDescriptionProto>
 StreamExecutorGpuTopologyDescription::ToProto() const {
-  PjRtTopologyDescriptionProto proto;
-  proto.set_platform_id(platform_id());
-  proto.set_platform_name(platform_name());
-  proto.set_platform_version(platform_version());
-  proto.set_is_subslice_topology(is_subslice_topology());
-
-  GpuTopologyProto gpu_topology_proto = gpu_topology_->ToProto();
-  proto.mutable_platform_specific_topology()->PackFrom(gpu_topology_proto);
-  return proto;
+  return MakePjRtTopologyDescriptionProto(*this, gpu_topology_->ToProto());
 }
 
 absl::StatusOr<std::unique_ptr<StreamExecutorGpuTopologyDescription>>
