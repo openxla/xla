@@ -274,34 +274,57 @@ __device__ __forceinline__ void TwoShotAllReduceKernelImpl(
   __syncthreads();  // Block must wait here until remote signals are updated.
 
   // Step2: Accumulate data for the responsible indices in the shared buffers.
-  for (int i = offset; i < offset_end; i += block_stride) {
-    // Each rank is only responsible for accumulating num_elements_per_rank
-    // elements.
-    const int64_t offset_i = args.rank_offset + i;
-    if (offset_i >= args.num_elements) {
-      continue;
-    }
-    std::array<Vec<T>, kMaxNumAllReduceInputPtrs> accs;
-#pragma unroll
-    for (int r = 0; r < kMaxNumAllReduceInputPtrs; ++r) {
-      if (r >= args.num_ranks) {
+  // Keep peer vectors in registers for <= 8 ranks (avoiding a 1 KiB local-memory
+  // stack spill from dynamically indexing `accs[args.rotated_ranks[r]]`), while
+  // preserving rotated remote-load order and deterministic rank-order reduction.
+  constexpr int kMaxRegRanks = 8;
+  if (args.num_ranks <= kMaxRegRanks) {
+    for (int i = offset; i < offset_end; i += block_stride) {
+      // Each rank is only responsible for accumulating num_elements_per_rank
+      // elements.
+      const int64_t offset_i = args.rank_offset + i;
+      if (offset_i >= args.num_elements) {
         continue;
       }
-      accs[args.rotated_ranks[r]] =
-          VecLoad(remote_input_buffers[args.rotated_ranks[r]] + offset_i);
-    }
+      Vec<T> accs[kMaxRegRanks];
+#pragma unroll
+      for (int r = 0; r < kMaxRegRanks; ++r) {
+        if (r < args.num_ranks) {
+          const int64_t peer = args.rotated_ranks[r];
+          const Vec<T> v = VecLoad(remote_input_buffers[peer] + offset_i);
+#pragma unroll
+          for (int k = 0; k < kMaxRegRanks; ++k) {
+            if (peer == k) {
+              accs[k] = v;
+            }
+          }
+        }
+      }
 
-    Vec<T> acc = accs[0];
-    // Since `remote_input_ptrs` are provided in rank order, we get stable
-    // reduction results on all devices.
+      Vec<T> acc = accs[0];
+      // Since `accs` is ordered by rank, we get stable reduction results on
+      // all devices.
 #pragma unroll
-    for (int r = 1; r < kMaxNumAllReduceInputPtrs; ++r) {
-      if (r >= args.num_ranks) {
+      for (int r = 1; r < kMaxRegRanks; ++r) {
+        if (r < args.num_ranks) {
+          VecOp<T, ReductionKindT>(acc, accs[r]);
+        }
+      }
+      VecStore(remote_input_buffers[args.rank] + offset_i, acc);
+    }
+  } else {
+    for (int i = offset; i < offset_end; i += block_stride) {
+      const int64_t offset_i = args.rank_offset + i;
+      if (offset_i >= args.num_elements) {
         continue;
       }
-      VecOp<T, ReductionKindT>(acc, accs[r]);
+      Vec<T> acc = VecLoad(remote_input_buffers[0] + offset_i);
+      for (int r = 1; r < args.num_ranks; ++r) {
+        VecOp<T, ReductionKindT>(acc,
+                                 VecLoad(remote_input_buffers[r] + offset_i));
+      }
+      VecStore(remote_input_buffers[args.rank] + offset_i, acc);
     }
-    VecStore(remote_input_buffers[args.rank] + offset_i, acc);
   }
 
   // Shot2: Wait for all participating devices to finish accumulating data in
