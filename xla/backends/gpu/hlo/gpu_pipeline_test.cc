@@ -32,6 +32,7 @@ limitations under the License.
 #include "xla/core/host_offloading/hlo_host_device_type_call_wrapper.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/pass/hlo_pass_context.h"
 #include "xla/hlo/pass/hlo_pass_options.h"
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
@@ -59,6 +60,7 @@ namespace m = ::xla::match;
 
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
+using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::Not;
@@ -213,6 +215,161 @@ INSTANTIATE_TEST_SUITE_P(All, GpuSpmdPartitioningTest, Values(true, false),
                          [](const TestParamInfo<bool>& info) {
                            return info.param ? "Shardy" : "GSPMD";
                          });
+
+class GpuShardyPipelineTest : public HloHardwareIndependentTestBase {
+ protected:
+  absl::StatusOr<std::unique_ptr<HloModule>> RunSpmdPartitioner(
+      absl::string_view hlo_text, int64_t num_partitions) {
+    HloModuleConfig config =
+        GetModuleConfigForTest(/*replica_count=*/1, num_partitions);
+    config.set_use_spmd_partitioning(true);
+    config.set_use_shardy_partitioner(true);
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
+                          ParseAndReturnVerifiedModule(hlo_text, config));
+
+    const se::DeviceDescription device_description =
+        TestGpuDeviceInfo::RTXA6000DeviceInfo();
+    const GpuTopology gpu_topology("test", /*num_partitions=*/1,
+                                   /*num_hosts_per_partition=*/1,
+                                   /*num_devices_per_host=*/num_partitions);
+    HloPassContext context;
+    ABSL_RETURN_IF_ERROR(context.Set(device_description));
+    ABSL_RETURN_IF_ERROR(context.Set(gpu_topology));
+
+    ABSL_ASSIGN_OR_RETURN(
+        const HloPipelineProto full_proto,
+        GetDefaultCompilationPipeline(module->config(), context));
+    const auto it = absl::c_find_if(full_proto.root().nodes(),
+                                    [](const HloPipelineNodeProto& node) {
+                                      return node.name() == "spmd-partitioner";
+                                    });
+    TF_RET_CHECK(it != full_proto.root().nodes().end() && it->has_sub_nodes());
+
+    HloPipelineProto spmd_proto;
+    *spmd_proto.mutable_root() = it->sub_nodes();
+    ABSL_ASSIGN_OR_RETURN(
+        std::unique_ptr<HloPassPipeline> spmd_pipeline,
+        BuildHloPassPipeline(spmd_proto, "spmd-partitioner", context));
+    ABSL_RETURN_IF_ERROR(spmd_pipeline->Run(module.get()).status());
+    return module;
+  }
+};
+
+TEST_F(GpuShardyPipelineTest,
+       ShardyExplicitScatterBatchingEliminatesCollectives) {
+  constexpr absl::string_view kHloModule = R"hlo(
+    HloModule scatter_arange,
+      frontend_attributes={xla.sdy.meshes={mesh = #sdy.mesh<["batch"=4]>}}
+
+    add {
+      lhs = s32[] parameter(0)
+      rhs = s32[] parameter(1)
+      ROOT out = s32[] add(lhs, rhs)
+    }
+
+    ENTRY main {
+      %x = s32[8,16]{1,0} parameter(0),
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding<@mesh, [{\"batch\"}, {}]>"}
+      %idx = s32[8]{0} parameter(1),
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding<@mesh, [{\"batch\"}]>"}
+      %val = s32[8]{0} parameter(2),
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding<@mesh, [{\"batch\"}]>"}
+      %iota = s32[8]{0} iota(), iota_dimension=0
+      %iota_sharded = s32[8]{0} custom-call(%iota), custom_call_target="Sharding",
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding_per_value<[<@mesh, [{\"batch\"}]>]>"}
+      %c0 = s32[] constant(0)
+      %z = s32[8]{0} broadcast(%c0), dimensions={}
+      %z_sharded = s32[8]{0} custom-call(%z), custom_call_target="Sharding",
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding_per_value<[<@mesh, [{\"batch\"}]>]>"}
+      %lt = pred[8]{0} compare(%iota_sharded, %z_sharded), direction=LT
+      %c8 = s32[] constant(8)
+      %dim = s32[8]{0} broadcast(%c8), dimensions={}
+      %dim_sharded = s32[8]{0} custom-call(%dim), custom_call_target="Sharding",
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding_per_value<[<@mesh, [{\"batch\"}]>]>"}
+      %shifted = s32[8]{0} add(%iota_sharded, %dim_sharded)
+      %shifted_sharded = s32[8]{0} custom-call(%shifted), custom_call_target="Sharding",
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding_per_value<[<@mesh, [{\"batch\"}]>]>"}
+      %norm_iota = s32[8]{0} select(%lt, %shifted_sharded, %iota_sharded)
+      %norm_iota_sharded = s32[8]{0} custom-call(%norm_iota), custom_call_target="Sharding",
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding_per_value<[<@mesh, [{\"batch\"}]>]>"}
+      %iota_bcast = s32[8,1]{1,0} broadcast(%norm_iota_sharded), dimensions={0}
+      %idx_bcast = s32[8,1]{1,0} broadcast(%idx), dimensions={0}
+      %indices = s32[8,2]{1,0} concatenate(%iota_bcast, %idx_bcast), dimensions={1}
+      %indices_sharded = s32[8,2]{1,0} custom-call(%indices), custom_call_target="Sharding",
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding_per_value<[<@mesh, [{\"batch\"}, {}]>]>"}
+      ROOT %scatter = s32[8,16]{1,0} scatter(%x, %indices_sharded, %val),
+        update_window_dims={}, inserted_window_dims={0,1},
+        scatter_dims_to_operand_dims={0,1}, index_vector_dim=1, to_apply=add,
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding_per_value<[<@mesh, [{\"batch\"}, {}]>]>"}
+    })hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       RunSpmdPartitioner(kHloModule, /*num_partitions=*/4));
+  const HloInstruction* scatter =
+      FindInstruction(module.get(), HloOpcode::kScatter);
+  ASSERT_NE(scatter, nullptr) << module->ToString();
+  EXPECT_THAT(scatter->shape().dimensions(), ElementsAre(2, 16));
+  EXPECT_EQ(FindInstruction(module.get(), HloOpcode::kAllGather), nullptr)
+      << module->ToString();
+  EXPECT_EQ(FindInstruction(module.get(), HloOpcode::kAllReduce), nullptr)
+      << module->ToString();
+  EXPECT_EQ(FindInstruction(module.get(), HloOpcode::kReduceScatter), nullptr)
+      << module->ToString();
+}
+
+TEST_F(GpuShardyPipelineTest,
+       ShardyExplicitGatherBatchingEliminatesCollectives) {
+  constexpr absl::string_view kHloModule = R"hlo(
+    HloModule gather_arange,
+      frontend_attributes={xla.sdy.meshes={mesh = #sdy.mesh<["batch"=4]>}}
+
+    ENTRY main {
+      %x = s32[8,16]{1,0} parameter(0),
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding<@mesh, [{\"batch\"}, {}]>"}
+      %idx = s32[8]{0} parameter(1),
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding<@mesh, [{\"batch\"}]>"}
+      %iota = s32[8]{0} iota(), iota_dimension=0
+      %iota_sharded = s32[8]{0} custom-call(%iota), custom_call_target="Sharding",
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding_per_value<[<@mesh, [{\"batch\"}]>]>"}
+      %c0 = s32[] constant(0)
+      %z = s32[8]{0} broadcast(%c0), dimensions={}
+      %z_sharded = s32[8]{0} custom-call(%z), custom_call_target="Sharding",
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding_per_value<[<@mesh, [{\"batch\"}]>]>"}
+      %lt = pred[8]{0} compare(%iota_sharded, %z_sharded), direction=LT
+      %c8 = s32[] constant(8)
+      %dim = s32[8]{0} broadcast(%c8), dimensions={}
+      %dim_sharded = s32[8]{0} custom-call(%dim), custom_call_target="Sharding",
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding_per_value<[<@mesh, [{\"batch\"}]>]>"}
+      %shifted = s32[8]{0} add(%iota_sharded, %dim_sharded)
+      %shifted_sharded = s32[8]{0} custom-call(%shifted), custom_call_target="Sharding",
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding_per_value<[<@mesh, [{\"batch\"}]>]>"}
+      %norm_iota = s32[8]{0} select(%lt, %shifted_sharded, %iota_sharded)
+      %norm_iota_sharded = s32[8]{0} custom-call(%norm_iota), custom_call_target="Sharding",
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding_per_value<[<@mesh, [{\"batch\"}]>]>"}
+      %iota_bcast = s32[8,1]{1,0} broadcast(%norm_iota_sharded), dimensions={0}
+      %idx_bcast = s32[8,1]{1,0} broadcast(%idx), dimensions={0}
+      %indices = s32[8,2]{1,0} concatenate(%iota_bcast, %idx_bcast), dimensions={1}
+      %indices_sharded = s32[8,2]{1,0} custom-call(%indices), custom_call_target="Sharding",
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding_per_value<[<@mesh, [{\"batch\"}, {}]>]>"}
+      ROOT %gather = s32[8]{0} gather(%x, %indices_sharded),
+        offset_dims={}, collapsed_slice_dims={0,1},
+        start_index_map={0,1}, index_vector_dim=1, slice_sizes={1,1},
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding_per_value<[<@mesh, [{\"batch\"}]>]>"}
+    })hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       RunSpmdPartitioner(kHloModule, /*num_partitions=*/4));
+  const HloInstruction* gather =
+      FindInstruction(module.get(), HloOpcode::kGather);
+  ASSERT_NE(gather, nullptr) << module->ToString();
+  EXPECT_THAT(gather->shape().dimensions(), ElementsAre(2));
+  EXPECT_EQ(FindInstruction(module.get(), HloOpcode::kAllGather), nullptr)
+      << module->ToString();
+  EXPECT_EQ(FindInstruction(module.get(), HloOpcode::kAllReduce), nullptr)
+      << module->ToString();
+  EXPECT_EQ(FindInstruction(module.get(), HloOpcode::kReduceScatter), nullptr)
+      << module->ToString();
+}
 
 TEST(GpuPipelineTest, MissingDeviceDescriptionInContextFails) {
   const GpuTopology gpu_topology("test", /*num_partitions=*/1,

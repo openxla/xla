@@ -676,8 +676,13 @@ class ShardyXLAFactory : public HloPassFactory {
 
   absl::StatusOr<std::unique_ptr<HloPassInterface>> Create(
       const HloPassContext&, const HloPassOptions& options) const override {
+    mlir::sdy::PropagationOptions propagation_options;
+    propagation_options.enableExplicitGatherScatterBatching =
+        options.Get<bool>("enable_explicit_gather_scatter_batching")
+            .value_or(false);
     return std::make_unique<ShardyXLA>(
-        options.Get<bool>("run_sharding_propagation").value_or(true));
+        options.Get<bool>("run_sharding_propagation").value_or(true),
+        std::move(propagation_options));
   }
 };
 
