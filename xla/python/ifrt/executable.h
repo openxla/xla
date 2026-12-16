@@ -79,6 +79,14 @@ class Executable : public RTTIExtends<Executable, RTTIRoot> {
   // serialized executable is implementation-specific.
   virtual absl::StatusOr<std::string> Serialize() const = 0;
 
+  // Returns an opaque non-empty binary persistent-cache handle (not required
+  // to be UTF-8; runtime-managed format/lifetime) for
+  // `Compiler::LoadCachedExecutable()`, `std::nullopt` if unavailable, or a
+  // non-OK status on query failure; local runtimes should not perform I/O.
+  virtual absl::StatusOr<std::optional<std::string>> GetCacheKey() const {
+    return std::nullopt;
+  }
+
   // The following APIs are taken from `xla::PjRtExecutable` for fast
   // prototyping.
   // TODO(hyeontaek): Factor some of them out as `XlaCompatibleExecutable`.
@@ -195,6 +203,11 @@ class LoadedExecutable : public RTTIExtends<LoadedExecutable, RTTIRoot> {
   // Serializes this executable into a string. The compatibility of the
   // serialized executable is implementation-specific.
   virtual absl::StatusOr<std::string> Serialize() const = 0;
+
+  // Same as `Executable::GetCacheKey()`.
+  virtual absl::StatusOr<std::optional<std::string>> GetCacheKey() const {
+    return std::nullopt;
+  }
 
   // Returns the program text in a format that can be used for easy debugging.
   // The return value is meant to be consumed only by humans (not automated
