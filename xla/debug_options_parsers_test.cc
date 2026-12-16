@@ -445,15 +445,16 @@ TEST(ParseRepeatedEnumModifiersTest, Invalid) {
 TEST(ParseRepeatedEnumFlagsTest, CommandBufferCmdType) {
   DebugOptions debug_options = DefaultDebugOptionsIgnoringFlags();
 
-  // Check that the default setting has 8 types.
+  // Check that the default setting has 9 types.
   const auto& enabled_types = debug_options.xla_gpu_enable_command_buffer();
-  ASSERT_EQ(enabled_types.size(), 8);
+  ASSERT_EQ(enabled_types.size(), 9);
   ASSERT_THAT(
       enabled_types,
       ElementsAre(DebugOptions::COLLECTIVES_KERNEL, DebugOptions::CONDITIONAL,
                   DebugOptions::CUBLAS, DebugOptions::CUBLASLT,
                   DebugOptions::CUDNN, DebugOptions::CUSTOM_CALL,
-                  DebugOptions::DYNAMIC_SLICE_FUSION, DebugOptions::FUSION));
+                  DebugOptions::DYNAMIC_SLICE_FUSION, DebugOptions::FUSION,
+                  DebugOptions::WHILE));
 
   // Initialize the flag objects.
   std::vector<tsl::Flag> flag_objects;
@@ -462,25 +463,16 @@ TEST(ParseRepeatedEnumFlagsTest, CommandBufferCmdType) {
   // Removing options from the existing setting.
   SetXlaFlagsEnvVar("--xla_gpu_enable_command_buffer=-fusion,-cublas");
   ParseFlagsFromEnvAndDieIfUnknown("XLA_FLAGS", flag_objects);
-  EXPECT_EQ(enabled_types.size(), 6);
-  EXPECT_THAT(enabled_types,
-              ElementsAre(DebugOptions::COLLECTIVES_KERNEL,
-                          DebugOptions::CONDITIONAL, DebugOptions::CUBLASLT,
-                          DebugOptions::CUDNN, DebugOptions::CUSTOM_CALL,
-                          DebugOptions::DYNAMIC_SLICE_FUSION));
+  EXPECT_EQ(enabled_types.size(), 7);
+  EXPECT_THAT(
+      enabled_types,
+      ElementsAre(DebugOptions::COLLECTIVES_KERNEL, DebugOptions::CONDITIONAL,
+                  DebugOptions::CUBLASLT, DebugOptions::CUDNN,
+                  DebugOptions::CUSTOM_CALL, DebugOptions::DYNAMIC_SLICE_FUSION,
+                  DebugOptions::WHILE));
 
   // Removing an option that isn't there and adding a duplicate.
   SetXlaFlagsEnvVar("--xla_gpu_enable_command_buffer=+cublaslt,-fusion");
-  ParseFlagsFromEnvAndDieIfUnknown("XLA_FLAGS", flag_objects);
-  EXPECT_EQ(enabled_types.size(), 6);
-  EXPECT_THAT(enabled_types,
-              ElementsAre(DebugOptions::COLLECTIVES_KERNEL,
-                          DebugOptions::CONDITIONAL, DebugOptions::CUBLASLT,
-                          DebugOptions::CUDNN, DebugOptions::CUSTOM_CALL,
-                          DebugOptions::DYNAMIC_SLICE_FUSION));
-
-  // Adding an option.
-  SetXlaFlagsEnvVar("--xla_gpu_enable_command_buffer=+cublas");
   ParseFlagsFromEnvAndDieIfUnknown("XLA_FLAGS", flag_objects);
   EXPECT_EQ(enabled_types.size(), 7);
   EXPECT_THAT(
@@ -488,7 +480,18 @@ TEST(ParseRepeatedEnumFlagsTest, CommandBufferCmdType) {
       ElementsAre(DebugOptions::COLLECTIVES_KERNEL, DebugOptions::CONDITIONAL,
                   DebugOptions::CUBLASLT, DebugOptions::CUDNN,
                   DebugOptions::CUSTOM_CALL, DebugOptions::DYNAMIC_SLICE_FUSION,
-                  DebugOptions::CUBLAS));
+                  DebugOptions::WHILE));
+
+  // Adding an option.
+  SetXlaFlagsEnvVar("--xla_gpu_enable_command_buffer=+cublas");
+  ParseFlagsFromEnvAndDieIfUnknown("XLA_FLAGS", flag_objects);
+  EXPECT_EQ(enabled_types.size(), 8);
+  EXPECT_THAT(
+      enabled_types,
+      ElementsAre(DebugOptions::COLLECTIVES_KERNEL, DebugOptions::CONDITIONAL,
+                  DebugOptions::CUBLASLT, DebugOptions::CUDNN,
+                  DebugOptions::CUSTOM_CALL, DebugOptions::DYNAMIC_SLICE_FUSION,
+                  DebugOptions::WHILE, DebugOptions::CUBLAS));
 
   // Overwriting the default setting.
   SetXlaFlagsEnvVar("--xla_gpu_enable_command_buffer=custom_call,fusion");

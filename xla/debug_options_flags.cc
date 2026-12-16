@@ -302,6 +302,7 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   opts.add_xla_gpu_enable_command_buffer(DebugOptions::CUSTOM_CALL);
   opts.add_xla_gpu_enable_command_buffer(DebugOptions::DYNAMIC_SLICE_FUSION);
   opts.add_xla_gpu_enable_command_buffer(DebugOptions::FUSION);
+  opts.add_xla_gpu_enable_command_buffer(DebugOptions::WHILE);
   opts.add_xla_gpu_enable_collectives_command_buffer_filter(
       DebugOptions::ALLCOLLECTIVES);
   opts.add_xla_gpu_unsupported_use_cross_host_one_shot_kernel(
