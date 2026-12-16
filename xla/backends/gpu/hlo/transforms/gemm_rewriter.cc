@@ -1065,10 +1065,14 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
 
   absl::Status HandleMultiply(HloInstruction* instr) override {
     HloInstruction *alpha, *existing_gemm;
+    HloInstruction* optional_alpha_bitcast = nullptr;
     if (Match(instr,
               m::MultiplyAnyOrder(
-                  CublasLtMatmulMaybeF8(&existing_gemm).WithOneUser(),
-                  m::Broadcast(m::ConstantScalar(&alpha)).WithOneUser()))) {
+                  OptionalBitcast(
+                      &optional_alpha_bitcast,
+                      CublasLtMatmulMaybeF8(&existing_gemm).WithOneUser())
+                      .WithOneUser(),
+                  m::Broadcast(m::ConstantScalar(&alpha))))) {
       ABSL_ASSIGN_OR_RETURN(auto gpu_config,
                             existing_gemm->backend_config<GpuBackendConfig>());
       GemmBackendConfig& config = *gpu_config.mutable_gemm_backend_config();
@@ -1078,16 +1082,28 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
         return absl::OkStatus();
       }
 
+      HloInstruction* gemm_out = optional_alpha_bitcast != nullptr
+                                     ? optional_alpha_bitcast
+                                     : existing_gemm;
       if (config.beta() == 0.0 &&
           config.epilogue() == GemmBackendConfig::DEFAULT &&
-          existing_gemm->user_count() == 1) {
-        complex128 prev_alpha = {config.alpha_real(), config.alpha_imag()};
-        complex128 new_alpha =
-            *alpha->literal().GetAsComplex128({}) * prev_alpha;
-        config.set_alpha_real(new_alpha.real());
-        config.set_alpha_imag(new_alpha.imag());
-        ABSL_RETURN_IF_ERROR(existing_gemm->set_backend_config(gpu_config));
-        return ReplaceInstruction(instr, existing_gemm);
+          existing_gemm->user_count() == 1 && !existing_gemm->IsRoot() &&
+          (optional_alpha_bitcast == nullptr ||
+           (ShapeUtil::SameElementType(optional_alpha_bitcast->shape(),
+                                       existing_gemm->shape()) &&
+            !optional_alpha_bitcast->IsRoot() &&
+            !optional_alpha_bitcast->HasControlDependencies())) &&
+          ShapeUtil::Equal(gemm_out->shape(), instr->shape())) {
+        if (std::optional<complex128> alpha_val =
+                alpha->literal().GetAsComplex128({});
+            alpha_val.has_value()) {
+          complex128 prev_alpha = {config.alpha_real(), config.alpha_imag()};
+          complex128 new_alpha = *alpha_val * prev_alpha;
+          config.set_alpha_real(new_alpha.real());
+          config.set_alpha_imag(new_alpha.imag());
+          ABSL_RETURN_IF_ERROR(existing_gemm->set_backend_config(gpu_config));
+          return ReplaceInstruction(instr, gemm_out);
+        }
       }
     }
 
