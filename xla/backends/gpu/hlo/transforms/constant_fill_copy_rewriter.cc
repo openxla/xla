@@ -94,11 +94,10 @@ Decision CanReplaceCopyWithFill(const HloInstruction& copy) {
   if (ShapeUtil::ByteSizeOfElements(copy.shape()) < kMinFillBytes) {
     return Decision::Forbid("Fill is too small to split");
   }
-  // When every use of the fill reaches the copy's consumer, all of those
-  // buffers are live there anyway. A separate fill would only add a launch and
-  // free the scheduler to pull it away from the consumer, so leave the copy for
-  // CopyFusion to fold into the fill.
-  if (copy.user_count() == 1 &&
+  // Leave copies feeding the same consumer for CopyFusion. A separate
+  // control successor can still force a copy early even in this case, and
+  // CopyFusion cannot fold copies with control dependencies.
+  if (copy.control_successors().empty() && copy.user_count() == 1 &&
       absl::c_all_of(fill->users(), [&](const HloInstruction* user) {
         return Consumer(user) == copy.users()[0];
       })) {
