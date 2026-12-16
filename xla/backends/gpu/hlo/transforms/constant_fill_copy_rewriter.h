@@ -26,8 +26,10 @@ namespace xla::gpu {
 
 // Replaces entry-computation copies of large scalar-constant or iota fill
 // fusions with independent fills, looking through the same single-user bitcasts
-// as CopyFusion. Copies whose consumer already receives every other use of the
-// fill are left for CopyFusion to fold into it. Run after CopyInsertion and
+// as CopyFusion. If a separate control successor forces a copy to run early,
+// keep the copy for ordering and redirect its data users to a fresh fill.
+// Copies whose consumer already receives every other use of the fill are
+// left for CopyFusion to fold into it. Run after CopyInsertion and
 // before CopyFusion so separate writable buffers can be initialized
 // independently by the scheduler.
 class ConstantFillCopyRewriter : public HloModulePass {

@@ -59,9 +59,16 @@ bool IsConstantOrIotaFillBody(const HloComputation& computation) {
 Decision CanReplaceCopyWithFill(const HloInstruction& copy) {
   const HloInstruction* source = copy.operand(0);
   if (!copy.shape().IsArray() || copy.shape() != source->shape() ||
-      copy.HasControlDependencies() || copy.has_sharding() || copy.IsDead()) {
-    return Decision::Forbid(
-        "Copy changes layout, has ordering or sharding, or is dead");
+      copy.has_sharding() || copy.IsDead()) {
+    return Decision::Forbid("Copy changes layout, has sharding, or is dead");
+  }
+  // Keeping a copy just for ordering costs an extra launch. Only do this if
+  // a control successor can require the copy before its data consumers.
+  if (copy.HasControlDependencies() &&
+      absl::c_all_of(
+          copy.control_successors(),
+          [&](const HloInstruction* succ) { return succ->IsUserOf(&copy); })) {
+    return Decision::Forbid("No separate control successor");
   }
   const HloInstruction* fill = source;
   if (source->opcode() == HloOpcode::kBitcast) {
@@ -128,21 +135,28 @@ absl::StatusOr<bool> ConstantFillCopyRewriter::RunImpl(
     HloInstruction* fill = source->opcode() == HloOpcode::kBitcast
                                ? source->mutable_operand(0)
                                : source;
+    const bool keep_copy = !copy->control_successors().empty();
     HloInstruction* replacement = source;
-    if (fill->user_count() > 1) {
-      // Other uses keep the original fill alive, so the copy gets a fill of its
-      // own: still a separate writable value, but one that no longer pins the
-      // original's buffer until this consumer runs.
+    if (keep_copy || fill->user_count() > 1) {
+      // The retained copy or another user still needs the original fill.
       replacement = entry->AddInstruction(fill->Clone("rematerialized"));
+      if (keep_copy) {
+        // The copy may have to read the fill before an in-place update.
+        // Keep that ordering and order the new fill after the copy so its
+        // consumers still follow all of the copy's control predecessors.
+        ABSL_RETURN_IF_ERROR(copy->AddControlDependencyTo(replacement));
+      }
       if (source != fill) {
         replacement = entry->AddInstruction(
             HloInstruction::CreateBitcast(copy->shape(), replacement));
       }
     }
-    // Otherwise the copy is the fill's only use and the fill stands in for it
-    // directly. Either way the original fill keeps a user, so its fusion body
-    // is never orphaned.
-    ABSL_RETURN_IF_ERROR(entry->ReplaceInstruction(copy, replacement));
+    if (keep_copy) {
+      // Control successors do not keep the copy's destination buffer live.
+      ABSL_RETURN_IF_ERROR(copy->ReplaceAllUsesWith(replacement));
+    } else {
+      ABSL_RETURN_IF_ERROR(entry->ReplaceInstruction(copy, replacement));
+    }
     changed = true;
   }
   return changed;
