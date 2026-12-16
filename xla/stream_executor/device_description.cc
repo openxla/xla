@@ -15,8 +15,12 @@ limitations under the License.
 
 #include "xla/stream_executor/device_description.h"
 
+#include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "absl/algorithm/container.h"
 #include "absl/log/check.h"
@@ -92,7 +96,19 @@ absl::StatusOr<DeviceDescription> DeviceDescription::FromProto(
       proto.registers_per_block_limit();
   device_description.device_memory_size_ = proto.device_memory_size();
   device_description.device_address_bits_ = proto.device_address_bits();
-  device_description.l2_cache_size_ = proto.l2_cache_size();
+  std::vector<DataCacheInfo> data_caches;
+  data_caches.reserve(proto.data_caches_size());
+  for (const DataCacheInfoProto& cache : proto.data_caches()) {
+    data_caches.push_back(DataCacheInfo::FromProto(cache));
+  }
+  ABSL_RETURN_IF_ERROR(
+      device_description.set_data_caches(std::move(data_caches)));
+  // Protos predating data_caches.
+  if (device_description.data_caches_.empty() && proto.l2_cache_size() > 0) {
+    device_description.data_caches_.push_back(
+        DataCacheInfo{/*level=*/2, proto.l2_cache_size(),
+                      /*num_instances=*/std::nullopt});
+  }
   device_description.memory_bandwidth_ = proto.memory_bandwidth();
   device_description.pcie_bandwidth_ = proto.pcie_bandwidth();
   device_description.mem_clock_ghz_ = proto.mem_clock_ghz();
@@ -216,7 +232,13 @@ GpuDeviceInfoProto DeviceDescription::ToProto() const {
   proto.set_memory_bandwidth(memory_bandwidth_);
   proto.set_pcie_bandwidth(pcie_bandwidth_);
   proto.set_mem_clock_ghz(mem_clock_ghz_);
-  proto.set_l2_cache_size(l2_cache_size_);
+  // For readers predating data_caches.
+  if (const DataCacheInfo* l2 = data_cache(2); l2 != nullptr) {
+    proto.set_l2_cache_size(l2->size_bytes);
+  }
+  for (const DataCacheInfo& cache : data_caches_) {
+    *proto.add_data_caches() = cache.ToProto();
+  }
   proto.set_clock_rate_ghz(clock_rate_ghz_);
   proto.set_device_memory_size(device_memory_size_);
   proto.set_device_address_bits(device_address_bits_);
@@ -335,7 +357,7 @@ bool DeviceDescription::EqualsTo(
          registers_per_core_limit_ == other.registers_per_core_limit_ &&
          registers_per_block_limit_ == other.registers_per_block_limit_ &&
          device_address_bits_ == other.device_address_bits_ &&
-         l2_cache_size_ == other.l2_cache_size_ &&
+         data_caches_ == other.data_caches_ &&
          memory_bandwidth_ == other.memory_bandwidth_ &&
          pcie_bandwidth_ == other.pcie_bandwidth_ &&
          mem_clock_ghz_ == other.mem_clock_ghz_ &&
@@ -355,6 +377,92 @@ bool DeviceDescription::EqualsTo(
              other.confidential_computing_enabled_ &&
          interconnect_info_.active_links ==
              other.interconnect_info_.active_links;
+}
+
+absl::Status DeviceDescription::set_data_caches(
+    std::vector<DataCacheInfo> value) {
+  for (size_t i = 0; i < value.size(); ++i) {
+    if (value[i].level < 1) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "data_caches levels start from 1, got level ", value[i].level));
+    }
+    if (i > 0 && value[i].level <= value[i - 1].level) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "data_caches must have one cache per level, in increasing level "
+          "order, got level ",
+          value[i].level, " after level ", value[i - 1].level));
+    }
+    if (value[i].size_bytes < 0) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("data_caches size_bytes must not be negative, got ",
+                       value[i].size_bytes, " at level ", value[i].level));
+    }
+    if (value[i].num_instances.has_value() && *value[i].num_instances < 0) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("data_caches num_instances must not be negative, got ",
+                       *value[i].num_instances, " at level ", value[i].level));
+    }
+  }
+  data_caches_ = std::move(value);
+  return absl::OkStatus();
+}
+
+const DataCacheInfo* DeviceDescription::data_cache(int level) const {
+  for (const DataCacheInfo& cache : data_caches_) {
+    if (cache.level == level) {
+      return &cache;
+    }
+  }
+  return nullptr;
+}
+
+namespace {
+
+int64_t DefaultL1CacheSizePerCore(const GpuComputeCapability& cc) {
+  if (auto* capability = cc.rocm_compute_capability()) {
+    // MI100 and MI200 has 16KB L1 cache per CU.
+    if (capability->gfx9_mi100() || capability->gfx9_mi200()) {
+      return 16 * 1024;
+    }
+    // MI300 has 32KB L1 cache per CU.
+    if (capability->gfx9_mi300_series()) {
+      return 32 * 1024;
+    }
+  }
+  // Default return for other GPUs (e.g., RTX A6000).
+  return 2 * 1024;
+}
+
+}  // namespace
+
+int64_t DeviceDescription::l1_cache_size_per_SM() const {
+  const DataCacheInfo* l1 = data_cache(1);
+  return l1 != nullptr ? l1->size_bytes
+                       : DefaultL1CacheSizePerCore(gpu_compute_capability_);
+}
+
+int64_t DeviceDescription::l2_cache_size() const {
+  const DataCacheInfo* l2 = data_cache(2);
+  return l2 != nullptr ? l2->size_bytes : kUninitialized<int64_t>;
+}
+
+void DeviceDescription::set_l2_cache_size(int64_t value) {
+  auto it = absl::c_find_if(data_caches_, [](const DataCacheInfo& cache) {
+    return cache.level >= 2;
+  });
+  const bool has_l2 = it != data_caches_.end() && it->level == 2;
+  if (value < 0) {
+    if (has_l2) {
+      data_caches_.erase(it);
+    }
+    return;
+  }
+  if (has_l2) {
+    it->size_bytes = value;
+    return;
+  }
+  data_caches_.insert(
+      it, DataCacheInfo{/*level=*/2, value, /*num_instances=*/std::nullopt});
 }
 
 const GpuComputeCapability& DeviceDescription::gpu_compute_capability() const {
