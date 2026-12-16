@@ -67,11 +67,13 @@ struct GpuTargetConfig {
   bool operator==(const GpuTargetConfig& other) const = default;
 
   // Compares this config with a compilation target, ignoring memory bus width
-  // only when the target omits it. Unlike operator==, this is directional and
-  // supports target configs serialized before memory bus width was recorded,
-  // without changing either config.
+  // only when the target omits it, and normalizing data_caches when the target
+  // only contains a legacy L2 entry without instance count. Unlike
+  // operator==, this is directional and supports target configs serialized
+  // before memory bus width or data_caches were recorded, without changing
+  // either config.
   // TODO(yeliu): Replace this method with operator== once all supported
-  // compilation targets contain memory_bus_width.
+  // compilation targets contain memory_bus_width and data_caches.
   bool MatchesTargetConfig(const GpuTargetConfig& target) const;
 
   std::string ToString() { return ToProto().DebugString(); }

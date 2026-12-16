@@ -21,6 +21,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/log/check.h"
 #include "absl/types/span.h"
 #include "xla/core/autotuner/autotuner_cache_interface.h"
 #include "xla/core/autotuner/backends.pb.h"
@@ -28,7 +29,6 @@ limitations under the License.
 #include "xla/core/autotuner/fake_codegen_backend.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
-#include "xla/stream_executor/device_description.pb.h"
 #include "xla/tsl/platform/test.h"
 
 namespace xla {
@@ -43,7 +43,8 @@ AutotuneCacheContext CreateCacheContext(
   device_description.set_core_count(device_core_count);
   device_description.set_clock_rate_ghz(1.41);
   device_description.set_memory_bandwidth(1555000000000);
-  device_description.set_l2_cache_size(41943040);
+  CHECK_OK(device_description.set_data_caches(
+      {{/*level=*/2, /*size_bytes=*/41943040, /*num_instances=*/1}}));
 
   stream_executor::CudaComputeCapability cuda_cc(8, 0);
   stream_executor::GpuComputeCapability gpu_cc(cuda_cc);

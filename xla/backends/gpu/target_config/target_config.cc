@@ -29,6 +29,7 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/types/span.h"
 #include "google/protobuf/text_format.h"
 #include "xla/backends/gpu/target_config/embed_gpu_specs.h"
 #include "xla/status_macros.h"
@@ -181,11 +182,33 @@ GpuTargetConfig::GpuTargetConfig(se::StreamExecutor* s)
       device_description_str(s->GetDeviceDescription().name()) {}
 
 bool GpuTargetConfig::MatchesTargetConfig(const GpuTargetConfig& target) const {
-  if (target.device_description.memory_bus_width().has_value()) {
+  const bool normalize_memory_bus_width =
+      !target.device_description.memory_bus_width().has_value();
+  const absl::Span<const se::DataCacheInfo> target_caches =
+      target.device_description.data_caches();
+  const bool normalize_legacy_l2_cache =
+      target_caches.size() == 1 && target_caches[0].level == 2 &&
+      !target_caches[0].num_instances.has_value();
+
+  if (!normalize_memory_bus_width && !normalize_legacy_l2_cache) {
     return *this == target;
   }
+
   GpuTargetConfig legacy_local = *this;
-  legacy_local.device_description.set_memory_bus_width(std::nullopt);
+  if (normalize_memory_bus_width) {
+    legacy_local.device_description.set_memory_bus_width(std::nullopt);
+  }
+  if (normalize_legacy_l2_cache) {
+    if (const se::DataCacheInfo* local_l2 = device_description.data_cache(2)) {
+      if (!legacy_local.device_description
+               .set_data_caches(
+                   {se::DataCacheInfo{/*level=*/2, local_l2->size_bytes,
+                                      /*num_instances=*/std::nullopt}})
+               .ok()) {
+        return false;
+      }
+    }
+  }
   return legacy_local == target;
 }
 
