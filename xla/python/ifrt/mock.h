@@ -313,6 +313,11 @@ class MockCompiler : public RTTIExtends<MockCompiler, Compiler> {
       (const absl::Cord& serialized,
        absl_nullable std::unique_ptr<DeserializeExecutableOptions> options),
       (final));
+  MOCK_METHOD(
+      tsl::Future<LoadedExecutableRef>, LoadCachedExecutable,
+      (absl::string_view cache_key,
+       absl_nullable std::unique_ptr<DeserializeExecutableOptions> options),
+      (final));
 
   static char ID;  // NOLINT
 };
@@ -385,6 +390,8 @@ class MockExecutable : public RTTIExtends<MockExecutable, Executable> {
   MOCK_METHOD(absl::StatusOr<std::optional<std::string>>, Fingerprint, (),
               (const, final));
   MOCK_METHOD(absl::StatusOr<std::string>, Serialize, (), (const, final));
+  MOCK_METHOD(absl::StatusOr<std::optional<std::string>>, GetCacheKey, (),
+              (const, final));
   MOCK_METHOD(int, num_devices, (), (const, final));
   MOCK_METHOD(int64_t, SizeOfGeneratedCodeInBytes, (), (const, final));
   MOCK_METHOD(absl::StatusOr<CompiledMemoryStats>, GetCompiledMemoryStats, (),
@@ -420,6 +427,8 @@ class MockLoadedExecutable
       absl::StatusOr<std::shared_ptr<const xla::ifrt::ExecutableVersion>>,
       executable_version, (), (const, final));
   MOCK_METHOD(absl::StatusOr<std::string>, Serialize, (), (const, final));
+  MOCK_METHOD(absl::StatusOr<std::optional<std::string>>, GetCacheKey, (),
+              (const, final));
   MOCK_METHOD(absl::StatusOr<std::string>, GetHumanReadableProgramText, (),
               (const, final));
   MOCK_METHOD(UserContextRef, user_context, (), (const, final));
