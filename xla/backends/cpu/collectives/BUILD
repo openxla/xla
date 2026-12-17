@@ -260,7 +260,6 @@ xla_cc_test(
         ":gloo_collectives",
         ":gloo_communicator",
         ":gloo_kv_store",
-        ":in_process_communicator",
         "//xla:executable_run_options",
         "//xla:future",
         "//xla:types",

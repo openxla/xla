@@ -19,9 +19,6 @@ limitations under the License.
 #include <unistd.h>
 
 #include <algorithm>
-#include <barrier>
-#include <chrono>
-#include <cstdio>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
@@ -44,7 +41,6 @@ limitations under the License.
 #include "xla/backends/cpu/collectives/gloo_communicator.h"
 #include "xla/backends/cpu/collectives/gloo_kv_store.h"
 #include "xla/backends/cpu/collectives/gloo_reduce_scatter.h"
-#include "xla/backends/cpu/collectives/in_process_communicator.h"
 #include "xla/core/collectives/communicator.h"
 #include "xla/core/collectives/rank_id.h"
 #include "xla/core/collectives/reduction_kind.h"
@@ -133,76 +129,6 @@ absl::StatusOr<std::vector<uint8_t>> AllReduce(
   ABSL_RETURN_IF_ERROR(event.Await());
 
   return output_buffer;
-}
-
-TEST(GlooCollectives, DISABLED_BroadcastLatencyComparison) {
-  constexpr int kWarmup = 20;
-  constexpr int kIterations = 100;
-  for (int ranks : {2, 4, 8}) {
-    for (size_t bytes : {64, 4096, 1048576}) {
-      for (bool gloo : {true, false}) {
-        std::vector<GlobalDeviceId> devices;
-        for (int rank = 0; rank < ranks; ++rank) {
-          devices.emplace_back(rank);
-        }
-        auto store = std::make_shared<InMemoryKeyValueStore>();
-        std::barrier start(ranks);
-        std::vector<double> latency(ranks);
-        {
-          tsl::thread::ThreadPool pool(tsl::Env::Default(), "BroadcastBench",
-                                      ranks);
-          for (int rank = 0; rank < ranks; ++rank) {
-            pool.Schedule([&, rank] {
-              std::unique_ptr<Communicator> comm;
-              if (gloo) {
-                auto result = GetCommunicator(devices, store, rank);
-                if (!result.ok()) {
-                  ADD_FAILURE() << result.status();
-                  start.arrive_and_drop();
-                  return;
-                }
-                comm = std::move(*result);
-              } else {
-                comm = std::make_unique<InProcessCommunicator>(rank, ranks);
-              }
-              CpuCollectives::Executor executor(MakeRendezvousKey(devices),
-                                               kTimeout);
-              const std::vector<uint8_t> input(bytes, 123);
-              std::vector<uint8_t> output(bytes);
-              auto broadcast = [&] {
-                return comm->Broadcast(rank == 0 ? AsDeviceMemory(input)
-                                                  : se::DeviceAddressBase(),
-                                       AsDeviceMemory(output), U8, bytes,
-                                       RankId(0), executor)
-                    .Await();
-              };
-              for (int i = 0; i < kWarmup; ++i) {
-                auto status = broadcast();
-                if (!status.ok()) {
-                  ADD_FAILURE() << status;
-                  start.arrive_and_drop();
-                  return;
-                }
-              }
-              start.arrive_and_wait();
-              auto begin = std::chrono::steady_clock::now();
-              for (int i = 0; i < kIterations; ++i) {
-                ASSERT_OK(broadcast());
-              }
-              latency[rank] = std::chrono::duration<double, std::micro>(
-                                  std::chrono::steady_clock::now() - begin)
-                                  .count() /
-                              kIterations;
-              EXPECT_EQ(output, input);
-            });
-          }
-        }
-        std::printf("%s ranks=%d bytes=%zu us=%.3f\n",
-                    gloo ? "gloo" : "in_process", ranks, bytes,
-                    *std::max_element(latency.begin(), latency.end()));
-      }
-    }
-  }
 }
 
 TEST(GlooCollectives, BroadcastRotatesRootWithThreeRanks) {
