@@ -59,6 +59,8 @@ cc_library(
         "//xla/hlo/transforms:scheduler_memory_fencing",
         "//xla/hlo/transforms/collectives:async_collective_creator",
         "//xla/hlo/transforms/collectives:p2p_schedule_preparation",
+        "//xla/hlo/transforms/hlo_scheduling:async_tracker",
+        "//xla/hlo/transforms/hlo_scheduling:hlo_schedule_graph",
         "//xla/hlo/transforms/hlo_scheduling:latency_hiding_scheduler",
         "//xla/hlo/transforms/hlo_scheduling:profile_guided_latency_estimator",
         "//xla/hlo/transforms/simplifiers:hlo_memory_scheduler",

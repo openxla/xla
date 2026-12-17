@@ -36,6 +36,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
 #include "google/protobuf/text_format.h"
@@ -2946,6 +2947,1379 @@ TEST_F(GpuHloScheduleTest, SchedulingAnnotationsKeepRaggedDotTritonFusion) {
   EXPECT_FALSE(generic->has_frontend_attribute("_scheduling_group_id"));
   EXPECT_TRUE(order.ExecutesBefore(ag_start, ragged));
   EXPECT_TRUE(order.ExecutesBefore(ragged, ag_done));
+}
+
+TEST_F(GpuHloScheduleTest, AllGatherHoistedPastCutVertexAllToAll) {
+  constexpr absl::string_view kHloText = R"(
+  HloModule m, replica_count=1, num_partitions=4
+
+  %a2a_fwd_comp {
+    p = f32[4,64] parameter(0)
+    ROOT a2a = f32[4,64] all-to-all(p),
+      replica_groups={{0,1,2,3}}, dimensions={0}, channel_id=1
+  }
+
+  %a2a_ret_comp {
+    p = f32[4,64] parameter(0)
+    ROOT a2a = f32[4,64] all-to-all(p),
+      replica_groups={{0,1,2,3}}, dimensions={0}, channel_id=2
+  }
+
+  %ag_comp {
+    p = f32[1,64] parameter(0)
+    ROOT ag = f32[4,64] all-gather(p),
+      replica_groups={{0,1,2,3}}, dimensions={0}, channel_id=3,
+      use_global_device_ids=true
+  }
+
+  ENTRY main {
+    act = f32[4,64] parameter(0)
+    w = f32[1,64] parameter(1)
+
+    local_work = f32[4,64] add(act, act)
+    a2a_fwd_start = ((f32[4,64]), f32[4,64]) async-start(local_work),
+      calls=%a2a_fwd_comp
+    a2a_fwd_done = f32[4,64] async-done(a2a_fwd_start)
+
+    global_attn = f32[4,64] multiply(a2a_fwd_done, a2a_fwd_done)
+    a2a_ret_start = ((f32[4,64]), f32[4,64]) async-start(global_attn),
+      calls=%a2a_ret_comp
+    a2a_ret_done = f32[4,64] async-done(a2a_ret_start)
+
+    ag_start = ((f32[1,64]), f32[4,64]) async-start(w), calls=%ag_comp
+    ag_done = f32[4,64] async-done(ag_start)
+
+    ROOT out = f32[4,64] add(a2a_ret_done, ag_done)
+  })";
+
+  // Give `a2a_ret` higher latency than `ag` so generic `kLessStall` would
+  // close `ag_start` before `a2a_ret_start` in bottom-up scheduling.
+  constexpr absl::string_view kFdoProfile = R"pb(
+    costs { name: "local_work" cost_us: 2000.0 }
+    costs { name: "global_attn" cost_us: 2000.0 }
+    costs { name: "a2a_fwd_start" cost_us: 1000.0 }
+    costs { name: "a2a_ret_start" cost_us: 5000.0 }
+    costs { name: "ag_start" cost_us: 100.0 }
+  )pb";
+  TestConfig test_config;
+  test_config.enable_latency_hiding_scheduler = true;
+  test_config.fdo_profile = std::string(kFdoProfile);
+  HloModuleConfig config = GetModuleConfig(test_config);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_enable_lhs_early_scheduling_rules(true);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_parallel_collective_overlap_limit(12);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_parallel_scale_up_collective_overlap_limit(12);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText, config));
+  SequentialHloOrdering order = BuildHloOrdering(module.get());
+
+  HloComputation* entry = module->entry_computation();
+  const HloInstruction* ag_start = entry->GetInstructionWithName("ag_start");
+  const HloInstruction* a2a_fwd_start =
+      entry->GetInstructionWithName("a2a_fwd_start");
+  const HloInstruction* a2a_ret_start =
+      entry->GetInstructionWithName("a2a_ret_start");
+  const HloInstruction* global_attn =
+      entry->GetInstructionWithName("global_attn");
+  const HloInstruction* ag_done = entry->GetInstructionWithName("ag_done");
+
+  EXPECT_TRUE(order.ExecutesBefore(ag_start, a2a_ret_start));
+  EXPECT_TRUE(order.ExecutesBefore(ag_start, global_attn));
+  EXPECT_TRUE(order.ExecutesBefore(ag_start, a2a_fwd_start));
+  EXPECT_TRUE(order.ExecutesBefore(global_attn, ag_done));
+
+  // Default-off check: with the flag unset (false), the early-scheduling
+  // tiebreakers remain disabled and generic `kLessStall` keeps `a2a_ret_start`
+  // ahead of `ag_start` in forward execution order.
+  HloModuleConfig off_config = GetModuleConfig(test_config);
+  EXPECT_FALSE(off_config.debug_options()
+                   .xla_gpu_experimental_enable_lhs_early_scheduling_rules());
+  off_config.mutable_debug_options()
+      .set_xla_gpu_experimental_parallel_collective_overlap_limit(12);
+  off_config.mutable_debug_options()
+      .set_xla_gpu_experimental_parallel_scale_up_collective_overlap_limit(12);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> off_module,
+                       ParseAndReturnVerifiedModule(kHloText, off_config));
+  SequentialHloOrdering off_order = BuildHloOrdering(off_module.get());
+  HloComputation* off_entry = off_module->entry_computation();
+  EXPECT_TRUE(off_order.ExecutesBefore(
+      off_entry->GetInstructionWithName("a2a_ret_start"),
+      off_entry->GetInstructionWithName("ag_start")));
+}
+
+TEST_F(GpuHloScheduleTest, AllGatherHoistedPastP2PStreamAllToAll) {
+  constexpr absl::string_view kHloText = R"(
+  HloModule m, replica_count=1, num_partitions=4
+
+  %a2a_ret_comp {
+    p = f32[4,64] parameter(0)
+    ROOT a2a = f32[4,64] all-to-all(p),
+      replica_groups={{0,1,2,3}}, dimensions={0}, channel_id=1
+  }
+
+  %ag_comp {
+    p = f32[1,64] parameter(0)
+    ROOT ag = f32[4,64] all-gather(p),
+      replica_groups={{0,1,2,3}}, dimensions={0}, channel_id=2,
+      use_global_device_ids=true
+  }
+
+  ENTRY main {
+    act = f32[4,64] parameter(0)
+    w = f32[1,64] parameter(1)
+
+    global_attn = f32[4,64] multiply(act, act)
+    a2a_ret_start = ((f32[4,64]), f32[4,64]) async-start(global_attn),
+      calls=%a2a_ret_comp,
+      frontend_attributes={_xla_gpu_collective_stream="p2p"}
+    a2a_ret_done = f32[4,64] async-done(a2a_ret_start)
+
+    ag_start = ((f32[1,64]), f32[4,64]) async-start(w), calls=%ag_comp
+    ag_done = f32[4,64] async-done(ag_start)
+
+    ROOT out = f32[4,64] add(a2a_ret_done, ag_done)
+  })";
+
+  constexpr absl::string_view kFdoProfile = R"pb(
+    costs { name: "global_attn" cost_us: 2000.0 }
+    costs { name: "a2a_ret_start" cost_us: 5000.0 }
+    costs { name: "ag_start" cost_us: 100.0 }
+  )pb";
+  TestConfig test_config;
+  test_config.enable_latency_hiding_scheduler = true;
+  test_config.fdo_profile = std::string(kFdoProfile);
+  HloModuleConfig config = GetModuleConfig(test_config);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_enable_lhs_early_scheduling_rules(true);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_parallel_collective_overlap_limit(12);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_parallel_scale_up_collective_overlap_limit(12);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText, config));
+  SequentialHloOrdering order = BuildHloOrdering(module.get());
+
+  HloComputation* entry = module->entry_computation();
+  const HloInstruction* ag_start = entry->GetInstructionWithName("ag_start");
+  const HloInstruction* a2a_ret_start =
+      entry->GetInstructionWithName("a2a_ret_start");
+  const HloInstruction* global_attn =
+      entry->GetInstructionWithName("global_attn");
+
+  EXPECT_TRUE(order.ExecutesBefore(ag_start, a2a_ret_start));
+  EXPECT_TRUE(order.ExecutesBefore(ag_start, global_attn));
+}
+
+TEST_F(GpuHloScheduleTest, FifoAllGatherStartOrderAvoidsInversion) {
+  // Fast earlier-needed `ag_early` (`100 us`) vs slow later-needed `ag_late`
+  // (`5000 us`) sharing the single default FIFO collective stream.
+  // In bottom-up scheduling: `out` unlocks `{layer1, ag_late_done}`; `layer1`
+  // holds `ag_early_done` deeper than `ag_late_done`, so `ag_late_done` is
+  // scheduled first (`t=1`, unlocking `ag_late_start` at `ready_time=5001`),
+  // then `layer1` (`cost=100`), then `ag_early_done` (`t=102`, unlocking
+  // `ag_early_start` at `ready_time=202`). With both starts open in the ready
+  // set (`ready_time` 202 vs 5001):
+  // - Single stream (`kFifoCollectiveStartOrder`): closes `ag_late_start` first
+  //   (monotonic forward order: `ag_early_start < ag_late_start`).
+  // - Multi-streaming disabled control (`kLessStall`): closes `ag_early_start`
+  //   first (`ag_late_start < ag_early_start`).
+  constexpr absl::string_view kHloText = R"(
+  HloModule m, replica_count=1, num_partitions=4
+
+  ag_comp_early {
+    p = f32[1,64] parameter(0)
+    ROOT ag = f32[4,64] all-gather(p), dimensions={0},
+      replica_groups={{0,1,2,3}}, channel_id=1, use_global_device_ids=true
+  }
+
+  ag_comp_late {
+    p = f32[1,64] parameter(0)
+    ROOT ag = f32[4,64] all-gather(p), dimensions={0},
+      replica_groups={{0,1,2,3}}, channel_id=2, use_global_device_ids=true
+  }
+
+  ENTRY e {
+    act = f32[4,64] parameter(0)
+    w_early = f32[1,64] parameter(1)
+    w_late = f32[1,64] parameter(2)
+
+    ag_early_start = ((f32[1,64]), f32[4,64]) async-start(w_early),
+      calls=%ag_comp_early
+    ag_early_done = f32[4,64] async-done(ag_early_start)
+    layer1 = f32[4,64] multiply(act, ag_early_done)
+
+    ag_late_start = ((f32[1,64]), f32[4,64]) async-start(w_late),
+      calls=%ag_comp_late
+    ag_late_done = f32[4,64] async-done(ag_late_start),
+      control-predecessors={layer1}
+    ROOT out = f32[4,64] add(layer1, ag_late_done)
+  })";
+
+  constexpr absl::string_view kFdoProfile = R"pb(
+    costs { name: "layer1" cost_us: 100.0 }
+    costs { name: "ag_early_start" cost_us: 100.0 }
+    costs { name: "ag_late_start" cost_us: 5000.0 }
+  )pb";
+  TestConfig test_config;
+  test_config.enable_latency_hiding_scheduler = true;
+  test_config.fdo_profile = std::string(kFdoProfile);
+  HloModuleConfig config = GetModuleConfig(test_config);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_enable_lhs_early_scheduling_rules(true);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_parallel_collective_overlap_limit(12);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_parallel_scale_up_collective_overlap_limit(12);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText, config));
+  SequentialHloOrdering order = BuildHloOrdering(module.get());
+
+  HloComputation* entry = module->entry_computation();
+  const HloInstruction* ag_early_start =
+      entry->GetInstructionWithName("ag_early_start");
+  const HloInstruction* ag_early_done =
+      entry->GetInstructionWithName("ag_early_done");
+  const HloInstruction* ag_late_start =
+      entry->GetInstructionWithName("ag_late_start");
+  const HloInstruction* ag_late_done =
+      entry->GetInstructionWithName("ag_late_done");
+
+  EXPECT_TRUE(order.ExecutesBefore(ag_early_done, ag_late_done));
+  EXPECT_TRUE(order.ExecutesBefore(ag_late_start, ag_early_done));
+  EXPECT_TRUE(order.ExecutesBefore(ag_early_start, ag_late_start));
+
+  // Cross-opcode control: same geometry and FDO costs, replacing `ag_late`
+  // with `ar_late` (`all-reduce`). Because `kFifoCollectiveStartOrder` only
+  // orders same-kind pairs (`a_op.inner == b_op.inner`), `kLessStall` emits
+  // `ar_late_start` (`5000us`) ahead of `ag_early_start` (`100us`).
+  constexpr absl::string_view kCrossOpHloText = R"(
+  HloModule m, replica_count=1, num_partitions=4
+
+  add_f32 {
+    x = f32[] parameter(0)
+    y = f32[] parameter(1)
+    ROOT s = f32[] add(x, y)
+  }
+
+  ag_comp_early {
+    p = f32[1,64] parameter(0)
+    ROOT ag = f32[4,64] all-gather(p), dimensions={0},
+      replica_groups={{0,1,2,3}}, channel_id=1, use_global_device_ids=true
+  }
+
+  ar_comp_late {
+    p = f32[4,64] parameter(0)
+    ROOT ar = f32[4,64] all-reduce(p), replica_groups={{0,1,2,3}},
+      channel_id=2, use_global_device_ids=true, to_apply=add_f32
+  }
+
+  ENTRY e {
+    act = f32[4,64] parameter(0)
+    w_early = f32[1,64] parameter(1)
+    g_late = f32[4,64] parameter(2)
+
+    ag_early_start = ((f32[1,64]), f32[4,64]) async-start(w_early),
+      calls=%ag_comp_early
+    ag_early_done = f32[4,64] async-done(ag_early_start)
+    layer1 = f32[4,64] multiply(act, ag_early_done)
+
+    ar_late_start = ((f32[4,64]), f32[4,64]) async-start(g_late),
+      calls=%ar_comp_late
+    ar_late_done = f32[4,64] async-done(ar_late_start),
+      control-predecessors={layer1}
+    ROOT out = f32[4,64] add(layer1, ar_late_done)
+  })";
+  constexpr absl::string_view kCrossOpFdo = R"pb(
+    costs { name: "layer1" cost_us: 100.0 }
+    costs { name: "ag_early_start" cost_us: 100.0 }
+    costs { name: "ar_late_start" cost_us: 5000.0 }
+  )pb";
+  TestConfig cross_test_cfg;
+  cross_test_cfg.enable_latency_hiding_scheduler = true;
+  cross_test_cfg.fdo_profile = std::string(kCrossOpFdo);
+  HloModuleConfig cross_config = GetModuleConfig(cross_test_cfg);
+  cross_config.mutable_debug_options()
+      .set_xla_gpu_experimental_enable_lhs_early_scheduling_rules(true);
+  cross_config.mutable_debug_options()
+      .set_xla_gpu_experimental_parallel_collective_overlap_limit(12);
+  cross_config.mutable_debug_options()
+      .set_xla_gpu_experimental_parallel_scale_up_collective_overlap_limit(12);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> cross_module,
+      ParseAndReturnVerifiedModule(kCrossOpHloText, cross_config));
+  SequentialHloOrdering cross_order = BuildHloOrdering(cross_module.get());
+  HloComputation* cross_entry = cross_module->entry_computation();
+  EXPECT_TRUE(cross_order.ExecutesBefore(
+      cross_entry->GetInstructionWithName("ag_early_done"),
+      cross_entry->GetInstructionWithName("ar_late_done")));
+  EXPECT_TRUE(cross_order.ExecutesBefore(
+      cross_entry->GetInstructionWithName("ar_late_start"),
+      cross_entry->GetInstructionWithName("ag_early_start")));
+}
+
+TEST_F(GpuHloScheduleTest, FifoAllReduceStartOrderAvoidsInversion) {
+  // Fast earlier-needed `ar_early` (`100 us`) vs slow later-needed `ar_late`
+  // (`5000 us`) sharing the single default FIFO collective stream.
+  constexpr absl::string_view kHloText = R"(
+  HloModule m, replica_count=1, num_partitions=4
+
+  add_f32 {
+    x = f32[] parameter(0)
+    y = f32[] parameter(1)
+    ROOT s = f32[] add(x, y)
+  }
+
+  ar_comp_early {
+    p = f32[4,64] parameter(0)
+    ROOT ar = f32[4,64] all-reduce(p), replica_groups={{0,1,2,3}},
+      channel_id=1, use_global_device_ids=true, to_apply=add_f32
+  }
+
+  ar_comp_late {
+    p = f32[4,64] parameter(0)
+    ROOT ar = f32[4,64] all-reduce(p), replica_groups={{0,1,2,3}},
+      channel_id=2, use_global_device_ids=true, to_apply=add_f32
+  }
+
+  ENTRY e {
+    g_early = f32[4,64] parameter(0)
+    g_late = f32[4,64] parameter(1)
+
+    ar_early_start = ((f32[4,64]), f32[4,64]) async-start(g_early),
+      calls=%ar_comp_early
+    ar_early_done = f32[4,64] async-done(ar_early_start)
+    mid_work = f32[4,64] multiply(ar_early_done, ar_early_done)
+
+    ar_late_start = ((f32[4,64]), f32[4,64]) async-start(g_late),
+      calls=%ar_comp_late
+    ar_late_done = f32[4,64] async-done(ar_late_start),
+      control-predecessors={mid_work}
+    ROOT out = f32[4,64] add(mid_work, ar_late_done)
+  })";
+
+  constexpr absl::string_view kFdoProfile = R"pb(
+    costs { name: "mid_work" cost_us: 100.0 }
+    costs { name: "ar_early_start" cost_us: 100.0 }
+    costs { name: "ar_late_start" cost_us: 5000.0 }
+  )pb";
+  TestConfig test_config;
+  test_config.enable_latency_hiding_scheduler = true;
+  test_config.fdo_profile = std::string(kFdoProfile);
+  HloModuleConfig config = GetModuleConfig(test_config);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_enable_lhs_early_scheduling_rules(true);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_parallel_collective_overlap_limit(12);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_parallel_scale_up_collective_overlap_limit(12);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText, config));
+  SequentialHloOrdering order = BuildHloOrdering(module.get());
+
+  HloComputation* entry = module->entry_computation();
+  const HloInstruction* ar_early_start =
+      entry->GetInstructionWithName("ar_early_start");
+  const HloInstruction* ar_early_done =
+      entry->GetInstructionWithName("ar_early_done");
+  const HloInstruction* ar_late_start =
+      entry->GetInstructionWithName("ar_late_start");
+  const HloInstruction* ar_late_done =
+      entry->GetInstructionWithName("ar_late_done");
+
+  EXPECT_TRUE(order.ExecutesBefore(ar_early_done, ar_late_done));
+  EXPECT_TRUE(order.ExecutesBefore(ar_late_start, ar_early_done));
+  EXPECT_TRUE(order.ExecutesBefore(ar_early_start, ar_late_start));
+}
+
+TEST_F(GpuHloScheduleTest, FifoReduceScatterUntouchedByFifoRule) {
+  // Negative control: `reduce-scatter` is excluded from
+  // `kFifoCollectiveStartOrder` so heavy un-scattered gradient buffers are
+  // scheduled by default LHS (`kLessStall`) / memory-pressure rules rather than
+  // hoisted ahead of smaller earlier `reduce-scatter`s.
+  constexpr absl::string_view kHloText = R"(
+  HloModule m, replica_count=1, num_partitions=4
+
+  add_f32 {
+    x = f32[] parameter(0)
+    y = f32[] parameter(1)
+    ROOT s = f32[] add(x, y)
+  }
+
+  rs_comp_early {
+    p = f32[4,64] parameter(0)
+    ROOT rs = f32[1,64] reduce-scatter(p), dimensions={0},
+      replica_groups={{0,1,2,3}}, channel_id=1, use_global_device_ids=true,
+      to_apply=add_f32
+  }
+
+  rs_comp_late {
+    p = f32[4,64] parameter(0)
+    ROOT rs = f32[1,64] reduce-scatter(p), dimensions={0},
+      replica_groups={{0,1,2,3}}, channel_id=2, use_global_device_ids=true,
+      to_apply=add_f32
+  }
+
+  ENTRY e {
+    g_early = f32[4,64] parameter(0)
+    g_late = f32[4,64] parameter(1)
+
+    rs_early_start = ((f32[4,64]), f32[1,64]) async-start(g_early),
+      calls=%rs_comp_early
+    rs_early_done = f32[1,64] async-done(rs_early_start)
+    mid_work = f32[1,64] multiply(rs_early_done, rs_early_done)
+
+    rs_late_start = ((f32[4,64]), f32[1,64]) async-start(g_late),
+      calls=%rs_comp_late
+    rs_late_done = f32[1,64] async-done(rs_late_start),
+      control-predecessors={mid_work}
+    ROOT out = f32[1,64] add(mid_work, rs_late_done)
+  })";
+
+  constexpr absl::string_view kFdoProfile = R"pb(
+    costs { name: "mid_work" cost_us: 100.0 }
+    costs { name: "rs_early_start" cost_us: 100.0 }
+    costs { name: "rs_late_start" cost_us: 5000.0 }
+  )pb";
+  TestConfig test_config;
+  test_config.enable_latency_hiding_scheduler = true;
+  test_config.fdo_profile = std::string(kFdoProfile);
+  HloModuleConfig config = GetModuleConfig(test_config);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_enable_lhs_early_scheduling_rules(true);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_parallel_collective_overlap_limit(12);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_parallel_scale_up_collective_overlap_limit(12);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText, config));
+  SequentialHloOrdering order = BuildHloOrdering(module.get());
+
+  HloComputation* entry = module->entry_computation();
+  const HloInstruction* rs_early_start =
+      entry->GetInstructionWithName("rs_early_start");
+  const HloInstruction* rs_early_done =
+      entry->GetInstructionWithName("rs_early_done");
+  const HloInstruction* rs_late_start =
+      entry->GetInstructionWithName("rs_late_start");
+  const HloInstruction* rs_late_done =
+      entry->GetInstructionWithName("rs_late_done");
+
+  EXPECT_TRUE(order.ExecutesBefore(rs_early_done, rs_late_done));
+  EXPECT_TRUE(order.ExecutesBefore(rs_late_start, rs_early_start));
+}
+
+TEST_F(GpuHloScheduleTest,
+       SoloWhileBodyAllGatherStaysOpenOverIndependentCompute) {
+  // Mirrors a scanned `while`-body (typical layer loop) where a
+  // trailing `all-gather` (`ag_late`) depends on an upstream async op (`seed`,
+  // giving `AsyncDepth(ag_late_start) > 0` so stock `kStartAtZeroDepth` does
+  // not delay it) and has small estimated latency (50 us) separated from the
+  // preceding `all-gather-done` (`ag_early_done`) by `w1` + `w2` (`500 us`
+  // each). Without `kDelaySoloWhileAllGatherStartForCompute`, `kAsyncDepth`
+  // picks `ag_late_start` immediately after `w2` (`w1 < ag_late_start < w2`).
+  // With the rule, `ag_late_start` stays open past both `w2` and `w1`.
+  constexpr absl::string_view kHloText = R"(
+  HloModule m, replica_count=1, num_partitions=4
+
+  ag_comp_early {
+    p = f32[1,64] parameter(0)
+    ROOT ag = f32[4,64] all-gather(p), dimensions={0},
+      replica_groups={{0,1,2,3}}, channel_id=1, use_global_device_ids=true
+  }
+
+  seed_comp {
+    p = f32[1,64] parameter(0)
+    ROOT a2a = f32[1,64] all-to-all(p), dimensions={1},
+      replica_groups={{0,1,2,3}}, channel_id=3
+  }
+
+  ag_comp_late {
+    p = f32[1,64] parameter(0)
+    ROOT ag = f32[4,64] all-gather(p), dimensions={0},
+      replica_groups={{0,1,2,3}}, channel_id=2, use_global_device_ids=true
+  }
+
+  cond {
+    s = (s32[], f32[1,64], f32[1,64], f32[4,64]) parameter(0)
+    idx = s32[] get-tuple-element(s), index=0
+    lim = s32[] constant(4)
+    ROOT lt = pred[] compare(idx, lim), direction=LT
+  }
+
+  body {
+    s = (s32[], f32[1,64], f32[1,64], f32[4,64]) parameter(0)
+    idx = s32[] get-tuple-element(s), index=0
+    one = s32[] constant(1)
+    next_idx = s32[] add(idx, one)
+    p_early = f32[1,64] get-tuple-element(s), index=1
+    p_late = f32[1,64] get-tuple-element(s), index=2
+    acc = f32[4,64] get-tuple-element(s), index=3
+
+    ag_early_start = ((f32[1,64]), f32[4,64]) async-start(p_early),
+      calls=%ag_comp_early
+    ag_early_done = f32[4,64] async-done(ag_early_start)
+    w1 = f32[4,64] multiply(ag_early_done, acc)
+    w2 = f32[4,64] tanh(w1)
+
+    seed_start = ((f32[1,64]), f32[1,64]) async-start(p_late),
+      calls=%seed_comp
+    seed_done = f32[1,64] async-done(seed_start)
+    ag_late_start = ((f32[1,64]), f32[4,64]) async-start(seed_done),
+      calls=%ag_comp_late
+    ag_late_done = f32[4,64] async-done(ag_late_start),
+      control-predecessors={w2}
+    next_acc = f32[4,64] add(w2, ag_late_done)
+    ROOT out = (s32[], f32[1,64], f32[1,64], f32[4,64])
+      tuple(next_idx, p_early, p_late, next_acc)
+  }
+
+  ENTRY e {
+    z = s32[] constant(0)
+    p_early = f32[1,64] parameter(0)
+    p_late = f32[1,64] parameter(1)
+    acc = f32[4,64] parameter(2)
+    init = (s32[], f32[1,64], f32[1,64], f32[4,64])
+      tuple(z, p_early, p_late, acc)
+    ROOT loop = (s32[], f32[1,64], f32[1,64], f32[4,64])
+      while(init), condition=cond, body=body
+  })";
+
+  constexpr absl::string_view kFdoProfile = R"pb(
+    costs { name: "w1" cost_us: 500.0 }
+    costs { name: "w2" cost_us: 500.0 }
+    costs { name: "seed_start" cost_us: 1000.0 }
+    costs { name: "ag_early_start" cost_us: 50.0 }
+    costs { name: "ag_late_start" cost_us: 50.0 }
+  )pb";
+  TestConfig test_config;
+  test_config.enable_latency_hiding_scheduler = true;
+  test_config.fdo_profile = std::string(kFdoProfile);
+  HloModuleConfig config = GetModuleConfig(test_config);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_enable_lhs_early_scheduling_rules(true);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_parallel_collective_overlap_limit(12);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_parallel_scale_up_collective_overlap_limit(12);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText, config));
+  SequentialHloOrdering order = BuildHloOrdering(module.get());
+
+  HloComputation* body = module->GetComputationWithName("body");
+  ASSERT_NE(body, nullptr);
+  const HloInstruction* ag_early_done =
+      body->GetInstructionWithName("ag_early_done");
+  const HloInstruction* w1 = body->GetInstructionWithName("w1");
+  const HloInstruction* w2 = body->GetInstructionWithName("w2");
+  const HloInstruction* ag_late_start =
+      body->GetInstructionWithName("ag_late_start");
+  const HloInstruction* ag_late_done =
+      body->GetInstructionWithName("ag_late_done");
+
+  // `ag_late_start` stays open past BOTH `w2` and `w1` even though
+  // `AsyncDepth(ag_late_start) = 1000 us >> AsyncDepth(w1) = 50 us`.
+  EXPECT_TRUE(order.ExecutesBefore(ag_late_start, w1));
+  EXPECT_TRUE(order.ExecutesBefore(ag_early_done, w1));
+  EXPECT_TRUE(order.ExecutesBefore(w1, w2));
+  EXPECT_TRUE(order.ExecutesBefore(w2, ag_late_done));
+}
+
+TEST_F(GpuHloScheduleTest, WhileBodyDoubleAllGatherDisengagesSoloOverlapRule) {
+  // Once `ag_early_done` opens in bottom-up order while `ag_late` is already in
+  // flight, `inflight_ag` rises from 1 to 2 and the solo rule disengages so
+  // `ag_late_start` (with high `AsyncDepth` from `seed`) closes right behind
+  // `ag_early_done` AFTER `w_early` (5000 us) instead of being dragged ahead of
+  // `w_early`.
+  constexpr absl::string_view kHloText = R"(
+  HloModule m, replica_count=1, num_partitions=4
+
+  ag_comp_early {
+    p = f32[1,64] parameter(0)
+    ROOT ag = f32[4,64] all-gather(p), dimensions={0},
+      replica_groups={{0,1,2,3}}, channel_id=1, use_global_device_ids=true
+  }
+
+  seed_comp {
+    p = f32[1,64] parameter(0)
+    ROOT a2a = f32[1,64] all-to-all(p), dimensions={1},
+      replica_groups={{0,1,2,3}}, channel_id=3
+  }
+
+  ag_comp_late {
+    p = f32[1,64] parameter(0)
+    ROOT ag = f32[4,64] all-gather(p), dimensions={0},
+      replica_groups={{0,1,2,3}}, channel_id=2, use_global_device_ids=true
+  }
+
+  cond {
+    s = (s32[], f32[1,64], f32[1,64], f32[4,64]) parameter(0)
+    idx = s32[] get-tuple-element(s), index=0
+    lim = s32[] constant(4)
+    ROOT lt = pred[] compare(idx, lim), direction=LT
+  }
+
+  body {
+    s = (s32[], f32[1,64], f32[1,64], f32[4,64]) parameter(0)
+    idx = s32[] get-tuple-element(s), index=0
+    one = s32[] constant(1)
+    next_idx = s32[] add(idx, one)
+    p_early = f32[1,64] get-tuple-element(s), index=1
+    p_late = f32[1,64] get-tuple-element(s), index=2
+    acc = f32[4,64] get-tuple-element(s), index=3
+
+    w_early = f32[4,64] tanh(acc)
+    ag_early_start = ((f32[1,64]), f32[4,64]) async-start(p_early),
+      calls=%ag_comp_early
+    ag_early_done = f32[4,64] async-done(ag_early_start),
+      control-predecessors={w_early}
+    w_mid = f32[4,64] multiply(ag_early_done, w_early)
+
+    seed_start = ((f32[1,64]), f32[1,64]) async-start(p_late),
+      calls=%seed_comp
+    seed_done = f32[1,64] async-done(seed_start)
+    ag_late_start = ((f32[1,64]), f32[4,64]) async-start(seed_done),
+      calls=%ag_comp_late
+    ag_late_done = f32[4,64] async-done(ag_late_start),
+      control-predecessors={w_mid}
+    next_acc = f32[4,64] add(w_mid, ag_late_done)
+    ROOT out = (s32[], f32[1,64], f32[1,64], f32[4,64])
+      tuple(next_idx, p_early, p_late, next_acc)
+  }
+
+  ENTRY e {
+    z = s32[] constant(0)
+    p_early = f32[1,64] parameter(0)
+    p_late = f32[1,64] parameter(1)
+    acc = f32[4,64] parameter(2)
+    init = (s32[], f32[1,64], f32[1,64], f32[4,64])
+      tuple(z, p_early, p_late, acc)
+    ROOT loop = (s32[], f32[1,64], f32[1,64], f32[4,64])
+      while(init), condition=cond, body=body
+  })";
+
+  constexpr absl::string_view kFdoProfile = R"pb(
+    costs { name: "w_early" cost_us: 5000.0 }
+    costs { name: "w_mid" cost_us: 500.0 }
+    costs { name: "seed_start" cost_us: 1000.0 }
+    costs { name: "ag_early_start" cost_us: 50.0 }
+    costs { name: "ag_late_start" cost_us: 50.0 }
+  )pb";
+  TestConfig test_config;
+  test_config.enable_latency_hiding_scheduler = true;
+  test_config.fdo_profile = std::string(kFdoProfile);
+  HloModuleConfig config = GetModuleConfig(test_config);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_enable_lhs_early_scheduling_rules(true);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_parallel_collective_overlap_limit(12);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_parallel_scale_up_collective_overlap_limit(12);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText, config));
+  SequentialHloOrdering order = BuildHloOrdering(module.get());
+
+  HloComputation* body = module->GetComputationWithName("body");
+  ASSERT_NE(body, nullptr);
+  const HloInstruction* w_early = body->GetInstructionWithName("w_early");
+  const HloInstruction* ag_early_start =
+      body->GetInstructionWithName("ag_early_start");
+  const HloInstruction* ag_late_start =
+      body->GetInstructionWithName("ag_late_start");
+  const HloInstruction* w_mid = body->GetInstructionWithName("w_mid");
+
+  // `ag_late` covers `w_mid` while solo; once `ag_early_done` opens
+  // (`inflight_ag == 2`), the solo rule disengages and `ag_late_start` closes
+  // AFTER `w_early` (leaving `ag_early` solo over `w_early`).
+  EXPECT_TRUE(order.ExecutesBefore(ag_early_start, w_early));
+  EXPECT_TRUE(order.ExecutesBefore(w_early, ag_late_start));
+  EXPECT_TRUE(order.ExecutesBefore(ag_late_start, w_mid));
+}
+
+TEST_F(GpuHloScheduleTest,
+       EntryComputationSoloAllGatherUntouchedByWhileBodyRule) {
+  // Negative control: exact same `AsyncDepth > 0` graph as
+  // `SoloWhileBodyAllGatherStaysOpenOverIndependentCompute`, but inside
+  // `ENTRY` (such as the optimizer `main` graph). The while-body-only rule does
+  // not fire, so `ag_late_start` closes between `w1` and `w2`.
+  constexpr absl::string_view kHloText = R"(
+  HloModule m, replica_count=1, num_partitions=4
+
+  ag_comp_early {
+    p = f32[1,64] parameter(0)
+    ROOT ag = f32[4,64] all-gather(p), dimensions={0},
+      replica_groups={{0,1,2,3}}, channel_id=1, use_global_device_ids=true
+  }
+
+  seed_comp {
+    p = f32[1,64] parameter(0)
+    ROOT a2a = f32[1,64] all-to-all(p), dimensions={1},
+      replica_groups={{0,1,2,3}}, channel_id=3
+  }
+
+  ag_comp_late {
+    p = f32[1,64] parameter(0)
+    ROOT ag = f32[4,64] all-gather(p), dimensions={0},
+      replica_groups={{0,1,2,3}}, channel_id=2, use_global_device_ids=true
+  }
+
+  ENTRY e {
+    p_early = f32[1,64] parameter(0)
+    p_late = f32[1,64] parameter(1)
+    acc = f32[4,64] parameter(2)
+
+    ag_early_start = ((f32[1,64]), f32[4,64]) async-start(p_early),
+      calls=%ag_comp_early
+    ag_early_done = f32[4,64] async-done(ag_early_start)
+    w1 = f32[4,64] multiply(ag_early_done, acc)
+    w2 = f32[4,64] tanh(w1)
+
+    seed_start = ((f32[1,64]), f32[1,64]) async-start(p_late),
+      calls=%seed_comp
+    seed_done = f32[1,64] async-done(seed_start)
+    ag_late_start = ((f32[1,64]), f32[4,64]) async-start(seed_done),
+      calls=%ag_comp_late
+    ag_late_done = f32[4,64] async-done(ag_late_start),
+      control-predecessors={w2}
+    ROOT out = f32[4,64] add(w2, ag_late_done)
+  })";
+
+  constexpr absl::string_view kFdoProfile = R"pb(
+    costs { name: "w1" cost_us: 500.0 }
+    costs { name: "w2" cost_us: 500.0 }
+    costs { name: "seed_start" cost_us: 1000.0 }
+    costs { name: "ag_early_start" cost_us: 50.0 }
+    costs { name: "ag_late_start" cost_us: 50.0 }
+  )pb";
+  TestConfig test_config;
+  test_config.enable_latency_hiding_scheduler = true;
+  test_config.fdo_profile = std::string(kFdoProfile);
+  HloModuleConfig config = GetModuleConfig(test_config);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_enable_lhs_early_scheduling_rules(true);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_parallel_collective_overlap_limit(12);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_parallel_scale_up_collective_overlap_limit(12);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText, config));
+  SequentialHloOrdering order = BuildHloOrdering(module.get());
+
+  HloComputation* entry = module->entry_computation();
+  const HloInstruction* w1 = entry->GetInstructionWithName("w1");
+  const HloInstruction* w2 = entry->GetInstructionWithName("w2");
+  const HloInstruction* ag_late_start =
+      entry->GetInstructionWithName("ag_late_start");
+
+  // In `ENTRY`, default LHS satisfies `ag_late_start` (50 us) with `w2` alone
+  // (`500 us`) and immediately closes `ag_late_start` via `kAsyncDepth`
+  // (`1000 us > 50 us`), leaving `w1` BEFORE `ag_late_start`.
+  EXPECT_TRUE(order.ExecutesBefore(w1, ag_late_start));
+  EXPECT_TRUE(order.ExecutesBefore(ag_late_start, w2));
+}
+
+TEST_F(GpuHloScheduleTest,
+       SoloWhileBodyAllGatherChecksOwnResourceOverlapLimit) {
+  // With `parallel_collective_overlap_limit == 1` and only
+  // `parallel_scale_up_collective_overlap_limit > 1`, a default-resource
+  // `all-gather-start` must NOT be delayed by
+  // `kDelaySoloWhileAllGatherStartForCompute`.
+  constexpr absl::string_view kHloText = R"(
+  HloModule m, replica_count=1, num_partitions=4
+
+  ag_comp_early {
+    p = f32[1,64] parameter(0)
+    ROOT ag = f32[4,64] all-gather(p), dimensions={0},
+      replica_groups={{0,1,2,3}}, channel_id=1, use_global_device_ids=true
+  }
+
+  seed_comp {
+    p = f32[1,64] parameter(0)
+    ROOT a2a = f32[1,64] all-to-all(p), dimensions={1},
+      replica_groups={{0,1,2,3}}, channel_id=3
+  }
+
+  ag_comp_late {
+    p = f32[1,64] parameter(0)
+    ROOT ag = f32[4,64] all-gather(p), dimensions={0},
+      replica_groups={{0,1,2,3}}, channel_id=2, use_global_device_ids=true
+  }
+
+  cond {
+    s = (s32[], f32[1,64], f32[1,64], f32[4,64]) parameter(0)
+    idx = s32[] get-tuple-element(s), index=0
+    lim = s32[] constant(4)
+    ROOT lt = pred[] compare(idx, lim), direction=LT
+  }
+
+  body {
+    s = (s32[], f32[1,64], f32[1,64], f32[4,64]) parameter(0)
+    idx = s32[] get-tuple-element(s), index=0
+    one = s32[] constant(1)
+    next_idx = s32[] add(idx, one)
+    p_early = f32[1,64] get-tuple-element(s), index=1
+    p_late = f32[1,64] get-tuple-element(s), index=2
+    acc = f32[4,64] get-tuple-element(s), index=3
+
+    ag_early_start = ((f32[1,64]), f32[4,64]) async-start(p_early),
+      calls=%ag_comp_early
+    ag_early_done = f32[4,64] async-done(ag_early_start)
+    w1 = f32[4,64] multiply(ag_early_done, acc)
+    w2 = f32[4,64] tanh(w1)
+
+    seed_start = ((f32[1,64]), f32[1,64]) async-start(p_late),
+      calls=%seed_comp
+    seed_done = f32[1,64] async-done(seed_start)
+    ag_late_start = ((f32[1,64]), f32[4,64]) async-start(seed_done),
+      calls=%ag_comp_late
+    ag_late_done = f32[4,64] async-done(ag_late_start),
+      control-predecessors={w2}
+    next_acc = f32[4,64] add(w2, ag_late_done)
+    ROOT out = (s32[], f32[1,64], f32[1,64], f32[4,64])
+      tuple(next_idx, p_early, p_late, next_acc)
+  }
+
+  ENTRY e {
+    z = s32[] constant(0)
+    p_early = f32[1,64] parameter(0)
+    p_late = f32[1,64] parameter(1)
+    acc = f32[4,64] parameter(2)
+    init = (s32[], f32[1,64], f32[1,64], f32[4,64])
+      tuple(z, p_early, p_late, acc)
+    ROOT loop = (s32[], f32[1,64], f32[1,64], f32[4,64]) while(init),
+      condition=cond, body=body
+  })";
+
+  constexpr absl::string_view kFdoProfile = R"pb(
+    costs { name: "w1" cost_us: 500.0 }
+    costs { name: "w2" cost_us: 500.0 }
+    costs { name: "seed_start" cost_us: 1000.0 }
+    costs { name: "ag_early_start" cost_us: 50.0 }
+    costs { name: "ag_late_start" cost_us: 50.0 }
+  )pb";
+  TestConfig test_config;
+  test_config.enable_latency_hiding_scheduler = true;
+  test_config.fdo_profile = std::string(kFdoProfile);
+  HloModuleConfig config = GetModuleConfig(test_config);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_enable_lhs_early_scheduling_rules(true);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_parallel_collective_overlap_limit(1);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_parallel_scale_up_collective_overlap_limit(12);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText, config));
+  SequentialHloOrdering order = BuildHloOrdering(module.get());
+
+  HloComputation* body = module->GetComputationWithName("body");
+  ASSERT_NE(body, nullptr);
+  const HloInstruction* w1 = body->GetInstructionWithName("w1");
+  const HloInstruction* w2 = body->GetInstructionWithName("w2");
+  const HloInstruction* ag_late_start =
+      body->GetInstructionWithName("ag_late_start");
+
+  EXPECT_TRUE(order.ExecutesBefore(w1, ag_late_start));
+  EXPECT_TRUE(order.ExecutesBefore(ag_late_start, w2));
+}
+
+TEST_F(GpuHloScheduleTest, SoloWhileBodyAllGatherDoesNotDelayPastNestedCall) {
+  // Verify `is_device_compute_or_d2d_start` excludes nested `kCall`
+  // computations so a solo `all-gather-start` is not kept open across a call.
+  constexpr absl::string_view kHloText = R"(
+  HloModule m, replica_count=1, num_partitions=4
+
+  ag_comp_early {
+    p = f32[1,64] parameter(0)
+    ROOT ag = f32[4,64] all-gather(p), dimensions={0},
+      replica_groups={{0,1,2,3}}, channel_id=1, use_global_device_ids=true
+  }
+
+  seed_comp {
+    p = f32[1,64] parameter(0)
+    ROOT a2a = f32[1,64] all-to-all(p), dimensions={1},
+      replica_groups={{0,1,2,3}}, channel_id=3
+  }
+
+  ag_comp_late {
+    p = f32[1,64] parameter(0)
+    ROOT ag = f32[4,64] all-gather(p), dimensions={0},
+      replica_groups={{0,1,2,3}}, channel_id=2, use_global_device_ids=true
+  }
+
+  inner_fn {
+    a = f32[4,64] parameter(0)
+    b = f32[4,64] parameter(1)
+    ROOT m = f32[4,64] multiply(a, b)
+  }
+
+  cond {
+    s = (s32[], f32[1,64], f32[1,64], f32[4,64]) parameter(0)
+    idx = s32[] get-tuple-element(s), index=0
+    lim = s32[] constant(4)
+    ROOT lt = pred[] compare(idx, lim), direction=LT
+  }
+
+  body {
+    s = (s32[], f32[1,64], f32[1,64], f32[4,64]) parameter(0)
+    idx = s32[] get-tuple-element(s), index=0
+    one = s32[] constant(1)
+    next_idx = s32[] add(idx, one)
+    p_early = f32[1,64] get-tuple-element(s), index=1
+    p_late = f32[1,64] get-tuple-element(s), index=2
+    acc = f32[4,64] get-tuple-element(s), index=3
+
+    ag_early_start = ((f32[1,64]), f32[4,64]) async-start(p_early),
+      calls=%ag_comp_early
+    ag_early_done = f32[4,64] async-done(ag_early_start)
+    w_call = f32[4,64] call(ag_early_done, acc), to_apply=inner_fn
+    w2 = f32[4,64] tanh(w_call)
+
+    seed_start = ((f32[1,64]), f32[1,64]) async-start(p_late),
+      calls=%seed_comp
+    seed_done = f32[1,64] async-done(seed_start)
+    ag_late_start = ((f32[1,64]), f32[4,64]) async-start(seed_done),
+      calls=%ag_comp_late
+    ag_late_done = f32[4,64] async-done(ag_late_start),
+      control-predecessors={w2}
+    next_acc = f32[4,64] add(w2, ag_late_done)
+    ROOT out = (s32[], f32[1,64], f32[1,64], f32[4,64])
+      tuple(next_idx, p_early, p_late, next_acc)
+  }
+
+  ENTRY e {
+    z = s32[] constant(0)
+    p_early = f32[1,64] parameter(0)
+    p_late = f32[1,64] parameter(1)
+    acc = f32[4,64] parameter(2)
+    init = (s32[], f32[1,64], f32[1,64], f32[4,64])
+      tuple(z, p_early, p_late, acc)
+    ROOT loop = (s32[], f32[1,64], f32[1,64], f32[4,64]) while(init),
+      condition=cond, body=body
+  })";
+
+  constexpr absl::string_view kFdoProfile = R"pb(
+    costs { name: "m" cost_us: 500.0 }
+    costs { name: "w_call" cost_us: 500.0 }
+    costs { name: "w2" cost_us: 500.0 }
+    costs { name: "seed_start" cost_us: 1000.0 }
+    costs { name: "ag_early_start" cost_us: 50.0 }
+    costs { name: "ag_late_start" cost_us: 50.0 }
+  )pb";
+  TestConfig test_config;
+  test_config.enable_latency_hiding_scheduler = true;
+  test_config.fdo_profile = std::string(kFdoProfile);
+  HloModuleConfig config = GetModuleConfig(test_config);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_enable_lhs_early_scheduling_rules(true);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_parallel_collective_overlap_limit(12);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_parallel_scale_up_collective_overlap_limit(12);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText, config));
+  SequentialHloOrdering order = BuildHloOrdering(module.get());
+
+  HloComputation* body = module->GetComputationWithName("body");
+  ASSERT_NE(body, nullptr);
+  const HloInstruction* w_call = body->GetInstructionWithName("w_call");
+  const HloInstruction* w2 = body->GetInstructionWithName("w2");
+  const HloInstruction* ag_late_start =
+      body->GetInstructionWithName("ag_late_start");
+
+  EXPECT_TRUE(order.ExecutesBefore(w_call, ag_late_start)) << order.ToString();
+  EXPECT_TRUE(order.ExecutesBefore(ag_late_start, w2)) << order.ToString();
+}
+
+TEST_F(GpuHloScheduleTest, FifoAllGatherStartOrderBreaksZeroCostReadyTimeTies) {
+  // Two `all-gather-done` nodes placed back-to-back with no intervening compute
+  // so both tie on `GetReadyTime()` in the bottom-up scheduler. The FIFO
+  // comparator must break ties using `new_sequence_reversed` positions so
+  // `ag_early_start < ag_late_start`.
+  constexpr absl::string_view kHloText = R"(
+  HloModule m, replica_count=1, num_partitions=4
+
+  ag_comp_early {
+    p = f32[1,64] parameter(0)
+    ROOT ag = f32[4,64] all-gather(p), dimensions={0},
+      replica_groups={{0,1,2,3}}, channel_id=1, use_global_device_ids=true
+  }
+
+  ag_comp_late {
+    p = f32[1,64] parameter(0)
+    ROOT ag = f32[4,64] all-gather(p), dimensions={0},
+      replica_groups={{0,1,2,3}}, channel_id=2, use_global_device_ids=true
+  }
+
+  ENTRY e {
+    w_early = f32[1,64] parameter(0)
+    w_late = f32[1,64] parameter(1)
+
+    ag_early_start = ((f32[1,64]), f32[4,64]) async-start(w_early),
+      calls=%ag_comp_early
+    ag_early_done = f32[4,64] async-done(ag_early_start)
+
+    ag_late_start = ((f32[1,64]), f32[4,64]) async-start(w_late),
+      calls=%ag_comp_late
+    ag_late_done = f32[4,64] async-done(ag_late_start),
+      control-predecessors={ag_early_done}
+    ROOT out = f32[4,64] add(ag_early_done, ag_late_done)
+  })";
+
+  constexpr absl::string_view kFdoProfile = R"pb(
+    costs { name: "ag_early_start" cost_us: 100.0 }
+    costs { name: "ag_late_start" cost_us: 5000.0 }
+  )pb";
+  TestConfig test_config;
+  test_config.enable_latency_hiding_scheduler = true;
+  test_config.fdo_profile = std::string(kFdoProfile);
+  HloModuleConfig config = GetModuleConfig(test_config);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_enable_lhs_early_scheduling_rules(true);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_parallel_collective_overlap_limit(12);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_parallel_scale_up_collective_overlap_limit(12);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText, config));
+  SequentialHloOrdering order = BuildHloOrdering(module.get());
+
+  HloComputation* entry = module->entry_computation();
+  const HloInstruction* ag_early_start =
+      entry->GetInstructionWithName("ag_early_start");
+  const HloInstruction* ag_early_done =
+      entry->GetInstructionWithName("ag_early_done");
+  const HloInstruction* ag_late_start =
+      entry->GetInstructionWithName("ag_late_start");
+  const HloInstruction* ag_late_done =
+      entry->GetInstructionWithName("ag_late_done");
+
+  EXPECT_TRUE(order.ExecutesBefore(ag_early_done, ag_late_done))
+      << order.ToString();
+  EXPECT_TRUE(order.ExecutesBefore(ag_early_start, ag_late_start))
+      << order.ToString();
+}
+
+TEST_F(GpuHloScheduleTest, SoloWhileBodyAllGatherTotalOrderWithReduceScatter) {
+  // With `ag_late_start` (tier 1), `rs_start` (tier 2), and compute `w`
+  // (tier 2) simultaneously ready inside a `while` body while `inflight_ag ==
+  // 1`, the total 3-tier comparator keeps `ag_late_start` behind BOTH `w` and
+  // `rs_start` cleanly without order-dependent 3-cycles, regardless of which
+  // collective is listed first in the root tuple.
+  for (bool rs_first : {false, true}) {
+    std::string root_tuple = rs_first ? "tuple(next_idx, p_ag, p_rs, rs_done, "
+                                        "next_acc)"
+                                      : "tuple(next_idx, p_ag, p_rs, next_acc, "
+                                        "rs_done)";
+    std::string root_shape =
+        rs_first ? "(s32[], f32[1,64], f32[4,64], f32[1,64], f32[4,64])"
+                 : "(s32[], f32[1,64], f32[4,64], f32[4,64], f32[1,64])";
+    std::string init_tuple = rs_first ? "tuple(z, p_ag, p_rs, rs_init, acc)"
+                                      : "tuple(z, p_ag, p_rs, acc, rs_init)";
+    std::string acc_idx = rs_first ? "4" : "3";
+    std::string hlo_text = absl::StrCat(
+        R"(
+    HloModule m, replica_count=1, num_partitions=4
+
+    add_f32 {
+      x = f32[] parameter(0)
+      y = f32[] parameter(1)
+      ROOT s = f32[] add(x, y)
+    }
+
+    rs_comp {
+      p = f32[4,64] parameter(0)
+      ROOT rs = f32[1,64] reduce-scatter(p), dimensions={0},
+        replica_groups={{0,1,2,3}}, channel_id=1, use_global_device_ids=true,
+        to_apply=add_f32
+    }
+
+    seed_comp {
+      p = f32[1,64] parameter(0)
+      ROOT a2a = f32[1,64] all-to-all(p), dimensions={1},
+        replica_groups={{0,1,2,3}}, channel_id=3
+    }
+
+    ag_comp {
+      p = f32[1,64] parameter(0)
+      ROOT ag = f32[4,64] all-gather(p), dimensions={0},
+        replica_groups={{0,1,2,3}}, channel_id=2, use_global_device_ids=true
+    }
+
+    cond {
+      s = )",
+        root_shape,
+        R"( parameter(0)
+      idx = s32[] get-tuple-element(s), index=0
+      lim = s32[] constant(4)
+      ROOT lt = pred[] compare(idx, lim), direction=LT
+    }
+
+    body {
+      s = )",
+        root_shape,
+        R"( parameter(0)
+      idx = s32[] get-tuple-element(s), index=0
+      one = s32[] constant(1)
+      next_idx = s32[] add(idx, one)
+      p_ag = f32[1,64] get-tuple-element(s), index=1
+      p_rs = f32[4,64] get-tuple-element(s), index=2
+      acc = f32[4,64] get-tuple-element(s), index=)",
+        acc_idx,
+        R"(
+
+      w = f32[4,64] tanh(acc)
+      rs_start = ((f32[4,64]), f32[1,64]) async-start(p_rs), calls=%rs_comp
+      rs_done = f32[1,64] async-done(rs_start), control-predecessors={w}
+
+      seed_start = ((f32[1,64]), f32[1,64]) async-start(p_ag), calls=%seed_comp
+      seed_done = f32[1,64] async-done(seed_start)
+      ag_start = ((f32[1,64]), f32[4,64]) async-start(seed_done), calls=%ag_comp
+      ag_done = f32[4,64] async-done(ag_start), control-predecessors={w}
+      next_acc = f32[4,64] add(w, ag_done)
+      ROOT out = )",
+        root_shape, " ", root_tuple,
+        R"(
+    }
+
+    ENTRY e {
+      z = s32[] constant(0)
+      p_ag = f32[1,64] parameter(0)
+      p_rs = f32[4,64] parameter(1)
+      rs_init = f32[1,64] parameter(2)
+      acc = f32[4,64] parameter(3)
+      init = )",
+        root_shape, " ", init_tuple,
+        R"(
+      ROOT loop = )",
+        root_shape,
+        R"( while(init), condition=cond, body=body
+    })");
+
+    constexpr absl::string_view kFdoProfile = R"pb(
+      costs { name: "w" cost_us: 500.0 }
+      costs { name: "seed_start" cost_us: 1000.0 }
+      costs { name: "rs_start" cost_us: 10.0 }
+      costs { name: "ag_start" cost_us: 50.0 }
+    )pb";
+    TestConfig test_config;
+    test_config.enable_latency_hiding_scheduler = true;
+    test_config.fdo_profile = std::string(kFdoProfile);
+    HloModuleConfig config = GetModuleConfig(test_config);
+    config.mutable_debug_options()
+        .set_xla_gpu_experimental_enable_lhs_early_scheduling_rules(true);
+    config.mutable_debug_options()
+        .set_xla_gpu_experimental_parallel_collective_overlap_limit(12);
+    config.mutable_debug_options()
+        .set_xla_gpu_experimental_parallel_scale_up_collective_overlap_limit(
+            12);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(hlo_text, config));
+    SequentialHloOrdering order = BuildHloOrdering(module.get());
+    HloComputation* body = module->GetComputationWithName("body");
+    ASSERT_NE(body, nullptr);
+    const HloInstruction* ag_start = body->GetInstructionWithName("ag_start");
+    const HloInstruction* rs_start = body->GetInstructionWithName("rs_start");
+    const HloInstruction* w = body->GetInstructionWithName("w");
+    EXPECT_TRUE(order.ExecutesBefore(ag_start, w))
+        << "rs_first=" << rs_first << "\n"
+        << order.ToString();
+    EXPECT_TRUE(order.ExecutesBefore(ag_start, rs_start))
+        << "rs_first=" << rs_first << "\n"
+        << order.ToString();
+  }
+}
+
+TEST_F(GpuHloScheduleTest, FifoAllGatherStartOrderNoThreeCycleWithAllReduce) {
+  // Regression test for potential non-transitive 3-cycle between
+  // `kFifoCollectiveStartOrder` and `kLessStall`:
+  //   - `ag_late` (large cost: 5000us) finishes last in forward order
+  //     (scheduled earliest bottom-up) -> high bottom-up `ready_time`.
+  //   - `ar` (medium cost: 1000us) -> intermediate bottom-up `ready_time`.
+  //   - `ag_early` (small cost: 100us) finishes before `ag_late` in forward
+  //     order (scheduled after `ag_late` bottom-up) -> low bottom-up
+  //     `ready_time`.
+  // A pairwise-only FIFO override cycles `{ag_late > ag_early > ar > ag_late}`
+  // and inverts the `all-gather` start order on 2 of the 6 `ready_set`
+  // permutations. With a unary `fifo_queue_depth` key, ALL 6 tuple/decl
+  // permutations must keep `ag_early_start` before `ag_late_start`.
+  std::vector<std::string> items = {"ag_early_use", "ar_d", "ag_late_use"};
+  std::sort(items.begin(), items.end());
+  do {
+    std::string tuple_args = absl::StrJoin(items, ", ");
+    std::string hlo_text = absl::StrCat(
+        R"(
+    HloModule m, replica_count=1, num_partitions=4
+
+    add_f32 {
+      x = f32[] parameter(0)
+      y = f32[] parameter(1)
+      ROOT s = f32[] add(x, y)
+    }
+
+    ag_e_comp {
+      p = f32[1,64] parameter(0)
+      ROOT ag = f32[4,64] all-gather(p), dimensions={0},
+        replica_groups={{0,1,2,3}}, channel_id=1, use_global_device_ids=true
+    }
+
+    ag_l_comp {
+      p = f32[1,64] parameter(0)
+      ROOT ag = f32[4,64] all-gather(p), dimensions={0},
+        replica_groups={{0,1,2,3}}, channel_id=2, use_global_device_ids=true
+    }
+
+    ar_comp {
+      p = f32[4,64] parameter(0)
+      ROOT ar = f32[4,64] all-reduce(p), replica_groups={{0,1,2,3}},
+        channel_id=3, use_global_device_ids=true, to_apply=add_f32
+    }
+
+    ENTRY e {
+      p_ag_e = f32[1,64] parameter(0)
+      p_ag_l = f32[1,64] parameter(1)
+      p_ar = f32[4,64] parameter(2)
+      ag_early_s = ((f32[1,64]), f32[4,64]) async-start(p_ag_e), calls=%ag_e_comp
+      ag_early_d = f32[4,64] async-done(ag_early_s)
+      ag_early_use = f32[4,64] negate(ag_early_d)
+      ar_s = ((f32[4,64]), f32[4,64]) async-start(p_ar), calls=%ar_comp
+      ar_d = f32[4,64] async-done(ar_s)
+      ag_late_s = ((f32[1,64]), f32[4,64]) async-start(p_ag_l), calls=%ag_l_comp
+      ag_late_d = f32[4,64] async-done(ag_late_s),
+        control-predecessors={ag_early_use}
+      ag_late_use = f32[4,64] tanh(ag_late_d)
+      ROOT out = (f32[4,64], f32[4,64], f32[4,64]) tuple()",
+        tuple_args, R"()
+    })");
+
+    constexpr absl::string_view kFdoProfile = R"pb(
+      costs { name: "ag_early_s" cost_us: 100.0 }
+      costs { name: "ag_early_use" cost_us: 100.0 }
+      costs { name: "ar_s" cost_us: 1000.0 }
+      costs { name: "ag_late_s" cost_us: 5000.0 }
+      costs { name: "ag_late_use" cost_us: 1.0 }
+    )pb";
+    TestConfig test_config;
+    test_config.enable_latency_hiding_scheduler = true;
+    test_config.fdo_profile = std::string(kFdoProfile);
+    HloModuleConfig config = GetModuleConfig(test_config);
+    config.mutable_debug_options()
+        .set_xla_gpu_experimental_enable_lhs_early_scheduling_rules(true);
+    config.mutable_debug_options()
+        .set_xla_gpu_experimental_parallel_collective_overlap_limit(12);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(hlo_text, config));
+    SequentialHloOrdering order = BuildHloOrdering(module.get());
+    HloComputation* entry = module->entry_computation();
+    const HloInstruction* ag_early_s =
+        entry->GetInstructionWithName("ag_early_s");
+    const HloInstruction* ag_early_d =
+        entry->GetInstructionWithName("ag_early_d");
+    const HloInstruction* ag_late_s =
+        entry->GetInstructionWithName("ag_late_s");
+    const HloInstruction* ag_late_d =
+        entry->GetInstructionWithName("ag_late_d");
+    EXPECT_TRUE(order.ExecutesBefore(ag_early_d, ag_late_d))
+        << tuple_args << "\n"
+        << order.ToString();
+    EXPECT_TRUE(order.ExecutesBefore(ag_early_s, ag_late_s))
+        << "Inverted FIFO start order for tuple(" << tuple_args << "):\n"
+        << order.ToString();
+  } while (std::next_permutation(items.begin(), items.end()));
+}
+
+TEST_F(GpuHloScheduleTest, AllToAllRuleTotalOrderWithReduceScatter) {
+  // Regression test for potential non-transitive 3-cycle between
+  // `kPrioritizeAllToAllStartBeforeAllGatherStart` and `kLessStall`:
+  //   - `a2a_s` (`depth > 0`, large cost: 5000us)
+  //   - `rs_s` (medium cost: 500us)
+  //   - `ag_s` (small cost: 100us)
+  // Across all 6 root-tuple permutations, `ag_s` stays hoisted before `a2a_s`
+  // (never trapped behind `a2a_s` due to an order-dependent cycle).
+  std::vector<std::string> items = {"ag_d", "rs_d", "a2a_d"};
+  std::sort(items.begin(), items.end());
+  do {
+    std::string tuple_args = absl::StrJoin(items, ", ");
+    std::vector<std::string> shapes;
+    shapes.reserve(items.size());
+    for (const std::string& name : items) {
+      if (name == "rs_d") {
+        shapes.push_back("f32[1,64]");
+      } else if (name == "ag_d") {
+        shapes.push_back("f32[4,64]");
+      } else {
+        shapes.push_back("f32[4,64]");
+      }
+    }
+    std::string hlo_text = absl::StrCat(
+        R"(
+    HloModule m, replica_count=1, num_partitions=4
+
+    add_f32 {
+      x = f32[] parameter(0)
+      y = f32[] parameter(1)
+      ROOT s = f32[] add(x, y)
+    }
+
+    a2a_comp {
+      p = f32[4,64] parameter(0)
+      ROOT a2a = f32[4,64] all-to-all(p), dimensions={0},
+        replica_groups={{0,1,2,3}}, channel_id=1
+    }
+
+    ag_comp {
+      p = f32[1,64] parameter(0)
+      ROOT ag = f32[4,64] all-gather(p), dimensions={0},
+        replica_groups={{0,1,2,3}}, channel_id=2, use_global_device_ids=true
+    }
+
+    rs_comp {
+      p = f32[4,64] parameter(0)
+      ROOT rs = f32[1,64] reduce-scatter(p), dimensions={0},
+        replica_groups={{0,1,2,3}}, channel_id=3, use_global_device_ids=true,
+        to_apply=add_f32
+    }
+
+    ENTRY e {
+      p_a2a = f32[4,64] parameter(0)
+      p_ag = f32[1,64] parameter(1)
+      p_rs = f32[4,64] parameter(2)
+      upstream = f32[4,64] tanh(p_a2a)
+      a2a_s = ((f32[4,64]), f32[4,64]) async-start(upstream), calls=%a2a_comp,
+        frontend_attributes={_xla_gpu_collective_stream="p2p"}
+      a2a_d = f32[4,64] async-done(a2a_s)
+      ag_s = ((f32[1,64]), f32[4,64]) async-start(p_ag), calls=%ag_comp
+      ag_d = f32[4,64] async-done(ag_s)
+      rs_s = ((f32[4,64]), f32[1,64]) async-start(p_rs), calls=%rs_comp
+      rs_d = f32[1,64] async-done(rs_s)
+      ROOT out = ()",
+        absl::StrJoin(shapes, ", "), ") tuple(", tuple_args, R"()
+    })");
+
+    constexpr absl::string_view kFdoProfile = R"pb(
+      costs { name: "a2a_s" cost_us: 5000.0 }
+      costs { name: "rs_s" cost_us: 500.0 }
+      costs { name: "ag_s" cost_us: 100.0 }
+      costs { name: "upstream" cost_us: 100.0 }
+    )pb";
+    TestConfig test_config;
+    test_config.enable_latency_hiding_scheduler = true;
+    test_config.fdo_profile = std::string(kFdoProfile);
+    HloModuleConfig config = GetModuleConfig(test_config);
+    config.mutable_debug_options()
+        .set_xla_gpu_experimental_enable_lhs_early_scheduling_rules(true);
+    config.mutable_debug_options()
+        .set_xla_gpu_experimental_parallel_collective_overlap_limit(12);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(hlo_text, config));
+    SequentialHloOrdering order = BuildHloOrdering(module.get());
+    HloComputation* entry = module->entry_computation();
+    const HloInstruction* ag_s = entry->GetInstructionWithName("ag_s");
+    const HloInstruction* a2a_s = entry->GetInstructionWithName("a2a_s");
+    EXPECT_TRUE(order.ExecutesBefore(ag_s, a2a_s))
+        << "Order failed for tuple(" << tuple_args << "):\n"
+        << order.ToString();
+  } while (std::next_permutation(items.begin(), items.end()));
 }
 
 INSTANTIATE_TEST_SUITE_P(GpuHloScheduleParameterizedTest,

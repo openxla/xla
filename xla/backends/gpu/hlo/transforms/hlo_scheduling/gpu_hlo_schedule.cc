@@ -70,6 +70,8 @@ limitations under the License.
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
 #include "xla/hlo/transforms/collectives/async_collective_creator.h"
 #include "xla/hlo/transforms/collectives/p2p_schedule_preparation.h"
+#include "xla/hlo/transforms/hlo_scheduling/async_tracker.h"
+#include "xla/hlo/transforms/hlo_scheduling/hlo_schedule_graph.h"
 #include "xla/hlo/transforms/hlo_scheduling/latency_hiding_scheduler.h"
 #include "xla/hlo/transforms/hlo_scheduling/profile_guided_latency_estimator.h"
 #include "xla/hlo/transforms/legalize_scheduling_annotations.h"
@@ -902,6 +904,16 @@ DelayMoveToHostAsyncStartCandidateCondition(
   return std::nullopt;
 }
 
+bool SharesLhsPriorityCell(const HloGraphNode& lhs, const HloGraphNode& rhs,
+                           bool check_structure) {
+  return lhs.GetForceEarly() == rhs.GetForceEarly() &&
+         lhs.GetForceDelay() == rhs.GetForceDelay() &&
+         lhs.GetForceDelayPriority() == rhs.GetForceDelayPriority() &&
+         lhs.GetForceDelayAfterTarget() == rhs.GetForceDelayAfterTarget() &&
+         (!check_structure ||
+          lhs.IsSupportedAsyncStart() == rhs.IsSupportedAsyncStart());
+}
+
 // Adds necessary passes to perform latency hiding estimations for the
 // `pipeline`.
 absl::Status RunLatencyHidingSchedulerPasses(
@@ -961,10 +973,16 @@ absl::Status RunLatencyHidingSchedulerPasses(
           module, std::move(estimator), std::move(async_tracker), alias_info,
           shape_size_in_bytes);
 
+  const bool enable_lhs_early_scheduling_rules =
+      options.xla_gpu_experimental_enable_lhs_early_scheduling_rules();
+  const bool single_collective_stream =
+      !options.xla_gpu_experimental_enable_collective_multi_streaming() &&
+      !uses_multiple_collective_domains;
   auto gpu_early_scheduling_rule =
-      [&prioritize_compute_over_async_start, &config](
-          DefaultSchedulerCore::ScheduleCandidate& a,
-          DefaultSchedulerCore::ScheduleCandidate& b)
+      [&prioritize_compute_over_async_start, &config,
+       enable_lhs_early_scheduling_rules,
+       single_collective_stream](DefaultSchedulerCore::ScheduleCandidate& a,
+                                 DefaultSchedulerCore::ScheduleCandidate& b)
       -> std::optional<DefaultSchedulerCore::CandidateResult> {
     // Its priority relative to memory pressure follows
     // force_delay_over_memory_pressure, and it always precedes generic
@@ -1008,6 +1026,409 @@ absl::Status RunLatencyHidingSchedulerPasses(
         if (b_node->GetDepth() > a_node->GetDepth()) {
           return DefaultSchedulerCore::CandidateResult{
               b, "kDelayAsyncStartForDepth"};
+        }
+      }
+    }
+
+    if (enable_lhs_early_scheduling_rules && !config.top_down_scheduling &&
+        config.aggressive_scheduling_policies &&
+        a.scheduling_state != nullptr &&
+        a.scheduling_state == b.scheduling_state &&
+        a.scheduling_state->sched_graph != nullptr &&
+        SharesLhsPriorityCell(*a.node, *b.node,
+                              config.enable_schedule_by_structure)) {
+      const DefaultSchedulerCore::SchedulingState& sched_state =
+          *a.scheduling_state;
+      // Match `ReadySetLt::ShouldScheduleAsyncDone` so occupying nodes that
+      // `kScheduleDone` unconditionally prefers over every non-occupying node
+      // remain in a strictly higher partition, while delayed `kSendDone` host
+      // ops (where `ShouldScheduleAsyncDone` returns false) stay inside the
+      // total unary tier ordering and cannot form a 3-cycle with `kLessStall`.
+      auto is_immediate_async_done =
+          [&sched_state](DefaultSchedulerCore::ScheduleCandidate& cand) {
+            const HloGraphNode& gn = *cand.node;
+            if (!gn.DoesOccupyAnyResource()) {
+              return false;
+            }
+            if (gn.GetOpcode() != HloOpcode::kSendDone ||
+                !gn.UsesResourceType(ResourceType::kSendHost).has_value() ||
+                sched_state.latency_estimator == nullptr) {
+              return true;
+            }
+            const HloGraphNode& start =
+                sched_state.sched_graph->GetNode(gn.GetInstr().operand(0));
+            const LatencyEstimator::TimeCost latency =
+                sched_state.latency_estimator->GetLatencyBetween(start, gn);
+            if (!cand.has_estimated_connected_send_ready_time) {
+              HloGraphNode::TimeCost start_ready_time = 0;
+              for (const HloEdge& succ : start.GetSuccessors()) {
+                if (succ.Target().GetReadyTime() >=
+                    std::numeric_limits<HloGraphNode::TimeCost>::max()) {
+                  return true;
+                }
+                start_ready_time =
+                    std::max(start_ready_time,
+                             succ.Latency() + succ.Target().GetReadyTime());
+              }
+              cand.set_estimated_connected_send_ready_time(start_ready_time);
+            }
+            return cand.estimated_connected_send_ready_time -
+                       sched_state.current_time <=
+                   latency;
+          };
+      const bool a_occ_ready = is_immediate_async_done(a);
+      const bool b_occ_ready = is_immediate_async_done(b);
+      if (!a_occ_ready && !b_occ_ready) {
+        auto is_async_start_of = [](const HloGraphNode* node,
+                                    HloOpcode inner) -> bool {
+          const HloInstruction& instr = node->GetInstr();
+          if (IsGPUSyncCollective(instr)) {
+            return false;
+          }
+          const CanonicalAsyncOp op = GpuGetCanonicalAsyncOp(instr);
+          return op.outer == HloOpcode::kAsyncStart && op.inner == inner;
+        };
+        auto is_node_resource_constrained =
+            [&sched_state](const HloGraphNode& node) -> bool {
+          for (const auto& [resource_type, usage_type] : node.GetResources()) {
+            auto max_it =
+                sched_state.max_concurrent_resource.find(resource_type);
+            auto res_it =
+                sched_state.resource_users_in_queue.find(resource_type);
+            if (max_it != sched_state.max_concurrent_resource.end() &&
+                max_it->second == 0 &&
+                res_it != sched_state.resource_users_in_queue.end() &&
+                res_it->second > 0) {
+              return true;
+            }
+          }
+          return false;
+        };
+        // Both `a` and `b` share the exact same pre-rule priority cell (force
+        // early/delay flags, structure class, and for
+        // `prioritize_compute_over_async_start`, async-resource flag and
+        // depth). Checking `matches_cell` ensures only truly comparable ready
+        // peers trigger a state-wide tier/queue shift, keeping the composed
+        // rule a strict weak ordering (`Key(x) = (tier(x), -fifo_depth(x))`).
+        auto matches_cell = [&](const HloGraphNode& node) -> bool {
+          return !node.IsScheduled() && node.GetOutdegree() == 0 &&
+                 node.GetAnnotation() == -1 && !node.DoesOccupyAnyResource() &&
+                 SharesLhsPriorityCell(node, *a.node,
+                                       config.enable_schedule_by_structure);
+        };
+
+        constexpr int64_t kDefaultCollRes =
+            ResourceTypeToIndex(GpuResourceType::kGpuAsyncStreamCollectives);
+        constexpr int64_t kScaleUpCollRes = ResourceTypeToIndex(
+            GpuResourceType::kGpuAsyncStreamScaleUpCollectives);
+
+        // Rule 1 state check: is an unannotated non-leaf `all-to-all-start`
+        // (`GetDepth() > 0`) currently ready in the same cell? Using a single
+        // state-wide boolean yields a total 3-tier strict weak ordering rather
+        // than a partial `(a2a, ag)` pairwise override that can cycle with
+        // `kLessStall`.
+        bool has_ready_nonleaf_a2a = false;
+        if (!prioritize_compute_over_async_start) {
+          const auto& in_flight = sched_state.resource_occupiers_in_flight;
+          // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+          for (const auto& [res_type, instrs] : in_flight) {
+            // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+            for (const HloInstruction* instr : instrs) {
+              if (instr == nullptr) {
+                continue;
+              }
+              const HloGraphNode* node =
+                  sched_state.sched_graph->GetNodePtr(instr);
+              if (node != nullptr && matches_cell(*node) &&
+                  is_async_start_of(node, HloOpcode::kAllToAll) &&
+                  node->GetDepth() > 0) {
+                has_ready_nonleaf_a2a = true;
+                break;
+              }
+            }
+            if (has_ready_nonleaf_a2a) {
+              break;
+            }
+          }
+        }
+
+        // Rule 3 state check: inside a `while` loop body, keep a *solo*
+        // in-flight `all-gather-start` open across independent non-collective
+        // compute (and device-only async fusion starts such as D2D
+        // `dynamic-slice` copies) when multi-overlap is enabled for that
+        // `all-gather`'s own resource type. Disengages as soon as a second
+        // `all-gather-done` opens (`inflight_ag == 2`).
+        const bool default_allows_overlap =
+            config.parallel_collective_overlap_limit > 1;
+        const bool scale_up_allows_overlap =
+            config.parallel_scale_up_collective_overlap_limit > 1;
+        const HloInstruction* solo_ag_instr = nullptr;
+        bool solo_ag_ready = false;
+        if (!prioritize_compute_over_async_start &&
+            (default_allows_overlap || scale_up_allows_overlap)) {
+          const HloComputation* parent = a.node->GetInstr().parent();
+          const bool is_while_body =
+              parent != nullptr && !parent->IsEntryComputation() &&
+              parent == b.node->GetInstr().parent() &&
+              absl::c_any_of(parent->caller_instructions(HloOpcode::kWhile),
+                             [parent](const HloInstruction* w) {
+                               return w->while_body() == parent;
+                             });
+          if (is_while_body) {
+            int64_t inflight_ag = 0;
+            for (int64_t res : {kDefaultCollRes, kScaleUpCollRes}) {
+              auto it = sched_state.resource_occupiers_in_flight.find(res);
+              if (it == sched_state.resource_occupiers_in_flight.end()) {
+                continue;
+              }
+              // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+              for (const HloInstruction* instr : it->second) {
+                if (instr != nullptr && instr != solo_ag_instr &&
+                    GpuGetCanonicalAsyncOp(*instr).inner ==
+                        HloOpcode::kAllGather) {
+                  solo_ag_instr = instr;
+                  ++inflight_ag;
+                  if (inflight_ag > 1) {
+                    break;
+                  }
+                }
+              }
+              if (inflight_ag > 1) {
+                break;
+              }
+            }
+            if (inflight_ag == 1 && solo_ag_instr != nullptr) {
+              if (const HloGraphNode* solo_node =
+                      sched_state.sched_graph->GetNodePtr(solo_ag_instr);
+                  solo_node != nullptr && matches_cell(*solo_node) &&
+                  is_async_start_of(solo_node, HloOpcode::kAllGather) &&
+                  !is_node_resource_constrained(*solo_node)) {
+                solo_ag_ready =
+                    (default_allows_overlap &&
+                     solo_node->DoesReleaseResource(kDefaultCollRes)) ||
+                    (scale_up_allows_overlap &&
+                     solo_node->DoesReleaseResource(kScaleUpCollRes));
+              }
+            }
+          }
+        }
+
+        // Unary 3-tier strict weak ordering key over all non-`occ_ready`
+        // candidates whenever Rule 1 (`has_ready_nonleaf_a2a`) or Rule 3
+        // (`solo_ag_ready`) is active:
+        //   tier 2: flat device compute, non-leaf `all-to-all-start`
+        //           (`GetDepth() > 0`), other async starts (such as
+        //           `reduce-scatter-start`, `all-reduce-start`, and non-host
+        //           D2D async fusions), and resource-constrained
+        //           `all-gather-start`.
+        //   tier 1: unconstrained `all-gather-start` eligible for deferral and
+        //           leaf (`GetDepth() == 0`) `all-to-all-start`.
+        //   tier 0: nested control flow (`kWhile`/`kConditional`/`kCall`),
+        //           `kSend`/`kSendDone`/`kRecv`/`kRecvDone` (including delayed
+        //           host `kSendDone`), synchronous/untracked collectives, and
+        //           host-offload (`MoveToHost` DUS fusion) `async-start`.
+        auto candidate_tier =
+            [&](const DefaultSchedulerCore::ScheduleCandidate& cand) -> int {
+          if (!has_ready_nonleaf_a2a && !solo_ag_ready) {
+            return 2;
+          }
+          const bool is_ag =
+              is_async_start_of(cand.node, HloOpcode::kAllGather);
+          const bool is_a2a =
+              is_async_start_of(cand.node, HloOpcode::kAllToAll);
+          if (is_ag && !cand.resource_constrained) {
+            if (has_ready_nonleaf_a2a) {
+              return 1;
+            }
+            if (&cand.node->GetInstr() == solo_ag_instr ||
+                (default_allows_overlap &&
+                 cand.node->DoesReleaseResource(kDefaultCollRes)) ||
+                (scale_up_allows_overlap &&
+                 cand.node->DoesReleaseResource(kScaleUpCollRes))) {
+              return 1;
+            }
+          }
+          if (is_a2a) {
+            return cand.node->GetDepth() > 0 ? 2 : 1;
+          }
+          const HloInstruction& instr = cand.node->GetInstr();
+          switch (instr.opcode()) {
+            case HloOpcode::kWhile:
+            case HloOpcode::kConditional:
+            case HloOpcode::kCall:
+            case HloOpcode::kSend:
+            case HloOpcode::kSendDone:
+            case HloOpcode::kRecv:
+            case HloOpcode::kRecvDone:
+              return 0;
+            default:
+              break;
+          }
+          if (!cand.node->DoesReleaseAnyResource()) {
+            if (IsGPUSyncCollective(instr) ||
+                hlo_query::IsCollectiveCommunicationOp(instr.opcode())) {
+              return 0;
+            }
+            return 2;
+          }
+          if (instr.opcode() == HloOpcode::kAsyncStart) {
+            const HloInstruction* wrapped = instr.async_wrapped_instruction();
+            if (wrapped != nullptr && wrapped->opcode() == HloOpcode::kFusion &&
+                absl::c_any_of(wrapped->fused_instructions(), IsDUSWithHost)) {
+              return 0;
+            }
+          }
+          return 2;
+        };
+
+        const int a_tier = candidate_tier(a);
+        const int b_tier = candidate_tier(b);
+        if (a_tier != b_tier) {
+          const char* reason =
+              solo_ag_ready ? "kDelaySoloWhileAllGatherStartForCompute"
+                            : "kPrioritizeAllToAllStartBeforeAllGatherStart";
+          return DefaultSchedulerCore::CandidateResult{a_tier > b_tier ? a : b,
+                                                       reason};
+        }
+
+        // Rule 2 (`kFifoCollectiveStartOrder`): when all non-P2P collectives
+        // share a single FIFO execution stream (`CommunicationStreamId(0)`),
+        // keep same-kind `all-gather` and `all-reduce` async collectives in
+        // monotonic FIFO deadline order without introducing cycles against
+        // `kLessStall`. Compute each candidate's unary queue depth = count of
+        // strictly earlier-`done` (smaller bottom-up `GetReadyTime()`, breaking
+        // ties by `new_sequence_reversed` index) ready peers of the same kind
+        // and `resource_constrained` state in `resource_occupiers_in_flight`.
+        // The FIFO head and every non-FIFO candidate have depth 0 (so they fall
+        // through to `kLessStall` cleanly); strictly later non-head starts have
+        // depth >= 1 and are postponed until earlier-`done` peers are emitted.
+        if (single_collective_stream) {
+          auto is_fifo_stream_node = [](const HloGraphNode& node) -> bool {
+            const HloInstruction& instr = node.GetInstr();
+            if (IsGPUSyncCollective(instr)) {
+              return false;
+            }
+            const CanonicalAsyncOp op = GpuGetCanonicalAsyncOp(instr);
+            if (op.outer != HloOpcode::kAsyncStart ||
+                (op.inner != HloOpcode::kAllGather &&
+                 op.inner != HloOpcode::kAllReduce)) {
+              return false;
+            }
+            return node.DoesReleaseResource(kDefaultCollRes) ||
+                   node.DoesReleaseResource(kScaleUpCollRes);
+          };
+          auto get_done_node =
+              [](const HloGraphNode& start) -> const HloGraphNode* {
+            const HloComputation* parent = start.GetInstr().parent();
+            const int64_t max_hops =
+                parent != nullptr ? parent->instruction_count() : 64;
+            const HloGraphNode* cur = &start;
+            for (int64_t hop = 0; hop < max_hops; ++hop) {
+              const HloGraphNode* next = nullptr;
+              for (const HloEdge& edge : cur->GetSuccessors()) {
+                const HloGraphNode& succ = edge.Target();
+                if (!succ.IsScheduled() ||
+                    succ.GetInstr().operand_count() == 0 ||
+                    succ.GetInstr().operand(0) != &cur->GetInstr()) {
+                  continue;
+                }
+                const CanonicalAsyncOp op =
+                    GpuGetCanonicalAsyncOp(succ.GetInstr());
+                if (op.outer == HloOpcode::kAsyncDone) {
+                  return &succ;
+                }
+                if (succ.GetInstr().opcode() == HloOpcode::kAsyncUpdate) {
+                  next = &succ;
+                  break;
+                }
+              }
+              if (next == nullptr) {
+                break;
+              }
+              cur = next;
+            }
+            return nullptr;
+          };
+          auto done_precedes_bottom_up = [&sched_state](
+                                             const HloGraphNode& lhs,
+                                             const HloGraphNode& rhs) -> bool {
+            if (&lhs == &rhs) {
+              return false;
+            }
+            const HloGraphNode::TimeCost lhs_time = lhs.GetReadyTime();
+            const HloGraphNode::TimeCost rhs_time = rhs.GetReadyTime();
+            if (lhs_time != rhs_time) {
+              return lhs_time < rhs_time;
+            }
+            const HloInstruction* lhs_instr = &lhs.GetInstr();
+            const HloInstruction* rhs_instr = &rhs.GetInstr();
+            for (const HloInstruction* instr :
+                 sched_state.new_sequence_reversed) {
+              if (instr == lhs_instr) {
+                return true;
+              }
+              if (instr == rhs_instr) {
+                return false;
+              }
+            }
+            return false;
+          };
+          auto fifo_queue_depth =
+              [&](const DefaultSchedulerCore::ScheduleCandidate& cand)
+              -> int64_t {
+            if (cand.node->GetAnnotation() != -1 ||
+                !is_fifo_stream_node(*cand.node)) {
+              return 0;
+            }
+            const HloGraphNode* cand_done = get_done_node(*cand.node);
+            if (cand_done == nullptr) {
+              return 0;
+            }
+            const HloOpcode inner_op =
+                GpuGetCanonicalAsyncOp(cand.node->GetInstr()).inner;
+            int64_t depth = 0;
+            absl::InlinedVector<const HloInstruction*, 8> seen;
+            for (int64_t res : {kDefaultCollRes, kScaleUpCollRes}) {
+              auto it = sched_state.resource_occupiers_in_flight.find(res);
+              if (it == sched_state.resource_occupiers_in_flight.end()) {
+                continue;
+              }
+              // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+              for (const HloInstruction* instr : it->second) {
+                if (instr == nullptr || instr == &cand.node->GetInstr() ||
+                    absl::c_linear_search(seen, instr)) {
+                  continue;
+                }
+                seen.push_back(instr);
+                const HloGraphNode* other =
+                    sched_state.sched_graph->GetNodePtr(instr);
+                if (other == nullptr || !matches_cell(*other) ||
+                    !is_fifo_stream_node(*other) ||
+                    GpuGetCanonicalAsyncOp(*instr).inner != inner_op ||
+                    is_node_resource_constrained(*other) !=
+                        cand.resource_constrained) {
+                  continue;
+                }
+                if (prioritize_compute_over_async_start &&
+                    other->GetDepth() != cand.node->GetDepth()) {
+                  continue;
+                }
+                const HloGraphNode* other_done = get_done_node(*other);
+                if (other_done != nullptr &&
+                    done_precedes_bottom_up(*other_done, *cand_done)) {
+                  ++depth;
+                }
+              }
+            }
+            return depth;
+          };
+          const int64_t a_fifo_depth = fifo_queue_depth(a);
+          const int64_t b_fifo_depth = fifo_queue_depth(b);
+          if (a_fifo_depth != b_fifo_depth) {
+            return DefaultSchedulerCore::CandidateResult{
+                a_fifo_depth < b_fifo_depth ? a : b,
+                "kFifoCollectiveStartOrder"};
+          }
         }
       }
     }

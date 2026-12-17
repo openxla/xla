@@ -429,6 +429,17 @@ TEST(DebugOptions, CollectivePeerOpRewritesFlagDefaultAndParsing) {
   EXPECT_TRUE(opts.xla_gpu_experimental_collective_peer_op_rewrites());
 }
 
+TEST(DebugOptions, LhsEarlySchedulingRulesFlagDefaultAndParsing) {
+  DebugOptions opts = DefaultDebugOptionsIgnoringFlags();
+  EXPECT_FALSE(opts.xla_gpu_experimental_enable_lhs_early_scheduling_rules());
+  std::vector<tsl::Flag> flags;
+  MakeDebugOptionsFlags(&flags, &opts);
+  std::vector<std::string> flag_args = {
+      "--xla_gpu_experimental_enable_lhs_early_scheduling_rules=true"};
+  EXPECT_TRUE(tsl::Flags::Parse(flag_args, flags));
+  EXPECT_TRUE(opts.xla_gpu_experimental_enable_lhs_early_scheduling_rules());
+}
+
 TEST(DebugOptions, CollectiveKernelsFlagNoDuplicates) {
   // Parsing the same value twice should not produce duplicates.
   DebugOptions opts;

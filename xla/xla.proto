@@ -2191,7 +2191,13 @@ message DebugOptions {
   // updated in place, or an operand of a custom call, dot or convolution).
   optional bool xla_gpu_experimental_while_loop_sink_broadcast_constants = 601;
 
-  // Next id: 602
+  // When true, enables the GPU bottom-up latency-hiding scheduler early
+  // tiebreakers for FIFO `all-gather`/`all-reduce` start ordering, non-leaf
+  // `all-to-all-start` prioritization, and solo `while`-body `all-gather-start`
+  // overlap deferral.
+  optional bool xla_gpu_experimental_enable_lhs_early_scheduling_rules = 605;
+
+  // Next id: 606
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.
