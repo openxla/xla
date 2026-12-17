@@ -1,4 +1,4 @@
-/* Copyright 2023 The OpenXLA Authors.
+/* Copyright 2026 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -59,6 +59,19 @@ TEST(InProcessCommunicatorTest, BroadcastHandlesOverlappingRootBuffer) {
   for (auto& thread : threads) {
     thread.join();
   }
+}
+
+TEST(InProcessCommunicatorTest, BroadcastRejectsPackedTypes) {
+  const std::vector<GlobalDeviceId> devices = {GlobalDeviceId(0)};
+  const RendezvousKey key(RunId(1), devices, devices.size(),
+                          RendezvousKey::CollectiveOpKind::kCrossModule, 0);
+  InProcessCommunicator comm(0, devices.size());
+  CpuCollectives::Executor executor(key, absl::Seconds(10));
+  EXPECT_EQ(comm.Broadcast(se::DeviceAddressBase(), se::DeviceAddressBase(), S4,
+                           0, RankId(0), executor)
+                .Await()
+                .code(),
+            absl::StatusCode::kInvalidArgument);
 }
 
 TEST(InProcessCommunicatorTest, BroadcastRejectsDisagreementOnRoot) {

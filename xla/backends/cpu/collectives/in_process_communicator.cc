@@ -342,7 +342,7 @@ static absl::Status ReduceScatterOp(
 }
 
 //===----------------------------------------------------------------------===//
-// AllGather
+// Broadcast
 //===----------------------------------------------------------------------===//
 
 struct BroadcastParticipant {
@@ -366,7 +366,8 @@ absl::StatusOr<BroadcastPlan> PrepareBroadcast(
   const auto& first = participants.front();
   if (first.root.value() < 0 ||
       static_cast<uint64_t>(first.root.value()) >= participants.size() ||
-      !primitive_util::IsArrayType(first.dtype)) {
+      !primitive_util::IsArrayType(first.dtype) ||
+      primitive_util::IsSubByteNonPredType(first.dtype)) {
     return absl::InvalidArgumentError("Invalid broadcast root or datatype");
   }
   const auto root = static_cast<size_t>(first.root.value());
@@ -414,6 +415,10 @@ class BroadcastOperation {
   const size_t bytes_;
   OpParticipants<BroadcastParticipant> participants_;
 };
+
+//===----------------------------------------------------------------------===//
+// AllGather
+//===----------------------------------------------------------------------===//
 
 struct AllGatherParticipant {
   size_t rank;

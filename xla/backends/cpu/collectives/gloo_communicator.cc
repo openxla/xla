@@ -46,6 +46,7 @@ limitations under the License.
 #include "gloo/transport/device.h"
 #include "gloo/transport/unbound_buffer.h"
 #include "gloo/types.h"
+#include "tsl/platform/fingerprint.h"
 #include "xla/backends/cpu/collectives/cpu_collectives.h"
 #include "xla/backends/cpu/collectives/gloo_reduce_scatter.h"
 #include "xla/core/collectives/communicator.h"
@@ -58,7 +59,6 @@ limitations under the License.
 #include "xla/stream_executor/device_address.h"
 #include "xla/types.h"
 #include "xla/xla_data.pb.h"
-#include "tsl/platform/fingerprint.h"
 
 namespace xla::cpu {
 
@@ -422,7 +422,8 @@ Future<> GlooCommunicator::Broadcast(se::DeviceAddressBase send_buffer,
   if (root.value() < 0 || static_cast<uint64_t>(root.value()) >= num_ranks_) {
     return absl::InvalidArgumentError("Broadcast root is outside the clique");
   }
-  if (!primitive_util::IsArrayType(dtype)) {
+  if (!primitive_util::IsArrayType(dtype) ||
+      primitive_util::IsSubByteNonPredType(dtype)) {
     return absl::InvalidArgumentError("Invalid broadcast datatype");
   }
   const size_t width = primitive_util::ByteWidth(dtype);
@@ -431,7 +432,6 @@ Future<> GlooCommunicator::Broadcast(se::DeviceAddressBase send_buffer,
       (is_root && count > send_buffer.size() / width)) {
     return absl::InvalidArgumentError("Broadcast buffer is too small");
   }
-  const uint32_t tag = NextTag(cpu_executor->rendezvous_key());
   if (count == 0) {
     return absl::OkStatus();
   }
@@ -444,6 +444,7 @@ Future<> GlooCommunicator::Broadcast(se::DeviceAddressBase send_buffer,
   }
 
   try {
+    const uint32_t tag = NextTag(cpu_executor->rendezvous_key());
     gloo::BroadcastOptions options(context_);
     options.setRoot(root.value());
     options.setTag(tag);

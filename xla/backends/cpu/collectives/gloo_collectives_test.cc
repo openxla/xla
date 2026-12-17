@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/backends/cpu/collectives/gloo_collectives.h"
 
+#include <gmock/gmock.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -29,7 +30,6 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include <gmock/gmock.h>
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
@@ -174,6 +174,11 @@ TEST(GlooCollectives, BroadcastRejectsInvalidRootAndBuffers) {
                                 /*num_ranks=*/2);
   CpuCollectives::Executor executor(
       MakeRendezvousKey({GlobalDeviceId(0), GlobalDeviceId(1)}), kTimeout);
+  EXPECT_THAT(communicator
+                  .Broadcast(se::DeviceAddressBase(), se::DeviceAddressBase(),
+                             S4, 0, RankId(0), executor)
+                  .Await(),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
   EXPECT_THAT(communicator
                   .Broadcast(se::DeviceAddressBase(), se::DeviceAddressBase(),
                              U8, 0, RankId(-1), executor)
