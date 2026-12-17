@@ -129,6 +129,13 @@ struct DimTile {
       const TilingSpace& space,
       llvm::ArrayRef<std::pair<SymbolicExpr, Interval>> constraints = {});
 
+  // Returns true if any expression in this DimTile depends on `var`.
+  bool DependsOnVariable(VariableID var) const;
+
+  // Returns true if any expression in this DimTile depends on any variable in
+  // `variables`.
+  bool DependsOnVariables(llvm::ArrayRef<VariableID> variables) const;
+
   std::string ToString() const;
 
   template <typename Sink>
@@ -191,6 +198,12 @@ class OpTile {
   }
   int64_t num_dim_tiles() const { return dim_tiles_.size(); }
   int64_t num_replica_ids() const { return replica_ids_.size(); }
+
+  // Returns the canonical ordered list of flat VariableIDs for multi-tile
+  // variables referenced by `dim_tiles_`: multi-tile RTVars (`2*D + rt_id`) in
+  // `rt_vars_` order.
+  llvm::SmallVector<VariableID> GetMultiTileVarIds() const;
+  bool IsMultiTile() const;
 
   absl::StatusOr<llvm::SmallVector<int64_t>> GetStaticTileSizes() const;
   absl::StatusOr<llvm::SmallVector<int64_t>> GetStaticTileStrides() const;

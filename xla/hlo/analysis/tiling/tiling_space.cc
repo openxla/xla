@@ -200,6 +200,15 @@ std::string TilingSpace::DimensionInfo::ToString() const {
   return ss.str();
 }
 
+bool TilingSpace::RTVarInfo::is_index_tensor() const {
+  if (!index_vector_slice.has_value() || hlo == nullptr) {
+    return false;
+  }
+  int64_t rank = hlo->shape().dimensions().size();
+  int64_t num_index_dims = rank - (index_vector_slice->dim < rank ? 1 : 0);
+  return num_index_dims > 0;
+}
+
 void TilingSpace::AppendDimension(const HloInstruction* hlo,
                                   int64_t dim_position, int64_t dim_size,
                                   DimensionSemantics dim_type) {
@@ -208,15 +217,17 @@ void TilingSpace::AppendDimension(const HloInstruction* hlo,
   hlo_to_dimension_[std::make_pair(hlo, dim_position)] = &dimensions_.back();
 }
 
-void TilingSpace::AppendRTVar(const HloInstruction* hlo, int64_t operand_id,
-                              const HloInstruction* rt_var,
-                              int64_t upper_bound) {
+void TilingSpace::AppendRTVar(
+    const HloInstruction* hlo, int64_t operand_id, const HloInstruction* rt_var,
+    int64_t upper_bound,
+    std::optional<RTVarInfo::IndexVectorSlice> index_vector_slice) {
   rt_vars_.push_back(RTVarInfo{
       static_cast<int64_t>(rt_vars_.size()),
       Interval{0, upper_bound},
       rt_var,
+      index_vector_slice,
   });
-  hlo_to_rt_var_[std::make_pair(hlo, operand_id)] = &rt_vars_.back();
+  hlo_to_rt_var_[std::make_pair(hlo, operand_id)].push_back(&rt_vars_.back());
 }
 
 absl::Status TilingSpace::ProcessInstruction(const HloInstruction& hlo) {
@@ -510,7 +521,9 @@ absl::Status TilingSpace::ProcessGather(const HloInstruction& hlo) {
   int64_t slice_size = gather->gather_slice_sizes()[indexed_dim];
   const Shape& operand_shape = gather->operand(0)->shape();
   AppendRTVar(&hlo, /*operand_id=*/1, gather->operand(1),
-              operand_shape.dimensions(indexed_dim) - slice_size);
+              operand_shape.dimensions(indexed_dim) - slice_size,
+              RTVarInfo::IndexVectorSlice{/*dim=*/dnums.index_vector_dim(),
+                                          /*index=*/0});
   return absl::OkStatus();
 }
 
@@ -593,10 +606,21 @@ bool TilingSpace::HasPerPeerBuffer(const HloInstruction& hlo,
 }
 
 std::optional<const TilingSpace::RTVarInfo*> TilingSpace::GetRTVarInfo(
+    const HloInstruction& hlo, int64_t operand_id,
+    int64_t index_vector_coord) const {
+  auto it = hlo_to_rt_var_.find(std::make_pair(&hlo, operand_id));
+  if (it == hlo_to_rt_var_.end() || index_vector_coord < 0 ||
+      index_vector_coord >= static_cast<int64_t>(it->second.size())) {
+    return std::nullopt;
+  }
+  return it->second[index_vector_coord];
+}
+
+absl::Span<const TilingSpace::RTVarInfo* const> TilingSpace::GetRTVarInfos(
     const HloInstruction& hlo, int64_t operand_id) const {
   auto it = hlo_to_rt_var_.find(std::make_pair(&hlo, operand_id));
   if (it == hlo_to_rt_var_.end()) {
-    return std::nullopt;
+    return {};
   }
   return it->second;
 }
@@ -835,8 +859,12 @@ std::unique_ptr<TilingSpace> TilingSpace::Clone(
   // Populating an unordered map from another unordered map is order-independent
   // since keys are unique and elements are only accessed via direct lookups.
   // NOLINTNEXTLINE
-  for (const auto& [key, rt_var_ptr] : hlo_to_rt_var_) {
-    cloned->hlo_to_rt_var_[key] = &cloned->rt_vars_[rt_var_ptr->id];
+  for (const auto& [key, rt_var_ptrs] : hlo_to_rt_var_) {
+    auto& cloned_vec = cloned->hlo_to_rt_var_[key];
+    cloned_vec.reserve(rt_var_ptrs.size());
+    for (const RTVarInfo* rt_var_ptr : rt_var_ptrs) {
+      cloned_vec.push_back(&cloned->rt_vars_[rt_var_ptr->id]);
+    }
   }
 
   cloned->tiled_roots_.reserve(tiled_roots_.size());
