@@ -727,5 +727,22 @@ ENTRY main {
   EXPECT_TRUE(RunAndCompareNoHloPasses(kHloText, ErrorSpec{1e-5, 1e-5}));
 }
 
+TEST_F(TensorIrCommandBufferTest, ShiftLeftS8) {
+  constexpr absl::string_view kHloText = R"(
+fused_computation {
+  p0 = s8[32,256] parameter(0)
+  c = s8[] constant(2)
+  shifts = s8[32,256] broadcast(s8[] c), dimensions={}
+  ROOT r = s8[32,256] shift-left (p0, shifts)
+}
+
+ENTRY main {
+  p0 = s8[32,256] parameter(0)
+  ROOT fusion = s8[32,256] fusion(p0), kind=kCustom, calls=fused_computation,
+    backend_config={"fusion_backend_config":{"kind":"__tensorir","tensor_ir_fusion_config":{}}}
+})";
+  EXPECT_TRUE(RunAndCompareNoHloPasses(kHloText, ErrorSpec{1e-5, 1e-5}));
+}
+
 }  // namespace
 }  // namespace xla::gpu

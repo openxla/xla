@@ -166,3 +166,16 @@ test_or_bitwise {
   %p1 = s32[8,16] parameter(1)
   %out = s32[8,16] or(%p0, %p1)
 }
+
+// -----
+
+// CHECK-LABEL: @test_shift_left
+// CHECK-SAME: %[[ARG0:.*]]: tensor<8x16xsi32>, %[[ARG1:.*]]: tensor<8x16xsi32>
+// CHECK: %[[OUT:.*]] = shift_left %[[ARG0]], %[[ARG1]]
+// CHECK: results %[[OUT]]
+
+test_shift_left {
+  %p0 = s32[8,16] parameter(0)
+  %p1 = s32[8,16] parameter(1)
+  %out = s32[8,16] shift-left(%p0, %p1)
+}
