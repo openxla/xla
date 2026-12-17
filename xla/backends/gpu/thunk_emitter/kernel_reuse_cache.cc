@@ -18,9 +18,12 @@ limitations under the License.
 #include <limits>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/functional/function_ref.h"
@@ -77,6 +80,36 @@ absl::Status SetFileContent(absl::string_view path, absl::string_view content) {
   ABSL_RETURN_IF_ERROR(file->Close());
 
   return env->RenameFile(tmppath, std::string(path));
+}
+
+std::string ComputeFingerprint(
+    const HloComputation* fused_computation,
+    const emitters::KernelArguments& kernel_arguments,
+    absl::string_view discriminator) {
+  std::string fingerprint = emitters::GetComputationFingerprint(
+      fused_computation, kernel_arguments.args(), discriminator);
+  VLOG(4) << "Fingerprint: ";
+  XLA_VLOG_LINES(4, fingerprint);
+  return fingerprint;
+}
+
+tsl::Future<KernelReuseCache::Kernel> ToKernelFuture(
+    tsl::Future<KernelReuseCache::Entry> entry_future,
+    emitters::KernelArguments kernel_arguments) {
+  return entry_future.Map([kernel_arguments = std::move(kernel_arguments)](
+                              const KernelReuseCache::Entry& entry) mutable {
+    return KernelReuseCache::Kernel{
+        GpuKernelSpec{
+            entry.kernel_name,
+            entry.launch_dimensions,
+            std::move(kernel_arguments),
+            entry.shmem_bytes,
+            entry.use_pdl,
+            entry.tma_metadata,
+        },
+        entry.binary,
+    };
+  });
 }
 }  // namespace
 
@@ -184,11 +217,9 @@ KernelReuseCache::GetWithStatus(
     const emitters::KernelArguments& kernel_arguments,
     absl::string_view discriminator,
     absl::FunctionRef<tsl::Future<KernelReuseCache::Entry>()> generator) {
-  std::string fingerprint = emitters::GetComputationFingerprint(
-      fused_computation, kernel_arguments.args(), discriminator);
-  VLOG(4) << "Fingerprint: ";
-  XLA_VLOG_LINES(4, fingerprint);
-  return GetWithStatus(std::move(fingerprint), kernel_arguments, generator);
+  return GetWithStatus(
+      ComputeFingerprint(fused_computation, kernel_arguments, discriminator),
+      kernel_arguments, generator);
 }
 
 std::pair<tsl::Future<KernelReuseCache::Kernel>, bool>
@@ -207,21 +238,79 @@ KernelReuseCache::GetWithStatus(
     it = cache_.insert({std::move(fingerprint), generator()}).first;
   }
 
-  return {it->second.Map(
-              [kernel_arguments](const KernelReuseCache::Entry& entry) mutable {
-                return KernelReuseCache::Kernel{
-                    GpuKernelSpec{
-                        entry.kernel_name,
-                        entry.launch_dimensions,
-                        std::move(kernel_arguments),
-                        entry.shmem_bytes,
-                        entry.use_pdl,
-                        entry.tma_metadata,
-                    },
-                    entry.binary,
-                };
-              }),
-          cached};
+  return {ToKernelFuture(it->second, kernel_arguments), cached};
+}
+
+SharedKernelCache::SharedKernelCache(int64_t max_entries)
+    : max_entries_(max_entries) {
+  CHECK_GT(max_entries_, 0);
+}
+
+std::pair<tsl::Future<KernelReuseCache::Kernel>, bool>
+SharedKernelCache::GetWithStatus(
+    absl::string_view key_prefix, std::string fingerprint,
+    const emitters::KernelArguments& kernel_arguments,
+    absl::FunctionRef<tsl::Future<KernelReuseCache::Entry>()> generator) {
+  std::pair<std::string, std::string> key{std::string(key_prefix),
+                                          std::move(fingerprint)};
+  tsl::Promise<KernelReuseCache::Entry> promise;
+  tsl::Future<KernelReuseCache::Entry> future;
+  {
+    absl::MutexLock lock(m_);
+    auto it = entries_.find(key);
+    if (it != entries_.end() &&
+        (!it->second.IsReady() || it->second.Await().ok())) {
+      return {ToKernelFuture(it->second, kernel_arguments), true};
+    }
+    if (it == entries_.end() &&
+        static_cast<int64_t>(entries_.size()) >= max_entries_) {
+      entries_.clear();
+    }
+    std::tie(promise, future) = tsl::MakePromise<KernelReuseCache::Entry>();
+    entries_.insert_or_assign(std::move(key), future);
+  }
+
+  generator().OnReady(
+      [promise = std::move(promise)](
+          const absl::StatusOr<KernelReuseCache::Entry>& entry) mutable {
+        promise.Set(entry);
+      });
+  return {ToKernelFuture(std::move(future), kernel_arguments), false};
+}
+
+KernelCacheView::KernelCacheView(KernelReuseCache* absl_nonnull cache)
+    : target_(cache) {
+  CHECK(cache != nullptr);
+}
+
+KernelCacheView::KernelCacheView(SharedKernelCache* absl_nonnull cache,
+                                 std::string key_prefix)
+    : target_(SharedTarget{cache, std::move(key_prefix)}) {
+  CHECK(cache != nullptr);
+}
+
+std::pair<tsl::Future<KernelReuseCache::Kernel>, bool>
+KernelCacheView::GetWithStatus(
+    const HloComputation* fused_computation,
+    const emitters::KernelArguments& kernel_arguments,
+    absl::string_view discriminator,
+    absl::FunctionRef<tsl::Future<KernelReuseCache::Entry>()> generator) {
+  return GetWithStatus(
+      ComputeFingerprint(fused_computation, kernel_arguments, discriminator),
+      kernel_arguments, generator);
+}
+
+std::pair<tsl::Future<KernelReuseCache::Kernel>, bool>
+KernelCacheView::GetWithStatus(
+    std::string fingerprint, const emitters::KernelArguments& kernel_arguments,
+    absl::FunctionRef<tsl::Future<KernelReuseCache::Entry>()> generator) {
+  if (auto* local_cache = std::get_if<KernelReuseCache*>(&target_)) {
+    return (*local_cache)
+        ->GetWithStatus(std::move(fingerprint), kernel_arguments, generator);
+  }
+  const auto& shared = std::get<SharedTarget>(target_);
+  return shared.cache->GetWithStatus(shared.key_prefix, std::move(fingerprint),
+                                     kernel_arguments, generator);
 }
 
 }  // namespace xla::gpu
