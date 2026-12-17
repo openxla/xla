@@ -143,7 +143,9 @@ TEST_F(ConstantFillCopyRewriterTest, PreservesCopyOrderingForLateConsumers) {
   copy = f32[512,512]{1,0} copy(fill), control-predecessors={predecessor, other}
   early = f32[512,512]{1,0} negate(fill), control-predecessors={copy}
   late = f32[512,512]{1,0} add(early, copy)
-  ROOT result = (f32[512,512]{1,0}, f32[512,512]{1,0}) tuple(late, copy))"}});
+  view = f32[262144]{0} bitcast(copy)
+  ROOT result = (f32[512,512]{1,0}, f32[262144]{0}) tuple(late, view),
+      control-predecessors={copy})"}});
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
   HloComputation* entry = module->entry_computation();
   const HloInstruction* fill = entry->GetInstructionWithName("fill");
@@ -161,7 +163,12 @@ TEST_F(ConstantFillCopyRewriterTest, PreservesCopyOrderingForLateConsumers) {
                   entry->GetInstructionWithName("predecessor"),
                   entry->GetInstructionWithName("other")));
   EXPECT_THAT(early->control_predecessors(), ::testing::ElementsAre(copy));
-  const HloInstruction* replacement = entry->root_instruction()->operand(1);
+  // The result already depends on the copy through the bitcast, but the
+  // separate control edge to early still justifies splitting the fill.
+  const HloInstruction* result = entry->root_instruction();
+  EXPECT_THAT(result->control_predecessors(), ::testing::ElementsAre(copy));
+  ASSERT_EQ(result->operand(1)->opcode(), HloOpcode::kBitcast);
+  const HloInstruction* replacement = result->operand(1)->operand(0);
   ExpectRematerializedFill(replacement, fill);
   EXPECT_EQ(entry->GetInstructionWithName("late")->operand(1), replacement);
   EXPECT_THAT(replacement->control_predecessors(),
@@ -514,6 +521,13 @@ INSTANTIATE_TEST_SUITE_P(
   copy = f32[512,512]{1,0} copy(fill)
   early = f32[512,512]{1,0} negate(fill)
   ROOT late = f32[512,512]{1,0} add(early, copy),
+      control-predecessors={copy})"}}},
+        RejectedCopy{"ControlSuccessorUsesCopyThroughBitcasts", {{kRootCopy, R"(
+  copy = f32[512,512]{1,0} copy(fill)
+  flat = f32[262144]{0} bitcast(copy)
+  view = f32[512,512]{1,0} bitcast(flat)
+  early = f32[512,512]{1,0} negate(fill)
+  ROOT late = f32[512,512]{1,0} add(early, view),
       control-predecessors={copy})"}}},
         RejectedCopy{"FillControlDependency",
                      {{"calls=fill_body",

@@ -56,19 +56,20 @@ bool IsConstantOrIotaFillBody(const HloComputation& computation) {
          hlo_query::IsBroadcastOfScalarConstant(*root);
 }
 
+bool ConsumesCopy(const HloInstruction& succ, const HloInstruction& copy) {
+  return absl::c_any_of(succ.operands(), [&](const HloInstruction* operand) {
+    while (operand->opcode() == HloOpcode::kBitcast) {
+      operand = operand->operand(0);
+    }
+    return operand == &copy;
+  });
+}
+
 Decision CanReplaceCopyWithFill(const HloInstruction& copy) {
   const HloInstruction* source = copy.operand(0);
   if (!copy.shape().IsArray() || copy.shape() != source->shape() ||
       copy.has_sharding() || copy.IsDead()) {
     return Decision::Forbid("Copy changes layout, has sharding, or is dead");
-  }
-  // Keeping a copy just for ordering costs an extra launch. Only do this if
-  // a control successor can require the copy before its data consumers.
-  if (copy.HasControlDependencies() &&
-      absl::c_all_of(
-          copy.control_successors(),
-          [&](const HloInstruction* succ) { return succ->IsUserOf(&copy); })) {
-    return Decision::Forbid("No separate control successor");
   }
   const HloInstruction* fill = source;
   if (source->opcode() == HloOpcode::kBitcast) {
@@ -93,6 +94,21 @@ Decision CanReplaceCopyWithFill(const HloInstruction& copy) {
   }
   if (ShapeUtil::ByteSizeOfElements(copy.shape()) < kMinFillBytes) {
     return Decision::Forbid("Fill is too small to split");
+  }
+  // A control edge to a consumer of the copy's buffer adds no ordering
+  // beyond the data dependency, even if bitcasts intervene.
+  if (copy.HasControlDependencies()) {
+    if (copy.control_successors().empty()) {
+      return Decision::Forbid("Copy has only control predecessors");
+    }
+    if (absl::c_all_of(copy.control_successors(),
+                       [&](const HloInstruction* succ) {
+                         return ConsumesCopy(*succ, copy);
+                       })) {
+      return Decision::Forbid(
+          "All control successors consume the copy directly or through "
+          "bitcasts");
+    }
   }
   // Leave copies feeding the same consumer for CopyFusion. A separate
   // control successor can still force a copy early even in this case, and
