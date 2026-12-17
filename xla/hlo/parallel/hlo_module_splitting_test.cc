@@ -23,6 +23,10 @@ limitations under the License.
 #include "absl/container/flat_hash_set.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_computation.h"
+#include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/parallel/hlo_module_linking.h"
+#include "xla/hlo/parallel/hlo_parallel_utils.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/service/compiler.h"
 #include "xla/service/platform_util.h"
@@ -391,6 +395,346 @@ ENTRY %main() -> f32[] {
                                      /*executor=*/nullptr,
                                      Compiler::CompileOptions{}));
   }
+}
+
+TEST_F(SplittingTest, SplitWithCallPredicateAndLinkComputationInto) {
+  constexpr absl::string_view module_text = R"(
+HloModule split_with_predicate_module, input_output_alias={ {}: (0, {}, may-alias) }
+
+%helper (x: f32[]) -> f32[] {
+  %x = f32[] parameter(0)
+  ROOT %sq = f32[] multiply(f32[] %x, f32[] %x)
+}
+
+%late_callee (p: f32[]) -> f32[] {
+  %p = f32[] parameter(0)
+  %h = f32[] call(f32[] %p), to_apply=%helper
+  ROOT %out = f32[] exponential(f32[] %h)
+}
+
+ENTRY %main (arg: f32[]) -> f32[] {
+  %arg = f32[] parameter(0)
+  %c0 = f32[] call(f32[] %arg), to_apply=%late_callee, frontend_attributes={inlineable="xla_late"}
+  %c1 = f32[] call(f32[] %c0), to_apply=%late_callee, frontend_attributes={inlineable="xla_late"}
+  ROOT %res = f32[] call(f32[] %c1), to_apply=%helper
+})";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(module_text));
+  ASSERT_OK_AND_ASSIGN(auto buckets,
+                       GroupComputationsForSplitting(*module, IsXlaLateCall));
+  // Only ENTRY %main and %late_callee are split boundaries; %helper is cloned
+  // into each split that calls it.
+  EXPECT_EQ(buckets.size(), 2);
+
+  ASSERT_OK_AND_ASSIGN(auto split_group,
+                       CreateHloModuleSplitGroup(*module, IsXlaLateCall));
+  EXPECT_EQ(split_group->module_splits.size(), 2);
+
+  ASSERT_OK_AND_ASSIGN(
+      const HloComputation* split_root,
+      split_group->GetClonedComputation(module->entry_computation()));
+  ASSERT_NE(split_root, nullptr);
+  EXPECT_TRUE(
+      split_root->parent()->input_output_alias_config().ParameterHasAlias(0,
+                                                                          {}));
+
+  ASSERT_OK(LinkComputationInto(module.get(), split_group->linking_manifest,
+                                split_root));
+  EXPECT_TRUE(module->input_output_alias_config().ParameterHasAlias(0, {}));
+  // Linked module has main, late_callee, and the cloned helper computations.
+  EXPECT_GE(module->computation_count(), 3);
+}
+
+TEST_F(SplittingTest, AdvProbeNestedLateCallInsideNonSplitCallAndWhile) {
+  constexpr absl::string_view module_text = R"(
+HloModule nested_late_call_module
+
+%late_leaf_a (x: f32[]) -> f32[] {
+  %x = f32[] parameter(0)
+  ROOT %sq = f32[] multiply(f32[] %x, f32[] %x)
+}
+
+%late_leaf_b (x: f32[]) -> f32[] {
+  %x = f32[] parameter(0)
+  ROOT %neg = f32[] negate(f32[] %x)
+}
+
+%non_late_mid (p: f32[]) -> f32[] {
+  %p = f32[] parameter(0)
+  ROOT %c_late = f32[] call(f32[] %p), to_apply=%late_leaf_a, frontend_attributes={inlineable="xla_late"}
+}
+
+%while_cond (state: f32[]) -> pred[] {
+  %state = f32[] parameter(0)
+  %limit = f32[] constant(10.0)
+  ROOT %cmp = pred[] compare(f32[] %state, f32[] %limit), direction=LT
+}
+
+%while_body (state: f32[]) -> f32[] {
+  %state = f32[] parameter(0)
+  %c_late = f32[] call(f32[] %state), to_apply=%late_leaf_b, frontend_attributes={inlineable="xla_late"}
+  %one = f32[] constant(1.0)
+  ROOT %inc = f32[] add(f32[] %c_late, f32[] %one)
+}
+
+ENTRY %main (arg: f32[]) -> f32[] {
+  %arg = f32[] parameter(0)
+  %mid = f32[] call(f32[] %arg), to_apply=%non_late_mid
+  ROOT %loop = f32[] while(f32[] %mid), condition=%while_cond, body=%while_body
+})";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(module_text));
+  ASSERT_OK_AND_ASSIGN(auto buckets,
+                       GroupComputationsForSplitting(*module, IsXlaLateCall));
+  EXPECT_EQ(buckets.size(), 3);
+
+  ASSERT_OK_AND_ASSIGN(auto split_group,
+                       CreateHloModuleSplitGroup(*module, IsXlaLateCall));
+  EXPECT_EQ(split_group->module_splits.size(), 3);
+
+  ASSERT_OK_AND_ASSIGN(
+      const HloComputation* split_root,
+      split_group->GetClonedComputation(module->entry_computation()));
+  ASSERT_NE(split_root, nullptr);
+  ASSERT_OK(LinkComputationInto(module.get(), split_group->linking_manifest,
+                                split_root));
+  EXPECT_OK(verifier().Run(module.get()));
+  for (const HloComputation* comp : module->computations()) {
+    for (const HloInstruction* inst : comp->instructions()) {
+      EXPECT_FALSE(inst->IsCustomCall("stub"))
+          << "Unlinked stub remaining in " << comp->name() << ": "
+          << inst->ToString();
+    }
+  }
+}
+
+TEST_F(SplittingTest,
+       AdvProbeNestedLateInsideLateAndSharedAcrossEntryAndWhile) {
+  constexpr absl::string_view module_text = R"(
+HloModule nested_late_and_shared_entry_while
+
+%late_inner (x: f32[]) -> f32[] {
+  %x = f32[] parameter(0)
+  ROOT %sq = f32[] multiply(f32[] %x, f32[] %x)
+}
+
+%late_outer (p: f32[]) -> f32[] {
+  %p = f32[] parameter(0)
+  %inner = f32[] call(f32[] %p), to_apply=%late_inner, frontend_attributes={inlineable="xla_late"}
+  ROOT %inc = f32[] add(f32[] %inner, f32[] %p)
+}
+
+%while_cond (state: f32[]) -> pred[] {
+  %state = f32[] parameter(0)
+  %limit = f32[] constant(10.0)
+  ROOT %cmp = pred[] compare(f32[] %state, f32[] %limit), direction=LT
+}
+
+%while_body (state: f32[]) -> f32[] {
+  %state = f32[] parameter(0)
+  ROOT %c_late = f32[] call(f32[] %state), to_apply=%late_inner, frontend_attributes={inlineable="xla_late"}
+}
+
+ENTRY %main (arg: f32[]) -> f32[] {
+  %arg = f32[] parameter(0)
+  %c_top = f32[] call(f32[] %arg), to_apply=%late_inner, frontend_attributes={inlineable="xla_late"}
+  %c_outer = f32[] call(f32[] %c_top), to_apply=%late_outer, frontend_attributes={inlineable="xla_late"}
+  ROOT %loop = f32[] while(f32[] %c_outer), condition=%while_cond, body=%while_body
+})";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(module_text));
+  ASSERT_OK_AND_ASSIGN(auto buckets,
+                       GroupComputationsForSplitting(*module, IsXlaLateCall));
+  EXPECT_EQ(buckets.size(), 3);
+
+  ASSERT_OK_AND_ASSIGN(auto split_group,
+                       CreateHloModuleSplitGroup(*module, IsXlaLateCall));
+  EXPECT_EQ(split_group->module_splits.size(), 3);
+
+  ASSERT_OK_AND_ASSIGN(
+      const HloComputation* split_root,
+      split_group->GetClonedComputation(module->entry_computation()));
+  ASSERT_NE(split_root, nullptr);
+  ASSERT_OK(LinkComputationInto(module.get(), split_group->linking_manifest,
+                                split_root));
+  EXPECT_OK(verifier().Run(module.get()));
+  for (const HloComputation* comp : module->computations()) {
+    for (const HloInstruction* inst : comp->instructions()) {
+      EXPECT_FALSE(inst->IsCustomCall("stub"))
+          << "Unlinked stub remaining in " << comp->name() << ": "
+          << inst->ToString();
+    }
+  }
+}
+
+TEST_F(SplittingTest, SplitAndLinkWithCalleeHavingBothSplitAndNonSplitCallers) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule split_and_nonsplit_shared_callee
+
+%inner (x: f32[]) -> f32[] {
+  %x = f32[] parameter(0)
+  ROOT %sq = f32[] multiply(f32[] %x, f32[] %x)
+}
+
+%mid (p: f32[]) -> f32[] {
+  %p = f32[] parameter(0)
+  ROOT %c_inner = f32[] call(f32[] %p), to_apply=%inner, frontend_attributes={inlineable="xla_late"}
+}
+
+ENTRY %main (arg: f32[]) -> f32[] {
+  %arg = f32[] parameter(0)
+  %c_split = f32[] call(f32[] %arg), to_apply=%mid, frontend_attributes={inlineable="xla_late"}
+  ROOT %c_nonsplit = f32[] call(f32[] %c_split), to_apply=%mid
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(auto split_group,
+                       CreateHloModuleSplitGroup(*module, IsXlaLateCall));
+  ASSERT_EQ(split_group->module_splits.size(), 3);
+
+  ASSERT_OK_AND_ASSIGN(
+      const HloComputation* split_root,
+      split_group->GetClonedComputation(module->entry_computation()));
+  ASSERT_NE(split_root, nullptr);
+
+  // In `%main`'s split: `%c_split` must target a stub, while `%c_nonsplit`
+  // must call an internal non-stub clone of `%mid` whose nested `%c_inner`
+  // targets a stub.
+  const HloInstruction* c_nonsplit = split_root->root_instruction();
+  ASSERT_EQ(c_nonsplit->opcode(), HloOpcode::kCall);
+  const HloInstruction* c_split = c_nonsplit->operand(0);
+  ASSERT_EQ(c_split->opcode(), HloOpcode::kCall);
+
+  const auto& stub_links = split_group->linking_manifest.stub_links;
+  EXPECT_TRUE(stub_links.contains(c_split->to_apply()));
+  EXPECT_FALSE(stub_links.contains(c_nonsplit->to_apply()));
+  const HloInstruction* cloned_c_inner =
+      c_nonsplit->to_apply()->root_instruction();
+  ASSERT_EQ(cloned_c_inner->opcode(), HloOpcode::kCall);
+  EXPECT_TRUE(stub_links.contains(cloned_c_inner->to_apply()));
+
+  // Full linking round-trip must succeed with no unlinked stubs remaining.
+  ASSERT_OK(LinkComputationInto(module.get(), split_group->linking_manifest,
+                                split_root));
+  EXPECT_OK(verifier().Run(module.get()));
+  for (const HloComputation* comp : module->computations()) {
+    for (const HloInstruction* inst : comp->instructions()) {
+      EXPECT_FALSE(inst->IsCustomCall("stub"))
+          << "Unlinked stub remaining in " << comp->name() << ": "
+          << inst->ToString();
+    }
+  }
+}
+
+TEST_F(SplittingTest, SplitKeepsNonSplitCallInternalWhenCalleeAlsoSplit) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule leaf_split_and_nonsplit
+
+%leaf (x: f32[]) -> f32[] {
+  %x = f32[] parameter(0)
+  ROOT %sq = f32[] multiply(f32[] %x, f32[] %x)
+}
+
+ENTRY %main (arg: f32[]) -> f32[] {
+  %arg = f32[] parameter(0)
+  %c_split = f32[] call(f32[] %arg), to_apply=%leaf, frontend_attributes={inlineable="xla_late"}
+  ROOT %c_nonsplit = f32[] call(f32[] %c_split), to_apply=%leaf
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(auto split_group,
+                       CreateHloModuleSplitGroup(*module, IsXlaLateCall));
+  ASSERT_EQ(split_group->module_splits.size(), 2);
+
+  ASSERT_OK_AND_ASSIGN(
+      const HloComputation* split_root,
+      split_group->GetClonedComputation(module->entry_computation()));
+  ASSERT_NE(split_root, nullptr);
+
+  const HloInstruction* c_nonsplit = split_root->root_instruction();
+  ASSERT_EQ(c_nonsplit->opcode(), HloOpcode::kCall);
+  const HloInstruction* c_split = c_nonsplit->operand(0);
+  ASSERT_EQ(c_split->opcode(), HloOpcode::kCall);
+
+  const auto& stub_links = split_group->linking_manifest.stub_links;
+  EXPECT_TRUE(stub_links.contains(c_split->to_apply()));
+  EXPECT_FALSE(stub_links.contains(c_nonsplit->to_apply()));
+  EXPECT_EQ(c_nonsplit->to_apply()->root_instruction()->opcode(),
+            HloOpcode::kMultiply);
+}
+
+TEST_F(SplittingTest, DoesNotCrossAsyncExecutionThreadBoundary) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule async_host_thread_call
+
+%host_callee (x: f32[4]) -> f32[4] {
+  %x = f32[4] parameter(0)
+  ROOT %neg = f32[4] negate(f32[4] %x)
+}, execution_thread="host"
+
+%host_async_body (p: f32[4]) -> f32[4] {
+  %p = f32[4] parameter(0)
+  ROOT %host_call = f32[4] call(f32[4] %p), to_apply=%host_callee, frontend_attributes={inlineable="xla_late"}
+}, execution_thread="host"
+
+ENTRY %main (arg: f32[4]) -> f32[4] {
+  %arg = f32[4] parameter(0)
+  %start = ((f32[4]), f32[4], s32[]) async-start(f32[4] %arg), async_execution_thread="host", calls=%host_async_body
+  ROOT %done = f32[4] async-done(((f32[4]), f32[4], s32[]) %start)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(auto split_group,
+                       CreateHloModuleSplitGroup(*module, IsXlaLateCall));
+  // Must not cross into the "host" execution thread to split `%host_callee`.
+  EXPECT_EQ(split_group->module_splits.size(), 1);
+  EXPECT_OK(verifier().Run(split_group->module_splits[0]->submodule.get()));
+
+  ASSERT_OK_AND_ASSIGN(
+      const HloComputation* split_root,
+      split_group->GetClonedComputation(module->entry_computation()));
+  ASSERT_OK(LinkComputationInto(module.get(), split_group->linking_manifest,
+                                split_root));
+  EXPECT_OK(verifier().Run(module.get()));
+}
+
+TEST_F(SplittingTest, RootSplitRetainsDistinctCanonicalModuleId) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule split_metadata
+
+%callee (arg: f32[4]) -> f32[4] {
+  %arg = f32[4] parameter(0)
+  ROOT %neg = f32[4] negate(f32[4] %arg)
+}
+
+ENTRY %main (arg: f32[4]) -> f32[4] {
+  %arg = f32[4] parameter(0)
+  ROOT %call = f32[4] call(f32[4] %arg), to_apply=%callee, frontend_attributes={inlineable="xla_late"}
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  module->metadata()->set_module_group_name("orig_group");
+  module->metadata()->set_canonical_module_id(4242);
+
+  ASSERT_OK_AND_ASSIGN(auto split_group,
+                       CreateHloModuleSplitGroup(*module, IsXlaLateCall));
+  ASSERT_OK_AND_ASSIGN(
+      const HloComputation* split_root,
+      split_group->GetClonedComputation(module->entry_computation()));
+  const HloModule* root_submodule = split_root->parent();
+  EXPECT_EQ(root_submodule->metadata().proto().module_group_name(),
+            "orig_group");
+  EXPECT_EQ(root_submodule->metadata().proto().canonical_module_id(),
+            root_submodule->unique_id());
+  EXPECT_NE(root_submodule->metadata().proto().canonical_module_id(), 4242);
+
+  ASSERT_OK(LinkComputationInto(module.get(), split_group->linking_manifest,
+                                split_root));
+  EXPECT_EQ(module->metadata()->proto().module_group_name(), "orig_group");
+  EXPECT_EQ(module->metadata()->proto().canonical_module_id(), 4242);
 }
 
 }  // namespace
