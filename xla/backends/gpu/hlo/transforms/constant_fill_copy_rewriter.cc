@@ -99,7 +99,8 @@ Decision CanReplaceCopyWithFill(const HloInstruction& copy) {
   // beyond the data dependency, even if bitcasts intervene.
   if (copy.HasControlDependencies()) {
     if (copy.control_successors().empty()) {
-      return Decision::Forbid("Copy has only control predecessors");
+      return Decision::Forbid(
+          "Control predecessors alone cannot force the copy to run early");
     }
     if (absl::c_all_of(copy.control_successors(),
                        [&](const HloInstruction* succ) {
@@ -107,7 +108,7 @@ Decision CanReplaceCopyWithFill(const HloInstruction& copy) {
                        })) {
       return Decision::Forbid(
           "All control successors consume the copy directly or through "
-          "bitcasts");
+          "bitcasts, so a new fill would still have to run before them");
     }
   }
   // Leave copies feeding the same consumer for CopyFusion. A separate

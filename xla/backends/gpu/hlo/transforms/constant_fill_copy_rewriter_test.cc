@@ -23,6 +23,8 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
@@ -35,6 +37,7 @@ limitations under the License.
 #include "xla/hlo/transforms/simplifiers/hlo_memory_scheduler.h"
 #include "xla/service/buffer_value.h"
 #include "xla/shape_util.h"
+#include "xla/status_macros.h"
 #include "xla/stream_executor/gpu_device_info_for_tests.h"
 
 namespace xla::gpu {
@@ -60,28 +63,32 @@ constexpr absl::string_view kRootCopy =
 
 class ConstantFillCopyRewriterTest : public HloHardwareIndependentTestBase {
  protected:
-  void ExpectLowerScheduledPeak(absl::string_view hlo) {
-    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
+  absl::Status ExpectLowerScheduledPeak(absl::string_view hlo) {
+    ABSL_ASSIGN_OR_RETURN(auto module, ParseAndReturnVerifiedModule(hlo));
     const auto device = TestGpuDeviceInfo::RTXA6000DeviceInfo();
     GpuAliasInfo alias_info(device);
     auto size = [](const BufferValue& buffer) {
       return ShapeUtil::ByteSizeOf(buffer.shape(), /*pointer_size=*/8);
     };
     int64_t baseline_peak;
-    ASSERT_OK_AND_ASSIGN(
+    ABSL_ASSIGN_OR_RETURN(
         auto baseline_schedule,
         ScheduleModule(module.get(), &alias_info, size, {}, &baseline_peak));
-    ASSERT_OK(baseline_schedule.Verify());
+    ABSL_RETURN_IF_ERROR(baseline_schedule.Verify());
 
-    ASSERT_OK_AND_ASSIGN(bool changed,
-                         RunHloPass(ConstantFillCopyRewriter(), module.get()));
-    ASSERT_TRUE(changed);
+    ABSL_ASSIGN_OR_RETURN(bool changed,
+                          RunHloPass(ConstantFillCopyRewriter(), module.get()));
+    TF_RET_CHECK(changed)
+        << "ConstantFillCopyRewriter left the module unchanged";
     int64_t peak;
-    ASSERT_OK_AND_ASSIGN(
+    ABSL_ASSIGN_OR_RETURN(
         auto schedule,
         ScheduleModule(module.get(), &alias_info, size, {}, &peak));
-    ASSERT_OK(schedule.Verify());
-    EXPECT_LT(peak, baseline_peak);
+    ABSL_RETURN_IF_ERROR(schedule.Verify());
+    TF_RET_CHECK(peak < baseline_peak) << "Scheduled peak was " << baseline_peak
+                                       << " bytes before the rewrite "
+                                       << "and " << peak << " bytes after";
+    return absl::OkStatus();
   }
 };
 
@@ -371,7 +378,7 @@ TEST_F(ConstantFillCopyRewriterTest, ReducesPeakWithEarlyControlSuccessor) {
   late_update = f32[1,512]{1,0} slice(middle), slice={[0:1], [0:512]}
   ROOT late = f32[512,512]{1,0}
       dynamic-update-slice(copy, late_update, zero, zero))"}});
-  ExpectLowerScheduledPeak(hlo);
+  ASSERT_OK(ExpectLowerScheduledPeak(hlo));
 }
 
 TEST_F(ConstantFillCopyRewriterTest, ReducesPeakWithSharedLateConsumer) {
@@ -385,7 +392,7 @@ TEST_F(ConstantFillCopyRewriterTest, ReducesPeakWithSharedLateConsumer) {
   first = f32[1]{0} slice(middle), slice={[0:1]}
   ROOT late = (f32[1]{0}, f32[512,512]{1,0}, f32[262144]{0})
       tuple(first, fill, copy))"}});
-  ExpectLowerScheduledPeak(hlo);
+  ASSERT_OK(ExpectLowerScheduledPeak(hlo));
 }
 
 TEST_F(ConstantFillCopyRewriterTest, ReducesScheduledPeakMemoryForIotaFill) {
