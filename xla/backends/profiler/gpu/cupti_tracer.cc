@@ -792,8 +792,10 @@ void SetCudaGraphEventUponApiExit(
               << " name=" << cbdata->functionName;
       guarded_annotations_and_events.Push(*tracer, std::move(current_event));
     }
-    graph_id_info.node_id_map.clear();
   }
+  // Nodes created during stream capture or instantiation would otherwise be
+  // attributed to the next CUDA graph node call on this thread.
+  graph_id_info.node_id_map.clear();
 
   event.type = CuptiTracerEventType::CudaGraph;
   event.source = CuptiTracerEventSource::DriverCallback;

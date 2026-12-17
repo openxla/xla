@@ -968,12 +968,16 @@ TEST_F(CuptiTracerTest, StreamApis) {
 // CUDA graph node updates are only traced with
 // gpu_enable_cupti_graph_updates_trace.
 TEST(CuptiCallbackIdsTest, GraphUpdates) {
+  std::vector<CUpti_driver_api_trace_cbid_enum> defaults =
+      CuptiTracer::CreateDefaultCallbackIds();
   std::vector<CUpti_driver_api_trace_cbid_enum> updates =
       CuptiTracer::CreateCudaGraphNodeUpdateCallbackIds();
   EXPECT_THAT(updates,
               Contains(CUPTI_DRIVER_TRACE_CBID_cuGraphKernelNodeSetAttribute));
-  EXPECT_THAT(CuptiTracer::CreateDefaultCallbackIds(),
-              Not(Contains(AnyOfArray(updates))));
+  EXPECT_THAT(defaults, Not(Contains(AnyOfArray(updates))));
+  std::vector<CUpti_driver_api_trace_cbid_enum> defaults_and_updates = defaults;
+  defaults_and_updates.insert(defaults_and_updates.end(), updates.begin(),
+                              updates.end());
 
   for (bool enable : {false, true}) {
     SCOPED_TRACE(enable);
@@ -981,16 +985,21 @@ TEST(CuptiCallbackIdsTest, GraphUpdates) {
     (*profile_options.mutable_advanced_configuration())
         ["gpu_enable_cupti_graph_updates_trace"]
             .set_bool_value(enable);
-    CuptiTracerOptions tracer_options;
     CuptiTracerCollectorOptions collector_options;
+
+    CuptiTracerOptions tracer_options;
+    tracer_options.cbids_selected = defaults;
     ASSERT_OK(UpdateCuptiTracerOptionsFromProfilerOptions(
         profile_options, tracer_options, collector_options));
-    if (enable) {
-      EXPECT_THAT(tracer_options.cbids_selected,
-                  UnorderedElementsAreArray(updates));
-    } else {
-      EXPECT_THAT(tracer_options.cbids_selected, IsEmpty());
-    }
+    EXPECT_THAT(
+        tracer_options.cbids_selected,
+        UnorderedElementsAreArray(enable ? defaults_and_updates : defaults));
+
+    // An empty list traces all driver API callbacks, so it stays empty.
+    CuptiTracerOptions all_callbacks_options;
+    ASSERT_OK(UpdateCuptiTracerOptionsFromProfilerOptions(
+        profile_options, all_callbacks_options, collector_options));
+    EXPECT_THAT(all_callbacks_options.cbids_selected, IsEmpty());
   }
 }
 
