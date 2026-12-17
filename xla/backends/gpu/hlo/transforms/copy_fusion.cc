@@ -122,11 +122,41 @@ bool IsEligibleBitcast(const HloInstruction& instr) {
          hlo_instruction_utils::KeepsBitwidth(instr);
 }
 
+// Returns true if `consumer` directly consumes `producer` or consumes it
+// through a chain of bitcasts or get-tuple-elements.
+bool IsConsumedBy(const HloInstruction& producer,
+                  const HloInstruction& consumer) {
+  return absl::c_any_of(consumer.operands(), [&](const HloInstruction* op) {
+    while (HloPredicateIsOp<HloOpcode::kBitcast, HloOpcode::kGetTupleElement>(
+        op)) {
+      op = op->operand(0);
+    }
+    return op == &producer;
+  });
+}
+
+// Returns true if `copy` is live, has no control predecessors, and every
+// control successor already depends on `producer` via data edges (as produced
+// by CopyRemoval when ordering reads before an in-place writer). Fusing `copy`
+// into `producer` preserves that ordering.
+bool HasOnlyRedundantControlSuccessors(const HloInstruction& copy,
+                                       const HloInstruction& producer) {
+  if (copy.IsDead() || !copy.control_predecessors().empty()) {
+    return false;
+  }
+  return absl::c_all_of(copy.control_successors(),
+                        [&](const HloInstruction* succ) {
+                          return IsConsumedBy(producer, *succ);
+                        });
+}
+
 bool IsEligibleCopy(const HloInstruction& fusion, const HloInstruction& instr,
                     const se::DeviceDescription& device_description) {
   return HloPredicateIsOp<HloOpcode::kCopy>(&instr) &&
          instr.shape() == instr.operand(0)->shape() &&
-         !instr.shape().IsTuple() && !instr.HasControlDependencies() &&
+         !instr.shape().IsTuple() &&
+         (!instr.HasControlDependencies() ||
+          HasOnlyRedundantControlSuccessors(instr, fusion)) &&
          FusionFitsInBudget(fusion, instr, device_description);
 }
 
@@ -223,6 +253,14 @@ absl::Status ReplaceCopiesWithGtes(HloInstruction* fusion,
                                    absl::Span<HloInstruction* const> copies) {
   HloComputation* parent = fusion->parent();
   for (size_t i = 0; i < copies.size(); ++i) {
+    if (!copies[i]->control_successors().empty()) {
+      std::vector<HloInstruction*> control_successors(
+          copies[i]->control_successors().begin(),
+          copies[i]->control_successors().end());
+      for (HloInstruction* succ : control_successors) {
+        ABSL_RETURN_IF_ERROR(copies[i]->RemoveControlDependencyTo(succ));
+      }
+    }
     HloInstruction* gte =
         parent->AddInstruction(HloInstruction::CreateGetTupleElement(
             fusion, first_output_idx + static_cast<int64_t>(i)));
