@@ -2641,11 +2641,8 @@ absl::StatusOr<std::unique_ptr<PjRtClient>> GetStreamExecutorGpuClient(
     }
   }
   if (host_memory_allocator == nullptr) {
-    ABSL_ASSIGN_OR_RETURN(
-        auto allocator,
-        GetGpuHostAllocator(first_executor, preallocate_host_memory));
-    host_memory_allocator = std::make_unique<BasicHostMemoryAllocator>(
-        std::move(allocator), tsl::Allocator::kAllocatorAlignment);
+    host_memory_allocator = CreateDeviceAddressHostMemoryAllocator(
+        allocator.get(), first_executor->device_ordinal());
   }
 
   auto raw_client = std::make_unique<StreamExecutorGpuRawClient>(
