@@ -531,10 +531,14 @@ NestedKernelSpec BuildNestedKernelSpecImpl(
             spec.input_arg_indices[operand->parameter_number()]);
         continue;
       }
+      const HloInstruction* unwrapped = operand;
+      while (unwrapped->opcode() == HloOpcode::kBitcast) {
+        unwrapped = unwrapped->operand(0);
+      }
 
       CHECK(spec.kind == NestedKernelSpec::Kind::kPhased);
       auto [prod_inst, prod_shape_index] =
-          operand->LatestNonGteAncestorAndIndex();
+          unwrapped->LatestNonGteAncestorAndIndex();
       CHECK(absl::c_any_of(spec.children, [&](const NestedKernelSpec& c) {
         return c.fusion == prod_inst;
       }));
@@ -742,6 +746,12 @@ absl::Status ThreadBlockSpecializedFusion::EmitLauncherBody(
 
   mlir::Block* entry_block = entry_function.addEntryBlock();
   b.setInsertionPointToStart(entry_block);
+
+  if (IsPdlEnabled(fusion.GetModule()->config().debug_options(),
+                   device_info_.gpu_compute_capability())) {
+    mlir::NVVM::GriddepcontrolOp::create(b,
+                                         mlir::NVVM::GridDepActionKind::wait);
+  }
 
   // Add unrealized casts to LLVM pointers to be used when calling leaf kernels
   // as llvm functions.

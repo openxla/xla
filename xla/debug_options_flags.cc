@@ -48,7 +48,7 @@ limitations under the License.
 #include "absl/time/time.h"
 #include "google/protobuf/descriptor.h"
 #include "google/protobuf/text_format.h"
-#include "xla/backends/core/autotuner/backends.pb.h"
+#include "xla/core/autotuner/backends.pb.h"
 #include "xla/debug_options_parsers.h"
 #include "xla/hlo/pass/hlo_pass_filter.h"
 #include "xla/parse_flags_from_env.h"
@@ -221,6 +221,7 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   opts.set_xla_gpu_autotune_max_solutions(0);
   opts.set_xla_gpu_blas_max_algorithms(0);
   opts.set_xla_gpu_fusion_autotune_top_k_configs(1);
+  opts.set_xla_cpu_all_gather_combine_threshold_bytes(0);
   opts.set_xla_cpu_multi_thread_eigen(true);
   opts.set_xla_enable_hlo_modules_upload(true);
   opts.set_xla_gpu_cuda_data_dir("./cuda_sdk_lib");
@@ -306,6 +307,7 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   opts.add_xla_gpu_unsupported_use_cross_host_one_shot_kernel(
       DebugOptions::ALLCOLLECTIVES);
   opts.set_xla_gpu_graph_min_graph_size(5);
+  opts.set_xla_gpu_graph_max_graph_size(0);
   opts.set_xla_gpu_command_buffer_scheduling_mode(DebugOptions::LHS);
   opts.set_xla_gpu_command_buffer_unroll_loops(false);
   // `xla_gpu_command_buffer_keep_collectives_out_of_outputs` is left unset on
@@ -446,6 +448,7 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   opts.set_xla_gpu_topology_filename("");
   opts.set_xla_gpu_enable_cub_radix_sort(true);
   opts.set_xla_gpu_enable_cudnn_layer_norm(false);
+  opts.set_xla_gpu_enable_miopen_fused_convs(true);
   opts.set_xla_gpu_threshold_for_windowed_einsum_mib(100000);
   opts.set_xla_gpu_operand_bytes_threshold_for_windowed_einsum(-1);
 
@@ -627,6 +630,7 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   opts.set_xla_gpu_experimental_multi_phase_fusion(true);
   opts.set_xla_gpu_enable_nontemporal_hints(false);
   opts.set_xla_gpu_disable_layout_normalization(false);
+  opts.set_xla_gpu_experimental_while_loop_sink_broadcast_constants(false);
   opts.set_xla_gpu_async_copy_min_bytes(-1);
 
   // Disable float checks.
@@ -2319,6 +2323,12 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         bool_setter_for(&DebugOptions::set_xla_gpu_enable_cudnn_layer_norm),
         debug_options->xla_gpu_enable_cudnn_layer_norm(),
         "Rewrite layer norm patterns into cuDNN library call."));
+    flag_list->push_back(tsl::Flag(
+        "xla_gpu_enable_miopen_fused_convs",
+        bool_setter_for(&DebugOptions::set_xla_gpu_enable_miopen_fused_convs),
+        debug_options->xla_gpu_enable_miopen_fused_convs(),
+        "If false, the MIOpen does not offer fused convolution algorithms "
+        "and only considers unfused convolution algorithms."));
     flag_list->push_back(
         tsl::Flag("xla_gpu_enable_cublaslt",
                   bool_setter_for(&DebugOptions::set_xla_gpu_enable_cublaslt),
@@ -2384,6 +2394,14 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         debug_options->xla_gpu_graph_min_graph_size(),
         "Capture a region as a function to be launched as cuda graph if the "
         "number of moved instructions reaches this threshold."));
+
+    flag_list->push_back(tsl::Flag(
+        "xla_gpu_graph_max_graph_size",
+        int32_setter_for(&DebugOptions::set_xla_gpu_graph_max_graph_size),
+        debug_options->xla_gpu_graph_max_graph_size(),
+        "Split a region captured as cuda graph when the number of moved "
+        "instructions reaches this threshold. 0 means no limit; otherwise it "
+        "must be at least xla_gpu_graph_min_graph_size."));
 
     flag_list->push_back(
         tsl::Flag("xla_gpu_graph_enable_concurrent_region",
@@ -4104,6 +4122,16 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         "Phases exchange data via HBM or caches and synchronize with block "
         "cluster barriers."));
     flag_list->push_back(tsl::Flag(
+        "xla_gpu_experimental_while_loop_sink_broadcast_constants",
+        bool_setter_for(
+            &DebugOptions::
+                set_xla_gpu_experimental_while_loop_sink_broadcast_constants),
+        debug_options
+            ->xla_gpu_experimental_while_loop_sink_broadcast_constants(),
+        "If true, WhileLoopConstantSinking in the GPU optimization pipeline "
+        "also sinks loop-invariant broadcasts of constants into while loops, "
+        "unless no use in the loop body can fuse the broadcast."));
+    flag_list->push_back(tsl::Flag(
         "xla_gpu_experimental_ragged_all_to_all_use_device_kernel",
         bool_setter_for(
             &DebugOptions::
@@ -4199,6 +4227,13 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         int32_setter_for(&DebugOptions::set_xla_cpu_collective_timeout_seconds),
         debug_options->xla_cpu_collective_timeout_seconds(),
         "Set timeout for CPU collectives"));
+    flag_list->push_back(tsl::Flag(
+        "xla_cpu_all_gather_combine_threshold_bytes",
+        int64_setter_for(
+            &DebugOptions::set_xla_cpu_all_gather_combine_threshold_bytes),
+        debug_options->xla_cpu_all_gather_combine_threshold_bytes(),
+        "Maximum result bytes for CPU all-gather combining. Zero disables "
+        "it."));
     flag_list->push_back(tsl::Flag(
         "xla_keep_shardings_after_spmd",
         bool_setter_for(&DebugOptions::set_xla_keep_shardings_after_spmd),
@@ -4441,10 +4476,11 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         bool_setter_for(
             &DebugOptions::set_xla_gpu_experimental_dot_reduce_scatter_rewrite),
         debug_options->xla_gpu_experimental_dot_reduce_scatter_rewrite(),
-        "Exchange BF16 batched-dot operands to produce a gradient shard "
-        "directly, including across NVLink domains, when the estimated "
-        "traffic savings are at least 75% and 128 MiB per partition. Allows "
-        "reassociating the dot and collective sum."));
+        "Exchange BF16, F16, F32, or F64 batched-dot operands to produce a "
+        "gradient shard directly, including across NVLink domains, when the "
+        "estimated traffic savings are at least 75% and 128 MiB per partition. "
+        "Reassociating the dot and collective sum can change floating-point "
+        "rounding and overflow."));
     flag_list->push_back(tsl::Flag(
         "xla_gpu_experimental_enable_horizontal_fusion",
         bool_setter_for(

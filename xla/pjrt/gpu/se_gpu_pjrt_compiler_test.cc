@@ -18,6 +18,8 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <array>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -25,6 +27,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/base/casts.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
@@ -40,6 +43,8 @@ limitations under the License.
 #include "xla/backends/gpu/executable/gpu_executable.pb.h"
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/hlo/builder/xla_computation.h"
+#include "xla/hlo/ir/hlo_computation.h"
+#include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/testlib/test.h"
@@ -63,6 +68,7 @@ limitations under the License.
 #include "xla/service/compiled_module.h"
 #include "xla/service/compiler.h"
 #include "xla/service/gpu_topology.h"
+#include "xla/service/hlo.pb.h"
 #include "xla/service/mock_compiled_module.h"
 #include "xla/service/mock_compiler.h"
 #include "xla/service/platform_util.h"
@@ -78,9 +84,12 @@ namespace xla {
 namespace {
 using ::absl_testing::IsOk;
 using ::absl_testing::IsOkAndHolds;
+using ::absl_testing::StatusIs;
 using ::testing::_;
+using ::testing::AllOf;
 using ::testing::ByMove;
 using ::testing::ElementsAre;
+using ::testing::HasSubstr;
 using ::testing::IsNull;
 using ::testing::Optional;
 using ::testing::Property;
@@ -790,6 +799,177 @@ TEST(StreamExecutorGpuCompilerTest, MutuallyExclusiveEarlyExitFlagsError) {
                             topology_description, nullptr),
       absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
                              ::testing::HasSubstr("mutually exclusive")));
+}
+
+TEST(StreamExecutorGpuCompilerTest,
+     DevicelessCompilationRemapsInstructionIdsInProtoOrder) {
+  auto mock_compiler = std::make_unique<MockCompiler>();
+  MockCompiler& mock_compiler_ref = *mock_compiler;
+
+  StreamExecutorGpuCompiler pjrt_compiler(CudaId(), std::move(mock_compiler));
+
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<GpuTopology> gpu_topology,
+                       GetSampleH100basedGpuTopology());
+  StreamExecutorGpuTopologyDescription topology_description(
+      CudaId(), CudaName(), kFakePlatformVersion, std::move(gpu_topology));
+
+  EXPECT_CALL(mock_compiler_ref, PlatformId)
+      .WillRepeatedly(Return(stream_executor::cuda::kCudaPlatformId));
+  EXPECT_CALL(mock_compiler_ref, Compile).Times(0);
+
+  std::shared_ptr<HloModule> hlo_module;
+  EXPECT_CALL(mock_compiler_ref, CompileAheadOfTime)
+      .WillOnce([&](std::unique_ptr<HloModule> module,
+                    const AotCompilationOptions& options) {
+        hlo_module = std::move(module);
+        return MakeMockCompiledModule(hlo_module);
+      });
+
+  constexpr absl::string_view kTwoConstantsProgram = R"hlo(
+HloModule Computation
+
+ENTRY Computation() -> s32[] {
+  a = s32[] constant(1)
+  b = s32[] constant(2)
+  ROOT result = s32[] add(a, b)
+})hlo";
+  ASSERT_OK_AND_ASSIGN(XlaComputation computation,
+                       GetXlaComputation(kTwoConstantsProgram));
+  HloModuleProto proto = computation.proto();
+  ASSERT_EQ(proto.computations_size(), 1);
+  HloComputationProto* entry = proto.mutable_computations(0);
+  ASSERT_EQ(entry->instructions_size(), 3);
+
+  // Assign sparse, reversed local IDs relative to proto.instructions() order so
+  // preserving IDs and remapping them sequentially produce different orders.
+  constexpr std::array<int32_t, 3> kNewLocalIds = {100, 50, 200};
+  const std::string first_name = entry->instructions(0).name();
+  const std::string second_name = entry->instructions(1).name();
+  const std::string root_name = entry->instructions(2).name();
+  absl::flat_hash_map<int64_t, int64_t> old_to_new_id;
+  for (int i = 0; i < 3; ++i) {
+    int64_t new_id = HloInstruction::CalculateUniqueId(
+        static_cast<int32_t>(entry->id()), kNewLocalIds[i]);
+    old_to_new_id[entry->instructions(i).id()] = new_id;
+    entry->mutable_instructions(i)->set_id(new_id);
+  }
+  for (HloInstructionProto& instr : *entry->mutable_instructions()) {
+    for (int64_t& operand_id : *instr.mutable_operand_ids()) {
+      operand_id = old_to_new_id.at(operand_id);
+    }
+  }
+  entry->set_root_id(old_to_new_id.at(entry->root_id()));
+
+  ASSERT_OK(pjrt_compiler
+                .Compile(CompileOptions(), XlaComputation(std::move(proto)),
+                         topology_description, /*client=*/nullptr)
+                .status());
+  ASSERT_NE(hlo_module, nullptr);
+  EXPECT_THAT(hlo_module->entry_computation()->instructions(),
+              ElementsAre(AllOf(Property(&HloInstruction::name, first_name),
+                                Property(&HloInstruction::local_id, 0)),
+                          AllOf(Property(&HloInstruction::name, second_name),
+                                Property(&HloInstruction::local_id, 1)),
+                          AllOf(Property(&HloInstruction::name, root_name),
+                                Property(&HloInstruction::local_id, 2))));
+}
+
+TEST(StreamExecutorGpuCompilerTest,
+     DevicelessCompilationRejectsInvalidHloModule) {
+  auto mock_compiler = std::make_unique<MockCompiler>();
+  MockCompiler& mock_compiler_ref = *mock_compiler;
+
+  StreamExecutorGpuCompiler pjrt_compiler(CudaId(), std::move(mock_compiler));
+
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<GpuTopology> gpu_topology,
+                       GetSampleH100basedGpuTopology());
+
+  StreamExecutorGpuTopologyDescription topology_description(
+      CudaId(), CudaName(), kFakePlatformVersion, std::move(gpu_topology));
+
+  EXPECT_CALL(mock_compiler_ref, Compile).Times(0);
+  EXPECT_CALL(mock_compiler_ref, CompileAheadOfTime).Times(0);
+
+  constexpr absl::string_view kInvalidSelectAndScatter = R"hlo(
+    HloModule InvalidSelectAndScatter
+
+    select {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT cmp = pred[] compare(lhs, rhs), direction=GE
+    }
+
+    scatter {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT add = f32[] add(lhs, rhs)
+    }
+
+    ENTRY main {
+      operand = f32[4] constant({1.0, 2.0, 3.0, 4.0})
+      source = f32[3,5] parameter(0)
+      init = f32[] constant(0.0)
+      ROOT sas = f32[4] select-and-scatter(operand, source, init),
+        window={size=2 stride=1}, select=select, scatter=scatter
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(XlaComputation computation,
+                       GetXlaComputation(kInvalidSelectAndScatter));
+  EXPECT_THAT(pjrt_compiler.Compile(CompileOptions(), computation,
+                                    topology_description, /*client=*/nullptr),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Source shape does not match")));
+}
+
+TEST(StreamExecutorGpuCompilerTest,
+     DevicelessCompilationForwardsRunBackendOnlyFlag) {
+  auto mock_compiler = std::make_unique<MockCompiler>();
+  MockCompiler& mock_compiler_ref = *mock_compiler;
+
+  StreamExecutorGpuCompiler pjrt_compiler(CudaId(), std::move(mock_compiler));
+
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<GpuTopology> gpu_topology,
+                       GetSampleH100basedGpuTopology());
+
+  StreamExecutorGpuTopologyDescription topology_description(
+      CudaId(), CudaName(), kFakePlatformVersion, std::move(gpu_topology));
+
+  constexpr absl::string_view kMixedPrecisionAdd = R"hlo(
+    HloModule MixedPrecisionAdd
+
+    ENTRY main {
+      p0 = f16[4] parameter(0)
+      p1 = f16[4] parameter(1)
+      ROOT add = f32[4] add(p0, p1)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(XlaComputation computation,
+                       GetXlaComputation(kMixedPrecisionAdd));
+
+  EXPECT_CALL(mock_compiler_ref, Compile).Times(0);
+  EXPECT_CALL(mock_compiler_ref, CompileAheadOfTime).Times(0);
+
+  CompileOptions default_options{};
+  EXPECT_THAT(
+      pjrt_compiler.Compile(default_options, computation, topology_description,
+                            /*client=*/nullptr),
+      StatusIs(
+          absl::StatusCode::kInternal,
+          HasSubstr("Expected instruction to have shape equal to f16[4]")));
+
+  EXPECT_CALL(mock_compiler_ref, PlatformId)
+      .WillRepeatedly(Return(stream_executor::cuda::kCudaPlatformId));
+  EXPECT_CALL(mock_compiler_ref, CompileAheadOfTime)
+      .WillOnce([&](std::unique_ptr<HloModule> module,
+                    const AotCompilationOptions& options) {
+        return MakeMockCompiledModule(std::move(module));
+      });
+
+  CompileOptions run_backend_only_options{};
+  run_backend_only_options.executable_build_options.set_run_backend_only(true);
+  EXPECT_THAT(pjrt_compiler.Compile(run_backend_only_options, computation,
+                                    topology_description, /*client=*/nullptr),
+              IsOk());
 }
 
 }  // namespace

@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/tools/xla_compile_lib.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -58,7 +59,6 @@ limitations under the License.
 #include "xla/service/cpu/cpu_compiler.h"
 #include "xla/service/cpu/cpu_symbol_repository.h"
 #include "xla/service/executable.h"
-#include "xla/service/gpu/gpu_symbol_repository.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_module_config.h"
@@ -99,15 +99,46 @@ static absl::StatusOr<stream_executor::StreamExecutor*> GetStreamExecutor(
   return executor_or;
 }
 
+// Returns true if `a` and `b` name the same GPU platform, in any spelling the
+// platform registry accepts (e.g. "gb300", "oberon_b300", "NVIDIA GB300").
+static bool IsSameGpuPlatform(absl::string_view a, absl::string_view b) {
+  absl::StatusOr<const GpuPlatformConfig*> config_a = GetGpuPlatformConfig(a);
+  absl::StatusOr<const GpuPlatformConfig*> config_b = GetGpuPlatformConfig(b);
+  if (config_a.ok() && config_b.ok()) {
+    return *config_a == *config_b;
+  }
+  return a == b;
+}
+
+// Combines --gpu_topology with --target_platform_version: a topology that
+// names no platform takes it from `target_platform_version`, and one that
+// names a different platform is an error.
+static absl::StatusOr<GpuTopology> ApplyTargetPlatformVersion(
+    GpuTopology topology, absl::string_view target_platform_version) {
+  if (topology.platform_version().empty()) {
+    return GetGpuTopologyForPlatform(
+        target_platform_version, topology.num_partitions(),
+        topology.num_hosts_per_partition(), topology.num_devices_per_host());
+  }
+  if (!IsSameGpuPlatform(topology.platform_version(),
+                         target_platform_version)) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "gpu_topology is for platform '", topology.platform_version(),
+        "', but target_platform_version is '", target_platform_version, "'."));
+  }
+  return topology;
+}
+
 static absl::StatusOr<std::string> CompileGpuExecutable(
     std::unique_ptr<HloModule> hlo_module,
     std::optional<Compiler::GpuTargetConfig> target_config,
     CompilationResult& result, int32_t num_partitions, int32_t num_replicas,
-    absl::string_view target_platform_version, bool use_attached_device) {
+    absl::string_view target_platform_version, bool use_attached_device,
+    std::optional<GpuTopology> gpu_topology) {
   ABSL_ASSIGN_OR_RETURN(std::string platform_name,
                         xla::PlatformUtil::CanonicalPlatformName("gpu"));
   platform_name = absl::AsciiStrToUpper(platform_name);
-  const bool aot = target_config.has_value() ||
+  const bool aot = target_config.has_value() || gpu_topology.has_value() ||
                    !target_platform_version.empty() || use_attached_device;
 
   ABSL_ASSIGN_OR_RETURN(
@@ -136,7 +167,38 @@ static absl::StatusOr<std::string> CompileGpuExecutable(
     // TODO(aliia): remove target_config from the arguments of xla_compile_lib
     // altogether and use the GetGpuTopologyForPlatform constructor by
     // default.
-    if (!target_platform_version.empty()) {
+    if (gpu_topology.has_value()) {
+      // An explicit topology to describe a multi-host target.
+      topology = *std::move(gpu_topology);
+      if (!target_platform_version.empty()) {
+        ABSL_ASSIGN_OR_RETURN(
+            topology, ApplyTargetPlatformVersion(*std::move(topology),
+                                                 target_platform_version));
+      }
+      if (target_config.has_value()) {
+        topology = topology->CopyWithNewTargetConfig(*target_config);
+      }
+      if (!topology->has_gpu_target_config()) {
+        return absl::InvalidArgumentError(
+            "The GPU topology is missing the platform name. "
+            "Prefix the topology with the platform, e.g. "
+            "'<platform>:1x2x4', or pass gpu_target_config.");
+      }
+      const int64_t num_devices =
+          static_cast<int64_t>(std::max(num_partitions, 1)) *
+          std::max(num_replicas, 1);
+      if (topology->number_of_devices() != num_devices) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "The GPU topology has ", topology->number_of_devices(),
+            " devices (", topology->num_partitions(), " slices x ",
+            topology->num_hosts_per_partition(), " hosts per slice x ",
+            topology->num_devices_per_host(),
+            " devices per host), but the module runs on ", num_devices,
+            " devices (", num_partitions, " partitions x ", num_replicas,
+            " replicas)."));
+      }
+      aot_options.set_gpu_topology(*topology);
+    } else if (!target_platform_version.empty()) {
       ABSL_ASSIGN_OR_RETURN(topology,
                             GetGpuTopologyForPlatform(
                                 target_platform_version, num_partitions,
@@ -247,7 +309,8 @@ absl::StatusOr<std::string> CompileExecutable(
     std::optional<Compiler::CpuTargetConfig> cpu_target_config,
     int32_t num_partitions, int32_t num_replicas, CompilationResult& result,
     absl::string_view target_platform_version, bool use_attached_device,
-    const CpuSanitizerOptions& cpu_sanitizer_options) {
+    const CpuSanitizerOptions& cpu_sanitizer_options,
+    std::optional<GpuTopology> gpu_topology) {
   if (backend == BackendType::kCpu) {
     if (num_replicas > 1) {
       hlo_module->mutable_config().set_replica_count(num_replicas);
@@ -263,10 +326,10 @@ absl::StatusOr<std::string> CompileExecutable(
                                    std::move(target_options), &result,
                                    cpu_sanitizer_options);
   }
-  return CompileGpuExecutable(std::move(hlo_module),
-                              std::move(gpu_target_config), result,
-                              num_partitions, num_replicas,
-                              target_platform_version, use_attached_device);
+  return CompileGpuExecutable(
+      std::move(hlo_module), std::move(gpu_target_config), result,
+      num_partitions, num_replicas, target_platform_version,
+      use_attached_device, std::move(gpu_topology));
 }
 
 absl::Status WriteResultFile(const absl::string_view result_output_file,
@@ -339,17 +402,6 @@ ReadModuleFromSymbolRepo(absl::string_view symbol_repo,
   return mod;
 }
 
-static std::unique_ptr<Compiler::GpuTargetConfig> ReadGpuTargetConfigFromModule(
-    HloModuleAndMetadata* mod) {
-  if (auto* data = absl::down_cast<gpu::GpuBackendSpecificData*>(
-          mod->backend_specific_data.get());
-      data != nullptr) {
-    return std::move(mod->target_config);
-  }
-
-  return nullptr;
-}
-
 static std::unique_ptr<Compiler::CpuTargetConfig> ReadCpuTargetConfigFromModule(
     HloModuleAndMetadata* mod) {
   if (auto* data = absl::down_cast<cpu::CpuBackendSpecificData*>(
@@ -363,23 +415,6 @@ static std::unique_ptr<Compiler::CpuTargetConfig> ReadCpuTargetConfigFromModule(
 }
 
 namespace internal {
-
-absl::StatusOr<bool> LoadAutotuneDataFromModule(HloModuleAndMetadata* mod,
-                                                BackendType backend) {
-  if (backend == BackendType::kGpu) {
-    if (auto* data = absl::down_cast<gpu::GpuBackendSpecificData*>(
-            mod->backend_specific_data.get());
-        data != nullptr && data->autotune_results.has_value() &&
-        !data->autotune_results->results().empty() &&
-        mod->hlo_module->config().debug_options().xla_gpu_autotune_level() >
-            0) {
-      ABSL_RETURN_IF_ERROR(
-          gpu::AutotunerCache::LoadAutotuneResults(*data->autotune_results));
-      return true;
-    }
-  }
-  return false;
-}
 
 static absl::once_flag targets_init;
 
@@ -474,9 +509,8 @@ absl::Status XlaCompileMain(const XlaCompileOptions& options) {
 
     hlo_module = std::move(mod->hlo_module);
     if (backend == BackendType::kGpu) {
-      if (auto target_config = ReadGpuTargetConfigFromModule(mod.get());
-          target_config != nullptr) {
-        gpu_cfg = std::move(*target_config);
+      if (mod->target_config != nullptr) {
+        gpu_cfg = std::move(*mod->target_config);
       }
     } else if (backend == BackendType::kCpu) {
       if (auto target_config = ReadCpuTargetConfigFromModule(mod.get());
@@ -509,23 +543,17 @@ absl::Status XlaCompileMain(const XlaCompileOptions& options) {
     use_shardy_partitioner = loaded_config->use_shardy_partitioner();
   }
 
-  bool found_autotune = false;
-
   if (absl::string_view optimized_symbol_id =
           options.repo_options.optimized_symbol_id;
+      backend == BackendType::kCpu && !cpu_cfg.has_value() &&
       !optimized_symbol_id.empty()) {
     ABSL_ASSIGN_OR_RETURN(
         std::unique_ptr<HloModuleAndMetadata> optimized_mod,
         ReadModuleFromSymbolRepo(symbol_repo, optimized_symbol_id, backend));
 
-    ABSL_ASSIGN_OR_RETURN(found_autotune, internal::LoadAutotuneDataFromModule(
-                                              optimized_mod.get(), backend));
-    if (backend == BackendType::kCpu && !cpu_cfg.has_value()) {
-      if (auto target_config =
-              ReadCpuTargetConfigFromModule(optimized_mod.get());
-          target_config != nullptr) {
-        cpu_cfg = std::move(*target_config);
-      }
+    if (auto target_config = ReadCpuTargetConfigFromModule(optimized_mod.get());
+        target_config != nullptr) {
+      cpu_cfg = std::move(*target_config);
     }
   }
 
@@ -557,7 +585,7 @@ absl::Status XlaCompileMain(const XlaCompileOptions& options) {
 
       if (absl::string_view autotune_results_path =
               options.gpu_options.autotune_results_path;
-          !found_autotune && !autotune_results_path.empty() &&
+          !autotune_results_path.empty() &&
           hlo_module->config().debug_options().xla_gpu_autotune_level() > 0) {
         ABSL_RETURN_IF_ERROR(gpu::AutotunerCache::LoadAutotuneResultsFromFile(
             autotune_results_path));
@@ -625,12 +653,18 @@ absl::Status XlaCompileMain(const XlaCompileOptions& options) {
         "exclusive. Consider only passing the target_platform_version.");
   }
 
+  std::optional<GpuTopology> gpu_topology;
+  if (!options.gpu_options.gpu_topology.empty()) {
+    ABSL_ASSIGN_OR_RETURN(gpu_topology,
+                          ParseGpuTopology(options.gpu_options.gpu_topology));
+  }
+
   auto result = CompileExecutable(
       std::move(hlo_module), backend, std::move(gpu_cfg), std::move(cpu_cfg),
       num_partitions, num_replicas, compilation_result,
       options.gpu_options.target_platform_version,
       options.gpu_options.use_attached_device,
-      options.cpu_options.sanitizer_options);
+      options.cpu_options.sanitizer_options, std::move(gpu_topology));
   *compilation_result.mutable_status() = tsl::StatusToProto(result.status());
   if (!result.ok()) {
     return result.status();

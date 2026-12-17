@@ -28,7 +28,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "oneapi/mkl.hpp"
-#include "xla/service/gpu/matmul_utils.h"
+#include "xla/backends/gpu/libraries/cublas/gemm_config.h"
 #include "xla/stream_executor/gpu/gpu_blas_lt.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/stream_executor/sycl/onemkl_util.h"

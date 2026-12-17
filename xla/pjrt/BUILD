@@ -251,6 +251,7 @@ cc_library(
         ":raw_pjrt_client",
         ":staging_buffer",
         ":strided_gather",
+        ":thread_pool_async_work_runner",
         ":tiled_linearizer",
         ":transpose",
         ":utils",
@@ -262,6 +263,7 @@ cc_library(
         "//xla:shape_util",
         "//xla:util",
         "//xla:xla_data_proto_cc",
+        "//xla:xla_proto_cc",
         "//xla/backends/cpu:alignment",
         "//xla/error:error_codes",
         "//xla/hlo/ir:hlo",
@@ -275,6 +277,7 @@ cc_library(
         "//xla/tsl/concurrency:async_value",
         "//xla/tsl/concurrency:future",
         "//xla/tsl/concurrency:ref_count",
+        "//xla/tsl/platform:env",
         "//xla/tsl/platform:errors",
         "//xla/tsl/platform:statusor",
         "//xla/tsl/util:maybe_owning",
@@ -308,6 +311,8 @@ cc_library(
         "@riegeli//riegeli/bytes:string_reader",
         "@tsl//tsl/platform:casts",
         "@tsl//tsl/platform:context",
+        "@tsl//tsl/platform:denormal",
+        "@tsl//tsl/platform:platform_port",
         "@tsl//tsl/profiler/lib:connected_traceme",
         "@tsl//tsl/profiler/lib:context_types_hdrs",
         "@tsl//tsl/profiler/lib:scoped_memory_debug_annotation",
@@ -1410,6 +1415,7 @@ cc_library(
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/functional:function_ref",
+        "@com_google_absl//absl/hash",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
@@ -1462,7 +1468,6 @@ cc_library(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
-        "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/types:span",
         "@eigen_archive//:eigen3",
         "@tsl//tsl/profiler/lib:traceme",
@@ -2127,20 +2132,6 @@ cc_library(
     visibility = internal_visibility([":friends"]),
     deps = ["//xla/pjrt/se:pjrt_stream_executor_client"],
     alwayslink = 1,
-)
-
-cc_library(
-    name = "stream_executor_executable",
-    hdrs = ["stream_executor_executable.h"],
-    visibility = internal_visibility([":friends"]),
-    deps = ["//xla/pjrt/se:stream_executor_executable"],
-    alwayslink = 1,
-)
-
-alias(
-    name = "stream_executor_executable_proto_cc",
-    actual = "//xla/pjrt/se:stream_executor_executable_proto_cc",
-    visibility = ["//visibility:public"],
 )
 
 cc_library(

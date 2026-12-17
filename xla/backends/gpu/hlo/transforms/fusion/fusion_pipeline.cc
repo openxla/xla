@@ -20,12 +20,12 @@ limitations under the License.
 
 #include "mlir/IR/MLIRContext.h"
 #include "tsl/platform/threadpool.h"
-#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/config_aware_cse.h"
 #include "xla/backends/gpu/hlo/transforms/conv_canonicalizer.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/conv_fusion_rewriter.h"
+#include "xla/backends/gpu/hlo/transforms/fusion/fusion_wrapper.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/hoist_fusion_boundary_bitcasts.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/multi_output_fusion.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/multi_phase_fusion.h"
@@ -33,6 +33,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/ragged_dot_fusion_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/sort_iota_fusion.h"
 #include "xla/backends/gpu/hlo/transforms/variadic_op_splitter.h"
+#include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/pass/hlo_pass_fix.h"
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
 #include "xla/hlo/transforms/layout_assignment.h"
@@ -120,6 +121,11 @@ HloPassPipeline FusionPipeline(
   // available (see above).
   fusion.AddPass<ConfigAwareCSE>(mlir_context);
   fusion.AddPass<HloDCE>();
+
+  // Wrap remaining unfused ops into single-op fusions. All graph-level
+  // optimization should have happened by this point and later passes shouldn't
+  // need to reason or pattern match standalone instructions.
+  fusion.AddPass<FusionWrapper>(gpu_device_info);
 
   const se::CudaComputeCapability* cuda_cc =
       gpu_device_info.gpu_compute_capability().cuda_compute_capability();

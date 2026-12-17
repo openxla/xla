@@ -28,14 +28,16 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "xla/autotuning.pb.h"
-#include "xla/backends/core/autotuner/codegen_backend.h"
-#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/core/autotuner/fission_backend.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/block_scaling_rewriter.h"
+#include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 #include "xla/backends/gpu/nvptx_compiler.h"
 #include "xla/backends/gpu/target_config/target_config.h"
+#include "xla/core/autotuner/codegen_backend.h"
+#include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -43,7 +45,6 @@ limitations under the License.
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/service/compiler.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/cublas_cudnn.h"
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/platform_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
@@ -547,6 +548,28 @@ TEST_F(CudnnBackendTest, DoesNotSupportRaggedDotTritonFusion) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
                        ParseAndReturnVerifiedModule(kRaggedDotTritonFusionHlo));
   HloInstruction& fusion = *hlo_module->entry_computation()->root_instruction();
+  EXPECT_FALSE(backend_->IsSupported(fusion));
+  EXPECT_THAT(backend_->GetSupportedConfigs(fusion), IsOkAndHolds(IsEmpty()));
+}
+
+TEST_F(CudnnBackendTest, DoesNotSupportLoopConvolutionFusion) {
+  constexpr absl::string_view kHlo = R"hlo(
+  fusion1 {
+    p0 = f32[1,4,4,4,4,8] parameter(0)
+    p1 = f32[8,2,2,2,2,16] parameter(1)
+    ROOT conv = f32[16,3,3,3,3,1] convolution(p0, p1),
+      window={size=2x2x2x2}, dim_labels=b0123f_i0123o->f0123b
+  }
+
+  ENTRY e {
+    p0 = f32[1,4,4,4,4,8] parameter(0)
+    p1 = f32[8,2,2,2,2,16] parameter(1)
+    ROOT _ = f32[16,3,3,3,3,1] fusion(p0, p1), kind=kLoop, calls=fusion1
+  })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  const HloInstruction& fusion =
+      *hlo_module->entry_computation()->root_instruction();
   EXPECT_FALSE(backend_->IsSupported(fusion));
   EXPECT_THAT(backend_->GetSupportedConfigs(fusion), IsOkAndHolds(IsEmpty()));
 }

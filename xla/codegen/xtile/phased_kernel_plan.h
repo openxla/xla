@@ -21,11 +21,17 @@ limitations under the License.
 #include <optional>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/status/statusor.h"
+#include "absl/types/span.h"
 #include "llvm/ADT/SmallVector.h"
+#include "mlir/IR/MLIRContext.h"
+#include "xla/codegen/xtile/ir/xtile_attrs.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
+#include "xla/hlo/analysis/tiling/tiled_hlo.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
+#include "xla/util.h"
 
 namespace xla::xtile {
 
@@ -34,8 +40,9 @@ namespace xla::xtile {
 // number of @all_to_all results. If a value feeds two writes (e.g. two
 // @all_to_all ops), each write gets its own node and the shared part is
 // computed by both.
-//  - stage: which phase the node runs in, counted from 0. A node that reads
-//    an @all_to_all runs one phase after that op's send node.
+//  - stage: which stage the node runs in, counted from 0. A node that reads
+//    an @all_to_all runs one stage after that op's send node. Stages are
+//    separated by barriers.
 //  - root: what the node writes. Either an @all_to_all (the node computes the
 //    op's operand and sends it to the peers), or fusion output
 //    `output_index`.
@@ -111,6 +118,186 @@ struct PeerOpGraph {
 // Builds the PeerOpGraph for `fusion`.
 absl::StatusOr<PeerOpGraph> BuildPeerOpGraph(
     const HloFusionInstruction& fusion);
+
+// What a block that reads an edge has to wait for.
+//  - kOnePeer: the block reads data from one GPU only. Example: in an
+//    all-gather, the blocks copying GPU 1's rows wait only for GPU 1.
+//  - kAllPeers: the block reads data from every GPU. Example: in a
+//    reduce-scatter on 4 GPUs, a block adds rows from all 4, so it waits
+//    for all of them.
+//  - kNone: not decided yet.
+enum class EdgePeerNeed { kNone, kOnePeer, kAllPeers };
+
+// Tile sizes and tile counts for one node.
+// Example: out = f32[256,128] on 2 GPUs with 16x16 tiles, where rows 0-127
+// come from GPU 0 and rows 128-255 from GPU 1:
+//   tile_sizes = {16, 16}, peer_dim = 0, dim_tile_counts = {8, 8},
+//   num_tiles = 2 * 8 * 8 = 128.
+//  - tile_sizes: output tile size per dim, rounded up to a power of two.
+//  - peer_dim: the output dim cut into one slice per GPU; the blocks for GPU
+//    g handle slice g. Unset if the node is not cut by GPU. When there is more
+//    than one GPU, a send node always has 0, because dim 0 of an @all_to_all is
+//    the destination GPU.
+//  - dim_tile_counts: tiles per dim inside one GPU's slice.
+//  - num_tiles: tiles over all slices.
+//  - tiled: the tiled computation, kept for code generation.
+struct TiledPeerOpNode {
+  std::vector<int64_t> tile_sizes;
+  int64_t num_tiles = 0;
+  std::optional<int64_t> peer_dim;
+  std::vector<int64_t> dim_tile_counts;
+  TiledHloComputation tiled;
+};
+
+// Tiling of every node in a PeerOpGraph, plus what each edge's reader waits
+// for.
+struct PeerOpTiling {
+  std::vector<TiledPeerOpNode> nodes;
+  std::vector<EdgePeerNeed> edge_needs;
+  // For each edge: where the reader loads that @all_to_all result inside
+  // its tiled computation (nodes[edge.to].tiled).
+  std::vector<llvm::SmallVector<const TiledHloInstruction*, 1>>
+      edge_tiled_loads;
+};
+
+// Picks tile sizes for every node and decides what each reader waits for. A
+// node is one write of the fusion: an @all_to_all send or one fusion output
+// (see PeerOpNode).
+//  - Output nodes use `output_tile_sizes`; each node tile product must not
+//    exceed `max_tile_elements`.
+//  - A send node gets the tile its reader loads from the @all_to_all. Dim 0
+//    of that tile is the GPU dim and must be 1.
+//  - A reduce over the GPU dim of an @all_to_all gets tile size 1 on that dim.
+//  - Readers get `peer_dim` and `EdgePeerNeed` (`kOnePeer` or `kAllPeers`).
+//  - `mlir_context` and the HLO ops inside `graph` must outlive the returned
+//    PeerOpTiling.
+// Example: 2 GPUs, out = f32[256,128] with 16x16 tiles reads
+// x = f32[2,128,128] -> x's send node gets tile [1,16,16], out gets
+// peer_dim 0, and its edge is kOnePeer.
+absl::StatusOr<PeerOpTiling> TilePeerOpGraph(
+    const PeerOpGraph& graph,
+    absl::Span<const std::vector<int64_t>> output_tile_sizes,
+    int64_t max_tile_elements, mlir::MLIRContext* absl_nonnull mlir_context);
+
+// Which tiles each block handles in one phase.
+// Example: out = f32[256,128], 16x16 tiles, 16 blocks -> block 0 gets tiles
+// 0-7, block 1 gets tiles 8-15.
+//  - Tiles are numbered row by row: tiles 0-7 are the first row of 8.
+//  - Each block takes the next run of tile numbers.
+//  - With num_groups > 1 there is one group of blocks per GPU, and group g
+//    handles GPU g's part of group_dim.
+struct PeerSchedule {
+  // Blocks this phase runs on; the same for every phase in a stage (<= 128).
+  int32_t num_blocks = 0;
+  // 1 = blocks are not split by GPU; world_size = one group of blocks per GPU.
+  int32_t num_groups = 1;
+  // Block in each group that gets the group's first tile.
+  // Example: previous phase's extra tiles ended at block 2 -> this phase starts
+  // at block 3, so extra tiles don't always land on block 0.
+  int32_t start_block = 0;
+  // Output dim split between groups (parallel dims only). Unused if
+  // num_groups == 1.
+  int64_t group_dim = 0;
+  // Tiles each group handles in this phase, counting every node in it.
+  // Example: 2 GPUs, 3 merged outputs of 128 tiles each -> 3 * 128 / 2 = 192.
+  int64_t tiles_per_group = 0;
+
+  int32_t stride() const {
+    return num_groups > 1 ? num_blocks / num_groups : 0;
+  }
+  int64_t num_tiles() const { return tiles_per_group * num_groups; }
+  int64_t MaxTilesPerBlock() const {
+    const int32_t blocks_per_group =
+        num_groups > 0 ? num_blocks / num_groups : 0;
+    return (blocks_per_group > 0 && tiles_per_group > 0)
+               ? CeilOfRatio<int64_t>(tiles_per_group, blocks_per_group)
+               : 0;
+  }
+};
+
+// The barrier that runs between two stages.
+// Example: 2 GPUs, 2 blocks per group -> {kPairwiseSymmetric, 2}: block 2 on
+// GPU 0 waits for block 0 on GPU 1.
+//  - Block b is local block j = b % signal_stride in group
+//    h = (b / signal_stride) % world_size.
+//  - symmetric (signal_stride 0): block b waits for block b on every GPU.
+//  - pairwise: local block j in group h on GPU r waits for local block j in
+//    group r on GPU h.
+//  - producer_symmetric: local block j on GPU r waits for local block j in
+//    group r on every GPU.
+//  - The kernel must run the barrier on all grid_size blocks, outside any
+//    phase, and start both phases at block 0.
+//  - The kernel must pass slot = (block / signal_stride) % world_size.
+struct BarrierStep {
+  BarrierMode mode = BarrierMode::kSymmetric;
+  int32_t signal_stride = 0;
+};
+
+// Whether reader blocks load tiles in the same order the sender blocks wrote
+// them. Example: reshape between them -> kSame; transpose -> kDifferent.
+enum class TileOrder { kSame, kDifferent };
+
+template <typename Sink>
+void AbslStringify(Sink& sink, TileOrder order) {
+  switch (order) {
+    case TileOrder::kSame:
+      sink.Append("kSame");
+      return;
+    case TileOrder::kDifferent:
+      sink.Append("kDifferent");
+      return;
+  }
+  sink.Append("unknown");
+}
+
+// Picks the cheapest barrier that makes each reader block wait for the blocks
+// that wrote the tiles it reads. See BarrierStep for what each barrier waits
+// for and what the kernel must do.
+// Example: 2 GPUs, both sides in 2 groups of 2 blocks with the same tiles per
+// block, kOnePeer -> {kPairwiseSymmetric, 2}.
+//  - kOnePeer: pairwise when both sides have one group of blocks per GPU,
+//    laid out the same way (or 1 block per group).
+//  - kAllPeers: producer_symmetric when the sender has one group of blocks
+//    per GPU; symmetric only on 1 GPU or with 1 sender block.
+//  - For pairwise and producer_symmetric, grid_size must be a positive
+//    multiple of the sender's block count.
+//  - Both schedules need num_groups of 1 or world_size.
+//  - Returns InvalidArgumentError if no barrier fits.
+absl::StatusOr<BarrierStep> ResolveEdgeBarrier(const PeerSchedule& producer,
+                                               const PeerSchedule& consumer,
+                                               EdgePeerNeed need,
+                                               TileOrder tile_order,
+                                               int32_t world_size,
+                                               int64_t grid_size);
+
+// Picks one barrier that is safe for two edges crossing the same stage
+// boundary.
+// Example: edge A needs pairwise (stride 64), edge B needs producer-symmetric
+// (stride 64) -> producer-symmetric (stride 64) works for both.
+//  - Same barrier -> that barrier.
+//  - Pairwise and producer-symmetric with the same stride -> producer-
+//    symmetric. It waits for the same block in group r on every GPU, which
+//    includes the one peer GPU pairwise waits for.
+//  - Anything else -> nullopt (no single barrier fits).
+std::optional<BarrierStep> MergeEdgeBarriers(const BarrierStep& a,
+                                             const BarrierStep& b);
+
+// Checks whether every tile the reader loads has the same tile number the
+// sender wrote it under.
+// Example: 2 GPUs, 16x16 tiles, x = f32[2,128,64] is the exchanged data.
+//
+//   out = reshape(x) to f32[256,64]  -> kSame
+//   out = transpose of that reshape  -> kDifferent
+//
+// With the reshape, reader tile 5 reads sender tile 5; the transpose breaks
+// that.
+//  - `graph` and `tiling` must come from BuildPeerOpGraph and TilePeerOpGraph.
+//  - Dim 0 of the exchange is skipped (it is the GPU dim, handled by the
+//    barrier).
+//  - Conservative: returns kDifferent whenever equality cannot be proved
+//    statically.
+TileOrder CompareTileOrder(const PeerOpGraph& graph, const PeerOpTiling& tiling,
+                           size_t edge_index);
 
 }  // namespace xla::xtile
 

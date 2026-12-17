@@ -20,7 +20,6 @@ limitations under the License.
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
-#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
@@ -47,6 +46,7 @@ limitations under the License.
 #include "xla/stream_executor/activate_context.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/device_address_allocator.h"
+#include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/dnn.h"
 #include "xla/stream_executor/engine_options.h"
 #include "xla/stream_executor/event_based_timer.h"
@@ -54,6 +54,7 @@ limitations under the License.
 #include "xla/stream_executor/plugin_registry.h"
 #include "xla/stream_executor/rocm/rocm_platform_id.h"
 #include "xla/stream_executor/scratch_allocator.h"
+#include "xla/stream_executor/semantic_version.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/tsl/platform/errors.h"
@@ -425,7 +426,7 @@ class MIOpenAccess {
   // therefore a bad idea (performance wise) to call any MIOpen APIs that
   // enqueue work in the stream.
   MIOpenHandle GetHandle(StreamExecutor* executor, Stream* stream) {
-    auto lock = std::make_unique<absl::MutexLock>(&mutex_);
+    auto lock = std::make_unique<absl::MutexLock>(mutex_);
     mutex_.AssertHeld();
     hipStream_t hip_stream =
         stream ? static_cast<hipStream_t>(
@@ -548,20 +549,9 @@ absl::StatusOr<ScopedTensorDescriptor> scope(
       std::vector<int64_t> dims64 =
           batch_descriptor.full_dims(dnn::DataLayout::kBatchDepthYX);
 
-#if MIOPEN_BETA_API
       status = miopenSetTensorDescriptorV2(obj.handle_, data_type, nd,
                                            (const size_t*)dims64.data(),
                                            (const size_t*)strides64.data());
-#else
-      // MIOpen requires arrays of ints.
-      std::vector<int> strides(nd);
-      std::vector<int> dims(nd);
-      absl::c_transform(strides64, strides.begin(),
-                        &CheckedNarrowing<int64_t, int>);
-      absl::c_transform(dims64, dims.begin(), &CheckedNarrowing<int64_t, int>);
-      status = miopenSetTensorDescriptor(obj.handle_, data_type, nd,
-                                         dims.data(), strides.data());
-#endif
       if (status != miopenStatusSuccess) {
         return absl::InternalError(
             "could not convert BatchDescriptor " + batch_descriptor.ToString() +
@@ -629,21 +619,9 @@ absl::StatusOr<ScopedFilterDescriptor> scope(
       std::vector<int64_t> dims64 =
           filter_descriptor.full_dims(dnn::FilterLayout::kOutputInputYX);
 
-#if MIOPEN_BETA_API
       status = miopenSetTensorDescriptorV2(obj.handle_, data_type, nd,
                                            (const size_t*)dims64.data(),
                                            (const size_t*)strides64.data());
-#else
-      // MIOpen requires arrays of ints.
-      std::vector<int> strides;
-      std::vector<int> dims;
-      absl::c_transform(strides64, std::back_inserter(strides),
-                        &CheckedNarrowing<int64_t, int>);
-      absl::c_transform(dims64, std::back_inserter(dims),
-                        &CheckedNarrowing<int64_t, int>);
-      status = miopenSetTensorDescriptor(obj.handle_, data_type, nd,
-                                         dims.data(), strides.data());
-#endif
       if (status != miopenStatusSuccess) {
         LOG(FATAL) << "could not convert FilterDescriptor "
                    << filter_descriptor.ToString()
@@ -819,7 +797,7 @@ struct ScopedActivationDescriptor
           break;
 
         case dnn::ActivationMode::kRelu6:
-          obj.miopen_activation_mode_ = miopenActivationRELU;
+          obj.miopen_activation_mode_ = miopenActivationCLIPPEDRELU;
           obj.alpha_ = 6.0;
           break;
 
@@ -829,6 +807,7 @@ struct ScopedActivationDescriptor
 
         case dnn::ActivationMode::kElu:
           obj.miopen_activation_mode_ = miopenActivationELU;
+          obj.alpha_ = 1.0;
           break;
 
         case dnn::ActivationMode::kLeakyRelu:
@@ -1117,23 +1096,29 @@ class ScopedFusionPlanConvolutionBiasActivation : public ScopedFusionPlanBase {
     if (!is_compiled) {
       auto status = miopenCreateOpConvForward(
           obj.fusion_plan_, &obj.conv_op, conv_descriptor, filter_descriptor);
-      if (status != miopenStatusSuccess)
+      if (status != miopenStatusSuccess) {
+        CachedFusionPlans::MarkFusionPlanUnsupported(hash);
         return absl::InternalError("miopenCreateOpConvForward failed: " +
                                    ToString(status));
+      }
 
       status = miopenCreateOpBiasForward(obj.fusion_plan_, &obj.bias_op,
                                          bias_descriptor);
-      if (status != miopenStatusSuccess)
+      if (status != miopenStatusSuccess) {
+        CachedFusionPlans::MarkFusionPlanUnsupported(hash);
         return absl::InternalError("miopenCreateOpBiasForward failed: " +
                                    ToString(status));
+      }
 
       if (act_descriptor.miopen_activation_mode_ != miopenActivationPASTHRU) {
         status = miopenCreateOpActivationForward(
             obj.fusion_plan_, &obj.actv_op,
             act_descriptor.miopen_activation_mode_);
-        if (status != miopenStatusSuccess)
+        if (status != miopenStatusSuccess) {
+          CachedFusionPlans::MarkFusionPlanUnsupported(hash);
           return absl::InternalError(
               "miopenCreateOpActivationForward failed: " + ToString(status));
+        }
       }
 
       status = miopenCompileFusionPlan(miopen_handle, obj.fusion_plan_);
@@ -3710,36 +3695,6 @@ absl::Status MIOpenSupport::DoBatchNormalizationBackwardImpl(
   return absl::OkStatus();
 }
 
-absl::Status MIOpenSupport::DoFusedConvolve(
-    Stream* stream, dnn::DataType input_type, dnn::DataType side_input_type,
-    dnn::DataType bias_type, dnn::DataType output_type,
-    const dnn::BatchDescriptor& conv_input_descriptor,
-    DeviceAddressBase conv_input_data, double conv_input_scale,
-    const dnn::FilterDescriptor& filter_descriptor,
-    DeviceAddressBase filter_data,
-    const dnn::ConvolutionDescriptor& convolution_descriptor,
-    DeviceAddressBase side_input_data, double side_input_scale,
-    const dnn::BatchDescriptor& bias_descriptor, DeviceAddressBase biases,
-    dnn::ActivationMode activation_mode,
-    const dnn::BatchDescriptor& output_descriptor,
-    DeviceAddressBase output_data, ScratchAllocator* scratch_allocator,
-    const dnn::AlgorithmConfig& algorithm_config,
-    dnn::ProfileResult* output_profile_result) {
-  return absl::UnimplementedError("fused convolve not implemented yet");
-}
-
-bool MIOpenSupport::DoTransformTensor(Stream* stream,
-                                      const dnn::BatchDescriptor& input_desc,
-                                      dnn::DataType input_type,
-                                      const DeviceAddressBase& input_data,
-                                      const dnn::BatchDescriptor& output_desc,
-                                      dnn::DataType output_type, float scale,
-                                      DeviceAddressBase* output_data) {
-  // ROCM TODO implement this operation
-  LOG(ERROR) << "transform tensor not implemented yet";
-  return false;
-}
-
 absl::Status MIOpenSupport::DoPoolForward(
     dnn::DataType element_type, Stream* stream,
     const dnn::PoolingDescriptor& pooling_dimensions,
@@ -4103,7 +4058,8 @@ class RocmFusedConvRunner : public dnn::FusedConvRunner {
   static absl::StatusOr<std::unique_ptr<const dnn::FusedConvRunner>> Create(
       StreamExecutor* parent, Stream* stream, MIOpenAccess* miopen_,
       const dnn::AlgorithmDesc& algo, dnn::DataType input_type,
-      dnn::DataType bias_type, double leakyrelu_alpha, BatchDescriptor input_nd,
+      dnn::DataType bias_type, dnn::DataType output_type,
+      double leakyrelu_alpha, BatchDescriptor input_nd,
       BatchDescriptor output_nd, FilterDescriptor filter,
       BatchDescriptor bias_nd, ConvolutionDescriptor conv,
       dnn::ActivationMode activation, std::optional<uint64_t> workspace_size) {
@@ -4112,7 +4068,7 @@ class RocmFusedConvRunner : public dnn::FusedConvRunner {
         scope(input_nd, ToMIOpenDataType(input_type, input_nd.layout())));
     ABSL_ASSIGN_OR_RETURN(
         auto output_nd_,
-        scope(output_nd, ToMIOpenDataType(input_type, input_nd.layout())));
+        scope(output_nd, ToMIOpenDataType(output_type, output_nd.layout())));
     ABSL_ASSIGN_OR_RETURN(auto filter_,
                           scope(filter, ToMIOpenDataType(input_type)));
     ABSL_ASSIGN_OR_RETURN(auto bias_nd_,
@@ -4138,6 +4094,11 @@ class RocmFusedConvRunner : public dnn::FusedConvRunner {
     uint64_t workspace_size_ = workspace_size.value_or(0);
 
     if (!workspace_size.has_value()) {
+      if (parent->GetDeviceDescription().runtime_version() <
+          SemanticVersion(7, 14, 0)) {
+        return absl::InternalError("Cannot reliably query workspace size");
+      }
+
       auto status = miopenFusionPlanGetWorkSpaceSize(
           miopen.handle(), fusion_plan.fusion_plan_, &workspace_size_,
           miopenConvolutionFwdAlgoImplicitGEMM);
@@ -4146,12 +4107,6 @@ class RocmFusedConvRunner : public dnn::FusedConvRunner {
         return absl::InternalError(
             "call to miopenFusionPlanGetWorkSpaceSize failed: " +
             stream_executor::gpu::ToString(status));
-      }
-
-      constexpr bool miopenFusionPlanGetWorkSpaceSize_is_broken = true;
-
-      if (miopenFusionPlanGetWorkSpaceSize_is_broken) {
-        return absl::InternalError("Cannot reliably query workspace size");
       }
     }
 
@@ -4225,9 +4180,9 @@ MIOpenSupport::FusedConvolveRunnerFromDesc(
 
   return RocmFusedConvRunner::Create(
       parent_, stream, miopen_.get(), algorithm_desc, input_type, bias_type,
-      leakyrelu_alpha, input_descriptor, output_descriptor, filter_descriptor,
-      bias_descriptor, convolution_descriptor, activation_mode,
-      algorithm_desc.workspace_size());
+      output_type, leakyrelu_alpha, input_descriptor, output_descriptor,
+      filter_descriptor, bias_descriptor, convolution_descriptor,
+      activation_mode, algorithm_desc.workspace_size());
 }
 
 absl::Status MIOpenSupport::GetFusedConvolveRunners(

@@ -38,6 +38,8 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/hlo/transforms/dynamic_slice_fusion.h"
+#include "xla/backends/gpu/libraries/cublas/gemm_config.h"
+#include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 #include "xla/backends/gpu/runtime/all_gather_thunk.h"
 #include "xla/backends/gpu/runtime/async_thunk.h"
 #include "xla/backends/gpu/runtime/collective_group_thunk.h"
@@ -70,9 +72,7 @@ limitations under the License.
 #include "xla/runtime/buffer_use.h"
 #include "xla/service/buffer_allocation.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/cublas_cudnn.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/matmul_utils.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/platform_util.h"
 #include "xla/service/shaped_slice.h"
@@ -2330,6 +2330,48 @@ TEST(CommandBufferConversionPassTest,
                        device_info, allocator),
               IsOkAndHolds(false));
   EXPECT_THAT(thunks, ThunkKindsAre(Thunk::kAsyncStart, Thunk::kAsyncDone));
+}
+
+TEST(CommandBufferConversionPassTest, SplitsCommandBuffersByMaxGraphSize) {
+  BufferAllocation alloc0(0, 1024, 0);
+  ThunkSequence thunks;
+  for (int i = 0; i < 5; ++i) {
+    thunks.push_back(CreateCopyThunk(alloc0));
+  }
+
+  DebugOptions debug_options = xla::GetDebugOptionsFromFlags();
+  debug_options.set_xla_gpu_graph_min_graph_size(2);
+  debug_options.set_xla_gpu_graph_max_graph_size(2);
+  debug_options.clear_xla_gpu_enable_command_buffer();
+  debug_options.add_xla_gpu_enable_command_buffer(DebugOptions::FUSION);
+
+  se::DeviceDescription device_info = TestGpuDeviceInfo::CudaOrRocmDeviceInfo();
+  FakeErrorAllocator allocator;
+  CommandBufferConversionPass pass("test", /*devices_in_process=*/1,
+                                   /*slice_size=*/1);
+  ASSERT_THAT(pass.Run(&thunks, debug_options, /*hlo_module=*/nullptr,
+                       device_info, allocator),
+              IsOkAndHolds(true));
+  // The last copy stays a thunk because it is below the min graph size.
+  EXPECT_THAT(thunks, ThunkKindsAre(Thunk::kCommandBuffer,
+                                    Thunk::kCommandBuffer, Thunk::kCopy));
+}
+
+TEST(CommandBufferConversionPassTest, RejectsMaxGraphSizeBelowMinGraphSize) {
+  ThunkSequence thunks;
+  DebugOptions debug_options = xla::GetDebugOptionsFromFlags();
+  debug_options.set_xla_gpu_graph_min_graph_size(3);
+  debug_options.set_xla_gpu_graph_max_graph_size(2);
+
+  se::DeviceDescription device_info = TestGpuDeviceInfo::CudaOrRocmDeviceInfo();
+  FakeErrorAllocator allocator;
+  CommandBufferConversionPass pass("test", /*devices_in_process=*/1,
+                                   /*slice_size=*/1);
+  EXPECT_THAT(pass.Run(&thunks, debug_options, /*hlo_module=*/nullptr,
+                       device_info, allocator),
+              absl_testing::StatusIs(
+                  absl::StatusCode::kInvalidArgument,
+                  ::testing::HasSubstr("xla_gpu_graph_max_graph_size")));
 }
 
 }  // namespace

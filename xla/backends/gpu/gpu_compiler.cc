@@ -65,9 +65,6 @@ limitations under the License.
 #include "tsl/platform/protobuf.h"  // IWYU pragma: keep
 #include "tsl/profiler/lib/scoped_annotation.h"
 #include "tsl/profiler/lib/traceme.h"
-#include "xla/backends/core/autotuner/backends.pb.h"
-#include "xla/backends/core/autotuner/codegen_backend.h"
-#include "xla/backends/core/autotuner/in_memory_store.h"
 #include "xla/backends/cpu/nanort/nanort_client.h"
 #include "xla/backends/cpu/nanort/nanort_executable.h"
 #include "xla/backends/cpu/target_machine_options.h"
@@ -180,6 +177,9 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/windowed_einsum_handler.h"
 #include "xla/backends/gpu/hlo/utils/determinism.h"
 #include "xla/backends/gpu/hlo/utils/flag_utils.h"
+#include "xla/backends/gpu/hlo/utils/gpu_float_support.h"
+#include "xla/backends/gpu/libraries/cublas/cublas_support_utils.h"
+#include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 #include "xla/backends/gpu/runtime/early_exit_compilation_result.h"
 #include "xla/backends/gpu/runtime/gpu_aot_compilation_result.h"
 #include "xla/backends/gpu/runtime/gpu_executable.h"
@@ -190,12 +190,16 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/thunk_executor.h"
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/backends/gpu/thunk_emitter/thunk_emitter.h"
+#include "xla/core/autotuner/backends.pb.h"
+#include "xla/core/autotuner/codegen_backend.h"
+#include "xla/core/autotuner/in_memory_store.h"
 #include "xla/core/host_offloading/hlo_host_device_type_call_wrapper.h"
 #include "xla/core/host_offloading/host_compute_asyncifier.h"
 #include "xla/core/host_offloading/host_offloading_executable.h"
 #include "xla/ffi/ffi_registry.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_alias_analysis.h"
+#include "xla/hlo/analysis/hlo_dataflow_analysis.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -317,9 +321,6 @@ limitations under the License.
 #include "xla/service/executable.h"
 #include "xla/service/float_support.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/cublas_cudnn.h"
-#include "xla/service/gpu/cudnn_support_utils.h"
-#include "xla/service/gpu/gpu_float_support.h"
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo.pb.h"
@@ -363,6 +364,12 @@ limitations under the License.
 namespace xla {
 namespace gpu {
 namespace {
+
+bool IsPdlLaunchInsertionEnabled(const DebugOptions& debug_options,
+                                 const se::GpuComputeCapability& gpu_cc) {
+  return IsPdlEnabled(debug_options, gpu_cc) &&
+         debug_options.xla_gpu_enable_pdl_launch();
+}
 
 bool IsTritonEnabled(const se::GpuComputeCapability& gpu_version) {
   const auto* cuda_cc = gpu_version.cuda_compute_capability();
@@ -800,6 +807,72 @@ Decision IsScaledDotSupportedByBackend(const HloInstruction* instr,
       absl::StrCat("Triton: ", triton.Explain(), "; cuDNN: ", cudnn.Explain()));
 }
 
+// Whether no use of `instr`, other than operand `skip_index` of `skip_user`,
+// could fuse a broadcast in its place: every use is an operand that its user
+// updates in place (e.g. operand 0 of a dynamic-update-slice or a scatter), an
+// operand of a custom call, or an operand of a dot or convolution. Whether a
+// dot becomes a library call (cuBLAS/hipBLASLt), which reads a materialized
+// buffer, or a GEMM fusion is only decided later, so a dot operand does not
+// count as a fusing use. Bitcasts, reshapes, transposes, copies and converts
+// are looked through, since the simplifier folds them into a sunk broadcast.
+bool NoUseCanFuseBroadcast(const HloInstruction* instr,
+                           const HloInstruction* skip_user,
+                           int64_t skip_index) {
+  for (const HloInstruction* user : instr->users()) {
+    switch (user->opcode()) {
+      case HloOpcode::kBitcast:
+      case HloOpcode::kReshape:
+      case HloOpcode::kTranspose:
+      case HloOpcode::kCopy:
+      case HloOpcode::kConvert:
+        if (!NoUseCanFuseBroadcast(user, /*skip_user=*/nullptr,
+                                   /*skip_index=*/-1)) {
+          return false;
+        }
+        continue;
+      case HloOpcode::kCustomCall:
+      case HloOpcode::kDot:
+      case HloOpcode::kScaledDot:
+      case HloOpcode::kRaggedDot:
+      case HloOpcode::kConvolution:
+        continue;
+      default:
+        break;
+    }
+    const auto in_place_pairs =
+        HloDataflowAnalysis::GetInPlaceInputOutputPairs(user);
+    for (int64_t i = 0, e = user->operand_count(); i < e; ++i) {
+      if (user->operand(i) != instr || (user == skip_user && i == skip_index)) {
+        continue;
+      }
+      const bool in_place =
+          absl::c_any_of(in_place_pairs, [&](const auto& pair) {
+            return pair.first.operand_number == i &&
+                   pair.first.operand_index.empty();
+          });
+      if (!in_place) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// WhileLoopConstantSinking hook: keeps a broadcast of a constant in the loop
+// state when no use of it in the body can fuse it. Sinking it would only add a
+// broadcast kernel to every iteration, where a custom call or a GEMM library
+// call reads the carried buffer as is and copy insertion gives an in-place
+// user a copy of the same size.
+bool ShouldSinkIntoWhileLoop(const HloInstruction& init_value,
+                             const HloInstruction& body_gte) {
+  if (init_value.opcode() != HloOpcode::kBroadcast ||
+      body_gte.user_count() <= 1) {
+    return true;
+  }
+  return !NoUseCanFuseBroadcast(
+      &body_gte, body_gte.parent()->root_instruction(), body_gte.tuple_index());
+}
+
 absl::Status RunOptimizationPasses(
     const GpuCompiler& compiler, HloModule* hlo_module,
     const GpuTargetConfig& gpu_target_config,
@@ -880,6 +953,11 @@ absl::Status RunOptimizationPasses(
   // would do.
   pipeline.AddPass<PermutationSortExpander>();
 
+  // TODO(phawkins): replace QR and Eigh decompositions with calls to
+  // cuSOLVER.
+  pipeline.AddPass<QrExpander>();
+  pipeline.AddPass<EighExpander>();
+
   if (debug_options.xla_gpu_enable_cub_radix_sort()) {
     pipeline.AddPass<SortRewriter>(gpu_target_config.device_description,
                                    is_deviceless, is_early_exit_with_layouts);
@@ -911,11 +989,6 @@ absl::Status RunOptimizationPasses(
   }
   // Scatters unsupported on XLA:GPU are eliminated.
   pipeline.AddPass<GpuScatterExpander>();
-
-  // TODO(phawkins): replace QR and Eigh decompositions with calls to
-  // cuSOLVER.
-  pipeline.AddPass<QrExpander>();
-  pipeline.AddPass<EighExpander>();
 
   pipeline.AddPass<DynamicIndexSplitter>();
 
@@ -1022,7 +1095,14 @@ absl::Status RunOptimizationPasses(
                                              gpu_version);
     pipeline.AddPass<SortSimplifier>();
     pipeline.AddPass<TupleSimplifier>();
-    pipeline.AddPass<WhileLoopConstantSinking>();
+    if (debug_options
+            .xla_gpu_experimental_while_loop_sink_broadcast_constants()) {
+      pipeline.AddPass<WhileLoopConstantSinking>(
+          /*sink_broadcast_of_constants=*/true,
+          /*sink_only_scalar_constants=*/false, ShouldSinkIntoWhileLoop);
+    } else {
+      pipeline.AddPass<WhileLoopConstantSinking>();
+    }
     pipeline.AddPass<WhileLoopSimplifier>();
     pipeline.AddPass<SliceSinker>();
 
@@ -1594,13 +1674,15 @@ absl::Status RunPostFusionPasses(
 
   pipeline.AddPass<CollectiveDomainAssigner>(gpu_topology);
 
+  // Runs before grouping so that the concatenate and slices of contiguous
+  // all-reduces stay outside of collectives groups.
+  pipeline.AddPass<AllReduceContiguous>();
+
   // Form async collective groups from collectives sharing a
   // `collective_group_key` frontend attribute; runs after the combiner so
   // combined collectives are grouped as a unit. Domain assignment runs first
   // so collectives from different communication domains are grouped separately.
   pipeline.AddPass<GroupCollectivesByKey>();
-
-  pipeline.AddPass<AllReduceContiguous>();
 
   int32_t blueconnect_num_devices_per_host =
       hlo_module->config()
@@ -2114,6 +2196,7 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
   const GpuFloatSupport u4_support(gpu_version, U4, U8);
   const GpuFloatSupport f4e2m1fn_support(gpu_version, F4E2M1FN, F16);
   const GpuFloatSupport f8e8m0fnu_support(gpu_version, F8E8M0FNU, F32);
+  const GpuFloatSupport f8e5m3fnu_support(gpu_version, F8E5M3FNU, F32);
   auto add_float_normalization = [&](HloPassPipeline& pipeline) {
     auto& sub_pipeline =
         pipeline.AddPass<HloPassPipeline>("float_normalization");
@@ -2129,6 +2212,7 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
     sub_pipeline.AddPass<FloatNormalization>(&u4_support);
     sub_pipeline.AddPass<FloatNormalization>(&f4e2m1fn_support);
     sub_pipeline.AddPass<FloatNormalization>(&f8e8m0fnu_support);
+    sub_pipeline.AddPass<FloatNormalization>(&f8e5m3fnu_support);
     // Remove `f32 -> bf16 -> f32` casts inserted by bf16 normalization.
     if (debug_options.xla_allow_excess_precision()) {
       sub_pipeline.AddPass<SimplifyFPConversions>();
@@ -2159,6 +2243,10 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
       return IsReductionFromOrToContiguousDimensions(
           *r, gpu_target_config.device_description);
     });
+    // ReshapeDecomposer and ReduceDecomposer insert layout-changing copies as
+    // they are shared with CPU; GPU passes expect them to be rewritten, so
+    // rewrite them here.
+    pipeline.AddPass<CopyToTransposeRewriter>();
 
     // Rewrite GEMMs into custom calls.
     se::GpuComputeCapability gpu_version =

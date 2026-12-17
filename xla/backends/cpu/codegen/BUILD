@@ -171,6 +171,11 @@ xla_cc_test(
 )
 
 cc_library(
+    name = "device_spec",
+    hdrs = ["device_spec.h"],
+)
+
+cc_library(
     name = "cpu_features",
     srcs = ["cpu_features.cc"],
     hdrs = ["cpu_features.h"],
@@ -311,6 +316,7 @@ cc_library(
     srcs = ["fusion_compiler.cc"],
     hdrs = ["fusion_compiler.h"],
     deps = [
+        ":device_spec",
         ":kernel_api_ir_builder",
         "//xla:status_macros",
         "//xla:util",
@@ -318,7 +324,6 @@ cc_library(
         "//xla/backends/cpu/codegen/emitters/transforms:lower_standard_to_llvm_pass",
         "//xla/backends/cpu/codegen/emitters/transforms:passes",
         "//xla/backends/cpu/codegen/tiled/transforms:passes",
-        "//xla/codegen:device_spec",
         "//xla/codegen:ir_printing",
         "//xla/codegen:llvm_kernel_source",
         "//xla/codegen:mlir_kernel_source",
@@ -478,8 +483,8 @@ cc_library(
     srcs = ["target_machine_features.cc"],
     hdrs = ["target_machine_features.h"],
     deps = [
+        ":device_spec",
         "//xla/backends/cpu:alignment",
-        "//xla/codegen:device_spec",
         "//xla/service/llvm_ir:llvm_type_conversion_util",
         "@com_google_absl//absl/strings",
         "@llvm-project//llvm:MC",
@@ -513,9 +518,9 @@ xla_cc_test(
     name = "target_machine_features_test",
     srcs = ["target_machine_features_test.cc"],
     deps = [
+        ":device_spec",
         ":target_machine_features",
         ":target_machine_test_base",
-        "//xla/codegen:device_spec",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
         "@llvm-project//llvm:Target",
@@ -905,9 +910,8 @@ xla_cc_test(
     deps = [
         ":builtin_symbols",
         ":ir_compiler",
-        ":kernel_api_ir_builder",
         ":shared_object_linker",
-        "//xla/backends/cpu:target_machine_options",
+        ":shared_object_test_util",
         "//xla/service/cpu:executable_proto_cc",
         "//xla/tsl/platform:env",
         "@com_google_absl//absl/base:core_headers",
@@ -922,10 +926,30 @@ xla_cc_test(
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
-        "@llvm-project//llvm:AsmParser",
         "@llvm-project//llvm:BinaryFormat",
         "@llvm-project//llvm:MC",
         "@llvm-project//llvm:Object",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//llvm:TargetParser",
+    ],
+)
+
+cc_library(
+    name = "shared_object_test_util",
+    testonly = True,
+    srcs = ["shared_object_test_util.cc"],
+    hdrs = ["shared_object_test_util.h"],
+    deps = [
+        ":ir_compiler",
+        ":kernel_api_ir_builder",
+        "//xla/backends/cpu:target_machine_options",
+        "//xla/service/cpu:executable_proto_cc",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@llvm-project//llvm:AsmParser",
         "@llvm-project//llvm:Support",
         "@llvm-project//llvm:Target",
         "@llvm-project//llvm:TargetParser",
@@ -994,6 +1018,7 @@ cc_library(
     srcs = ["fusion_emitter.cc"],
     hdrs = ["fusion_emitter.h"],
     deps = [
+        ":device_spec",
         ":kernel_api_ir_builder",
         ":symbol_name_util",
         ":work_dimensions_util",
@@ -1004,7 +1029,6 @@ cc_library(
         "//xla/backends/cpu:alignment",
         "//xla/backends/cpu/codegen/emitters:cpu_fusion_emitters",
         "//xla/backends/cpu/codegen/tiled:tiled_fusion_emitter",
-        "//xla/codegen:device_spec",
         "//xla/codegen:hlo_fusion_spec",
         "//xla/codegen:kernel_definition",
         "//xla/codegen:mlir_kernel_source",

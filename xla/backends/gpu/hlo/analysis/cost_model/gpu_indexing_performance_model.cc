@@ -47,7 +47,6 @@ limitations under the License.
 #include "llvm/Support/MathExtras.h"
 #include "mlir/IR/MLIRContext.h"
 #include "tsl/platform/path.h"
-#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/codegen/triton/fusion.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/coalescing_analysis.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_dot_fusion_cost_model.h"
@@ -55,14 +54,15 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/triton_emitter_constraints.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
-#include "xla/codegen/tiling/constraint_expression.h"
-#include "xla/codegen/tiling/tile.h"
-#include "xla/codegen/tiling/tiled_hlo.h"
-#include "xla/codegen/tiling/tiling_space.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
-#include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/codegen/xtile/tiling_from_block_parameters.h"
+#include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
+#include "xla/hlo/analysis/tiling/constraint_expression.h"
+#include "xla/hlo/analysis/tiling/tile.h"
+#include "xla/hlo/analysis/tiling/tiled_hlo.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
+#include "xla/hlo/analysis/tiling/tiling_util.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -179,7 +179,7 @@ int64_t GetPaddedTileSize(absl::Span<int64_t const> tile_sizes) {
   return result;
 }
 
-int64_t GetStaticPaddedTileSize(const Tile& tile) {
+int64_t GetStaticPaddedTileSize(const OpTile& tile) {
   absl::StatusOr<llvm::SmallVector<int64_t>> tile_sizes =
       tile.GetStaticTileSizes();
   CHECK_OK(tile_sizes);
@@ -189,7 +189,7 @@ int64_t GetStaticPaddedTileSize(const Tile& tile) {
 // Evaluates the symbolic sizes of `tile` for `variable_values`, the values of
 // all tiling space variables.
 llvm::SmallVector<int64_t> EvaluateTileSizes(
-    const Tile& tile, absl::Span<const int64_t> variable_values) {
+    const OpTile& tile, absl::Span<const int64_t> variable_values) {
   return llvm::map_to_vector(tile.dim_tiles(), [&](const DimTile& dim_tile) {
     return dim_tile.size.Evaluate(variable_values);
   });
@@ -236,7 +236,7 @@ constexpr double kFractionOfRegistersEstimatedForBoundaryAndIotaTiles = 0.4;
 // register.
 int64_t NumRegisters(
     const TiledHloInstruction& tiled_hlo,
-    absl::FunctionRef<int64_t(const Tile&)> get_padded_tile_size) {
+    absl::FunctionRef<int64_t(const OpTile&)> get_padded_tile_size) {
   int64_t num_registers = 0;
   for (int64_t k = 0; k < tiled_hlo.tiles().size(); ++k) {
     num_registers +=
@@ -419,7 +419,7 @@ bool AllInstructionsFitInRegisters(
     const HloFusionAdaptor& fusion_adaptor,
     const TiledHloComputation& tiled_hlo_computation,
     const se::DeviceDescription& device_info,
-    absl::FunctionRef<int64_t(const Tile&)> get_padded_tile_size) {
+    absl::FunctionRef<int64_t(const OpTile&)> get_padded_tile_size) {
   const auto roots = tiled_hlo_computation.roots();
   bool all_fit = true;
   // We set num_blocks_at_root to zero because symbolic tilings have no static
@@ -522,7 +522,7 @@ int64_t GetLiveTileSizeForNumWarps(const HloFusionAdaptor& fusion_adaptor,
 int64_t EstimateSharedMemoryUsagePerBlockImpl(
     const TiledHloComputation& tiled_hlo_computation,
     const se::DeviceDescription& device_info,
-    absl::FunctionRef<int64_t(const Tile&)> get_padded_tile_size) {
+    absl::FunctionRef<int64_t(const OpTile&)> get_padded_tile_size) {
   // For transposes, we consider the largest tile size that needs to be
   // materialized in shared memory.
   int64_t transpose_shmem_per_block = 0;
@@ -618,7 +618,7 @@ bool DoesTilingFitInRegisters(
       symbolic_tiled_computation.tiling_space(), tile_sizes);
   return AllInstructionsFitInRegisters(
       fusion_adaptor, symbolic_tiled_computation, device_info,
-      [&](const Tile& tile) {
+      [&](const OpTile& tile) {
         return GetPaddedTileSize(EvaluateTileSizes(tile, variable_values));
       });
 }
@@ -637,7 +637,7 @@ bool DoesTilingFitInSharedMemory(
   llvm::SmallVector<int64_t> variable_values = GetTilingSpaceVariableValues(
       symbolic_tiled_computation.tiling_space(), tile_sizes);
   const int64_t shared_memory_usage = EstimateSharedMemoryUsagePerBlockImpl(
-      symbolic_tiled_computation, device_info, [&](const Tile& tile) {
+      symbolic_tiled_computation, device_info, [&](const OpTile& tile) {
         return GetPaddedTileSize(EvaluateTileSizes(tile, variable_values));
       });
 
@@ -1333,12 +1333,18 @@ bool SatisfiesConstraints(
                         });
 }
 
-// Returns the largest power-of-two tile size <= `max_tile_size` that satisfies
+// Returns the largest power-of-two tile size in
+// [`min_power_of_two_tile_size`, `max_power_of_two_tile_size`] that satisfies
 // all `dim_constraints`, or std::nullopt if none does.
 std::optional<int64_t> FindLargestSatisfyingTileSize(
-    int64_t max_tile_size,
+    int64_t max_power_of_two_tile_size, int64_t min_power_of_two_tile_size,
     absl::Span<const ConstraintExpression> dim_constraints) {
-  for (int64_t ts = max_tile_size; ts >= 1; ts /= 2) {
+  CHECK(
+      absl::has_single_bit(static_cast<uint64_t>(max_power_of_two_tile_size)));
+  CHECK(
+      absl::has_single_bit(static_cast<uint64_t>(min_power_of_two_tile_size)));
+  for (int64_t ts = max_power_of_two_tile_size;
+       ts >= min_power_of_two_tile_size; ts /= 2) {
     if (SatisfiesConstraints(ts, dim_constraints)) {
       return ts;
     }
@@ -1372,8 +1378,12 @@ std::vector<int64_t> SelectReductionTileSizes(
     }
   }
 
-  std::optional<int64_t> largest_size =
-      FindLargestSatisfyingTileSize(padded_full_size, dim_constraints);
+  // TODO(b/592467685): Determine a reasonable minimum reduction tile size
+  // (e.g., 4 vs 16).
+  constexpr int64_t kMinReductionTileSize = 4;
+  std::optional<int64_t> largest_size = FindLargestSatisfyingTileSize(
+      padded_full_size, std::min(padded_full_size, kMinReductionTileSize),
+      dim_constraints);
   if (!largest_size.has_value()) {
     return {};
   }
@@ -1433,7 +1443,7 @@ absl::StatusOr<std::vector<int64_t>> SelectDimensionTileSizes(
                           GetPowerOf2TileSizesInRange(dim.dimension_size));
   }
   // Triton emitter requires powers of two sizes.
-  llvm::SmallVector<int64_t> padded = xla::xtile::GetPaddedTileSizes(sizes);
+  llvm::SmallVector<int64_t> padded = GetPaddedTileSizes(sizes);
   return std::vector<int64_t>(padded.begin(), padded.end());
 }
 
@@ -1843,8 +1853,8 @@ GpuPerformanceModelWithIndexingAnalysis::EstimateRunTimeForTiledFusion(
       GetTilingSpaceConcreteSizes(*tiling_space, block_level_parameters,
                                   enable_same_shape_multi_output_fusion_));
   // Assign padded tile size as that what is a Triton emitter requirement.
-  ABSL_RETURN_IF_ERROR(tiling_space->AssignTileSizes(
-      xla::xtile::GetPaddedTileSizes(tile_sizes)));
+  ABSL_RETURN_IF_ERROR(
+      tiling_space->AssignTileSizes(GetPaddedTileSizes(tile_sizes)));
 
   ABSL_ASSIGN_OR_RETURN(
       TiledHloComputation tiled_hlo_computation,
