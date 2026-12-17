@@ -20,6 +20,7 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "absl/log/check.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 
@@ -75,5 +76,22 @@ size_t ScopedWhileLoop::loop_iteration() const {
 }
 
 void ScopedWhileLoop::IncLoopIteration() { IncWhileLoopIteration(); }
+
+ScopedWhileLoopIterations::ScopedWhileLoopIterations(
+    absl::Span<const size_t> iterations) {
+  CHECK_EQ(iterations.size(), while_loop_stack.size());
+  saved_iterations_.resize(while_loop_stack.size());
+  for (size_t i = 0; i < while_loop_stack.size(); ++i) {
+    saved_iterations_[i] = while_loop_stack[i].loop_iteration;
+    while_loop_stack[i].loop_iteration = iterations[i];
+  }
+}
+
+ScopedWhileLoopIterations::~ScopedWhileLoopIterations() {
+  CHECK_EQ(saved_iterations_.size(), while_loop_stack.size());
+  for (size_t i = 0; i < while_loop_stack.size(); ++i) {
+    while_loop_stack[i].loop_iteration = saved_iterations_[i];
+  }
+}
 
 }  // namespace xla::gpu

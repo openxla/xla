@@ -854,6 +854,12 @@ CommandBufferThunkOptions CommandBufferThunkOptionsFrom(
       debug_options.xla_enable_command_buffers_during_profiling();
   options.enable_command_buffer_telemetry =
       debug_options.xla_gpu_enable_command_buffer_telemetry();
+  if (debug_options.has_xla_gpu_command_buffer_max_cached_loop_iterations()) {
+    const int64_t limit =
+        debug_options.xla_gpu_command_buffer_max_cached_loop_iterations();
+    options.max_cached_loop_iterations =
+        limit > 0 ? static_cast<size_t>(limit) : 0;
+  }
   return options;
 }
 

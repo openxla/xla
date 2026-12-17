@@ -112,4 +112,25 @@ TEST(WhileLoopTest, LoopNestSpan) {
   EXPECT_EQ(nest[0].loop_iteration, 2);
 }
 
+TEST(WhileLoopTest, ScopedWhileLoopIterationsOverridesAndRestores) {
+  ScopedWhileLoop outer("while.0", 5);
+  outer.IncLoopIteration();
+  ScopedWhileLoop inner("while.1", 3);
+  inner.IncLoopIteration();
+  inner.IncLoopIteration();
+
+  {
+    ScopedWhileLoopIterations override({4, 1});
+    auto nest = IsInsideWhileLoopNest();
+    ASSERT_EQ(nest.size(), 2);
+    EXPECT_EQ(nest[0].loop_iteration, 4);
+    EXPECT_EQ(nest[1].loop_iteration, 1);
+  }
+
+  auto nest = IsInsideWhileLoopNest();
+  ASSERT_EQ(nest.size(), 2);
+  EXPECT_EQ(nest[0].loop_iteration, 1);
+  EXPECT_EQ(nest[1].loop_iteration, 2);
+}
+
 }  // namespace xla::gpu

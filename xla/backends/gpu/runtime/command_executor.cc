@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/backends/gpu/runtime/command_executor.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -220,7 +221,14 @@ CommandExecutor::CommandExecutor(
     Command::BufferUses buffer_uses = command->buffer_uses();
     buffer_uses_.insert(buffer_uses.begin(), buffer_uses.end());
     requires_update_on_initialize_ |= command->requires_update_on_initialize();
-    requires_update_on_execute_ |= command->requires_update_on_execute();
+    if (command->requires_update_on_execute()) {
+      requires_update_on_execute_ = true;
+      if (command->requires_update_only_for_loop_iteration()) {
+        has_loop_dependent_update_on_execute_ = true;
+      } else {
+        requires_non_loop_update_on_execute_ = true;
+      }
+    }
   });
 
   // Buffer allocations referenced by all buffer uses.
@@ -231,18 +239,58 @@ CommandExecutor::CommandExecutor(
   allocs_indices_.assign(allocs_indices.begin(), allocs_indices.end());
 
   // Iterate over the commands in the top level command sequence to build a
-  // mapping from command index to allocation indices.
+  // mapping from command index to allocation indices and recursive update
+  // flags.
+  cmd_requires_update_on_execute_.reserve(commands_.size());
+  cmd_requires_update_only_for_loop_iteration_.reserve(commands_.size());
   for (Command* cmd : commands_) {
     absl::btree_set<BufferAllocation::Index> cmd_allocs_indices;
+    bool cmd_requires_update_on_execute = false;
+    bool cmd_has_loop_dependent_update = false;
+    bool cmd_requires_non_loop_update = false;
     cmd->Walk([&](const Command* command) {
       for (const BufferUse& buffer_use : command->buffer_uses()) {
         cmd_allocs_indices.insert(buffer_use.slice().index());
+      }
+      if (command->requires_update_on_execute()) {
+        cmd_requires_update_on_execute = true;
+        if (command->requires_update_only_for_loop_iteration()) {
+          cmd_has_loop_dependent_update = true;
+        } else {
+          cmd_requires_non_loop_update = true;
+        }
       }
     });
 
     // Record buffer allocations indices referenced by the `cmd`.
     cmd_allocs_indices_.emplace_back(cmd_allocs_indices.begin(),
                                      cmd_allocs_indices.end());
+    const bool cmd_is_loop_only =
+        cmd_requires_update_on_execute && !cmd_requires_non_loop_update;
+    cmd_requires_update_on_execute_.push_back(cmd_requires_update_on_execute);
+    cmd_requires_update_only_for_loop_iteration_.push_back(cmd_is_loop_only);
+    has_skippable_loop_dependent_update_on_execute_ |= cmd_is_loop_only;
+
+    // Only commands containing a loop-dependent update constrain the enclosing
+    // loop-nest depth. Pure non-loop commands (e.g. a sibling custom command
+    // with `requires_update_on_execute() == true`) always re-record regardless
+    // of `loop_iteration_fixed`, so their default `std::nullopt` does not taint
+    // the depth reported for loop-dependent commands. Any container command
+    // wrapping a loop-dependent descendant without overriding
+    // `max_referenced_loop_depth()` hits `Command::max_referenced_loop_depth()`
+    // (returning `std::nullopt` when `requires_update_on_execute()` is true, or
+    // caught below when `requires_update_on_execute()` is false).
+    if (cmd_has_loop_dependent_update) {
+      std::optional<size_t> cmd_depth = cmd->max_referenced_loop_depth();
+      if (!cmd_depth.has_value() || !cmd->requires_update_on_execute() ||
+          (cmd_is_loop_only &&
+           !cmd->requires_update_only_for_loop_iteration())) {
+        max_referenced_loop_depth_ = std::nullopt;
+      } else if (max_referenced_loop_depth_.has_value()) {
+        max_referenced_loop_depth_ =
+            std::max(*max_referenced_loop_depth_, *cmd_depth);
+      }
+    }
   }
 }
 
@@ -530,7 +578,9 @@ absl::Status CommandExecutor::RecordUpdate(
 
     Command* command = commands_[id];
 
-    if (command->requires_update_on_execute()) {
+    if (cmd_requires_update_on_execute_[id] &&
+        !(record_params.loop_iteration_fixed &&
+          cmd_requires_update_only_for_loop_iteration_[id])) {
       return false;
     }
 

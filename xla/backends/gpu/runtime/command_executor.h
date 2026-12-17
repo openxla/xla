@@ -176,6 +176,25 @@ class CommandExecutor {
     return requires_update_on_execute_;
   }
 
+  bool has_loop_dependent_update_on_execute() const {
+    return has_loop_dependent_update_on_execute_;
+  }
+
+  // Returns true if at least one top-level command can skip updates on execute
+  // when `loop_iteration_fixed` is true. False when all loop-dependent updates
+  // sit behind non-skippable containers (e.g. a non-unrolled `WhileThunk`).
+  bool has_skippable_loop_dependent_update_on_execute() const {
+    return has_skippable_loop_dependent_update_on_execute_;
+  }
+
+  bool requires_non_loop_update_on_execute() const {
+    return requires_non_loop_update_on_execute_;
+  }
+
+  std::optional<size_t> max_referenced_loop_depth() const {
+    return max_referenced_loop_depth_;
+  }
+
   bool support_loop_unroll() const {
     bool support_loop_unroll = true;
     commands_.Walk([&](const Command* command) {
@@ -268,9 +287,29 @@ class CommandExecutor {
   // execution.
   bool requires_update_on_execute_ = false;
 
+  // Whether any command in this sequence requires an update on execute solely
+  // because of the enclosing while-loop iteration(s).
+  bool has_loop_dependent_update_on_execute_ = false;
+
+  // Whether any top-level command in this sequence can skip updates when
+  // `loop_iteration_fixed` is true.
+  bool has_skippable_loop_dependent_update_on_execute_ = false;
+
+  // Whether any command in this sequence requires an update on every execution
+  // for a reason other than the enclosing while-loop iteration(s).
+  bool requires_non_loop_update_on_execute_ = false;
+
+  // Aggregated `Command::max_referenced_loop_depth()` across top-level
+  // commands (`std::nullopt` means unbounded / full enclosing nest).
+  std::optional<size_t> max_referenced_loop_depth_ = 0;
+
   // A mapping from command id to unique buffer allocations indices referenced
   // by the command (sorted by the buffer allocation index).
   std::vector<std::vector<BufferAllocation::Index>> cmd_allocs_indices_;
+
+  // Per top-level command recursive flags derived by walking nested commands.
+  std::vector<bool> cmd_requires_update_on_execute_;
+  std::vector<bool> cmd_requires_update_only_for_loop_iteration_;
 
   // Per-command extra resource uses passed at construction time (e.g.
   // control-dependency tokens from the emitter). Stored so that

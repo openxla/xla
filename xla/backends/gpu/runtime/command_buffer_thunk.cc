@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/backends/gpu/runtime/command_buffer_thunk.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -46,6 +47,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/sequential_thunk.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
+#include "xla/backends/gpu/runtime/while_loop.h"
 #include "xla/service/buffer_allocation.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/command_buffer.h"
@@ -54,6 +56,7 @@ limitations under the License.
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/logging.h"
+#include "xla/tsl/util/tied_ref.h"
 #include "xla/util.h"
 
 namespace xla::gpu {
@@ -70,6 +73,111 @@ absl::string_view ModuleTopLevelAnnotation() {
   const ModuleAnnotations* mod = GetCurrentModuleAnnotations();
   return mod != nullptr ? static_cast<absl::string_view>(mod->top_level)
                         : absl::string_view();
+}
+
+// Computes total flat slots in `[1, max_cached_loop_iterations]` for
+// `loop_nest`. Returns `1` when outside any loop and `std::nullopt` if any
+// enclosing loop has an unknown/zero trip count or if the product exceeds
+// `max_cached_loop_iterations`.
+std::optional<size_t> ComputeTotalLoopCacheSlots(
+    absl::Span<const WhileLoopState> loop_nest,
+    size_t max_cached_loop_iterations) {
+  if (max_cached_loop_iterations == 0) {
+    return std::nullopt;
+  }
+  size_t total_slots = 1;
+  for (const WhileLoopState& state : loop_nest) {
+    if (!state.loop_trip_count.has_value() || *state.loop_trip_count == 0) {
+      return std::nullopt;
+    }
+    const size_t trip_count = *state.loop_trip_count;
+    if (total_slots > max_cached_loop_iterations / trip_count) {
+      return std::nullopt;
+    }
+    total_slots *= trip_count;
+  }
+  return total_slots;
+}
+
+// Computes a flat slot in `[0, max_cached_loop_iterations)` for `loop_nest`.
+// Returns `0` when outside any loop and `std::nullopt` if any enclosing loop
+// has an unknown/zero trip count, an out-of-range iteration index, or if the
+// product of enclosing trip counts exceeds `max_cached_loop_iterations`.
+std::optional<size_t> ComputeLoopCacheSlot(
+    absl::Span<const WhileLoopState> loop_nest,
+    size_t max_cached_loop_iterations) {
+  if (max_cached_loop_iterations == 0) {
+    return std::nullopt;
+  }
+  size_t slot = 0;
+  size_t total_slots = 1;
+  for (const WhileLoopState& state : loop_nest) {
+    if (!state.loop_trip_count.has_value() || *state.loop_trip_count == 0) {
+      return std::nullopt;
+    }
+    const size_t trip_count = *state.loop_trip_count;
+    if (state.loop_iteration >= trip_count) {
+      return std::nullopt;
+    }
+    if (total_slots > max_cached_loop_iterations / trip_count) {
+      return std::nullopt;
+    }
+    slot = slot * trip_count + state.loop_iteration;
+    total_slots *= trip_count;
+  }
+  return slot;
+}
+
+// Returns the innermost `max_depth` entries of `loop_nest`, or the entire nest
+// when `max_depth` is unset (`std::nullopt`) or exceeds `loop_nest.size()`.
+absl::Span<const WhileLoopState> ScopeLoopNest(
+    absl::Span<const WhileLoopState> loop_nest,
+    std::optional<size_t> max_depth) {
+  if (!max_depth.has_value() || *max_depth >= loop_nest.size()) {
+    return loop_nest;
+  }
+  return loop_nest.subspan(loop_nest.size() - *max_depth);
+}
+
+// Inverse of `ComputeLoopCacheSlot`: decodes flat `slot` into per-loop
+// iterations from outermost to innermost.
+void DecodeLoopCacheSlot(size_t slot, absl::Span<const size_t> trip_counts,
+                         std::vector<size_t>& iterations) {
+  iterations.resize(trip_counts.size());
+  for (size_t i = trip_counts.size(); i > 0; --i) {
+    const size_t idx = i - 1;
+    iterations[idx] = slot % trip_counts[idx];
+    slot /= trip_counts[idx];
+  }
+}
+
+// Returns true if the innermost-aligned loop iterations in `recorded` match
+// `loop_nest`. Missing outer entries default to iteration 0, matching
+// `DynamicSliceFusionV2Thunk`'s `ComputeSliceOffset` semantics (so an empty
+// loop nest during `Initialize()` matches all-zero loop iteration `[0, ...]`).
+bool LoopIterationsMatch(absl::Span<const size_t> recorded,
+                         absl::Span<const WhileLoopState> loop_nest) {
+  const size_t max_len = std::max(recorded.size(), loop_nest.size());
+  for (size_t offset = 0; offset < max_len; ++offset) {
+    const size_t recorded_iter =
+        offset < recorded.size() ? recorded[recorded.size() - 1 - offset] : 0;
+    const size_t current_iter =
+        offset < loop_nest.size()
+            ? loop_nest[loop_nest.size() - 1 - offset].loop_iteration
+            : 0;
+    if (recorded_iter != current_iter) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void RecordLoopIterations(std::vector<size_t>& dst,
+                          absl::Span<const WhileLoopState> loop_nest) {
+  dst.resize(loop_nest.size());
+  for (size_t i = 0; i < loop_nest.size(); ++i) {
+    dst[i] = loop_nest[i].loop_iteration;
+  }
 }
 
 }  // namespace
@@ -114,6 +222,7 @@ CommandBufferThunk::CommandBufferThunk(CommandExecutor commands,
       enable_command_buffers_during_profiling_(
           options.enable_command_buffers_during_profiling),
       enable_command_buffer_telemetry_(options.enable_command_buffer_telemetry),
+      max_cached_loop_iterations_(options.max_cached_loop_iterations),
       state_(std::make_shared<State>(devices_in_process)) {
   if (VLOG_IS_ON(5)) {
     absl::StatusOr<std::string> graph = commands_.RenderExecutionGraph();
@@ -236,26 +345,36 @@ absl::Status CommandBufferThunk::Initialize(const InitializeParams& params) {
     return absl::OkStatus();
   }
 
-  ABSL_ASSIGN_OR_RETURN(
-      std::shared_ptr<ExecutorCommandBuffer> cmd_buffer,
-      GetOrCreateCommandBuffer(params.executor, params.collective_cliques,
-                               params.collective_memory));
-  absl::MutexLock lock(cmd_buffer->mutex);
-
-  // If there are no thunks, or command buffer does not require warmup,
-  // we can mark warm up as done immediately.
-  if (!cmd_buffer->warmup_done) {
-    if (thunks_ == nullptr) {
-      cmd_buffer->warmup_done = true;
-    } else {
-      TF_RET_CHECK(params.command_buffer_requests != nullptr);
-      cmd_buffer->warmup_done =
-          !commands_.requires_warmup(*params.command_buffer_requests);
+  // Determine device-level warmup state so all cached loop slots share the
+  // same warmup decision without repeating fallback runs per slot. Check and
+  // evict any stale symmetric-memory slots BEFORE inspecting `warmup_done` so
+  // a symmetric-memory reallocation re-runs warmup just like `~CliqueState()`.
+  {
+    ABSL_ASSIGN_OR_RETURN(
+        DeviceState * device_state,
+        state_->device_states.GetOrCreate(params.executor->device_ordinal()));
+    std::vector<std::shared_ptr<ExecutorCommandBuffer>> stale_command_buffers;
+    bool warmup_done = false;
+    {
+      absl::MutexLock device_lock(device_state->mutex);
+      EvictStaleSymmetricMemorySlots(params.executor->device_ordinal(),
+                                     device_state, params.collective_memory,
+                                     &stale_command_buffers);
+      if (!device_state->warmup_done) {
+        if (thunks_ == nullptr) {
+          device_state->warmup_done = true;
+        } else {
+          TF_RET_CHECK(params.command_buffer_requests != nullptr);
+          device_state->warmup_done =
+              !commands_.requires_warmup(*params.command_buffer_requests);
+        }
+      }
+      warmup_done = device_state->warmup_done;
     }
-  }
-
-  if (!cmd_buffer->warmup_done) {
-    return absl::OkStatus();
+    stale_command_buffers.clear();
+    if (!warmup_done) {
+      return absl::OkStatus();
+    }
   }
 
   // Construct ExecuteParams with empty fields for everything that is not needed
@@ -273,58 +392,137 @@ absl::Status CommandBufferThunk::Initialize(const InitializeParams& params) {
       /*mock_collectives=*/false, /*execution_id=*/0, /*rng_seed=*/0,
       params.persistent_alloc_indices, params.locality_domain_streams);
 
-  // If command buffer is in `kCreate` state it means that command buffer
-  // sequence was never recorded into it. We initialize all command buffers
-  // before execution, because command buffers when instantiated will allocate
-  // memory on device and this might lead to deadlocks when we have concurrent
-  // NCCL operations in flight.
+  // If this thunk is initialized inside a statically bounded while-loop nest
+  // (e.g. `WhileThunk::Initialize`), pre-instantiate every cached slot before
+  // execution so multi-GPU runs never invoke `cuGraphInstantiate` mid-execution
+  // while NCCL collectives are in flight.
+  std::vector<size_t> loop_trip_counts;
+  size_t num_init_slots = 1;
+  std::vector<size_t> full_iterations;
+  size_t outer_prefix = 0;
+  {
+    const absl::Span<const WhileLoopState> full_loop_nest =
+        IsInsideWhileLoopNest();
+    const absl::Span<const WhileLoopState> scoped_loop_nest =
+        ScopeLoopNest(full_loop_nest, commands_.max_referenced_loop_depth());
+    if (commands_.has_skippable_loop_dependent_update_on_execute() &&
+        !commands_.requires_update_on_initialize() &&
+        max_cached_loop_iterations_ > 1) {
+      if (!scoped_loop_nest.empty()) {
+        if (std::optional<size_t> total_slots = ComputeTotalLoopCacheSlots(
+                scoped_loop_nest, max_cached_loop_iterations_);
+            total_slots.has_value() && *total_slots > 1) {
+          num_init_slots = *total_slots;
+          loop_trip_counts.reserve(scoped_loop_nest.size());
+          for (const WhileLoopState& state : scoped_loop_nest) {
+            loop_trip_counts.push_back(*state.loop_trip_count);
+          }
+        }
+      }
+    }
+    if (num_init_slots > 1) {
+      full_iterations.reserve(full_loop_nest.size());
+      for (const WhileLoopState& state : full_loop_nest) {
+        full_iterations.push_back(state.loop_iteration);
+      }
+    }
+    outer_prefix = full_loop_nest.size() - scoped_loop_nest.size();
+  }
+  std::vector<size_t> slot_iterations(loop_trip_counts.size(), 0);
+  for (size_t slot = 0; slot < num_init_slots; ++slot) {
+    std::optional<ScopedWhileLoopIterations> iteration_override;
+    if (num_init_slots > 1) {
+      DecodeLoopCacheSlot(slot, loop_trip_counts, slot_iterations);
+      for (size_t i = 0; i < slot_iterations.size(); ++i) {
+        full_iterations[outer_prefix + i] = slot_iterations[i];
+      }
+      iteration_override.emplace(full_iterations);
+    }
 
-  // If commands require an update during initialization (and VA remapping is
-  // not enabled), we also record them into the command buffer before execution.
-  // This is required to guarantee that collective commands are recorded on all
-  // participating ranks to avoid deadlocks.
-  bool has_dynamic_allocations = cmd_buffer->HasDynamicAllocations(
-      commands_, *params.persistent_alloc_indices);
-  bool is_first_record =
-      cmd_buffer->command_buffer->state() == se::CommandBuffer::State::kCreate;
-  if (is_first_record ||
-      (has_dynamic_allocations && commands_.requires_update_on_initialize())) {
-    VLOG(3) << "Initialize command buffer on device #"
-            << params.executor->device_ordinal()
-            << " by recoding command buffer cmd sequence"
-            << "; num_commands=" << commands_.size();
+    ABSL_ASSIGN_OR_RETURN(
+        std::shared_ptr<ExecutorCommandBuffer> cmd_buffer,
+        GetOrCreateCommandBuffer(params.executor, params.collective_cliques,
+                                 params.collective_memory, slot));
+    absl::MutexLock lock(cmd_buffer->mutex);
 
-    TraceMe trace([&] {
-      return TraceMeEncode("command_buffer::initialize",
-                           {{"device", params.executor->device_ordinal()},
-                            {"num_commands", commands_.size()}});
-    });
+    // If command buffer is in `kCreate` state it means that command buffer
+    // sequence was never recorded into it. We initialize all command buffers
+    // before execution, because command buffers when instantiated will allocate
+    // memory on device and this might lead to deadlocks when we have concurrent
+    // NCCL operations in flight.
 
-    uint64_t start_micros = tsl::Env::Default()->NowMicros();
+    // If commands require an update during initialization (and VA remapping is
+    // not enabled), we also record them into the command buffer before
+    // execution. This is required to guarantee that collective commands are
+    // recorded on all participating ranks to avoid deadlocks.
+    bool has_dynamic_allocations = cmd_buffer->HasDynamicAllocations(
+        commands_, *params.persistent_alloc_indices);
+    bool is_first_record = cmd_buffer->command_buffer->state() ==
+                           se::CommandBuffer::State::kCreate;
+    if (is_first_record || (has_dynamic_allocations &&
+                            commands_.requires_update_on_initialize())) {
+      VLOG(3) << "Initialize command buffer on device #"
+              << params.executor->device_ordinal()
+              << " by recoding command buffer cmd sequence"
+              << "; slot=" << slot << "; num_commands=" << commands_.size();
 
-    // Update recorded buffer allocations.
-    std::optional<std::vector<BufferAllocation::Index>> updated_allocs =
-        cmd_buffer->UpdateBufferAllocations(commands_, execute_params,
-                                            *params.persistent_alloc_indices);
+      TraceMe trace([&] {
+        return TraceMeEncode("command_buffer::initialize",
+                             {{"device", params.executor->device_ordinal()},
+                              {"num_commands", commands_.size()}});
+      });
 
-    Command::RecordParams record_params = {cmd_buffer->state,
-                                           std::move(updated_allocs),
-                                           /*is_initialization=*/true};
-    // The root spans `Record`, including `Finalize`, so stream_executor sees
-    // recording on for the whole recording when telemetry is enabled.
-    auto telemetry_root = se::ScopedCommandBufferAnnotation::Root(
-        ShouldRecordTelemetry(*cmd_buffer->command_buffer),
-        ModuleTopLevelAnnotation());
-    ABSL_RETURN_IF_ERROR(RecordCommands(
-        params.executor, execute_params, std::move(record_params),
-        cmd_buffer.get(), params.collective_memory));
+      uint64_t start_micros = tsl::Env::Default()->NowMicros();
 
-    uint64_t end_micros = tsl::Env::Default()->NowMicros();
-    VLOG(3) << "Initialized command buffer on device #"
-            << params.executor->device_ordinal() << " in "
-            << (end_micros - start_micros)
-            << " μs; num_commands=" << commands_.size();
-    cmd_buffer->num_executions = 0;
+      // Update recorded buffer allocations.
+      std::optional<std::vector<BufferAllocation::Index>> updated_allocs =
+          cmd_buffer->UpdateBufferAllocations(commands_, execute_params,
+                                              *params.persistent_alloc_indices);
+
+      const bool loop_iterations_match =
+          !commands_.has_loop_dependent_update_on_execute() ||
+          (!is_first_record && cmd_buffer->has_recorded_loop_iterations &&
+           LoopIterationsMatch(
+               cmd_buffer->recorded_loop_iterations,
+               ScopeLoopNest(IsInsideWhileLoopNest(),
+                             commands_.max_referenced_loop_depth())));
+      Command::RecordParams record_params = {
+          cmd_buffer->state, std::move(updated_allocs),
+          /*is_initialization=*/true,
+          /*loop_iteration_fixed=*/loop_iterations_match};
+      // The root spans `Record`, including `Finalize`, so stream_executor sees
+      // recording on for the whole recording when telemetry is enabled.
+      auto telemetry_root = se::ScopedCommandBufferAnnotation::Root(
+          ShouldRecordTelemetry(*cmd_buffer->command_buffer),
+          ModuleTopLevelAnnotation());
+      // Clear cached loop coordinates before mutating the command buffer so a
+      // failed partial update never leaves stale iteration state claiming the
+      // previous iteration is still intact.
+      if (commands_.has_loop_dependent_update_on_execute()) {
+        cmd_buffer->has_recorded_loop_iterations = false;
+        cmd_buffer->recorded_loop_iterations.clear();
+      }
+      ABSL_RETURN_IF_ERROR(RecordCommands(
+          params.executor, execute_params, std::move(record_params),
+          cmd_buffer.get(), params.collective_memory));
+      if (commands_.has_loop_dependent_update_on_execute()) {
+        // Re-query `IsInsideWhileLoopNest()` after `RecordCommands()`: an
+        // unrolled nested `WhileThunk::Record()` pushes `ScopedWhileLoop` onto
+        // `while_loop_stack`, which can reallocate and invalidate prior spans.
+        RecordLoopIterations(
+            cmd_buffer->recorded_loop_iterations,
+            ScopeLoopNest(IsInsideWhileLoopNest(),
+                          commands_.max_referenced_loop_depth()));
+        cmd_buffer->has_recorded_loop_iterations = true;
+      }
+
+      uint64_t end_micros = tsl::Env::Default()->NowMicros();
+      VLOG(3) << "Initialized command buffer on device #"
+              << params.executor->device_ordinal() << " in "
+              << (end_micros - start_micros) << " μs; slot=" << slot
+              << "; num_commands=" << commands_.size();
+      cmd_buffer->num_executions = 0;
+    }
   }
   return absl::OkStatus();
 }
@@ -362,20 +560,87 @@ absl::Status CommandBufferThunk::ExecuteOnStream(const ExecuteParams& params) {
   }
 
   se::StreamExecutor* executor = params.stream->parent();
+
+  // Warm-up iteration: run through fallback thunks once per device so all
+  // cached loop slots share the completed warmup state. Serialized via
+  // `warmup_mutex` (outside `mutex`) with epoch check so concurrent evictions
+  // or `~CliqueState()` resets are never clobbered. Check symmetric-memory
+  // staleness BEFORE checking `warmup_done` so reallocation triggers warmup.
+  if (thunks_ != nullptr) {
+    ABSL_ASSIGN_OR_RETURN(
+        DeviceState * device_state,
+        state_->device_states.GetOrCreate(executor->device_ordinal()));
+    bool warmup_done = false;
+    {
+      std::vector<std::shared_ptr<ExecutorCommandBuffer>> stale_command_buffers;
+      {
+        absl::MutexLock device_lock(device_state->mutex);
+        EvictStaleSymmetricMemorySlots(executor->device_ordinal(), device_state,
+                                       params.collective_memory,
+                                       &stale_command_buffers);
+        warmup_done = device_state->warmup_done;
+      }
+      stale_command_buffers.clear();
+    }
+    if (!warmup_done) {
+      absl::MutexLock warmup_lock(device_state->warmup_mutex);
+      uint64_t warmup_epoch = 0;
+      {
+        std::vector<std::shared_ptr<ExecutorCommandBuffer>>
+            stale_command_buffers;
+        {
+          absl::MutexLock device_lock(device_state->mutex);
+          EvictStaleSymmetricMemorySlots(executor->device_ordinal(),
+                                         device_state, params.collective_memory,
+                                         &stale_command_buffers);
+          warmup_done = device_state->warmup_done;
+          warmup_epoch = device_state->warmup_epoch;
+        }
+        stale_command_buffers.clear();
+      }
+      if (!warmup_done) {
+        VLOG(2) << "Executing warm up iteration of command buffer thunk";
+        ABSL_RETURN_IF_ERROR(thunks_->ExecuteOnStream(params));
+        absl::MutexLock device_lock(device_state->mutex);
+        if (device_state->warmup_epoch == warmup_epoch) {
+          device_state->warmup_done = true;
+        }
+        return absl::OkStatus();
+      }
+    }
+  }
+
+  size_t cache_slot = 0;
+  if (commands_.has_skippable_loop_dependent_update_on_execute() &&
+      !commands_.requires_update_on_initialize() &&
+      max_cached_loop_iterations_ > 1) {
+    const absl::Span<const WhileLoopState> scoped_loop_nest = ScopeLoopNest(
+        IsInsideWhileLoopNest(), commands_.max_referenced_loop_depth());
+    if (!scoped_loop_nest.empty()) {
+      if (std::optional<size_t> slot = ComputeLoopCacheSlot(
+              scoped_loop_nest, max_cached_loop_iterations_);
+          slot.has_value()) {
+        cache_slot = *slot;
+      }
+    }
+  }
+
+  // Never lazily instantiate a brand-new per-iteration command buffer during
+  // ExecuteOnStream while collective cliques are active: `cuGraphInstantiate`
+  // allocates device memory under the CUDA driver lock and can deadlock
+  // concurrent in-flight NCCL collectives. Fold the fallback check into
+  // `GetOrCreateCommandBuffer` under `device_state->mutex` to avoid TOCTOU
+  // gaps and redundant lock acquisitions.
+  const bool restrict_lazy_nonzero_slot =
+      params.collective_cliques != nullptr &&
+      !params.collective_cliques->empty();
   ABSL_ASSIGN_OR_RETURN(
       std::shared_ptr<ExecutorCommandBuffer> cmd_buffer,
       GetOrCreateCommandBuffer(executor, params.collective_cliques,
-                               params.collective_memory));
+                               params.collective_memory, cache_slot,
+                               restrict_lazy_nonzero_slot, &cache_slot));
 
   absl::MutexLock lock(cmd_buffer->mutex);
-
-  // warm up iteration, run through thunks if they are present.
-  if (!cmd_buffer->warmup_done && thunks_) {
-    VLOG(2) << "Executing warm up iteration of command buffer thunk";
-    ABSL_RETURN_IF_ERROR(thunks_->ExecuteOnStream(params));
-    cmd_buffer->warmup_done = true;
-    return absl::OkStatus();
-  }
 
   bool is_first_record =
       cmd_buffer->command_buffer->state() == se::CommandBuffer::State::kCreate;
@@ -385,12 +650,20 @@ absl::Status CommandBufferThunk::ExecuteOnStream(const ExecuteParams& params) {
   auto updated_allocs = cmd_buffer->UpdateBufferAllocations(
       commands_, params, *params.persistent_alloc_indices);
 
+  const bool loop_iterations_match =
+      !commands_.has_loop_dependent_update_on_execute() ||
+      (cmd_buffer->has_recorded_loop_iterations &&
+       LoopIterationsMatch(
+           cmd_buffer->recorded_loop_iterations,
+           ScopeLoopNest(IsInsideWhileLoopNest(),
+                         commands_.max_referenced_loop_depth())));
+
   // TODO(ezhulenev): Commands captured into the command buffer can't depend on
   // `params.custom_options` as they can change between executions without
   // triggering an update. Commands that read custom options must currently
   // set `requires_update_on_execute()`.
-  bool needs_update =
-      commands_.requires_update_on_execute() || !updated_allocs.empty();
+  bool needs_update = commands_.requires_non_loop_update_on_execute() ||
+                      !loop_iterations_match || !updated_allocs.empty();
 
   if (is_first_record || needs_update) {
     XLA_VLOG_DEVICE(3, executor->device_ordinal())
@@ -398,8 +671,10 @@ absl::Status CommandBufferThunk::ExecuteOnStream(const ExecuteParams& params) {
         << " by recoding command buffer cmd sequence after "
         << cmd_buffer->num_executions << " executions since last update"
         << "; num_commands=" << commands_.size()
+        << "; cache_slot=" << cache_slot
         << "; updated_allocs=" << updated_allocs.size()
         << "; is_first_record=" << is_first_record
+        << "; loop_iterations_match=" << loop_iterations_match
         << "; needs_update=" << needs_update;
 
     TraceMe trace([&] {
@@ -414,19 +689,37 @@ absl::Status CommandBufferThunk::ExecuteOnStream(const ExecuteParams& params) {
 
     Command::RecordParams record_params = {
         cmd_buffer->state, std::move(updated_allocs),
-        /*is_initialization=*/is_first_record && !has_dynamic_allocations};
+        /*is_initialization=*/is_first_record && !has_dynamic_allocations,
+        /*loop_iteration_fixed=*/loop_iterations_match};
     // The root spans `Record`, including `Finalize`, so stream_executor sees
     // recording on for the whole recording when telemetry is enabled.
     auto telemetry_root = se::ScopedCommandBufferAnnotation::Root(
         ShouldRecordTelemetry(*cmd_buffer->command_buffer),
         ModuleTopLevelAnnotation());
+    // Clear cached loop coordinates before mutating the command buffer so a
+    // failed partial update never leaves stale iteration state claiming the
+    // previous iteration is still intact.
+    if (commands_.has_loop_dependent_update_on_execute()) {
+      cmd_buffer->has_recorded_loop_iterations = false;
+      cmd_buffer->recorded_loop_iterations.clear();
+    }
     ABSL_RETURN_IF_ERROR(
         RecordCommands(executor, params, std::move(record_params),
                        cmd_buffer.get(), params.collective_memory));
+    if (commands_.has_loop_dependent_update_on_execute()) {
+      // Re-query `IsInsideWhileLoopNest()` after `RecordCommands()`: an
+      // unrolled nested `WhileThunk::Record()` pushes `ScopedWhileLoop` onto
+      // `while_loop_stack`, which can reallocate and invalidate prior spans.
+      RecordLoopIterations(
+          cmd_buffer->recorded_loop_iterations,
+          ScopeLoopNest(IsInsideWhileLoopNest(),
+                        commands_.max_referenced_loop_depth()));
+      cmd_buffer->has_recorded_loop_iterations = true;
+    }
 
     uint64_t end_micros = tsl::Env::Default()->NowMicros();
     XLA_VLOG_DEVICE(3, executor->device_ordinal())
-        << (needs_update ? "Updated" : "Recorded") << " command buffer in "
+        << (is_first_record ? "Recorded" : "Updated") << " command buffer in "
         << (end_micros - start_micros)
         << " μs; num_commands=" << commands_.size();
     cmd_buffer->num_executions = 0;
@@ -455,13 +748,13 @@ absl::Status CommandBufferThunk::RecordCommands(
     const CollectiveMemory* collective_memory) {
   ABSL_RETURN_IF_ERROR(commands_.Record(execute_params, record_params,
                                         cmd_buffer->command_buffer.get()));
-  SetRecordedSymmetricMemoryIds(executor, cmd_buffer, collective_memory);
+  MarkCommandBufferSlotRecorded(executor, cmd_buffer, collective_memory);
   return absl::OkStatus();
 }
 
 // State tied to each acquired GPU clique. When any tied clique is destroyed,
-// `~CliqueState()` resets `DeviceState::command_buffer` so the captured CUDA
-// graph is destroyed before `ncclCommDestroy`.
+// `~CliqueState()` resets the matching slot in `DeviceState::command_buffers`
+// so the captured CUDA graph is destroyed before `ncclCommDestroy`.
 struct CommandBufferThunk::CliqueState {
   CliqueState(std::weak_ptr<State> state, int device_ordinal,
               const ExecutorCommandBuffer* cmd_buffer)
@@ -482,8 +775,15 @@ struct CommandBufferThunk::CliqueState {
     std::shared_ptr<ExecutorCommandBuffer> to_destroy;
     {
       absl::MutexLock lock((*device_state)->mutex);
-      if ((*device_state)->command_buffer.get() == cmd_buffer) {
-        to_destroy = std::move((*device_state)->command_buffer);
+      for (CommandBufferSlot& slot : (*device_state)->command_buffers) {
+        if (slot.command_buffer.get() == cmd_buffer) {
+          to_destroy = std::move(slot.command_buffer);
+          slot.recorded_symmetric_memory_ids.reset();
+          slot.is_recorded = false;
+          (*device_state)->warmup_done = false;
+          ++(*device_state)->warmup_epoch;
+          break;
+        }
       }
     }
     to_destroy.reset();
@@ -494,79 +794,171 @@ struct CommandBufferThunk::CliqueState {
   const ExecutorCommandBuffer* cmd_buffer;
 };
 
+bool CommandBufferThunk::EvictStaleSymmetricMemorySlots(
+    int device_ordinal, DeviceState* device_state,
+    const CollectiveMemory* collective_memory,
+    std::vector<std::shared_ptr<ExecutorCommandBuffer>>*
+        stale_command_buffers) {
+  if (collective_memory == nullptr) {
+    return false;
+  }
+  bool evicted = false;
+  for (CommandBufferSlot& candidate : device_state->command_buffers) {
+    if (candidate.command_buffer != nullptr &&
+        candidate.recorded_symmetric_memory_ids.has_value() &&
+        !absl::c_equal(*candidate.recorded_symmetric_memory_ids,
+                       collective_memory->symmetric_memory_ids())) {
+      if (!evicted) {
+        XLA_VLOG_DEVICE(3, device_ordinal)
+            << "Symmetric memories changed since the command buffer was "
+               "recorded; replacing stale command buffer slots";
+        evicted = true;
+      }
+      stale_command_buffers->push_back(std::move(candidate.command_buffer));
+      candidate.recorded_symmetric_memory_ids.reset();
+      candidate.is_recorded = false;
+    }
+  }
+  if (evicted) {
+    device_state->warmup_done = false;
+    ++device_state->warmup_epoch;
+  }
+  return evicted;
+}
+
 absl::StatusOr<std::shared_ptr<CommandBufferThunk::ExecutorCommandBuffer>>
 CommandBufferThunk::GetOrCreateCommandBuffer(
     se::StreamExecutor* executor, CollectiveCliques* collective_cliques,
-    const CollectiveMemory* collective_memory) {
+    const CollectiveMemory* collective_memory, size_t slot,
+    bool fallback_to_slot_zero_if_uninitialized, size_t* resolved_slot) {
   ABSL_ASSIGN_OR_RETURN(
       DeviceState * device_state,
       state_->device_states.GetOrCreate(executor->device_ordinal()));
 
-  // A replaced command buffer is destroyed after `device_state->mutex` is
-  // released (or later, by an execution that still holds a reference to it).
-  std::shared_ptr<ExecutorCommandBuffer> stale_command_buffer;
-  absl::MutexLock lock(device_state->mutex);
+  // Evict stale command buffers after `device_state->mutex` is released (or
+  // later, by an execution still holding a reference) so `~CliqueState()` can
+  // acquire `device_state->mutex` without self-deadlocking.
+  std::vector<std::shared_ptr<ExecutorCommandBuffer>> stale_command_buffers;
+  {
+    absl::MutexLock lock(device_state->mutex);
 
-  // The command buffer is replaced rather than updated because commands cache
-  // their recordings keyed by buffer addresses (CommandExecutor skips unchanged
-  // or persistent commands, and TracedCommandBuffer reuses earlier captures
-  // when buffer addresses match), so an in-place update would keep the stale
-  // capture. Symmetric memories are created collectively, so all ranks
-  // re-record in the same execution.
-  if (device_state->command_buffer != nullptr && collective_memory != nullptr &&
-      device_state->recorded_symmetric_memory_ids.has_value() &&
-      !absl::c_equal(*device_state->recorded_symmetric_memory_ids,
-                     collective_memory->symmetric_memory_ids())) {
-    XLA_VLOG_DEVICE(3, executor->device_ordinal())
-        << "Symmetric memories changed since the command buffer was recorded; "
-           "replace it with a new command buffer";
-    stale_command_buffer = std::move(device_state->command_buffer);
-  }
+    // Replace all slots whose recorded symmetric memories differ from the
+    // current `collective_memory`, not just `slot`. Symmetric memories are
+    // created collectively, so checking all slots prevents stale non-zero
+    // `CommandBufferSlot` graphs from holding GPU memory until eviction.
+    EvictStaleSymmetricMemorySlots(executor->device_ordinal(), device_state,
+                                   collective_memory, &stale_command_buffers);
 
-  if (device_state->command_buffer == nullptr) {
-    ABSL_ASSIGN_OR_RETURN(
-        std::unique_ptr<se::CommandBuffer> command_buffer,
-        executor->CreateCommandBuffer(se::CommandBuffer::Mode::kPrimary));
-    auto cmd_buffer =
-        std::make_shared<ExecutorCommandBuffer>(std::move(command_buffer));
-    if (collective_cliques != nullptr && !collective_cliques->empty()) {
-      std::vector<std::unique_ptr<CliqueState>> clique_states;
-      clique_states.reserve(collective_cliques->num_cliques());
-      for (size_t i = 0; i < collective_cliques->num_cliques(); ++i) {
-        clique_states.push_back(std::make_unique<CliqueState>(
-            state_, executor->device_ordinal(), cmd_buffer.get()));
+    if (fallback_to_slot_zero_if_uninitialized && slot > 0) {
+      bool slot_ready = false;
+      if (slot < device_state->command_buffers.size()) {
+        const CommandBufferSlot& candidate =
+            device_state->command_buffers[slot];
+        slot_ready =
+            candidate.command_buffer != nullptr && candidate.is_recorded;
       }
-      ABSL_ASSIGN_OR_RETURN(
-          cmd_buffer->clique_refs,
-          collective_cliques->TieAll(std::move(clique_states)));
+      if (!slot_ready) {
+        slot = 0;
+      }
     }
-    device_state->command_buffer = std::move(cmd_buffer);
-    device_state->recorded_symmetric_memory_ids.reset();
+    if (resolved_slot != nullptr) {
+      *resolved_slot = slot;
+    }
+
+    if (slot < device_state->command_buffers.size() &&
+        device_state->command_buffers[slot].command_buffer != nullptr) {
+      return device_state->command_buffers[slot].command_buffer;
+    }
   }
-  return device_state->command_buffer;
+
+  // Drop stale graphs before allocating a replacement and outside
+  // `device_state->mutex` to avoid driver peak-memory pressure and lock
+  // reentrancy in `~CliqueState()`.
+  stale_command_buffers.clear();
+
+  // Create and tie the new `CommandBuffer` outside `device_state->mutex`. On
+  // `TieAll` failure, destroying `clique_states` invokes `~CliqueState()`,
+  // which locks `device_state->mutex` — doing it unlocked prevents a
+  // self-deadlock.
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<se::CommandBuffer> command_buffer,
+      executor->CreateCommandBuffer(se::CommandBuffer::Mode::kPrimary));
+  auto cmd_buffer =
+      std::make_shared<ExecutorCommandBuffer>(std::move(command_buffer));
+  if (collective_cliques != nullptr && !collective_cliques->empty()) {
+    std::vector<std::unique_ptr<CliqueState>> clique_states;
+    clique_states.reserve(collective_cliques->num_cliques());
+    for (size_t i = 0; i < collective_cliques->num_cliques(); ++i) {
+      clique_states.push_back(std::make_unique<CliqueState>(
+          state_, executor->device_ordinal(), cmd_buffer.get()));
+    }
+    ABSL_ASSIGN_OR_RETURN(cmd_buffer->clique_refs,
+                          collective_cliques->TieAll(std::move(clique_states)));
+  }
+
+  {
+    absl::MutexLock lock(device_state->mutex);
+    if (device_state->command_buffers.size() <= slot) {
+      device_state->command_buffers.resize(slot + 1);
+    }
+    CommandBufferSlot& buffer_slot = device_state->command_buffers[slot];
+    if (buffer_slot.command_buffer != nullptr) {
+      const bool winner_is_stale =
+          collective_memory != nullptr &&
+          buffer_slot.recorded_symmetric_memory_ids.has_value() &&
+          !absl::c_equal(*buffer_slot.recorded_symmetric_memory_ids,
+                         collective_memory->symmetric_memory_ids());
+      if (!winner_is_stale) {
+        // Another thread concurrently initialized this slot; keep the existing
+        // instance. Our redundant `cmd_buffer` is declared outside `lock`, so
+        // it is destroyed after `device_state->mutex` is released.
+        return buffer_slot.command_buffer;
+      }
+      stale_command_buffers.push_back(std::move(buffer_slot.command_buffer));
+      buffer_slot.recorded_symmetric_memory_ids.reset();
+      buffer_slot.is_recorded = false;
+      device_state->warmup_done = false;
+      ++device_state->warmup_epoch;
+    }
+    if (absl::c_any_of(cmd_buffer->clique_refs,
+                       [](const tsl::TiedRef<CliqueState>& ref) {
+                         return ref.Expired();
+                       })) {
+      return cmd_buffer;
+    }
+    buffer_slot.command_buffer = std::move(cmd_buffer);
+    buffer_slot.recorded_symmetric_memory_ids.reset();
+    buffer_slot.is_recorded = false;
+    return buffer_slot.command_buffer;
+  }
 }
 
-void CommandBufferThunk::SetRecordedSymmetricMemoryIds(
+void CommandBufferThunk::MarkCommandBufferSlotRecorded(
     se::StreamExecutor* executor, const ExecutorCommandBuffer* cmd_buffer,
     const CollectiveMemory* collective_memory) {
-  if (collective_memory == nullptr) {
-    return;
-  }
   absl::StatusOr<DeviceState*> device_state =
       state_->device_states.GetOrCreate(executor->device_ordinal());
   if (!device_state.ok()) {
     return;
   }
   absl::MutexLock lock((*device_state)->mutex);
-  std::optional<std::vector<CollectiveMemory::SymmetricMemoryId>>& recorded =
-      (*device_state)->recorded_symmetric_memory_ids;
-  // Commands are re-recorded whenever buffer addresses change, but symmetric
-  // memories change rarely: copy them only if they differ.
-  if ((*device_state)->command_buffer.get() == cmd_buffer &&
-      !(recorded.has_value() &&
-        absl::c_equal(*recorded, collective_memory->symmetric_memory_ids()))) {
-    recorded.emplace(collective_memory->symmetric_memory_ids().begin(),
-                     collective_memory->symmetric_memory_ids().end());
+  for (CommandBufferSlot& slot : (*device_state)->command_buffers) {
+    if (slot.command_buffer.get() == cmd_buffer) {
+      slot.is_recorded = true;
+      if (collective_memory != nullptr) {
+        std::optional<std::vector<CollectiveMemory::SymmetricMemoryId>>&
+            recorded = slot.recorded_symmetric_memory_ids;
+        // Commands are re-recorded whenever buffer addresses change, but
+        // symmetric memories change rarely: copy them only if they differ.
+        if (!(recorded.has_value() &&
+              absl::c_equal(*recorded,
+                            collective_memory->symmetric_memory_ids()))) {
+          recorded.emplace(collective_memory->symmetric_memory_ids().begin(),
+                           collective_memory->symmetric_memory_ids().end());
+        }
+      }
+      break;
+    }
   }
 }
 
@@ -614,15 +1006,21 @@ void CommandBufferThunk::EvictCommandBuffers() {
 
     // Evict all command buffers.
     ptr->device_states.ForEach([&](DeviceState& device_state) {
-      std::shared_ptr<ExecutorCommandBuffer> to_destroy;
+      std::vector<std::shared_ptr<ExecutorCommandBuffer>> to_destroy;
       {
         absl::MutexLock state_lock(device_state.mutex);
-        to_destroy = std::move(device_state.command_buffer);
+        for (CommandBufferSlot& slot : device_state.command_buffers) {
+          if (slot.command_buffer != nullptr) {
+            to_destroy.push_back(std::move(slot.command_buffer));
+            slot.recorded_symmetric_memory_ids.reset();
+          }
+        }
+        device_state.command_buffers.clear();
+        device_state.warmup_done = false;
+        ++device_state.warmup_epoch;
       }
-      if (to_destroy != nullptr) {
-        to_destroy.reset();
-        ++num_evicted;
-      }
+      num_evicted += to_destroy.size();
+      to_destroy.clear();
     });
   }
 

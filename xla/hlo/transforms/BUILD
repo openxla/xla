@@ -1555,6 +1555,7 @@ cc_library(
     srcs = ["loop_schedule_linearizer.cc"],
     hdrs = ["loop_schedule_linearizer.h"],
     deps = [
+        "//xla:frontend_attributes",
         "//xla:shape_tree",
         "//xla:shape_util",
         "//xla/hlo/analysis:alias_info",
@@ -1571,6 +1572,7 @@ cc_library(
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status:status_macros",
@@ -1585,8 +1587,11 @@ xla_cc_test(
     deps = [
         ":copy_insertion",
         ":loop_schedule_linearizer",
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
         "//xla/hlo/analysis:alias_info",
         "//xla/hlo/ir:hlo",
+        "//xla/hlo/parser:hlo_parser",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "//xla/hlo/testlib:test_helpers",
         "//xla/service:hlo_graph_dumper",

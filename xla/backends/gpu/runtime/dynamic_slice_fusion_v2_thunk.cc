@@ -18,6 +18,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -469,6 +470,52 @@ bool DynamicSliceFusionV2Thunk::requires_update_on_execute() const {
   return HasLoopDependentOffsets() ||
          (command_executor_.has_value() &&
           command_executor_->requires_update_on_execute());
+}
+
+bool DynamicSliceFusionV2Thunk::requires_update_only_for_loop_iteration()
+    const {
+  if (verify_offsets_) {
+    return false;
+  }
+  if (command_executor_.has_value() &&
+      command_executor_->requires_non_loop_update_on_execute()) {
+    return false;
+  }
+  return requires_update_on_execute();
+}
+
+std::optional<size_t> DynamicSliceFusionV2Thunk::max_referenced_loop_depth()
+    const {
+  size_t max_depth = 0;
+  for (const DynamicSliceFusion::Parameter& parameter : parameters_) {
+    if (IsLoopDependent(parameter.slice_config)) {
+      const int64_t loop_index = parameter.slice_config->loop_index();
+      if (loop_index < 0 || static_cast<uint64_t>(loop_index) >=
+                                std::numeric_limits<size_t>::max()) {
+        return std::nullopt;
+      }
+      max_depth = std::max(max_depth, static_cast<size_t>(loop_index) + 1);
+    }
+  }
+  for (const DynamicSliceFusion::Result& result : results_) {
+    if (IsLoopDependent(result.update_config)) {
+      const int64_t loop_index = result.update_config->loop_index();
+      if (loop_index < 0 || static_cast<uint64_t>(loop_index) >=
+                                std::numeric_limits<size_t>::max()) {
+        return std::nullopt;
+      }
+      max_depth = std::max(max_depth, static_cast<size_t>(loop_index) + 1);
+    }
+  }
+  if (command_executor_.has_value()) {
+    std::optional<size_t> inner_depth =
+        command_executor_->max_referenced_loop_depth();
+    if (!inner_depth.has_value()) {
+      return std::nullopt;
+    }
+    max_depth = std::max(max_depth, *inner_depth);
+  }
+  return max_depth;
 }
 
 bool DynamicSliceFusionV2Thunk::support_loop_unroll() const {

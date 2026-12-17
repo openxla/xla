@@ -79,6 +79,26 @@ class DynamicSliceFusionRewriterV2 : public HloModulePass {
     CaptureSlice capture_slice = [](auto...) { return true; };
     CaptureUpdateSlice capture_update_slice = [](auto...) { return true; };
     OptLevel opt_level = OptLevel::kO1;
+    // When true, a hero output (or trailing bitcast chain) feeding a single
+    // eligible root-feeding DUS plus additional safe read-only consumers is
+    // still fused in-place; the read-only consumers are redirected to a
+    // `dynamic-slice` (with optional inverse `bitcast`) reading the updated
+    // slice back out of the DUS buffer.
+    bool redirect_multi_user_dus = false;
+    // When true, allows `ResolveSlicedParameter` to look through array-shaped
+    // `opt-barrier` instructions (and single-element `tuple -> opt-barrier ->
+    // get-tuple-element` wrappers) that have no control dependencies, without
+    // looking through multi-element tuple `opt-barrier` fences.
+    bool look_through_single_array_opt_barrier = false;
+    // When true (with `redirect_multi_user_dus`), allows an in-place DUS carry
+    // buffer to have additional strictly read-only users that are ancestors of
+    // the hero instruction (so they finish reading before the in-place write).
+    bool allow_ancestor_carry_users = false;
+    // When true (with `redirect_multi_user_dus`), redirects unread last-slice
+    // `while` carry outputs that duplicate an axis-0 `dynamic-update-slice`
+    // tape inside a statically bounded loop to static `slice` reads outside
+    // the loop, retiring the duplicate loop outputs so the DUS can fuse.
+    bool redirect_while_last_slice_outputs = false;
   };
 
   DynamicSliceFusionRewriterV2(stream_executor::PlatformId platform_id,

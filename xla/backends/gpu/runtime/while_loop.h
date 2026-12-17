@@ -19,6 +19,7 @@ limitations under the License.
 #include <cstddef>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
@@ -117,6 +118,22 @@ class ScopedWhileLoop {
 
  private:
   size_t loop_depth_;
+};
+
+// Temporarily overrides `loop_iteration` for every active entry in the current
+// thread's while-loop nest and restores the previous values on destruction.
+// Used during `CommandBufferThunk::Initialize()` to pre-record per-iteration
+// command buffers before multi-GPU rendezvous.
+class ScopedWhileLoopIterations {
+ public:
+  explicit ScopedWhileLoopIterations(absl::Span<const size_t> iterations);
+  ~ScopedWhileLoopIterations();
+
+  ScopedWhileLoopIterations(ScopedWhileLoopIterations&&) = delete;
+  ScopedWhileLoopIterations& operator=(ScopedWhileLoopIterations&&) = delete;
+
+ private:
+  std::vector<size_t> saved_iterations_;
 };
 
 }  // namespace xla::gpu

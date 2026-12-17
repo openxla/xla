@@ -356,6 +356,11 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   opts.set_xla_gpu_experimental_dynamic_slice_fusion_verify_offsets(false);
   opts.set_xla_gpu_experimental_enable_dynamic_slice_table_offsets(false);
   opts.set_xla_gpu_experimental_enable_dynamic_slice_extended_offsets(false);
+  opts.set_xla_gpu_experimental_enable_dynamic_slice_multi_user_dus_redirection(
+      false);
+  opts.set_xla_gpu_experimental_loop_schedule_linearizer_small_array_max_bytes(
+      0);
+  opts.set_xla_gpu_command_buffer_max_cached_loop_iterations(0);
   opts.set_xla_gpu_nccl_termination_timeout_seconds(-1);
   opts.set_xla_gpu_enable_nccl_user_buffers(false);
   opts.set_xla_gpu_enable_nccl_user_buffers_in_default_space(false);
@@ -2492,6 +2497,35 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
             ->xla_gpu_experimental_enable_dynamic_slice_extended_offsets(),
         "Enables divide, remainder, minimum, maximum, and clamp operations in "
         "dynamic-slice fusion offset expressions."));
+    flag_list->push_back(tsl::Flag(
+        "xla_gpu_experimental_enable_dynamic_slice_multi_user_dus_redirection",
+        bool_setter_for(
+            &DebugOptions::
+                set_xla_gpu_experimental_enable_dynamic_slice_multi_user_dus_redirection),
+        debug_options
+            ->xla_gpu_experimental_enable_dynamic_slice_multi_user_dus_redirection(),
+        "Redirects read-only consumers of a hero output beside a "
+        "dynamic-update-slice through a dynamic-slice of the fused output "
+        "buffer."));
+    flag_list->push_back(tsl::Flag(
+        "xla_gpu_experimental_loop_schedule_linearizer_small_array_max_bytes",
+        int64_setter_for(
+            &DebugOptions::
+                set_xla_gpu_experimental_loop_schedule_linearizer_small_array_max_bytes),
+        debug_options
+            ->xla_gpu_experimental_loop_schedule_linearizer_small_array_max_bytes(),
+        "Maximum byte size for tiny loop-carried static arrays whose copies "
+        "are preserved and WAR control edges skipped inside collective "
+        "while-loops before scheduling (<= 0 disables)."));
+    flag_list->push_back(tsl::Flag(
+        "xla_gpu_command_buffer_max_cached_loop_iterations",
+        int64_setter_for(
+            &DebugOptions::
+                set_xla_gpu_command_buffer_max_cached_loop_iterations),
+        debug_options->xla_gpu_command_buffer_max_cached_loop_iterations(),
+        "Maximum number of flat while-loop iterations cached as separate "
+        "command buffers per CommandBufferThunk per device (0 or 1 "
+        "disables multi-iteration caching)."));
     flag_list->push_back(tsl::Flag(
         "xla_gpu_nccl_termination_timeout_seconds",
         int64_setter_for(

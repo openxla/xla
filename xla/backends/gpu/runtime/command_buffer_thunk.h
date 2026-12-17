@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_RUNTIME_COMMAND_BUFFER_THUNK_H_
 #define XLA_BACKENDS_GPU_RUNTIME_COMMAND_BUFFER_THUNK_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -59,6 +60,13 @@ struct CommandBufferThunkOptions {
   // command buffer `SupportsNodeAnnotations()` (CUDA 13.2+); otherwise the
   // request is ignored with a one-time warning.
   bool enable_command_buffer_telemetry = false;
+
+  // Maximum number of distinct flat loop iterations cached as separate
+  // instantiated `se::CommandBuffer`s per `CommandBufferThunk` per device.
+  // Defaults to 0 (disabled). Set to 0 or 1 to disable multi-iteration command
+  // buffer caching.
+  static constexpr size_t kDefaultMaxCachedLoopIterations = 0;
+  size_t max_cached_loop_iterations = kDefaultMaxCachedLoopIterations;
 };
 
 class CommandBufferThunk : public Thunk {
@@ -177,31 +185,56 @@ class CommandBufferThunk : public Thunk {
     // Number of command buffer executions since last update.
     int64_t num_executions ABSL_GUARDED_BY(mutex) = 0;
 
-    // For GPU backend, NCCL may call cuda-graph un-supported host side API
-    // during graph capturing (e.g. cuCtxEnablePeerAccess), this will break XLA
-    // cuda graph run. To work around the issue, this PR introduces a warm up
-    // iteration for command buffer thunk, during warm up iteration, command
-    // buffer thunk are executed through normal thunks. The warm up iteration
-    // will do the proper NCCL setup, so later iterations running through
-    // command buffer does not need to call NCCL setup APIs.
-    bool warmup_done ABSL_GUARDED_BY(mutex) = false;
+    // Loop iterations (`WhileLoopState::loop_iteration`, outermost to
+    // innermost) with which this command buffer was last recorded. Only used
+    // when `commands_.has_loop_dependent_update_on_execute()` is true so stale
+    // loop-dependent slices (e.g. uncached dynamic loops sharing slot 0) force
+    // a re-record even when buffer base addresses are unchanged.
+    std::vector<size_t> recorded_loop_iterations ABSL_GUARDED_BY(mutex);
+    bool has_recorded_loop_iterations ABSL_GUARDED_BY(mutex) = false;
 
     // Handles tied to the GPU cliques active when this command buffer was
     // created.
     std::vector<tsl::TiedRef<CliqueState>> clique_refs;
   };
 
-  struct DeviceState {
-    absl::Mutex mutex;
-    std::shared_ptr<ExecutorCommandBuffer> command_buffer
-        ABSL_GUARDED_BY(mutex);
+  struct CommandBufferSlot {
+    std::shared_ptr<ExecutorCommandBuffer> command_buffer;
 
     // Symmetric memories (see `CollectiveMemory::symmetric_memory_ids`) that
     // were passed to the last successful `commands_.Record(...)` into
     // `command_buffer`. Unset until `command_buffer` is recorded for the first
     // time.
     std::optional<std::vector<CollectiveMemory::SymmetricMemoryId>>
-        recorded_symmetric_memory_ids ABSL_GUARDED_BY(mutex);
+        recorded_symmetric_memory_ids;
+
+    // True once `command_buffer` has been successfully recorded at least once.
+    // Guarded by the enclosing `DeviceState::mutex` so non-zero slot reuse
+    // checks stay atomic with eviction and `~CliqueState()` resets.
+    bool is_recorded = false;
+  };
+
+  struct DeviceState {
+    // Serializes fallback warmup executions per device without holding `mutex`
+    // across stream execution (lock order: `warmup_mutex` before `mutex`).
+    absl::Mutex warmup_mutex;
+    absl::Mutex mutex;
+    // Slot 0 stores the default command buffer (also used for empty loop nest /
+    // all-zero loop iterations and uncached dynamic loops). Additional slots
+    // cache separate per-iteration command buffers when `commands_` contains
+    // loop-iteration-dependent commands inside a statically bounded while loop.
+    std::vector<CommandBufferSlot> command_buffers ABSL_GUARDED_BY(mutex);
+
+    // For GPU backend, NCCL may call cuda-graph unsupported host-side APIs
+    // during graph capturing (e.g. cuCtxEnablePeerAccess), which breaks CUDA
+    // graph runs. A warm-up iteration runs the fallback thunk sequence once per
+    // device so subsequent command buffer recordings across all cached slots do
+    // not invoke those setup APIs.
+    bool warmup_done ABSL_GUARDED_BY(mutex) = false;
+    // Monotonically incremented whenever `warmup_done` is reset to false
+    // (`EvictCommandBuffers()` or `~CliqueState()`), preventing a concurrent
+    // in-flight warmup from clobbering the reset.
+    uint64_t warmup_epoch ABSL_GUARDED_BY(mutex) = 0;
   };
 
   // Command buffer thunk owns one command buffer for each executor it runs on.
@@ -212,13 +245,20 @@ class CommandBufferThunk : public Thunk {
     PerDeviceState<DeviceState> device_states;
   };
 
-  // Returns a command buffer for `executor` or creates a new one. Replaces the
-  // existing command buffer with a new one if it was recorded with different
-  // symmetric memories than `collective_memory` has (or might have) now.
+  // Returns a command buffer for `executor` (at `slot`) or creates a new one.
+  // Replaces the existing command buffer with a new one if it was recorded with
+  // different symmetric memories than `collective_memory` has (or might have)
+  // now. When `fallback_to_slot_zero_if_uninitialized` is true and `slot > 0`
+  // has no compatible recorded command buffer yet, atomically falls back to
+  // slot `0` under `DeviceState::mutex` to avoid lazily instantiating a graph
+  // while collective cliques are active.
   absl::StatusOr<std::shared_ptr<ExecutorCommandBuffer>>
   GetOrCreateCommandBuffer(se::StreamExecutor* executor,
                            CollectiveCliques* collective_cliques = nullptr,
-                           const CollectiveMemory* collective_memory = nullptr);
+                           const CollectiveMemory* collective_memory = nullptr,
+                           size_t slot = 0,
+                           bool fallback_to_slot_zero_if_uninitialized = false,
+                           size_t* resolved_slot = nullptr);
 
   // Records `commands_` into `cmd_buffer` and remembers the symmetric memory
   // IDs of `collective_memory` that were captured.
@@ -229,14 +269,27 @@ class CommandBufferThunk : public Thunk {
                               const CollectiveMemory* collective_memory)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(cmd_buffer->mutex);
 
-  // Remembers the symmetric memories of `collective_memory` as the ones
-  // recorded into `cmd_buffer`, if it is still the command buffer of
-  // `executor`. Must be called after a successful `commands_.Record(...)`
-  // while holding `cmd_buffer->mutex` (lock order: `ExecutorCommandBuffer`
-  // mutex before `DeviceState` mutex).
-  void SetRecordedSymmetricMemoryIds(se::StreamExecutor* executor,
+  // Marks `cmd_buffer`'s slot as recorded and remembers the symmetric memories
+  // of `collective_memory` (if non-null) as the ones recorded into
+  // `cmd_buffer`, if it is still stored on `executor`. Must be called after a
+  // successful `commands_.Record(...)` while holding `cmd_buffer->mutex` (lock
+  // order: `ExecutorCommandBuffer` mutex before `DeviceState` mutex).
+  void MarkCommandBufferSlotRecorded(se::StreamExecutor* executor,
                                      const ExecutorCommandBuffer* cmd_buffer,
                                      const CollectiveMemory* collective_memory);
+
+  // Evicts every recorded command-buffer slot whose symmetric-memory IDs differ
+  // from `collective_memory->symmetric_memory_ids()`, moving the dropped graph
+  // pointers into `stale_command_buffers` (callers MUST destroy them after
+  // releasing `device_state->mutex` to avoid reentrant `~CliqueState()`
+  // locking). When any slot is evicted, resets `warmup_done` to false and
+  // bumps `warmup_epoch` to match `~CliqueState()` and `EvictCommandBuffers()`.
+  static bool EvictStaleSymmetricMemorySlots(
+      int device_ordinal, DeviceState* device_state,
+      const CollectiveMemory* collective_memory,
+      std::vector<std::shared_ptr<ExecutorCommandBuffer>>*
+          stale_command_buffers)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(device_state->mutex);
 
   // Each individual command buffer allocates state on device (CUDA graph) and
   // it adds up pretty quickly. To prevent OOM errors we proactively evict
@@ -275,6 +328,9 @@ class CommandBufferThunk : public Thunk {
 
   // See `CommandBufferThunkOptions::enable_command_buffer_telemetry`.
   bool enable_command_buffer_telemetry_;
+
+  // See `CommandBufferThunkOptions::max_cached_loop_iterations`.
+  size_t max_cached_loop_iterations_;
 
   // Command buffer thunk state allocated in heap to allow global (per-process)
   // management of instantiated command buffers.

@@ -35,13 +35,16 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/command.h"
 #include "xla/backends/gpu/runtime/command_buffer_requests.h"
 #include "xla/backends/gpu/runtime/command_state.h"
+#include "xla/backends/gpu/runtime/conditional_thunk.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk_test_utils.h"
+#include "xla/backends/gpu/runtime/while_thunk.h"
 #include "xla/runtime/buffer_use.h"
 #include "xla/runtime/execution_graph.h"
 #include "xla/runtime/resource_use.h"
 #include "xla/service/buffer_allocation.h"
 #include "xla/service/service_executable_run_options.h"
+#include "xla/service/shaped_slice.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/command_buffer.h"
@@ -61,13 +64,16 @@ class FakeCmd : public Command {
   explicit FakeCmd(Command::BufferUses uses = {}, int* update_count = nullptr,
                    bool requires_update_on_initialize = false,
                    bool requires_update_on_execute = false,
-                   bool requires_warmup = false)
+                   bool requires_warmup = false,
+                   bool requires_update_only_for_loop_iteration = false)
       : Command(Thunk::Kind::kCommand),
         uses_(std::move(uses)),
         update_count_(update_count),
         requires_update_on_initialize_(requires_update_on_initialize),
         requires_update_on_execute_(requires_update_on_execute),
-        requires_warmup_(requires_warmup) {}
+        requires_warmup_(requires_warmup),
+        requires_update_only_for_loop_iteration_(
+            requires_update_only_for_loop_iteration) {}
 
   absl::StatusOr<const se::CommandBuffer::Command*> Record(
       const Thunk::ExecuteParams&, const RecordParams&, RecordAction action,
@@ -89,6 +95,10 @@ class FakeCmd : public Command {
     return requires_update_on_execute_;
   }
 
+  bool requires_update_only_for_loop_iteration() const override {
+    return requires_update_only_for_loop_iteration_;
+  }
+
   bool requires_warmup() const override { return requires_warmup_; }
 
  private:
@@ -97,6 +107,7 @@ class FakeCmd : public Command {
   bool requires_update_on_initialize_;
   bool requires_update_on_execute_;
   bool requires_warmup_;
+  bool requires_update_only_for_loop_iteration_;
 };
 
 class FakeRecordedCommand final : public se::CommandBuffer::Command {};
@@ -158,7 +169,8 @@ TEST(CommandExecutorTest, DuplicateAllocsCollapsedToOne) {
 // A FakeCmd that reports `nested` as its only nested command.
 class NestingCmd : public FakeCmd {
  public:
-  explicit NestingCmd(Command* nested) : nested_(nested) {}
+  explicit NestingCmd(Command* nested, int* update_count = nullptr)
+      : FakeCmd({}, update_count), nested_(nested) {}
 
  protected:
   absl::Status WalkNestedCommands(CommandWalker callback) override {
@@ -1030,6 +1042,331 @@ TEST_F(CommandExecutorRendererTest, RenderIsIdempotent) {
   ASSERT_EQ(captured1.size(), captured2.size());
   for (size_t i = 0; i < captured1.size(); ++i) {
     EXPECT_EQ(captured1[i].resource_use_count, captured2[i].resource_use_count);
+  }
+}
+
+TEST_F(CommandExecutorUpdateTest, LoopIterationFixedSkipsLoopOnlyCommands) {
+  BufferAllocation alloc(/*index=*/0, /*size=*/1024, /*color=*/0);
+  Shape shape = ShapeUtil::MakeShape(U8, {100});
+  BufferAllocation::Slice slice(&alloc, /*offset=*/0, /*size=*/100);
+
+  int loop_only_updates = 0;
+  int non_loop_updates = 0;
+  int nested_parent_updates = 0;
+  FakeCmd nested_loop_only(
+      {BufferUse::Read(slice, shape)}, /*update_count=*/nullptr,
+      /*requires_update_on_initialize=*/false,
+      /*requires_update_on_execute=*/true, /*requires_warmup=*/false,
+      /*requires_update_only_for_loop_iteration=*/true);
+
+  CommandSequence commands;
+  commands.Emplace<FakeCmd>(
+      Command::BufferUses{BufferUse::Read(slice, shape)}, &loop_only_updates,
+      /*requires_update_on_initialize=*/false,
+      /*requires_update_on_execute=*/true, /*requires_warmup=*/false,
+      /*requires_update_only_for_loop_iteration=*/true);
+  commands.Emplace<FakeCmd>(
+      Command::BufferUses{BufferUse::Read(slice, shape)}, &non_loop_updates,
+      /*requires_update_on_initialize=*/false,
+      /*requires_update_on_execute=*/true, /*requires_warmup=*/false,
+      /*requires_update_only_for_loop_iteration=*/false);
+  commands.Emplace<NestingCmd>(&nested_loop_only, &nested_parent_updates);
+
+  ASSERT_OK_AND_ASSIGN(
+      CommandExecutor executor,
+      CommandExecutor::Create(std::move(commands), kSerialize));
+  EXPECT_TRUE(executor.requires_update_on_execute());
+  EXPECT_TRUE(executor.has_loop_dependent_update_on_execute());
+  EXPECT_TRUE(executor.requires_non_loop_update_on_execute());
+
+  std::vector<se::DeviceAddressBase> buffers(1);
+  BufferAllocations allocations(buffers, /*device_ordinal=*/0,
+                                /*memory_allocator=*/nullptr);
+  TestThunkParams thunk_params;
+  thunk_params.WithBufferAllocations(&allocations)
+      .WithPersistentAllocIndices({0});
+  Thunk::ExecuteParams execute_params = thunk_params.ExecuteParams();
+
+  CommandStateManager state_manager;
+  ::testing::NiceMock<se::MockCommandBuffer> command_buffer;
+  se::CommandBuffer::State cb_state = se::CommandBuffer::State::kCreate;
+  ON_CALL(command_buffer, state()).WillByDefault([&] { return cb_state; });
+  ON_CALL(command_buffer, mode())
+      .WillByDefault(::testing::Return(se::CommandBuffer::Mode::kPrimary));
+
+  Command::RecordParams create_params{state_manager};
+  ASSERT_OK(executor
+                .RecordCreate(execute_params, create_params, &command_buffer,
+                              /*dependencies=*/{})
+                .status());
+  cb_state = se::CommandBuffer::State::kUpdate;
+
+  // With loop_iteration_fixed=false and empty updated_allocs, all 3 commands
+  // (including the nested loop-dependent command) must update.
+  Command::RecordParams unfixed_params{
+      state_manager, std::vector<BufferAllocation::Index>{},
+      /*is_initialization=*/false, /*loop_iteration_fixed=*/false};
+  ASSERT_OK(
+      executor.RecordUpdate(execute_params, unfixed_params, &command_buffer));
+  EXPECT_EQ(loop_only_updates, 1);
+  EXPECT_EQ(non_loop_updates, 1);
+  EXPECT_EQ(nested_parent_updates, 1);
+
+  // With loop_iteration_fixed=true and empty updated_allocs, both top-level
+  // and nested loop-only commands are skipped while the non-loop command
+  // still updates.
+  Command::RecordParams fixed_params{
+      state_manager, std::vector<BufferAllocation::Index>{},
+      /*is_initialization=*/false, /*loop_iteration_fixed=*/true};
+  ASSERT_OK(
+      executor.RecordUpdate(execute_params, fixed_params, &command_buffer));
+  EXPECT_EQ(loop_only_updates, 1);
+  EXPECT_EQ(non_loop_updates, 2);
+  EXPECT_EQ(nested_parent_updates, 1);
+}
+
+TEST(CommandExecutorTest, ConditionalAndWhileUpdateOnlyForLoopIteration) {
+  BufferAllocation pred_alloc(/*index=*/0, /*size=*/sizeof(bool), /*color=*/0);
+  ShapedSlice pred_slice{BufferAllocation::Slice(&pred_alloc, 0, sizeof(bool)),
+                         ShapeUtil::MakeShape(PRED, {})};
+
+  auto make_loop_exec = [](bool loop_only) {
+    CommandSequence seq;
+    seq.Emplace<FakeCmd>(Command::BufferUses{}, nullptr, false,
+                         /*requires_update_on_execute=*/true, false, loop_only);
+    return CommandExecutor::Create(std::move(seq), kSerialize);
+  };
+
+  // ConditionalThunk wrapping loop-only branches reports loop-only updates.
+  {
+    std::vector<ThunkSequence> branch_thunks(2);
+    ConditionalThunk cond(Thunk::ThunkInfo(), pred_slice,
+                          std::move(branch_thunks), /*devices_per_host=*/1);
+    ASSERT_OK_AND_ASSIGN(CommandExecutor b0, make_loop_exec(true));
+    ASSERT_OK_AND_ASSIGN(CommandExecutor b1,
+                         CommandExecutor::Create({}, kSerialize));
+    std::vector<CommandExecutor> branches;
+    branches.push_back(std::move(b0));
+    branches.push_back(std::move(b1));
+    ASSERT_OK(
+        cond.SetOrUpdateCommandBufferBranchExecutors(std::move(branches)));
+    EXPECT_TRUE(cond.requires_update_on_execute());
+    EXPECT_TRUE(cond.requires_update_only_for_loop_iteration());
+  }
+
+  // ConditionalThunk with a non-loop branch is NOT loop-only skippable.
+  {
+    std::vector<ThunkSequence> branch_thunks(2);
+    ConditionalThunk cond(Thunk::ThunkInfo(), pred_slice,
+                          std::move(branch_thunks), /*devices_per_host=*/1);
+    ASSERT_OK_AND_ASSIGN(CommandExecutor b0, make_loop_exec(true));
+    ASSERT_OK_AND_ASSIGN(CommandExecutor b1, make_loop_exec(false));
+    std::vector<CommandExecutor> branches;
+    branches.push_back(std::move(b0));
+    branches.push_back(std::move(b1));
+    ASSERT_OK(
+        cond.SetOrUpdateCommandBufferBranchExecutors(std::move(branches)));
+    EXPECT_TRUE(cond.requires_update_on_execute());
+    EXPECT_FALSE(cond.requires_update_only_for_loop_iteration());
+  }
+
+  // Unrolled WhileThunk with loop-only body is loop-only skippable;
+  // non-unrolled WhileThunk is not.
+  {
+    WhileThunk unrolled_while(Thunk::ThunkInfo(), pred_slice.slice, {}, {},
+                              /*trip_count=*/4, /*devices_per_host=*/1);
+    ASSERT_OK_AND_ASSIGN(CommandExecutor c_exec,
+                         CommandExecutor::Create({}, kSerialize));
+    ASSERT_OK_AND_ASSIGN(CommandExecutor b_exec, make_loop_exec(true));
+    ASSERT_OK(unrolled_while.SetOrUpdateCommandBufferExecutors(
+        std::move(c_exec), std::move(b_exec), /*enable_loop_unroll=*/true));
+    EXPECT_TRUE(unrolled_while.requires_update_on_execute());
+    EXPECT_TRUE(unrolled_while.requires_update_only_for_loop_iteration());
+  }
+  {
+    WhileThunk rolled_while(Thunk::ThunkInfo(), pred_slice.slice, {}, {},
+                            /*trip_count=*/4, /*devices_per_host=*/1);
+    ASSERT_OK_AND_ASSIGN(CommandExecutor c_exec,
+                         CommandExecutor::Create({}, kSerialize));
+    ASSERT_OK_AND_ASSIGN(CommandExecutor b_exec, make_loop_exec(true));
+    ASSERT_OK(rolled_while.SetOrUpdateCommandBufferExecutors(
+        std::move(c_exec), std::move(b_exec), /*enable_loop_unroll=*/false));
+    EXPECT_TRUE(rolled_while.requires_update_on_execute());
+    EXPECT_FALSE(rolled_while.requires_update_only_for_loop_iteration());
+  }
+}
+
+TEST(CommandExecutorTest, MaxReferencedLoopDepthPropagatesAcrossControlFlow) {
+  class BoundedLoopCmd : public Command {
+   public:
+    explicit BoundedLoopCmd(std::optional<size_t> depth) : depth_(depth) {}
+    bool requires_update_on_execute() const override { return true; }
+    bool requires_update_only_for_loop_iteration() const override {
+      return true;
+    }
+    std::optional<size_t> max_referenced_loop_depth() const override {
+      return depth_;
+    }
+    absl::StatusOr<const se::CommandBuffer::Command*> Record(
+        const Thunk::ExecuteParams&, const RecordParams&, RecordAction,
+        se::CommandBuffer*) override {
+      return nullptr;
+    }
+    BufferUses buffer_uses() const override { return {}; }
+
+   private:
+    std::optional<size_t> depth_;
+  };
+
+  auto make_exec = [](std::optional<size_t> depth) {
+    CommandSequence seq;
+    seq.Emplace<BoundedLoopCmd>(depth);
+    return CommandExecutor::Create(std::move(seq), kSerialize);
+  };
+
+  BufferAllocation alloc(/*index=*/0, /*size=*/4, /*color=*/0);
+  ShapedSlice pred_slice{BufferAllocation::Slice(&alloc, 0, 1),
+                         ShapeUtil::MakeShape(PRED, {})};
+
+  // Unrolled inner WhileThunk consuming only its own loop_index=0 (depth 1)
+  // exposes outer referenced depth 0.
+  {
+    WhileThunk unrolled(Thunk::ThunkInfo(), pred_slice.slice, {}, {},
+                        /*trip_count=*/4, /*devices_per_host=*/1);
+    ASSERT_OK_AND_ASSIGN(CommandExecutor c_exec,
+                         CommandExecutor::Create({}, kSerialize));
+    ASSERT_OK_AND_ASSIGN(CommandExecutor b_exec, make_exec(1));
+    ASSERT_OK(unrolled.SetOrUpdateCommandBufferExecutors(
+        std::move(c_exec), std::move(b_exec), /*enable_loop_unroll=*/true));
+    EXPECT_EQ(unrolled.max_referenced_loop_depth(), 0);
+  }
+  // Unrolled inner WhileThunk referencing enclosing outer loop (depth 2)
+  // exposes outer referenced depth 1.
+  {
+    WhileThunk unrolled(Thunk::ThunkInfo(), pred_slice.slice, {}, {},
+                        /*trip_count=*/4, /*devices_per_host=*/1);
+    ASSERT_OK_AND_ASSIGN(CommandExecutor c_exec,
+                         CommandExecutor::Create({}, kSerialize));
+    ASSERT_OK_AND_ASSIGN(CommandExecutor b_exec, make_exec(2));
+    ASSERT_OK(unrolled.SetOrUpdateCommandBufferExecutors(
+        std::move(c_exec), std::move(b_exec), /*enable_loop_unroll=*/true));
+    EXPECT_EQ(unrolled.max_referenced_loop_depth(), 1);
+  }
+  // ConditionalThunk returns max across branches (or nullopt if unbounded).
+  {
+    std::vector<ThunkSequence> branch_thunks(2);
+    ConditionalThunk cond(Thunk::ThunkInfo(), pred_slice,
+                          std::move(branch_thunks), /*devices_per_host=*/1);
+    ASSERT_OK_AND_ASSIGN(CommandExecutor b0, make_exec(1));
+    ASSERT_OK_AND_ASSIGN(CommandExecutor b1, make_exec(3));
+    std::vector<CommandExecutor> branches;
+    branches.push_back(std::move(b0));
+    branches.push_back(std::move(b1));
+    ASSERT_OK(
+        cond.SetOrUpdateCommandBufferBranchExecutors(std::move(branches)));
+    EXPECT_EQ(cond.max_referenced_loop_depth(), 3);
+  }
+  {
+    std::vector<ThunkSequence> branch_thunks(2);
+    ConditionalThunk cond(Thunk::ThunkInfo(), pred_slice,
+                          std::move(branch_thunks), /*devices_per_host=*/1);
+    ASSERT_OK_AND_ASSIGN(CommandExecutor b0, make_exec(1));
+    ASSERT_OK_AND_ASSIGN(CommandExecutor b1, make_exec(std::nullopt));
+    std::vector<CommandExecutor> branches;
+    branches.push_back(std::move(b0));
+    branches.push_back(std::move(b1));
+    ASSERT_OK(
+        cond.SetOrUpdateCommandBufferBranchExecutors(std::move(branches)));
+    EXPECT_EQ(cond.max_referenced_loop_depth(), std::nullopt);
+  }
+  // Container command implementing WalkNestedCommands without overriding
+  // requires_update_on_execute()/max_referenced_loop_depth() must fall back to
+  // std::nullopt instead of silently returning depth 0.
+  {
+    BoundedLoopCmd nested_bounded(1);
+    CommandSequence seq;
+    seq.Emplace<NestingCmd>(&nested_bounded);
+    ASSERT_OK_AND_ASSIGN(CommandExecutor exec,
+                         CommandExecutor::Create(std::move(seq), kSerialize));
+    EXPECT_TRUE(exec.has_loop_dependent_update_on_execute());
+    EXPECT_TRUE(exec.has_skippable_loop_dependent_update_on_execute());
+    EXPECT_EQ(exec.max_referenced_loop_depth(), std::nullopt);
+  }
+  // Non-unrolled WhileThunk wrapping a loop-dependent command is NOT skippable.
+  {
+    auto rolled = std::make_unique<WhileThunk>(
+        Thunk::ThunkInfo(), pred_slice.slice, ThunkSequence{}, ThunkSequence{},
+        /*trip_count=*/4, /*devices_per_host=*/1);
+    ASSERT_OK_AND_ASSIGN(CommandExecutor c_exec,
+                         CommandExecutor::Create({}, kSerialize));
+    ASSERT_OK_AND_ASSIGN(CommandExecutor b_exec, make_exec(1));
+    ASSERT_OK(rolled->SetOrUpdateCommandBufferExecutors(
+        std::move(c_exec), std::move(b_exec), /*enable_loop_unroll=*/false));
+    CommandSequence seq;
+    seq.Append(std::move(rolled));
+    ASSERT_OK_AND_ASSIGN(CommandExecutor exec,
+                         CommandExecutor::Create(std::move(seq), kSerialize));
+    EXPECT_TRUE(exec.has_loop_dependent_update_on_execute());
+    EXPECT_FALSE(exec.has_skippable_loop_dependent_update_on_execute());
+    EXPECT_EQ(exec.max_referenced_loop_depth(), std::nullopt);
+  }
+  // Mixed container overriding `requires_update_on_execute() -> true` without
+  // overriding `requires_update_only_for_loop_iteration()` or
+  // `max_referenced_loop_depth()`, wrapping both a loop-dependent child and a
+  // non-loop child, must fall back to `std::nullopt` instead of depth 0.
+  {
+    class MixedContainerCmd : public Command {
+     public:
+      MixedContainerCmd(Command* loop_child, Command* non_loop_child)
+          : loop_child_(loop_child), non_loop_child_(non_loop_child) {}
+      bool requires_update_on_execute() const override { return true; }
+      absl::StatusOr<const se::CommandBuffer::Command*> Record(
+          const Thunk::ExecuteParams&, const RecordParams&, RecordAction,
+          se::CommandBuffer*) override {
+        return nullptr;
+      }
+      BufferUses buffer_uses() const override { return {}; }
+
+     protected:
+      absl::Status WalkNestedCommands(CommandWalker callback) override {
+        ABSL_RETURN_IF_ERROR(callback(loop_child_));
+        return callback(non_loop_child_);
+      }
+
+     private:
+      Command* loop_child_;
+      Command* non_loop_child_;
+    };
+    BoundedLoopCmd loop_child(1);
+    FakeCmd non_loop_child(Command::BufferUses{}, /*update_count=*/nullptr,
+                           /*requires_update_on_initialize=*/false,
+                           /*requires_update_on_execute=*/true,
+                           /*requires_warmup=*/false,
+                           /*requires_update_only_for_loop_iteration=*/false);
+    CommandSequence seq;
+    seq.Emplace<MixedContainerCmd>(&loop_child, &non_loop_child);
+    ASSERT_OK_AND_ASSIGN(CommandExecutor exec,
+                         CommandExecutor::Create(std::move(seq), kSerialize));
+    EXPECT_TRUE(exec.has_loop_dependent_update_on_execute());
+    EXPECT_TRUE(exec.requires_non_loop_update_on_execute());
+    EXPECT_EQ(exec.max_referenced_loop_depth(), std::nullopt);
+  }
+  // A sibling pure non-loop command must NOT taint a tight bounded depth from
+  // a loop-only command (nor a ConditionalThunk mixing a bounded loop branch
+  // and a non-loop branch).
+  {
+    CommandSequence seq;
+    seq.Emplace<BoundedLoopCmd>(1);
+    seq.Emplace<FakeCmd>(Command::BufferUses{}, /*update_count=*/nullptr,
+                         /*requires_update_on_initialize=*/false,
+                         /*requires_update_on_execute=*/true,
+                         /*requires_warmup=*/false,
+                         /*requires_update_only_for_loop_iteration=*/false);
+    ASSERT_OK_AND_ASSIGN(CommandExecutor exec,
+                         CommandExecutor::Create(std::move(seq), kSerialize));
+    EXPECT_TRUE(exec.has_loop_dependent_update_on_execute());
+    EXPECT_TRUE(exec.requires_non_loop_update_on_execute());
+    EXPECT_EQ(exec.max_referenced_loop_depth(), 1);
   }
 }
 

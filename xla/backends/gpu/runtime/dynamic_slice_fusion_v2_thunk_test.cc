@@ -19,10 +19,12 @@ limitations under the License.
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -49,6 +51,7 @@ limitations under the License.
 #include "xla/service/shaped_slice.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/platform_manager.h"
@@ -676,9 +679,10 @@ TEST(DynamicSliceFusionV2ThunkTest, OneSlicedOnePassthrough) {
 }
 
 class DynamicSliceFusionV2CommandBufferTest
-    : public ::testing::TestWithParam<bool> {};
+    : public ::testing::TestWithParam<std::tuple<bool, size_t>> {};
 
 TEST_P(DynamicSliceFusionV2CommandBufferTest, UpdatesLoopDependentOffsets) {
+  const auto [use_table, max_cached_loop_iterations] = GetParam();
   ASSERT_OK_AND_ASSIGN(auto* executor, CreateExecutor());
   if (!IsAtLeastCuda12900(executor)) {
     GTEST_SKIP() << "Child command nodes require CUDA 12.9+";
@@ -716,10 +720,10 @@ TEST_P(DynamicSliceFusionV2CommandBufferTest, UpdatesLoopDependentOffsets) {
   BufferAllocation src_alloc(0, kSrcBytes, 0);
   BufferAllocation dst_alloc(1, kSrcBytes, 0);
 
-  DynamicSliceConfig src_config = GetParam() ? MakeTableConfig(0, {8, 0, 12, 4})
-                                             : MakeConfig(0, 0, kSliceBytes);
-  DynamicSliceConfig dst_config = GetParam() ? MakeTableConfig(0, {4, 12, 0, 8})
-                                             : MakeConfig(0, 12, -kSliceBytes);
+  DynamicSliceConfig src_config = use_table ? MakeTableConfig(0, {8, 0, 12, 4})
+                                            : MakeConfig(0, 0, kSliceBytes);
+  DynamicSliceConfig dst_config = use_table ? MakeTableConfig(0, {4, 12, 0, 8})
+                                            : MakeConfig(0, 12, -kSliceBytes);
 
   auto dynamic_slice_thunk = std::make_unique<DynamicSliceFusionV2Thunk>(
       Thunk::ThunkInfo(),
@@ -743,6 +747,7 @@ TEST_P(DynamicSliceFusionV2CommandBufferTest, UpdatesLoopDependentOffsets) {
 
   CommandBufferThunkOptions options;
   options.enable_command_buffers_during_profiling = true;
+  options.max_cached_loop_iterations = max_cached_loop_iterations;
   CommandBufferThunk command_buffer_thunk(std::move(command_executor),
                                           Thunk::ThunkInfo(),
                                           /*devices_in_process=*/1,
@@ -767,28 +772,33 @@ TEST_P(DynamicSliceFusionV2CommandBufferTest, UpdatesLoopDependentOffsets) {
   thunk_params.WithPersistentAllocIndices({});
   Thunk::ExecuteParams params = thunk_params.ExecuteParams();
 
-  ScopedWhileLoop loop("dynamic_slice_fusion_v2_command_buffer",
-                       /*trip_count=*/4);
-  std::vector<int32_t> expected(4, 0);
-  std::vector<int32_t> out(4, 0);
+  for (int pass = 0; pass < 2; ++pass) {
+    ASSERT_OK(stream->MemZero(&dst, kSrcBytes));
+    ScopedWhileLoop loop("dynamic_slice_fusion_v2_command_buffer",
+                         /*trip_count=*/4);
+    std::vector<int32_t> expected(4, 0);
+    std::vector<int32_t> out(4, 0);
 
-  for (int64_t i = 0; i < 4; ++i) {
-    SCOPED_TRACE(i);
-    ASSERT_OK(command_buffer_thunk.ExecuteOnStream(params));
-    ASSERT_OK(stream->Memcpy(out.data(), dst, kSrcBytes));
-    ASSERT_OK(stream->BlockHostUntilDone());
+    for (int64_t i = 0; i < 4; ++i) {
+      SCOPED_TRACE(pass * 10 + i);
+      ASSERT_OK(command_buffer_thunk.ExecuteOnStream(params));
+      ASSERT_OK(stream->Memcpy(out.data(), dst, kSrcBytes));
+      ASSERT_OK(stream->BlockHostUntilDone());
 
-    int64_t src_index = GetParam() ? src_config.table().offsets(i) / 4 : i;
-    int64_t dst_index = GetParam() ? dst_config.table().offsets(i) / 4 : 3 - i;
-    expected[dst_index] = src_data[src_index];
+      int64_t src_index = use_table ? src_config.table().offsets(i) / 4 : i;
+      int64_t dst_index = use_table ? dst_config.table().offsets(i) / 4 : 3 - i;
+      expected[dst_index] = src_data[src_index];
 
-    EXPECT_EQ(out, expected);
-    loop.IncLoopIteration();
+      EXPECT_EQ(out, expected);
+      loop.IncLoopIteration();
+    }
   }
 }
 
 INSTANTIATE_TEST_SUITE_P(LinearAndTable, DynamicSliceFusionV2CommandBufferTest,
-                         ::testing::Bool());
+                         ::testing::Combine(::testing::Bool(),
+                                            ::testing::Values(size_t{0},
+                                                              size_t{4})));
 
 //===----------------------------------------------------------------------===//
 // Serialization
@@ -998,6 +1008,135 @@ TEST(DynamicSliceFusionV2ThunkTest,
   TestThunkParams thunk_params(executor, &parent_buffer_allocations);
   EXPECT_OK(thunk.Prepare(thunk_params.PrepareParams()));
   EXPECT_OK(thunk.Initialize(thunk_params.InitializeParams()));
+}
+
+TEST(DynamicSliceFusionV2ThunkTest, RequiresUpdateOnlyForLoopIteration) {
+  BufferAllocation parent_alloc0(/*index=*/0, 256, /*color=*/0);
+  BufferAllocation parent_alloc1(/*index=*/1, 256, /*color=*/0);
+  std::vector<BufferAllocation> embedded_allocs = {
+      BufferAllocation(/*index=*/0, 64, /*color=*/0),
+      BufferAllocation(/*index=*/1, 64, /*color=*/0),
+  };
+  Shape full_shape = ShapeUtil::MakeShape(F32, {4, 16});
+  Shape slice_shape = ShapeUtil::MakeShape(F32, {1, 16});
+
+  std::vector<Parameter> loop_params = {
+      {0, full_shape, slice_shape, MakeConfig(0, 0, 64)},
+  };
+  std::vector<Parameter> static_params = {
+      {0, slice_shape, slice_shape},
+  };
+  std::vector<Result> static_results = {
+      {std::nullopt, 0, slice_shape, slice_shape},
+  };
+  std::vector<BufferAllocation::Slice> param_bufs = {
+      BufferAllocation::Slice(&parent_alloc0, 0, 256),
+  };
+  std::vector<BufferAllocation::Slice> result_bufs = {
+      BufferAllocation::Slice(&parent_alloc1, 0, 256),
+  };
+
+  // Loop-dependent offsets with verify_offsets=false -> true.
+  DynamicSliceFusionV2Thunk loop_thunk(
+      Thunk::ThunkInfo(), loop_params, static_results, param_bufs, result_bufs,
+      embedded_allocs, ThunkSequence{}, /*verify_offsets=*/false);
+  EXPECT_TRUE(loop_thunk.requires_update_on_execute());
+  EXPECT_TRUE(loop_thunk.requires_update_only_for_loop_iteration());
+
+  // verify_offsets=true -> false.
+  DynamicSliceFusionV2Thunk verify_thunk(
+      Thunk::ThunkInfo(), loop_params, static_results, param_bufs, result_bufs,
+      embedded_allocs, ThunkSequence{}, /*verify_offsets=*/true);
+  EXPECT_TRUE(verify_thunk.requires_update_on_execute());
+  EXPECT_FALSE(verify_thunk.requires_update_only_for_loop_iteration());
+
+  // Static (non-loop-dependent) offsets -> false.
+  DynamicSliceFusionV2Thunk static_thunk(
+      Thunk::ThunkInfo(), static_params, static_results, param_bufs,
+      result_bufs, embedded_allocs, ThunkSequence{}, /*verify_offsets=*/false);
+  EXPECT_FALSE(static_thunk.requires_update_on_execute());
+  EXPECT_FALSE(static_thunk.requires_update_only_for_loop_iteration());
+
+  // Embedded non-loop update command forces false.
+  class NonLoopUpdateCmd : public Command {
+   public:
+    NonLoopUpdateCmd() : Command(Thunk::Kind::kCommand) {}
+    absl::StatusOr<const se::CommandBuffer::Command*> Record(
+        const Thunk::ExecuteParams&, const RecordParams&, RecordAction,
+        se::CommandBuffer*) override {
+      return nullptr;
+    }
+    bool requires_update_on_execute() const override { return true; }
+    BufferUses buffer_uses() const override { return {}; }
+  };
+  CommandSequence embedded_cmds;
+  embedded_cmds.Emplace<NonLoopUpdateCmd>();
+  ASSERT_OK_AND_ASSIGN(CommandExecutor embedded_exec,
+                       CommandExecutor::Create(
+                           std::move(embedded_cmds),
+                           CommandExecutor::SynchronizationMode::kSerialize));
+  ASSERT_OK(
+      loop_thunk.SetOrUpdateCommandBufferExecutor(std::move(embedded_exec)));
+  EXPECT_TRUE(loop_thunk.requires_update_on_execute());
+  EXPECT_FALSE(loop_thunk.requires_update_only_for_loop_iteration());
+}
+
+TEST(DynamicSliceFusionV2ThunkTest, MaxReferencedLoopDepthNegativeLoopIndex) {
+  BufferAllocation parent_alloc0(/*index=*/0, 256, /*color=*/0);
+  BufferAllocation parent_alloc1(/*index=*/1, 256, /*color=*/0);
+  std::vector<BufferAllocation> embedded_allocs = {
+      BufferAllocation(/*index=*/0, 64, /*color=*/0),
+      BufferAllocation(/*index=*/1, 64, /*color=*/0),
+  };
+  Shape full_shape = ShapeUtil::MakeShape(F32, {4, 16});
+  Shape slice_shape = ShapeUtil::MakeShape(F32, {1, 16});
+  std::vector<BufferAllocation::Slice> param_bufs = {
+      BufferAllocation::Slice(&parent_alloc0, 0, 256),
+  };
+  std::vector<BufferAllocation::Slice> result_bufs = {
+      BufferAllocation::Slice(&parent_alloc1, 0, 256),
+  };
+
+  // Parameter with negative loop_index=-1 must return std::nullopt (not 0).
+  {
+    std::vector<Parameter> params = {
+        {0, full_shape, slice_shape, MakeConfig(/*loop_index=*/-1, 0, 64)},
+    };
+    std::vector<Result> results = {
+        {std::nullopt, 0, slice_shape, slice_shape},
+    };
+    DynamicSliceFusionV2Thunk thunk(Thunk::ThunkInfo(), params, results,
+                                    param_bufs, result_bufs, embedded_allocs,
+                                    ThunkSequence{}, /*verify_offsets=*/false);
+    EXPECT_EQ(thunk.max_referenced_loop_depth(), std::nullopt);
+  }
+  // Result with negative loop_index=-1 must return std::nullopt (not 0).
+  {
+    std::vector<Parameter> params = {
+        {0, slice_shape, slice_shape},
+    };
+    std::vector<Result> results = {
+        {std::nullopt, 0, full_shape, slice_shape,
+         MakeConfig(/*loop_index=*/-1, 0, 64)},
+    };
+    DynamicSliceFusionV2Thunk thunk(Thunk::ThunkInfo(), params, results,
+                                    param_bufs, result_bufs, embedded_allocs,
+                                    ThunkSequence{}, /*verify_offsets=*/false);
+    EXPECT_EQ(thunk.max_referenced_loop_depth(), std::nullopt);
+  }
+  // Valid non-negative loop_index=2 reports depth 3.
+  {
+    std::vector<Parameter> params = {
+        {0, full_shape, slice_shape, MakeConfig(/*loop_index=*/2, 0, 64)},
+    };
+    std::vector<Result> results = {
+        {std::nullopt, 0, slice_shape, slice_shape},
+    };
+    DynamicSliceFusionV2Thunk thunk(Thunk::ThunkInfo(), params, results,
+                                    param_bufs, result_bufs, embedded_allocs,
+                                    ThunkSequence{}, /*verify_offsets=*/false);
+    EXPECT_EQ(thunk.max_referenced_loop_depth(), 3);
+  }
 }
 
 }  // namespace

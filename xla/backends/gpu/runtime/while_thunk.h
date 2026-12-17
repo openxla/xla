@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_RUNTIME_WHILE_THUNK_H_
 #define XLA_BACKENDS_GPU_RUNTIME_WHILE_THUNK_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -84,6 +85,10 @@ class WhileThunk : public Command {
   }
 
   std::optional<int64_t> trip_count() const { return trip_count_; }
+
+  bool requires_update_on_execute() const override;
+  bool requires_update_only_for_loop_iteration() const override;
+  std::optional<size_t> max_referenced_loop_depth() const override;
 
   absl::Status SetOrUpdateCommandBufferExecutors(
       CommandExecutor condition_executor, CommandExecutor body_executor,

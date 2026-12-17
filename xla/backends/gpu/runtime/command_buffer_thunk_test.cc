@@ -19,6 +19,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
@@ -27,8 +28,10 @@ limitations under the License.
 #include <string>
 #include <thread>  // NOLINT
 #include <utility>
+#include <variant>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
@@ -38,10 +41,12 @@ limitations under the License.
 #include "tsl/profiler/lib/profiler_lock.h"
 #include "xla/backends/gpu/codegen/gpu_kernel_spec.h"
 #include "xla/backends/gpu/codegen/kernels/custom_kernel.h"
+#include "xla/backends/gpu/collectives/gpu_clique_key.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/libraries/cublas/gemm_config.h"
 #include "xla/backends/gpu/runtime/annotation.h"
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
+#include "xla/backends/gpu/runtime/collective_memory.h"
 #include "xla/backends/gpu/runtime/command.h"
 #include "xla/backends/gpu/runtime/command_buffer_cmd_emitter.h"
 #include "xla/backends/gpu/runtime/command_executor.h"
@@ -53,11 +58,14 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/sequential_thunk.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk_test_utils.h"
+#include "xla/backends/gpu/runtime/while_loop.h"
 #include "xla/backends/gpu/runtime/while_thunk.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
+#include "xla/core/collectives/symmetric_memory.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/runtime/buffer_use.h"
+#include "xla/runtime/device_id.h"
 #include "xla/service/buffer_allocation.h"
 #include "xla/service/platform_util.h"
 #include "xla/service/shaped_slice.h"
@@ -2075,6 +2083,1212 @@ TEST(CommandBufferThunkTest, DynamicWarmupRequestInPrepare) {
     EXPECT_EQ(exec_count, 1);
     EXPECT_EQ(record_count, 1);
   }
+}
+
+namespace {
+
+// A test command whose recorded memset writes `(loop_iteration + 1)` into
+// `destination[loop_iteration]`, counting every `Record()` create/update call.
+class LoopIterationMemsetCommand : public Command {
+ public:
+  LoopIterationMemsetCommand(BufferAllocation::Slice destination,
+                             int* create_count, int* update_count)
+      : destination_(destination),
+        create_count_(create_count),
+        update_count_(update_count) {}
+
+  absl::StatusOr<const se::CommandBuffer::Command*> Record(
+      const Thunk::ExecuteParams& execute_params,
+      const RecordParams& record_params, RecordAction record_action,
+      se::CommandBuffer* command_buffer) override {
+    const WhileLoopState* loop = IsInsideWhileLoop();
+    const uint32_t iter =
+        loop != nullptr ? static_cast<uint32_t>(loop->loop_iteration) : 0;
+    se::DeviceAddressBase base =
+        execute_params.buffer_allocations->GetDeviceAddress(destination_);
+    se::DeviceAddressBase slice =
+        base.GetByteSlice(iter * sizeof(uint32_t), sizeof(uint32_t));
+    uint32_t pattern = iter + 1;
+    if (auto* create = std::get_if<RecordCreate>(&record_action)) {
+      ++*create_count_;
+      return command_buffer->CreateMemset(&slice, pattern, 1,
+                                          create->dependencies);
+    }
+    if (auto* update = std::get_if<RecordUpdate>(&record_action)) {
+      ++*update_count_;
+      ABSL_RETURN_IF_ERROR(
+          command_buffer->UpdateMemset(update->command, &slice, pattern, 1));
+      return update->command;
+    }
+    return absl::InternalError("Invalid record action");
+  }
+
+  bool requires_update_on_execute() const override { return true; }
+  bool requires_update_only_for_loop_iteration() const override { return true; }
+
+  BufferUses buffer_uses() const override {
+    return {BufferUse::Write(
+        destination_,
+        ShapeUtil::MakeShape(U32, {static_cast<int64_t>(destination_.size() /
+                                                        sizeof(uint32_t))}))};
+  }
+
+ private:
+  BufferAllocation::Slice destination_;
+  int* create_count_;
+  int* update_count_;
+};
+
+}  // namespace
+
+TEST(CommandBufferThunkTest, LoopIterationCachedCommandBufferSkipsUpdates) {
+  se::StreamExecutor* stream_executor = GpuExecutor();
+  ASSERT_OK_AND_ASSIGN(auto stream, stream_executor->CreateStream());
+
+  constexpr int64_t kTripCount = 4;
+  constexpr int64_t kByteLength = kTripCount * sizeof(uint32_t);
+  se::DeviceAddress<uint32_t> dst_a =
+      stream_executor->AllocateArray<uint32_t>(kTripCount, 0);
+  se::DeviceAddress<uint32_t> dst_b =
+      stream_executor->AllocateArray<uint32_t>(kTripCount, 0);
+  ASSERT_OK(stream->MemZero(&dst_a, kByteLength));
+  ASSERT_OK(stream->MemZero(&dst_b, kByteLength));
+
+  BufferAllocation alloc(/*index=*/0, kByteLength, /*color=*/0);
+  BufferAllocation::Slice slice(&alloc, 0, kByteLength);
+
+  int create_count = 0;
+  int update_count = 0;
+  CommandSequence commands;
+  commands.Emplace<LoopIterationMemsetCommand>(slice, &create_count,
+                                               &update_count);
+  ASSERT_OK_AND_ASSIGN(CommandExecutor executor,
+                       CommandExecutor::Create(std::move(commands), serialize));
+  CommandBufferThunkOptions options;
+  options.max_cached_loop_iterations = 64;
+  CommandBufferThunk thunk(std::move(executor), Thunk::ThunkInfo(),
+                           /*devices_in_process=*/1, /*thunks=*/nullptr,
+                           options);
+
+  stream_executor::StreamExecutorAddressAllocator allocator(stream_executor);
+
+  auto run_loop = [&](se::DeviceAddress<uint32_t> target) -> absl::Status {
+    BufferAllocations allocations({target}, /*device_ordinal=*/0, &allocator);
+    TestThunkParams thunk_params(stream_executor, &allocations, stream.get());
+    thunk_params.WithCommandBufferTraceStream(stream.get())
+        .WithPersistentAllocIndices({});
+    Thunk::ExecuteParams params = thunk_params.ExecuteParams();
+    ScopedWhileLoop loop("cached_loop", kTripCount);
+    for (int64_t i = 0; i < kTripCount; loop.IncLoopIteration(), ++i) {
+      ABSL_RETURN_IF_ERROR(thunk.ExecuteOnStream(params));
+    }
+    return stream->BlockHostUntilDone();
+  };
+
+  // Pass 0: records one command buffer per iteration, zero updates.
+  ASSERT_OK(run_loop(dst_a));
+  EXPECT_EQ(create_count, kTripCount);
+  EXPECT_EQ(update_count, 0);
+
+  std::vector<uint32_t> host(kTripCount, 0);
+  ASSERT_OK(stream->Memcpy(host.data(), dst_a, kByteLength));
+  ASSERT_OK(stream->BlockHostUntilDone());
+  EXPECT_EQ(host, (std::vector<uint32_t>{1, 2, 3, 4}));
+
+  // Pass 1 (same buffer address): zero creates and zero updates.
+  ASSERT_OK(stream->MemZero(&dst_a, kByteLength));
+  ASSERT_OK(run_loop(dst_a));
+  EXPECT_EQ(create_count, kTripCount);
+  EXPECT_EQ(update_count, 0);
+  ASSERT_OK(stream->Memcpy(host.data(), dst_a, kByteLength));
+  ASSERT_OK(stream->BlockHostUntilDone());
+  EXPECT_EQ(host, (std::vector<uint32_t>{1, 2, 3, 4}));
+
+  // Pass 2 (new base address): updates each cached iteration once.
+  ASSERT_OK(run_loop(dst_b));
+  EXPECT_EQ(create_count, kTripCount);
+  EXPECT_EQ(update_count, kTripCount);
+  ASSERT_OK(stream->Memcpy(host.data(), dst_b, kByteLength));
+  ASSERT_OK(stream->BlockHostUntilDone());
+  EXPECT_EQ(host, (std::vector<uint32_t>{1, 2, 3, 4}));
+
+  // Pass 3 (same new base address): zero additional updates.
+  ASSERT_OK(stream->MemZero(&dst_b, kByteLength));
+  ASSERT_OK(run_loop(dst_b));
+  EXPECT_EQ(create_count, kTripCount);
+  EXPECT_EQ(update_count, kTripCount);
+  ASSERT_OK(stream->Memcpy(host.data(), dst_b, kByteLength));
+  ASSERT_OK(stream->BlockHostUntilDone());
+  EXPECT_EQ(host, (std::vector<uint32_t>{1, 2, 3, 4}));
+}
+
+TEST(CommandBufferThunkTest, DynamicTripCountLoopUpdatesCommandBuffer) {
+  se::StreamExecutor* stream_executor = GpuExecutor();
+  ASSERT_OK_AND_ASSIGN(auto stream, stream_executor->CreateStream());
+
+  constexpr int64_t kIters = 3;
+  constexpr int64_t kByteLength = kIters * sizeof(uint32_t);
+  se::DeviceAddress<uint32_t> dst =
+      stream_executor->AllocateArray<uint32_t>(kIters, 0);
+  ASSERT_OK(stream->MemZero(&dst, kByteLength));
+
+  BufferAllocation alloc(/*index=*/0, kByteLength, /*color=*/0);
+  BufferAllocation::Slice slice(&alloc, 0, kByteLength);
+
+  int create_count = 0;
+  int update_count = 0;
+  CommandSequence commands;
+  commands.Emplace<LoopIterationMemsetCommand>(slice, &create_count,
+                                               &update_count);
+  ASSERT_OK_AND_ASSIGN(CommandExecutor executor,
+                       CommandExecutor::Create(std::move(commands), serialize));
+  CommandBufferThunkOptions options;
+  options.max_cached_loop_iterations = 64;
+  CommandBufferThunk thunk(std::move(executor), Thunk::ThunkInfo(),
+                           /*devices_in_process=*/1, /*thunks=*/nullptr,
+                           options);
+
+  stream_executor::StreamExecutorAddressAllocator allocator(stream_executor);
+  BufferAllocations allocations({dst}, /*device_ordinal=*/0, &allocator);
+  TestThunkParams thunk_params(stream_executor, &allocations, stream.get());
+  thunk_params.WithCommandBufferTraceStream(stream.get())
+      .WithPersistentAllocIndices({0});
+  Thunk::ExecuteParams params = thunk_params.ExecuteParams();
+
+  {
+    ScopedWhileLoop loop("dynamic_loop", /*trip_count=*/std::nullopt);
+    for (int64_t i = 0; i < kIters; loop.IncLoopIteration(), ++i) {
+      ASSERT_OK(thunk.ExecuteOnStream(params));
+    }
+    ASSERT_OK(stream->BlockHostUntilDone());
+  }
+  EXPECT_EQ(create_count, 1);
+  EXPECT_EQ(update_count, kIters - 1);
+
+  std::vector<uint32_t> host(kIters, 0);
+  ASSERT_OK(stream->Memcpy(host.data(), dst, kByteLength));
+  ASSERT_OK(stream->BlockHostUntilDone());
+  EXPECT_EQ(host, (std::vector<uint32_t>{1, 2, 3}));
+
+  // Re-entering iteration 0 after slot 0 recorded iter=2 must still update.
+  ASSERT_OK(stream->MemZero(&dst, kByteLength));
+  {
+    ScopedWhileLoop loop("static_after_dynamic", /*trip_count=*/kIters);
+    ASSERT_OK(thunk.ExecuteOnStream(params));
+    ASSERT_OK(stream->BlockHostUntilDone());
+  }
+  EXPECT_EQ(update_count, kIters);
+  ASSERT_OK(stream->Memcpy(host.data(), dst, kByteLength));
+  ASSERT_OK(stream->BlockHostUntilDone());
+  EXPECT_EQ(host, (std::vector<uint32_t>{1, 0, 0}));
+}
+
+TEST(CommandBufferThunkTest, MixedLoopAndNonLoopUpdateSkipsOnlyLoopCommand) {
+  se::StreamExecutor* stream_executor = GpuExecutor();
+  ASSERT_OK_AND_ASSIGN(auto stream, stream_executor->CreateStream());
+
+  constexpr int64_t kTripCount = 2;
+  constexpr int64_t kByteLength = kTripCount * sizeof(uint32_t);
+  se::DeviceAddress<uint32_t> loop_dst =
+      stream_executor->AllocateArray<uint32_t>(kTripCount, 0);
+  se::DeviceAddress<uint32_t> other_dst =
+      stream_executor->AllocateArray<uint32_t>(1, 0);
+  ASSERT_OK(stream->MemZero(&loop_dst, kByteLength));
+  ASSERT_OK(stream->MemZero(&other_dst, sizeof(uint32_t)));
+
+  BufferAllocation alloc0(/*index=*/0, kByteLength, /*color=*/0);
+  BufferAllocation alloc1(/*index=*/1, sizeof(uint32_t), /*color=*/0);
+  BufferAllocation::Slice slice0(&alloc0, 0, kByteLength);
+  BufferAllocation::Slice slice1(&alloc1, 0, sizeof(uint32_t));
+
+  int loop_creates = 0;
+  int loop_updates = 0;
+  int non_loop_records = 0;
+  CommandSequence commands;
+  commands.Emplace<LoopIterationMemsetCommand>(slice0, &loop_creates,
+                                               &loop_updates);
+  commands.Emplace<RequiresUpdateOnExecuteMemsetThunk>(
+      Thunk::ThunkInfo(), /*value=*/99, slice1, &non_loop_records);
+  ASSERT_OK_AND_ASSIGN(CommandExecutor executor,
+                       CommandExecutor::Create(std::move(commands), serialize));
+  CommandBufferThunkOptions options;
+  options.max_cached_loop_iterations = 64;
+  CommandBufferThunk thunk(std::move(executor), Thunk::ThunkInfo(),
+                           /*devices_in_process=*/1, /*thunks=*/nullptr,
+                           options);
+
+  stream_executor::StreamExecutorAddressAllocator allocator(stream_executor);
+  BufferAllocations allocations({loop_dst, other_dst}, /*device_ordinal=*/0,
+                                &allocator);
+  TestThunkParams thunk_params(stream_executor, &allocations, stream.get());
+  thunk_params.WithCommandBufferTraceStream(stream.get())
+      .WithPersistentAllocIndices({0, 1});
+  Thunk::ExecuteParams params = thunk_params.ExecuteParams();
+
+  for (int pass = 0; pass < 2; ++pass) {
+    ScopedWhileLoop loop("mixed_loop", kTripCount);
+    for (int64_t i = 0; i < kTripCount; loop.IncLoopIteration(), ++i) {
+      ASSERT_OK(thunk.ExecuteOnStream(params));
+    }
+    ASSERT_OK(stream->BlockHostUntilDone());
+  }
+  EXPECT_EQ(loop_creates, kTripCount);
+  EXPECT_EQ(loop_updates, 0);
+  EXPECT_EQ(non_loop_records, 2 * kTripCount);
+}
+
+TEST(CommandBufferThunkTest, InitializeReusesSlotZeroInsideLoop) {
+  se::StreamExecutor* stream_executor = GpuExecutor();
+  ASSERT_OK_AND_ASSIGN(auto stream, stream_executor->CreateStream());
+
+  constexpr int64_t kTripCount = 3;
+  constexpr int64_t kByteLength = kTripCount * sizeof(uint32_t);
+  se::DeviceAddress<uint32_t> dst =
+      stream_executor->AllocateArray<uint32_t>(kTripCount, 0);
+  ASSERT_OK(stream->MemZero(&dst, kByteLength));
+
+  BufferAllocation alloc(/*index=*/0, kByteLength, /*color=*/0);
+  BufferAllocation::Slice slice(&alloc, 0, kByteLength);
+
+  int create_count = 0;
+  int update_count = 0;
+  CommandSequence commands;
+  commands.Emplace<LoopIterationMemsetCommand>(slice, &create_count,
+                                               &update_count);
+  ASSERT_OK_AND_ASSIGN(CommandExecutor executor,
+                       CommandExecutor::Create(std::move(commands), serialize));
+  CommandBufferThunkOptions options;
+  options.max_cached_loop_iterations = 64;
+  CommandBufferThunk thunk(std::move(executor), Thunk::ThunkInfo(),
+                           /*devices_in_process=*/1, /*thunks=*/nullptr,
+                           options);
+
+  stream_executor::StreamExecutorAddressAllocator allocator(stream_executor);
+  BufferAllocations allocations({dst}, /*device_ordinal=*/0, &allocator);
+  TestThunkParams thunk_params(stream_executor, &allocations, stream.get());
+  thunk_params.WithCommandBufferTraceStream(stream.get())
+      .WithPersistentAllocIndices({0});
+  ASSERT_OK(thunk.Initialize(thunk_params.InitializeParams()));
+  EXPECT_EQ(create_count, 1);
+  EXPECT_EQ(update_count, 0);
+
+  Thunk::ExecuteParams params = thunk_params.ExecuteParams();
+  for (int pass = 0; pass < 2; ++pass) {
+    ASSERT_OK(stream->MemZero(&dst, kByteLength));
+    ScopedWhileLoop loop("init_loop", kTripCount);
+    for (int64_t i = 0; i < kTripCount; loop.IncLoopIteration(), ++i) {
+      ASSERT_OK(thunk.ExecuteOnStream(params));
+    }
+    ASSERT_OK(stream->BlockHostUntilDone());
+    std::vector<uint32_t> host(kTripCount, 0);
+    ASSERT_OK(stream->Memcpy(host.data(), dst, kByteLength));
+    ASSERT_OK(stream->BlockHostUntilDone());
+    EXPECT_EQ(host, (std::vector<uint32_t>{1, 2, 3}));
+  }
+  EXPECT_EQ(create_count, kTripCount);
+  EXPECT_EQ(update_count, 0);
+}
+
+TEST(CommandBufferThunkTest, WhileThunkInitializePreInstantiatesAllLoopSlots) {
+  se::StreamExecutor* stream_executor = GpuExecutor();
+  ASSERT_OK_AND_ASSIGN(auto stream, stream_executor->CreateStream());
+
+  constexpr int64_t kTripCount = 4;
+  constexpr int64_t kByteLength = kTripCount * sizeof(uint32_t);
+  se::DeviceAddress<uint32_t> dst =
+      stream_executor->AllocateArray<uint32_t>(kTripCount, 0);
+  se::DeviceAddress<bool> cond_buf = stream_executor->AllocateArray<bool>(1, 0);
+  ASSERT_OK(stream->MemZero(&dst, kByteLength));
+
+  BufferAllocation alloc0(/*index=*/0, kByteLength, /*color=*/0);
+  BufferAllocation alloc1(/*index=*/1, sizeof(bool), /*color=*/0);
+  BufferAllocation::Slice slice(&alloc0, 0, kByteLength);
+  BufferAllocation::Slice cond_slice(&alloc1, 0, sizeof(bool));
+
+  int create_count = 0;
+  int update_count = 0;
+  CommandSequence commands;
+  commands.Emplace<LoopIterationMemsetCommand>(slice, &create_count,
+                                               &update_count);
+  ASSERT_OK_AND_ASSIGN(CommandExecutor executor,
+                       CommandExecutor::Create(std::move(commands), serialize));
+  CommandBufferThunkOptions options;
+  options.max_cached_loop_iterations = 64;
+  ThunkSequence body_thunks;
+  body_thunks.push_back(std::make_unique<CommandBufferThunk>(
+      std::move(executor), Thunk::ThunkInfo(), /*devices_in_process=*/1,
+      /*thunks=*/nullptr, options));
+  WhileThunk while_thunk(Thunk::ThunkInfo(), cond_slice,
+                         /*condition_thunks=*/{}, std::move(body_thunks),
+                         kTripCount, /*devices_per_host=*/1);
+
+  stream_executor::StreamExecutorAddressAllocator allocator(stream_executor);
+  BufferAllocations allocations({dst, cond_buf}, /*device_ordinal=*/0,
+                                &allocator);
+  TestThunkParams thunk_params(stream_executor, &allocations, stream.get());
+  thunk_params.WithCommandBufferTraceStream(stream.get())
+      .WithPersistentAllocIndices({0, 1});
+
+  // Initialize inside WhileThunk pre-instantiates every slot up front.
+  ASSERT_OK(while_thunk.Initialize(thunk_params.InitializeParams()));
+  EXPECT_EQ(create_count, kTripCount);
+  EXPECT_EQ(update_count, 0);
+
+  // ExecuteOnStream performs zero graph creations or updates.
+  ASSERT_OK(while_thunk.ExecuteOnStream(thunk_params.ExecuteParams()));
+  ASSERT_OK(stream->BlockHostUntilDone());
+  EXPECT_EQ(create_count, kTripCount);
+  EXPECT_EQ(update_count, 0);
+
+  std::vector<uint32_t> host(kTripCount, 0);
+  ASSERT_OK(stream->Memcpy(host.data(), dst, kByteLength));
+  ASSERT_OK(stream->BlockHostUntilDone());
+  EXPECT_EQ(host, (std::vector<uint32_t>{1, 2, 3, 4}));
+}
+
+TEST(CommandBufferThunkTest, LoopCacheOverflowAndMaxCapFallBackToSlotZero) {
+  se::StreamExecutor* stream_executor = GpuExecutor();
+  ASSERT_OK_AND_ASSIGN(auto stream, stream_executor->CreateStream());
+
+  constexpr int64_t kTripCount = 4;
+  constexpr int64_t kByteLength = kTripCount * sizeof(uint32_t);
+  se::DeviceAddress<uint32_t> dst =
+      stream_executor->AllocateArray<uint32_t>(kTripCount, 0);
+  ASSERT_OK(stream->MemZero(&dst, kByteLength));
+
+  BufferAllocation alloc(/*index=*/0, kByteLength, /*color=*/0);
+  BufferAllocation::Slice slice(&alloc, 0, kByteLength);
+
+  int create_count = 0;
+  int update_count = 0;
+  CommandSequence commands;
+  commands.Emplace<LoopIterationMemsetCommand>(slice, &create_count,
+                                               &update_count);
+  ASSERT_OK_AND_ASSIGN(CommandExecutor executor,
+                       CommandExecutor::Create(std::move(commands), serialize));
+  CommandBufferThunkOptions options;
+  options.max_cached_loop_iterations = 2;  // Smaller than kTripCount=4.
+  CommandBufferThunk thunk(std::move(executor), Thunk::ThunkInfo(),
+                           /*devices_in_process=*/1, /*thunks=*/nullptr,
+                           options);
+
+  stream_executor::StreamExecutorAddressAllocator allocator(stream_executor);
+  BufferAllocations allocations({dst}, /*device_ordinal=*/0, &allocator);
+  TestThunkParams thunk_params(stream_executor, &allocations, stream.get());
+  thunk_params.WithCommandBufferTraceStream(stream.get())
+      .WithPersistentAllocIndices({0});
+  Thunk::ExecuteParams params = thunk_params.ExecuteParams();
+
+  {
+    ScopedWhileLoop loop("capped_loop", kTripCount);
+    for (int64_t i = 0; i < kTripCount; loop.IncLoopIteration(), ++i) {
+      ASSERT_OK(thunk.ExecuteOnStream(params));
+    }
+    ASSERT_OK(stream->BlockHostUntilDone());
+  }
+  // Exceeds max_cached_loop_iterations -> falls back to slot 0 updates.
+  EXPECT_EQ(create_count, 1);
+  EXPECT_EQ(update_count, kTripCount - 1);
+
+  std::vector<uint32_t> host(kTripCount, 0);
+  ASSERT_OK(stream->Memcpy(host.data(), dst, kByteLength));
+  ASSERT_OK(stream->BlockHostUntilDone());
+  EXPECT_EQ(host, (std::vector<uint32_t>{1, 2, 3, 4}));
+}
+
+TEST(CommandBufferThunkTest, DeviceLevelWarmupAppliesAcrossAllLoopSlots) {
+  se::StreamExecutor* stream_executor = GpuExecutor();
+  ASSERT_OK_AND_ASSIGN(auto stream, stream_executor->CreateStream());
+
+  constexpr int64_t kTripCount = 3;
+  constexpr int64_t kByteLength = kTripCount * sizeof(uint32_t);
+  se::DeviceAddress<uint32_t> dst =
+      stream_executor->AllocateArray<uint32_t>(kTripCount, 0);
+  ASSERT_OK(stream->MemZero(&dst, kByteLength));
+
+  BufferAllocation alloc(/*index=*/0, kByteLength, /*color=*/0);
+  BufferAllocation::Slice slice(&alloc, 0, kByteLength);
+
+  class WarmupLoopMemsetThunk : public LoopIterationMemsetCommand {
+   public:
+    WarmupLoopMemsetThunk(BufferAllocation::Slice destination,
+                          int* create_count, int* update_count,
+                          int* fallback_exec_count, bool requires_warmup)
+        : LoopIterationMemsetCommand(destination, create_count, update_count),
+          fallback_exec_count_(fallback_exec_count),
+          requires_warmup_(requires_warmup) {}
+
+    bool requires_warmup() const override { return requires_warmup_; }
+
+    absl::Status ExecuteOnStream(const ExecuteParams& params) override {
+      ++*fallback_exec_count_;
+      return absl::OkStatus();
+    }
+
+   private:
+    int* fallback_exec_count_;
+    bool requires_warmup_;
+  };
+
+  int create_count = 0;
+  int update_count = 0;
+  int fallback_exec_count = 0;
+  auto cmd_thunk = std::make_unique<WarmupLoopMemsetThunk>(
+      slice, &create_count, &update_count, &fallback_exec_count,
+      /*requires_warmup=*/true);
+  CommandSequence commands;
+  commands.Append(cmd_thunk.get());
+  ASSERT_OK_AND_ASSIGN(CommandExecutor executor,
+                       CommandExecutor::Create(std::move(commands), serialize));
+  ThunkSequence fallback_thunks;
+  fallback_thunks.push_back(std::move(cmd_thunk));
+  CommandBufferThunkOptions options;
+  options.max_cached_loop_iterations = 64;
+  CommandBufferThunk thunk(std::move(executor), Thunk::ThunkInfo(),
+                           /*devices_in_process=*/1,
+                           std::make_unique<SequentialThunk>(
+                               Thunk::ThunkInfo(), std::move(fallback_thunks)),
+                           options);
+
+  stream_executor::StreamExecutorAddressAllocator allocator(stream_executor);
+  BufferAllocations allocations({dst}, /*device_ordinal=*/0, &allocator);
+  TestThunkParams thunk_params(stream_executor, &allocations, stream.get());
+  thunk_params.WithCommandBufferTraceStream(stream.get())
+      .WithPersistentAllocIndices({0});
+
+  // Step 0 Initialize sees requires_warmup=true and skips recording.
+  ASSERT_OK(thunk.Initialize(thunk_params.InitializeParams()));
+  EXPECT_EQ(create_count, 0);
+
+  // Step 0 ExecuteOnStream runs fallback warmup ONCE (iter 0), then records
+  // command buffers for iters 1 and 2 without repeating warmup.
+  {
+    ScopedWhileLoop loop("warmup_loop", kTripCount);
+    for (int64_t i = 0; i < kTripCount; loop.IncLoopIteration(), ++i) {
+      ASSERT_OK(thunk.ExecuteOnStream(thunk_params.ExecuteParams()));
+    }
+    ASSERT_OK(stream->BlockHostUntilDone());
+  }
+  EXPECT_EQ(fallback_exec_count, 1);
+  EXPECT_EQ(create_count, kTripCount - 1);
+
+  // Step 1 Initialize preserves warmup_done=true and records slot 0.
+  ASSERT_OK(thunk.Initialize(thunk_params.InitializeParams()));
+  EXPECT_EQ(create_count, kTripCount);
+  EXPECT_EQ(fallback_exec_count, 1);
+}
+
+TEST(CommandBufferThunkTest, NestedLoopRespectsMaxReferencedLoopDepth) {
+  se::StreamExecutor* stream_executor = GpuExecutor();
+  ASSERT_OK_AND_ASSIGN(auto stream, stream_executor->CreateStream());
+
+  constexpr int64_t kOuterTrips = 2;
+  constexpr int64_t kInnerTrips = 3;
+  constexpr int64_t kByteLength = kInnerTrips * sizeof(uint32_t);
+  se::DeviceAddress<uint32_t> dst =
+      stream_executor->AllocateArray<uint32_t>(kInnerTrips, 0);
+  ASSERT_OK(stream->MemZero(&dst, kByteLength));
+
+  BufferAllocation alloc(/*index=*/0, kByteLength, /*color=*/0);
+  BufferAllocation::Slice slice(&alloc, 0, kByteLength);
+
+  class InnerOnlyMemsetCommand : public LoopIterationMemsetCommand {
+   public:
+    using LoopIterationMemsetCommand::LoopIterationMemsetCommand;
+    std::optional<size_t> max_referenced_loop_depth() const override {
+      return 1;
+    }
+  };
+
+  int create_count = 0;
+  int update_count = 0;
+  CommandSequence commands;
+  commands.Emplace<InnerOnlyMemsetCommand>(slice, &create_count, &update_count);
+  ASSERT_OK_AND_ASSIGN(CommandExecutor executor,
+                       CommandExecutor::Create(std::move(commands), serialize));
+  CommandBufferThunkOptions options;
+  options.max_cached_loop_iterations = kInnerTrips;  // Would overflow 2*3=6!
+  CommandBufferThunk thunk(std::move(executor), Thunk::ThunkInfo(),
+                           /*devices_in_process=*/1, /*thunks=*/nullptr,
+                           options);
+
+  stream_executor::StreamExecutorAddressAllocator allocator(stream_executor);
+  BufferAllocations allocations({dst}, /*device_ordinal=*/0, &allocator);
+  TestThunkParams thunk_params(stream_executor, &allocations, stream.get());
+  thunk_params.WithCommandBufferTraceStream(stream.get())
+      .WithPersistentAllocIndices({0});
+
+  {
+    ScopedWhileLoop outer("outer", kOuterTrips);
+    ScopedWhileLoop inner("inner", kInnerTrips);
+    ASSERT_OK(thunk.Initialize(thunk_params.InitializeParams()));
+  }
+  // Only the 3 inner slots are created (not 2*3=6).
+  EXPECT_EQ(create_count, kInnerTrips);
+  EXPECT_EQ(update_count, 0);
+
+  // Executing both outer iterations reuses those 3 slots with zero updates.
+  {
+    ScopedWhileLoop outer("outer", kOuterTrips);
+    for (int64_t o = 0; o < kOuterTrips; outer.IncLoopIteration(), ++o) {
+      ScopedWhileLoop inner("inner", kInnerTrips);
+      for (int64_t i = 0; i < kInnerTrips; inner.IncLoopIteration(), ++i) {
+        ASSERT_OK(thunk.ExecuteOnStream(thunk_params.ExecuteParams()));
+      }
+    }
+    ASSERT_OK(stream->BlockHostUntilDone());
+  }
+  EXPECT_EQ(create_count, kInnerTrips);
+  EXPECT_EQ(update_count, 0);
+}
+
+TEST(CommandBufferThunkTest, MaxCachedZeroAndZeroTripCountFallBackToSlotZero) {
+  se::StreamExecutor* stream_executor = GpuExecutor();
+  ASSERT_OK_AND_ASSIGN(auto stream, stream_executor->CreateStream());
+
+  constexpr int64_t kCount = 2;
+  constexpr int64_t kByteLength = kCount * sizeof(uint32_t);
+  se::DeviceAddress<uint32_t> dst =
+      stream_executor->AllocateArray<uint32_t>(kCount, 0);
+  ASSERT_OK(stream->MemZero(&dst, kByteLength));
+  BufferAllocation alloc(/*index=*/0, kByteLength, /*color=*/0);
+  BufferAllocation::Slice slice(&alloc, 0, kByteLength);
+  stream_executor::StreamExecutorAddressAllocator allocator(stream_executor);
+  BufferAllocations allocations({dst}, /*device_ordinal=*/0, &allocator);
+  TestThunkParams thunk_params(stream_executor, &allocations, stream.get());
+  thunk_params.WithCommandBufferTraceStream(stream.get())
+      .WithPersistentAllocIndices({0});
+
+  for (size_t cap : {size_t{0}, size_t{1}}) {
+    int create_count = 0;
+    int update_count = 0;
+    CommandSequence commands;
+    commands.Emplace<LoopIterationMemsetCommand>(slice, &create_count,
+                                                 &update_count);
+    ASSERT_OK_AND_ASSIGN(
+        CommandExecutor executor,
+        CommandExecutor::Create(std::move(commands), serialize));
+    CommandBufferThunkOptions options;
+    options.max_cached_loop_iterations = cap;
+    CommandBufferThunk thunk(std::move(executor), Thunk::ThunkInfo(),
+                             /*devices_in_process=*/1, /*thunks=*/nullptr,
+                             options);
+    ScopedWhileLoop loop("loop", kCount);
+    for (int64_t i = 0; i < kCount; loop.IncLoopIteration(), ++i) {
+      ASSERT_OK(thunk.ExecuteOnStream(thunk_params.ExecuteParams()));
+    }
+    ASSERT_OK(stream->BlockHostUntilDone());
+    EXPECT_EQ(create_count, 1);
+    EXPECT_EQ(update_count, 1);
+  }
+}
+
+TEST(CommandBufferThunkTest, DefaultOptionsDisableMultiIterationCaching) {
+  EXPECT_EQ(CommandBufferThunkOptions::kDefaultMaxCachedLoopIterations, 0);
+
+  se::StreamExecutor* stream_executor = GpuExecutor();
+  ASSERT_OK_AND_ASSIGN(auto stream, stream_executor->CreateStream());
+
+  constexpr int64_t kTripCount = 4;
+  constexpr int64_t kByteLength = kTripCount * sizeof(uint32_t);
+  se::DeviceAddress<uint32_t> dst =
+      stream_executor->AllocateArray<uint32_t>(kTripCount, 0);
+  ASSERT_OK(stream->MemZero(&dst, kByteLength));
+
+  BufferAllocation alloc(/*index=*/0, kByteLength, /*color=*/0);
+  BufferAllocation::Slice slice(&alloc, 0, kByteLength);
+
+  int create_count = 0;
+  int update_count = 0;
+  CommandSequence commands;
+  commands.Emplace<LoopIterationMemsetCommand>(slice, &create_count,
+                                               &update_count);
+  ASSERT_OK_AND_ASSIGN(CommandExecutor executor,
+                       CommandExecutor::Create(std::move(commands), serialize));
+  CommandBufferThunk thunk(std::move(executor), Thunk::ThunkInfo(),
+                           /*devices_in_process=*/1);
+
+  stream_executor::StreamExecutorAddressAllocator allocator(stream_executor);
+  BufferAllocations allocations({dst}, /*device_ordinal=*/0, &allocator);
+  TestThunkParams thunk_params(stream_executor, &allocations, stream.get());
+  thunk_params.WithCommandBufferTraceStream(stream.get())
+      .WithPersistentAllocIndices({0});
+
+  // With default options (max_cached_loop_iterations == 0), Initialize inside
+  // a bounded loop only creates slot 0 (no eager per-iteration graphs).
+  {
+    ScopedWhileLoop loop("default_loop", kTripCount);
+    ASSERT_OK(thunk.Initialize(thunk_params.InitializeParams()));
+  }
+  EXPECT_EQ(create_count, 1);
+  EXPECT_EQ(update_count, 0);
+
+  {
+    ScopedWhileLoop loop("default_loop", kTripCount);
+    for (int64_t i = 0; i < kTripCount; loop.IncLoopIteration(), ++i) {
+      ASSERT_OK(thunk.ExecuteOnStream(thunk_params.ExecuteParams()));
+    }
+    ASSERT_OK(stream->BlockHostUntilDone());
+  }
+  EXPECT_EQ(create_count, 1);
+  EXPECT_EQ(update_count, kTripCount - 1);
+
+  std::vector<uint32_t> host(kTripCount, 0);
+  ASSERT_OK(stream->Memcpy(host.data(), dst, kByteLength));
+  ASSERT_OK(stream->BlockHostUntilDone());
+  EXPECT_EQ(host, (std::vector<uint32_t>{1, 2, 3, 4}));
+}
+
+TEST(CommandBufferThunkTest, NonUnrolledWhileThunkSkipsMultiSlotCaching) {
+  se::StreamExecutor* stream_executor = GpuExecutor();
+  ASSERT_OK_AND_ASSIGN(auto stream, stream_executor->CreateStream());
+
+  constexpr int64_t kOuterTrips = 4;
+  constexpr int64_t kInnerTrips = 2;
+  constexpr int64_t kByteLength = kOuterTrips * sizeof(uint32_t);
+  se::DeviceAddress<uint32_t> dst =
+      stream_executor->AllocateArray<uint32_t>(kOuterTrips, 0);
+  se::DeviceAddress<bool> cond_buf = stream_executor->AllocateArray<bool>(1, 0);
+  ASSERT_OK(stream->MemZero(&dst, kByteLength));
+  bool init_cond = false;
+  ASSERT_OK(stream->Memcpy(&cond_buf, &init_cond, sizeof(bool)));
+  ASSERT_OK(stream->BlockHostUntilDone());
+
+  BufferAllocation alloc0(/*index=*/0, kByteLength, /*color=*/0);
+  BufferAllocation alloc1(/*index=*/1, sizeof(bool), /*color=*/0);
+  BufferAllocation::Slice slice(&alloc0, 0, kByteLength);
+  BufferAllocation::Slice cond_slice(&alloc1, 0, sizeof(bool));
+
+  int inner_create_count = 0;
+  int inner_update_count = 0;
+  CommandSequence inner_body_cmds;
+  inner_body_cmds.Emplace<LoopIterationMemsetCommand>(
+      slice, &inner_create_count, &inner_update_count);
+  ASSERT_OK_AND_ASSIGN(CommandExecutor inner_cond_exec,
+                       CommandExecutor::Create({}, serialize));
+  ASSERT_OK_AND_ASSIGN(
+      CommandExecutor inner_body_exec,
+      CommandExecutor::Create(std::move(inner_body_cmds), serialize));
+
+  auto inner_while = std::make_unique<WhileThunk>(
+      Thunk::ThunkInfo(), cond_slice, /*condition_thunks=*/ThunkSequence{},
+      /*body_thunks=*/ThunkSequence{}, /*trip_count=*/kInnerTrips,
+      /*devices_per_host=*/1);
+  ASSERT_OK(inner_while->SetOrUpdateCommandBufferExecutors(
+      std::move(inner_cond_exec), std::move(inner_body_exec),
+      /*enable_loop_unroll=*/false));
+
+  CommandSequence outer_cmds;
+  outer_cmds.Append(std::move(inner_while));
+  ASSERT_OK_AND_ASSIGN(
+      CommandExecutor outer_exec,
+      CommandExecutor::Create(std::move(outer_cmds), serialize));
+  EXPECT_TRUE(outer_exec.has_loop_dependent_update_on_execute());
+  EXPECT_FALSE(outer_exec.has_skippable_loop_dependent_update_on_execute());
+
+  CommandBufferThunkOptions options;
+  options.max_cached_loop_iterations = 64;
+  CommandBufferThunk thunk(std::move(outer_exec), Thunk::ThunkInfo(),
+                           /*devices_in_process=*/1, /*thunks=*/nullptr,
+                           options);
+
+  stream_executor::StreamExecutorAddressAllocator allocator(stream_executor);
+  BufferAllocations allocations({dst, cond_buf}, /*device_ordinal=*/0,
+                                &allocator);
+  TestThunkParams thunk_params(stream_executor, &allocations, stream.get());
+  thunk_params.WithCommandBufferTraceStream(stream.get())
+      .WithPersistentAllocIndices({0, 1});
+
+  // Even with max_cached_loop_iterations == 64, a non-unrolled WhileThunk
+  // cannot skip updates on execute, so Initialize must only create slot 0.
+  {
+    ScopedWhileLoop outer("outer", kOuterTrips);
+    ASSERT_OK(thunk.Initialize(thunk_params.InitializeParams()));
+  }
+  EXPECT_EQ(inner_create_count, 1);
+  EXPECT_EQ(inner_update_count, 0);
+}
+
+TEST(CommandBufferThunkTest,
+     NestedUnrolledWhileThunkInsideOuterWhileLoopDoesNotDangleLoopSpan) {
+  se::StreamExecutor* stream_executor = GpuExecutor();
+  ASSERT_OK_AND_ASSIGN(auto stream, stream_executor->CreateStream());
+
+  // Command embedded inside an unrolled inner `WhileThunk` that reads BOTH the
+  // inner (`loop_index=0`) and enclosing outer (`loop_index=1`) loop iteration
+  // counts (`max_referenced_loop_depth() == 2`). The enclosing `WhileThunk`
+  // consumes 1 level, leaving `outer_exec.max_referenced_loop_depth() == 1`.
+  class NestedPairMemsetCommand : public Command {
+   public:
+    NestedPairMemsetCommand(BufferAllocation::Slice destination,
+                            int64_t inner_trips)
+        : destination_(destination), inner_trips_(inner_trips) {}
+
+    absl::StatusOr<const se::CommandBuffer::Command*> Record(
+        const Thunk::ExecuteParams& execute_params, const RecordParams&,
+        RecordAction record_action,
+        se::CommandBuffer* command_buffer) override {
+      absl::Span<const WhileLoopState> nest = IsInsideWhileLoopNest();
+      const size_t inner = nest.empty() ? 0 : nest.back().loop_iteration;
+      const size_t outer =
+          nest.size() >= 2 ? nest[nest.size() - 2].loop_iteration : 0;
+      const size_t slot = outer * inner_trips_ + inner;
+      se::DeviceAddressBase base =
+          execute_params.buffer_allocations->GetDeviceAddress(destination_);
+      se::DeviceAddressBase slice =
+          base.GetByteSlice(slot * sizeof(uint32_t), sizeof(uint32_t));
+      const uint32_t value = static_cast<uint32_t>(outer * 10 + inner + 1);
+      if (auto* create = std::get_if<RecordCreate>(&record_action)) {
+        return command_buffer->CreateMemset(&slice, value, 1,
+                                            create->dependencies);
+      }
+      if (auto* update = std::get_if<RecordUpdate>(&record_action)) {
+        ABSL_RETURN_IF_ERROR(
+            command_buffer->UpdateMemset(update->command, &slice, value, 1));
+        return update->command;
+      }
+      return absl::InternalError("Invalid record action");
+    }
+
+    bool requires_update_on_execute() const override { return true; }
+    bool requires_update_only_for_loop_iteration() const override {
+      return true;
+    }
+    std::optional<size_t> max_referenced_loop_depth() const override {
+      return 2;
+    }
+    BufferUses buffer_uses() const override {
+      return {BufferUse::Write(
+          destination_,
+          ShapeUtil::MakeShape(U32, {static_cast<int64_t>(destination_.size() /
+                                                          sizeof(uint32_t))}))};
+    }
+
+   private:
+    BufferAllocation::Slice destination_;
+    int64_t inner_trips_;
+  };
+
+  constexpr int64_t kOuterTrips = 3;
+  constexpr int64_t kInnerTrips = 2;
+  constexpr int64_t kTotalElems = kOuterTrips * kInnerTrips;
+  constexpr int64_t kByteLength = kTotalElems * sizeof(uint32_t);
+  se::DeviceAddress<uint32_t> dst =
+      stream_executor->AllocateArray<uint32_t>(kTotalElems, 0);
+  se::DeviceAddress<bool> cond_buf = stream_executor->AllocateArray<bool>(1, 0);
+
+  BufferAllocation alloc0(/*index=*/0, kByteLength, /*color=*/0);
+  BufferAllocation alloc1(/*index=*/1, sizeof(bool), /*color=*/0);
+  BufferAllocation::Slice slice(&alloc0, 0, kByteLength);
+  BufferAllocation::Slice cond_slice(&alloc1, 0, sizeof(bool));
+
+  for (size_t max_cached : {size_t{0}, size_t{4}}) {
+    SCOPED_TRACE(max_cached);
+    ASSERT_OK(stream->MemZero(&dst, kByteLength));
+    ASSERT_OK(stream->BlockHostUntilDone());
+
+    CommandSequence inner_body_cmds;
+    inner_body_cmds.Emplace<NestedPairMemsetCommand>(slice, kInnerTrips);
+    ASSERT_OK_AND_ASSIGN(CommandExecutor inner_cond_exec,
+                         CommandExecutor::Create({}, serialize));
+    ASSERT_OK_AND_ASSIGN(
+        CommandExecutor inner_body_exec,
+        CommandExecutor::Create(std::move(inner_body_cmds), serialize));
+
+    auto inner_while = std::make_unique<WhileThunk>(
+        Thunk::ThunkInfo(), cond_slice, /*condition_thunks=*/ThunkSequence{},
+        /*body_thunks=*/ThunkSequence{}, /*trip_count=*/kInnerTrips,
+        /*devices_per_host=*/1);
+    ASSERT_OK(inner_while->SetOrUpdateCommandBufferExecutors(
+        std::move(inner_cond_exec), std::move(inner_body_exec),
+        /*enable_loop_unroll=*/true));
+    ASSERT_EQ(inner_while->max_referenced_loop_depth(), 1);
+
+    CommandSequence outer_cmds;
+    outer_cmds.Append(std::move(inner_while));
+    ASSERT_OK_AND_ASSIGN(
+        CommandExecutor outer_exec,
+        CommandExecutor::Create(std::move(outer_cmds), serialize));
+    ASSERT_EQ(outer_exec.max_referenced_loop_depth(), 1);
+
+    CommandBufferThunkOptions options;
+    options.max_cached_loop_iterations = max_cached;
+    CommandBufferThunk thunk(std::move(outer_exec), Thunk::ThunkInfo(),
+                             /*devices_in_process=*/1, /*thunks=*/nullptr,
+                             options);
+
+    stream_executor::StreamExecutorAddressAllocator allocator(stream_executor);
+    BufferAllocations allocations({dst, cond_buf}, /*device_ordinal=*/0,
+                                  &allocator);
+    TestThunkParams thunk_params(stream_executor, &allocations, stream.get());
+    thunk_params.WithCommandBufferTraceStream(stream.get())
+        .WithPersistentAllocIndices({0, 1});
+
+    // Run on a brand-new thread so `thread_local while_loop_stack` starts at
+    // capacity 0 -> outer `ScopedWhileLoop` reserves capacity 1 -> inner
+    // unrolled `WhileThunk::Record()` pushes element 2, triggering vector
+    // reallocation and freeing the old backing buffer across `RecordCommands`.
+    absl::Status thread_status;
+    std::thread worker([&]() {
+      ScopedWhileLoop outer("outer_uaf_test", kOuterTrips);
+      thread_status = thunk.Initialize(thunk_params.InitializeParams());
+      if (!thread_status.ok()) {
+        return;
+      }
+      for (int64_t i = 0; i < kOuterTrips; outer.IncLoopIteration(), ++i) {
+        thread_status = thunk.ExecuteOnStream(thunk_params.ExecuteParams());
+        if (!thread_status.ok()) {
+          return;
+        }
+      }
+    });
+    worker.join();
+    ASSERT_OK(thread_status);
+
+    // Also run ExecuteOnStream on a second fresh thread (triggers `size 1 -> 2`
+    // reallocation directly inside `ExecuteOnStream::RecordCommands` for
+    // `max_cached == 0`).
+    std::vector<uint32_t> expected = {1, 2, 11, 12, 21, 22};
+    std::vector<uint32_t> host(kTotalElems, 0);
+    ASSERT_OK(stream->BlockHostUntilDone());
+    ASSERT_OK(stream->Memcpy(host.data(), dst, kByteLength));
+    ASSERT_OK(stream->BlockHostUntilDone());
+    EXPECT_EQ(host, expected);
+
+    ASSERT_OK(stream->MemZero(&dst, kByteLength));
+    ASSERT_OK(stream->BlockHostUntilDone());
+    std::thread worker2([&]() {
+      ScopedWhileLoop outer("outer_uaf_test_exec", kOuterTrips);
+      for (int64_t i = 0; i < kOuterTrips; outer.IncLoopIteration(), ++i) {
+        thread_status = thunk.ExecuteOnStream(thunk_params.ExecuteParams());
+        if (!thread_status.ok()) {
+          return;
+        }
+      }
+    });
+    worker2.join();
+    ASSERT_OK(thread_status);
+    ASSERT_OK(stream->BlockHostUntilDone());
+    ASSERT_OK(stream->Memcpy(host.data(), dst, kByteLength));
+    ASSERT_OK(stream->BlockHostUntilDone());
+    EXPECT_EQ(host, expected);
+  }
+}
+
+TEST(CommandBufferThunkTest, SymmetricMemoryEvictionResetsWarmup) {
+  se::StreamExecutor* stream_executor = GpuExecutor();
+  ASSERT_OK_AND_ASSIGN(auto stream, stream_executor->CreateStream());
+
+  class FakeSymmetricMemory : public SymmetricMemory {
+   public:
+    explicit FakeSymmetricMemory(se::DeviceAddressBase addr) : addr_(addr) {}
+    se::DeviceAddressBase addr() const override { return addr_; }
+    std::string ToString() const override { return "fake_sym_mem"; }
+    PackedKernelArg PackKernelArg() const override { return addr_.opaque(); }
+
+   private:
+    se::DeviceAddressBase addr_;
+  };
+
+  class WarmupSpyCommand : public Command {
+   public:
+    WarmupSpyCommand(BufferAllocation::Slice slice, int* record_count,
+                     int* fallback_exec_count)
+        : Command(Thunk::kMemset32BitValue, Thunk::ThunkInfo()),
+          slice_(slice),
+          record_count_(record_count),
+          fallback_exec_count_(fallback_exec_count) {}
+
+    bool requires_warmup() const override { return true; }
+
+    BufferUses buffer_uses() const override {
+      return {BufferUse::Write(slice_, ShapeUtil::MakeShape(U32, {1}))};
+    }
+
+    absl::Status ExecuteOnStream(const ExecuteParams&) override {
+      ++*fallback_exec_count_;
+      return absl::OkStatus();
+    }
+
+    absl::StatusOr<const se::CommandBuffer::Command*> Record(
+        const Thunk::ExecuteParams& execute_params, const RecordParams&,
+        RecordAction record_action,
+        se::CommandBuffer* command_buffer) override {
+      ++*record_count_;
+      se::DeviceAddressBase dst =
+          execute_params.buffer_allocations->GetDeviceAddress(slice_);
+      if (auto* create = std::get_if<RecordCreate>(&record_action)) {
+        return command_buffer->CreateMemset(&dst, uint32_t{0}, 1,
+                                            create->dependencies);
+      }
+      if (auto* update = std::get_if<RecordUpdate>(&record_action)) {
+        ABSL_RETURN_IF_ERROR(command_buffer->UpdateMemset(update->command, &dst,
+                                                          uint32_t{0}, 1));
+        return update->command;
+      }
+      return absl::InternalError("unexpected record action");
+    }
+
+   private:
+    BufferAllocation::Slice slice_;
+    int* record_count_;
+    int* fallback_exec_count_;
+  };
+
+  constexpr int64_t kByteLength = sizeof(uint32_t);
+  se::DeviceAddress<uint32_t> dst = stream_executor->AllocateArray<uint32_t>(1);
+  ASSERT_OK(stream->MemZero(&dst, kByteLength));
+
+  BufferAllocation alloc(/*index=*/0, kByteLength, /*color=*/0);
+  BufferAllocation::Slice slice(&alloc, 0, kByteLength);
+  int record_count = 0;
+  int fallback_exec_count = 0;
+  auto cmd = std::make_unique<WarmupSpyCommand>(slice, &record_count,
+                                                &fallback_exec_count);
+  CommandSequence commands;
+  commands.Append(cmd.get());
+  ASSERT_OK_AND_ASSIGN(CommandExecutor executor,
+                       CommandExecutor::Create(std::move(commands), serialize));
+  ThunkSequence fallback_thunks;
+  fallback_thunks.push_back(std::move(cmd));
+
+  // Verify symmetric-memory eviction resets `warmup_done` even on the
+  // default-OFF single-slot path (`max_cached_loop_iterations == 0`).
+  CommandBufferThunk thunk(std::move(executor), Thunk::ThunkInfo(),
+                           /*devices_in_process=*/1,
+                           std::make_unique<SequentialThunk>(
+                               Thunk::ThunkInfo(), std::move(fallback_thunks)));
+
+  se::StreamExecutorAddressAllocator allocator(stream_executor);
+  BufferAllocations allocations({dst}, /*device_ordinal=*/0, &allocator);
+  GpuCliqueKey clique_key({GlobalDeviceId(0)}, /*num_local_participants=*/1);
+  auto make_collective_memory = [&]() {
+    absl::flat_hash_map<CollectiveMemory::Key, std::shared_ptr<SymmetricMemory>>
+        sym_mems;
+    sym_mems.emplace(std::make_pair(clique_key, 0),
+                     std::make_shared<FakeSymmetricMemory>(dst));
+    return CollectiveMemory(allocations, std::move(sym_mems), {});
+  };
+
+  CollectiveMemory sym_mem_1 = make_collective_memory();
+  TestThunkParams p1(stream_executor, &allocations, stream.get());
+  p1.WithCommandBufferTraceStream(stream.get())
+      .WithPersistentAllocIndices({0})
+      .WithCollectiveMemory(&sym_mem_1);
+
+  // Initial Initialize defers capture until after warmup; ExecuteOnStream runs
+  // the fallback thunk once, then Initialize records the graph with
+  // `sym_mem_1`.
+  ASSERT_OK(thunk.Initialize(p1.InitializeParams()));
+  EXPECT_EQ(record_count, 0);
+  ASSERT_OK(thunk.ExecuteOnStream(p1.ExecuteParams()));
+  EXPECT_EQ(fallback_exec_count, 1);
+  EXPECT_EQ(record_count, 0);
+  ASSERT_OK(thunk.Initialize(p1.InitializeParams()));
+  EXPECT_EQ(record_count, 1);
+  ASSERT_OK(thunk.ExecuteOnStream(p1.ExecuteParams()));
+  EXPECT_EQ(fallback_exec_count, 1);
+  ASSERT_OK(stream->BlockHostUntilDone());
+
+  // Path A: Symmetric memory changes, `Initialize()` called first. Must evict
+  // stale graph, reset `warmup_done`, defer capture, and re-run fallback
+  // warmup.
+  CollectiveMemory sym_mem_2 = make_collective_memory();
+  TestThunkParams p2(stream_executor, &allocations, stream.get());
+  p2.WithCommandBufferTraceStream(stream.get())
+      .WithPersistentAllocIndices({0})
+      .WithCollectiveMemory(&sym_mem_2);
+  ASSERT_OK(thunk.Initialize(p2.InitializeParams()));
+  EXPECT_EQ(record_count, 1);
+  ASSERT_OK(thunk.ExecuteOnStream(p2.ExecuteParams()));
+  EXPECT_EQ(fallback_exec_count, 2);
+  EXPECT_EQ(record_count, 1);
+  ASSERT_OK(thunk.Initialize(p2.InitializeParams()));
+  EXPECT_EQ(record_count, 2);
+  ASSERT_OK(stream->BlockHostUntilDone());
+
+  // Path B: Symmetric memory changes, `ExecuteOnStream()` called directly
+  // without a preceding `Initialize()`. Must also evict and re-run warmup.
+  CollectiveMemory sym_mem_3 = make_collective_memory();
+  TestThunkParams p3(stream_executor, &allocations, stream.get());
+  p3.WithCommandBufferTraceStream(stream.get())
+      .WithPersistentAllocIndices({0})
+      .WithCollectiveMemory(&sym_mem_3);
+  ASSERT_OK(thunk.ExecuteOnStream(p3.ExecuteParams()));
+  EXPECT_EQ(fallback_exec_count, 3);
+  EXPECT_EQ(record_count, 2);
+  ASSERT_OK(thunk.ExecuteOnStream(p3.ExecuteParams()));
+  EXPECT_EQ(record_count, 3);
+  ASSERT_OK(stream->BlockHostUntilDone());
+}
+
+TEST(CommandBufferThunkTest, WhileThunkInitializeConditionPushesLoopFrame) {
+  se::StreamExecutor* stream_executor = GpuExecutor();
+  ASSERT_OK_AND_ASSIGN(auto stream, stream_executor->CreateStream());
+
+  struct CapturedFrame {
+    size_t depth = 0;
+    std::optional<int64_t> outer_trip_count;
+    std::optional<int64_t> inner_trip_count;
+  };
+  class LoopNestSpyThunk : public Thunk {
+   public:
+    LoopNestSpyThunk(ThunkInfo info, CapturedFrame* captured)
+        : Thunk(Thunk::kKernel, std::move(info)), captured_(captured) {}
+    absl::Status Initialize(const InitializeParams&) override {
+      absl::Span<const WhileLoopState> nest = IsInsideWhileLoopNest();
+      captured_->depth = nest.size();
+      if (!nest.empty()) {
+        captured_->outer_trip_count = nest[0].loop_trip_count;
+      }
+      if (nest.size() >= 2) {
+        captured_->inner_trip_count = nest[1].loop_trip_count;
+      }
+      return absl::OkStatus();
+    }
+    BufferUses buffer_uses() const override { return {}; }
+    absl::StatusOr<ThunkProto> ToProto() const override {
+      return absl::UnimplementedError("unused");
+    }
+    absl::Status ExecuteOnStream(const ExecuteParams&) override {
+      return absl::OkStatus();
+    }
+
+   private:
+    CapturedFrame* captured_;
+  };
+
+  BufferAllocation pred_alloc(/*index=*/0, sizeof(bool), /*color=*/0);
+  BufferAllocation::Slice pred_slice(&pred_alloc, 0, sizeof(bool));
+  CapturedFrame cond_captured;
+  CapturedFrame body_captured;
+  ThunkSequence cond_thunks;
+  cond_thunks.Emplace<LoopNestSpyThunk>(Thunk::ThunkInfo(), &cond_captured);
+  ThunkSequence body_thunks;
+  body_thunks.Emplace<LoopNestSpyThunk>(Thunk::ThunkInfo(), &body_captured);
+  WhileThunk inner_while(Thunk::ThunkInfo(), pred_slice, std::move(cond_thunks),
+                         std::move(body_thunks),
+                         /*trip_count=*/2, /*devices_per_host=*/1);
+
+  se::DeviceAddress<uint8_t> pred_buf =
+      stream_executor->AllocateArray<uint8_t>(1);
+  se::StreamExecutorAddressAllocator allocator(stream_executor);
+  BufferAllocations allocations({pred_buf}, /*device_ordinal=*/0, &allocator);
+  TestThunkParams params(stream_executor, &allocations, stream.get());
+
+  ScopedWhileLoop outer("outer_loop", /*trip_count=*/4);
+  ASSERT_OK(inner_while.Initialize(params.InitializeParams()));
+
+  // Condition executor must see depth 2 with `std::nullopt` inner trip count so
+  // nested thunks do not shift loop indices onto `outer_loop` or speculatively
+  // pre-instantiate multi-slot graphs for the condition.
+  EXPECT_EQ(cond_captured.depth, 2);
+  EXPECT_EQ(cond_captured.outer_trip_count, 4);
+  EXPECT_EQ(cond_captured.inner_trip_count, std::nullopt);
+
+  EXPECT_EQ(body_captured.depth, 2);
+  EXPECT_EQ(body_captured.outer_trip_count, 4);
+  EXPECT_EQ(body_captured.inner_trip_count, 2);
+}
+
+TEST(CommandBufferThunkTest, FailedUpdateInvalidatesRecordedLoopIterations) {
+  se::StreamExecutor* stream_executor = GpuExecutor();
+  ASSERT_OK_AND_ASSIGN(auto stream, stream_executor->CreateStream());
+
+  class FailOnUpdateCommand : public Command {
+   public:
+    explicit FailOnUpdateCommand(bool* should_fail)
+        : should_fail_(should_fail) {}
+
+    absl::StatusOr<const se::CommandBuffer::Command*> Record(
+        const Thunk::ExecuteParams&, const RecordParams&,
+        RecordAction record_action,
+        se::CommandBuffer* command_buffer) override {
+      if (auto* create = std::get_if<RecordCreate>(&record_action)) {
+        return command_buffer->CreateEmptyCmd(create->dependencies);
+      }
+      if (auto* update = std::get_if<RecordUpdate>(&record_action)) {
+        if (*should_fail_) {
+          return absl::InternalError("injected update failure");
+        }
+        return update->command;
+      }
+      return absl::InternalError("Invalid record action");
+    }
+
+    bool requires_update_on_execute() const override { return true; }
+    bool requires_update_only_for_loop_iteration() const override {
+      return true;
+    }
+    std::optional<size_t> max_referenced_loop_depth() const override {
+      return 1;
+    }
+    BufferUses buffer_uses() const override { return {}; }
+
+   private:
+    bool* should_fail_;
+  };
+
+  constexpr int64_t kIters = 2;
+  constexpr int64_t kByteLength = kIters * sizeof(uint32_t);
+  se::DeviceAddress<uint32_t> dst =
+      stream_executor->AllocateArray<uint32_t>(kIters, 0);
+  ASSERT_OK(stream->MemZero(&dst, kByteLength));
+
+  BufferAllocation alloc(/*index=*/0, kByteLength, /*color=*/0);
+  BufferAllocation::Slice slice(&alloc, 0, kByteLength);
+
+  int create_count = 0;
+  int update_count = 0;
+  bool should_fail = false;
+  CommandSequence commands;
+  commands.Emplace<LoopIterationMemsetCommand>(slice, &create_count,
+                                               &update_count);
+  commands.Emplace<FailOnUpdateCommand>(&should_fail);
+  ASSERT_OK_AND_ASSIGN(CommandExecutor executor,
+                       CommandExecutor::Create(std::move(commands), serialize));
+  CommandBufferThunk thunk(std::move(executor), Thunk::ThunkInfo(),
+                           /*devices_in_process=*/1);
+
+  se::StreamExecutorAddressAllocator allocator(stream_executor);
+  BufferAllocations allocations({dst}, /*device_ordinal=*/0, &allocator);
+  TestThunkParams thunk_params(stream_executor, &allocations, stream.get());
+  thunk_params.WithCommandBufferTraceStream(stream.get())
+      .WithPersistentAllocIndices({});
+  Thunk::ExecuteParams params = thunk_params.ExecuteParams();
+
+  // Iteration 0 records cleanly into slot 0.
+  {
+    ScopedWhileLoop loop("dyn_loop");
+    ASSERT_OK(thunk.ExecuteOnStream(params));
+    ASSERT_OK(stream->BlockHostUntilDone());
+    EXPECT_EQ(create_count, 1);
+    EXPECT_EQ(update_count, 0);
+
+    // Iteration 1 updates the first command to `iter=1`, then fails before
+    // finalizing the command buffer.
+    loop.IncLoopIteration();
+    should_fail = true;
+    absl::Status status = thunk.ExecuteOnStream(params);
+    EXPECT_FALSE(status.ok());
+    EXPECT_EQ(update_count, 1);
+  }
+
+  // Re-entering at iteration 0 must NOT assume the prior `recorded_loop` `[0]`
+  // is still valid; it must re-update back to `iter=0` and write `dst[0] = 1`.
+  ASSERT_OK(stream->MemZero(&dst, kByteLength));
+  should_fail = false;
+  {
+    ScopedWhileLoop loop("dyn_loop");
+    ASSERT_OK(thunk.ExecuteOnStream(params));
+    ASSERT_OK(stream->BlockHostUntilDone());
+  }
+  EXPECT_EQ(update_count, 2);
+
+  std::vector<uint32_t> host(kIters, 0);
+  ASSERT_OK(stream->Memcpy(host.data(), dst, kByteLength));
+  ASSERT_OK(stream->BlockHostUntilDone());
+  EXPECT_EQ(host, (std::vector<uint32_t>{1, 0}));
 }
 
 }  // namespace xla::gpu
