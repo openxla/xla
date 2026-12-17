@@ -213,6 +213,13 @@ void ImportEntryComputationResultLayoutAndTiles(
                   builder.getArrayAttr({layout_attrs.second}));
 }
 
+bool HasBitPlanes(const Shape& shape) {
+  if (shape.IsTuple()) {
+    return llvm::any_of(shape.tuple_shapes(), HasBitPlanes);
+  }
+  return shape.has_layout() && !shape.layout().bit_planes().empty();
+}
+
 }  // namespace
 
 absl::Status ImportCrossProgramPrefetches(const HloModule& hlo_module,
@@ -231,15 +238,23 @@ absl::Status ImportCrossProgramPrefetches(const HloModule& hlo_module,
   return absl::OkStatus();
 }
 
-void ImportEntryComputationLayoutAndTiles(const HloModule& hlo_module,
-                                          mlir::ModuleOp module,
-                                          bool flatten_computation_args_result,
-                                          mlir::Builder builder) {
+absl::Status ImportEntryComputationLayoutAndTiles(
+    const HloModule& hlo_module, mlir::ModuleOp module,
+    bool flatten_computation_args_result, mlir::Builder builder) {
   const auto& computation_layout = hlo_module.entry_computation_layout();
   // need to check any layout is set, otherwise LayoutIsSet() will check
   // that layout is set for every leaf of input and output.
   if (!computation_layout.AnyLayoutSet()) {
-    return;
+    return absl::OkStatus();
+  }
+
+  if (llvm::any_of(computation_layout.parameter_layouts(),
+                   [](const ShapeLayout& shape) {
+                     return HasBitPlanes(shape.shape());
+                   }) ||
+      HasBitPlanes(computation_layout.result_layout().shape())) {
+    return Unimplemented(
+        "Bit-plane entry computation layouts are not supported in MHLO.");
   }
 
   // The MLIR CPU pipeline assumes default layouts throughout the program. At
@@ -258,6 +273,7 @@ void ImportEntryComputationLayoutAndTiles(const HloModule& hlo_module,
         hlo_module, module, computation_layout, flatten_computation_args_result,
         builder);
   }
+  return absl::OkStatus();
 }
 
 void ImportFrontendAttributes(const HloModule& hlo_module,

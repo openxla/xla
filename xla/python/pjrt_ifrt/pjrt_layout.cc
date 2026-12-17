@@ -29,6 +29,7 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "xla/layout.h"
+#include "xla/layout_util.h"
 #include "xla/pjrt/pjrt_layout.h"
 #include "xla/python/ifrt/client.h"
 #include "xla/python/ifrt/dtype.h"
@@ -60,6 +61,10 @@ absl::StatusOr<std::optional<int64_t>> ComputeByteSize(
   auto xla_shape =
       xla::ShapeUtil::MakeShape(xla_primitive_type, shard_shape.dims());
   *xla_shape.mutable_layout() = pjrt_layout->xla_layout();
+  if (!xla_shape.layout().bit_planes().empty()) {
+    ABSL_RETURN_IF_ERROR(
+        xla::LayoutUtil::ValidateLayoutForShape(xla_shape.layout(), xla_shape));
+  }
   return xla::ShapeUtil::ArraySize(xla_shape);
 }
 

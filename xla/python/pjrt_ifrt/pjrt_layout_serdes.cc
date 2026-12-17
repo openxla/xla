@@ -53,6 +53,11 @@ class PjRtLayoutSerDes : public RTTIExtends<PjRtLayoutSerDes, SerDes> {
                        " for PjRtLayout serialization"));
     }
     const auto* pjrt_layout = cast<PjRtLayout>(&serializable);
+    if (!pjrt_layout->pjrt_layout()->xla_layout().bit_planes().empty()) {
+      return absl::UnimplementedError(
+          "Bit-plane layout serialization in PjRtLayoutSerDes is not "
+          "implemented.");
+    }
     PjRtLayoutProto proto;
     proto.set_version_number(SerDesVersionNumber(0).value());
     // Use `xla::Layout` proto serialization, which is currently faster than
@@ -78,6 +83,12 @@ class PjRtLayoutSerDes : public RTTIExtends<PjRtLayoutSerDes, SerDes> {
     }
     ABSL_ASSIGN_OR_RETURN(auto xla_layout,
                           xla::Layout::FromProto(proto.xla_layout()));
+    if (!xla_layout.bit_planes().empty()) {
+      return absl::UnimplementedError(
+          "Bit-plane layout deserialization in PjRtLayoutSerDes is not "
+          "implemented.");
+    }
+    ABSL_RETURN_IF_ERROR(xla::PjRtLayout::ValidateLayout(xla_layout));
     return PjRtLayout::Create(
         std::make_unique<xla::PjRtLayout>(std::move(xla_layout)));
   }

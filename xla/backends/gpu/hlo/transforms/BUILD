@@ -2623,6 +2623,7 @@ xla_cc_test(
     srcs = ["layout_normalization_test.cc"],
     deps = [
         ":layout_normalization",
+        "//xla:shape_util",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "//xla/hlo/transforms/expanders:scatter_simplifier",

@@ -24,6 +24,7 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/log/check.h"
+#include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
@@ -52,14 +53,89 @@ class PjRtLayout {
              "or `kMatchDimension` in tile dimensions, but got "
           << xla_layout_;
     }
+    for (const auto& plane : xla_layout_.bit_planes()) {
+      for (const auto& tile : plane.tiles()) {
+        CHECK(absl::c_none_of(tile.dimensions(),
+                              [](int64_t d) {
+                                return d == xla::Tile::kCombineDimension ||
+                                       d == xla::Tile::kMatchDimension;
+                              }))
+            << "Runtime buffers must not have layouts with "
+               "`kCombineDimension` or `kMatchDimension` in bit-plane tile "
+               "dimensions, but got "
+            << xla_layout_;
+      }
+    }
   }
 
   PjRtLayout(PjRtLayout& other) = delete;
   PjRtLayout& operator=(const PjRtLayout& other) = delete;
 
+  static absl::Status ValidateLayout(const Layout& xla_layout) {
+    auto is_symbolic_dim = [](int64_t d) {
+      return d == xla::Tile::kCombineDimension ||
+             d == xla::Tile::kMatchDimension;
+    };
+    for (const auto& tile : xla_layout.tiles()) {
+      if (absl::c_any_of(tile.dimensions(), is_symbolic_dim)) {
+        return absl::InvalidArgumentError(absl::StrFormat(
+            "Runtime buffers must not have layouts with `kCombineDimension` or "
+            "`kMatchDimension` in tile dimensions, but got %s",
+            xla_layout.ToString()));
+      }
+    }
+    for (const auto& plane : xla_layout.bit_planes()) {
+      for (const auto& tile : plane.tiles()) {
+        if (absl::c_any_of(tile.dimensions(), is_symbolic_dim)) {
+          return absl::InvalidArgumentError(absl::StrFormat(
+              "Runtime buffers must not have layouts with `kCombineDimension` "
+              "or `kMatchDimension` in bit-plane tile dimensions, but got %s",
+              xla_layout.ToString()));
+        }
+      }
+    }
+    if (!xla_layout.bit_planes().empty()) {
+      if (xla_layout.bit_planes().size() < 2) {
+        return absl::InvalidArgumentError(absl::StrFormat(
+            "Bit-plane layouts must have at least 2 bit planes, but got %s",
+            xla_layout.ToString()));
+      }
+      if (xla_layout.element_size_in_bits() != 0) {
+        return absl::InvalidArgumentError(absl::StrFormat(
+            "Bit-plane layouts must have element_size_in_bits == 0, but got %s",
+            xla_layout.ToString()));
+      }
+      if (!xla_layout.split_configs().empty()) {
+        return absl::InvalidArgumentError(absl::StrFormat(
+            "Bit-plane layouts cannot also specify split_configs, but got %s",
+            xla_layout.ToString()));
+      }
+      auto has_invalid_concrete_dim = [](const Tile& tile) {
+        return tile.dimensions().empty() ||
+               absl::c_any_of(tile.dimensions(),
+                              [](int64_t d) { return d <= 0; });
+      };
+      if (absl::c_any_of(xla_layout.tiles(), has_invalid_concrete_dim)) {
+        return absl::InvalidArgumentError(absl::StrFormat(
+            "Bit-plane layouts must have positive tile dimensions, but got %s",
+            xla_layout.ToString()));
+      }
+      for (const auto& plane : xla_layout.bit_planes()) {
+        if (absl::c_any_of(plane.tiles(), has_invalid_concrete_dim)) {
+          return absl::InvalidArgumentError(absl::StrFormat(
+              "Bit-plane layouts must have positive plane tile dimensions, "
+              "but got %s",
+              xla_layout.ToString()));
+        }
+      }
+    }
+    return absl::OkStatus();
+  }
+
   static absl::StatusOr<std::shared_ptr<const PjRtLayout>> Deserialize(
       absl::string_view serialized) {
     ABSL_ASSIGN_OR_RETURN(Layout xla_layout, ParseLayout(serialized));
+    ABSL_RETURN_IF_ERROR(ValidateLayout(xla_layout));
     return std::make_shared<PjRtLayout>(std::move(xla_layout));
   }
 

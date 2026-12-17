@@ -461,6 +461,12 @@ bool HasUnpackedPackingSubtile(
     absl::Span<int64_t const> byte_strides, const Layout& device_layout,
     bool set_padding_to_nan, absl::Span<const uint32_t> dynamic_sizes,
     const TiledLinearizer::ParallelismOptions& parallelism_options) {
+  if (!device_layout.bit_planes().empty()) {
+    return absl::UnimplementedError(absl::StrFormat(
+        "TiledLinearizer does not support bit-plane layout %s for shape %s.",
+        device_layout.ToString(), host_shape.ToString()));
+  }
+
   int64_t byte_width = primitive_util::ByteWidth(host_shape.element_type());
   int64_t prefix_size =
       dynamic_sizes.empty()
@@ -704,6 +710,11 @@ absl::Status
   }
   if (!literal_shape.IsArray()) {
     return Unimplemented("Unsupported shape for Delinearize.");
+  }
+  if (!device_layout.bit_planes().empty()) {
+    return absl::UnimplementedError(absl::StrFormat(
+        "TiledLinearizer does not support bit-plane layout %s for shape %s.",
+        device_layout.ToString(), literal_shape.ToString()));
   }
   TF_RET_CHECK(reinterpret_cast<uintptr_t>(data.data()) % alignof(uint32_t) ==
                0);

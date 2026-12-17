@@ -1,0 +1,202 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 660" width="960" height="660">
+  <defs>
+    <style>
+      .bg { fill: #ffffff; }
+      .title { font: 700 18px "Google Sans", Roboto, Arial, sans-serif; fill: #1f2328; }
+      .subtitle { font: 400 13px "Google Sans", Roboto, Arial, sans-serif; fill: #57606a; }
+      .sec-title { font: 700 13.5px "Google Sans", Roboto, Arial, sans-serif; fill: #1f2328; }
+      .label { font: 600 12px "Google Sans", Roboto, Arial, sans-serif; fill: #1f2328; }
+      .small { font: 400 11px "Google Sans", Roboto, Arial, sans-serif; fill: #57606a; }
+      .mono { font: 600 12px "Roboto Mono", Menlo, Consolas, monospace; fill: #1f2328; }
+      .mono-sm { font: 500 11px "Roboto Mono", Menlo, Consolas, monospace; fill: #1f2328; }
+      .mono-white { font: 600 11.5px "Roboto Mono", Menlo, Consolas, monospace; fill: #ffffff; }
+      .panel { fill: #f8fafc; stroke: #d0d7de; stroke-width: 1.2; rx: 8; }
+      .p0-fill { fill: #dbeafe; stroke: #2563eb; stroke-width: 1.4; }
+      .p0-dark { fill: #2563eb; stroke: #1d4ed8; stroke-width: 1.2; }
+      .p0-mid { fill: #60a5fa; stroke: #1d4ed8; stroke-width: 1.2; }
+      .p1-fill { fill: #fef3c7; stroke: #d97706; stroke-width: 1.4; }
+      .p1-dark { fill: #d97706; stroke: #b45309; stroke-width: 1.2; }
+      .neutral-box { fill: #ffffff; stroke: #94a3b8; stroke-width: 1.2; }
+      .strip0-box { fill: #f1f5f9; stroke: #334155; stroke-width: 1.6; }
+      .strip1-box { fill: #ffffff; stroke: #94a3b8; stroke-width: 1.2; stroke-dasharray: 4 3; }
+      .arrow { stroke: #475569; stroke-width: 1.8; fill: none; }
+      .arrow-blue { stroke: #2563eb; stroke-width: 1.6; fill: none; }
+      .arrow-amber { stroke: #d97706; stroke-width: 1.6; fill: none; }
+    </style>
+    <marker id="ah-gray" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#475569"/>
+    </marker>
+    <marker id="ah-blue" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#2563eb"/>
+    </marker>
+    <marker id="ah-amber" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#d97706"/>
+    </marker>
+  </defs>
+
+  <rect class="bg" width="960" height="660"/>
+
+  <!-- Header -->
+  <text x="24" y="34" class="title">Per-strip bit-plane split: f6e3m2fn[32,128]{1,0:T(16,128)BP(4:(8,1))(2:(16,1))}</text>
+  <text x="24" y="54" class="subtitle">Outer tiles T(16,128) partition the tensor into strips; each strip emits Plane 0 then Plane 1 before the next strip.</text>
+
+  <!-- PANEL A: Bit Slicing -->
+  <rect x="24" y="70" width="912" height="120" class="panel"/>
+  <text x="40" y="94" class="sec-title">A. Logical 6-bit element split into two bit-planes</text>
+
+  <!-- 6-bit cells -->
+  <text x="40" y="118" class="small">MSB (bit 5)</text>
+  <text x="330" y="118" class="small">LSB (bit 0)</text>
+
+  <!-- Plane 1 bits: b5, b4 -->
+  <rect x="40" y="126" width="54" height="32" rx="4" class="p1-fill"/>
+  <text x="67" y="146" text-anchor="middle" class="mono">b5</text>
+  <rect x="98" y="126" width="54" height="32" rx="4" class="p1-fill"/>
+  <text x="125" y="146" text-anchor="middle" class="mono">b4</text>
+
+  <!-- Divider -->
+  <line x1="162" y1="120" x2="162" y2="164" stroke="#64748b" stroke-width="1.5" stroke-dasharray="3 3"/>
+
+  <!-- Plane 0 bits: b3..b0 -->
+  <rect x="172" y="126" width="54" height="32" rx="4" class="p0-fill"/>
+  <text x="199" y="146" text-anchor="middle" class="mono">b3</text>
+  <rect x="230" y="126" width="54" height="32" rx="4" class="p0-fill"/>
+  <text x="257" y="146" text-anchor="middle" class="mono">b2</text>
+  <rect x="288" y="126" width="54" height="32" rx="4" class="p0-fill"/>
+  <text x="315" y="146" text-anchor="middle" class="mono">b1</text>
+  <rect x="346" y="126" width="54" height="32" rx="4" class="p0-fill"/>
+  <text x="373" y="146" text-anchor="middle" class="mono">b0</text>
+
+  <!-- Labels under bits -->
+  <text x="40" y="177" class="label" fill="#b45309">Plane 1: [5:4], 2b</text>
+  <text x="172" y="177" class="label" fill="#1d4ed8">Plane 0: [3:0], 4b (bit_offset=0)</text>
+
+  <!-- Contrast callout -->
+  <rect x="448" y="90" width="470" height="84" rx="6" class="neutral-box"/>
+  <text x="464" y="112" class="label">Why bit-planes instead of E(6)?</text>
+  <text x="464" y="131" class="small">• Contiguous E(6) stores all 6 bits of element i together, crossing 32-bit word boundaries.</text>
+  <text x="464" y="148" class="small">• BP(4:(8,1))(2:(16,1)) separates each element into a 4-bit plane and a 2-bit plane,</text>
+  <text x="464" y="164" class="small">  each packing cleanly into 32-bit words along rows: 8 × 4b = 32b and 16 × 2b = 32b.</text>
+
+  <!-- PANEL B: Strip & Subtile Packing -->
+  <rect x="24" y="206" width="912" height="236" class="panel"/>
+  <text x="40" y="230" class="sec-title">B. Outer strip tiling T(16,128) and per-plane subtile packing</text>
+
+  <!-- Logical tensor [32, 128] -->
+  <text x="118" y="254" text-anchor="middle" class="label">Logical array [32, 128]</text>
+  <text x="118" y="269" text-anchor="middle" class="small">cols 0 .. 127</text>
+
+  <rect x="44" y="278" width="148" height="66" rx="4" class="strip0-box"/>
+  <text x="118" y="305" text-anchor="middle" class="label">Strip 0</text>
+  <text x="118" y="323" text-anchor="middle" class="small">rows 0..15 (16 × 128)</text>
+
+  <rect x="44" y="348" width="148" height="66" rx="4" class="strip1-box"/>
+  <text x="118" y="375" text-anchor="middle" class="label">Strip 1</text>
+  <text x="118" y="393" text-anchor="middle" class="small">rows 16..31 (16 × 128)</text>
+
+  <!-- Arrows from Strip 0 to Plane 0 and Plane 1 -->
+  <path d="M 192 298 L 246 298" class="arrow-blue" marker-end="url(#ah-blue)"/>
+  <path d="M 192 324 L 222 324 L 222 378 L 246 378" class="arrow-amber" marker-end="url(#ah-amber)"/>
+
+  <!-- Plane 0 box -->
+  <rect x="256" y="250" width="320" height="86" rx="6" class="p0-fill"/>
+  <text x="270" y="270" class="label" fill="#1e3a8a">Plane 0: BP 4:(8,1)  —  lo bits [3:0]</text>
+  <!-- Two row-groups -->
+  <rect x="270" y="280" width="138" height="44" rx="4" fill="#ffffff" stroke="#2563eb" stroke-width="1.2"/>
+  <text x="339" y="298" text-anchor="middle" class="mono-sm">rows 0..7 × 128</text>
+  <text x="339" y="315" text-anchor="middle" class="small">128 × 32b = 512 B</text>
+
+  <rect x="422" y="280" width="138" height="44" rx="4" fill="#ffffff" stroke="#2563eb" stroke-width="1.2"/>
+  <text x="491" y="298" text-anchor="middle" class="mono-sm">rows 8..15 × 128</text>
+  <text x="491" y="315" text-anchor="middle" class="small">128 × 32b = 512 B</text>
+
+  <!-- Plane 1 box -->
+  <rect x="256" y="348" width="320" height="76" rx="6" class="p1-fill"/>
+  <text x="270" y="368" class="label" fill="#92400e">Plane 1: BP 2:(16,1)  —  hi bits [5:4]</text>
+  <rect x="270" y="378" width="290" height="36" rx="4" fill="#ffffff" stroke="#d97706" stroke-width="1.2"/>
+  <text x="415" y="395" text-anchor="middle" class="mono-sm">rows 0..15 × 128  (1 row-group)</text>
+  <text x="415" y="409" text-anchor="middle" class="small">128 × 32b = 512 B</text>
+
+  <!-- Subtile word packing callout on the right -->
+  <rect x="602" y="250" width="316" height="174" rx="6" class="neutral-box"/>
+  <text x="616" y="272" class="label">Column c packing into 32-bit words (LSB-first)</text>
+
+  <!-- Plane 0 32-bit word -->
+  <text x="616" y="295" class="small" fill="#1d4ed8">Plane 0 subtile (8,1): 8 rows × 4 bits = 32 bits</text>
+  <rect x="616" y="302" width="288" height="24" rx="3" class="p0-fill"/>
+  <line x1="652" y1="302" x2="652" y2="326" stroke="#2563eb"/>
+  <line x1="688" y1="302" x2="688" y2="326" stroke="#2563eb"/>
+  <line x1="724" y1="302" x2="724" y2="326" stroke="#2563eb"/>
+  <line x1="760" y1="302" x2="760" y2="326" stroke="#2563eb"/>
+  <line x1="796" y1="302" x2="796" y2="326" stroke="#2563eb"/>
+  <line x1="832" y1="302" x2="832" y2="326" stroke="#2563eb"/>
+  <line x1="868" y1="302" x2="868" y2="326" stroke="#2563eb"/>
+  <text x="634" y="318" text-anchor="middle" class="mono-sm">r7</text>
+  <text x="670" y="318" text-anchor="middle" class="mono-sm">r6</text>
+  <text x="706" y="318" text-anchor="middle" class="mono-sm">r5</text>
+  <text x="742" y="318" text-anchor="middle" class="mono-sm">r4</text>
+  <text x="778" y="318" text-anchor="middle" class="mono-sm">r3</text>
+  <text x="814" y="318" text-anchor="middle" class="mono-sm">r2</text>
+  <text x="850" y="318" text-anchor="middle" class="mono-sm">r1</text>
+  <text x="886" y="318" text-anchor="middle" class="mono-sm">r0</text>
+  <text x="616" y="339" class="small">bit 31</text>
+  <text x="875" y="339" class="small">bit 0</text>
+
+  <!-- Plane 1 32-bit word -->
+  <text x="616" y="364" class="small" fill="#b45309">Plane 1 subtile (16,1): 16 rows × 2 bits = 32 bits</text>
+  <rect x="616" y="371" width="288" height="24" rx="3" class="p1-fill"/>
+  <text x="760" y="387" text-anchor="middle" class="mono-sm">r15 | r14 | ... | r1 | r0  (2b each)</text>
+  <text x="616" y="408" class="small">bit 31</text>
+  <text x="875" y="408" class="small">bit 0</text>
+
+  <!-- PANEL C: Linear Memory Layout -->
+  <rect x="24" y="458" width="912" height="182" class="panel"/>
+  <text x="40" y="482" class="sec-title">C. Linear memory order (strip by strip, 1536 B per 16×128 strip)</text>
+
+  <!-- Strip 0 bracket -->
+  <path d="M 42 524 L 42 516 L 460 516 L 460 524" fill="none" stroke="#334155" stroke-width="1.4"/>
+  <text x="251" y="510" text-anchor="middle" class="label">Strip 0 (rows 0..15) — 1536 B</text>
+
+  <!-- Strip 1 bracket -->
+  <path d="M 468 524 L 468 516 L 886 516 L 886 524" fill="none" stroke="#64748b" stroke-width="1.4"/>
+  <text x="677" y="510" text-anchor="middle" class="label">Strip 1 (rows 16..31) — 1536 B</text>
+
+  <!-- Strip 0 blocks -->
+  <rect x="42" y="530" width="139" height="52" rx="4" class="p0-dark"/>
+  <text x="111" y="552" text-anchor="middle" class="mono-white">Plane 0 [0..7]</text>
+  <text x="111" y="569" text-anchor="middle" class="mono-white">512 B</text>
+
+  <rect x="182" y="530" width="139" height="52" rx="4" class="p0-mid"/>
+  <text x="251" y="552" text-anchor="middle" class="mono-white">Plane 0 [8..15]</text>
+  <text x="251" y="569" text-anchor="middle" class="mono-white">512 B</text>
+
+  <rect x="322" y="530" width="138" height="52" rx="4" class="p1-dark"/>
+  <text x="391" y="552" text-anchor="middle" class="mono-white">Plane 1 [0..15]</text>
+  <text x="391" y="569" text-anchor="middle" class="mono-white">512 B</text>
+
+  <!-- Strip 1 blocks -->
+  <rect x="468" y="530" width="139" height="52" rx="4" class="p0-dark" opacity="0.82"/>
+  <text x="537" y="552" text-anchor="middle" class="mono-white">Plane 0 [16..23]</text>
+  <text x="537" y="569" text-anchor="middle" class="mono-white">512 B</text>
+
+  <rect x="608" y="530" width="139" height="52" rx="4" class="p0-mid" opacity="0.82"/>
+  <text x="677" y="552" text-anchor="middle" class="mono-white">Plane 0 [24..31]</text>
+  <text x="677" y="569" text-anchor="middle" class="mono-white">512 B</text>
+
+  <rect x="748" y="530" width="138" height="52" rx="4" class="p1-dark" opacity="0.82"/>
+  <text x="817" y="552" text-anchor="middle" class="mono-white">Plane 1 [16..31]</text>
+  <text x="817" y="569" text-anchor="middle" class="mono-white">512 B</text>
+
+  <text x="906" y="561" class="title" fill="#64748b">...</text>
+
+  <!-- Byte offsets -->
+  <text x="42" y="600" class="small">0 B</text>
+  <text x="182" y="600" text-anchor="middle" class="small">512 B</text>
+  <text x="322" y="600" text-anchor="middle" class="small">1024 B</text>
+  <text x="464" y="600" text-anchor="middle" class="small">1536 B</text>
+  <text x="608" y="600" text-anchor="middle" class="small">2048 B</text>
+  <text x="748" y="600" text-anchor="middle" class="small">2560 B</text>
+  <text x="886" y="600" text-anchor="end" class="small">3072 B</text>
+
+  <text x="42" y="624" class="small">Total size per strip = 16 × 128 × (4 + 2) bits = 12,288 bits = 1536 B (6 bits/element, 0 wasted bits).</text>
+</svg>
