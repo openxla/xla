@@ -34,6 +34,17 @@ using XlaF16ABIType = float;
 using XlaF16ABIType = uint16_t;
 #endif
 
+// Converts an F32 value to an F16, rounding to nearest even.
+//
+// Unlike the weak __gnu_f2h_ieee and __gnu_h2f_ieee below, these two
+// conversions are strong, XLA-private symbols that no other runtime defines,
+// so their XlaF16ABIType signatures cannot be replaced at link time. XLA:CPU
+// maps the __truncsfhf2 and __extendhfsf2 libcalls to them.
+extern "C" XlaF16ABIType __xla_cpu_runtime_f32_to_f16(float);
+
+// Converts an F16 value to an F32.
+extern "C" float __xla_cpu_runtime_f16_to_f32(XlaF16ABIType);
+
 // Converts an F32 value to a F16.
 extern "C" XlaF16ABIType __gnu_f2h_ieee(float);
 

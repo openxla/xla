@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <cmath>
 
+#include "xla/backends/cpu/codegen/builtin_fp16.h"
 #include "xla/backends/cpu/runtime/msan_emulated_tls.h"
 
 namespace xla::cpu {
@@ -36,6 +37,21 @@ TEST(BuiltinSymbolsTest, FindBuiltinSymbol) {
   EXPECT_EQ(FindBuiltinSymbol("_expf"), nullptr);
   EXPECT_EQ(FindBuiltinSymbol("not_a_builtin"), nullptr);
 }
+
+#if !defined(__APPLE__) &&   \
+    (defined(__powerpc__) || \
+     (defined(__x86_64__) && (defined(__clang__) || !defined(_WIN32))))
+// LLVM lowers F16 conversions to these libcalls on PowerPC, and on x86-64
+// without F16C (MSVC and MinGW GCC builds do not map them). They must resolve
+// to XLA's strong conversions: another runtime in the link can replace the
+// weak __gnu_f2h_ieee and __gnu_h2f_ieee.
+TEST(BuiltinSymbolsTest, F16LibcallsMapToStrongBuiltinFp16) {
+  EXPECT_EQ(FindBuiltinSymbol("__truncsfhf2"),
+            reinterpret_cast<void*>(__xla_cpu_runtime_f32_to_f16));
+  EXPECT_EQ(FindBuiltinSymbol("__extendhfsf2"),
+            reinterpret_cast<void*>(__xla_cpu_runtime_f16_to_f32));
+}
+#endif  // F16 libcalls mapped to the strong conversions
 
 }  // namespace
 }  // namespace xla::cpu

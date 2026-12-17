@@ -55,13 +55,8 @@ class AliasedFloatInt {
 };
 }  // namespace
 
-// __gnu_f2h_ieee and __gnu_h2f_ieee are marked as weak symbols so if XLA is
-// built with compiler-rt (that also defines these symbols) we don't get a
-// duplicate definition linker error.  Making these symbols weak also ensures
-// that the compiler-rt definitions "win", but that isn't essential.
-
 // Algorithm copied from Eigen.
-XlaF16ABIType ABSL_ATTRIBUTE_WEAK __gnu_f2h_ieee(float float_value) {
+XlaF16ABIType __xla_cpu_runtime_f32_to_f16(float float_value) {
   AliasedFloatInt f = AliasedFloatInt::FromFloat(float_value);
 
   const AliasedFloatInt f32infty = AliasedFloatInt::FromUInt(255 << 23);
@@ -115,7 +110,7 @@ XlaF16ABIType ABSL_ATTRIBUTE_WEAK __gnu_f2h_ieee(float float_value) {
 }
 
 // Algorithm copied from Eigen.
-float ABSL_ATTRIBUTE_WEAK __gnu_h2f_ieee(XlaF16ABIType hf) {
+float __xla_cpu_runtime_f16_to_f32(XlaF16ABIType hf) {
   const AliasedFloatInt magic = AliasedFloatInt::FromUInt(113 << 23);
   const unsigned int shifted_exp = 0x7c00 << 13;  // exponent mask after shift
   AliasedFloatInt o;
@@ -139,8 +134,24 @@ float ABSL_ATTRIBUTE_WEAK __gnu_h2f_ieee(XlaF16ABIType hf) {
   return o.as_float();
 }
 
+// __gnu_f2h_ieee, __gnu_h2f_ieee and __truncdfhf2 are marked as weak symbols so
+// if XLA is built with compiler-rt (that also defines these symbols) we don't
+// get a duplicate definition linker error, and the compiler-rt definitions
+// "win". compiler-rt's default build defines __gnu_f2h_ieee and __gnu_h2f_ieee
+// with integer signatures (meant for arm32 gnueabi) on every target (the F32
+// value is a uint32_t), which do not match the signatures here, so XLA code
+// calls the strong __xla_cpu_runtime_* conversions instead.
+
+XlaF16ABIType ABSL_ATTRIBUTE_WEAK __gnu_f2h_ieee(float float_value) {
+  return __xla_cpu_runtime_f32_to_f16(float_value);
+}
+
+float ABSL_ATTRIBUTE_WEAK __gnu_h2f_ieee(XlaF16ABIType hf) {
+  return __xla_cpu_runtime_f16_to_f32(hf);
+}
+
 XlaF16ABIType ABSL_ATTRIBUTE_WEAK __truncdfhf2(double d) {
   // This does a double rounding step, but it's precise enough for our use
   // cases.
-  return __gnu_f2h_ieee(static_cast<float>(d));
+  return __xla_cpu_runtime_f32_to_f16(static_cast<float>(d));
 }

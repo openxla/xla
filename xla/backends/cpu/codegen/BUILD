@@ -82,6 +82,7 @@ xla_cc_test(
     srcs = ["builtin_symbols_test.cc"],
     linkstatic = True,
     deps = [
+        ":builtin_fp16",
         ":builtin_symbols",
         "//xla/backends/cpu/runtime:msan_emulated_tls",
         "@com_google_googletest//:gtest_main",
