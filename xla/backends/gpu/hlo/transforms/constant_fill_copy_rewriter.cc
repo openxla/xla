@@ -63,7 +63,8 @@ bool IsConstantOrIotaFillBody(const HloComputation& computation) {
          hlo_query::IsBroadcastOfScalarConstant(*root);
 }
 
-bool ConsumesCopy(const HloInstruction& succ, const HloInstruction& copy) {
+bool ConsumesCopyDirectlyOrViaBitcasts(const HloInstruction& succ,
+                                       const HloInstruction& copy) {
   return absl::c_any_of(succ.operands(), [&](const HloInstruction* operand) {
     while (operand->opcode() == HloOpcode::kBitcast) {
       operand = operand->operand(0);
@@ -111,17 +112,18 @@ Decision CanReplaceCopyWithFill(const HloInstruction& copy) {
     }
     if (absl::c_all_of(copy.control_successors(),
                        [&](const HloInstruction* succ) {
-                         return ConsumesCopy(*succ, copy);
+                         return ConsumesCopyDirectlyOrViaBitcasts(*succ, copy);
                        })) {
       return Decision::Forbid(
           "All control successors consume the copy directly or through "
           "bitcasts, so a new fill would still have to run before them");
     }
+    // A separate control successor can force the copy to run early, and
+    // CopyFusion cannot fold copies with control dependencies.
+    return Decision::Allow();
   }
-  // Leave copies feeding the same consumer for CopyFusion. A separate
-  // control successor can still force a copy early even in this case, and
-  // CopyFusion cannot fold copies with control dependencies.
-  if (copy.control_successors().empty() && copy.user_count() == 1 &&
+  // Leave copies feeding the same consumer for CopyFusion.
+  if (copy.user_count() == 1 &&
       absl::c_all_of(fill->users(), [&](const HloInstruction* user) {
         return HasNoOtherConsumer(user, copy.users()[0]);
       })) {
