@@ -18,11 +18,15 @@ limitations under the License.
 #include <cstdint>
 
 #include "absl/algorithm/container.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/log/log.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instruction_utils.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_query.h"
 #include "xla/service/decision.h"
@@ -41,10 +45,12 @@ bool HasNoOtherConsumer(const HloInstruction* user,
     user = user->users()[0];
   }
   if (user->opcode() == HloOpcode::kCopy) {
-    // A copy retained only for ordering still reads the fill, but its result
-    // has no data consumer. It should not prevent fusion of a sibling copy.
-    if (user->IsDead() && !user->control_successors().empty()) {
-      return true;
+    // Even an ordering-only copy reads the fill before its control successors.
+    // Fusing a sibling copy into the fill would force its buffer live then too.
+    for (const HloInstruction* successor : user->control_successors()) {
+      if (successor != consumer) {
+        return false;
+      }
     }
     if (user->user_count() == 1) {
       user = user->users()[0];
@@ -122,7 +128,7 @@ Decision CanReplaceCopyWithFill(const HloInstruction& copy) {
     // CopyFusion cannot fold copies with control dependencies.
     return Decision::Allow();
   }
-  // Leave copies feeding the same consumer for CopyFusion.
+  // Leave copies for CopyFusion only if no other use forces the fill early.
   if (copy.user_count() == 1 &&
       absl::c_all_of(fill->users(), [&](const HloInstruction* user) {
         return HasNoOtherConsumer(user, copy.users()[0]);
@@ -144,9 +150,8 @@ absl::StatusOr<bool> ConstantFillCopyRewriter::RunImpl(
     return false;
   }
   bool changed = false;
-  // Each decision sees the replacements made so far: once the copies feeding
-  // other consumers have their own fills, the remaining copies of a fill that
-  // all feed one consumer stay with it.
+  // Each decision sees the replacements and ordering constraints left by
+  // earlier rewrites.
   for (HloInstruction* copy : entry->MakeInstructionPostOrder()) {
     if (copy->opcode() != HloOpcode::kCopy) {
       continue;

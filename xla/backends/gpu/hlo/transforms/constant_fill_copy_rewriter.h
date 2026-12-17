@@ -28,9 +28,10 @@ namespace xla::gpu {
 // fusions with independent fills, looking through the same single-user bitcasts
 // as CopyFusion. If a separate control successor forces a copy to run early,
 // keep the copy for ordering and redirect its data users to a fresh fill.
-// Leave ordinary copies for CopyFusion when all remaining data uses feed
-// the same consumer. Run after CopyInsertion and before CopyFusion so the
-// scheduler can initialize separate writable buffers independently.
+// Leave ordinary copies for CopyFusion when the remaining data uses and
+// copy control edges all lead to the same consumer.
+// Run after CopyInsertion and before CopyFusion so the scheduler can
+// initialize separate writable buffers independently.
 class ConstantFillCopyRewriter : public HloModulePass {
  public:
   absl::string_view name() const override {
