@@ -140,7 +140,7 @@ LogicalResult CanonicalDotScaled(::xla::xtile::DotScaledOp op,
   if (lhs_scale &&
       mlir::failed(CanonicalizeOperand(
           builder, lhs_scale, dims_attr.getLhsContractingDimensions()[0],
-          DotOperandSide::kLhs))) {
+          DotOperandSide::kLhs, op.getLhs()))) {
     return rewriter.notifyMatchFailure(op_loc,
                                        "Failed to canonicalize LHS scale.");
   }
