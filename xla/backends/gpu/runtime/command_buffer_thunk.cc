@@ -502,9 +502,13 @@ CommandBufferThunk::GetOrCreateCommandBuffer(
       DeviceState * device_state,
       state_->device_states.GetOrCreate(executor->device_ordinal()));
 
-  // A replaced command buffer is destroyed after `device_state->mutex` is
-  // released (or later, by an execution that still holds a reference to it).
+  // Destroy any replaced command buffer and any rejected/partial `CliqueState`
+  // objects strictly AFTER releasing `device_state->mutex`, because
+  // `~CliqueState()` acquires `device_state->mutex` and must not self-deadlock
+  // on error from `TieAllBeforeAbort()`.
   std::shared_ptr<ExecutorCommandBuffer> stale_command_buffer;
+  std::vector<std::unique_ptr<CliqueState>> clique_states;
+  std::vector<tsl::TiedRef<CliqueState>> clique_refs;
   absl::MutexLock lock(device_state->mutex);
 
   // The command buffer is replaced rather than updated because commands cache
@@ -530,15 +534,14 @@ CommandBufferThunk::GetOrCreateCommandBuffer(
     auto cmd_buffer =
         std::make_shared<ExecutorCommandBuffer>(std::move(command_buffer));
     if (collective_cliques != nullptr && !collective_cliques->empty()) {
-      std::vector<std::unique_ptr<CliqueState>> clique_states;
       clique_states.reserve(collective_cliques->num_cliques());
       for (size_t i = 0; i < collective_cliques->num_cliques(); ++i) {
         clique_states.push_back(std::make_unique<CliqueState>(
             state_, executor->device_ordinal(), cmd_buffer.get()));
       }
-      ABSL_ASSIGN_OR_RETURN(
-          cmd_buffer->clique_refs,
-          collective_cliques->TieAll(std::move(clique_states)));
+      ABSL_RETURN_IF_ERROR(
+          collective_cliques->TieAllBeforeAbort(&clique_states, &clique_refs));
+      cmd_buffer->clique_refs = std::move(clique_refs);
     }
     device_state->command_buffer = std::move(cmd_buffer);
     device_state->recorded_symmetric_memory_ids.reset();

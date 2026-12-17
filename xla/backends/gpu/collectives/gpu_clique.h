@@ -72,6 +72,15 @@ class GpuClique : public Clique {
   template <typename T>
   absl::StatusOr<tsl::TiedRef<T>> Tie(std::unique_ptr<T> object);
 
+  // Ties ownership of `*object` to this clique for pre-abort teardown: unlike
+  // `Tie`, pre-abort objects (such as captured CUDA graphs holding NCCL
+  // `localPersistentRefs`) are destroyed outside `mu_` in `Abort()` before
+  // `comm->Abort()`. Returns `CANCELLED` without consuming `*object` if the
+  // clique is already cancelled or aborted, so callers holding a mutex that
+  // `~T()` acquires can release that mutex before destroying `*object`.
+  template <typename T>
+  absl::StatusOr<tsl::TiedRef<T>> TieBeforeAbort(std::unique_ptr<T>* object);
+
   std::string DebugString() const final;
 
   // Checks for async errors for all the communicators in the clique.
@@ -134,14 +143,38 @@ class GpuClique : public Clique {
                   std::unique_ptr<GpuDeviceCommunicator>>
       device_communicators_ ABSL_GUARDED_BY(mu_);
 
-  // Storage for tied objects.
-  tsl::TiedAny tied_any_ ABSL_GUARDED_BY(mu_);
+  // Storage for objects tied to the clique lifetime (collective memory
+  // allocations, symmetric/registered memory handles). Kept intact across
+  // `Abort()` and destroyed in `~GpuClique()` after `comm->Abort()` has
+  // released hung kernels and cleared communicator handles.
+  tsl::TiedAny tied_any_;
+
+  // Storage for objects that must be destroyed before `comm->Abort()` (e.g.
+  // captured CUDA graphs holding NCCL `localPersistentRefs`). Declared after
+  // `tied_any_` so normal `~GpuClique()` teardown also destroys graphs first.
+  std::unique_ptr<tsl::TiedAny> pre_abort_tied_ ABSL_GUARDED_BY(mu_) =
+      std::make_unique<tsl::TiedAny>();
+
+  // Serializes HealthCheck() and Abort() across communicators. Abort() cancels
+  // `cancel_` before locking so an in-flight HealthCheck() unblocks first.
+  mutable absl::Mutex health_check_abort_mu_;
+  bool aborted_ ABSL_GUARDED_BY(health_check_abort_mu_) = false;
+  absl::Status abort_status_ ABSL_GUARDED_BY(health_check_abort_mu_);
 };
 
 template <typename T>
 absl::StatusOr<tsl::TiedRef<T>> GpuClique::Tie(std::unique_ptr<T> object) {
-  absl::MutexLock lock(mu_);
   return tied_any_.Tie<T>(std::move(object));
+}
+
+template <typename T>
+absl::StatusOr<tsl::TiedRef<T>> GpuClique::TieBeforeAbort(
+    std::unique_ptr<T>* object) {
+  absl::MutexLock lock(mu_);
+  if (IsCancelled() || pre_abort_tied_ == nullptr) {
+    return absl::CancelledError("GpuClique has been aborted");
+  }
+  return pre_abort_tied_->Tie<T>(std::move(*object));
 }
 
 // A lockable version of GpuClique that guarantees exclusive access to the
@@ -172,6 +205,9 @@ class LockableGpuClique : public Lockable<GpuClique, GpuClique::LockableName> {
 
   // Cancels all communicators in the clique without taking the lock.
   void Cancel();
+
+  // Returns whether the clique has been cancelled, without taking the lock.
+  bool IsCancelled() const;
 
   // Marks the clique as abandoned: it was erased from the process state, and
   // its users must acquire a new clique instead. Must be called while holding

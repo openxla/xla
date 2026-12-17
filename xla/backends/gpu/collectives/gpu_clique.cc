@@ -20,9 +20,11 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "absl/container/btree_map.h"
 #include "absl/log/log.h"
+#include "absl/memory/memory.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
@@ -38,6 +40,7 @@ limitations under the License.
 #include "xla/service/lockable.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/stream_executor.h"
+#include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/logging.h"
 #include "xla/util.h"
 
@@ -93,28 +96,87 @@ std::string GpuClique::DebugString() const {
 }
 
 absl::Status GpuClique::HealthCheck() const {
+  absl::MutexLock lock(health_check_abort_mu_);
+  if (IsCancelled()) {
+    return FailedPrecondition("GpuClique %v was cancelled", key_);
+  }
   absl::Status health_check = absl::OkStatus();
-  ForEachComm([&health_check](RankId rank, Communicator* comm) {
-    if (auto s = comm->HealthCheck(); !s.ok()) {
+  ForEachComm([this, &health_check](RankId rank, Communicator* comm) {
+    if (IsCancelled()) {
+      return;
+    }
+    if (auto s = comm->HealthCheck(); !s.ok() && !IsCancelled()) {
       LOG(ERROR) << "GPU communicator error (rank " << rank << "): " << s;
       if (health_check.ok()) {
         health_check = std::move(s);  // return first error
       }
     }
   });
+  if (IsCancelled()) {
+    return FailedPrecondition("GpuClique %v was cancelled", key_);
+  }
   return health_check;
 }
 
 absl::Status GpuClique::Abort() {
   VLOG(1) << "Aborting GpuClique " << key();
+  // Cancel before taking `health_check_abort_mu_` so an in-flight
+  // HealthCheck() waiting on cancellation can return and release the mutex.
+  Cancel();
+  absl::MutexLock lock(health_check_abort_mu_);
+  if (aborted_) {
+    return abort_status_;
+  }
+  std::unique_ptr<tsl::TiedAny> pre_abort_to_destroy;
+  {
+    absl::MutexLock mu_lock(mu_);
+    pre_abort_to_destroy = std::move(pre_abort_tied_);
+  }
+  // Destroy pre-abort tied objects (e.g. CommandBufferThunk::CliqueState owning
+  // captured CUDA graphs holding NCCL localPersistentRefs) strictly outside
+  // `mu_` to preserve DeviceState::mutex -> GpuClique::mu_ lock order and
+  // prevent ncclCommAbort() -> commDestroySync() from waiting forever on
+  // comm->localPersistentRefs != 0. Regular `tied_any_` stays intact until
+  // `~GpuClique()` so VMM and symmetric-memory teardown never runs on live
+  // communicators before `comm->Abort()`.
+  pre_abort_to_destroy.reset();
   absl::Status result = absl::OkStatus();
-  ForEachComm([this, &result](RankId rank, Communicator* comm) {
-    if (absl::Status s = comm->Abort(); !s.ok()) {
+  auto abort_comm = [this](RankId rank, Communicator* comm) {
+    absl::Status s = comm->Abort();
+    if (!s.ok()) {
       LOG(ERROR) << "Error aborting GPU communicator (rank " << rank
                  << ") for clique " << key() << ": " << s;
-      result = std::move(s);
     }
-  });
+    return s;
+  };
+  if (num_communicators() <= 1) {
+    ForEachComm([&](RankId rank, Communicator* comm) {
+      if (absl::Status s = abort_comm(rank, comm); !s.ok() && result.ok()) {
+        result = std::move(s);
+      }
+    });
+  } else {
+    // Abort all local communicators concurrently so one communicator's abort
+    // cannot stall behind a pending collective on another local GPU.
+    absl::Mutex result_mu;
+    std::vector<std::unique_ptr<tsl::Thread>> threads;
+    threads.reserve(num_communicators());
+    ForEachComm([&abort_comm, &result, &result_mu, &threads](
+                    RankId rank, Communicator* comm) {
+      threads.push_back(absl::WrapUnique(tsl::Env::Default()->StartThread(
+          tsl::ThreadOptions(), "abort_comm",
+          [&abort_comm, &result, &result_mu, rank, comm]() {
+            if (absl::Status s = abort_comm(rank, comm); !s.ok()) {
+              absl::MutexLock result_lock(result_mu);
+              if (result.ok()) {
+                result = std::move(s);
+              }
+            }
+          })));
+    });
+  }  // threads join before `result_mu` and `health_check_abort_mu_` release.
+  aborted_ = true;
+  abort_status_ = result;
   return result;
 }
 
@@ -160,10 +222,14 @@ absl::Status LockableGpuClique::Abort() { return mutable_value().Abort(); }
 
 void LockableGpuClique::Cancel() { mutable_value().Cancel(); }
 
+bool LockableGpuClique::IsCancelled() const { return value().IsCancelled(); }
+
 bool LockableGpuClique::IsParentSupersetOf(
     const GpuCliqueKey& clique_key) const {
   const std::optional<GpuCliqueKey>& parent_key = this->value().parent_key();
-  if (!parent_key.has_value()) return false;
+  if (!parent_key.has_value()) {
+    return false;
+  }
   return clique_key.IsSubsetOf(*parent_key);
 }
 
