@@ -24,6 +24,7 @@ limitations under the License.
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "xla/layout.h"
 #include "xla/literal.h"
@@ -41,24 +42,46 @@ class TiledLinearizer {
         run_plan;
   };
 
+  struct PlanOptions {
+    // Direction of the transfer: true for host-to-device (linearize), false for
+    // device-to-host (delinearize).
+    bool is_h2d = true;
+    // Optional byte strides for the host buffer (H2D only). When unset or
+    // empty, strides are derived from `host_shape`'s dense unpacked layout.
+    std::optional<absl::Span<int64_t const>> host_byte_strides;
+    // Target chunk byte size for multi-chunk DMA planning; 0 skips chunking and
+    // builds an unchunked (`kNone`) plan directly.
+    int64_t target_chunk_bytes = 0;
+    // Required byte alignment for chunk start offsets (and H2D dynamic-shape
+    // metadata prefixes) when chunking is enabled.
+    int64_t offset_alignment = 1;
+    // Required byte alignment for chunk DMA transfer sizes (clamped to at least
+    // `offset_alignment`) when chunking is enabled.
+    int64_t size_alignment = 1;
+    // When true (TPU), splits 64-bit and `C128` elements into 2 or 4 contiguous
+    // 32-bit planes (with EF57 conversion for `F64` and `C128`); when false,
+    // elements up to 128 bits are kept contiguous.
+    bool split_wide_elements_into_32bit_planes = false;
+    // Maximum number of CPU threads for unchunked (`kNone`) plans. Ignored when
+    // chunking is active (where chunk count is derived from
+    // `target_chunk_bytes`).
+    int max_cpu_parallelism = 1;
+    // Byte value written into H2D tile padding (for example `0xff` for NaN
+    // padding); ignored on D2H.
+    uint8_t tile_padding = 0;
+  };
+
   TiledLinearizer() = delete;
   TiledLinearizer(const TiledLinearizer&) = delete;
   TiledLinearizer& operator=(const TiledLinearizer&) = delete;
 
-  // Returns a cached multi-chunk TransposePlan with contiguous
-  // `~target_chunk_bytes` device chunks, or nullptr to fall back to the
-  // unchunked path. Supports static tiled and untiled array layouts with
-  // power-of-two element bit widths from 1 through 128 bits (including
-  // sub-byte packing/unpacking when rows are byte-aligned). When
-  // `split_wide_elements_into_32bit_planes` is true (TPU), 64-bit and `C128`
-  // elements are split into 2 or 4 32-bit planes (with EF57 conversion for
-  // `F64` and `C128`); otherwise elements up to 128 bits are kept contiguous.
-  static std::shared_ptr<TransposePlan> CreateChunkedTransposePlan(
-      bool is_h2d, const Shape& host_shape,
-      std::optional<absl::Span<int64_t const>> host_byte_strides,
-      const Shape& device_shape, int64_t target_chunk_bytes,
-      int64_t offset_alignment = 1, int64_t size_alignment = 1,
-      bool split_wide_elements_into_32bit_planes = false);
+  // Returns a cached TransposePlan for transferring between `host_shape` and
+  // `device_shape` according to `options`. Supports tiled and untiled array
+  // layouts with power-of-two element bit widths from 1 through 128 bits
+  // (including sub-byte packing/unpacking).
+  static absl::StatusOr<std::shared_ptr<TransposePlan>> CreateTransposePlan(
+      const Shape& host_shape, const Shape& device_shape,
+      const PlanOptions& options);
 
   // Linearizes `data` (with shape `host_shape` and `byte_strides`) into the
   // pre-allocated `dest` buffer according to the resolved `device_layout`.
@@ -87,14 +110,10 @@ class TiledLinearizer {
   // and strips stray `(k, 1)` subtiles on 32-bit layouts. Concrete tiles borrow
   // directly from `device_layout`; rewritten tiles and any inferred subtile are
   // backed by caller-owned `storage`.
-  //
-  // When `plan_rank == 1` with no subtile packing, `tilings` is left empty
-  // unless `keep_single_1d_tile` is true (unchunked callers may omit trailing
-  // 1D tile padding).
   static absl::Status ResolveDeviceTilings(
       absl::Span<int64_t const> host_dims, int plan_rank,
       int64_t elem_byte_width, const Layout& device_layout, int bits_per_pack,
-      bool keep_single_1d_tile, absl::InlinedVector<int64_t, 6>& storage,
+      absl::InlinedVector<int64_t, 6>& storage,
       std::vector<TransposePlan::Tiling>& tilings);
 };
 

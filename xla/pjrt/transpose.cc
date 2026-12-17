@@ -229,6 +229,7 @@ absl::StatusOr<std::unique_ptr<TransposePlan>> TransposePlan::Create(
   plan_options.chunk_contiguity =
       static_cast<transpose_internal::ChunkContiguity>(o.chunk_contiguity);
   plan_options.chunk_leading_dim_as_planes = o.chunk_leading_dim_as_planes;
+  plan_options.chunk_alignment_bytes = o.chunk_alignment_bytes;
   plan_options.tile_padding = o.tile_padding;
 
   ABSL_ASSIGN_OR_RETURN(transpose_internal::FlattenedPlan flattened,
@@ -269,10 +270,10 @@ template <typename H>
 H AbslHashValue(H h, const TransposePlanCacheKey& key) {
   return H::combine(std::move(h), key.elem_size_in_bytes, key.num_threads,
                     key.chunk_contiguity, key.chunk_leading_dim_as_planes,
-                    key.tile_padding, key.transformation,
-                    key.src_bits_per_element, key.dest_bits_per_element,
-                    key.dims, key.permutation, key.input_tiling,
-                    key.input_striding, key.output_tiling);
+                    key.chunk_alignment_bytes, key.tile_padding,
+                    key.transformation, key.src_bits_per_element,
+                    key.dest_bits_per_element, key.dims, key.permutation,
+                    key.input_tiling, key.input_striding, key.output_tiling);
 }
 
 namespace {
@@ -303,6 +304,7 @@ TransposePlanCacheKey MakeTransposePlanCacheKey(
   key.num_threads = o.num_threads;
   key.chunk_contiguity = o.chunk_contiguity;
   key.chunk_leading_dim_as_planes = o.chunk_leading_dim_as_planes;
+  key.chunk_alignment_bytes = o.chunk_alignment_bytes;
   key.tile_padding = o.tile_padding;
   return key;
 }

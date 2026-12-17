@@ -42,7 +42,8 @@ constexpr int64_t kSmallTargetChunkBytes = 128;
 Literal MakeDeterministicLiteral(const Shape& shape) {
   Literal literal(shape);
   auto* bytes = static_cast<uint8_t*>(literal.untyped_data());
-  if (primitive_util::IsSubByteNonPredType(shape.element_type())) {
+  if (shape.element_type() == PRED ||
+      primitive_util::IsSubByteNonPredType(shape.element_type())) {
     const uint8_t mask = static_cast<uint8_t>(
         (1u << primitive_util::BitWidth(shape.element_type())) - 1u);
     for (int64_t i = 0; i < literal.size_bytes(); ++i) {
@@ -88,43 +89,68 @@ Literal RunD2HChunks(const TransposePlan& plan,
   return out;
 }
 
-TEST(ChunkedTiledLinearizerTest, UntiledAtOrBelowTargetChunkBytesReturnsNull) {
+TEST(ChunkedTiledLinearizerTest,
+     UntiledAtOrBelowTargetChunkBytesReturnsSingleChunkPlan) {
   Shape host_shape = ShapeUtil::MakeShape(F32, {4, 8});  // 128 B
   Shape col_major_device =
       ShapeUtil::MakeShapeWithDenseLayout(F32, {4, 8}, {0, 1});
+  Literal src_literal = MakeDeterministicLiteral(host_shape);
+  Literal expected = src_literal.Relayout(col_major_device.layout());
 
-  EXPECT_EQ(TiledLinearizer::CreateChunkedTransposePlan(
-                /*is_h2d=*/true, host_shape, /*host_byte_strides=*/std::nullopt,
-                col_major_device, kSmallTargetChunkBytes),
-            nullptr);
+  TiledLinearizer::PlanOptions opts;
+  opts.is_h2d = true;
+  opts.target_chunk_bytes = kSmallTargetChunkBytes;
+  ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<TransposePlan> plan,
+      TiledLinearizer::CreateTransposePlan(host_shape, col_major_device, opts));
+  EXPECT_EQ(plan->Parallelism(), 1);
+  std::vector<uint8_t> out(ShapeUtil::ArraySize(col_major_device), 0xAB);
+  plan->Execute(src_literal.untyped_data(), out.data());
+  EXPECT_EQ(
+      absl::MakeConstSpan(out),
+      absl::MakeConstSpan(static_cast<const uint8_t*>(expected.untyped_data()),
+                          expected.size_bytes()));
 }
 
 TEST(ChunkedTiledLinearizerTest,
-     UntiledPackedSubByteUnalignedMinorDimReturnsNull) {
+     UntiledPackedSubByteUnalignedMinorDimReturnsSingleChunkPlan) {
   Shape host_shape = ShapeUtil::MakeShape(S4, {33, 130});
   Shape device_shape = MakePackedShape(S4, {33, 130}, {0, 1});
+  Literal src = MakeDeterministicLiteral(host_shape);
 
-  EXPECT_EQ(TiledLinearizer::CreateChunkedTransposePlan(
-                /*is_h2d=*/true, host_shape, /*host_byte_strides=*/std::nullopt,
-                device_shape, kSmallTargetChunkBytes),
-            nullptr);
-  EXPECT_EQ(TiledLinearizer::CreateChunkedTransposePlan(
-                /*is_h2d=*/false, host_shape,
-                /*host_byte_strides=*/std::nullopt, device_shape,
-                kSmallTargetChunkBytes),
-            nullptr);
+  TiledLinearizer::PlanOptions h2d_opts;
+  h2d_opts.is_h2d = true;
+  h2d_opts.target_chunk_bytes = kSmallTargetChunkBytes;
+  ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<TransposePlan> h2d_plan,
+      TiledLinearizer::CreateTransposePlan(host_shape, device_shape, h2d_opts));
+  EXPECT_EQ(h2d_plan->Parallelism(), 1);
+  std::vector<uint8_t> dev(ShapeUtil::ArraySize(device_shape), 0xAB);
+  h2d_plan->Execute(src.untyped_data(), dev.data());
+
+  TiledLinearizer::PlanOptions d2h_opts;
+  d2h_opts.is_h2d = false;
+  d2h_opts.target_chunk_bytes = kSmallTargetChunkBytes;
+  ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<TransposePlan> d2h_plan,
+      TiledLinearizer::CreateTransposePlan(host_shape, device_shape, d2h_opts));
+  EXPECT_EQ(d2h_plan->Parallelism(), 1);
+  Literal dst(host_shape);
+  d2h_plan->Execute(dev.data(), dst.untyped_data());
+  EXPECT_TRUE(LiteralTestUtil::Equal(src, dst));
 }
 
-TEST(ChunkedTiledLinearizerTest, UntiledDynamicShapeReturnsNull) {
-  Shape host_shape = ShapeUtil::MakeShape(F32, {16, 16});
+TEST(ChunkedTiledLinearizerTest, UntiledDynamicShapeSupported) {
+  Shape host_shape = ShapeUtil::MakeShape(F32, {64, 64});
   Shape dynamic_device =
-      ShapeUtil::MakeShapeWithDenseLayout(F32, {16, 16}, {0, 1});
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {64, 64}, {0, 1});
   dynamic_device.set_dynamic_dimension(0, true);
 
-  EXPECT_EQ(TiledLinearizer::CreateChunkedTransposePlan(
-                /*is_h2d=*/true, host_shape, /*host_byte_strides=*/std::nullopt,
-                dynamic_device, kSmallTargetChunkBytes),
-            nullptr);
+  TiledLinearizer::PlanOptions opts;
+  opts.is_h2d = true;
+  opts.target_chunk_bytes = kSmallTargetChunkBytes;
+  EXPECT_OK(
+      TiledLinearizer::CreateTransposePlan(host_shape, dynamic_device, opts));
 }
 
 TEST(ChunkedTiledLinearizerTest, UntiledNonNativeElementSizeReturnsNull) {
@@ -133,10 +159,64 @@ TEST(ChunkedTiledLinearizerTest, UntiledNonNativeElementSizeReturnsNull) {
       ShapeUtil::MakeShapeWithDenseLayout(BF16, {32, 16}, {0, 1});
   padded_device.mutable_layout()->set_element_size_in_bits(32);
 
-  EXPECT_EQ(TiledLinearizer::CreateChunkedTransposePlan(
-                /*is_h2d=*/true, host_shape, /*host_byte_strides=*/std::nullopt,
-                padded_device, kSmallTargetChunkBytes),
-            nullptr);
+  TiledLinearizer::PlanOptions opts;
+  opts.is_h2d = true;
+  opts.target_chunk_bytes = kSmallTargetChunkBytes;
+  EXPECT_FALSE(
+      TiledLinearizer::CreateTransposePlan(host_shape, padded_device, opts)
+          .ok());
+}
+
+TEST(ChunkedTiledLinearizerTest, CreateTransposePlanUnchunkedEdgeCases) {
+  // 0D scalar (planar and contiguous).
+  {
+    Shape shape = ShapeUtil::MakeShape(S64, {});
+    Literal src = MakeDeterministicLiteral(shape);
+    for (bool split_planes : {false, true}) {
+      TiledLinearizer::PlanOptions h2d_opts;
+      h2d_opts.is_h2d = true;
+      h2d_opts.split_wide_elements_into_32bit_planes = split_planes;
+      ASSERT_OK_AND_ASSIGN(
+          std::shared_ptr<TransposePlan> h2d_plan,
+          TiledLinearizer::CreateTransposePlan(shape, shape, h2d_opts));
+      std::vector<uint8_t> dev(ShapeUtil::ArraySize(shape), 0xAB);
+      h2d_plan->Execute(src.untyped_data(), dev.data());
+
+      TiledLinearizer::PlanOptions d2h_opts;
+      d2h_opts.is_h2d = false;
+      d2h_opts.split_wide_elements_into_32bit_planes = split_planes;
+      ASSERT_OK_AND_ASSIGN(
+          std::shared_ptr<TransposePlan> d2h_plan,
+          TiledLinearizer::CreateTransposePlan(shape, shape, d2h_opts));
+      Literal dst(shape);
+      d2h_plan->Execute(dev.data(), dst.untyped_data());
+      EXPECT_TRUE(LiteralTestUtil::Equal(src, dst));
+    }
+  }
+
+  // Unaligned-row sub-byte (`S4[33, 130]`) and 1-bit packed `PRED` (`E(1)`).
+  for (const Shape& device_shape : {MakePackedShape(S4, {33, 130}, {0, 1}),
+                                    MakePackedShape(PRED, {32, 64}, {0, 1})}) {
+    Shape host_shape = ShapeUtil::MakeShape(device_shape.element_type(),
+                                            device_shape.dimensions());
+    Literal src = MakeDeterministicLiteral(host_shape);
+    TiledLinearizer::PlanOptions h2d_opts;
+    h2d_opts.is_h2d = true;
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<TransposePlan> h2d_plan,
+                         TiledLinearizer::CreateTransposePlan(
+                             host_shape, device_shape, h2d_opts));
+    std::vector<uint8_t> dev(ShapeUtil::ArraySize(device_shape), 0xAB);
+    h2d_plan->Execute(src.untyped_data(), dev.data());
+
+    TiledLinearizer::PlanOptions d2h_opts;
+    d2h_opts.is_h2d = false;
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<TransposePlan> d2h_plan,
+                         TiledLinearizer::CreateTransposePlan(
+                             host_shape, device_shape, d2h_opts));
+    Literal dst(host_shape);
+    d2h_plan->Execute(dev.data(), dst.untyped_data());
+    EXPECT_TRUE(LiteralTestUtil::Equal(src, dst));
+  }
 }
 
 struct UntiledLayoutCase {
@@ -154,11 +234,12 @@ TEST_P(ChunkedUntiledLayoutTest, H2DAndD2HExecuteChunkMatchesRelayout) {
   Literal src_literal = MakeDeterministicLiteral(host_shape);
   Literal expected_device_literal = src_literal.Relayout(device_shape.layout());
 
-  std::shared_ptr<TransposePlan> h2d_plan =
-      TiledLinearizer::CreateChunkedTransposePlan(
-          /*is_h2d=*/true, host_shape, /*host_byte_strides=*/std::nullopt,
-          device_shape, kSmallTargetChunkBytes);
-  ASSERT_NE(h2d_plan, nullptr);
+  TiledLinearizer::PlanOptions h2d_opts;
+  h2d_opts.is_h2d = true;
+  h2d_opts.target_chunk_bytes = kSmallTargetChunkBytes;
+  ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<TransposePlan> h2d_plan,
+      TiledLinearizer::CreateTransposePlan(host_shape, device_shape, h2d_opts));
   EXPECT_GT(h2d_plan->Parallelism(), 1);
   std::vector<uint8_t> device_bytes =
       RunH2DChunks(*h2d_plan, src_literal.untyped_data(),
@@ -169,11 +250,12 @@ TEST_P(ChunkedUntiledLayoutTest, H2DAndD2HExecuteChunkMatchesRelayout) {
       absl::MakeConstSpan(device_bytes),
       absl::MakeConstSpan(expected_ptr, expected_device_literal.size_bytes()));
 
-  std::shared_ptr<TransposePlan> d2h_plan =
-      TiledLinearizer::CreateChunkedTransposePlan(
-          /*is_h2d=*/false, host_shape, /*host_byte_strides=*/std::nullopt,
-          device_shape, kSmallTargetChunkBytes);
-  ASSERT_NE(d2h_plan, nullptr);
+  TiledLinearizer::PlanOptions d2h_opts;
+  d2h_opts.is_h2d = false;
+  d2h_opts.target_chunk_bytes = kSmallTargetChunkBytes;
+  ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<TransposePlan> d2h_plan,
+      TiledLinearizer::CreateTransposePlan(host_shape, device_shape, d2h_opts));
   EXPECT_GT(d2h_plan->Parallelism(), 1);
   Literal delin_literal = RunD2HChunks(*d2h_plan, device_bytes, host_shape);
   EXPECT_TRUE(LiteralTestUtil::Equal(src_literal, delin_literal));
@@ -232,11 +314,12 @@ TEST_P(ChunkedUntiledPackedSubByteTest, H2DAndD2HExecuteChunkMatchesPackIntN) {
                relaid_literal.size_bytes()),
            absl::MakeSpan(expected_packed));
 
-  std::shared_ptr<TransposePlan> h2d_plan =
-      TiledLinearizer::CreateChunkedTransposePlan(
-          /*is_h2d=*/true, host_shape, /*host_byte_strides=*/std::nullopt,
-          device_shape, kSmallTargetChunkBytes);
-  ASSERT_NE(h2d_plan, nullptr);
+  TiledLinearizer::PlanOptions h2d_opts;
+  h2d_opts.is_h2d = true;
+  h2d_opts.target_chunk_bytes = kSmallTargetChunkBytes;
+  ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<TransposePlan> h2d_plan,
+      TiledLinearizer::CreateTransposePlan(host_shape, device_shape, h2d_opts));
   EXPECT_GT(h2d_plan->Parallelism(), 1);
   std::vector<uint8_t> device_bytes =
       RunH2DChunks(*h2d_plan, src_literal.untyped_data(), packed_bytes);
@@ -245,11 +328,12 @@ TEST_P(ChunkedUntiledPackedSubByteTest, H2DAndD2HExecuteChunkMatchesPackIntN) {
                 reinterpret_cast<const uint8_t*>(expected_packed.data()),
                 expected_packed.size()));
 
-  std::shared_ptr<TransposePlan> d2h_plan =
-      TiledLinearizer::CreateChunkedTransposePlan(
-          /*is_h2d=*/false, host_shape, /*host_byte_strides=*/std::nullopt,
-          device_shape, kSmallTargetChunkBytes);
-  ASSERT_NE(d2h_plan, nullptr);
+  TiledLinearizer::PlanOptions d2h_opts;
+  d2h_opts.is_h2d = false;
+  d2h_opts.target_chunk_bytes = kSmallTargetChunkBytes;
+  ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<TransposePlan> d2h_plan,
+      TiledLinearizer::CreateTransposePlan(host_shape, device_shape, d2h_opts));
   EXPECT_GT(d2h_plan->Parallelism(), 1);
   Literal delin_literal = RunD2HChunks(*d2h_plan, device_bytes, host_shape);
   EXPECT_TRUE(LiteralTestUtil::Equal(src_literal, delin_literal));
@@ -308,11 +392,13 @@ TEST(ChunkedTiledLinearizerTest, Untiled1DStridedH2DGathersExpectedElements) {
   StridedInt32Inputs inputs = MakeStridedInt32Inputs(kElems);
   const std::vector<int64_t> stride2_bytes = {2 * sizeof(int32_t)};
 
-  std::shared_ptr<TransposePlan> plan =
-      TiledLinearizer::CreateChunkedTransposePlan(
-          /*is_h2d=*/true, rank1_shape, stride2_bytes, rank1_shape,
-          kSmallTargetChunkBytes);
-  ASSERT_NE(plan, nullptr);
+  TiledLinearizer::PlanOptions opts;
+  opts.is_h2d = true;
+  opts.host_byte_strides = stride2_bytes;
+  opts.target_chunk_bytes = kSmallTargetChunkBytes;
+  ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<TransposePlan> plan,
+      TiledLinearizer::CreateTransposePlan(rank1_shape, rank1_shape, opts));
   EXPECT_GT(plan->Parallelism(), 1);
   std::vector<uint8_t> out = RunH2DChunks(*plan, inputs.strided.data(),
                                           ShapeUtil::ArraySize(rank1_shape));
@@ -337,11 +423,13 @@ TEST(ChunkedTiledLinearizerTest, Untiled2DRowPaddedH2DMatchesUnpaddedRowMajor) {
   const std::vector<int64_t> padded_strides = {
       static_cast<int64_t>(kPaddedCols * sizeof(float)), sizeof(float)};
 
-  std::shared_ptr<TransposePlan> plan =
-      TiledLinearizer::CreateChunkedTransposePlan(/*is_h2d=*/true, shape,
-                                                  padded_strides, shape,
-                                                  kSmallTargetChunkBytes);
-  ASSERT_NE(plan, nullptr);
+  TiledLinearizer::PlanOptions opts;
+  opts.is_h2d = true;
+  opts.host_byte_strides = padded_strides;
+  opts.target_chunk_bytes = kSmallTargetChunkBytes;
+  ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<TransposePlan> plan,
+      TiledLinearizer::CreateTransposePlan(shape, shape, opts));
   EXPECT_GT(plan->Parallelism(), 1);
   std::vector<uint8_t> out =
       RunH2DChunks(*plan, padded_src.data(), ShapeUtil::ArraySize(shape));

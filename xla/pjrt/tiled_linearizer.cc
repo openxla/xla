@@ -16,7 +16,6 @@ limitations under the License.
 #include "xla/pjrt/tiled_linearizer.h"
 
 #include <algorithm>
-#include <bit>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
@@ -33,7 +32,6 @@ limitations under the License.
 #include "Eigen/Core"
 #include "absl/algorithm/container.h"
 #include "absl/base/attributes.h"
-#include "absl/base/no_destructor.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -297,8 +295,6 @@ void RepackToHostLayout(absl::Span<const uint32_t> input,
   }
 }
 
-absl::NoDestructor<ThreadSafeTransposePlanCache> linearizer_cache(1024);
-
 // Returns true if `tilings` (after appending any implicit `(packing_factor, 1)`
 // subtile) uses an element bit width and sub-byte word packing that
 // `TransposePlan` supports directly; tile dimensions and divisibility are
@@ -343,7 +339,7 @@ bool HasUnpackedPackingSubtile(
 
 /* static */ absl::Status TiledLinearizer::ResolveDeviceTilings(
     absl::Span<int64_t const> host_dims, int plan_rank, int64_t elem_byte_width,
-    const Layout& device_layout, int bits_per_pack, bool keep_single_1d_tile,
+    const Layout& device_layout, int bits_per_pack,
     absl::InlinedVector<int64_t, 6>& storage,
     std::vector<TransposePlan::Tiling>& tilings) {
   absl::Span<const Tile> tiles = device_layout.tiles();
@@ -352,15 +348,12 @@ bool HasUnpackedPackingSubtile(
       tiles.size() == 1 && tiles[0].dimensions().size() == 1;
   const bool has_subtile_packing =
       packing_factor > 1 && !tiles.empty() && !is_single_1d_tile;
-  // Unpacked 1D layouts are treated as flat in both unchunked and chunked
-  // paths (preserving legacy handling of over-ranked/multi-level 1D tiles
-  // such as `f32[N]{0:T(8,128)}`), keeping a single 1D tile like `T(1024)`
-  // only when `keep_single_1d_tile` is set so chunked transfers pad to the
-  // tile boundary.
+  // Unpacked 0D/1D layouts are treated as flat (callers zero any trailing 1D
+  // tile padding up to their target buffer size, which may omit trailing 1D
+  // padding via `GetDmaByteCount` or `omit_r1_padding`).
   // TODO(phawkins): Honor or reject multi-level and 2D+ tiles on unpacked 1D
   // layouts instead of silently flattening them.
-  if (plan_rank == 1 && !has_subtile_packing &&
-      !(keep_single_1d_tile && is_single_1d_tile)) {
+  if (plan_rank <= 1 && !has_subtile_packing) {
     return absl::OkStatus();
   }
 
@@ -376,7 +369,7 @@ bool HasUnpackedPackingSubtile(
 
   const bool infer_subtile =
       has_subtile_packing &&
-      (tilings.size() == 1 || (plan_rank == 1 && !tilings.empty() &&
+      (tilings.size() == 1 || (plan_rank <= 1 && !tilings.empty() &&
                                tilings.back().tiling.size() == 1));
   const bool replace_mismatched_subtile =
       has_subtile_packing && !infer_subtile &&
@@ -511,120 +504,35 @@ bool HasUnpackedPackingSubtile(
     }
   }
 
-  int ndim = host_shape.dimensions().size();
-
-  absl::InlinedVector<int64_t, 4> input_strides(ndim);
-  absl::c_copy(byte_strides, input_strides.begin());
-
-  absl::InlinedVector<int64_t, 4> permutation;
-  permutation.reserve(ndim + 2);
-
-  absl::Span<int64_t const> dims;
-  absl::InlinedVector<int64_t, 4> tmp_dims;
-  int64_t transpose_byte_width = byte_width;
-  TransposePlan::Transformation transformation =
-      TransposePlan::Transformation::kNone;
-  if (byte_width <= 4) {
-    dims = host_shape.dimensions();
-    // For scalars, add a size-1 dimension because the tiling will have 1
-    // dimension.
-    if (ndim == 0) {
-      tmp_dims = {1};
-      input_strides = {byte_width};
-      permutation = {0};
-      ++ndim;
-      dims = tmp_dims;
-    }
-  } else if (byte_width == 8) {
-    // For 8-byte types, change the element size to 4 bytes, add a trailing
-    // input dimension [..., 2], and transpose it to an output major dimension.
-    static_assert(std::endian::native == std::endian::little);
-    TF_RET_CHECK(device_layout.split_configs().empty());
-    // Add a size-1 dimension for scalars, since it becomes a tiled dimension.
-    if (ndim == 0) {
-      tmp_dims = {1, 2};
-      input_strides = {8, 4};
-      permutation = {1, 0};
-      ++ndim;
-    } else {
-      tmp_dims.resize(ndim + 1);
-      absl::c_copy(host_shape.dimensions(), tmp_dims.begin());
-      tmp_dims.back() = 2;
-      permutation.push_back(ndim);
-      input_strides.push_back(4);
-    }
-    transpose_byte_width = 4;
-    dims = tmp_dims;
-    if (host_shape.element_type() == F64) {
-      transformation = TransposePlan::Transformation::kF64ToEf57;
-    }
-  } else {
-    // For C128 (16-byte complex of two F64s), split into four 4-byte components
-    // [..., 2 (real/imag), 2 (hi/lo)] and transpose them to major output
-    // dimensions [2, 2, ...].
-    static_assert(std::endian::native == std::endian::little);
-    TF_RET_CHECK(device_layout.split_configs().empty());
-    TF_RET_CHECK(byte_width == 16 && host_shape.element_type() == C128)
-        << byte_width;
-    if (ndim == 0) {
-      tmp_dims = {1, 2, 2};
-      input_strides = {16, 8, 4};
-      permutation = {1, 2, 0};
-      ++ndim;
-    } else {
-      tmp_dims.assign(host_shape.dimensions().begin(),
-                      host_shape.dimensions().end());
-      tmp_dims.insert(tmp_dims.end(), {2, 2});
-      permutation.insert(permutation.end(), {ndim, ndim + 1});
-      input_strides.insert(input_strides.end(), {8, 4});
-    }
-    transpose_byte_width = 4;
-    dims = tmp_dims;
-    transformation = TransposePlan::Transformation::kF64ToEf57;
-  }
-
-  absl::Span<int64_t const> minor_to_major = device_layout.minor_to_major();
-  for (auto it = minor_to_major.rbegin(); it != minor_to_major.rend(); ++it) {
-    permutation.push_back(*it);
-  }
-
-  absl::InlinedVector<int64_t, 6> tiling_storage;
-  std::vector<TransposePlan::Tiling> output_tiling;
-  ABSL_RETURN_IF_ERROR(ResolveDeviceTilings(
-      host_shape.dimensions(), static_cast<int>(dims.size()),
-      transpose_byte_width, device_layout, bits_per_pack,
-      /*keep_single_1d_tile=*/false, tiling_storage, output_tiling));
-
-  TransposePlan::Options options;
-  options.elem_size_in_bytes = transpose_byte_width;
-  options.dims = dims;
-  options.permutation = permutation;
-  options.input_striding = TransposePlan::Striding{input_strides};
-  options.output_tiling = std::move(output_tiling);
-  if (bits_per_pack > 0 && bits_per_pack < 8) {
-    options.dest_bits_per_element = bits_per_pack;
-  }
-  options.transformation = transformation;
-  options.num_threads = parallelism_options.max_parallelism;
-  options.tile_padding = pad_byte;
-  ABSL_ASSIGN_OR_RETURN(std::shared_ptr<TransposePlan> plan,
-                        linearizer_cache->GetOrCreate(options));
-
   if (prefix_size > 0) {
     std::memset(dest.data(), pad_byte, prefix_size);
   }
 
   absl::Span<uint8_t> dst = dest.subspan(prefix_size);
 
+  Shape static_host =
+      ShapeUtil::MakeShape(host_shape.element_type(), host_shape.dimensions());
+  Shape device_shape = static_host;
+  *device_shape.mutable_layout() = device_layout;
+  PlanOptions plan_options;
+  plan_options.is_h2d = true;
+  plan_options.host_byte_strides = byte_strides;
+  plan_options.split_wide_elements_into_32bit_planes = true;
+  plan_options.max_cpu_parallelism = parallelism_options.max_parallelism;
+  plan_options.tile_padding = pad_byte;
+  ABSL_ASSIGN_OR_RETURN(
+      std::shared_ptr<TransposePlan> plan,
+      CreateTransposePlan(static_host, device_shape, plan_options));
+
   // `TransposePlan` writes and pads the tiled output `[0, tiled_bytes)`. Fill
   // any trailing padding in `dst` beyond that, such as
   // `tail_padding_alignment_in_elements` or 1D padding.
   const size_t tiled_elems = static_cast<size_t>(plan->OutputNumElems());
   const size_t tiled_bytes =
-      options.dest_bits_per_element.has_value()
-          ? CeilOfRatio<size_t>(tiled_elems * *options.dest_bits_per_element,
-                                CHAR_BIT)
-          : tiled_elems * transpose_byte_width;
+      bits_per_pack < 8
+          ? CeilOfRatio<size_t>(
+                tiled_elems * static_cast<size_t>(bits_per_pack), CHAR_BIT)
+          : tiled_elems * plan->ElemSizeInBytes();
   if (byte_width > 4) {
     const size_t num_planes =
         static_cast<size_t>(byte_width) / sizeof(uint32_t);
@@ -633,7 +541,12 @@ bool HasUnpackedPackingSubtile(
             device_layout.tail_padding_alignment_in_elements()) *
         sizeof(uint32_t);
     TF_RET_CHECK((tiled_bytes / num_planes) % align_bytes == 0);
-    if (!tiling_storage.empty()) {
+    const bool has_match_dim =
+        absl::c_any_of(device_layout.tiles(), [](const Tile& tile) {
+          return absl::c_linear_search(tile.dimensions(),
+                                       Tile::kMatchDimension);
+        });
+    if (has_match_dim) {
       // `kMatchDimension` layouts must not carry extra per-plane granule slack.
       TF_RET_CHECK(dst.size() == tiled_bytes);
     }
@@ -785,92 +698,47 @@ absl::Status
         packing_factor);
   }
 
-  static_assert(std::endian::native == std::endian::little);
-  const int ndim = static_cast<int>(literal_shape.dimensions().size());
-  const int lead_dims = byte_width <= 4 ? 0 : (byte_width == 8 ? 1 : 2);
-  int64_t transpose_byte_width = byte_width;
-  TransposePlan::Transformation transformation =
-      TransposePlan::Transformation::kNone;
-  if (lead_dims > 0) {
-    // Inverse of the H2D 64-bit / 128-bit split: transpose device `[2, ...]`
-    // (or `[2, 2, ...]` for C128) of 4-byte components into host `[..., 2]`
-    // (or `[..., 2, 2]`), converting ef57 float pairs back to F64.
-    TF_RET_CHECK(device_layout.split_configs().empty());
-    TF_RET_CHECK(byte_width == 8 ||
-                 (byte_width == 16 && literal_shape.element_type() == C128))
-        << byte_width;
-    transpose_byte_width = 4;
-    if (literal_shape.element_type() == F64 ||
-        literal_shape.element_type() == C128) {
-      transformation = TransposePlan::Transformation::kEf57ToF64;
-    }
-  }
-
-  absl::InlinedVector<int64_t, 4> input_dims;
-  absl::InlinedVector<int64_t, 4> permutation;
-  if (ndim == 0) {
-    input_dims.assign(lead_dims, 2);
-    input_dims.push_back(1);
-    permutation.push_back(lead_dims);
-    for (int k = 0; k < lead_dims; ++k) {
-      permutation.push_back(k);
-    }
-  } else {
-    input_dims.resize(lead_dims + ndim);
-    permutation.resize(ndim + lead_dims);
-    for (int k = 0; k < lead_dims; ++k) {
-      input_dims[k] = 2;
-      permutation[ndim + k] = k;
-    }
-    absl::InlinedVector<int64_t, 4> logical_to_phys(ndim);
-    int phys_dim = lead_dims + ndim;
-    for (int logical_dim : device_layout.minor_to_major()) {
-      --phys_dim;
-      logical_to_phys[logical_dim] = phys_dim;
-      input_dims[phys_dim] = literal_shape.dimensions(logical_dim);
-    }
-    // minor_to_major maps from physical dim to logical dim.
-    // permutation maps from output physical dims to input physical dims.
-    int out_dim = ndim;
-    for (int dim : literal_shape.layout().minor_to_major()) {
-      permutation[--out_dim] = logical_to_phys[dim];
-    }
-  }
-
-  absl::InlinedVector<int64_t, 6> tiling_storage;
-  std::vector<TransposePlan::Tiling> input_tiling;
-  ABSL_RETURN_IF_ERROR(ResolveDeviceTilings(
-      literal_shape.dimensions(), static_cast<int>(input_dims.size()),
-      transpose_byte_width, device_layout, bits_per_pack,
-      /*keep_single_1d_tile=*/false, tiling_storage, input_tiling));
-
-  TransposePlan::Options options;
-  options.elem_size_in_bytes = transpose_byte_width;
-  options.dims = input_dims;
-  options.permutation = permutation;
-  options.input_tiling = std::move(input_tiling);
-  if (bits_per_pack > 0 && bits_per_pack < 8) {
-    options.src_bits_per_element = bits_per_pack;
-  }
-  options.transformation = transformation;
-  options.num_threads = parallelism_options.max_parallelism;
-  ABSL_ASSIGN_OR_RETURN(std::shared_ptr<TransposePlan> plan,
-                        linearizer_cache->GetOrCreate(options));
-  if (lead_dims > 0) {
-    const size_t num_planes = size_t{1} << lead_dims;
-    const size_t tiled_bytes =
-        static_cast<size_t>(plan->InputNumElems()) * transpose_byte_width;
+  Shape host_shape =
+      literal_shape.has_layout()
+          ? ShapeUtil::MakeShapeWithDenseLayout(
+                literal_shape.element_type(), literal_shape.dimensions(),
+                literal_shape.layout().minor_to_major())
+          : ShapeUtil::MakeShapeWithDescendingLayout(
+                literal_shape.element_type(), literal_shape.dimensions());
+  Shape device_shape = host_shape;
+  *device_shape.mutable_layout() = device_layout;
+  PlanOptions plan_options;
+  plan_options.is_h2d = false;
+  plan_options.split_wide_elements_into_32bit_planes = true;
+  plan_options.max_cpu_parallelism = parallelism_options.max_parallelism;
+  ABSL_ASSIGN_OR_RETURN(
+      std::shared_ptr<TransposePlan> plan,
+      CreateTransposePlan(host_shape, device_shape, plan_options));
+  const size_t tiled_elems = static_cast<size_t>(plan->InputNumElems());
+  const size_t tiled_bytes =
+      bits_per_pack < CHAR_BIT
+          ? CeilOfRatio<size_t>(
+                tiled_elems * static_cast<size_t>(bits_per_pack), CHAR_BIT)
+          : tiled_elems * plan->ElemSizeInBytes();
+  if (byte_width > 4) {
+    const size_t num_planes =
+        static_cast<size_t>(byte_width) / sizeof(uint32_t);
     const size_t align_bytes =
         static_cast<size_t>(
             device_layout.tail_padding_alignment_in_elements()) *
         sizeof(uint32_t);
     TF_RET_CHECK((tiled_bytes / num_planes) % align_bytes == 0);
-    TF_RET_CHECK(tiling_storage.empty() ? data.size() >= tiled_bytes
-                                        : data.size() == tiled_bytes);
+    const bool has_match_dim =
+        absl::c_any_of(device_layout.tiles(), [](const Tile& tile) {
+          return absl::c_linear_search(tile.dimensions(),
+                                       Tile::kMatchDimension);
+        });
+    TF_RET_CHECK(has_match_dim ? data.size() == tiled_bytes
+                               : data.size() >= tiled_bytes);
+  } else {
+    TF_RET_CHECK(data.size() >= tiled_bytes);
   }
 
-  // TODO(phawkins): Check `data.size() >= tiled_bytes` for `lead_dims == 0`
-  // too (pre-existing gap).
   if (plan->Parallelism() <= 1) {
     plan->Execute(data.data(), literal->untyped_data());
   } else {
