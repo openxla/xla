@@ -139,6 +139,7 @@ jobs:
             --//jax:build_jaxlib=wheel \
             --//jax:build_jax=true \
             --local_test_jobs=1 \
+            --test_env=HSA_CO_DMACOPY_SIZE=-1 \
             --repository_cache=/bazel-repo-cache/repo \
             --action_env=JAX_ENABLE_X64=0 \
             --repo_env=HERMETIC_PYTHON_VERSION=3.14 \
@@ -192,7 +193,6 @@ jobs:
         --repo_env=ROCM_PATH=""
         --repo_env=TF_ROCM_AMDGPU_TARGETS="${ROCM_AMD_GPU_TARGETS}"
         --repo_env=TF_ROCM_RBE_SINGLE_GPU_POOL="${ROCM_SINGLE_GPU_RBE_POOL}"
-        --test_env=HSA_CO_DMACOPY_SIZE=-1
     defaults:
       run:
         shell: bash
