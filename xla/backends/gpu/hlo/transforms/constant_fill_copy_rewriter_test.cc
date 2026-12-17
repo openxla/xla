@@ -254,6 +254,49 @@ TEST_F(ConstantFillCopyRewriterTest,
   EXPECT_TRUE(late->operand(1)->operand(0)->IsMultiOutputFusion());
 }
 
+TEST_F(ConstantFillCopyRewriterTest, KeepsSiblingCopyForCopyFusion) {
+  // The tuple order determines which copy the rewriter visits first.
+  const std::string hlo = absl::StrReplaceAll(kHlo, {{kRootCopy, R"(
+  plain = f32[512,512]{1,0} copy(fill)
+  ordered = f32[512,512]{1,0} copy(fill)
+  scalar = f32[] negate(predecessor), control-predecessors={ordered}
+  ROOT out = (f32[512,512]{1,0}, f32[512,512]{1,0}, f32[], f32[512,512]{1,0})
+      tuple(plain, ordered, scalar, fill))"}});
+  for (int plain_index : {0, 1}) {
+    SCOPED_TRACE(plain_index);
+    const std::string input =
+        plain_index == 0
+            ? hlo
+            : absl::StrReplaceAll(hlo, {{"plain, ordered", "ordered, plain"}});
+    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(input));
+    HloComputation* entry = module->entry_computation();
+    const HloInstruction* out = entry->root_instruction();
+    ConstantFillCopyRewriter pass;
+    ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&pass, module.get()));
+    ASSERT_TRUE(changed);
+    EXPECT_EQ(out->operand(plain_index)->opcode(), HloOpcode::kCopy);
+    ExpectRematerializedFill(out->operand(1 - plain_index), out->operand(3));
+    const HloInstruction* ordered = entry->GetInstructionWithName("ordered");
+    ASSERT_NE(ordered, nullptr);
+    EXPECT_EQ(ordered->user_count(), 0);
+    EXPECT_THAT(out->operand(2)->control_predecessors(),
+                ::testing::ElementsAre(ordered));
+
+    ASSERT_OK_AND_ASSIGN(changed, RunHloPass(&pass, module.get()));
+    EXPECT_FALSE(changed);
+    const auto device = TestGpuDeviceInfo::RTXA6000DeviceInfo();
+    CopyFusion copy_fusion(device);
+    ASSERT_OK_AND_ASSIGN(changed, RunHloPass(&copy_fusion, module.get()));
+    ASSERT_TRUE(changed);
+    const HloInstruction* plain = out->operand(plain_index);
+    ASSERT_EQ(plain->opcode(), HloOpcode::kGetTupleElement);
+    ASSERT_EQ(out->operand(3)->opcode(), HloOpcode::kGetTupleElement);
+    EXPECT_EQ(plain->operand(0), out->operand(3)->operand(0));
+    EXPECT_NE(plain->tuple_index(), out->operand(3)->tuple_index());
+    EXPECT_TRUE(plain->operand(0)->IsMultiOutputFusion());
+  }
+}
+
 TEST_F(ConstantFillCopyRewriterTest, LooksThroughBitcastLikeCopyFusion) {
   std::string hlo = absl::StrReplaceAll(kHlo, {{kRootCopy, R"(
   bitcast = f32[262144]{0} bitcast(fill)
@@ -558,6 +601,13 @@ INSTANTIATE_TEST_SUITE_P(
   copy0 = f32[512,512]{1,0} copy(fill)
   copy1 = f32[512,512]{1,0} copy(fill)
   ROOT result = (f32[512,512]{1,0}, f32[512,512]{1,0}) tuple(copy0, copy1))"}}},
+        RejectedCopy{"OrderingOnlyCopyOfBitcast", {{kRootCopy, R"(
+  view = f32[262144]{0} bitcast(fill)
+  ordered = f32[262144]{0} copy(view)
+  scalar = f32[] negate(predecessor), control-predecessors={ordered}
+  plain = f32[512,512]{1,0} copy(fill)
+  ROOT result = (f32[512,512]{1,0}, f32[512,512]{1,0}, f32[])
+      tuple(plain, fill, scalar))"}}},
         RejectedCopy{"SharedBitcast", {{kRootCopy, R"(
   bitcast = f32[512,512]{1,0} bitcast(fill)
   copy = f32[512,512]{1,0} copy(bitcast)

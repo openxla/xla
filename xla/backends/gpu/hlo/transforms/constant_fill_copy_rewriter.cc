@@ -34,16 +34,23 @@ namespace {
 // Splitting small fills can cost more in launches than it saves in memory.
 constexpr int64_t kMinFillBytes = 1024 * 1024;
 
-// Returns the instruction that ultimately consumes `user`'s value, looking
-// through the same single-user bitcast and copy that the rewrite looks through.
-const HloInstruction* Consumer(const HloInstruction* user) {
+// Look through the same single-user bitcast and copy as the rewrite.
+bool HasNoOtherConsumer(const HloInstruction* user,
+                        const HloInstruction* consumer) {
   if (user->opcode() == HloOpcode::kBitcast && user->user_count() == 1) {
     user = user->users()[0];
   }
-  if (user->opcode() == HloOpcode::kCopy && user->user_count() == 1) {
-    user = user->users()[0];
+  if (user->opcode() == HloOpcode::kCopy) {
+    // A copy retained only for ordering still reads the fill, but its result
+    // has no data consumer. It should not prevent fusion of a sibling copy.
+    if (user->IsDead() && !user->control_successors().empty()) {
+      return true;
+    }
+    if (user->user_count() == 1) {
+      user = user->users()[0];
+    }
   }
-  return user;
+  return user == consumer;
 }
 
 bool IsConstantOrIotaFillBody(const HloComputation& computation) {
@@ -116,9 +123,10 @@ Decision CanReplaceCopyWithFill(const HloInstruction& copy) {
   // CopyFusion cannot fold copies with control dependencies.
   if (copy.control_successors().empty() && copy.user_count() == 1 &&
       absl::c_all_of(fill->users(), [&](const HloInstruction* user) {
-        return Consumer(user) == copy.users()[0];
+        return HasNoOtherConsumer(user, copy.users()[0]);
       })) {
-    return Decision::Forbid("All uses of the fill feed the same consumer");
+    return Decision::Forbid(
+        "Leave copies with a shared data consumer for CopyFusion");
   }
   return Decision::Allow();
 }
