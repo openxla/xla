@@ -262,13 +262,11 @@ CodegenDecision IsInstructionSupportedForFusion(const HloInstruction& instr) {
 
     case HloOpcode::kShiftRightLogical:
     case HloOpcode::kShiftRightArithmetic: {
-      // Logical/bitwise operations are not defined on floating point and
-      // complex types.
+      // Shift operations are only defined on integer types.
       PrimitiveType element_type = instr.shape().element_type();
       if (!primitive_util::IsIntegralType(element_type)) {
-        return CodegenDecision::Forbid(
-            absl::StrCat("Unsupported type for logical/arithmetic operation: ",
-                         instr.name()));
+        return CodegenDecision::Forbid(absl::StrCat(
+            "Unsupported type for shift operation: ", instr.name()));
       }
       break;
     }

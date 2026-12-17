@@ -118,5 +118,78 @@ TEST_F(IsSupportedFusionComputationTest, ForbidsTupleShapedNonTupleRoot) {
   EXPECT_THAT(decision.Explain(), HasSubstr("non-array shape"));
 }
 
+TEST_F(IsSupportedFusionComputationTest, ForbidsFloatShiftRightArithmetic) {
+  constexpr absl::string_view kHloText = R"(
+    HloModule m
+
+    fused_computation {
+      p0 = f32[8] parameter(0)
+      p1 = f32[8] parameter(1)
+      ROOT shift = f32[8] shift-right-arithmetic(p0, p1)
+    }
+
+    ENTRY entry {
+      p0 = f32[8] parameter(0)
+      p1 = f32[8] parameter(1)
+      ROOT fusion = f32[8] fusion(p0, p1), kind=kLoop,
+          calls=fused_computation
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  CodegenDecision decision = IsSupportedFusionComputation(
+      *module->GetComputationWithName("fused_computation"));
+  EXPECT_FALSE(decision.IsAllowed());
+  EXPECT_THAT(decision.Explain(),
+              HasSubstr("Unsupported type for shift operation"));
+}
+
+TEST_F(IsSupportedFusionComputationTest, ForbidsFloatShiftRightLogical) {
+  constexpr absl::string_view kHloText = R"(
+    HloModule m
+
+    fused_computation {
+      p0 = f32[8] parameter(0)
+      p1 = f32[8] parameter(1)
+      ROOT shift = f32[8] shift-right-logical(p0, p1)
+    }
+
+    ENTRY entry {
+      p0 = f32[8] parameter(0)
+      p1 = f32[8] parameter(1)
+      ROOT fusion = f32[8] fusion(p0, p1), kind=kLoop,
+          calls=fused_computation
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  CodegenDecision decision = IsSupportedFusionComputation(
+      *module->GetComputationWithName("fused_computation"));
+  EXPECT_FALSE(decision.IsAllowed());
+  EXPECT_THAT(decision.Explain(),
+              HasSubstr("Unsupported type for shift operation"));
+}
+
+TEST_F(IsSupportedFusionComputationTest, AllowsIntegerShiftRight) {
+  constexpr absl::string_view kHloText = R"(
+    HloModule m
+
+    fused_computation {
+      p0 = s32[8] parameter(0)
+      p1 = s32[8] parameter(1)
+      ROOT shift = s32[8] shift-right-arithmetic(p0, p1)
+    }
+
+    ENTRY entry {
+      p0 = s32[8] parameter(0)
+      p1 = s32[8] parameter(1)
+      ROOT fusion = s32[8] fusion(p0, p1), kind=kLoop,
+          calls=fused_computation
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  EXPECT_TRUE(IsSupportedFusionComputation(
+                  *module->GetComputationWithName("fused_computation"))
+                  .IsAllowed());
+}
+
 }  // namespace
 }  // namespace xla::gpu::tensor_ir
