@@ -168,7 +168,8 @@ absl::StatusOr<std::unique_ptr<ConfigAssigner>> ConfigAssigner::Create(
 absl::Status ConfigAssigner::AssignConfigs(
     HloModule* module, const InstructionFilterFn& should_assign_config) {
   std::vector<EquivalentInstructions> instruction_groups =
-      ExtractEquivalentInstructions(*module, should_assign_config);
+      ExtractEquivalentInstructions(*module, should_assign_config,
+                                    options_.should_descend_into_fusion);
   if (instruction_groups.empty()) {
     VLOG(1) << "No instructions to autotune.";
     return absl::OkStatus();
@@ -212,7 +213,8 @@ absl::Status ConfigAssigner::AssignConfigs(
 
   // 1. Get all the instructions that needs a config assignment.
   std::vector<EquivalentInstructions> all_instruction_groups =
-      ExtractEquivalentInstructions(*module, should_assign_config);
+      ExtractEquivalentInstructions(*module, should_assign_config,
+                                    options_.should_descend_into_fusion);
   if (all_instruction_groups.empty()) {
     VLOG(1) << "No instructions to autotune.";
     return absl::OkStatus();

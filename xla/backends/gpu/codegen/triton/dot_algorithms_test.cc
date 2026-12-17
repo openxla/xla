@@ -515,7 +515,6 @@ TEST_F(BlasAlgorithmTest, Algorithm_BF16_BF16_F32_X6) {
               ::testing::HasSubstr("loop_convert_fusion"),
               ::testing::HasSubstr("loop_convert_fusion"),
               ::testing::HasSubstr("loop_select_fusion"),
-              ::testing::HasSubstr("wrapped_add"),
               ::testing::HasSubstr("nvjet"), ::testing::HasSubstr("nvjet"),
               ::testing::HasSubstr("nvjet"), ::testing::HasSubstr("nvjet"),
               ::testing::HasSubstr("nvjet"), ::testing::HasSubstr("nvjet")));
@@ -525,7 +524,6 @@ TEST_F(BlasAlgorithmTest, Algorithm_BF16_BF16_F32_X6) {
                                     ::testing::HasSubstr("loop_convert_fusion"),
                                     ::testing::HasSubstr("loop_convert_fusion"),
                                     ::testing::HasSubstr("loop_select_fusion"),
-                                    ::testing::HasSubstr("wrapped_add"),
                                     ::testing::HasSubstr("gemm_bf16_"),
                                     ::testing::HasSubstr("gemm_bf16_"),
                                     ::testing::HasSubstr("gemm_bf16_"),

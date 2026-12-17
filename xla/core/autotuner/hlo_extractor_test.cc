@@ -100,5 +100,57 @@ TEST_F(HloExtractorTest, GroupsMultipleDistinctInstructionsSeparately) {
   ASSERT_THAT(groups, SizeIs(2));
 }
 
+TEST_F(HloExtractorTest, ExtractsCustomCallInsideDynamicSliceFusion) {
+  constexpr absl::string_view kDsfHlo = R"(
+    HloModule dsf_module
+
+    %dsf_body {
+      %p0 = f32[4,4] parameter(0)
+      %p1 = f32[4,4] parameter(1)
+      ROOT %cc = f32[4,4] custom-call(%p0, %p1),
+        custom_call_target="__cublas$lt$matmul"
+    }
+
+    %other_loop_body {
+      %p0 = f32[4,4] parameter(0)
+      %p1 = f32[4,4] parameter(1)
+      ROOT %cc = f32[4,4] custom-call(%p0, %p1),
+        custom_call_target="__cublas$lt$matmul"
+    }
+
+    ENTRY main {
+      %a = f32[4,4] parameter(0)
+      %b = f32[4,4] parameter(1)
+      %unfused = f32[4,4] custom-call(%a, %b),
+        custom_call_target="__cublas$lt$matmul"
+      %dsf = f32[4,4] fusion(%a, %b), kind=kCustom, calls=%dsf_body,
+        backend_config={"fusion_backend_config":{"kind":"__custom_fusion","custom_fusion_config":{"name":"dynamic_slice_fusion"}}}
+      %loop = f32[4,4] fusion(%a, %b), kind=kLoop, calls=%other_loop_body
+      ROOT %tuple = (f32[4,4], f32[4,4], f32[4,4]) tuple(%unfused, %dsf, %loop)
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kDsfHlo));
+  // Default (no descent predicate) ignores nested instructions inside fusions.
+  std::vector<EquivalentInstructions> default_groups =
+      ExtractEquivalentInstructions(*module, [](const HloInstruction& instr) {
+        return instr.opcode() == HloOpcode::kCustomCall;
+      });
+  ASSERT_THAT(default_groups, SizeIs(1));
+  EXPECT_THAT(default_groups[0], SizeIs(1));
+
+  // Passing a fusion-descent predicate extracts only matching custom fusions.
+  std::vector<EquivalentInstructions> groups = ExtractEquivalentInstructions(
+      *module,
+      [](const HloInstruction& instr) {
+        return instr.opcode() == HloOpcode::kCustomCall;
+      },
+      [](const HloInstruction& fusion) {
+        return fusion.fusion_kind() == HloInstruction::FusionKind::kCustom;
+      });
+  ASSERT_THAT(groups, SizeIs(1));
+  EXPECT_THAT(groups[0], SizeIs(2));
+}
+
 }  // namespace
 }  // namespace xla

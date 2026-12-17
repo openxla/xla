@@ -2191,7 +2191,11 @@ message DebugOptions {
   // updated in place, or an operand of a custom call, dot or convolution).
   optional bool xla_gpu_experimental_while_loop_sink_broadcast_constants = 601;
 
-  // Next id: 602
+  // When true, enables autotuning of cuBLASLt matmul custom-call heroes nested
+  // inside `dynamic_slice_fusion` bodies during GPU config assignment.
+  optional bool xla_gpu_experimental_enable_in_fusion_cublaslt_autotuning = 606;
+
+  // Next id: 607
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.

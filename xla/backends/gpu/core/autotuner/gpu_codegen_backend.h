@@ -16,30 +16,39 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_CORE_AUTOTUNER_GPU_CODEGEN_BACKEND_H_
 #define XLA_BACKENDS_GPU_CORE_AUTOTUNER_GPU_CODEGEN_BACKEND_H_
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "xla/core/autotuner/backends.pb.h"
 #include "xla/core/autotuner/codegen_backend.h"
+#include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
+#include "xla/hlo/ir/hlo_input_output_alias_config.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/service/compiler.h"
 #include "xla/service/executable.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu_topology.h"
+#include "xla/shape.h"
+#include "xla/shape_layout.h"
+#include "xla/shape_util.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/tools/hlo_decomposer.h"
 #include "xla/xla.pb.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla {
 namespace gpu {
@@ -101,6 +110,14 @@ class GpuCodegenBackend : public CodegenBackend {
     } else {
       hlo_module = ExtractInstructionIntoNewModule(hlo_instruction);
       instruction_to_tune = hlo_module->entry_computation()->root_instruction();
+      // Backends with `uses_last_output_for_scratch_` (e.g. cuBLASLt inside a
+      // dynamic_slice_fusion where CreateFusionBody attaches a GTE to every
+      // tuple element) still store algorithm-dependent scratch workspace in the
+      // trailing tuple element. Strip that trailing element from the autotuning
+      // module's entry root so output verification never compares scratch data.
+      if (uses_last_output_for_scratch_) {
+        StripTrailingScratchOutput(*hlo_module);
+      }
     }
     ABSL_RETURN_IF_ERROR(ApplyConfig(*instruction_to_tune, config));
     ABSL_RETURN_IF_ERROR(ClearDynamicSliceConfigs(*hlo_module));
@@ -119,6 +136,284 @@ class GpuCodegenBackend : public CodegenBackend {
   }
 
   bool CanProduceWrongResults() const override { return false; }
+
+  // Returns true if `shape` is a static rank-1 `s8` scratch workspace buffer.
+  static bool IsRank1S8Workspace(const Shape& shape) {
+    return shape.IsArray() && shape.is_static() && shape.element_type() == S8 &&
+           shape.dimensions().size() == 1;
+  }
+
+  // Validates that resizing the trailing rank-1 `s8` workspace tuple element
+  // (`ws_idx`) of an in-fusion custom call `instr` can be safely propagated
+  // through inner GTEs, the enclosing fusion instruction, and any outer
+  // `kTuple` users (without mutating the module).
+  static absl::Status ValidateInFusionWorkspaceResize(
+      const HloInstruction& instr, int64_t ws_idx) {
+    const HloComputation* fusion_comp = instr.parent();
+    if (fusion_comp == nullptr || !fusion_comp->IsFusionComputation()) {
+      return absl::OkStatus();
+    }
+    auto has_output_alias_at_index = [](const HloInstruction* hlo,
+                                        int64_t tuple_idx) {
+      const auto* callable = DynCast<HloCallableInstruction>(hlo);
+      if (callable == nullptr) {
+        return false;
+      }
+      return absl::c_any_of(
+          callable->output_to_operand_aliasing(), [&](const auto& alias) {
+            return alias.first.empty() || alias.first.front() == tuple_idx;
+          });
+    };
+    if (has_output_alias_at_index(&instr, ws_idx)) {
+      return absl::FailedPreconditionError(
+          "Cannot resize aliased in-fusion cuBLASLt workspace output.");
+    }
+    auto is_entry_root = [](const HloInstruction& hlo) {
+      const HloModule* module = hlo.GetModule();
+      return module != nullptr && module->entry_computation() != nullptr &&
+             module->entry_computation()->root_instruction() == &hlo;
+    };
+    bool reached_entry_root = false;
+    absl::flat_hash_set<int64_t> resized_fusion_indices;
+    absl::flat_hash_set<const HloInstruction*> resized_arrays;
+    auto validate_outer_tuple_propagation =
+        [&is_entry_root, &reached_entry_root](
+            auto&& self, const HloInstruction* hlo,
+            absl::flat_hash_set<const HloInstruction*>& visited)
+        -> absl::Status {
+      if (!visited.insert(hlo).second) {
+        return absl::OkStatus();
+      }
+      const HloComputation* parent = hlo->parent();
+      if (parent != nullptr && parent->root_instruction() == hlo) {
+        if (!is_entry_root(*hlo)) {
+          return absl::FailedPreconditionError(
+              "Cannot resize cuBLASLt workspace rooted in a non-entry "
+              "computation.");
+        }
+        reached_entry_root = true;
+      }
+      for (const HloInstruction* user : hlo->users()) {
+        if (user->opcode() != HloOpcode::kTuple) {
+          return absl::FailedPreconditionError(
+              "Cannot propagate resized cuBLASLt workspace through non-tuple "
+              "user.");
+        }
+        ABSL_RETURN_IF_ERROR(self(self, user, visited));
+      }
+      return absl::OkStatus();
+    };
+    auto validate_fusion_element =
+        [&is_entry_root, &has_output_alias_at_index, &reached_entry_root,
+         &resized_fusion_indices, &resized_arrays,
+         &validate_outer_tuple_propagation](
+            const HloInstruction* fusion, int64_t tuple_idx,
+            absl::flat_hash_set<const HloInstruction*>& visited)
+        -> absl::Status {
+      if (fusion == nullptr || !fusion->shape().IsTuple() || tuple_idx < 0 ||
+          tuple_idx >=
+              static_cast<int64_t>(fusion->shape().tuple_shapes().size()) ||
+          !IsRank1S8Workspace(fusion->shape().tuple_shapes(tuple_idx))) {
+        return absl::FailedPreconditionError(
+            "Enclosing fusion shape does not match resized cuBLASLt "
+            "workspace.");
+      }
+      if (has_output_alias_at_index(fusion, tuple_idx)) {
+        return absl::FailedPreconditionError(
+            "Cannot resize aliased enclosing fusion cuBLASLt workspace "
+            "output.");
+      }
+      resized_fusion_indices.insert(tuple_idx);
+      const HloComputation* parent = fusion->parent();
+      if (parent != nullptr && parent->root_instruction() == fusion) {
+        if (!is_entry_root(*fusion)) {
+          return absl::FailedPreconditionError(
+              "Cannot resize cuBLASLt workspace rooted in a non-entry "
+              "computation.");
+        }
+        reached_entry_root = true;
+      }
+      for (const HloInstruction* user : fusion->users()) {
+        if (user->opcode() == HloOpcode::kGetTupleElement) {
+          if (user->tuple_index() == tuple_idx) {
+            if (!IsRank1S8Workspace(user->shape())) {
+              return absl::FailedPreconditionError(
+                  "Enclosing fusion workspace GTE does not have rank-1 s8 "
+                  "shape.");
+            }
+            resized_arrays.insert(user);
+            ABSL_RETURN_IF_ERROR(validate_outer_tuple_propagation(
+                validate_outer_tuple_propagation, user, visited));
+          }
+        } else if (user->opcode() == HloOpcode::kTuple) {
+          ABSL_RETURN_IF_ERROR(validate_outer_tuple_propagation(
+              validate_outer_tuple_propagation, user, visited));
+        } else {
+          return absl::FailedPreconditionError(
+              "Cannot propagate resized cuBLASLt workspace through unsupported "
+              "fusion user.");
+        }
+      }
+      return absl::OkStatus();
+    };
+
+    const HloInstruction* root = fusion_comp->root_instruction();
+    const HloInstruction* fusion = fusion_comp->FusionInstruction();
+
+    std::vector<const HloInstruction*> ws_gtes;
+    for (const HloInstruction* user : instr.users()) {
+      if (user->opcode() == HloOpcode::kGetTupleElement) {
+        if (user->tuple_index() == ws_idx) {
+          if (!IsRank1S8Workspace(user->shape())) {
+            return absl::FailedPreconditionError(
+                "In-fusion cuBLASLt workspace GTE does not have rank-1 s8 "
+                "shape.");
+          }
+          ws_gtes.push_back(user);
+        }
+      } else {
+        return absl::FailedPreconditionError(
+            "Cannot resize in-fusion cuBLASLt workspace with non-GTE user.");
+      }
+    }
+
+    for (const HloInstruction* ws_gte : ws_gtes) {
+      for (const HloInstruction* gte_user : ws_gte->users()) {
+        if (gte_user != root || root->opcode() != HloOpcode::kTuple) {
+          return absl::FailedPreconditionError(
+              "Cannot resize in-fusion cuBLASLt workspace consumed by a "
+              "non-root-tuple instruction.");
+        }
+      }
+    }
+
+    absl::flat_hash_set<const HloInstruction*> visited;
+    if (root == &instr) {
+      ABSL_RETURN_IF_ERROR(validate_fusion_element(fusion, ws_idx, visited));
+    } else if (absl::c_linear_search(ws_gtes, root)) {
+      if (fusion == nullptr || !IsRank1S8Workspace(fusion->shape())) {
+        return absl::FailedPreconditionError(
+            "Enclosing fusion root shape does not match resized cuBLASLt "
+            "workspace GTE.");
+      }
+      if (const auto* fusion_callable = DynCast<HloCallableInstruction>(fusion);
+          fusion_callable != nullptr &&
+          !fusion_callable->output_to_operand_aliasing().empty()) {
+        return absl::FailedPreconditionError(
+            "Cannot resize aliased enclosing fusion cuBLASLt workspace "
+            "output.");
+      }
+      resized_arrays.insert(fusion);
+      ABSL_RETURN_IF_ERROR(validate_outer_tuple_propagation(
+          validate_outer_tuple_propagation, fusion, visited));
+    } else if (root->opcode() == HloOpcode::kTuple && !ws_gtes.empty()) {
+      for (int64_t r_idx = 0; r_idx < root->operand_count(); ++r_idx) {
+        if (!absl::c_linear_search(ws_gtes, root->operand(r_idx))) {
+          continue;
+        }
+        if (!IsRank1S8Workspace(root->shape().tuple_shapes(r_idx))) {
+          return absl::FailedPreconditionError(
+              "Fusion root tuple element does not match rank-1 s8 workspace.");
+        }
+        ABSL_RETURN_IF_ERROR(validate_fusion_element(fusion, r_idx, visited));
+      }
+    }
+
+    if (reached_entry_root && fusion != nullptr) {
+      const HloModule* module = fusion->GetModule();
+      if (module != nullptr && module->entry_computation() != nullptr &&
+          module->input_output_alias_config().OutputHasAnyAlias()) {
+        const HloInstruction* entry_root =
+            module->entry_computation()->root_instruction();
+        ABSL_RETURN_IF_ERROR(
+            module->input_output_alias_config().ForEachAliasWithStatus(
+                [&](const ShapeIndex& output_index,
+                    const HloInputOutputAliasConfig::Alias&) -> absl::Status {
+                  const HloInstruction* cur = entry_root;
+                  for (int64_t depth = 0;
+                       depth < static_cast<int64_t>(output_index.size());
+                       ++depth) {
+                    if (resized_arrays.contains(cur)) {
+                      return absl::FailedPreconditionError(
+                          "Cannot resize cuBLASLt workspace with entry "
+                          "input-output alias.");
+                    }
+                    const int64_t elem_idx = output_index[depth];
+                    if (cur == fusion) {
+                      if (resized_fusion_indices.contains(elem_idx)) {
+                        return absl::FailedPreconditionError(
+                            "Cannot resize cuBLASLt workspace with entry "
+                            "input-output alias.");
+                      }
+                      return absl::OkStatus();
+                    }
+                    if (cur->opcode() == HloOpcode::kTuple && elem_idx >= 0 &&
+                        elem_idx < cur->operand_count()) {
+                      cur = cur->operand(elem_idx);
+                      continue;
+                    }
+                    return absl::OkStatus();
+                  }
+                  if (cur == fusion || resized_arrays.contains(cur) ||
+                      visited.contains(cur)) {
+                    return absl::FailedPreconditionError(
+                        "Cannot resize cuBLASLt workspace with entry "
+                        "input-output alias.");
+                  }
+                  return absl::OkStatus();
+                }));
+      }
+    }
+    return absl::OkStatus();
+  }
+
+  // Returns true if `instr` either has no trailing rank-1 `s8` workspace tuple
+  // element (or is not inside a fusion), or its workspace can be safely resized
+  // through the enclosing fusion instruction and outer `kTuple` users.
+  static bool CanResizeInFusionWorkspace(const HloInstruction& instr) {
+    if (!instr.shape().IsTuple() || instr.shape().tuple_shapes().empty()) {
+      return true;
+    }
+    const int64_t ws_idx = instr.shape().tuple_shapes().size() - 1;
+    if (!IsRank1S8Workspace(instr.shape().tuple_shapes(ws_idx))) {
+      return true;
+    }
+    return ValidateInFusionWorkspaceResize(instr, ws_idx).ok();
+  }
+
+  // If `module`'s entry root is a tuple of size >= 2 whose trailing element is
+  // a rank-1 `s8` scratch workspace buffer, strips that trailing element from
+  // the entry root and updates the entry result layout so output verification
+  // never compares algorithm-dependent scratch data. Non-scratch trailing
+  // elements (e.g. epilogue aux outputs or scalar amax) are left untouched.
+  static void StripTrailingScratchOutput(HloModule& module) {
+    HloComputation* entry = module.entry_computation();
+    HloInstruction* root = entry->root_instruction();
+    if (!root->shape().IsTuple() || root->shape().tuple_shapes().size() < 2) {
+      return;
+    }
+    const Shape& last_shape = root->shape().tuple_shapes().back();
+    if (!IsRank1S8Workspace(last_shape)) {
+      return;
+    }
+    const int64_t num_outputs = root->shape().tuple_shapes().size() - 1;
+    HloInstruction* new_root = nullptr;
+    if (num_outputs == 1) {
+      new_root =
+          entry->AddInstruction(HloInstruction::CreateGetTupleElement(root, 0));
+    } else {
+      std::vector<HloInstruction*> outputs;
+      outputs.reserve(num_outputs);
+      for (int64_t i = 0; i < num_outputs; ++i) {
+        outputs.push_back(entry->AddInstruction(
+            HloInstruction::CreateGetTupleElement(root, i)));
+      }
+      new_root = entry->AddInstruction(HloInstruction::CreateTuple(outputs));
+    }
+    entry->set_root_instruction(new_root, /*accept_different_shape=*/true);
+    *module.mutable_entry_computation_layout()->mutable_result_layout() =
+        ShapeLayout(new_root->shape());
+  }
 
   // Clears all `DynamicSliceConfig`s in `module`. Extracted autotuning modules
   // have no enclosing while loop and synthetic offset operands, so slice

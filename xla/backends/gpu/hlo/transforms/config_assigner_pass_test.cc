@@ -52,6 +52,7 @@ limitations under the License.
 #include "xla/core/autotuner/backends.pb.h"
 #include "xla/core/autotuner/codegen_backend.h"
 #include "xla/core/autotuner/config_assigner.h"
+#include "xla/core/autotuner/hlo_extractor.h"
 #include "xla/core/autotuner/in_memory_store.h"
 #include "xla/core/autotuner/profiler.h"
 #include "xla/core/mlir_context_pool.h"
@@ -59,6 +60,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/ir_emission_utils.h"
@@ -1972,6 +1974,151 @@ INSTANTIATE_TEST_SUITE_P(CacheFormats, DeterministicCacheIsolationTest,
                            return info.param ? "NewCacheFormat"
                                              : "LegacyCacheFormat";
                          });
+
+class InFusionConfigAssignerFilterTest : public HloHardwareIndependentTestBase {
+};
+
+TEST_F(InFusionConfigAssignerFilterTest,
+       FiltersInFusionCublasLtCustomCallsAndNestedFusions) {
+  const char* kHlo = R"(
+HloModule test_module
+
+nested_body {
+  p0 = f32[8,8] parameter(0)
+  ROOT neg = f32[8,8] negate(p0)
+}
+
+dsf_body {
+  p0 = f32[8,8] parameter(0)
+  p1 = f32[8,8] parameter(1)
+  mm = (f32[8,8], s8[1024]) custom-call(p0, p1),
+      custom_call_target="__cublas$lt$matmul"
+  f8 = (f32[8,8], s8[1024]) custom-call(p0, p1),
+      custom_call_target="__cublas$lt$matmul$f8"
+  mx = (f32[8,8], s8[1024]) custom-call(p0, p1),
+      custom_call_target="__cublas$lt$matmul$mx"
+  gm = (f32[8,8], s8[1024]) custom-call(p0, p1),
+      custom_call_target="__cublas$lt$groupedMatmul"
+  nested = f32[8,8] fusion(p0), kind=kLoop, calls=nested_body
+  mm_out = f32[8,8] get-tuple-element(mm), index=0
+  f8_out = f32[8,8] get-tuple-element(f8), index=0
+  mx_out = f32[8,8] get-tuple-element(mx), index=0
+  gm_out = f32[8,8] get-tuple-element(gm), index=0
+  ROOT out = (f32[8,8], f32[8,8], f32[8,8], f32[8,8], f32[8,8]) tuple(mm_out, f8_out, mx_out, gm_out, nested)
+}
+
+ENTRY main {
+  p0 = f32[8,8] parameter(0)
+  p1 = f32[8,8] parameter(1)
+  ROOT f = (f32[8,8], f32[8,8], f32[8,8], f32[8,8], f32[8,8]) fusion(p0, p1),
+      kind=kCustom, calls=dsf_body
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kHlo));
+  HloComputation* body = module->GetComputationWithName("dsf_body");
+  ASSERT_NE(body, nullptr);
+  const HloInstruction* mm = body->GetInstructionWithName("mm");
+  const HloInstruction* f8 = body->GetInstructionWithName("f8");
+  const HloInstruction* mx = body->GetInstructionWithName("mx");
+  const HloInstruction* gm = body->GetInstructionWithName("gm");
+  const HloInstruction* nested = body->GetInstructionWithName("nested");
+  ASSERT_NE(mm, nullptr);
+  ASSERT_NE(f8, nullptr);
+  ASSERT_NE(mx, nullptr);
+  ASSERT_NE(gm, nullptr);
+  ASSERT_NE(nested, nullptr);
+
+  DebugOptions default_debug_opts = GetDebugOptionsForTest();
+  EXPECT_FALSE(
+      default_debug_opts
+          .xla_gpu_experimental_enable_in_fusion_cublaslt_autotuning());
+  InstructionFilterFn default_off = GetShouldAssignConfigToInstructionFn(
+      default_debug_opts, {autotuner::Backend::CUBLASLT});
+  EXPECT_FALSE(default_off(*mm));
+  EXPECT_FALSE(default_off(*f8));
+  EXPECT_FALSE(default_off(*mx));
+  EXPECT_FALSE(default_off(*gm));
+  EXPECT_FALSE(default_off(*nested));
+
+  DebugOptions debug_opts = GetDebugOptionsForTest();
+  debug_opts.set_xla_gpu_experimental_enable_in_fusion_cublaslt_autotuning(
+      true);
+  InstructionFilterFn with_cublaslt = GetShouldAssignConfigToInstructionFn(
+      debug_opts, {autotuner::Backend::CUBLASLT});
+  EXPECT_TRUE(with_cublaslt(*mm));
+  EXPECT_TRUE(with_cublaslt(*f8));
+  EXPECT_FALSE(with_cublaslt(*mx));
+  EXPECT_FALSE(with_cublaslt(*gm));
+  EXPECT_FALSE(with_cublaslt(*nested));
+
+  InstructionFilterFn without_cublaslt = GetShouldAssignConfigToInstructionFn(
+      debug_opts, {autotuner::Backend::TRITON});
+  EXPECT_FALSE(without_cublaslt(*mm));
+  EXPECT_FALSE(without_cublaslt(*f8));
+  EXPECT_FALSE(without_cublaslt(*mx));
+  EXPECT_FALSE(without_cublaslt(*gm));
+  EXPECT_FALSE(without_cublaslt(*nested));
+}
+
+TEST_F(InFusionConfigAssignerFilterTest,
+       SkipsNonResizableInFusionCublasLtCustomCalls) {
+  const char* kHlo = R"(
+HloModule test_module
+
+dsf_non_entry {
+  p0 = f32[8,8] parameter(0)
+  p1 = f32[8,8] parameter(1)
+  cc = (f32[8,8], s8[1024]) custom-call(p0, p1),
+      custom_call_target="__cublas$lt$matmul"
+  out = f32[8,8] get-tuple-element(cc), index=0
+  ws = s8[1024] get-tuple-element(cc), index=1
+  ROOT res = (f32[8,8], s8[1024]) tuple(out, ws)
+}
+
+callee {
+  p0 = f32[8,8] parameter(0)
+  p1 = f32[8,8] parameter(1)
+  ROOT f = (f32[8,8], s8[1024]) fusion(p0, p1),
+      kind=kCustom, calls=dsf_non_entry
+}
+
+dsf_copy_user {
+  p0 = f32[8,8] parameter(0)
+  p1 = f32[8,8] parameter(1)
+  cc2 = (f32[8,8], s8[1024]) custom-call(p0, p1),
+      custom_call_target="__cublas$lt$matmul"
+  out = f32[8,8] get-tuple-element(cc2), index=0
+  ws = s8[1024] get-tuple-element(cc2), index=1
+  ROOT res = (f32[8,8], s8[1024]) tuple(out, ws)
+}
+
+ENTRY main {
+  p0 = f32[8,8] parameter(0)
+  p1 = f32[8,8] parameter(1)
+  c = (f32[8,8], s8[1024]) call(p0, p1), to_apply=callee
+  f2 = (f32[8,8], s8[1024]) fusion(p0, p1),
+      kind=kCustom, calls=dsf_copy_user
+  ws2 = s8[1024] get-tuple-element(f2), index=1
+  cp = s8[1024] copy(ws2)
+  ROOT r = ((f32[8,8], s8[1024]), s8[1024]) tuple(c, cp)
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kHlo));
+  const HloInstruction* cc = module->GetComputationWithName("dsf_non_entry")
+                                 ->GetInstructionWithName("cc");
+  const HloInstruction* cc2 = module->GetComputationWithName("dsf_copy_user")
+                                  ->GetInstructionWithName("cc2");
+  ASSERT_NE(cc, nullptr);
+  ASSERT_NE(cc2, nullptr);
+
+  DebugOptions debug_opts = GetDebugOptionsForTest();
+  debug_opts.set_xla_gpu_experimental_enable_in_fusion_cublaslt_autotuning(
+      true);
+  InstructionFilterFn with_cublaslt = GetShouldAssignConfigToInstructionFn(
+      debug_opts, {autotuner::Backend::CUBLASLT});
+  EXPECT_FALSE(with_cublaslt(*cc));
+  EXPECT_FALSE(with_cublaslt(*cc2));
+}
 
 }  // namespace
 }  // namespace gpu

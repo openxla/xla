@@ -36,6 +36,7 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
 #include "xla/backends/gpu/core/autotuner/factory.h"
+#include "xla/backends/gpu/core/autotuner/gpu_codegen_backend.h"
 #include "xla/backends/gpu/core/autotuner/gpu_default_backend_policy.h"
 #include "xla/backends/gpu/core/autotuner/gpu_profiler.h"
 #include "xla/backends/gpu/core/autotuner/legacy_cache.h"
@@ -123,9 +124,34 @@ AutotuneDecision AllowRegSpillsForGpuInstruction(
 
 AutotuneDecision ShouldAssignConfigToCustomCall(
     bool do_not_autotune_cublas, bool do_not_autotune_cudnn,
+    bool enable_in_fusion_cublaslt_autotuning,
+    const absl::flat_hash_set<autotuner::Backend>& enabled_backends,
     const HloInstruction& instruction) {
-  auto gpu_config = instruction.backend_config<GpuBackendConfig>();
+  const bool inside_fusion = instruction.parent() != nullptr &&
+                             instruction.parent()->IsFusionComputation();
+  absl::StatusOr<GpuBackendConfig> gpu_config =
+      instruction.backend_config<GpuBackendConfig>();
   if (IsCublasLtGemm(instruction)) {
+    if (inside_fusion) {
+      if (!enable_in_fusion_cublaslt_autotuning) {
+        return AutotuneDecision::Forbid(
+            "In-fusion cuBLASLt autotuning is disabled");
+      }
+      if (!IsCublasLtMatmul(instruction) && !IsCublasLtMatmulF8(instruction)) {
+        return AutotuneDecision::Forbid(
+            "In-fusion GEMM autotuning is only supported for cuBLASLt matmul "
+            "and FP8 matmul custom calls");
+      }
+      if (!enabled_backends.contains(autotuner::Backend::CUBLASLT)) {
+        return AutotuneDecision::Forbid(
+            "In-fusion GEMM autotuning is only supported by cuBLASLt");
+      }
+      if (!GpuCodegenBackend::CanResizeInFusionWorkspace(instruction)) {
+        return AutotuneDecision::Forbid(
+            "In-fusion cuBLASLt workspace cannot be safely resized through "
+            "outer fusion users");
+      }
+    }
     if (do_not_autotune_cublas) {
       return AutotuneDecision::Forbid("Autotuning cuBLAS is disabled");
     }
@@ -144,6 +170,10 @@ AutotuneDecision ShouldAssignConfigToCustomCall(
     return AutotuneDecision::Allow();
   }
   if (IsCustomCallToDnnConvolution(instruction)) {
+    if (inside_fusion) {
+      return AutotuneDecision::Forbid(
+          "In-fusion cuDNN convolution autotuning is not supported");
+    }
     if (do_not_autotune_cudnn) {
       return AutotuneDecision::Forbid("Autotuning cuDNN is disabled");
     }
@@ -252,15 +282,21 @@ AutotuneDecision ShouldAssignConfigToGenericFusion(
 
 AutotuneDecision ShouldAssignConfigToInstruction(
     bool do_not_autotune_cublas, bool do_not_autotune_cudnn,
-    bool enable_fusion_autotuner,
+    bool enable_in_fusion_cublaslt_autotuning, bool enable_fusion_autotuner,
     const absl::flat_hash_set<autotuner::Backend>& enabled_backends,
     int top_k_configs, const HloInstruction& instruction) {
   // 1. Custom calls.
   if (instruction.opcode() == HloOpcode::kCustomCall) {
-    return ShouldAssignConfigToCustomCall(do_not_autotune_cublas,
-                                          do_not_autotune_cudnn, instruction);
+    return ShouldAssignConfigToCustomCall(
+        do_not_autotune_cublas, do_not_autotune_cudnn,
+        enable_in_fusion_cublaslt_autotuning, enabled_backends, instruction);
   }
   if (instruction.opcode() == HloOpcode::kFusion) {
+    if (instruction.parent() != nullptr &&
+        instruction.parent()->IsFusionComputation()) {
+      return AutotuneDecision::Forbid(
+          "Nested fusion autotuning is not supported");
+    }
     // 2. GEMM fusions.
     auto gpu_config = instruction.backend_config<GpuBackendConfig>();
     if (!gpu_config.ok()) {
@@ -485,15 +521,18 @@ InstructionFilterFn GetShouldAssignConfigToInstructionFn(
       !debug_options.xla_gpu_exclude_nondeterministic_ops() &&
       !debug_options.xla_gpu_deterministic_ops() &&
       debug_options.xla_gpu_experimental_enable_fusion_autotuner();
+  bool enable_in_fusion_cublaslt_autotuning =
+      debug_options.xla_gpu_experimental_enable_in_fusion_cublaslt_autotuning();
   int top_k_configs = debug_options.xla_gpu_fusion_autotune_top_k_configs();
 
   return [do_not_autotune_cublas, do_not_autotune_cudnn,
-          enable_fusion_autotuner,
+          enable_in_fusion_cublaslt_autotuning, enable_fusion_autotuner,
           enabled_backends = absl::flat_hash_set<autotuner::Backend>(
               enabled_backends.begin(), enabled_backends.end()),
           top_k_configs](const HloInstruction& instruction) -> bool {
     AutotuneDecision decision = ShouldAssignConfigToInstruction(
-        do_not_autotune_cublas, do_not_autotune_cudnn, enable_fusion_autotuner,
+        do_not_autotune_cublas, do_not_autotune_cudnn,
+        enable_in_fusion_cublaslt_autotuning, enable_fusion_autotuner,
         enabled_backends, top_k_configs, instruction);
     if (!decision) {
       VLOG(3) << "Not assigning configs to " << instruction.name() << ": "
@@ -601,6 +640,18 @@ absl::StatusOr<std::unique_ptr<ConfigAssignerPass>> ConfigAssignerPass::Create(
   ConfigAssigner::Options assigner_options =
       GetConfigAssignerOptions(debug_options, is_deviceless);
   assigner_options.default_backend_fn = GetDefaultBackend;
+  if (debug_options
+          .xla_gpu_experimental_enable_in_fusion_cublaslt_autotuning() &&
+      absl::c_linear_search(enabled_backends, autotuner::Backend::CUBLASLT)) {
+    // Dynamic-slice fusion wraps a cuBLASLt custom-call hero inside a kCustom
+    // fusion before autotuning runs. Descend into dynamic_slice_fusion bodies
+    // only when opted in and when cuBLASLt (which propagates workspace updates
+    // through the enclosing fusion) is enabled.
+    assigner_options.should_descend_into_fusion =
+        [](const HloInstruction& instr) -> bool {
+      return GetCustomFusionConfigName(&instr) == kDynamicSliceFusionConfigName;
+    };
+  }
   CodegenOrchestrator::Options orchestrator_options =
       GetCodegenOrchestratorOptions(debug_options);
   // Null in deterministic mode unless
