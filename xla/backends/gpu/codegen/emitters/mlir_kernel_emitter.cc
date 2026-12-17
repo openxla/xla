@@ -303,7 +303,7 @@ MlirKernelEmitter::MaybeSplitGridDimensionX(uint64_t num_threads_x,
   return {dimx, dimy};
 }
 
-/* static */ LaunchDimensions MlirKernelEmitter::MaybeSplitGridDimensionX(
+/* static */ LaunchDimensions MlirKernelEmitter::MaybeSplitLaunchDimensionsX(
     const LaunchDimensions& dims, const se::DeviceDescription& info) {
   const se::BlockDim& blocks = dims.block_counts();
   std::array<uint64_t, 2> split_x = MaybeSplitGridDimensionX(

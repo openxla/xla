@@ -57,7 +57,7 @@ ConcatenateFusion::ConcatenateFusion(const HloFusionAnalysis& analysis)
 }
 
 LaunchDimensions ConcatenateFusion::launch_dimensions() const {
-  return MaybeSplitGridDimensionX(
+  return MaybeSplitLaunchDimensionsX(
       CalculateLaunchDimensions(largest_shape_, analysis_.device_info(),
                                 unroll_factor_),
       analysis_.device_info());

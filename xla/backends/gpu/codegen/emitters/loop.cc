@@ -98,7 +98,7 @@ LoopFusion::ComputeThreadIdToInputIndexing(int64_t root_index,
 LaunchDimensions LoopFusion::launch_dimensions() const {
   Shape indexing_shape = emitters::LoopFusionKernelEmitter::GetIndexingShape(
       analysis_.fusion_spec());
-  return MaybeSplitGridDimensionX(
+  return MaybeSplitLaunchDimensionsX(
       CalculateLaunchDimensions(indexing_shape, analysis_.device_info(),
                                 unroll_factor_, max_threads_per_block_),
       analysis_.device_info());
