@@ -1206,6 +1206,8 @@ cc_library(
         "//xla/service/spmd/shardy:utils",
         "//xla/service/spmd/shardy/sdy_round_trip:pipelines",
         "//xla/service/spmd/shardy/stablehlo_round_trip:stablehlo_export",
+        "//xla/tpu_ctl/ir:xla_tpu_ctl",
+        "//xla/tpu_ctl/transforms:export_to_stablehlo",
         "//xla/tsl/platform:errors",
         "//xla/tsl/platform:statusor",
         "@com_google_absl//absl/log",
