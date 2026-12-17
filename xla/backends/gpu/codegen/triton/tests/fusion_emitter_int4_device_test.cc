@@ -152,6 +152,50 @@ TEST_F(TritonTest, FuseSubchannelDequantizationWithTranspose) {
       std::move(module), ErrorSpec{/*aabs=*/1e-2, /*arel=*/1e-2}));
 }
 
+TEST_F(TritonTest, FuseSubchannelAsymmetricDequantization) {
+  constexpr absl::string_view kHloText = R"(
+    HloModule FuseSubchannelAsymmetricDequantization
+
+    ENTRY main {
+      w_s4 = s4[2,2048,64] parameter(1)
+      w_s8 = s8[2,2048,64] convert(w_s4)
+      w_s8_reshaped = s8[2,8,256,64] reshape(w_s8)
+      w_bf16 = bf16[2,8,256,64] convert(w_s8_reshaped)
+      zp_bf16 = bf16[2,8,1,64] parameter(3)
+      zp_bf16_reshaped = bf16[2,8,64] reshape(zp_bf16)
+      zp_bf16_broadcasted = bf16[2,8,256,64] broadcast(zp_bf16_reshaped),
+          dimensions={0,1,3}
+      w_bf16_shifted = bf16[2,8,256,64] subtract(w_bf16, zp_bf16_broadcasted)
+      s_bf16 = bf16[2,8,1,64]{3,1,0,2} parameter(0)
+      s_bf16_reshaped = bf16[2,8,64] reshape(s_bf16)
+      s_bf16_broadcasted = bf16[2,8,256,64] broadcast(s_bf16_reshaped),
+          dimensions={0,1,3}
+      w_bf16_scaled = bf16[2,8,256,64] multiply(w_bf16_shifted, s_bf16_broadcasted)
+      w_bf16_scaled_reshaped = bf16[2,2048,64] reshape(w_bf16_scaled)
+
+      a_bf16 = bf16[2,2048,2,32] parameter(2)
+      a_bf16_reshaped = bf16[2,2048,64] reshape(a_bf16)
+      ROOT dot = bf16[2,64,64] dot(w_bf16_scaled_reshaped, a_bf16_reshaped),
+          lhs_batch_dims={0}, lhs_contracting_dims={1},
+          rhs_batch_dims={0}, rhs_contracting_dims={1}
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(auto module, GetOptimizedModule(kHloText));
+  constexpr absl::string_view kPattern = R"(
+    CHECK:     subtract(
+    CHECK:     multiply(
+    CHECK:     ENTRY
+    CHECK-NOT: subtract(
+    CHECK-NOT: multiply(
+    CHECK:     __triton
+  )";
+  EXPECT_THAT(RunFileCheck(module->ToString(), kPattern),
+              absl_testing::IsOkAndHolds(true));
+
+  EXPECT_TRUE(RunAndCompareNoHloPasses(
+      std::move(module), ErrorSpec{/*aabs=*/1e-2, /*arel=*/1e-2}));
+}
+
 TEST_F(TritonTest, FuseSubchannelDequantization) {
   // This test is a Subchannel Dequantization fusion.
   // We run the non-fused version with the goal to fail if an hlo rewrite broke

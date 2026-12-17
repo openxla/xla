@@ -217,13 +217,19 @@ bool IsInputWorthFusing(const HloInstruction& hlo) {
           ->config()
           .debug_options()
           .xla_gpu_experimental_enable_subchannel_dequantisation_fusion();
-  if (hlo.opcode() == HloOpcode::kMultiply) {
+  if (enable_subchannel_dequantisation_fusion &&
+      HloPredicateIsOp<HloOpcode::kMultiply, HloOpcode::kSubtract,
+                       HloOpcode::kAdd>(&hlo)) {
     // Bitcasts don't change the data volume, so on their own they always look
     // worth fusing. Look through them to judge the actual producer instead,
     // which may not be (e.g. another dot fusion).
-    return enable_subchannel_dequantisation_fusion &&
-           IsInputWorthFusing(*SkipBitcasts(hlo.operand(0))) &&
-           IsInputWorthFusing(*SkipBitcasts(hlo.operand(1)));
+    if (IsInputWorthFusing(*SkipBitcasts(hlo.operand(0))) &&
+        IsInputWorthFusing(*SkipBitcasts(hlo.operand(1)))) {
+      return true;
+    }
+  }
+  if (hlo.opcode() == HloOpcode::kMultiply) {
+    return false;
   }
   return absl::c_all_of(hlo.operands(), IsSingleUserBufferRead);
 }

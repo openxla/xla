@@ -2753,6 +2753,101 @@ ENTRY e {
       GmockMatch(m::Fusion(m::Parameter(), m::Parameter(), m::Parameter())));
 }
 
+TEST_F(GemmFusionTest, FuseSubchannelAsymmetricDequantizationSubtractThenMul) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+ENTRY e {
+  w = s8[2,64,2048]{2,1,0} parameter(0)
+  w_f32 = f32[2,64,2048]{2,1,0} convert(w)
+  w_split = f32[2,64,8,256]{3,2,1,0} bitcast(w_f32)
+  zp = s8[2,64,8]{2,1,0} parameter(1)
+  zp_f32 = f32[2,64,8]{2,1,0} convert(zp)
+  zp_b = f32[2,64,8,256]{3,2,1,0} broadcast(zp_f32), dimensions={0,1,2}
+  w_shifted = f32[2,64,8,256]{3,2,1,0} subtract(w_split, zp_b)
+  s = f32[2,8,64]{2,1,0} parameter(2)
+  s_t = f32[2,64,8]{2,1,0} transpose(s), dimensions={0,2,1}
+  s_b = f32[2,64,8,256]{3,2,1,0} broadcast(s_t), dimensions={0,1,2}
+  w_scaled = f32[2,64,8,256]{3,2,1,0} multiply(w_shifted, s_b)
+  lhs = f32[2,64,2048]{2,1,0} bitcast(w_scaled)
+  rhs = f32[2,2048,64]{2,1,0} parameter(3)
+  ROOT dot = f32[2,64,64]{2,1,0} dot(lhs, rhs),
+    lhs_batch_dims={0}, lhs_contracting_dims={2},
+    rhs_batch_dims={0}, rhs_contracting_dims={1}
+})"));
+  module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_gpu_experimental_enable_subchannel_dequantisation_fusion(true);
+  ASSERT_THAT(GemmFusion(device_info_).Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Fusion(m::Parameter(), m::Parameter(),
+                                   m::Parameter(), m::Parameter())));
+}
+
+TEST_F(GemmFusionTest, FuseSubchannelAsymmetricDequantizationMulThenAdd) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+ENTRY e {
+  w = s8[2,64,2048]{2,1,0} parameter(0)
+  w_f32 = f32[2,64,2048]{2,1,0} convert(w)
+  w_split = f32[2,64,8,256]{3,2,1,0} bitcast(w_f32)
+  s = f32[2,8,64]{2,1,0} parameter(1)
+  s_t = f32[2,64,8]{2,1,0} transpose(s), dimensions={0,2,1}
+  s_b = f32[2,64,8,256]{3,2,1,0} broadcast(s_t), dimensions={0,1,2}
+  w_scaled = f32[2,64,8,256]{3,2,1,0} multiply(w_split, s_b)
+  zp = f32[2,8,64]{2,1,0} parameter(2)
+  zp_t = f32[2,64,8]{2,1,0} transpose(zp), dimensions={0,2,1}
+  zp_b = f32[2,64,8,256]{3,2,1,0} broadcast(zp_t), dimensions={0,1,2}
+  w_dequant = f32[2,64,8,256]{3,2,1,0} add(w_scaled, zp_b)
+  lhs = f32[2,64,2048]{2,1,0} bitcast(w_dequant)
+  rhs = f32[2,2048,64]{2,1,0} parameter(3)
+  ROOT dot = f32[2,64,64]{2,1,0} dot(lhs, rhs),
+    lhs_batch_dims={0}, lhs_contracting_dims={2},
+    rhs_batch_dims={0}, rhs_contracting_dims={1}
+})"));
+  module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_gpu_experimental_enable_subchannel_dequantisation_fusion(true);
+  ASSERT_THAT(GemmFusion(device_info_).Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Fusion(m::Parameter(), m::Parameter(),
+                                   m::Parameter(), m::Parameter())));
+}
+
+TEST_F(GemmFusionTest,
+       DoNotFuseSubchannelAsymmetricDequantizationWhenFlagDisabled) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+ENTRY e {
+  w = s8[2,64,2048]{2,1,0} parameter(0)
+  w_f32 = f32[2,64,2048]{2,1,0} convert(w)
+  w_split = f32[2,64,8,256]{3,2,1,0} bitcast(w_f32)
+  zp = s8[2,64,8]{2,1,0} parameter(1)
+  zp_f32 = f32[2,64,8]{2,1,0} convert(zp)
+  zp_b = f32[2,64,8,256]{3,2,1,0} broadcast(zp_f32), dimensions={0,1,2}
+  w_shifted = f32[2,64,8,256]{3,2,1,0} subtract(w_split, zp_b)
+  s = f32[2,8,64]{2,1,0} parameter(2)
+  s_t = f32[2,64,8]{2,1,0} transpose(s), dimensions={0,2,1}
+  s_b = f32[2,64,8,256]{3,2,1,0} broadcast(s_t), dimensions={0,1,2}
+  w_scaled = f32[2,64,8,256]{3,2,1,0} multiply(w_shifted, s_b)
+  lhs = f32[2,64,2048]{2,1,0} bitcast(w_scaled)
+  rhs = f32[2,2048,64]{2,1,0} parameter(3)
+  ROOT dot = f32[2,64,64]{2,1,0} dot(lhs, rhs),
+    lhs_batch_dims={0}, lhs_contracting_dims={2},
+    rhs_batch_dims={0}, rhs_contracting_dims={1}
+})"));
+  module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_gpu_experimental_enable_subchannel_dequantisation_fusion(false);
+  ASSERT_THAT(GemmFusion(device_info_).Run(module.get()), IsOkAndHolds(true));
+  const HloInstruction* fusion =
+      module->entry_computation()->root_instruction();
+  ASSERT_THAT(fusion, GmockMatch(m::Fusion()));
+  EXPECT_EQ(fusion->operand_count(), 2);
+}
+
 TEST_F(GemmFusionTest, HoistBitcastOverTypeConvertingBitcast) {
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
 HloModule m
