@@ -55,6 +55,7 @@ cc_library(
     deps = [
         ":hlo_linking_manifest",
         "//xla:status_macros",
+        "//xla:util",
         "//xla/hlo/ir:hlo",
         "//xla/service:compilation_environments",
         "//xla/service:hlo_module_config",
@@ -79,9 +80,12 @@ cc_library(
     hdrs = ["hlo_module_linking.h"],
     deps = [
         ":hlo_linking_manifest",
+        "//xla:xla_data_proto_cc",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/transforms/simplifiers:hlo_dce",
         "//xla/service:compilation_environments",
+        "//xla/service:computation_layout",
+        "//xla/service:hlo_module_config",
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
@@ -102,7 +106,9 @@ xla_cc_test(
     size = "small",
     srcs = ["hlo_module_splitting_test.cc"],
     deps = [
+        ":hlo_module_linking",
         ":hlo_module_splitting",
+        ":hlo_parallel_utils",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "//xla/service:compiler",
