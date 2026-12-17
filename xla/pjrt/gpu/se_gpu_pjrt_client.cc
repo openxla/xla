@@ -2382,6 +2382,7 @@ std::unique_ptr<PjRtClient> MakeStreamExecutorGpuClient(
   attrs.pjrt_c_api_major_version = 0;
   attrs.pjrt_c_api_minor_version = 0;
   attrs.attributes["serialize_with_sdy"] = true;
+  attrs.attributes["broadcast_predetermined_error_in_two_phase_launch"] = true;
   attrs.attributes["supports_cross_host_transfers"] = PjRtValueType(true);
   attrs.attributes["allows_recursion"] = false;
   attrs.attributes["allows_execute_recursion"] = true;

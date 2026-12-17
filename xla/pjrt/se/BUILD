@@ -330,9 +330,9 @@ cc_library(
 xla_cc_test(
     name = "pjrt_stream_executor_client_test",
     srcs = ["pjrt_stream_executor_client_test.cc"],
-    # TwoPhaseExecutePrepareFailureSkipsLaunch needs a two-device Host backend;
-    # PlatformUtil caps Host device_count at this flag (default 1).
-    env = {"XLA_FLAGS": "--xla_force_host_platform_device_count=2"},
+    # TwoPhase* tests need multi-device Host backends; PlatformUtil caps Host
+    # device_count at this flag (default 1).
+    env = {"XLA_FLAGS": "--xla_force_host_platform_device_count=3"},
     deps = [
         ":local_device_state",
         ":pjrt_stream_executor_client",
@@ -379,6 +379,7 @@ xla_cc_test(
         "//xla/tsl/platform:statusor",
         "//xla/tsl/util/proto:proto_matchers",
         "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/functional:any_invocable",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",

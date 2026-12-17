@@ -209,6 +209,9 @@ class CommonPjRtClient : public PjRtClient {
     return allow_fallback_for_donation_;
   }
   bool supports_two_phase_launch() const { return supports_two_phase_launch_; }
+  bool broadcast_predetermined_error_in_two_phase_launch() const {
+    return broadcast_predetermined_error_in_two_phase_launch_;
+  }
   bool dump_on_deserialize() const { return dump_on_deserialize_; }
   bool should_stage_host_to_device_transfers() const {
     return should_stage_host_to_device_transfers_;
@@ -790,7 +793,8 @@ class CommonPjRtClient : public PjRtClient {
       absl::InlinedVector<CommonPjRtBuffer::ScopedHold, 4>& device_buffers,
       PjRtDevice* device, int replica, int partition,
       absl::Span<const Shape> parameter_device_shapes, bool& is_error,
-      bool allow_fallback_for_donation = false);
+      bool allow_fallback_for_donation = false,
+      PjRtDeviceEventRef* predetermined_error_event = nullptr);
 
   struct PreparedOutputBuffers {
     absl::InlinedVector<PjRtRawBufferRef, 4> buffers;
@@ -988,6 +992,7 @@ class CommonPjRtClient : public PjRtClient {
 
   bool allow_fallback_for_donation_ = false;
   bool supports_two_phase_launch_ = true;
+  bool broadcast_predetermined_error_in_two_phase_launch_ = false;
   bool supports_predetermined_error_ = true;
   bool allows_recursion_ = true;
   bool allows_execute_recursion_;
@@ -1231,6 +1236,7 @@ class CommonPjRtLoadedExecutable : public PjRtLoadedExecutable {
     absl::InlinedVector<PjRtRawBufferRef, 4> output_leaf_buffers;
     std::optional<Shape> output_device_shape_override;
     bool is_predetermined_error;
+    PjRtDeviceEventRef predetermined_error_event;
     const ExecuteOptions* options;
     std::unique_ptr<ExecuteOptionsOverride> options_override;
   };
