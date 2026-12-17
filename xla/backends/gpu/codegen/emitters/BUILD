@@ -71,6 +71,7 @@ xla_cc_test(
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor:gpu_device_info_for_tests",
+        "//xla/stream_executor:launch_dim",
         "//xla/stream_executor:semantic_version",
         "//xla/tests:xla_internal_test_main",
         "@com_google_googletest//:gtest",
