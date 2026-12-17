@@ -18,6 +18,9 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <optional>
+#include <utility>
+
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
@@ -25,6 +28,8 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/testlib/filecheck.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
+#include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_device_info_for_tests.h"
 
 namespace xla::gpu {
 namespace {
@@ -37,9 +42,12 @@ using ::absl_testing::IsOkAndHolds;
 class GpuConvertAsyncCollectivesToSyncTest
     : public HloHardwareIndependentTestBase {
  public:
-  absl::Status RunPass(HloModule* module, bool expect_change) {
-    ABSL_ASSIGN_OR_RETURN(bool changed,
-                          GpuConvertAsyncCollectivesToSync().Run(module));
+  absl::Status RunPass(
+      HloModule* module, bool expect_change,
+      std::optional<se::DeviceDescription> device_info = std::nullopt) {
+    ABSL_ASSIGN_OR_RETURN(
+        bool changed,
+        GpuConvertAsyncCollectivesToSync(std::move(device_info)).Run(module));
     EXPECT_EQ(changed, expect_change);
     return absl::OkStatus();
   }
@@ -514,6 +522,136 @@ TEST_F(GpuConvertAsyncCollectivesToSyncTest,
     CHECK: %id2 = f32[] bitcast(%id)
     CHECK: ROOT %{{.*}} = u32[] all-reduce(%id)
     CHECK-SAME: "is_pipelined":true{{.*}}"is_sync":true
+  )"),
+              IsOkAndHolds(true));
+}
+
+TEST_F(GpuConvertAsyncCollectivesToSyncTest,
+       LowOverlapRocmSinksAndConvertsWhileCudaPreserves) {
+  const absl::string_view hlo_string = R"(
+      HloModule test, is_scheduled=true
+
+      apply_op {
+        x = f16[] parameter(0)
+        y = f16[] parameter(1)
+        ROOT apply_op = f16[] add(x, y)
+      }
+
+      cast_fusion {
+        p = f32[1024,1024] parameter(0)
+        ROOT c = f16[1024,1024] convert(p)
+      }
+
+      ENTRY test_computation {
+        p0 = f16[1024,1024] parameter(0)
+        w = f32[1024,1024] parameter(1)
+        start = f16[1024,1024] all-reduce-start(p0), to_apply=apply_op,
+          channel_id=3
+        cast = f16[1024,1024] fusion(w), kind=kLoop, calls=cast_fusion
+        done = f16[1024,1024] all-reduce-done(start)
+        mid = f16[1024,1024] add(done, done)
+        ROOT out = f16[1024,1024] multiply(mid, cast)
+      }
+    )";
+
+  ASSERT_OK_AND_ASSIGN(auto cuda_module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK(RunPass(cuda_module.get(), /*expect_change=*/false,
+                    TestGpuDeviceInfo::H100SXMDeviceInfo()));
+
+  ASSERT_OK_AND_ASSIGN(auto rocm_module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK(RunPass(rocm_module.get(), /*expect_change=*/true,
+                    TestGpuDeviceInfo::AMDMI350DeviceInfo()));
+  EXPECT_THAT(RunFileCheck(rocm_module->ToString(), R"(
+    CHECK-LABEL: ENTRY %test_computation
+    CHECK-NOT: all-reduce-start
+    CHECK: %[[AR:.*]] = f16[1024,1024]{1,0} all-reduce(%p0)
+    CHECK-SAME: is_sync{{.*}}true
+    CHECK: %mid = f16[1024,1024]{1,0} add(%[[AR]], %[[AR]])
+    CHECK: %cast = f16[1024,1024]{1,0} fusion(%w), kind=kLoop
+    CHECK: ROOT %out = f16[1024,1024]{1,0} multiply(%mid, %cast)
+  )"),
+              IsOkAndHolds(true));
+}
+
+TEST_F(GpuConvertAsyncCollectivesToSyncTest,
+       HighOverlapTupleAndAliasedParamPreservedWhileIntraSegmentSinks) {
+  const absl::string_view hlo_string = R"(
+      HloModule test, is_scheduled=true, input_output_alias={ {0}: (3, {}) }
+
+      apply_op {
+        x = f16[] parameter(0)
+        y = f16[] parameter(1)
+        ROOT apply_op = f16[] add(x, y)
+      }
+
+      big_cast_fusion {
+        p = f32[4096,50400] parameter(0)
+        ROOT c = f16[4096,50400] convert(p)
+      }
+
+      tuple_cast_fusion {
+        p = f32[1024,1024] parameter(0)
+        c1 = f16[1024,1024] convert(p)
+        c2 = f16[1024,1024] negate(c1)
+        ROOT t = (f16[1024,1024], f16[1024,1024]) tuple(c1, c2)
+      }
+
+      small_cast_fusion {
+        p = f32[1024,1024] parameter(0)
+        ROOT c = f16[1024,1024] convert(p)
+      }
+
+      neg_fusion {
+        p = f16[1024,1024] parameter(0)
+        ROOT n = f16[1024,1024] negate(p)
+      }
+
+      ENTRY test_computation {
+        p0 = f16[1024,1024] parameter(0)
+        w_big = f32[4096,50400] parameter(1)
+        w_small = f32[1024,1024] parameter(2)
+        aliased = f16[1024,1024] parameter(3)
+        start = f16[1024,1024] all-reduce-start(p0), to_apply=apply_op,
+          channel_id=3
+        big_cast = f16[4096,50400] fusion(w_big), kind=kLoop,
+          calls=big_cast_fusion
+        done = f16[1024,1024] all-reduce-done(start)
+        start2 = f16[1024,1024] all-reduce-start(done), to_apply=apply_op,
+          channel_id=4
+        tuple_cast = (f16[1024,1024], f16[1024,1024]) fusion(w_small),
+          kind=kLoop, calls=tuple_cast_fusion
+        done2 = f16[1024,1024] all-reduce-done(start2)
+        small_cast = f16[1024,1024] fusion(w_small), kind=kLoop,
+          calls=small_cast_fusion
+        aliased_use = f16[1024,1024] fusion(aliased), kind=kLoop,
+          calls=neg_fusion
+        after = f16[1024,1024] add(done2, done2)
+        use_small = f16[1024,1024] multiply(after, small_cast)
+        sum = f16[1024,1024] add(use_small, aliased_use)
+        ROOT out = (f16[1024,1024], f16[4096,50400],
+                    (f16[1024,1024], f16[1024,1024]))
+            tuple(sum, big_cast, tuple_cast)
+      }
+    )";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK(RunPass(module.get(), /*expect_change=*/true,
+                    TestGpuDeviceInfo::AMDMI350DeviceInfo()));
+  EXPECT_THAT(RunFileCheck(module->ToString(), R"(
+    CHECK-LABEL: ENTRY %test_computation
+    CHECK: %start = f16[1024,1024]{1,0} all-reduce-start(%p0)
+    CHECK: %big_cast = f16[4096,50400]{1,0} fusion(%w_big), kind=kLoop
+    CHECK: %done = f16[1024,1024]{1,0} all-reduce-done(%start)
+    CHECK: %start2 = f16[1024,1024]{1,0} all-reduce-start(%done)
+    CHECK: %tuple_cast = (f16[1024,1024]{1,0}, f16[1024,1024]{1,0}) fusion(%w_small), kind=kLoop
+    CHECK: %done2 = f16[1024,1024]{1,0} all-reduce-done(%start2)
+    CHECK: %aliased_use = f16[1024,1024]{1,0} fusion(%aliased), kind=kLoop
+    CHECK: %after = f16[1024,1024]{1,0} add(%done2, %done2)
+    CHECK: %small_cast = f16[1024,1024]{1,0} fusion(%w_small), kind=kLoop
+    CHECK: %use_small = f16[1024,1024]{1,0} multiply(%after, %small_cast)
+    CHECK: %sum = f16[1024,1024]{1,0} add(%use_small, %aliased_use)
   )"),
               IsOkAndHolds(true));
 }
