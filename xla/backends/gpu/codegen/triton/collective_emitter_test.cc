@@ -435,7 +435,9 @@ TEST_F(CollectiveEmitterTest, AllReduceWithTritonGetLaunchConfig) {
   auto& result = *result_ptr;
   const TritonFusion* triton_fusion = result.emitter.get();
   ASSERT_NE(triton_fusion, nullptr);
-  auto const launch_config = TritonFusion::GetLaunchConfig(&*result.analysis);
+  ASSERT_OK_AND_ASSIGN(
+      const std::optional<TritonFusion::LaunchConfig> launch_config,
+      TritonFusion::GetLaunchConfig(&*result.analysis));
   ASSERT_NE(launch_config, std::nullopt);
   EXPECT_EQ(launch_config->launch_dimensions.num_blocks(), 32);
   EXPECT_EQ(launch_config->launch_dimensions.num_threads_per_block(), 512);
@@ -1232,8 +1234,8 @@ TEST_F(CollectiveEmitterTest,
 
   HloFusionAnalysis analysis =
       HloFusionAnalysis::Create(*flat_fusion, device_info_);
-  std::optional<TritonFusion::LaunchConfig> launch_config =
-      TritonFusion::GetLaunchConfig(&analysis);
+  ASSERT_OK_AND_ASSIGN(std::optional<TritonFusion::LaunchConfig> launch_config,
+                       TritonFusion::GetLaunchConfig(&analysis));
   ASSERT_TRUE(launch_config.has_value());
   EXPECT_EQ(launch_config->launch_dimensions.num_blocks(), 64);
   EXPECT_EQ(launch_config->launch_dimensions.num_threads_per_block(), 512);
@@ -1293,8 +1295,8 @@ TEST_F(CollectiveBlockLevelConfigTest,
   EXPECT_THAT(block_level_config.output_tiles(1).sizes(), ElementsAre(1));
 
   HloFusionAnalysis analysis = HloFusionAnalysis::Create(*fusion, device_info_);
-  std::optional<TritonFusion::LaunchConfig> launch_config =
-      TritonFusion::GetLaunchConfig(&analysis);
+  ASSERT_OK_AND_ASSIGN(std::optional<TritonFusion::LaunchConfig> launch_config,
+                       TritonFusion::GetLaunchConfig(&analysis));
   ASSERT_TRUE(launch_config.has_value());
   EXPECT_EQ(launch_config->launch_dimensions.num_blocks(), 16);
 }
@@ -1346,8 +1348,8 @@ TEST_F(CollectiveBlockLevelConfigTest,
   EXPECT_THAT(block_level_config.output_tiles(5).sizes(), ElementsAre(1, 2));
 
   HloFusionAnalysis analysis = HloFusionAnalysis::Create(*fusion, device_info_);
-  std::optional<TritonFusion::LaunchConfig> launch_config =
-      TritonFusion::GetLaunchConfig(&analysis);
+  ASSERT_OK_AND_ASSIGN(std::optional<TritonFusion::LaunchConfig> launch_config,
+                       TritonFusion::GetLaunchConfig(&analysis));
   ASSERT_TRUE(launch_config.has_value());
   EXPECT_EQ(launch_config->launch_dimensions.num_blocks(), 128);
   EXPECT_EQ(launch_config->launch_dimensions.num_threads_per_block(), 512);
