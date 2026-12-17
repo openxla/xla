@@ -91,7 +91,7 @@ absl::StatusOr<HloDotInstruction*> MakeDotWithSwappedOperands(
       << "Dot has " << precision_count
       << " operand precision entries; expected at most 2.";
   if (precision_count != 0) {
-    new_precision_config.mutable_operand_precision()->Resize(
+    new_precision_config.mutable_operand_precision()->resize(
         2, PrecisionConfig::DEFAULT);
     new_precision_config.mutable_operand_precision()->SwapElements(0, 1);
   }
