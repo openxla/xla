@@ -128,8 +128,47 @@ class CopyInsertion : public HloModulePass {
       CustomBufferAnalysisFn custom_buffer_analysis);
 
   // Inserts the copies computed by ComputeSpecialCaseCopies.
-  static absl::Status InsertSpecialCaseCopies(
+  absl::Status InsertSpecialCaseCopies(
       const HloInstructionMap<ShapeTree<bool>>& instructions_to_copy);
+
+  // Deep copies `instruction` (or the leaves selected by `indices_to_copy`, if
+  // non null) and rewires all existing uses of `instruction` to the copy. When
+  // `update_root` is true and `instruction` is the computation root, updates
+  // the root to the copy; when `update_root` is false, leaves the computation
+  // root unchanged. Records inserted `kCopy` instructions in `copies_added` if
+  // non null.
+  //
+  // REQUIRES:
+  // - `instruction` is not null.
+  // - `instruction` belongs to a computation.
+  absl::StatusOr<HloInstruction*> DeepCopyForUsers(
+      HloInstruction* instruction,
+      const ShapeTree<bool>* indices_to_copy = nullptr, bool update_root = true,
+      ShapeTree<HloInstruction*>* copies_added = nullptr);
+
+  // Deep copies the root of `computation` (or the leaves selected by
+  // `indices_to_copy`, if non null) and sets the copy as the new root, leaving
+  // non root users of the old root unchanged. Records inserted `kCopy`
+  // instructions in `copies_added` if non null.
+  //
+  // REQUIRES: `computation` is not null.
+  absl::StatusOr<HloInstruction*> DeepCopyForRoot(
+      HloComputation* computation,
+      const ShapeTree<bool>* indices_to_copy = nullptr,
+      ShapeTree<HloInstruction*>* copies_added = nullptr);
+
+  // Deep copies `user->operand(operand_number)` (or the leaves selected by
+  // `indices_to_copy`, if non null) and rewires only operand slot
+  // `operand_number` of `user` to the copy. Records inserted `kCopy`
+  // instructions in `copies_added` if non null.
+  //
+  // REQUIRES:
+  // - `user` is not null and belongs to a computation.
+  // - `operand_number` is in `[0, user->operand_count())`.
+  absl::StatusOr<HloInstruction*> DeepCopyForOperand(
+      HloInstruction* user, int64_t operand_number,
+      const ShapeTree<bool>* indices_to_copy = nullptr,
+      ShapeTree<HloInstruction*>* copies_added = nullptr);
 
   // Add copies for conditional instructions.
   virtual absl::Status AddCopiesForConditional(
@@ -158,6 +197,14 @@ class CopyInsertion : public HloModulePass {
  private:
   friend class CopyInsertionTestPeer;
 
+  absl::Status AddCopiesForWhile(const HloDataflowAnalysis& dataflow,
+                                 const HloAliasAnalysis* alias_analysis,
+                                 HloInstruction* xla_while);
+  absl::Status AddCopiesForInPlaceOperation(HloInstruction* in_place_op,
+                                            int64_t operand_number);
+  absl::Status AddCopiesForAliasedInputOutputs(
+      HloModule* module,
+      const absl::flat_hash_set<absl::string_view>& execution_threads);
   absl::Status AddCopiesToResolveInterference(
       HloModule* module,
       const absl::flat_hash_set<absl::string_view>& execution_threads);

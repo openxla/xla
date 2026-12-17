@@ -170,6 +170,15 @@ class HloValue : public BufferValue {
 
   bool operator==(const HloValue& other) const { return this == &other; }
 
+  // Returns true if the instruction `user` may use the value at `index` in an
+  // operand. Instructions that pass values through transparently without
+  // reading them (`kTuple`, and nested indices of `kGetTupleElement` / `kCopy`)
+  // return false.
+  //
+  // REQUIRES: `user` is not null.
+  static bool MayUseOperandValue(const ShapeIndex& index,
+                                 const HloInstruction* user);
+
   // Return a single-line string representation of the value.
   std::string ToShortString() const;
   // The returned string only includes the uses once they have been computed.

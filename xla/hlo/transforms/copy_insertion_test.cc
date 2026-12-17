@@ -44,6 +44,7 @@ limitations under the License.
 #include "xla/hlo/analysis/hlo_alias_analysis.h"
 #include "xla/hlo/analysis/hlo_ordering.h"
 #include "xla/hlo/analysis/hlo_reachability.h"
+#include "xla/hlo/analysis/passthrough_invariance_test_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -77,6 +78,14 @@ class CopyInsertionTestPeer {
       CopyInsertion& copy_insertion, HloModule* module) {
     return copy_insertion.AddCopiesToResolveInterference(
         module, /*execution_threads=*/{});
+  }
+
+  static absl::StatusOr<HloInstruction*> DeepCopyForUsers(
+      CopyInsertion& copy_insertion, HloInstruction* instruction,
+      const ShapeTree<bool>* indices_to_copy = nullptr, bool update_root = true,
+      ShapeTree<HloInstruction*>* copies_added = nullptr) {
+    return copy_insertion.DeepCopyForUsers(instruction, indices_to_copy,
+                                           update_root, copies_added);
   }
 };
 
@@ -6831,6 +6840,8 @@ ENTRY main {
 )";
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(hlo_string));
+  ExpectPassthroughAnalysisInvariance(*module, &alias_info_,
+                                      IsTestPassthroughCustomCall);
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloAliasAnalysis> alias_analysis,
                        HloAliasAnalysis::Run(module.get(), &alias_info_,
                                              IsTestPassthroughCustomCall));
@@ -6890,6 +6901,8 @@ ENTRY main {
 )";
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> cc_mod,
                        ParseAndReturnVerifiedModule(cross_comp_hlo));
+  ExpectPassthroughAnalysisInvariance(*cc_mod, &alias_info_,
+                                      IsTestPassthroughCustomCall);
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloAliasAnalysis> cc_alias,
                        HloAliasAnalysis::Run(cc_mod.get(), &alias_info_,
                                              IsTestPassthroughCustomCall));
@@ -6929,6 +6942,8 @@ ENTRY main {
 )";
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(hlo_string));
+  ExpectPassthroughAnalysisInvariance(*module, &alias_info_,
+                                      IsTestPassthroughCustomCall);
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloAliasAnalysis> alias_analysis,
                        HloAliasAnalysis::Run(module.get(), &alias_info_,
                                              IsTestPassthroughCustomCall));
@@ -6962,6 +6977,8 @@ ENTRY main {
 )";
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> root_mod,
                        ParseAndReturnVerifiedModule(root_hlo));
+  ExpectPassthroughAnalysisInvariance(*root_mod, &alias_info_,
+                                      IsTestPassthroughCustomCall);
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloAliasAnalysis> root_alias,
                        HloAliasAnalysis::Run(root_mod.get(), &alias_info_,
                                              IsTestPassthroughCustomCall));
@@ -7008,6 +7025,8 @@ ENTRY main {
 )";
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> root_call_mod,
                        ParseAndReturnVerifiedModule(root_call_hlo));
+  ExpectPassthroughAnalysisInvariance(*root_call_mod, &alias_info_,
+                                      IsTestPassthroughCustomCall);
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloAliasAnalysis> root_call_alias,
                        HloAliasAnalysis::Run(root_call_mod.get(), &alias_info_,
                                              IsTestPassthroughCustomCall));
@@ -7060,6 +7079,8 @@ ENTRY main {
 )";
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> same_mod,
                        ParseAndReturnVerifiedModule(same_list_hlo));
+  ExpectPassthroughAnalysisInvariance(*same_mod, &alias_info_,
+                                      IsTestPassthroughCustomCall);
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloAliasAnalysis> same_alias,
                        HloAliasAnalysis::Run(same_mod.get(), &alias_info_,
                                              IsTestPassthroughCustomCall));
@@ -7114,6 +7135,8 @@ ENTRY main {
 )";
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> unsch_mod,
                        ParseAndReturnVerifiedModule(unscheduled_hlo));
+  ExpectPassthroughAnalysisInvariance(*unsch_mod, &alias_info_,
+                                      IsTestPassthroughCustomCall);
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloAliasAnalysis> unsch_alias,
                        HloAliasAnalysis::Run(unsch_mod.get(), &alias_info_,
                                              IsTestPassthroughCustomCall));
@@ -7511,6 +7534,106 @@ ENTRY main {
             FindInstruction(module.get(), "c0"));
   EXPECT_EQ(FindInstruction(module.get(), "t1")->operand(0),
             FindInstruction(module.get(), "c1"));
+}
+
+// Verifies that `RelativeLocationAnalysis::CompareEntries` unwraps a
+// passthrough computation root when checking whether a conditional branch write
+// intercepts a parameter value used by the unwrapped root `kConditional`.
+TEST_F(CopyInsertionTest,
+       CopyRemoverCompareEntriesUnwrapsPassthroughRootConditional) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule PassthroughRootConditionalIntercept
+
+branch_0 {
+  bp0 = (s32[2]{0}) parameter(0)
+  g0 = s32[2]{0} get-tuple-element(bp0), index=0
+  neg = s32[2]{0} negate(g0)
+  ROOT t0 = (s32[2]{0}) tuple(neg)
+}
+
+branch_1 {
+  bp1 = (s32[2]{0}) parameter(0)
+  g1 = s32[2]{0} get-tuple-element(bp1), index=0
+  c1 = s32[2]{0} copy(g1)
+  ROOT t1 = (s32[2]{0}) tuple(c1)
+}
+
+ENTRY main {
+  idx = s32[] parameter(0)
+  p1 = s32[2]{0} parameter(1)
+  p2 = s32[2]{0} parameter(2)
+  tup1 = (s32[2]{0}) tuple(p2)
+  tup2 = (s32[2]{0}) tuple(p1)
+  cond = (s32[2]{0}) conditional(idx, tup1, tup2),
+      branch_computations={branch_0, branch_1}
+  ROOT m_root = (s32[2]{0}) custom-call(cond), custom_call_target="passthrough"
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloAliasAnalysis> alias_analysis,
+                       HloAliasAnalysis::Run(module.get(), &alias_info_,
+                                             IsTestPassthroughCustomCall));
+  DependencyHloOrdering ordering(module.get());
+  CopyRemover copy_remover(*module, *alias_analysis, &alias_info_, &ordering,
+                           /*execution_threads=*/{});
+  EXPECT_FALSE(copy_remover.TryElideCopy(FindInstruction(module.get(), "c1")));
+}
+
+// Verifies that `RelativeLocationAnalysis::ForceRuntimeOrder` refuses to add a
+// control dependency out of an instruction whose output feeds a passthrough
+// computation root.
+TEST_F(CopyInsertionTest, CopyRemoverForceRuntimeOrderUnwrapsPassthroughRoot) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule PassthroughRootForceOrder
+
+ENTRY main {
+  p0 = f32[8]{0} parameter(0)
+  u = f32[2]{0} parameter(1)
+  z = s32[] constant(0)
+  tok = token[] after-all()
+  x = f32[8]{0} add(p0, p0)
+  c = f32[8]{0} copy(x)
+  dus = f32[8]{0} dynamic-update-slice(c, u, z)
+  outf = token[] outfeed(dus, tok)
+  op_root = f32[8]{0} negate(x)
+  ROOT m_root = f32[8]{0} custom-call(op_root), custom_call_target="passthrough"
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloAliasAnalysis> alias_analysis,
+                       HloAliasAnalysis::Run(module.get(), &alias_info_,
+                                             IsTestPassthroughCustomCall));
+  DependencyHloOrdering ordering(module.get());
+  CopyRemover copy_remover(*module, *alias_analysis, &alias_info_, &ordering,
+                           /*execution_threads=*/{});
+  EXPECT_FALSE(copy_remover.TryElideCopy(FindInstruction(module.get(), "c")));
+  EXPECT_THAT(FindInstruction(module.get(), "op_root")->control_successors(),
+              IsEmpty());
+}
+
+TEST_F(CopyInsertionTest, DeepCopyForUsersUpdateRootFalsePreservesRoot) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule DeepCopyForUsersNoRootUpdate
+
+ENTRY main {
+  ROOT p0 = f32[8]{0} parameter(0)
+  u = f32[8]{0} negate(p0)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloComputation* entry = module->entry_computation();
+  HloInstruction* p0 = FindInstruction(module.get(), "p0");
+  HloInstruction* u = FindInstruction(module.get(), "u");
+  CopyInsertion copy_insertion(&alias_info_);
+  ASSERT_OK_AND_ASSIGN(HloInstruction * copy,
+                       CopyInsertionTestPeer::DeepCopyForUsers(
+                           copy_insertion, p0, /*indices_to_copy=*/nullptr,
+                           /*update_root=*/false));
+  EXPECT_EQ(entry->root_instruction(), p0);
+  EXPECT_EQ(u->operand(0), copy);
 }
 
 }  // namespace

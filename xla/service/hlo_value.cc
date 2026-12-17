@@ -119,30 +119,6 @@ std::string HloValue::ToString(int indent) const {
 
 namespace {
 
-// Returns true if the instruction 'user' may use the value at the given
-// ShapeIndex in the given operand. Generally, instruction which pass through
-// values transparently without reading the value are not considered to use the
-// value.
-bool MayUseOperandValue(const ShapeIndex& index, const HloInstruction* user) {
-  switch (user->opcode()) {
-    case HloOpcode::kGetTupleElement:
-    case HloOpcode::kCopy:
-      // These instructions only access the top-level values of their
-      // operand. Non-top-level (nested) values are passed through
-      // transparently.
-      return index.empty();
-    case HloOpcode::kTuple:
-      // These instructions always pass through their operands transparently.
-      return false;
-
-    default:
-      // Although call (HloOpcode::kCall) and while (HloOpcode::kWhile)
-      // instructions pass through their operands as are all other opcode types,
-      // they are considered uses.
-      return true;
-  }
-}
-
 // The shared list of a tuple shaped instruction's nested value users
 // amortizes one scan of a long user list across the many values nested in
 // that instruction, which otherwise each scan it. Below this many users the
@@ -181,7 +157,8 @@ class HloValue::UseCache {
       // ones, so any nested index stands for all of them.
       const ShapeIndex nested_index({0});
       for (HloInstruction* const user : instruction->users()) {
-        if ((!IsPassthrough(user) && MayUseOperandValue(nested_index, user)) ||
+        if ((!IsPassthrough(user) &&
+             HloValue::MayUseOperandValue(nested_index, user)) ||
             user->IsRoot()) {
           it->second.push_back(user);
         }
@@ -224,6 +201,27 @@ class HloValue::UseCache {
   for (HloValue* value : values) {
     DCHECK(value->uses_ == nullptr) << value->ToShortString();
     value->uses_ = std::make_unique<Uses>(value->ComputeUses(&use_cache));
+  }
+}
+
+/*static*/ bool HloValue::MayUseOperandValue(const ShapeIndex& index,
+                                             const HloInstruction* user) {
+  switch (user->opcode()) {
+    case HloOpcode::kGetTupleElement:
+    case HloOpcode::kCopy:
+      // These instructions only access the top-level values of their
+      // operand. Non-top-level (nested) values are passed through
+      // transparently.
+      return index.empty();
+    case HloOpcode::kTuple:
+      // These instructions always pass through their operands transparently.
+      return false;
+
+    default:
+      // Although call (HloOpcode::kCall) and while (HloOpcode::kWhile)
+      // instructions pass through their operands as are all other opcode types,
+      // they are considered uses.
+      return true;
   }
 }
 
@@ -274,7 +272,8 @@ HloValue::Uses HloValue::ComputeUses(UseCache* use_cache) const {
       // or not the root instruction itself actually uses the value.
       const bool is_passthrough_user =
           use_cache != nullptr && use_cache->IsPassthrough(user);
-      if ((is_passthrough_user || !MayUseOperandValue(position.index, user)) &&
+      if ((is_passthrough_user ||
+           !HloValue::MayUseOperandValue(position.index, user)) &&
           !(user->IsRoot() && root_positions.contains(user))) {
         return;
       }
