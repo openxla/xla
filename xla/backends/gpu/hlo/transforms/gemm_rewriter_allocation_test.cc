@@ -16,13 +16,17 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
 
+#include "absl/algorithm/container.h"
 #include "xla/backends/gpu/runtime/gpu_executable.h"
 #include "xla/backends/gpu/tests/hlo_legacy_gpu_test_base.h"
+#include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/service/executable.h"
 #include "xla/stream_executor/device_address_allocator.h"
 #include "xla/stream_executor/stream_executor_address_allocator.h"
@@ -81,6 +85,90 @@ ENTRY AddDotsFunc {
 
   // Bias should be fused into the multiplication.
   CheckNumberOfAllocations(hlo_text, 4);
+  EXPECT_TRUE(RunAndCompare(hlo_text, ErrorSpec{1e-5, 1e-5}));
+}
+
+class CublasLtGemmRewriteAllocationTest : public GemmRewriteAllocationTest {
+ public:
+  DebugOptions GetDebugOptionsForTest() const override {
+    DebugOptions debug_options =
+        GemmRewriteAllocationTest::GetDebugOptionsForTest();
+    debug_options.set_xla_gpu_enable_cublaslt(true);
+    return debug_options;
+  }
+
+  int64_t CountCopies(const HloModule& module) const {
+    int64_t count = 0;
+    for (const HloComputation* computation : module.computations()) {
+      count += absl::c_count_if(computation->instructions(),
+                                [](const HloInstruction* instr) {
+                                  return instr->opcode() == HloOpcode::kCopy;
+                                });
+    }
+    return count;
+  }
+};
+
+TEST_F(CublasLtGemmRewriteAllocationTest,
+       SharedBufferAssignmentThroughBitcast) {
+  const char* hlo_text = R"(
+HloModule SharedBufferAssignmentThroughBitcast
+
+ENTRY AddDotsFunc {
+  x = f32[2,2,4] parameter(0)
+  y = f32[4,2] parameter(1)
+  a = f32[2,2,2] parameter(2)
+  b = f32[2,2,2] parameter(3)
+  bias = f32[2,2,2] add(a, b)
+  dot = f32[2,2,2] dot(x, y), lhs_contracting_dims={2}, rhs_contracting_dims={0}
+  ROOT out = f32[2,2,2] add(dot, bias)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> optimized_module,
+                       GetOptimizedModule(hlo_text));
+  EXPECT_EQ(CountCopies(*optimized_module), 0) << optimized_module->ToString();
+  // Allocations: 4 parameters + 1 shared temp/output (bias reused in-place by
+  // cublasLt matmul through bitcast) + 1 output/workspace = 6 allocations.
+  CheckNumberOfAllocations(hlo_text, 6);
+  EXPECT_TRUE(RunAndCompare(hlo_text, ErrorSpec{1e-5, 1e-5}));
+}
+
+TEST_F(CublasLtGemmRewriteAllocationTest, DonatedParameterBiasSharedInPlace) {
+  const char* hlo_text = R"(
+HloModule DonatedParameterBiasSharedInPlace, input_output_alias={ {}: (2, {}, may-alias) }
+
+ENTRY AddDotsFunc {
+  x = f32[2,2,4] parameter(0)
+  y = f32[4,2] parameter(1)
+  bias = f32[2,2,2] parameter(2)
+  dot = f32[2,2,2] dot(x, y), lhs_contracting_dims={2}, rhs_contracting_dims={0}
+  ROOT out = f32[2,2,2] add(dot, bias)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> optimized_module,
+                       GetOptimizedModule(hlo_text));
+  EXPECT_EQ(CountCopies(*optimized_module), 0) << optimized_module->ToString();
+  // Allocations: 3 parameters (param 2 donated as output) + 1 workspace = 4.
+  CheckNumberOfAllocations(hlo_text, 4);
+  EXPECT_TRUE(RunAndCompare(hlo_text, ErrorSpec{1e-5, 1e-5}));
+}
+
+TEST_F(CublasLtGemmRewriteAllocationTest,
+       ReadOnlyBitcastedParameterBiasHasNoCopy) {
+  const char* hlo_text = R"(
+HloModule ReadOnlyBitcastedParameterBiasHasNoCopy
+
+ENTRY AddDotsFunc {
+  x = f32[2,2,4] parameter(0)
+  y = f32[4,2] parameter(1)
+  bias = f32[2,2,2] parameter(2)
+  dot = f32[2,2,2] dot(x, y), lhs_contracting_dims={2}, rhs_contracting_dims={0}
+  ROOT out = f32[2,2,2] add(dot, bias)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> optimized_module,
+                       GetOptimizedModule(hlo_text));
+  EXPECT_EQ(CountCopies(*optimized_module), 0) << optimized_module->ToString();
   EXPECT_TRUE(RunAndCompare(hlo_text, ErrorSpec{1e-5, 1e-5}));
 }
 
