@@ -412,6 +412,52 @@ TEST_F(MathTest, AtanhSmallValues) {
   ComputeAndCompareR1<float>(&builder, expected, {}, kErrorSpec);
 }
 
+TEST_F(MathTest, AcoshRealNearOne) {
+  XlaBuilder builder(TestName());
+  auto x = ConstantR1<float>(&builder, {1.0f + 1e-6f, 1.0f + 1e-4f, 2.0f});
+  Acosh(x);
+  std::vector<float> expected = {
+      static_cast<float>(std::acosh(static_cast<double>(1.0f + 1e-6f))),
+      static_cast<float>(std::acosh(static_cast<double>(1.0f + 1e-4f))),
+      static_cast<float>(std::acosh(2.0)),
+  };
+  ComputeAndCompareR1<float>(&builder, expected, {}, ErrorSpec{1e-5, 1e-5});
+}
+
+TEST_F(MathTest, AcoshComplexEdgeCases) {
+  XlaBuilder builder(TestName());
+  auto z = ConstantR1<complex64>(
+      &builder, {complex64(-2.0f, -0.0f), complex64(2e38f, 0.0f),
+                 complex64(-0.5f, 0.25f), complex64(0.0f, -1.0f)});
+  Acosh(z);
+  std::vector<complex64> expected = {
+      complex64(static_cast<float>(std::acosh(2.0)),
+                static_cast<float>(std::numbers::pi)),
+      complex64(static_cast<float>(std::log(2.0) + std::log(2e38)), 0.0f),
+      complex64(0.28139606f, 2.0724051f),
+      complex64(0.8813736f, -static_cast<float>(std::numbers::pi / 2.0)),
+  };
+  ComputeAndCompareR1<complex64>(&builder, expected, {}, ErrorSpec{1e-4, 1e-4});
+}
+
+TEST_F(MathTest, AtanhComplexLargeValues) {
+  {
+    XlaBuilder builder(TestName());
+    auto z = ConstantR1<complex64>(&builder, {complex64(1e8f, 1e8f)});
+    Real(Atanh(z));
+    // Verify the real part (~5e-9) does not cancel to 0.0.
+    ComputeAndCompareR1<float>(&builder, {5e-9f}, {}, ErrorSpec{1e-12, 1e-3});
+  }
+  {
+    XlaBuilder builder(TestName());
+    auto z = ConstantR1<complex64>(&builder, {complex64(1e8f, 1e8f)});
+    Imag(Atanh(z));
+    ComputeAndCompareR1<float>(&builder,
+                               {static_cast<float>(std::numbers::pi / 2.0)}, {},
+                               ErrorSpec{1e-5, 1e-5});
+  }
+}
+
 TEST_F(MathTest, Lgamma) {
   XlaBuilder builder(TestName());
   auto x = ConstantR1<float>(&builder, {1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.5, 1.5,
