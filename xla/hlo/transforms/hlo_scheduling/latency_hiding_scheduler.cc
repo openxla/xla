@@ -2766,6 +2766,57 @@ bool DefaultSchedulerCore::DefaultSchedulingInstructionCrossesOverlapLimit(
   return false;
 }
 
+namespace {
+
+// We preprocess the annotations in two aspects:
+// 1. If annotations are on async-done ops only, move them to the matching
+//    async-start ops for top-down scheduling.
+// 2. Drop annotations if they are on async ops only. This is to prevent
+//    the scheduler to schedule async-start and done right next to each
+//    other without overlapping with other instructions.
+void PreprocessTopDownAnnotations(const HloComputation* comp) {
+  absl::btree_map<Annotation, std::vector<HloInstruction*>> annotation_to_ops;
+  for (HloInstruction* instr : comp->instructions()) {
+    auto annotation = GetSchedulingAnnotation(instr);
+    CHECK_OK(annotation);
+    if (!(*annotation).has_value()) {
+      continue;
+    }
+    annotation_to_ops[**annotation].push_back(instr);
+  }
+  for (auto& [annotation, ops] : annotation_to_ops) {
+    if (absl::c_all_of(ops, [](const HloInstruction* instr) {
+          return instr->opcode() == HloOpcode::kAsyncStart ||
+                 instr->opcode() == HloOpcode::kAsyncDone;
+        })) {
+      VLOG(2) << "Dropping annotations on the following ops because the "
+                 "group contains only async-start, async-done and async "
+                 "intermediary ops: ";
+      for (HloInstruction* instr : ops) {
+        VLOG(2) << " " << instr->name();
+        RemoveSchedulingAnnotation(instr);
+      }
+      continue;
+    }
+    for (HloInstruction* instr : ops) {
+      if (instr->opcode() == HloOpcode::kAsyncDone) {
+        HloInstruction* start = FindStart(instr);
+        CHECK_NE(start, nullptr);
+        auto start_annotation = GetSchedulingAnnotation(start);
+        CHECK_OK(start_annotation);
+        if (!(*start_annotation).has_value()) {
+          VLOG(2) << "Moving annotation from async-done op " << instr->name()
+                  << " to async-start op " << start->name();
+          CHECK_OK(SetSchedulingAnnotation(start, annotation));
+          RemoveSchedulingAnnotation(instr);
+        }
+      }
+    }
+  }
+}
+
+}  // namespace
+
 absl::Status DefaultSchedulerCore::InitializeScheduler(
     const HloModule* module) {
   module_ = module;
@@ -2782,53 +2833,8 @@ absl::Status DefaultSchedulerCore::InitializeScheduler(
     reachability_cache_.clear();
   }
   if (top_down_scheduling_) {
-    // We preprocess the annotations in two aspects:
-    // 1. If annotations are on async-done ops only, move them to the matching
-    //    async-start ops for top-down scheduling.
-    // 2. Drop annotations if they are on async ops only. This is to prevent
-    //    the scheduler to schedule async-start and done right next to each
-    //    other without overlapping with other instructions.
     for (const HloComputation* comp : module->computations()) {
-      absl::btree_map<Annotation, std::vector<HloInstruction*>>
-          annotation_to_ops;
-      for (HloInstruction* instr : comp->instructions()) {
-        auto annotation = GetSchedulingAnnotation(instr);
-        CHECK_OK(annotation);
-        if (!(*annotation).has_value()) {
-          continue;
-        }
-        annotation_to_ops[**annotation].push_back(instr);
-      }
-      for (auto& [annotation, ops] : annotation_to_ops) {
-        if (absl::c_all_of(ops, [](const HloInstruction* instr) {
-              return instr->opcode() == HloOpcode::kAsyncStart ||
-                     instr->opcode() == HloOpcode::kAsyncDone;
-            })) {
-          VLOG(2) << "Dropping annotations on the following ops because the "
-                     "group contains only async-start, async-done and async "
-                     "intermediary ops: ";
-          for (HloInstruction* instr : ops) {
-            VLOG(2) << " " << instr->name();
-            RemoveSchedulingAnnotation(instr);
-          }
-          continue;
-        }
-        for (HloInstruction* instr : ops) {
-          if (instr->opcode() == HloOpcode::kAsyncDone) {
-            HloInstruction* start = FindStart(instr);
-            CHECK_NE(start, nullptr);
-            auto start_annotation = GetSchedulingAnnotation(start);
-            CHECK_OK(start_annotation);
-            if (!(*start_annotation).has_value()) {
-              VLOG(2) << "Moving annotation from async-done op "
-                      << instr->name() << " to async-start op "
-                      << start->name();
-              CHECK_OK(SetSchedulingAnnotation(start, annotation));
-              RemoveSchedulingAnnotation(instr);
-            }
-          }
-        }
-      }
+      PreprocessTopDownAnnotations(comp);
     }
   }
   annotation_tracker_ = std::make_unique<AnnotationTracker>(module);
@@ -2842,6 +2848,15 @@ absl::Status DefaultSchedulerCore::InitializeScheduler(
     is_default_scheduling_instruction_crosses_overlap_limit_ = true;
   }
   return absl::OkStatus();
+}
+
+void DefaultSchedulerCore::RefreshAnnotations(
+    const HloComputation* computation) {
+  CHECK_NE(module_, nullptr);
+  if (top_down_scheduling_) {
+    PreprocessTopDownAnnotations(computation);
+  }
+  annotation_tracker_ = std::make_unique<AnnotationTracker>(module_);
 }
 
 absl::Status DefaultSchedulerCore::SchedulingStep(

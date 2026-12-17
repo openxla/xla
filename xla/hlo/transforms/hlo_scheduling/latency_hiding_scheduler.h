@@ -761,6 +761,11 @@ class DefaultSchedulerCore : public SchedulerCore {
 
   absl::Status InitializeScheduler(const HloModule* module) override;
 
+  // Refreshes the tracked scheduling annotations after modifying annotations on
+  // `computation`, without rebuilding module-wide memory pressure state or
+  // reachability caches.
+  void RefreshAnnotations(const HloComputation* computation);
+
   absl::Status CaptureScheduleProto() override {
     absl::MutexLock lock(&schedule_proto_mu_);
     schedule_proto_ = ScheduleProto();
