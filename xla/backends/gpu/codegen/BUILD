@@ -17,6 +17,7 @@ load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("//xla:xla.default.bzl", "xla_cc_test")
 load(
     "//xla/tests:build_defs.bzl",
+    "AMD_GPU_DEFAULT_BACKENDS",
     "GPU_DEFAULT_BACKENDS",
     "NVIDIA_GPU_DEFAULT_BACKENDS",
     "xla_test",
@@ -372,8 +373,7 @@ cc_library(
 xla_test(
     name = "thread_block_specialized_test",
     srcs = ["thread_block_specialized_test.cc"],
-    backends = NVIDIA_GPU_DEFAULT_BACKENDS,
-    tags = ["cuda-only"],
+    backends = NVIDIA_GPU_DEFAULT_BACKENDS + AMD_GPU_DEFAULT_BACKENDS,
     deps = [
         ":thread_block_specialized",
         "//xla:error_spec",
@@ -389,7 +389,9 @@ xla_test(
         "//xla/stream_executor:launch_dim",
         "//xla/tests:hlo_pjrt_interpreter_reference_mixin",
         "//xla/tests:xla_internal_test_main",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest",
