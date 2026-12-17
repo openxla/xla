@@ -552,6 +552,134 @@ TEST_F(CollectiveTransformationReordererTest,
               ElementsAre(2147483650, 4));
 }
 
+TEST_F(CollectiveTransformationReordererTest,
+       PreservesAttributesMetadataOriginalValueAndStripsWindowBounds) {
+  constexpr absl::string_view kHloString = R"hlo(
+  HloModule module
+  add {
+    a = bf16[] parameter(0)
+    b = bf16[] parameter(1)
+    ROOT s = bf16[] add(a, b)
+  }
+  // CHECK-LABEL: ENTRY %entry
+  // CHECK-DAG: %[[TOK:.*]] = token[] after-all()
+  // CHECK-DAG: %[[AG_R0:.*]] = bf16[2048,4,1024]{{.*}} reshape(%ag_in), frontend_attributes={allow_excess_precision="false",r0_attr="1"}, metadata={op_name="ag_r0"}
+  // CHECK-DAG: %[[AG_R1:.*]] = bf16[2048,4,8,128]{{.*}} reshape(%[[AG_R0]]), frontend_attributes={allow_excess_precision="false",r1_attr="2"}, metadata={op_name="ag_r1"}
+  // CHECK-DAG: %[[NEW_AG:.*]] = bf16[2048,32,8,128]{{.*}} all-gather(%[[AG_R1]]), channel_id=1, replica_groups={{[{][{]}}0,1,2,3,4,5,6,7{{[}][}]}}, dimensions={1}, frontend_attributes={_xla_spmd_generated="true",allow_excess_precision="false",r1_attr="2"}, control-predecessors={%[[TOK]]}, origin={{[{][{]}}"orig_ag_out"{{[}][}]}}, metadata={op_name="spmd_ag"}
+  // CHECK-DAG: %[[NEW_AR:.*]] = bf16[16384,3072,2]{{.*}} all-reduce(%ar_in), channel_id=2, replica_groups={{[{][{]}}0,1,2,3,4,5,6,7{{[}][}]}}, to_apply=%add, frontend_attributes={_xla_spmd_generated="true"}, control-predecessors={%[[TOK]]}, metadata={op_name="spmd_ar"}
+  // CHECK-DAG: %[[AR_R0:.*]] = bf16[16384,6144]{{.*}} reshape(%[[NEW_AR]]), frontend_attributes={allow_excess_precision="false",ar0_attr="1"}, metadata={op_name="ar_r0"}
+  // CHECK-DAG: %[[AR_R1:.*]] = bf16[1,16384,6144]{{.*}} reshape(%[[AR_R0]]), frontend_attributes={allow_excess_precision="false",ar1_attr="2"}, origin={{[{][{]}}"orig_ar_out"{{[}][}]}}, metadata={op_name="ar_r1"}
+  // CHECK-DAG: %[[SINK:.*]] = token[] after-all(), control-predecessors={%[[NEW_AG]], %[[AR_R1]]}
+  ENTRY entry {
+    tok = token[] after-all()
+    ag_in = bf16[8,32,8,4,1024] parameter(0)
+    ag = bf16[8,32,8,32,1024] all-gather(ag_in), dimensions={3}, replica_groups={{0,1,2,3,4,5,6,7}}, channel_id=1, frontend_attributes={_xla_spmd_generated="true", input_window_bounds="8,32,8,4,1024", iteration_bounds="1", kernel_window_bounds="1", output_reverse_dimensions="0", output_window_bounds="8,32,8,32,1024"}, metadata={op_name="spmd_ag"}
+    ag_r0 = bf16[2048,32,1024] reshape(ag), frontend_attributes={allow_excess_precision="false", output_window_bounds="2048,32,1024", r0_attr="1"}, metadata={op_name="ag_r0"}
+    ag_r1 = bf16[2048,32,8,128] reshape(ag_r0), control-predecessors={tok}, frontend_attributes={allow_excess_precision="false", kernel_window_bounds="1", output_window_bounds="2048,32,8,128", r1_attr="2"}, metadata={op_name="ag_r1"}, origin={{"orig_ag_out"}}
+    ar_in = bf16[16384,3072,2] parameter(1)
+    ar_r0 = bf16[16384,6144] reshape(ar_in), frontend_attributes={allow_excess_precision="false", ar0_attr="1", input_window_bounds="16384,3072,2"}, metadata={op_name="ar_r0"}
+    ar_r1 = bf16[1,16384,6144] reshape(ar_r0), frontend_attributes={allow_excess_precision="false", ar1_attr="2", output_window_bounds="1,16384,6144"}, metadata={op_name="ar_r1"}
+    ar = bf16[1,16384,6144] all-reduce(ar_r1), channel_id=2, replica_groups={{0,1,2,3,4,5,6,7}}, to_apply=add, control-predecessors={tok}, frontend_attributes={_xla_spmd_generated="true", iteration_bounds="1", kernel_window_bounds="1", output_reverse_dimensions="0", output_window_bounds="1,16384,6144"}, metadata={op_name="spmd_ar"}, origin={{"orig_ar_out"}}
+    c0 = s32[] constant(0)
+    ds = bf16[1,16384,384] dynamic-slice(ar, c0, c0, c0), dynamic_slice_sizes={1,16384,384}
+    sink = token[] after-all(), control-predecessors={ag_r1, ar}
+    ROOT out = (bf16[2048,32,8,128], bf16[1,16384,384], token[]) tuple(ag_r1, ds, sink)
+  }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloString));
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       RunCollectiveTransformationReorderer(module.get()));
+  EXPECT_TRUE(changed);
+  ASSERT_OK(HloVerifier(false, true).Run(module.get()).status());
+  EXPECT_THAT(RunFileCheck(module->ToString(), kHloString), IsOkAndHolds(true));
+}
+
+TEST_F(CollectiveTransformationReordererTest,
+       RespectsControlDependenciesOnCollectivesAndIntermediateReshapes) {
+  constexpr absl::string_view kHloString = R"hlo(
+  HloModule module
+  add {
+    a = bf16[] parameter(0)
+    b = bf16[] parameter(1)
+    ROOT s = bf16[] add(a, b)
+  }
+  ENTRY entry {
+    tok = token[] after-all()
+    ag0_in = bf16[8,32,8,4,1024] parameter(0)
+    ag0 = bf16[8,32,8,32,1024] all-gather(ag0_in), dimensions={3}, replica_groups={{0,1,2,3,4,5,6,7}}, channel_id=1, control-predecessors={tok}
+    ag0_r0 = bf16[2048,32,1024] reshape(ag0)
+
+    ag1_in = bf16[8,32,8,4,1024] parameter(1)
+    ag1 = bf16[8,32,8,32,1024] all-gather(ag1_in), dimensions={3}, replica_groups={{0,1,2,3,4,5,6,7}}, channel_id=2
+    ag1_r0 = bf16[2048,32,1024] reshape(ag1), control-predecessors={tok}
+    ag1_r1 = bf16[2048,32,8,128] reshape(ag1_r0)
+
+    ar_in = bf16[16384,3072,2] parameter(2)
+    ar_r0 = bf16[16384,6144] reshape(ar_in), control-predecessors={tok}
+    ar_r1 = bf16[1,16384,6144] reshape(ar_r0)
+    ar = bf16[1,16384,6144] all-reduce(ar_r1), channel_id=3, replica_groups={{0,1,2,3,4,5,6,7}}, to_apply=add
+    c0 = s32[] constant(0)
+    ds = bf16[1,16384,384] dynamic-slice(ar, c0, c0, c0), dynamic_slice_sizes={1,16384,384}
+    ROOT out = (bf16[2048,32,1024], bf16[2048,32,8,128], bf16[1,16384,384]) tuple(ag0_r0, ag1_r1, ds)
+  }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloString));
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       RunCollectiveTransformationReorderer(module.get()));
+  EXPECT_TRUE(changed);
+  ASSERT_OK(HloVerifier(false, true).Run(module.get()).status());
+
+  HloComputation* entry = module->entry_computation();
+  int all_gather_count = 0;
+  int all_reduce_count = 0;
+  for (const HloInstruction* inst : entry->instructions()) {
+    if (inst->opcode() == HloOpcode::kAllGather) {
+      ++all_gather_count;
+    } else if (inst->opcode() == HloOpcode::kAllReduce) {
+      ++all_reduce_count;
+    }
+  }
+  EXPECT_EQ(all_gather_count, 2);
+  EXPECT_EQ(all_reduce_count, 1);
+
+  const HloInstruction* root = entry->root_instruction();
+  // ag0 had a control dependency, so ag0 -> ag0_r0 is not reordered.
+  EXPECT_THAT(root->operand(0), op::Reshape(op::AllGather(op::Parameter(0))));
+  // ag1_r0 had a control dependency, so only ag1_r0 moves before ag1 and ag1_r1
+  // stays after the replacement all-gather.
+  EXPECT_THAT(root->operand(1),
+              op::Reshape(op::AllGather(op::Reshape(op::Parameter(1)))));
+  EXPECT_EQ(root->operand(1)->operand(0)->control_predecessors().size(), 1);
+  // ar_r0 had a control dependency, so only ar_r1 moves after ar and ar_r0
+  // stays before the replacement all-reduce.
+  EXPECT_THAT(root->operand(2)->operand(0),
+              op::Reshape(op::AllReduce(op::Reshape(op::Parameter(2)))));
+  EXPECT_EQ(root->operand(2)
+                ->operand(0)
+                ->operand(0)
+                ->operand(0)
+                ->control_predecessors()
+                .size(),
+            1);
+
+  // A ROOT all-gather with a dead reshape user must not be reordered or
+  // removed.
+  constexpr absl::string_view kRootAgWithDeadReshape = R"hlo(
+  HloModule root_ag_module
+  ENTRY entry {
+    ag_in = bf16[8,32,8,4,1024] parameter(0)
+    ROOT ag = bf16[8,32,8,32,1024] all-gather(ag_in), dimensions={3}, replica_groups={{0,1,2,3,4,5,6,7}}, channel_id=1
+    dead_r0 = bf16[2048,32,1024] reshape(ag)
+  }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> root_ag_module,
+                       ParseAndReturnVerifiedModule(kRootAgWithDeadReshape));
+  EXPECT_THAT(RunCollectiveTransformationReorderer(root_ag_module.get()),
+              IsOkAndHolds(false));
+}
+
 }  // namespace
 
 }  // namespace xla
