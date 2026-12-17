@@ -36,10 +36,11 @@ limitations under the License.
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "google/protobuf/text_format.h"
-#include "triton/Version.h"
 #include "xla/autotuning.pb.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
+#include "xla/backends/gpu/codegen/triton/triton_build_config.h"
 #include "xla/backends/gpu/codegen/triton/triton_gemm_config.h"
+#include "xla/backends/gpu/codegen/triton/triton_version.h"
 #include "xla/backends/gpu/core/autotuner/triton/cost_model_config_optimization.h"
 #include "xla/backends/gpu/core/autotuner/triton/dot_search_space.h"
 #include "xla/backends/gpu/core/autotuner/triton/triton_configs.h"
@@ -728,6 +729,9 @@ absl::StatusOr<std::unique_ptr<HloModule>> TritonBackend::RunHloPasses(
 }
 
 bool TritonBackend::IsSupported(const HloInstruction& instr) {
+  if (!IsTritonEnabledInBuild()) {
+    return false;
+  }
   if (instr.opcode() != HloOpcode::kFusion) {
     return false;
   }
@@ -801,7 +805,9 @@ bool TritonBackend::IsSupported(const HloInstruction& instr) {
   return true;
 }
 
-std::string TritonBackend::version() const { return TRITON_VERSION; }
+std::string TritonBackend::version() const {
+  return std::string(GetTritonVersion());
+}
 
 }  // namespace gpu
 }  // namespace xla
