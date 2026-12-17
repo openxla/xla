@@ -94,5 +94,47 @@ ENTRY main {
   EXPECT_FALSE(IsXlaLateCall(non_call));
 }
 
+TEST_F(HloParallelUtilsTest, IsStubCallIdentifiesParallelCompileStubCalls) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule stub_predicate_test
+
+stub.0 {
+  p0 = f32[4] parameter(0)
+  ROOT cc = f32[4] custom-call(p0), custom_call_target="stub"
+}
+
+other_cc_callee {
+  p0 = f32[4] parameter(0)
+  ROOT cc = f32[4] custom-call(p0), custom_call_target="other"
+}
+
+regular_callee {
+  p0 = f32[4] parameter(0)
+  ROOT out = f32[4] negate(p0)
+}
+
+ENTRY main {
+  x = f32[4] parameter(0)
+  c_stub = f32[4] call(x), to_apply=stub.0
+  c_other_cc = f32[4] call(x), to_apply=other_cc_callee
+  c_regular = f32[4] call(x), to_apply=regular_callee
+  direct_stub_cc = f32[4] custom-call(x), custom_call_target="stub"
+  ROOT res = (f32[4], f32[4], f32[4], f32[4]) tuple(c_stub, c_other_cc, c_regular, direct_stub_cc)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+
+  EXPECT_TRUE(IsStubCall(
+      module->entry_computation()->GetInstructionWithName("c_stub")));
+  EXPECT_FALSE(IsStubCall(
+      module->entry_computation()->GetInstructionWithName("c_other_cc")));
+  EXPECT_FALSE(IsStubCall(
+      module->entry_computation()->GetInstructionWithName("c_regular")));
+  EXPECT_FALSE(IsStubCall(
+      module->entry_computation()->GetInstructionWithName("direct_stub_cc")));
+}
+
 }  // namespace
 }  // namespace xla::parallel

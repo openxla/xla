@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/hlo/parallel/hlo_parallel_utils.h"
 
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 
@@ -26,6 +27,12 @@ bool HasXlaLateInlineableAttr(const HloInstruction* inst) {
 
 bool IsXlaLateCall(const HloInstruction* inst) {
   return inst->opcode() == HloOpcode::kCall && HasXlaLateInlineableAttr(inst);
+}
+
+bool IsStubCall(const HloInstruction* inst) {
+  return inst->opcode() == HloOpcode::kCall &&
+         inst->to_apply()->root_instruction()->IsCustomCall(
+             kStubCustomCallTarget);
 }
 
 }  // namespace xla::parallel

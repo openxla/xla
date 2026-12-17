@@ -24,6 +24,7 @@ namespace xla::parallel {
 inline constexpr absl::string_view kInlineableAttr = "inlineable";
 inline constexpr absl::string_view kXlaEarlyInlinePolicy = "xla_early";
 inline constexpr absl::string_view kXlaLateInlinePolicy = "xla_late";
+inline constexpr absl::string_view kStubCustomCallTarget = "stub";
 
 // Returns true if `inst` carries `frontend_attributes={inlineable="xla_late"}`.
 bool HasXlaLateInlineableAttr(const HloInstruction* inst);
@@ -31,6 +32,11 @@ bool HasXlaLateInlineableAttr(const HloInstruction* inst);
 // Returns true if `inst` is a `kCall` instruction annotated with
 // `inlineable="xla_late"`.
 bool IsXlaLateCall(const HloInstruction* inst);
+
+// Returns true if `inst` is a `kCall` instruction targeting a parallel-compile
+// stub computation (whose root is `custom-call(...,
+// custom_call_target="stub")`).
+bool IsStubCall(const HloInstruction* inst);
 
 }  // namespace xla::parallel
 

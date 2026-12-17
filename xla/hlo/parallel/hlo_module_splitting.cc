@@ -40,9 +40,11 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/parallel/hlo_linking_manifest.h"
+#include "xla/hlo/parallel/hlo_parallel_utils.h"
 #include "xla/service/compilation_environments.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/status_macros.h"
+#include "xla/util.h"
 
 namespace xla::parallel {
 namespace {
@@ -83,21 +85,50 @@ absl::StatusOr<std::unique_ptr<HloComputation>> CreateCalleeStub(
 
   comp_builder.AddInstruction(HloInstruction::CreateCustomCall(
       callee->root_instruction()->shape(), operands,
-      /*custom_call_target=*/kStubPrefix));
+      /*custom_call_target=*/kStubCustomCallTarget));
   return comp_builder.Build();
 }
 
-// Returns all `kCall` instructions in the given computation.
-std::vector<const HloInstruction*> CollectCallInstructions(
-    const HloComputation* computation) {
-  // TODO: b/419473710 - Maybe guarantee order of operand traversal?
+struct CollectedCalls {
   std::vector<const HloInstruction*> call_sites;
-  for (const HloInstruction* caller : computation->MakeInstructionPostOrder()) {
-    if (caller->opcode() == HloOpcode::kCall) {
-      call_sites.push_back(caller);
+  absl::flat_hash_set<const HloComputation*> non_split_callees;
+};
+
+// Returns all `kCall` instructions reachable from `computation` on the same
+// execution thread (including through non-split subcomputations such as
+// non-split `kCall`, `kWhile`, and `kConditional`) that should be split into
+// separate submodules, along with all computations reached via non-split edges.
+CollectedCalls CollectCallInstructions(const HloComputation* computation,
+                                       const HloPredicate& should_split_call) {
+  // TODO: b/419473710 - Maybe guarantee order of operand traversal?
+  CollectedCalls result;
+  absl::flat_hash_set<const HloComputation*> visited;
+  std::vector<const HloComputation*> worklist = {computation};
+  while (!worklist.empty()) {
+    const HloComputation* current = worklist.back();
+    worklist.pop_back();
+    if (!visited.insert(current).second) {
+      continue;
+    }
+    std::vector<const HloComputation*> to_visit;
+    for (const HloInstruction* inst : current->MakeInstructionPostOrder()) {
+      if (inst->opcode() == HloOpcode::kCall &&
+          (should_split_call == nullptr || should_split_call(inst))) {
+        result.call_sites.push_back(inst);
+        continue;
+      }
+      for (const HloComputation* subcomputation : inst->called_computations()) {
+        result.non_split_callees.insert(subcomputation);
+        if (subcomputation->execution_thread() == current->execution_thread()) {
+          to_visit.push_back(subcomputation);
+        }
+      }
+    }
+    for (auto it = to_visit.rbegin(); it != to_visit.rend(); ++it) {
+      worklist.push_back(*it);
     }
   }
-  return call_sites;
+  return result;
 }
 
 // Composes two maps into one. The first map's value type must be second map's
@@ -134,22 +165,24 @@ absl::Status MergeMapInto(absl::flat_hash_map<K, V>& into,
 }
 }  // namespace
 
-// Assigns entry & all kCall-ed computations to splits in stable way.
+// Assigns entry & all split kCall-ed computations to splits in stable way.
 // Computations are assigned to exactly one split.
 //
-// Other computations, not explicitly kCall-ed, are not assigned and will be
-// cloned with any explicitly assigned computation that depends on them. Note
+// Other computations, not explicitly split via kCall, are not assigned and will
+// be cloned with any explicitly assigned computation that depends on them. Note
 // that this means that they might be replicated to multiple splits!
 absl::StatusOr<std::vector<absl::flat_hash_set<const HloComputation*>>>
-GroupComputationsForSplitting(const HloModule& module) {
+GroupComputationsForSplitting(const HloModule& module,
+                              HloPredicate should_split_call) {
   std::vector<absl::flat_hash_set<const HloComputation*>> result;
 
   const HloComputation* entry_computation = module.entry_computation();
   TF_RET_CHECK(entry_computation != nullptr)
       << "Module has no entry computation.";
 
-  // Perform a BFS traversal of the graph along kCall edges.
-  // All other edges are ignored.
+  // Perform a BFS traversal of the graph along split kCall edges.
+  // All other edges are traversed within the current split without creating
+  // new splits.
   std::deque<const HloComputation*> computations_to_visit;
   absl::flat_hash_set<const HloComputation*> seen;
 
@@ -164,16 +197,15 @@ GroupComputationsForSplitting(const HloModule& module) {
     // If grouping is possible, this logic might change.
     result.push_back({current_computation});
 
-    // Process callees.
-    for (const HloInstruction* op : current_computation->instructions()) {
-      if (op->opcode() == HloOpcode::kCall) {
-        const HloComputation* callee = op->to_apply();
-        TF_RET_CHECK(callee != nullptr)
-            << "HloOpcode::kCall has a null callee.";
-        if (!seen.contains(callee)) {
-          seen.insert(callee);
-          computations_to_visit.push_back(callee);
-        }
+    // Process callees (including through non-split subcomputations).
+    for (const HloInstruction* op :
+         CollectCallInstructions(current_computation, should_split_call)
+             .call_sites) {
+      const HloComputation* callee = op->to_apply();
+      TF_RET_CHECK(callee != nullptr) << "HloOpcode::kCall has a null callee.";
+      if (!seen.contains(callee)) {
+        seen.insert(callee);
+        computations_to_visit.push_back(callee);
       }
     }
   }
@@ -181,7 +213,8 @@ GroupComputationsForSplitting(const HloModule& module) {
 }
 
 absl::StatusOr<std::unique_ptr<HloModuleSplit>> CreateHloModuleSplit(
-    const HloModule& module, absl::flat_hash_set<const HloComputation*> split) {
+    const HloModule& module, absl::flat_hash_set<const HloComputation*> split,
+    HloPredicate should_split_call) {
   // If multiple `HloComputation` elements are in a split, we have to worry
   // about their ordering when hashing, or use some ordering-invariant hash.
   CHECK(split.size() == 1)
@@ -203,8 +236,10 @@ absl::StatusOr<std::unique_ptr<HloModuleSplit>> CreateHloModuleSplit(
 
   const HloComputation* computation = *split.begin();
   VLOG(4) << "Splitting out: " << computation->name();
+  CollectedCalls collected_calls =
+      CollectCallInstructions(computation, should_split_call);
   std::vector<const HloInstruction*> call_instructions =
-      CollectCallInstructions(computation);
+      std::move(collected_calls.call_sites);
   // stub -> original callee
   absl::flat_hash_map<const HloComputation*, const HloComputation*> stub_map;
   // original computation -> split computation
@@ -244,7 +279,14 @@ absl::StatusOr<std::unique_ptr<HloModuleSplit>> CreateHloModuleSplit(
     HloComputation* stub_raw_ptr =
         submodule->AddComputationAndUnifyNamesAndIds(std::move(stub),
                                                      /*is_entry=*/false);
-    clone_context.MapComputation(callee, stub_raw_ptr);
+    // Only pre-map `callee` to the stub when no non-split instruction in this
+    // split references `callee`. Otherwise `CloneInContext` must still clone
+    // `callee` once for its non-split callers (and any nested split calls
+    // inside it), and the patch loop below redirects only matching split
+    // `kCall` sites to their stubs.
+    if (!collected_calls.non_split_callees.contains(callee)) {
+      clone_context.MapComputation(callee, stub_raw_ptr);
+    }
     callee_replacements[caller] = stub_raw_ptr;
     stub_map.insert({stub_raw_ptr, callee});
     ++callee_index;
@@ -253,6 +295,21 @@ absl::StatusOr<std::unique_ptr<HloModuleSplit>> CreateHloModuleSplit(
   HloComputation* entry_computation = submodule->AddEntryComputationWithLayouts(
       computation->CloneInContext(clone_context, nullptr,
                                   /*extra_parameters=*/{}, /*suffix=*/""));
+
+  if (computation == module.entry_computation()) {
+    if (module.config().has_entry_computation_layout()) {
+      *submodule->mutable_entry_computation_layout() =
+          module.entry_computation_layout();
+    }
+    submodule->set_input_output_alias_config(
+        module.input_output_alias_config());
+    submodule->set_buffer_donor_config(module.buffer_donor_config());
+    submodule->set_frontend_attributes(module.frontend_attributes());
+    *submodule->metadata() = module.metadata();
+    // Keep the split module's distinct canonical ID (matching
+    // `HloModule::Clone`) so metadata dumps do not collide with `module`.
+    submodule->metadata()->set_canonical_module_id(submodule->unique_id());
+  }
 
   // Patch call sites.
   for (const HloInstruction* caller : call_instructions) {
@@ -280,7 +337,7 @@ absl::StatusOr<std::unique_ptr<HloModuleSplit>> CreateHloModuleSplit(
 }
 
 absl::StatusOr<std::unique_ptr<HloModuleSplitGroup>> CreateHloModuleSplitGroup(
-    const HloModule& module) {
+    const HloModule& module, HloPredicate should_split_call) {
   absl::flat_hash_map<const HloComputation*, const HloModuleSplit*>
       computation_address_book;
   std::vector<std::unique_ptr<HloModuleSplit>> module_splits;
@@ -293,11 +350,12 @@ absl::StatusOr<std::unique_ptr<HloModuleSplitGroup>> CreateHloModuleSplitGroup(
 
   ABSL_ASSIGN_OR_RETURN(
       std::vector<absl::flat_hash_set<const HloComputation*>> splits,
-      GroupComputationsForSplitting(module));
+      GroupComputationsForSplitting(module, should_split_call));
 
   for (const auto& split : splits) {
-    ABSL_ASSIGN_OR_RETURN(auto module_split,
-                          CreateHloModuleSplit(module, split));
+    ABSL_ASSIGN_OR_RETURN(
+        auto module_split,
+        CreateHloModuleSplit(module, split, should_split_call));
     module_splits.push_back(std::move(module_split));
     // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
     for (const auto* original_comp : split) {
