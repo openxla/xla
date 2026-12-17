@@ -23,6 +23,7 @@ limitations under the License.
 
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"
+#include "absl/strings/substitute.h"
 #include "absl/types/span.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
@@ -510,6 +511,27 @@ ENTRY main {
       const Literal result,
       Execute(std::move(module), {&p0, &p1}, /*run_hlo_passes=*/false));
   EXPECT_EQ(result, LiteralUtil::CreateR1<float>({-1.0f, 2.0f, -3.0f, 4.0f}));
+}
+
+TEST_F(CpuEdgeCasesTest, F6Multiply) {
+  constexpr absl::string_view kHloTemplate = R"(
+HloModule m
+
+ENTRY main {
+  x = $0[4] constant({0.5, -2, 1.5, 3})
+  y = $0[4] constant({0.5, -2, 2, -2})
+  m = $0[4] multiply(x, y)
+  ROOT r = f32[4] convert(m)
+}
+)";
+  for (absl::string_view type : {"f6e2m3fn", "f6e3m2fn"}) {
+    SCOPED_TRACE(type);
+    ASSERT_OK_AND_ASSIGN(
+        auto module,
+        ParseAndReturnVerifiedModule(absl::Substitute(kHloTemplate, type)));
+    ASSERT_OK_AND_ASSIGN(const Literal result, Execute(std::move(module), {}));
+    EXPECT_EQ(result, LiteralUtil::CreateR1<float>({0.25f, 4.0f, 3.0f, -6.0f}));
+  }
 }
 
 }  // namespace
