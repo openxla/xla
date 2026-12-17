@@ -15,11 +15,10 @@ limitations under the License.
 
 #include "xla/hlo/builder/lib/constants.h"
 
-#include <gtest/gtest.h>
-
 #include <cstdint>
 #include <limits>
 
+#include <gtest/gtest.h>
 #include "xla/hlo/builder/xla_builder.h"
 #include "xla/hlo/testlib/test.h"
 #include "xla/shape_util.h"
@@ -56,6 +55,28 @@ TEST_F(ConstantsTest, ConstantR0WithTypeF32) {
   ComputeAndCompareR0<float>(&builder, -7, {});
   ConstantR0WithType(&builder, xla::F32, 0.5);
   ComputeAndCompareR0<float>(&builder, 0.5, {});
+}
+
+TEST_F(ConstantsTest, ConstantR0WithTypeC64) {
+  XlaBuilder builder(TestName());
+  ConstantR0WithType(&builder, xla::C64, complex32(2.0f, 3.0f));
+  ComputeAndCompareR0<complex64>(&builder, complex64(2.0f, 3.0f), {});
+}
+
+TEST_F(ConstantsTest, ConstantR0WithTypeF32DoesNotAcceptComplex64) {
+  XlaBuilder builder(TestName());
+  ConstantR0WithType(&builder, xla::F32, complex64(1, 2));
+  auto statusor = builder.Build();
+  ASSERT_FALSE(statusor.ok());
+  EXPECT_THAT(statusor.status().message(), HasSubstr("Invalid cast"));
+}
+
+TEST_F(ConstantsTest, ConstantR0WithTypeF32DoesNotAcceptComplex32) {
+  XlaBuilder builder(TestName());
+  ConstantR0WithType(&builder, xla::F32, complex32(half(1.0f), half(2.0f)));
+  auto statusor = builder.Build();
+  ASSERT_FALSE(statusor.ok());
+  EXPECT_THAT(statusor.status().message(), HasSubstr("Invalid cast"));
 }
 
 TEST_F(ConstantsTest, ScalarLikeS32) {

@@ -5270,12 +5270,10 @@ uint64_t GetNanPayload(T val) {
 template <typename LiteralNativeT, typename LiteralComponentT>
 LiteralNativeT LiteralNativeFromRealImag(LiteralComponentT real,
                                          LiteralComponentT imag) {
-  if constexpr (std::is_same_v<LiteralNativeT,
-                               std::complex<LiteralComponentT>>) {
+  if constexpr (is_complex_v<LiteralNativeT>) {
     return LiteralNativeT(real, imag);
-  } else {
-    return real;
   }
+  return real;
 }
 
 template <typename T>
@@ -5284,8 +5282,9 @@ struct ComponentType {
 };
 
 template <typename T>
-struct ComponentType<std::complex<T>> {
-  using Type = T;
+  requires is_complex_v<T>
+struct ComponentType<T> {
+  using Type = typename T::value_type;
 };
 
 template <typename T>
@@ -5377,8 +5376,7 @@ template <typename LiteralNativeT>
 bool HloParserImpl::CheckParsedValueIsInRange(LocTy loc,
                                               std::complex<double> value) {
   // e.g. `float` for std::complex<float>
-  using LiteralComplexComponentT =
-      decltype(std::real(std::declval<LiteralNativeT>()));
+  using LiteralComplexComponentT = typename ComponentType<LiteralNativeT>::Type;
 
   // We could do simply
   //
@@ -5391,6 +5389,14 @@ bool HloParserImpl::CheckParsedValueIsInRange(LocTy loc,
     if (!std::isfinite(v)) {
       // Skip range-checking for non-finite values.
       return true;
+    }
+
+    // The printer emits the shortest representation that round-trips; it can be
+    // slightly outside the exact finite range (bfloat16 max prints 3.39e+38).
+    auto v_native = static_cast<LiteralComplexComponentT>(v);
+    double v_converted = static_cast<double>(v_native);
+    if (std::isfinite(v_converted)) {
+      v = v_converted;
     }
 
     double min = MinMaxFiniteValue<LiteralComplexComponentT>::min();

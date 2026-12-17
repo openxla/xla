@@ -66,6 +66,7 @@ class ShapeInferenceTest : public ::testing::Test {
   // Some handy scalar shapes.
   const Shape s32_ = ShapeUtil::MakeShape(S32, {});
   const Shape f16_ = ShapeUtil::MakeShape(F16, {});
+  const Shape bf16_ = ShapeUtil::MakeShape(BF16, {});
   const Shape f32_ = ShapeUtil::MakeShape(F32, {});
   const Shape f64_ = ShapeUtil::MakeShape(F64, {});
   const Shape pred_ = ShapeUtil::MakeShape(PRED, {});
@@ -449,11 +450,14 @@ TEST_F(ShapeInferenceTest, Complex) {
   ASSERT_FALSE(complex_shape(pred_, pred_, {}).ok());
   // Component types must match.
   ASSERT_FALSE(complex_shape(f32_, f64_, {}).ok());
-  // Only F32->C64 and F64->C128 supported.
-  ASSERT_FALSE(complex_shape(f16_, f16_, {}).ok());
+  // F32->C64, F64->C128, F16->C32 and BF16->BC32 are supported.
+  ASSERT_OK_AND_ASSIGN(Shape result, complex_shape(f16_, f16_, {}));
+  ASSERT_TRUE(ShapeUtil::Equal(result, ShapeUtil::MakeShape(C32, {})));
+  ASSERT_OK_AND_ASSIGN(result, complex_shape(bf16_, bf16_, {}));
+  ASSERT_TRUE(ShapeUtil::Equal(result, ShapeUtil::MakeShape(BC32, {})));
   // Validate correct uses.
   const Shape c64_32 = ShapeUtil::MakeShape(C64, {32});
-  ASSERT_OK_AND_ASSIGN(Shape result, complex_shape(f32_, f32_, {}));
+  ASSERT_OK_AND_ASSIGN(result, complex_shape(f32_, f32_, {}));
   ASSERT_TRUE(ShapeUtil::Equal(result, ShapeUtil::MakeShape(C64, {})));
   ASSERT_OK_AND_ASSIGN(result, complex_shape(vector_32_, f32_, {}));
   ASSERT_TRUE(ShapeUtil::Equal(result, c64_32));
@@ -1148,7 +1152,10 @@ namespace fft {
 static const char* unsupported_rank = "only supports ranks 1-3";
 static const char* invalid_rank = "requires input of at least same rank";
 static const char* requires_complex_input = "requires complex input type";
-static const char* requires_f32_input = "requires F32 or F64 input type";
+static const char* requires_real_input =
+    "requires F32, F64, F16 or BF16 input type";
+static const char* requires_array_input = "Expected array argument for fft";
+static const char* negative_length = "must be non-negative";
 static const char* dimensions_match = "innermost dimensions match fft_length";
 static const char* innermost_dimension_matches =
     "innermost dimension matches fft_length/2+1";
@@ -1201,8 +1208,12 @@ TEST_F(ShapeInferenceTest, InferFftShapeTestFftTypes) {
   FftType type = FftType::FFT;
   const Shape shape_f32 = ShapeUtil::MakeShape(F32, {16, 8});
   const Shape shape_c128 = ShapeUtil::MakeShape(C128, {16, 8});
+  const Shape shape_c32 = ShapeUtil::MakeShape(C32, {16, 8});
+  const Shape shape_bc32 = ShapeUtil::MakeShape(BC32, {16, 8});
   fft::Fail(shape_f32, type, {16, 8}, fft::requires_complex_input);
   fft::Pass(shape_c128, type, {16, 8}, shape_c128);
+  fft::Pass(shape_c32, type, {16, 8}, shape_c32);
+  fft::Pass(shape_bc32, type, {16, 8}, shape_bc32);
 }
 
 TEST_F(ShapeInferenceTest, InferFftShapeTestIfftRanks) {
@@ -1229,8 +1240,12 @@ TEST_F(ShapeInferenceTest, InferFftShapeTestIfftTypes) {
   FftType type = FftType::IFFT;
   const Shape shape_f32 = ShapeUtil::MakeShape(F32, {16, 8});
   const Shape shape_c128 = ShapeUtil::MakeShape(C128, {16, 8});
+  const Shape shape_c32 = ShapeUtil::MakeShape(C32, {16, 8});
+  const Shape shape_bc32 = ShapeUtil::MakeShape(BC32, {16, 8});
   fft::Fail(shape_f32, type, {16, 8}, fft::requires_complex_input);
   fft::Pass(shape_c128, type, {16, 8}, shape_c128);
+  fft::Pass(shape_c32, type, {16, 8}, shape_c32);
+  fft::Pass(shape_bc32, type, {16, 8}, shape_bc32);
 }
 
 TEST_F(ShapeInferenceTest, InferFftShapeTestRfftRanks) {
@@ -1274,8 +1289,14 @@ TEST_F(ShapeInferenceTest, InferFftShapeTestRfftTypes) {
   FftType type = FftType::RFFT;
   const Shape shape_c64 = ShapeUtil::MakeShape(C64, {16, 8});
   const Shape shape_c128 = ShapeUtil::MakeShape(C128, {16, 8});
-  fft::Fail(shape_c64, type, {16, 8}, fft::requires_f32_input);
-  fft::Fail(shape_c128, type, {16, 8}, fft::requires_f32_input);
+  const Shape shape_f16 = ShapeUtil::MakeShape(F16, {16, 8});
+  const Shape shape_bf16 = ShapeUtil::MakeShape(BF16, {16, 8});
+  const Shape shape_c32 = ShapeUtil::MakeShape(C32, {16, 5});
+  const Shape shape_bc32 = ShapeUtil::MakeShape(BC32, {16, 5});
+  fft::Fail(shape_c64, type, {16, 8}, fft::requires_real_input);
+  fft::Fail(shape_c128, type, {16, 8}, fft::requires_real_input);
+  fft::Pass(shape_f16, type, {16, 8}, shape_c32);
+  fft::Pass(shape_bf16, type, {16, 8}, shape_bc32);
 }
 
 TEST_F(ShapeInferenceTest, InferFftShapeTestIrfftRanks) {
@@ -1319,8 +1340,38 @@ TEST_F(ShapeInferenceTest, InferFftShapeTestIrfftTypes) {
   const Shape shape_f32 = ShapeUtil::MakeShape(F32, {16, 8});
   const Shape shape_c128 = ShapeUtil::MakeShape(C128, {16, 5});
   const Shape shape_f64_out = ShapeUtil::MakeShape(F64, {16, 8});
+  const Shape shape_c32 = ShapeUtil::MakeShape(C32, {16, 5});
+  const Shape shape_bc32 = ShapeUtil::MakeShape(BC32, {16, 5});
+  const Shape shape_f16_out = ShapeUtil::MakeShape(F16, {16, 8});
+  const Shape shape_bf16_out = ShapeUtil::MakeShape(BF16, {16, 8});
   fft::Fail(shape_f32, type, {16, 8}, fft::requires_complex_input);
   fft::Pass(shape_c128, type, {16, 8}, shape_f64_out);
+  fft::Pass(shape_c32, type, {16, 8}, shape_f16_out);
+  fft::Pass(shape_bc32, type, {16, 8}, shape_bf16_out);
+}
+
+TEST_F(ShapeInferenceTest, InferFftShapeTestBufferOperand) {
+  ASSERT_OK_AND_ASSIGN(Shape buffer_shape,
+                       ShapeUtil::MakeValidatedBufferShape(BF16, {16, 8}));
+  fft::Fail(buffer_shape, FftType::FFT, {16, 8}, fft::requires_array_input);
+  fft::Fail(buffer_shape, FftType::RFFT, {16, 8}, fft::requires_array_input);
+  fft::Fail(buffer_shape, FftType::IRFFT, {16, 8}, fft::requires_array_input);
+}
+
+TEST_F(ShapeInferenceTest, InferFftShapeTestNegativeLength) {
+  const Shape shape_f16 = ShapeUtil::MakeShape(F16, {16, 8});
+  fft::Fail(shape_f16, FftType::RFFT, {-4}, fft::negative_length);
+  fft::Fail(shape_f16, FftType::RFFT, {-1}, fft::negative_length);
+
+  // Unbounded dynamic dimensions skip the dimension/length equality check.
+  const Shape unbounded_f16 =
+      ShapeUtil::MakeShape(F16, {Shape::kUnboundedSize}, {true});
+  fft::Fail(unbounded_f16, FftType::RFFT, {-4}, fft::negative_length);
+  fft::Fail(unbounded_f16, FftType::RFFT, {-1}, fft::negative_length);
+
+  const Shape shape_c64 = ShapeUtil::MakeShape(C64, {16, 8});
+  fft::Fail(shape_c64, FftType::FFT, {-8}, fft::negative_length);
+  fft::Fail(shape_c64, FftType::IRFFT, {-8}, fft::negative_length);
 }
 
 TEST_F(ShapeInferenceTest, MapThatChangesElementType) {

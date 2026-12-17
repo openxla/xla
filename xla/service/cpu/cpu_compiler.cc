@@ -1135,6 +1135,7 @@ absl::Status CpuCompiler::RunHloPassesAfterLayoutAssn(
 absl::Status CpuCompiler::RunHloPasses(HloModule* module, bool is_aot_compile,
                                        llvm::TargetMachine* target_machine,
                                        const CompileOptions& compile_options) {
+  ABSL_RETURN_IF_ERROR(VerifyNoUnsupportedStorageComplexTypes(*module, "CPU"));
   TargetMachineFeatures target_machine_features(target_machine);
 
   const bool has_uploader =
@@ -1457,6 +1458,7 @@ CpuCompiler::CompileCpuExecutable(std::unique_ptr<HloModule> module,
     return TraceMeEncode("CpuCompiler::CompileCpuExecutable",
                          {{"name", module->name()}});
   });
+  ABSL_RETURN_IF_ERROR(VerifyNoUnsupportedStorageComplexTypes(*module, "CPU"));
 
   ModuleHook pre_optimization_ir_hook;
   ModuleHook post_optimization_ir_hook;
@@ -1878,6 +1880,8 @@ CpuCompiler::CompileAheadOfTime(std::unique_ptr<HloModule> hlo_module,
   std::vector<std::unique_ptr<CompiledModule>> results;
   VLOG(1) << "Compiling ahead-of-time: " << hlo_module->name();
   if (hlo_module->has_schedule()) {
+    ABSL_RETURN_IF_ERROR(
+        VerifyNoUnsupportedStorageComplexTypes(*hlo_module, "CPU"));
     return results;
   }
 
