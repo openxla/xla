@@ -961,6 +961,8 @@ struct TrackerInfo {
   // dimensions of `tracker.output_shape()`. Degenerate dimensions may not be
   // assigned to any category.
   DotOperandDims dims;
+  // Whether this tracker belongs to a scaled-dot scale operand (operands 2/3).
+  bool is_scale = false;
 };
 
 FusionDecision ShouldFuseConcat(const HloInstruction& concat,
@@ -1151,7 +1153,7 @@ FusionDecision ShouldFuseOperand(HloInstruction* operand,
       }
       return ShouldFuseTranspose(*operand, original_operand, *tracker);
     case HloOpcode::kConcatenate:
-      if (!tracker.has_value()) {
+      if (!tracker.has_value() || tracker->is_scale) {
         return FusionDecision::Forbid(
             "No shape tracker found for concatenate.");
       }
@@ -1477,8 +1479,10 @@ absl::StatusOr<std::variant<Fusion, FusionDecision>> CreateTileableFusion(
     return FusionDecision::Forbid("Cannot tile the dot instruction.");
   }
 
-  // Initialize queue with trackers for the LHS and RHS. Scaled dot scales get
-  // no tracker, so transposes and concatenates are not fused into them.
+  // Initialize queue with trackers for the LHS, RHS, and scaled-dot scale
+  // operands. Scale operands reuse the corresponding LHS/RHS dimension
+  // categories with the scale tensor's shape (transposes are allowed, while
+  // concatenates remain disabled via `is_scale`).
   std::queue<std::pair<HloInstruction*, std::optional<TrackerInfo>>> queue;
   for (int64_t i = 0; i < dot->operand_count(); ++i) {
     HloInstruction* operand = dot->mutable_operand(i);
@@ -1490,6 +1494,14 @@ absl::StatusOr<std::variant<Fusion, FusionDecision>> CreateTileableFusion(
         return FusionDecision::Forbid("Failed to get dot operand dims.");
       }
       tracker = TrackerInfo{ShapeTracker(operand->shape()), i, *dims};
+    } else if (dot->opcode() == HloOpcode::kScaledDot && i < 4) {
+      int64_t base_operand = i - 2;
+      absl::StatusOr<DotOperandDims> dims =
+          DotOperandDims::FromDotOperand(dot, base_operand);
+      if (dims.ok() && dims->SetShape(operand->shape()).ok()) {
+        tracker = TrackerInfo{ShapeTracker(operand->shape()), base_operand,
+                              *dims, /*is_scale=*/true};
+      }
     }
     queue.push({operand, std::move(tracker)});
   }
