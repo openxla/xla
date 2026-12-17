@@ -629,8 +629,11 @@ class BufferAssignment {
   BufferAllocation* GetMutableAssignedAllocation(const HloBuffer& buffer);
 
   // Combines allocations of temporary buffers into one big BufferAllocation.
+  // See BufferAssigner::Options::temp_tuple_alignment.
   absl::Status CombineTempAllocations(
-      std::optional<BufferValue::Color> temp_buffer_color);
+      std::optional<BufferValue::Color> temp_buffer_color,
+      const std::function<std::optional<int64_t>(BufferValue::Color)>&
+          temp_tuple_alignment = {});
 
   void set_fixed_offset_for_buffer(
       absl::Span<const std::optional<int64_t>> fixed_offset_for_buffer) {
@@ -830,6 +833,15 @@ class BufferAssigner {
             GlobalDecreasingSizeBestFitHeap<HloValue>::kSpatial;
     std::optional<BufferAssignment::BufferIsolationOptions> isolation_options;
     std::optional<BufferValue::Color> temp_buffer_color;
+
+    // Optional per-color alignment override for non-empty temporary tuple
+    // buffers (pointer tables). For colors where this returns a value,
+    // non-empty temp tuples are placed together at the end of their combined
+    // temp allocation and aligned to the smaller of the returned value and
+    // their color's alignment, while 0 B empty tuples retain full color
+    // alignment ahead of them.
+    std::function<std::optional<int64_t>(BufferValue::Color)>
+        temp_tuple_alignment;
 
     // The algorithm to use for assigning buffers for computations without a
     // sequential ordering.
