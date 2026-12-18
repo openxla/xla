@@ -157,8 +157,6 @@ struct Descending {
       sizeof(OrderedKey) + sizeof(V) <= sizeof(uint32_t);
   using Packed = std::conditional_t<kFits32, uint32_t, uint64_t>;
   static constexpr int kIdxBits = static_cast<int>(sizeof(V) * 8);
-  static constexpr Packed kIdxMask =
-      static_cast<Packed>(static_cast<V>(~V{0}));
 
   struct KVT {
     Packed packed;
@@ -166,7 +164,7 @@ struct Descending {
 
   static __device__ __forceinline__ KVT Make(T x, V idx) {
     OrderedKey ok = details::OrderedTraits<T>::ToOrdered(x);
-    Packed inv_idx = static_cast<Packed>(static_cast<V>(~idx)) & kIdxMask;
+    Packed inv_idx = static_cast<Packed>(static_cast<V>(~idx));
     return {(static_cast<Packed>(ok) << kIdxBits) | inv_idx};
   }
   static __device__ __forceinline__ T Key(const KVT& kv) {
@@ -174,7 +172,7 @@ struct Descending {
         static_cast<OrderedKey>(kv.packed >> kIdxBits));
   }
   static __device__ __forceinline__ uint32_t Idx(const KVT& kv) {
-    return static_cast<uint32_t>(static_cast<V>(~(kv.packed & kIdxMask)));
+    return static_cast<uint32_t>(static_cast<V>(~kv.packed));
   }
 
   __device__ __forceinline__ static bool cmp(const KVT& lhs, const KVT& rhs) {
@@ -211,8 +209,14 @@ struct PartialOrderDescending {
 
   static __device__ __forceinline__ KVT ShflDown(const KVT& kv,
                                                  uint32_t offset) {
-    return {GpuShuffle<ShflType::kDown>(kv.key, offset),
-            GpuShuffle<ShflType::kDown>(kv.idx, offset)};
+    if constexpr (sizeof(KVT) == sizeof(uint32_t) &&
+                  sizeof(T) + sizeof(IdxT) == sizeof(uint32_t)) {
+      return absl::bit_cast<KVT>(
+          GpuShuffle<ShflType::kDown>(absl::bit_cast<uint32_t>(kv), offset));
+    } else {
+      return {GpuShuffle<ShflType::kDown>(kv.key, offset),
+              GpuShuffle<ShflType::kDown>(kv.idx, offset)};
+    }
   }
 };
 
@@ -408,7 +412,7 @@ struct TopK {
 // This shared memory buffer needs to be declared outside of the templated
 // Run(), as otherwise it would generate name conflicts from the multiple
 // instantiations of Run() from the multiple monomorphizations of Run().
-extern __device__ __shared__ int shmem[];
+extern __device__ __shared__ uint64_t shmem[];
 
 template <size_t K, typename KT, typename VT>
 __launch_bounds__(stream_executor::gpu::kTopKMaxThreadsPerBlock, 1) __global__
