@@ -266,6 +266,7 @@ class HloRematerialization : public HloPassInterface {
 
   enum class RematSubpassStatus : char {
     kUnchanged,
+    kChangedWithoutProgress,
     kChangedButOverMemoryLimit,
     kChangedAndUnderMemoryLimit,
   };

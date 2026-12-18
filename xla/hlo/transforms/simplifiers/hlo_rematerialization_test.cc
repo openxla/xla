@@ -2554,6 +2554,243 @@ ENTRY %main {
 }
 
 TEST_F(RecomputeAndCompressHloRematerializationTest,
+       PeakPrioritySkipsNonPeakCalledComputations) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule non_peak_callee, is_scheduled=true
+
+%branch_true (p: f32[1024]) -> f32[1024] {
+  %p = f32[1024]{0} parameter(0)
+  ROOT %out = f32[1024]{0} negate(%p)
+}
+
+%branch_false (p: f32[1024]) -> f32[1024] {
+  %p = f32[1024]{0} parameter(0)
+  %c = f32[] constant(1.0)
+  %branch_cand = f32[1024]{0} broadcast(%c), dimensions={}
+  %early = f32[1024]{0} add(%p, %branch_cand)
+  %mid_spike = f32[2048]{0} custom-call(%early), custom_call_target="BranchSpike"
+  %mid_slice = f32[1024]{0} slice(%mid_spike), slice={[0:1024]}
+  ROOT %late = f32[1024]{0} add(%mid_slice, %branch_cand)
+}
+
+ENTRY %entry (branch_pred: pred[], arg: f32[1024]) -> f32[1024] {
+  %branch_pred = pred[] parameter(0)
+  %arg = f32[1024]{0} parameter(1)
+  %live = f32[2048]{0} custom-call(%arg), custom_call_target="CallerLive"
+  %early_cond = f32[1024]{0} conditional(%branch_pred, %arg, %arg), true_computation=%branch_true, false_computation=%branch_false
+  %live_slice = f32[1024]{0} slice(%live), slice={[0:1024]}
+  %merged = f32[1024]{0} add(%early_cond, %live_slice)
+  %pinned_peak = f32[16384]{0} custom-call(%merged), custom_call_target="PinnedPeak"
+  ROOT %res = f32[1024]{0} slice(%pinned_peak), slice={[0:1024]}
+}
+)hlo"));
+
+  HloRematerialization::RematerializationSizes sizes;
+  EXPECT_THAT(
+      RunHloRematerialization(
+          /*memory_limit_bytes=*/16 * 1024, module.get(),
+          /*min_remat_size=*/0,
+          HloRematerialization::RematAlgorithm::kPeakPriority,
+          /*block_size_limit=*/1, /*on_rematerialized=*/nullptr, &sizes),
+      IsOkAndHolds(false));
+  EXPECT_EQ(sizes.after_bytes, sizes.before_bytes);
+  HloComputation* branch_false = module->GetComputationWithName("branch_false");
+  ASSERT_NE(branch_false, nullptr);
+  EXPECT_EQ(branch_false->GetInstructionWithName("branch_cand.remat"), nullptr);
+}
+
+TEST_F(RecomputeAndCompressHloRematerializationTest,
+       PeakPriorityRematerializesCallerBeforePeakCallee) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule caller_before_callee, is_scheduled=true
+
+%while_cond (p: f32[1024]) -> pred[] {
+  %p = f32[1024]{0} parameter(0)
+  ROOT %cond = pred[] constant(false)
+}
+
+%while_body (p: f32[1024]) -> f32[1024] {
+  %p = f32[1024]{0} parameter(0)
+  %c = f32[] constant(2.0)
+  %body_cand = f32[2048]{0} broadcast(%c), dimensions={}
+  %body_early = f32[1024]{0} slice(%body_cand), slice={[0:1024]}
+  %body_step = f32[1024]{0} add(%p, %body_early)
+  %body_spike = f32[4096]{0} custom-call(%body_step), custom_call_target="BodySpike"
+  %body_mid = f32[1024]{0} slice(%body_spike), slice={[0:1024]}
+  %body_late = f32[1024]{0} slice(%body_cand), slice={[1024:2048]}
+  ROOT %body_out = f32[1024]{0} add(%body_mid, %body_late)
+}
+
+ENTRY %entry (arg: f32[1024]) -> f32[1024] {
+  %arg = f32[1024]{0} parameter(0)
+  %c = f32[] constant(1.0)
+  %caller_cand = f32[8192]{0} broadcast(%c), dimensions={}
+  %caller_early = f32[1024]{0} slice(%caller_cand), slice={[0:1024]}
+  %init = f32[1024]{0} add(%arg, %caller_early)
+  %loop = f32[1024]{0} while(%init), condition=%while_cond, body=%while_body
+  %higher_cand = f32[6144]{0} broadcast(%c), dimensions={}
+  %higher_early = f32[1024]{0} slice(%higher_cand), slice={[0:1024]}
+  %higher_peak = f32[12288]{0} custom-call(%loop, %higher_early), custom_call_target="HigherPeak"
+  %higher_mid = f32[1024]{0} slice(%higher_peak), slice={[0:1024]}
+  %higher_late = f32[1024]{0} slice(%higher_cand), slice={[1024:2048]}
+  %after_higher = f32[1024]{0} add(%higher_mid, %higher_late)
+  %caller_late = f32[1024]{0} slice(%caller_cand), slice={[1024:2048]}
+  ROOT %out = f32[1024]{0} add(%after_higher, %caller_late)
+}
+)hlo"));
+
+  HloRematerialization::RematerializationSizes sizes;
+  EXPECT_THAT(
+      RunHloRematerialization(
+          /*memory_limit_bytes=*/64 * 1024, module.get(),
+          /*min_remat_size=*/0,
+          HloRematerialization::RematAlgorithm::kPeakPriority,
+          /*block_size_limit=*/2, /*on_rematerialized=*/nullptr, &sizes),
+      IsOkAndHolds(true));
+  EXPECT_LE(sizes.after_bytes, 64 * 1024);
+  HloComputation* entry = module->entry_computation();
+  EXPECT_NE(entry->GetInstructionWithName("higher_cand.remat"), nullptr);
+  EXPECT_NE(entry->GetInstructionWithName("caller_cand.remat"), nullptr);
+  // Rematerializing caller_cand in entry drops memory at %loop below the limit
+  // without introducing recomputation inside the while body.
+  HloComputation* while_body = module->GetComputationWithName("while_body");
+  ASSERT_NE(while_body, nullptr);
+  EXPECT_EQ(while_body->GetInstructionWithName("body_cand.remat"), nullptr);
+}
+
+TEST_F(RecomputeAndCompressHloRematerializationTest,
+       PeakPriorityFinishesCallerRematBeforeDescendingIntoPeakCallsite) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule peak_callsite_caller_first, is_scheduled=true
+
+%callee (p: f32[1024]) -> f32[1024] {
+  %p = f32[1024]{0} parameter(0)
+  %c = f32[] constant(2.0)
+  %callee_cand = f32[2048]{0} broadcast(%c), dimensions={}
+  %c_early = f32[1024]{0} slice(%callee_cand), slice={[0:1024]}
+  %c_step = f32[1024]{0} add(%p, %c_early)
+  %c_spike = f32[6144]{0} custom-call(%c_step), custom_call_target="CalleeSpike"
+  %c_mid = f32[1024]{0} slice(%c_spike), slice={[0:1024]}
+  %c_late = f32[1024]{0} slice(%callee_cand), slice={[1024:2048]}
+  ROOT %c_out = f32[1024]{0} add(%c_mid, %c_late)
+}
+
+ENTRY %entry (arg: f32[1024]) -> f32[1024] {
+  %arg = f32[1024]{0} parameter(0)
+  %c = f32[] constant(1.0)
+  %caller_cand_a = f32[4096]{0} broadcast(%c), dimensions={}
+  %caller_cand_b = f32[4096]{0} broadcast(%c), dimensions={}
+  %early_a = f32[1024]{0} slice(%caller_cand_a), slice={[0:1024]}
+  %early_b = f32[1024]{0} slice(%caller_cand_b), slice={[0:1024]}
+  %init = f32[1024]{0} add(%early_a, %early_b)
+  %call = f32[1024]{0} call(%init), to_apply=%callee
+  %late_a = f32[1024]{0} slice(%caller_cand_a), slice={[1024:2048]}
+  %late_b = f32[1024]{0} slice(%caller_cand_b), slice={[1024:2048]}
+  %sum_ab = f32[1024]{0} add(%late_a, %late_b)
+  ROOT %out = f32[1024]{0} add(%call, %sum_ab)
+}
+)hlo"));
+
+  // Peak is at %call (caller live buffers + callee peak). Rematerializing one
+  // caller candidate drops the peak below the previous peak but still leaves
+  // %call above the 56 KiB limit; the next subpass must rematerialize the
+  // second caller candidate instead of descending into %callee early.
+  HloRematerialization::RematerializationSizes sizes;
+  EXPECT_THAT(
+      RunHloRematerialization(
+          /*memory_limit_bytes=*/56 * 1024, module.get(),
+          /*min_remat_size=*/0,
+          HloRematerialization::RematAlgorithm::kPeakPriority,
+          /*block_size_limit=*/1, /*on_rematerialized=*/nullptr, &sizes),
+      IsOkAndHolds(true));
+  EXPECT_LE(sizes.after_bytes, 56 * 1024);
+  HloComputation* entry = module->entry_computation();
+  EXPECT_NE(entry->GetInstructionWithName("caller_cand_a.remat"), nullptr);
+  EXPECT_NE(entry->GetInstructionWithName("caller_cand_b.remat"), nullptr);
+  HloComputation* callee = module->GetComputationWithName("callee");
+  ASSERT_NE(callee, nullptr);
+  EXPECT_EQ(callee->GetInstructionWithName("callee_cand.remat"), nullptr);
+}
+
+TEST_F(RecomputeAndCompressHloRematerializationTest,
+       PeakPriorityPropagatesCalleeChangeWhenCalleePeakIsTied) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule tied_callee_peak, is_scheduled=true
+
+%callee (p: f32[1024]) -> f32[1024] {
+  %p = f32[1024]{0} parameter(0)
+  %c = f32[] constant(1.0)
+  %callee_cand = f32[4096]{0} broadcast(%c), dimensions={}
+  %early = f32[1024]{0} slice(%callee_cand), slice={[0:1024]}
+  %peak_1 = f32[8192]{0} custom-call(%p, %early), custom_call_target="Peak1"
+  %mid_1 = f32[1024]{0} slice(%peak_1), slice={[0:1024]}
+  %late = f32[1024]{0} slice(%callee_cand), slice={[1024:2048]}
+  %joined = f32[1024]{0} add(%mid_1, %late)
+  %peak_2 = f32[12288]{0} custom-call(%joined), custom_call_target="Peak2"
+  ROOT %out = f32[1024]{0} slice(%peak_2), slice={[0:1024]}
+}
+
+ENTRY %entry (arg: f32[1024]) -> f32[1024] {
+  %arg = f32[1024]{0} parameter(0)
+  %call = f32[1024]{0} call(%arg), to_apply=%callee
+  ROOT %res = f32[1024]{0} negate(%call)
+}
+)hlo"));
+
+  HloRematerialization::RematerializationSizes sizes;
+  EXPECT_THAT(
+      RunHloRematerialization(
+          /*memory_limit_bytes=*/16 * 1024, module.get(),
+          /*min_remat_size=*/0,
+          HloRematerialization::RematAlgorithm::kPeakPriority,
+          /*block_size_limit=*/2, /*on_rematerialized=*/nullptr, &sizes),
+      IsOkAndHolds(true));
+  EXPECT_EQ(sizes.after_bytes, sizes.before_bytes);
+  HloComputation* callee = module->GetComputationWithName("callee");
+  ASSERT_NE(callee, nullptr);
+  EXPECT_NE(callee->GetInstructionWithName("callee_cand.remat"), nullptr);
+}
+
+TEST_F(RecomputeAndCompressHloRematerializationTest,
+       PeakPriorityFindsMultiInstructionBlockAfterSingleBlockFails) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule multi_inst_block, is_scheduled=true
+
+ENTRY %entry (arg: f32[1024]) -> f32[1024] {
+  %arg = f32[1024]{0} parameter(0)
+  %c = f32[] constant(1.0)
+  %bcast = f32[8192]{0} broadcast(%c), dimensions={}
+  %chained = f32[8192]{0} tanh(%bcast)
+  %early = f32[1024]{0} slice(%chained), slice={[0:1024]}
+  %step = f32[1024]{0} add(%arg, %early)
+  %peak = f32[16384]{0} custom-call(%step), custom_call_target="Peak"
+  %mid = f32[1024]{0} slice(%peak), slice={[0:1024]}
+  %late = f32[1024]{0} slice(%chained), slice={[1024:2048]}
+  ROOT %out = f32[1024]{0} add(%mid, %late)
+}
+)hlo"));
+
+  HloRematerialization::RematerializationSizes sizes;
+  EXPECT_THAT(
+      RunHloRematerialization(
+          /*memory_limit_bytes=*/80 * 1024, module.get(),
+          /*min_remat_size=*/0,
+          HloRematerialization::RematAlgorithm::kPeakPriority,
+          /*block_size_limit=*/4, /*on_rematerialized=*/nullptr, &sizes),
+      IsOkAndHolds(true));
+  EXPECT_LT(sizes.after_bytes, sizes.before_bytes);
+  EXPECT_LE(sizes.after_bytes, 80 * 1024);
+  HloComputation* entry = module->entry_computation();
+  EXPECT_NE(entry->GetInstructionWithName("bcast.remat"), nullptr);
+  EXPECT_NE(entry->GetInstructionWithName("chained.remat"), nullptr);
+}
+
+TEST_F(RecomputeAndCompressHloRematerializationTest,
        DuplicateOperandLoopFusion) {
   const std::string& hlo_string = R"hlo(
 HloModule DuplicateOperandLoopFusion, is_scheduled=true
