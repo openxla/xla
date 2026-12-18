@@ -65,6 +65,7 @@ class ThunkEmitter {
     // kernels get linked together and might have to respect certain
     // restrictions, such as having the same module flags.
     bool is_aot_compilation = false;
+    bool capture_onednn_weights = false;
   };
 
   struct EmittedKernel {
@@ -79,7 +80,8 @@ class ThunkEmitter {
                const BufferAssignment& buffer_assignment,
                const TargetMachineFeatures& target_machine_features,
                const HloModule& hlo_module,
-               const Options& options = {/*is_aot_compilation=*/false});
+               const Options& options = {/*is_aot_compilation=*/false,
+                                         /*capture_onednn_weights=*/false});
 
   // Emits HLO module entry computation as a sequence of thunks.
   absl::StatusOr<ThunkSequence> EmitEntryComputation(const HloModule& module);
