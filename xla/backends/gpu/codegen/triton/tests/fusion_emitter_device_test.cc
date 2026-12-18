@@ -79,6 +79,7 @@ limitations under the License.
 #include "xla/shape_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/tests/hlo_interpreter_reference_mixin.h"
@@ -759,16 +760,16 @@ ENTRY entry {
                        ParseAndReturnVerifiedModule(kHloText));
   const HloFusionInstruction* triton_fusion = Cast<HloFusionInstruction>(
       hlo_module->entry_computation()->root_instruction());
-  const se::DeviceDescription dev_info =
-      TestGpuDeviceInfo::RTXA6000DeviceInfo(se::CudaComputeCapability(7, 0));
+  const se::DeviceDescription dev_info = TestGpuDeviceInfo::RTXA6000DeviceInfo(
+      se::GpuComputeCapability(se::CudaComputeCapability(7, 0)));
   mlir::MLIRContext mlir_context;
   llvm::Triple target_triple(nvptx::TargetTriple());
   std::string data_layout(nvptx::DataLayout());
 
   EXPECT_THAT(
       TritonWrapper("test_fn", *triton_fusion,
-                    se::CudaComputeCapability{se::CudaComputeCapability::kVolta,
-                                              /*minor=*/0},
+                    se::GpuComputeCapability(se::CudaComputeCapability{
+                        se::CudaComputeCapability::kVolta, /*minor=*/0}),
                     dev_info, BlockLevelParameters(), target_triple,
                     data_layout, mlir_context),
       StatusIs(absl::StatusCode::kFailedPrecondition,
@@ -902,8 +903,8 @@ ENTRY entry_computation {
 
   auto compute_capability = se::CudaComputeCapability{
       se::CudaComputeCapability::kHopper, /*minor=*/0};
-  const se::DeviceDescription dev_info =
-      TestGpuDeviceInfo::RTXA6000DeviceInfo(compute_capability);
+  const se::DeviceDescription dev_info = TestGpuDeviceInfo::RTXA6000DeviceInfo(
+      se::GpuComputeCapability(compute_capability));
   mlir::MLIRContext mlir_context;
   llvm::Triple target_triple(nvptx::TargetTriple());
   std::string data_layout(nvptx::DataLayout());
@@ -916,7 +917,8 @@ ENTRY entry_computation {
   // will be 1024 * 65536 = 67108864 elements, that is larger than the limit of
   // 1048576.
   EXPECT_THAT(
-      TritonWrapper("test_fn", *triton_fusion, compute_capability, dev_info,
+      TritonWrapper("test_fn", *triton_fusion,
+                    se::GpuComputeCapability(compute_capability), dev_info,
                     block_level_parameters, target_triple, data_layout,
                     mlir_context),
       StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("constraints")));

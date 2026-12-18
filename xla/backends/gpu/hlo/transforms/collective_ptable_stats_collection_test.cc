@@ -34,6 +34,7 @@ limitations under the License.
 #include "xla/shape_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/tsl/lib/core/status_test_util.h"
 #include "xla/tsl/platform/env.h"
@@ -81,7 +82,7 @@ class CollectivePerfTableStatsCollectionTest
  public:
   explicit CollectivePerfTableStatsCollectionTest()
       : device_info_(TestGpuDeviceInfo::RTXA6000DeviceInfo(
-            se::CudaComputeCapability(9, 0))),
+            se::GpuComputeCapability(se::CudaComputeCapability(9, 0)))),
         profiles_path_(tsl::io::JoinPath(tsl::testing::TmpDir(), kFile)) {}
 
   void SetUp() override {

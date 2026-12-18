@@ -48,6 +48,7 @@ limitations under the License.
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/dnn.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/semantic_version.h"
 #include "xla/tests/hlo_interpreter_reference_mixin.h"
 #include "xla/tests/hlo_test_base.h"
@@ -127,7 +128,7 @@ class ConvFusionRewriterUnitTest : public HloPjRtGpuTestBase {
         device_info.gpu_compute_capability().cuda_compute_capability();
     se::CudaComputeCapability cc =
         cuda_cc != nullptr ? *cuda_cc : GetCudaComputeCapability();
-    return ConvKindAssignment(cc, GetDnnVersion());
+    return ConvKindAssignment(se::GpuComputeCapability(cc), GetDnnVersion());
   }
   template <typename Pattern>
   void RunAndMatch(
@@ -138,7 +139,7 @@ class ConvFusionRewriterUnitTest : public HloPjRtGpuTestBase {
 
     se::DeviceDescription default_device;
     default_device.set_gpu_compute_capability(
-        se::CudaComputeCapability::Ampere());
+        se::GpuComputeCapability(se::CudaComputeCapability::Ampere()));
     const se::DeviceDescription& effective_device_info =
         device_info.has_value() ? *device_info
                                 : (GetCudaComputeCapability().IsAtLeastAmpere()
@@ -244,7 +245,8 @@ TEST_F(ConvFusionRewriterUnitTest, ConvertPrologueNotFusedOnVolta) {
   // Volta GPUs, because cuDNN only supports fused converts starting from
   // Ampere.
   se::DeviceDescription volta_device;
-  volta_device.set_gpu_compute_capability(se::CudaComputeCapability::Volta());
+  volta_device.set_gpu_compute_capability(
+      se::GpuComputeCapability(se::CudaComputeCapability::Volta()));
 
   RunAndMatch(
       R"(
@@ -269,7 +271,8 @@ TEST_F(ConvFusionRewriterUnitTest, ConvertEpilogueBf16NotFusedOnVolta) {
   // Conversions from f32 to bf16 in the epilogue should not be fused on Volta
   // GPUs because cuDNN only supports BF16 conversions starting from Ampere.
   se::DeviceDescription volta_device;
-  volta_device.set_gpu_compute_capability(se::CudaComputeCapability::Volta());
+  volta_device.set_gpu_compute_capability(
+      se::GpuComputeCapability(se::CudaComputeCapability::Volta()));
 
   RunAndMatch(
       R"(
@@ -293,7 +296,8 @@ TEST_F(ConvFusionRewriterUnitTest, ConvertEpilogueBf16FusedOnAmpere) {
   // Conversions from f32 to bf16 in the epilogue should be fused on Ampere
   // GPUs.
   se::DeviceDescription ampere_device;
-  ampere_device.set_gpu_compute_capability(se::CudaComputeCapability::Ampere());
+  ampere_device.set_gpu_compute_capability(
+      se::GpuComputeCapability(se::CudaComputeCapability::Ampere()));
 
   RunAndMatch(
       R"(
@@ -856,7 +860,7 @@ TEST_F(ConvFusionRewriterUnitTest, NoopIfConvKindNotAssigned) {
 
   se::DeviceDescription default_device;
   default_device.set_gpu_compute_capability(
-      se::CudaComputeCapability::Ampere());
+      se::GpuComputeCapability(se::CudaComputeCapability::Ampere()));
   const se::DeviceDescription& effective_device_info =
       GetCudaComputeCapability().IsAtLeastAmpere() ? device_description()
                                                    : default_device;
@@ -2593,7 +2597,8 @@ TEST_F(ConvFusionRewriterUnitTest, EpilogueNotFusedOnPreAmpere) {
     })";
 
   se::DeviceDescription volta_device;
-  volta_device.set_gpu_compute_capability(se::CudaComputeCapability::Volta());
+  volta_device.set_gpu_compute_capability(
+      se::GpuComputeCapability(se::CudaComputeCapability::Volta()));
 
   // On Volta (SM70), epilogue should NOT be fused into the custom fusion.
   RunAndMatch(hlo_string,
@@ -2603,7 +2608,8 @@ TEST_F(ConvFusionRewriterUnitTest, EpilogueNotFusedOnPreAmpere) {
               /*run_algebraic_simplifier=*/false, volta_device);
 
   se::DeviceDescription ampere_device;
-  ampere_device.set_gpu_compute_capability(se::CudaComputeCapability::Ampere());
+  ampere_device.set_gpu_compute_capability(
+      se::GpuComputeCapability(se::CudaComputeCapability::Ampere()));
 
   // On Ampere+ (SM80+), epilogue SHOULD be fused into the custom fusion.
   RunAndMatch(hlo_string,
@@ -2629,7 +2635,8 @@ TEST_F(ConvFusionRewriterUnitTest, NonChannel1DBroadcastNotFusedIntoCudnn) {
     })";
 
   se::DeviceDescription ampere_device;
-  ampere_device.set_gpu_compute_capability(se::CudaComputeCapability::Ampere());
+  ampere_device.set_gpu_compute_capability(
+      se::GpuComputeCapability(se::CudaComputeCapability::Ampere()));
 
   RunAndMatch(
       hlo_string,
@@ -2642,7 +2649,8 @@ TEST_F(ConvFusionRewriterUnitTest, NonChannel1DBroadcastNotFusedIntoCudnn) {
 TEST_F(ConvFusionRewriterUnitTest,
        UnnormalizedNHWC1DBroadcastUsesOutputFeatureDim) {
   se::DeviceDescription ampere_device;
-  ampere_device.set_gpu_compute_capability(se::CudaComputeCapability::Ampere());
+  ampere_device.set_gpu_compute_capability(
+      se::GpuComputeCapability(se::CudaComputeCapability::Ampere()));
 
   constexpr absl::string_view kHloTemplate = R"(
     HloModule Test

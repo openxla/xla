@@ -38,6 +38,7 @@ limitations under the License.
 #include "xla/service/pattern_matcher.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
@@ -1254,8 +1255,9 @@ ENTRY e {
     lhs_contracting_dims={1}, rhs_contracting_dims={0}
 })"));
   EXPECT_THAT(
-      GemmFusion(TestGpuDeviceInfo::A100SXMDeviceInfo(se::CudaComputeCapability{
-                     se::CudaComputeCapability::kVolta, 0}))
+      GemmFusion(
+          TestGpuDeviceInfo::A100SXMDeviceInfo(se::GpuComputeCapability(
+              se::CudaComputeCapability{se::CudaComputeCapability::kVolta, 0})))
           .Run(module.get()),
       absl_testing::StatusIs(
           absl::StatusCode::kFailedPrecondition,

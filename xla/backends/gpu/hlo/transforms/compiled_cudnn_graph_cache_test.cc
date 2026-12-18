@@ -26,6 +26,7 @@ limitations under the License.
 
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/semantic_version.h"
 
 namespace xla {
@@ -35,8 +36,8 @@ namespace {
 stream_executor::DeviceDescription H100() {
   stream_executor::DeviceDescription device;
   device.set_name("NVIDIA H100");
-  device.set_gpu_compute_capability(
-      stream_executor::CudaComputeCapability(9, 0));
+  device.set_gpu_compute_capability(stream_executor::GpuComputeCapability(
+      stream_executor::CudaComputeCapability(9, 0)));
   device.set_core_count(132);
   device.set_pci_bus_id("0000:01:00.0");
   return device;

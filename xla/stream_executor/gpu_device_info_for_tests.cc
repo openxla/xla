@@ -19,6 +19,7 @@ limitations under the License.
 
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/gpu/core_info.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/stream_executor/semantic_version.h"
 #include "xla/xla_data.pb.h"
@@ -172,10 +173,8 @@ stream_executor::DeviceDescription TestGpuDeviceInfo::VRNVL72DeviceInfo(
   b.set_runtime_version(stream_executor::SemanticVersion{13, 4, 0});
   b.set_driver_version(stream_executor::SemanticVersion{13, 4, 0});
 
-  b.set_fpus_per_core(
-      stream_executor::gpu::GetFpusPerCore(*cc.cuda_compute_capability()));
-  stream_executor::gpu::FillExecutionUnitDesc(*cc.cuda_compute_capability(),
-                                              b.clock_rate_ghz(), b);
+  b.set_fpus_per_core(stream_executor::gpu::GetFpusPerCore(cc));
+  stream_executor::gpu::FillExecutionUnitDesc(cc, b.clock_rate_ghz(), b);
   return b;
 }
 

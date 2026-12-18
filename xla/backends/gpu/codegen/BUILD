@@ -544,6 +544,7 @@ xla_test(
         "//xla/service:buffer_assignment",
         "//xla/service:hlo_runner_interface",
         "//xla/stream_executor:device_description",
+        "//xla/stream_executor:gpu_compute_capability",
         "//xla/stream_executor/cuda:cuda_compute_capability",
         "//xla/stream_executor/sycl:oneapi_compute_capability",
         "//xla/tests:literal_test_util",

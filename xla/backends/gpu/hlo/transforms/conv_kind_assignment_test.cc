@@ -43,6 +43,7 @@ limitations under the License.
 #include "xla/shape_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/window_util.h"
 #include "xla/xla_data.pb.h"
@@ -108,7 +109,9 @@ class ConvKindAssignmentTest : public HloHardwareIndependentTestBase {
 
  protected:
   bool RunPass(HloModule* module) {
-    return ConvKindAssignment(kDefaultCC).Run(module).value();
+    return ConvKindAssignment(se::GpuComputeCapability(kDefaultCC))
+        .Run(module)
+        .value();
   }
 
   // A convolution window with stride 1 and zero padding. The size fields are
@@ -865,7 +868,9 @@ TEST_F(ConvKindAssignmentTest, TestInvalidTypes) {
     ASSERT_OK_AND_ASSIGN(auto m,
                          ParseAndReturnVerifiedModule(module_with_type));
 
-    absl::Status s = ConvKindAssignment(kDefaultCC).Run(m.get()).status();
+    absl::Status s = ConvKindAssignment(se::GpuComputeCapability(kDefaultCC))
+                         .Run(m.get())
+                         .status();
     EXPECT_THAT(
         s, absl_testing::StatusIs(
                absl::StatusCode::kUnimplemented,
@@ -877,7 +882,8 @@ TEST_F(ConvKindAssignmentTest, TestInvalidTypes) {
   std::string module_with_type =
       absl::StrReplaceAll(module_str, {{"TYPE", "f8e4m3fn"}});
   ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(module_with_type));
-  absl::Status s = ConvKindAssignment(se::CudaComputeCapability::Ampere())
+  absl::Status s = ConvKindAssignment(se::GpuComputeCapability(
+                                          se::CudaComputeCapability::Ampere()))
                        .Run(m.get())
                        .status();
   EXPECT_THAT(s, absl_testing::StatusIs(
@@ -897,7 +903,9 @@ TEST_F(ConvKindAssignmentTest, TestInvalidTypes) {
   // Test unsupported FP8 type
   module_with_type = absl::StrReplaceAll(module_str, {{"TYPE", "f8e4m3fnuz"}});
   ASSERT_OK_AND_ASSIGN(m, ParseAndReturnVerifiedModule(module_with_type));
-  s = ConvKindAssignment(kDefaultCC).Run(m.get()).status();
+  s = ConvKindAssignment(se::GpuComputeCapability(kDefaultCC))
+          .Run(m.get())
+          .status();
   EXPECT_THAT(s,
               absl_testing::StatusIs(
                   absl::StatusCode::kUnimplemented,
@@ -943,7 +951,9 @@ TEST_F(ConvKindAssignmentTest, Int8ConvolutionPreAmpere) {
       ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(module_str));
       ASSERT_OK_AND_ASSIGN(
           bool changed,
-          ConvKindAssignment(se::CudaComputeCapability::Volta()).Run(m.get()));
+          ConvKindAssignment(
+              se::GpuComputeCapability(se::CudaComputeCapability::Volta()))
+              .Run(m.get()));
       EXPECT_FALSE(changed);
       EXPECT_EQ(DynCast<HloConvolutionInstruction>(
                     m->entry_computation()->root_instruction())
@@ -956,7 +966,9 @@ TEST_F(ConvKindAssignmentTest, Int8ConvolutionPreAmpere) {
       ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(module_str));
       ASSERT_OK_AND_ASSIGN(
           bool changed,
-          ConvKindAssignment(se::CudaComputeCapability::Ampere()).Run(m.get()));
+          ConvKindAssignment(
+              se::GpuComputeCapability(se::CudaComputeCapability::Ampere()))
+              .Run(m.get()));
       EXPECT_TRUE(changed);
       EXPECT_EQ(DynCast<HloConvolutionInstruction>(
                     m->entry_computation()->root_instruction())
@@ -978,8 +990,9 @@ TEST_F(ConvKindAssignmentTest, FoldsInt8ConvertsIntoInt32Convolution) {
       ROOT conv = s32[1,9,9,32] convolution(input_s32, filter_s32), window={size=3x3 pad=1_1x1_1}, dim_labels=b01f_01io->b01f
     })"));
   ASSERT_OK_AND_ASSIGN(
-      bool changed,
-      ConvKindAssignment(se::CudaComputeCapability::Ampere()).Run(m.get()));
+      bool changed, ConvKindAssignment(se::GpuComputeCapability(
+                                           se::CudaComputeCapability::Ampere()))
+                        .Run(m.get()));
   EXPECT_TRUE(changed);
   const HloInstruction* conv;
   ASSERT_THAT(m->entry_computation()->root_instruction(),
@@ -1005,8 +1018,9 @@ TEST_F(ConvKindAssignmentTest, FoldsSharedInt8Converts) {
       ROOT tuple = (s32[1,9,9,32], s32[1,9,9,32]) tuple(conv0, conv1)
     })"));
   ASSERT_OK_AND_ASSIGN(
-      bool changed,
-      ConvKindAssignment(se::CudaComputeCapability::Ampere()).Run(m.get()));
+      bool changed, ConvKindAssignment(se::GpuComputeCapability(
+                                           se::CudaComputeCapability::Ampere()))
+                        .Run(m.get()));
   EXPECT_TRUE(changed);
   EXPECT_THAT(
       m->entry_computation()->root_instruction(),
@@ -1055,7 +1069,9 @@ TEST_F(ConvKindAssignmentTest,
     ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(module_str));
     ASSERT_OK_AND_ASSIGN(
         bool changed,
-        ConvKindAssignment(se::CudaComputeCapability::Ampere()).Run(m.get()));
+        ConvKindAssignment(
+            se::GpuComputeCapability(se::CudaComputeCapability::Ampere()))
+            .Run(m.get()));
     EXPECT_FALSE(changed);
     EXPECT_EQ(DynCast<HloConvolutionInstruction>(
                   m->entry_computation()->root_instruction())
@@ -1076,8 +1092,9 @@ TEST_F(ConvKindAssignmentTest, DoesNotFoldInt8ConvertsPreAmpere) {
       ROOT conv = s32[1,9,9,32] convolution(input_s32, filter_s32), window={size=3x3 pad=1_1x1_1}, dim_labels=b01f_01io->b01f
     })"));
   ASSERT_OK_AND_ASSIGN(
-      bool changed,
-      ConvKindAssignment(se::CudaComputeCapability::Volta()).Run(m.get()));
+      bool changed, ConvKindAssignment(se::GpuComputeCapability(
+                                           se::CudaComputeCapability::Volta()))
+                        .Run(m.get()));
   EXPECT_FALSE(changed);
   EXPECT_THAT(m->entry_computation()->root_instruction(),
               GmockMatch(m::Convolution(m::Convert(m::Parameter(0)),

@@ -36,6 +36,7 @@ limitations under the License.
 #include "xla/service/pattern_matcher.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
@@ -56,7 +57,8 @@ class SortRewriterDevicelessTest : public HloHardwareIndependentTestBase {
     stream_executor::DeviceDescription device_desc;
     device_desc.set_name("NVIDIA H100 80GB HBM3");
     device_desc.set_gpu_compute_capability(
-        stream_executor::CudaComputeCapability(9, 0));
+        stream_executor::GpuComputeCapability(
+            stream_executor::CudaComputeCapability(9, 0)));
     device_desc.set_core_count(132);
     return SortRewriter(device_desc, /*is_deviceless=*/true).Run(module);
   }
@@ -121,8 +123,8 @@ TEST_F(SortRewriterDevicelessTest, CudaUntabulatedDeviceAlwaysRewrites) {
                        ParseAndReturnVerifiedModule(kUntabulatedSortHlo));
   stream_executor::DeviceDescription custom_gpu;
   custom_gpu.set_name("NVIDIA Custom Future GPU");
-  custom_gpu.set_gpu_compute_capability(
-      stream_executor::CudaComputeCapability(10, 3));
+  custom_gpu.set_gpu_compute_capability(stream_executor::GpuComputeCapability(
+      stream_executor::CudaComputeCapability(10, 3)));
   ASSERT_THAT(
       SortRewriter(custom_gpu, /*is_deviceless=*/true).Run(module.get()),
       IsOkAndHolds(true));

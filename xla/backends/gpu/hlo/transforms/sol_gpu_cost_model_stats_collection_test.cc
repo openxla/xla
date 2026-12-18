@@ -31,6 +31,7 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/gpu_device_info_for_tests.h"
 
 namespace xla::gpu {
@@ -45,8 +46,8 @@ using ShapeSizeFn = std::function<int64_t(const Shape&)>;
 class SolGpuCostModelStatsCollectionTest
     : public HloHardwareIndependentTestBase {
  protected:
-  se::DeviceDescription device_info_ =
-      TestGpuDeviceInfo::RTXA6000DeviceInfo(se::CudaComputeCapability(9, 0));
+  se::DeviceDescription device_info_ = TestGpuDeviceInfo::RTXA6000DeviceInfo(
+      se::GpuComputeCapability(se::CudaComputeCapability(9, 0)));
   int pointer_size_ = 8;
 };
 

@@ -45,6 +45,7 @@ limitations under the License.
 #include "xla/shape_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/tests/restricted/hlo_test_base_legacy.h"
 #include "xla/xla_data.pb.h"
@@ -84,7 +85,7 @@ class SolLatencyEstimatorTest : public HloHardwareIndependentTestBase,
   SolLatencyEstimatorTest()
       : shape_size_fn_(HloCostAnalysis::DefaultShapeSize),
         gpu_device_info_(TestGpuDeviceInfo::RTXA6000DeviceInfo(
-            se::CudaComputeCapability(9, 0))),
+            se::GpuComputeCapability(se::CudaComputeCapability(9, 0)))),
         sol_flags_({
             /*nccl_op_launch_time=*/absl::Microseconds(100),
             /*nic_speed_gbps=*/100,
@@ -702,8 +703,8 @@ ENTRY main {
 }
 
 TEST_F(HloHardwareIndependentTestBase, CreatesForGB200) {
-  se::DeviceDescription gpu_info =
-      TestGpuDeviceInfo::B200SXMDeviceInfo(se::CudaComputeCapability(10, 0));
+  se::DeviceDescription gpu_info = TestGpuDeviceInfo::B200SXMDeviceInfo(
+      se::GpuComputeCapability(se::CudaComputeCapability(10, 0)));
   gpu_info.set_name("NVIDIA GB200");
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
 HloModule m, num_partitions=72
@@ -1165,8 +1166,8 @@ ENTRY e {
 
   TritonAllReduceSchedulerTest() {
     // Use an RTXA6000 with Hopper capability.
-    gpu_device_info_ =
-        TestGpuDeviceInfo::RTXA6000DeviceInfo(se::CudaComputeCapability(9, 0));
+    gpu_device_info_ = TestGpuDeviceInfo::RTXA6000DeviceInfo(
+        se::GpuComputeCapability(se::CudaComputeCapability(9, 0)));
     // Equip it with 18 active NVLink links (H100-like topology).
     se::DeviceInterconnectInfo interconnect;
     interconnect.active_links = 18;

@@ -21,6 +21,7 @@ limitations under the License.
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/gpu/core_info.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/xla_data.pb.h"
 
@@ -150,7 +151,8 @@ TEST(CudaCoreInfoTableTest, CalculatePeakOpsPerNsB200) {
 
 TEST(CudaCoreInfoTableTest, B300UsesBlackwellTable) {
   DeviceDescription b300_device_info;
-  FillExecutionUnitDesc(CudaComputeCapability{10, 3}, 1.965, b300_device_info);
+  FillExecutionUnitDesc(GpuComputeCapability(CudaComputeCapability{10, 3}),
+                        1.965, b300_device_info);
 
   const ExecutionUnitDescription* matrix_unit_desc =
       b300_device_info.matrix_unit_description();
@@ -196,11 +198,20 @@ TEST(CudaCoreInfoTableTest, VRNVL72UsesSm107Table) {
 }
 
 TEST(CudaCoreInfoTableTest, GetFpusPerCore) {
-  EXPECT_EQ(GetFpusPerCore(CudaComputeCapability::Hopper()), 128);
-  EXPECT_EQ(GetFpusPerCore(CudaComputeCapability::Rubin()), 128);
-  EXPECT_EQ(GetFpusPerCore(CudaComputeCapability::Ampere()), 64);
-  EXPECT_EQ(GetFpusPerCore(CudaComputeCapability::Volta()), 64);
-  EXPECT_EQ(GetFpusPerCore(CudaComputeCapability::Pascal()), 64);
+  EXPECT_EQ(
+      GetFpusPerCore(GpuComputeCapability(CudaComputeCapability::Hopper())),
+      128);
+  EXPECT_EQ(
+      GetFpusPerCore(GpuComputeCapability(CudaComputeCapability::Rubin())),
+      128);
+  EXPECT_EQ(
+      GetFpusPerCore(GpuComputeCapability(CudaComputeCapability::Ampere())),
+      64);
+  EXPECT_EQ(
+      GetFpusPerCore(GpuComputeCapability(CudaComputeCapability::Volta())), 64);
+  EXPECT_EQ(
+      GetFpusPerCore(GpuComputeCapability(CudaComputeCapability::Pascal())),
+      64);
 }
 
 }  // namespace

@@ -197,16 +197,16 @@ absl::Status NVPTXCompiler::OptimizeHloConvolutionCanonicalization(
       // F64 and highest precision F32 convolutions are supported by CuDNN
       // frontend graphs.
       pipeline.AddPass<ConvRewriter>(gpu_version, dnn_version);
-      pipeline.AddPass<CudnnFusedConvRewriter>(*cuda_compute_capability,
-                                               dnn_version, toolkit_version);
+      pipeline.AddPass<CudnnFusedConvRewriter>(gpu_version, dnn_version,
+                                               toolkit_version);
       pipeline.AddPass<ConvPaddingLegalization>();
       pipeline.AddPass<CudnnPadForConvolutions>(*cuda_compute_capability);
     } else {
       // TODO(b/487265446): Remove ConvRewriter, CudnnFusedConvRewriter, and
       // ConvPaddingLegalization once ConvFusionRewriter is the default.
       pipeline.AddPass<ConvRewriter>(gpu_version, dnn_version);
-      pipeline.AddPass<CudnnFusedConvRewriter>(*cuda_compute_capability,
-                                               dnn_version, toolkit_version);
+      pipeline.AddPass<CudnnFusedConvRewriter>(gpu_version, dnn_version,
+                                               toolkit_version);
       pipeline.AddPass<ConvPaddingLegalization>();
       pipeline.AddPass<CudnnPadForConvolutions>(*cuda_compute_capability);
     }

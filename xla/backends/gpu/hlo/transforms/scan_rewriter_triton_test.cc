@@ -33,6 +33,7 @@ limitations under the License.
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/gpu_device_info_for_tests.h"
 
 namespace xla {
@@ -370,8 +371,8 @@ ENTRY main {
 
   EXPECT_THAT(
       ScanRewriterTriton(
-          TestGpuDeviceInfo::RTXA6000DeviceInfo(
-              se::CudaComputeCapability{se::CudaComputeCapability::kVolta, 0}),
+          TestGpuDeviceInfo::RTXA6000DeviceInfo(se::GpuComputeCapability(
+              se::CudaComputeCapability{se::CudaComputeCapability::kVolta, 0})),
           HloCostAnalysis::DefaultShapeSize, &mlir_context_)
           .Run(module.get()),
       absl_testing::StatusIs(

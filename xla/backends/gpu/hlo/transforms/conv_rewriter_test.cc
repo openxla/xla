@@ -43,6 +43,7 @@ limitations under the License.
 #include "xla/shape_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/sycl/oneapi_compute_capability.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/util/proto/proto_matchers.h"
@@ -110,7 +111,9 @@ class ConvRewriterTest : public HloHardwareIndependentTestBase {
 
  protected:
   bool RunPass(HloModule* module) {
-    return ConvRewriter(kDefaultCC).Run(module).value();
+    return ConvRewriter(se::GpuComputeCapability(kDefaultCC))
+        .Run(module)
+        .value();
   }
 
   // A convolution window with stride 1 and zero padding. The size fields are
@@ -835,7 +838,9 @@ TEST_F(ConvRewriterTest, TestInvalidTypes) {
     ASSERT_OK_AND_ASSIGN(auto m,
                          ParseAndReturnVerifiedModule(module_with_type));
 
-    absl::Status s = ConvRewriter(kDefaultCC).Run(m.get()).status();
+    absl::Status s = ConvRewriter(se::GpuComputeCapability(kDefaultCC))
+                         .Run(m.get())
+                         .status();
     EXPECT_THAT(
         s, absl_testing::StatusIs(
                absl::StatusCode::kUnimplemented,
@@ -847,8 +852,10 @@ TEST_F(ConvRewriterTest, TestInvalidTypes) {
   std::string module_with_type =
       absl::StrReplaceAll(module_str, {{"TYPE", "f8e4m3fn"}});
   ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(module_with_type));
-  absl::Status s =
-      ConvRewriter(se::CudaComputeCapability::Ampere()).Run(m.get()).status();
+  absl::Status s = ConvRewriter(se::GpuComputeCapability(
+                                    se::CudaComputeCapability::Ampere()))
+                       .Run(m.get())
+                       .status();
   EXPECT_THAT(s, absl_testing::StatusIs(
                      absl::StatusCode::kUnimplemented,
                      ::testing::HasSubstr(
@@ -866,7 +873,7 @@ TEST_F(ConvRewriterTest, TestInvalidTypes) {
   // Test unsupported FP8 type
   module_with_type = absl::StrReplaceAll(module_str, {{"TYPE", "f8e4m3fnuz"}});
   ASSERT_OK_AND_ASSIGN(m, ParseAndReturnVerifiedModule(module_with_type));
-  s = ConvRewriter(kDefaultCC).Run(m.get()).status();
+  s = ConvRewriter(se::GpuComputeCapability(kDefaultCC)).Run(m.get()).status();
   EXPECT_THAT(s,
               absl_testing::StatusIs(
                   absl::StatusCode::kUnimplemented,
@@ -913,8 +920,9 @@ ENTRY main {
 })";
 
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
-  ASSERT_OK_AND_ASSIGN(bool changed,
-                       ConvRewriter(kDefaultCC).Run(module.get()));
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      ConvRewriter(se::GpuComputeCapability(kDefaultCC)).Run(module.get()));
   EXPECT_FALSE(changed);
 }
 
