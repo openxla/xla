@@ -15,13 +15,13 @@ limitations under the License.
 
 #include "xla/service/cpu/onednn_matmul.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
 #include <iterator>
 #include <memory>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -29,8 +29,10 @@ limitations under the License.
 #include "absl/base/attributes.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
+#include "oneapi/dnnl/dnnl.h"
 #include "oneapi/dnnl/dnnl.hpp"
 #include "oneapi/dnnl/dnnl_common.hpp"
 #include "oneapi/dnnl/dnnl_types.h"
@@ -55,7 +57,6 @@ namespace {
 using dnnl::engine;
 using dnnl::matmul;
 using dnnl::memory;
-using dnnl::primitive;
 using dnnl::stream;
 
 void TransposeIfNecessary(
@@ -81,11 +82,11 @@ std::unique_ptr<matmul::primitive_desc> CreateMatMulPrimDesc(
     const memory::desc& plain_weights_md, const memory::desc& output_md,
     const std::vector<memory::desc>& fused_mds,
     const OneDnnMatMulConfig& matmul_config,
-    FusedOperandsRef* fused_operands_ref = nullptr) {
+    FusedOperandsRef* fused_operands_ref = nullptr, bool probe_pack = false) {
   auto bias_md = memory::desc();
   bool weights_packed = matmul_config.optimization_config().weights_prepacked();
   auto weights_md = plain_weights_md;
-  if (weights_packed) {
+  if (weights_packed || probe_pack) {
     weights_md = memory::desc(weights_md.get_dims(), weights_md.get_data_type(),
                               memory::format_tag::any);
   }
@@ -102,7 +103,7 @@ std::unique_ptr<matmul::primitive_desc> CreateMatMulPrimDesc(
     attrs.set_post_ops(post_ops);
   }
   return std::make_unique<matmul::primitive_desc>(
-      cpu_engine, input_md, weights_md, bias_md, output_md, attrs);
+      cpu_engine, input_md, weights_md, bias_md, output_md, attrs, probe_pack);
 }
 
 std::unique_ptr<matmul::primitive_desc> CreateMatMulPrimDesc(
@@ -174,10 +175,49 @@ CreateOneDnnPrimDesc<kOnednnMatmulConfig>(HloInstruction* instr) {
                               fused_shapes, matmul_config);
 }
 
-void ExecuteOneDnnMatMul(OneDnnMatMulConfig matmul_config,
-                         const dnnl::engine& cpu_engine,
-                         dnnl::stream& onednn_stream,
-                         OneDnnPrimResources& resources) {
+bool OneDnnRhsRun::Prepare(const engine& cpu_engine, void* data,
+                           const memory::desc& plain,
+                           const memory::desc& packed) {
+  // The thunk fixes the source layout, not the RHS address. oneDNN can
+  // choose a different packed layout when the thread pool size changes.
+  if (slot->packed && slot->data == data && slot->packed_desc == packed) {
+    return true;
+  }
+  dnnl::reorder::primitive_desc descriptor(cpu_engine, plain, cpu_engine,
+                                           packed, {}, true);
+  if (!descriptor) {
+    return false;
+  }
+  dnnl_memory_t input;
+  if (dnnl_memory_create(&input, plain.get(), cpu_engine.get(), data) !=
+      dnnl_success) {
+    return false;
+  }
+  source.reset(input);
+  dnnl_memory_t output;
+  if (dnnl_memory_create(&output, packed.get(), cpu_engine.get(),
+                         DNNL_MEMORY_ALLOCATE) != dnnl_success) {
+    return false;
+  }
+  memory destination(output);
+  dnnl_primitive_t operation;
+  if (dnnl_primitive_create(&operation, descriptor.get()) != dnnl_success) {
+    return false;
+  }
+  reorder.reset(operation);
+  // Replace the old binding only after setup succeeds. The destination
+  // remains uninitialized until the caller executes the reorder.
+  slot->packed = std::move(destination);
+  slot->data = data;
+  slot->packed_desc = packed;
+  return true;
+}
+
+absl::Status ExecuteOneDnnMatMul(OneDnnMatMulConfig matmul_config,
+                                 const dnnl::engine& cpu_engine,
+                                 dnnl::stream& onednn_stream,
+                                 OneDnnPrimResources& resources,
+                                 OneDnnRhsRun& run) {
   MemrefInfo input_minfo(resources.arg_memrefs[0].get());
   MemrefInfo weights_minfo(resources.arg_memrefs[1].get());
   MemrefInfo output_minfo(resources.result_memrefs[0].get());
@@ -218,38 +258,86 @@ void ExecuteOneDnnMatMul(OneDnnMatMulConfig matmul_config,
   }
 
   FusedOperandsRef fused_operands_ref{fused_bufs, resources.postop_args};
-  auto matmul_pd =
-      CreateMatMulPrimDesc(cpu_engine, input_md, weights_md, output_md,
-                           fused_mds, matmul_config, &fused_operands_ref);
+  std::unique_ptr<matmul::primitive_desc> matmul_pd;
+  const bool user_scratch =
+      matmul_config.optimization_config().user_scratchpad();
+  void* weights_data = weights_minfo.Data();
+  if (run.slot && weights_data) {
+    // Probe after applying the RHS transpose. If oneDNN prefers the input
+    // layout, use the original buffer without allocating a packed copy.
+    auto candidate = CreateMatMulPrimDesc(
+        cpu_engine, input_md, weights_md, output_md, fused_mds, matmul_config,
+        &fused_operands_ref, /*probe_pack=*/true);
+    const std::size_t capacity =
+        user_scratch
+            ? MemrefInfo(resources.result_memrefs[1].get()).GetOneDnnDims()[0]
+            : 0;
+    if (*candidate && (!user_scratch ||
+                       candidate->scratchpad_desc().get_size() <= capacity)) {
+      const auto preferred = candidate->weights_desc();
+      if (preferred == weights_md) {
+        matmul_pd = std::move(candidate);
+      } else if (run.Prepare(cpu_engine, weights_data, weights_md, preferred)) {
+        matmul_pd = std::move(candidate);
+        weights_md = preferred;
+        weights_data = run.slot->packed.get_data_handle();
+      }
+    }
+  }
+  if (!matmul_pd) {
+    // A failed probe, insufficient scratch or failed packing setup can leave
+    // provisional post-op bindings. Rebuild them with the ordinary descriptor.
+    resources.postop_args.clear();
+    matmul_pd =
+        CreateMatMulPrimDesc(cpu_engine, input_md, weights_md, output_md,
+                             fused_mds, matmul_config, &fused_operands_ref);
+    weights_md = matmul_pd->weights_desc();
+  }
 
   resources.src_mem = memory(input_md, cpu_engine, input_minfo.Data());
-  resources.wei_mem =
-      memory(matmul_pd->weights_desc(), cpu_engine, weights_minfo.Data());
+  resources.wei_mem = memory(weights_md, cpu_engine, weights_data);
   resources.dst_mem = memory(output_md, cpu_engine, output_minfo.Data());
 
   if (std::strstr(matmul_pd->impl_info_str(), "ref") != nullptr) {
     LOG(WARNING) << "[Perf]: MatMul reference implementation being executed";
   }
 
-  resources.primitive = primitive(*matmul_pd);
+  dnnl_primitive_t matmul;
+  if (dnnl_primitive_create(&matmul, matmul_pd->get()) != dnnl_success) {
+    return absl::InternalError("Failed to create oneDNN MatMul");
+  }
+  resources.primitive.reset(matmul);
+  std::vector<dnnl_exec_arg_t> matmul_args{
+      {DNNL_ARG_SRC, resources.src_mem.get()},
+      {DNNL_ARG_WEIGHTS, resources.wei_mem.get()},
+      {DNNL_ARG_DST, resources.dst_mem.get()}};
 
-  std::unordered_map<int, memory> matmul_args{
-      {DNNL_ARG_SRC, resources.src_mem},
-      {DNNL_ARG_WEIGHTS, resources.wei_mem},
-      {DNNL_ARG_DST, resources.dst_mem}};
-
-  if (matmul_config.optimization_config().user_scratchpad()) {
+  if (user_scratch) {
     MemrefInfo scratch_minfo(resources.result_memrefs[1].get());
     auto scratchpad_md = matmul_pd->scratchpad_desc();
     resources.scratch_mem =
         memory(scratchpad_md, cpu_engine, scratch_minfo.Data());
-    matmul_args.insert({DNNL_ARG_SCRATCHPAD, resources.scratch_mem});
+    matmul_args.push_back({DNNL_ARG_SCRATCHPAD, resources.scratch_mem.get()});
+  }
+  for (const auto& [arg, mem] : resources.postop_args) {
+    matmul_args.push_back({arg, mem.get()});
   }
 
-  matmul_args.insert(resources.postop_args.begin(),
-                     resources.postop_args.end());
-
-  resources.primitive.execute(onednn_stream, matmul_args);
+  // On a miss, stream ordering makes the packed bytes available to MatMul
+  // without a host-side wait.
+  if (run.reorder) {
+    const dnnl_exec_arg_t args[] = {{DNNL_ARG_FROM, run.source.get()},
+                                    {DNNL_ARG_TO, resources.wei_mem.get()}};
+    if (dnnl_primitive_execute(run.reorder.get(), onednn_stream.get(), 2,
+                               args) != dnnl_success) {
+      return absl::InternalError("Failed to reorder oneDNN MatMul weights");
+    }
+  }
+  if (dnnl_primitive_execute(matmul, onednn_stream.get(), matmul_args.size(),
+                             matmul_args.data()) != dnnl_success) {
+    return absl::InternalError("Failed to execute oneDNN MatMul");
+  }
+  return absl::OkStatus();
 }
 
 }  // namespace cpu

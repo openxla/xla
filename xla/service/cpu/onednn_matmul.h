@@ -16,6 +16,11 @@ limitations under the License.
 #ifndef XLA_SERVICE_CPU_ONEDNN_MATMUL_H_
 #define XLA_SERVICE_CPU_ONEDNN_MATMUL_H_
 
+#include <atomic>
+#include <memory>
+
+#include "absl/status/status.h"
+#include "oneapi/dnnl/dnnl.hpp"
 #include "xla/service/cpu/backend_config.pb.h"
 #include "xla/service/cpu/onednn_memory_util.h"
 #include "xla/service/cpu/onednn_util.h"
@@ -26,10 +31,32 @@ namespace cpu {
 constexpr auto kOnednnMatmulConfig =
     BackendConfigOneofCase::kOnednnMatmulConfig;
 
-void ExecuteOneDnnMatMul(OneDnnMatMulConfig matmul_config,
-                         const dnnl::engine& cpu_engine,
-                         dnnl::stream& onednn_stream,
-                         OneDnnPrimResources& resources);
+// One slot per eligible thunk. It owns the packed copy, not the source.
+// Callers must not reuse a weight address for different contents.
+struct OneDnnRhsCapture {
+  std::atomic<bool> busy{false};
+  const void* data = nullptr;
+  dnnl::memory::desc packed_desc;
+  dnnl::memory packed;
+};
+
+// Per-call resources that must outlive asynchronous execution.
+struct OneDnnRhsRun {
+  // Returns true on a hit or a prepared miss. Only a miss sets reorder.
+  bool Prepare(const dnnl::engine& engine, void* data,
+               const dnnl::memory::desc& plain,
+               const dnnl::memory::desc& packed);
+
+  std::shared_ptr<OneDnnRhsCapture> slot;
+  dnnl::memory source;
+  dnnl::reorder reorder;
+};
+
+absl::Status ExecuteOneDnnMatMul(OneDnnMatMulConfig matmul_config,
+                                 const dnnl::engine& cpu_engine,
+                                 dnnl::stream& onednn_stream,
+                                 OneDnnPrimResources& resources,
+                                 OneDnnRhsRun& run);
 
 template <>
 struct PrimitiveTrait<kOnednnMatmulConfig> {

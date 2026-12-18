@@ -13,14 +13,29 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include "xla/service/cpu/onednn_matmul.h"
+
+#include <memory>
 #include <string>
 
 #include "absl/strings/str_replace.h"
+#include "oneapi/dnnl/dnnl.hpp"
+#include "xla/backends/cpu/runtime/onednn/onednn_op_thunk.h"
+#include "xla/backends/cpu/runtime/thunk_executor.h"
+#include "xla/debug_options_flags.h"
 #include "xla/error_spec.h"
+#include "xla/hlo/builder/xla_computation.h"
 #include "xla/hlo/testlib/test.h"
+#include "xla/hlo/testlib/verified_hlo_module.h"
+#include "xla/literal_util.h"
+#include "xla/pjrt/cpu/cpu_client.h"
+#include "xla/pjrt/pjrt_client.h"
+#include "xla/pjrt/pjrt_executable.h"
+#include "xla/service/cpu/cpu_executable.h"
 #include "xla/service/cpu/onednn_util.h"
 #include "xla/tests/hlo_interpreter_reference_mixin.h"
 #include "xla/tests/hlo_test_base.h"
+#include "xla/tests/pjrt_client_registry.h"
 
 namespace xla {
 namespace cpu {
@@ -170,6 +185,146 @@ class MatmulTest : public HloInterpreterReferenceMixin<HloTestBase> {
     ; CHECK:     custom_call_target="__onednn$matmul",
     )";
 };
+
+class OneDnnOpThunkTestPeer {
+ public:
+  static OneDnnRhsCapture* Capture(const OneDnnOpThunk& thunk) {
+    return thunk.capture_.get();
+  }
+};
+
+TEST_F(MatmulTest, PackedWeightsRequireMatchingAddressAndLayout) {
+  using Memory = dnnl::memory;
+  dnnl::engine engine(dnnl::engine::kind::cpu, 0);
+  Memory::desc plain({2, 2}, Memory::data_type::f32, Memory::format_tag::ab);
+  Memory::desc transposed({2, 2}, Memory::data_type::f32,
+                          Memory::format_tag::ba);
+  Memory::desc padded({2, 2}, Memory::data_type::f32, {3, 1});
+  float weights[4] = {};
+  float other[4] = {};
+  auto slot = std::make_shared<OneDnnRhsCapture>();
+  auto check = [&](float* data, const Memory::desc& to, bool expect_reorder) {
+    OneDnnRhsRun run{.slot = slot};
+    ASSERT_TRUE(run.Prepare(engine, data, plain, to));
+    EXPECT_EQ(static_cast<bool>(run.reorder), expect_reorder);
+  };
+  check(weights, transposed, true);
+  check(weights, transposed, false);
+  check(other, transposed, true);
+  check(other, padded, true);
+}
+
+TEST_F(MatmulTest, FixedWeightsAcrossCalls) {
+  constexpr char kHlo[] = R"hlo(
+    HloModule checkpoint
+    ENTRY main {
+      weight = f32[16,16,256] parameter(0)$attr
+      input = f32[256,256] parameter(1)
+      permuted = f32[16,16,256] transpose(weight), dimensions={1,0,2}
+      view = f32[256,256] reshape($source)
+      ROOT product = f32[256,256] dot(input, view), lhs_contracting_dims={1}, rhs_contracting_dims={$dim}
+    })hlo";
+  constexpr char kBatchedHlo[] = R"hlo(
+    HloModule batched_checkpoint
+    ENTRY main {
+      weight = f32[16,16,256] parameter(0)$attr
+      input = f32[16,16] parameter(1)
+      lhs = f32[16,16,16] broadcast(input), dimensions={1,2}
+      product = f32[16,16,256] dot(lhs, weight), lhs_batch_dims={0}, rhs_batch_dims={0}, lhs_contracting_dims={2}, rhs_contracting_dims={1}
+      ROOT result = f32[256,256] reshape(product)
+    })hlo";
+  ASSERT_OK_AND_ASSIGN(auto client, GetGlobalPjRtClientTestFactory().Get()());
+  auto* space = client->memory_spaces()[0];
+  enum Mode {
+    kDefault,
+    kUnmarked,
+    kMaterialized,
+    kBitcast,
+    kTransposed,
+    kBatched
+  };
+  for (Mode mode :
+       {kDefault, kUnmarked, kMaterialized, kBitcast, kTransposed, kBatched}) {
+    const bool transposed = mode == kTransposed;
+    const bool batched = mode == kBatched;
+    const auto hlo = absl::StrReplaceAll(
+        batched ? kBatchedHlo : kHlo,
+        {{"$attr", mode == kUnmarked
+                       ? ""
+                       : R"(, frontend_attributes={is_constant="true"})"},
+         {"$source", mode == kMaterialized ? "permuted" : "weight"},
+         {"$dim", transposed ? "1" : "0"}});
+    SCOPED_TRACE(hlo);
+    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
+    CompileOptions options;
+    auto* debug = options.executable_build_options.mutable_debug_options();
+    *debug = DefaultDebugOptionsIgnoringFlags();
+    debug->set_xla_cpu_experimental_onednn_custom_call(true);
+    if (mode != kDefault) {
+      debug->set_xla_cpu_experimental_onednn_fixed_weights(true);
+    }
+    debug->clear_xla_cpu_experimental_onednn_fusion_type();
+    debug->clear_xla_cpu_experimental_ynn_fusion_type();
+    ASSERT_OK_AND_ASSIGN(
+        auto executable,
+        client->CompileAndLoad(XlaComputation(module->ToProto()), options));
+    auto* pjrt = executable->GetExecutable()->down_cast<PjRtCpuExecutable>();
+    ASSERT_NE(pjrt, nullptr);
+    auto* cpu = static_cast<CpuExecutable*>(pjrt->cpu_executable().get());
+    ASSERT_TRUE(cpu->has_thunks());
+    const OneDnnOpThunk* matmul = nullptr;
+    for (const auto& thunk : cpu->thunks().thunk_sequence()) {
+      auto* op = dynamic_cast<const OneDnnOpThunk*>(thunk.get());
+      if (op && op->target() == "__onednn$matmul") {
+        ASSERT_EQ(matmul, nullptr);
+        matmul = op;
+      }
+    }
+    ASSERT_NE(matmul, nullptr);
+    auto* slot = OneDnnOpThunkTestPeer::Capture(*matmul);
+    ASSERT_EQ(slot != nullptr, mode == kBitcast || transposed || batched);
+    if (!slot) continue;
+    EXPECT_FALSE(slot->packed);
+    auto weights = LiteralUtil::CreateFull<float>({16, 16, 256}, 2);
+    weights.data<float>()[1] = 3;
+    ASSERT_OK_AND_ASSIGN(auto first,
+                         client->BufferFromHostLiteral(weights, space));
+    auto other = LiteralUtil::CreateFull<float>({16, 16, 256}, -3);
+    ASSERT_OK_AND_ASSIGN(auto second,
+                         client->BufferFromHostLiteral(other, space));
+    auto run = [&](PjRtBuffer* rhs, float scale) {
+      auto input =
+          LiteralUtil::MakeScalarMatrixR2<float>(batched ? 16 : 256, scale);
+      ASSERT_OK_AND_ASSIGN(auto lhs,
+                           client->BufferFromHostLiteral(input, space));
+      ASSERT_OK_AND_ASSIGN(auto outputs,
+                           executable->Execute({{rhs, lhs.get()}}, {}));
+      ASSERT_OK_AND_ASSIGN(auto result, outputs[0][0]->ToLiteralSync());
+      auto expected = LiteralUtil::CreateFull<float>(
+          {256, 256}, scale * (rhs == first.get() ? 2 : -3));
+      if (rhs == first.get()) {
+        expected.data<float>()[transposed ? 256 : 1] = 3 * scale;
+      }
+      EXPECT_EQ(*result, expected);
+    };
+    run(first.get(), 1);
+    dnnl::memory packed = slot->packed;
+    ASSERT_FALSE(slot->busy.exchange(true));
+    run(second.get(), 1);
+    EXPECT_TRUE(slot->busy.exchange(false));
+    EXPECT_EQ(slot->packed.get(true), packed.get(true));
+    run(first.get(), -1);
+    EXPECT_EQ(slot->packed.get(true), packed.get(true));
+    run(second.get(), -1);
+    if (packed) {
+      ASSERT_TRUE(slot->packed);
+      EXPECT_NE(slot->packed.get(), packed.get());
+    }
+    RecordProperty(
+        batched ? "packed_batched" : (transposed ? "packed_nk" : "packed_kn"),
+        packed ? "yes" : "no");
+  }
+}
 
 TEST_F(MatmulTest, SimpleTestF32) {
   const char* matmul_module_str = R"(
