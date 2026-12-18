@@ -84,6 +84,7 @@ namespace {
 using ::absl_testing::IsOk;
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
+using ::testing::AllOf;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::Not;
@@ -3695,6 +3696,687 @@ TEST_P(ShardyXLATest, DceSinkPreservesOperandShardingAndAttributes) {
   EXPECT_TRUE(out->has_sharding());
   EXPECT_EQ(add->sharding(), out->sharding());
   EXPECT_EQ(add->get_frontend_attribute("_xla_other_attribute"), "keep_me");
+}
+
+TEST_P(ShardyXLATest,
+       RejectsManualComputationWithoutPropagationUseTupleArgsFalse) {
+  bool enableV3 =
+      GetParam() == xla::test_only::ShardingFormatPicker::ShardingType::kNamed;
+  const char* const hloString = enableV3 ? R"hlo(
+    HloModule main, num_partitions=1
+
+    %xla.sdy.manual_computation_body (arg: f32[4,16]) -> f32[4,16] {
+      ROOT %arg = f32[4,16] parameter(0)
+    }
+
+    ENTRY %main (p0: f32[8,16]) -> f32[8,16] {
+      %p0 = f32[8,16] parameter(0)
+      %g2l = f32[4,16] custom-call(%p0),
+        custom_call_target="xla.sdy.GlobalToLocalShape",
+        custom_call_has_side_effect=true,
+        sharding={mesh['x'=2], manual},
+        metadata={op_name="jit(f)/shard_map(body)" source_file="model.py" source_line=42}
+      %call = f32[4,16] call(%g2l),
+        to_apply=%xla.sdy.manual_computation_body,
+        frontend_attributes={inlineable="xla_late"},
+        sharding={mesh['x'=2], manual}
+      ROOT %l2g = f32[8,16] custom-call(%call),
+        custom_call_target="xla.sdy.LocalToGlobalShape",
+        custom_call_has_side_effect=true,
+        sharding={mesh['x'=2], [{'x'}, {}]}
+    })hlo"
+                                         : R"hlo(
+    HloModule main, num_partitions=1,
+      frontend_attributes={xla.sdy.meshes={mesh = #sdy.mesh<["x"=2]>}}
+
+    %xla.sdy.manual_computation_body (arg: f32[4,16]) -> f32[4,16] {
+      ROOT %arg = f32[4,16] parameter(0)
+    }
+
+    ENTRY %main (p0: f32[8,16]) -> f32[8,16] {
+      %p0 = f32[8,16] parameter(0)
+      %g2l = f32[4,16] custom-call(%p0),
+        custom_call_target="xla.sdy.GlobalToLocalShape",
+        custom_call_has_side_effect=true,
+        frontend_attributes={
+          xla.sdy.in_shardings="#sdy.sharding_per_value<[<@mesh, [{\"x\"}, {}]>]>",
+          xla.sdy.manual_axes="#sdy<manual_axes{\"x\"}>"
+        },
+        metadata={op_name="jit(f)/shard_map(body)" source_file="model.py" source_line=42}
+      %call = f32[4,16] call(%g2l),
+        to_apply=%xla.sdy.manual_computation_body,
+        frontend_attributes={inlineable="xla_late"}
+      ROOT %l2g = f32[8,16] custom-call(%call),
+        custom_call_target="xla.sdy.LocalToGlobalShape",
+        custom_call_has_side_effect=true,
+        frontend_attributes={
+          xla.sdy.manual_axes="#sdy<manual_axes{\"x\"}>",
+          xla.sdy.out_shardings="#sdy.sharding_per_value<[<@mesh, [{\"x\"}, {}]>]>"
+        }
+    })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+  module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_enable_hlo_sharding_v3(enableV3);
+
+  EXPECT_THAT(
+      ShardyXLA(/*runSdyShardingPropagation=*/false).Run(module.get()),
+      StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          AllOf(HasSubstr("Shardy manual computation (shard_map)"),
+                HasSubstr("mesh [\"x\"=2] with 2 devices"),
+                HasSubstr("manual_axes={\"x\"}, size 2"),
+                HasSubstr("num_partitions=1"), HasSubstr("instruction %g2l"),
+                HasSubstr("target xla.sdy.GlobalToLocalShape"),
+                HasSubstr("global shape f32[8,16] -> local shape f32[4,16]"),
+                HasSubstr("op_name=\"jit(f)/shard_map(body)\""),
+                HasSubstr("source model.py:42"))));
+}
+
+TEST_P(ShardyXLATest,
+       RejectsManualComputationWithoutPropagationUseTupleArgsTrue) {
+  bool enableV3 =
+      GetParam() == xla::test_only::ShardingFormatPicker::ShardingType::kNamed;
+  const char* const hloString = enableV3 ? R"hlo(
+    HloModule main, num_partitions=1, replica_count=2,
+      frontend_attributes={xla.sdy.use_tuple_args="t"}
+
+    FileNames
+    1 "train.py"
+
+    FunctionNames
+    1 "step"
+
+    FileLocations
+    1 {file_name_id=1 function_name_id=1 line=77 end_line=77 column=5 end_column=20}
+
+    StackFrames
+    1 {file_location_id=1 parent_frame_id=1}
+
+    %xla.sdy.manual_computation_body (arg: f32[4]) -> f32[4] {
+      ROOT %arg = f32[4] parameter(0)
+    }
+
+    ENTRY %main (p0: f32[8]) -> f32[8] {
+      %p0 = f32[8] parameter(0)
+      %g2l = f32[4] custom-call(%p0),
+        custom_call_target="xla.sdy.GlobalToLocalShape",
+        custom_call_has_side_effect=true,
+        sharding={mesh['x'=2], manual},
+        metadata={stack_frame_id=1}
+      %call = f32[4] call(%g2l),
+        to_apply=%xla.sdy.manual_computation_body,
+        frontend_attributes={inlineable="xla_late"},
+        sharding={mesh['x'=2], manual}
+      ROOT %l2g = f32[8] custom-call(%call),
+        custom_call_target="xla.sdy.LocalToGlobalShape",
+        custom_call_has_side_effect=true,
+        sharding={mesh['x'=2], [{'x'}]}
+    })hlo"
+                                         : R"hlo(
+    HloModule main, num_partitions=1, replica_count=2,
+      frontend_attributes={
+        xla.sdy.use_tuple_args="t",
+        xla.sdy.meshes={mesh = #sdy.mesh<["x"=2]>}
+      }
+
+    FileNames
+    1 "train.py"
+
+    FunctionNames
+    1 "step"
+
+    FileLocations
+    1 {file_name_id=1 function_name_id=1 line=77 end_line=77 column=5 end_column=20}
+
+    StackFrames
+    1 {file_location_id=1 parent_frame_id=1}
+
+    %xla.sdy.manual_computation_body (arg: f32[4]) -> f32[4] {
+      ROOT %arg = f32[4] parameter(0)
+    }
+
+    ENTRY %main (p0: f32[8]) -> f32[8] {
+      %p0 = f32[8] parameter(0)
+      %g2l = f32[4] custom-call(%p0),
+        custom_call_target="xla.sdy.GlobalToLocalShape",
+        custom_call_has_side_effect=true,
+        frontend_attributes={
+          xla.sdy.in_shardings="#sdy.sharding_per_value<[<@mesh, [{\"x\"}]>]>",
+          xla.sdy.manual_axes="#sdy<manual_axes{\"x\"}>"
+        },
+        metadata={stack_frame_id=1}
+      %call = f32[4] call(%g2l),
+        to_apply=%xla.sdy.manual_computation_body,
+        frontend_attributes={inlineable="xla_late"}
+      ROOT %l2g = f32[8] custom-call(%call),
+        custom_call_target="xla.sdy.LocalToGlobalShape",
+        custom_call_has_side_effect=true,
+        frontend_attributes={
+          xla.sdy.manual_axes="#sdy<manual_axes{\"x\"}>",
+          xla.sdy.out_shardings="#sdy.sharding_per_value<[<@mesh, [{\"x\"}]>]>"
+        }
+    })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+  module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_enable_hlo_sharding_v3(enableV3);
+
+  EXPECT_THAT(
+      ShardyXLA(/*runSdyShardingPropagation=*/false).Run(module.get()),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               AllOf(HasSubstr("mesh [\"x\"=2] with 2 devices"),
+                     HasSubstr("manual_axes={\"x\"}, size 2"),
+                     HasSubstr("num_partitions=1 and replica_count=2"),
+                     HasSubstr("global shape f32[8] -> local shape f32[4]"),
+                     HasSubstr("source train.py:77:5 [step]"))));
+}
+
+TEST_P(ShardyXLATest,
+       RejectsPartialReplicatedAndLocalToGlobalOnlyWithoutPropagation) {
+  bool enableV3 =
+      GetParam() == xla::test_only::ShardingFormatPicker::ShardingType::kNamed;
+
+  // Partial manual computation with replicated inputs/outputs (identical global
+  // and local shapes) over an 8-device mesh must still be rejected.
+  const char* const partialReplicatedHlo = enableV3 ? R"hlo(
+    HloModule partial, num_partitions=1
+
+    %xla.sdy.manual_computation_body (arg: f32[8,8]) -> f32[8,8] {
+      ROOT %arg = f32[8,8] parameter(0)
+    }
+
+    ENTRY %main (p0: f32[8,8]) -> f32[8,8] {
+      %p0 = f32[8,8] parameter(0)
+      %g2l = f32[8,8] custom-call(%p0),
+        custom_call_target="xla.sdy.GlobalToLocalShape",
+        custom_call_has_side_effect=true,
+        sharding={mesh['x'=2,'y'=4], [{}, {'y'}], manual={'x'}}
+      %call = f32[8,8] call(%g2l),
+        to_apply=%xla.sdy.manual_computation_body,
+        frontend_attributes={inlineable="xla_late"},
+        sharding={mesh['x'=2,'y'=4], [{}, {'y'}], manual={'x'}}
+      ROOT %l2g = f32[8,8] custom-call(%call),
+        custom_call_target="xla.sdy.LocalToGlobalShape",
+        custom_call_has_side_effect=true,
+        sharding={mesh['x'=2,'y'=4], [{}, {'y'}]}
+    })hlo"
+                                                    : R"hlo(
+    HloModule partial, num_partitions=1,
+      frontend_attributes={xla.sdy.meshes={mesh = #sdy.mesh<["x"=2, "y"=4]>}}
+
+    %xla.sdy.manual_computation_body (arg: f32[8,8]) -> f32[8,8] {
+      ROOT %arg = f32[8,8] parameter(0)
+    }
+
+    ENTRY %main (p0: f32[8,8]) -> f32[8,8] {
+      %p0 = f32[8,8] parameter(0)
+      %g2l = f32[8,8] custom-call(%p0),
+        custom_call_target="xla.sdy.GlobalToLocalShape",
+        custom_call_has_side_effect=true,
+        frontend_attributes={
+          xla.sdy.in_shardings="#sdy.sharding_per_value<[<@mesh, [{}, {\"y\"}]>]>",
+          xla.sdy.manual_axes="#sdy<manual_axes{\"x\"}>"
+        }
+      %call = f32[8,8] call(%g2l),
+        to_apply=%xla.sdy.manual_computation_body,
+        frontend_attributes={inlineable="xla_late"}
+      ROOT %l2g = f32[8,8] custom-call(%call),
+        custom_call_target="xla.sdy.LocalToGlobalShape",
+        custom_call_has_side_effect=true,
+        frontend_attributes={
+          xla.sdy.manual_axes="#sdy<manual_axes{\"x\"}>",
+          xla.sdy.out_shardings="#sdy.sharding_per_value<[<@mesh, [{}, {\"y\"}]>]>"
+        }
+    })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> partialModule,
+                       ParseAndReturnVerifiedModule(partialReplicatedHlo));
+  partialModule->mutable_config()
+      .mutable_debug_options()
+      .set_xla_enable_hlo_sharding_v3(enableV3);
+  EXPECT_THAT(
+      ShardyXLA(/*runSdyShardingPropagation=*/false).Run(partialModule.get()),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               AllOf(HasSubstr("mesh [\"x\"=2, \"y\"=4] with 8 devices"),
+                     HasSubstr("manual_axes={\"x\"}, size 2"),
+                     HasSubstr("num_partitions=1"))));
+
+  // Zero-operand manual computation has only `LocalToGlobalShape`.
+  const char* const localToGlobalOnlyHlo = enableV3 ? R"hlo(
+    HloModule zero_operand, num_partitions=1
+
+    %xla.sdy.manual_computation_body () -> f32[4] {
+      ROOT %c = f32[4] constant({1, 2, 3, 4})
+    }
+
+    ENTRY %main () -> f32[8] {
+      %call = f32[4] call(),
+        to_apply=%xla.sdy.manual_computation_body,
+        frontend_attributes={inlineable="xla_late"},
+        sharding={mesh['x'=2], manual}
+      ROOT %l2g = f32[8] custom-call(%call),
+        custom_call_target="xla.sdy.LocalToGlobalShape",
+        custom_call_has_side_effect=true,
+        sharding={mesh['x'=2], [{'x'}]}
+    })hlo"
+                                                    : R"hlo(
+    HloModule zero_operand, num_partitions=1,
+      frontend_attributes={xla.sdy.meshes={mesh = #sdy.mesh<["x"=2]>}}
+
+    %xla.sdy.manual_computation_body () -> f32[4] {
+      ROOT %c = f32[4] constant({1, 2, 3, 4})
+    }
+
+    ENTRY %main () -> f32[8] {
+      %call = f32[4] call(),
+        to_apply=%xla.sdy.manual_computation_body,
+        frontend_attributes={inlineable="xla_late"}
+      ROOT %l2g = f32[8] custom-call(%call),
+        custom_call_target="xla.sdy.LocalToGlobalShape",
+        custom_call_has_side_effect=true,
+        frontend_attributes={
+          xla.sdy.manual_axes="#sdy<manual_axes{\"x\"}>",
+          xla.sdy.out_shardings="#sdy.sharding_per_value<[<@mesh, [{\"x\"}]>]>"
+        }
+    })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> zeroOperandModule,
+                       ParseAndReturnVerifiedModule(localToGlobalOnlyHlo));
+  zeroOperandModule->mutable_config()
+      .mutable_debug_options()
+      .set_xla_enable_hlo_sharding_v3(enableV3);
+  EXPECT_THAT(
+      ShardyXLA(/*runSdyShardingPropagation=*/false)
+          .Run(zeroOperandModule.get()),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               AllOf(HasSubstr("mesh [\"x\"=2] with 2 devices"),
+                     HasSubstr("manual_axes={\"x\"}, size 2"),
+                     HasSubstr("target xla.sdy.LocalToGlobalShape"),
+                     HasSubstr("local shape f32[4] -> global shape f32[8]"))));
+
+  // Unannotated custom calls and `num_partitions > 1` without propagation must
+  // also be rejected.
+  constexpr absl::string_view kUnannotatedHlo = R"hlo(
+    HloModule unannotated, num_partitions=1
+
+    ENTRY %main (p0: f32[8]) -> f32[8] {
+      %p0 = f32[8] parameter(0)
+      ROOT %g2l = f32[8] custom-call(%p0),
+        custom_call_target="xla.sdy.GlobalToLocalShape",
+        custom_call_has_side_effect=true
+    })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> unannotatedModule,
+                       ParseAndReturnVerifiedModule(kUnannotatedHlo));
+  EXPECT_THAT(ShardyXLA(/*runSdyShardingPropagation=*/false)
+                  .Run(unannotatedModule.get()),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       AllOf(HasSubstr("Shardy manual computation (shard_map)"),
+                             HasSubstr("num_partitions=1"),
+                             HasSubstr("target xla.sdy.GlobalToLocalShape"))));
+
+  // Matching `num_partitions > 1` with propagation and SPMD disabled reports
+  // that Shardy sharding propagation is disabled.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> spmdDisabledModule,
+                       ParseAndReturnVerifiedModule(localToGlobalOnlyHlo));
+  spmdDisabledModule->mutable_config().set_num_partitions(2);
+  spmdDisabledModule->mutable_config().set_use_spmd_partitioning(false);
+  spmdDisabledModule->mutable_config()
+      .mutable_debug_options()
+      .set_xla_enable_hlo_sharding_v3(enableV3);
+  EXPECT_THAT(
+      ShardyXLA(/*runSdyShardingPropagation=*/false)
+          .Run(spmdDisabledModule.get()),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               AllOf(HasSubstr("mesh [\"x\"=2] with 2 devices"),
+                     HasSubstr("Shardy sharding propagation is disabled"),
+                     HasSubstr(
+                         "num_partitions=2 and use_spmd_partitioning=false"))));
+}
+
+TEST_P(ShardyXLATest, RejectsManualComputationMeshMismatchWithPropagation) {
+  bool enableV3 =
+      GetParam() == xla::test_only::ShardingFormatPicker::ShardingType::kNamed;
+  const char* const hloString = enableV3 ? R"hlo(
+    HloModule mismatch, num_partitions=4
+
+    %xla.sdy.manual_computation_body (arg: f32[8]) -> f32[8] {
+      ROOT %arg = f32[8] parameter(0)
+    }
+
+    ENTRY %main (p0: f32[8]) -> f32[8] {
+      %p0 = f32[8] parameter(0)
+      %sharding = f32[8] custom-call(%p0),
+        custom_call_target="Sharding",
+        custom_call_has_side_effect=true,
+        sharding={mesh['x'=2], [{}]}
+      %g2l = f32[8] custom-call(%sharding),
+        custom_call_target="xla.sdy.GlobalToLocalShape",
+        custom_call_has_side_effect=true,
+        sharding={mesh['x'=2], manual}
+      %call = f32[8] call(%g2l),
+        to_apply=%xla.sdy.manual_computation_body,
+        frontend_attributes={inlineable="xla_late"},
+        sharding={mesh['x'=2], manual}
+      ROOT %l2g = f32[8] custom-call(%call),
+        custom_call_target="xla.sdy.LocalToGlobalShape",
+        custom_call_has_side_effect=true,
+        sharding={mesh['x'=2], [{}]}
+    })hlo"
+                                         : R"hlo(
+    HloModule mismatch, num_partitions=4,
+      frontend_attributes={xla.sdy.meshes={mesh = #sdy.mesh<["x"=2]>}}
+
+    %xla.sdy.manual_computation_body (arg: f32[8]) -> f32[8] {
+      ROOT %arg = f32[8] parameter(0)
+    }
+
+    ENTRY %main (p0: f32[8]) -> f32[8] {
+      %p0 = f32[8] parameter(0)
+      %g2l = f32[8] custom-call(%p0),
+        custom_call_target="xla.sdy.GlobalToLocalShape",
+        custom_call_has_side_effect=true,
+        frontend_attributes={
+          xla.sdy.in_shardings="#sdy.sharding_per_value<[<@mesh, [{}]>]>",
+          xla.sdy.manual_axes="#sdy<manual_axes{\"x\"}>"
+        }
+      %call = f32[8] call(%g2l),
+        to_apply=%xla.sdy.manual_computation_body,
+        frontend_attributes={inlineable="xla_late"}
+      ROOT %l2g = f32[8] custom-call(%call),
+        custom_call_target="xla.sdy.LocalToGlobalShape",
+        custom_call_has_side_effect=true,
+        frontend_attributes={
+          xla.sdy.manual_axes="#sdy<manual_axes{\"x\"}>",
+          xla.sdy.out_shardings="#sdy.sharding_per_value<[<@mesh, [{}]>]>"
+        }
+    })hlo";
+
+  // Mismatched `num_partitions=4` vs 2-device mesh fails with both default
+  // propagation and `kConvertGlobalToLocal`.
+  for (mlir::sdy::PartitionerStage stage :
+       {mlir::sdy::PartitionerStage::kUnspecified,
+        mlir::sdy::PartitionerStage::kConvertGlobalToLocal}) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                         ParseAndReturnVerifiedModule(hloString));
+    module->mutable_config()
+        .mutable_debug_options()
+        .set_xla_enable_hlo_sharding_v3(enableV3);
+    mlir::sdy::PropagationOptions options;
+    options.partitionerStage = stage;
+    EXPECT_THAT(ShardyXLA(/*runSdyShardingPropagation=*/true, options)
+                    .Run(module.get()),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         AllOf(HasSubstr("mesh [\"x\"=2] with 2 devices"),
+                               HasSubstr("manual_axes={\"x\"}, size 2"),
+                               HasSubstr("num_partitions=4"))));
+  }
+
+  // `num_partitions=1` with SPMD enabled and `replica_count=2` also rejects a
+  // 2-device manual computation when propagation is requested directly.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> singlePartitionModule,
+                       ParseAndReturnVerifiedModule(hloString));
+  singlePartitionModule->mutable_config().set_num_partitions(1);
+  singlePartitionModule->mutable_config().set_replica_count(2);
+  singlePartitionModule->mutable_config().set_use_spmd_partitioning(true);
+  singlePartitionModule->mutable_config()
+      .mutable_debug_options()
+      .set_xla_enable_hlo_sharding_v3(enableV3);
+  EXPECT_THAT(
+      ShardyXLA(/*runSdyShardingPropagation=*/true)
+          .Run(singlePartitionModule.get()),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               AllOf(HasSubstr("mesh [\"x\"=2] with 2 devices"),
+                     HasSubstr("num_partitions=1 and replica_count=2"))));
+
+  // An out-of-range single-device mesh (`device_ids=[3]` on `num_partitions=1`)
+  // is also rejected in both V2 and V3 (with and without propagation).
+  const char* const outOfRangeDeviceHlo = enableV3 ? R"hlo(
+    HloModule bad_device_ids
+
+    %xla.sdy.manual_computation_body (arg: f32[8]) -> f32[8] {
+      ROOT %arg = f32[8] parameter(0)
+    }
+
+    ENTRY %main (p0: f32[8]) -> f32[8] {
+      %p0 = f32[8] parameter(0)
+      %g2l = f32[8] custom-call(%p0),
+        custom_call_target="xla.sdy.GlobalToLocalShape",
+        custom_call_has_side_effect=true,
+        sharding={single_device[device_id=3]}
+      %call = f32[8] call(%g2l),
+        to_apply=%xla.sdy.manual_computation_body,
+        frontend_attributes={inlineable="xla_late"},
+        sharding={single_device[device_id=3]}
+      ROOT %l2g = f32[8] custom-call(%call),
+        custom_call_target="xla.sdy.LocalToGlobalShape",
+        custom_call_has_side_effect=true,
+        sharding={single_device[device_id=3]}
+    })hlo"
+                                                   : R"hlo(
+    HloModule bad_device_ids,
+      frontend_attributes={
+        xla.sdy.meshes={single_device_3 = #sdy.mesh<[], device_ids=[3]>}
+      }
+
+    %xla.sdy.manual_computation_body (arg: f32[8]) -> f32[8] {
+      ROOT %arg = f32[8] parameter(0)
+    }
+
+    ENTRY %main (p0: f32[8]) -> f32[8] {
+      %p0 = f32[8] parameter(0)
+      %g2l = f32[8] custom-call(%p0),
+        custom_call_target="xla.sdy.GlobalToLocalShape",
+        custom_call_has_side_effect=true,
+        frontend_attributes={
+          xla.sdy.in_shardings="#sdy.sharding_per_value<[<@single_device_3, []>]>",
+          xla.sdy.manual_axes="#sdy<manual_axes{}>"
+        }
+      %call = f32[8] call(%g2l),
+        to_apply=%xla.sdy.manual_computation_body,
+        frontend_attributes={inlineable="xla_late"}
+      ROOT %l2g = f32[8] custom-call(%call),
+        custom_call_target="xla.sdy.LocalToGlobalShape",
+        custom_call_has_side_effect=true,
+        frontend_attributes={
+          xla.sdy.manual_axes="#sdy<manual_axes{}>",
+          xla.sdy.out_shardings="#sdy.sharding_per_value<[<@single_device_3, []>]>"
+        }
+    })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> badDeviceIdsModule,
+                       ParseAndReturnVerifiedModule(outOfRangeDeviceHlo));
+  badDeviceIdsModule->mutable_config().set_num_partitions(1);
+  badDeviceIdsModule->mutable_config().set_use_spmd_partitioning(true);
+  badDeviceIdsModule->mutable_config()
+      .mutable_debug_options()
+      .set_xla_enable_hlo_sharding_v3(enableV3);
+  for (bool runPropagation : {false, true}) {
+    EXPECT_THAT(ShardyXLA(/*runSdyShardingPropagation=*/runPropagation)
+                    .Run(badDeviceIdsModule.get()),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         AllOf(HasSubstr("device_ids=[3]"),
+                               HasSubstr("device id 3 outside [0, 1)"),
+                               HasSubstr("num_partitions=1"))));
+  }
+}
+
+TEST_P(ShardyXLATest,
+       ErasesDegenerateSingleDeviceManualComputationWithoutPropagation) {
+  bool enableV3 =
+      GetParam() == xla::test_only::ShardingFormatPicker::ShardingType::kNamed;
+  const char* const hloString = enableV3 ? R"hlo(
+    HloModule size_one, num_partitions=1
+
+    %xla.sdy.manual_computation_body (a: f32[8], b: f32[4]) -> (f32[8], f32[4]) {
+      %a = f32[8] parameter(0)
+      %b = f32[4] parameter(1)
+      ROOT %t = (f32[8], f32[4]) tuple(%a, %b)
+    }
+
+    ENTRY %main (p0: f32[8], p1: f32[4]) -> (f32[8], f32[4]) {
+      %p0 = f32[8] parameter(0)
+      %p1 = f32[4] parameter(1)
+      %g2l = (f32[8], f32[4]) custom-call(%p0, %p1),
+        custom_call_target="xla.sdy.GlobalToLocalShape",
+        custom_call_has_side_effect=true,
+        sharding={{mesh['x'=1], manual}, {mesh['x'=1], manual}}
+      %g0 = f32[8] get-tuple-element(%g2l), index=0
+      %g1 = f32[4] get-tuple-element(%g2l), index=1
+      %call = (f32[8], f32[4]) call(%g0, %g1),
+        to_apply=%xla.sdy.manual_computation_body,
+        frontend_attributes={inlineable="xla_late"},
+        sharding={{mesh['x'=1], manual}, {mesh['x'=1], manual}}
+      %c0 = f32[8] get-tuple-element(%call), index=0
+      %c1 = f32[4] get-tuple-element(%call), index=1
+      ROOT %l2g = (f32[8], f32[4]) custom-call(%c0, %c1),
+        custom_call_target="xla.sdy.LocalToGlobalShape",
+        custom_call_has_side_effect=true,
+        sharding={{mesh['x'=1], [{'x'}]}, {mesh['x'=1], [{}]}}
+    })hlo"
+                                         : R"hlo(
+    HloModule size_one, num_partitions=1,
+      frontend_attributes={xla.sdy.meshes={mesh = #sdy.mesh<["x"=1]>}}
+
+    %xla.sdy.manual_computation_body (a: f32[8], b: f32[4]) -> (f32[8], f32[4]) {
+      %a = f32[8] parameter(0)
+      %b = f32[4] parameter(1)
+      ROOT %t = (f32[8], f32[4]) tuple(%a, %b)
+    }
+
+    ENTRY %main (p0: f32[8], p1: f32[4]) -> (f32[8], f32[4]) {
+      %p0 = f32[8] parameter(0)
+      %p1 = f32[4] parameter(1)
+      %g2l = (f32[8], f32[4]) custom-call(%p0, %p1),
+        custom_call_target="xla.sdy.GlobalToLocalShape",
+        custom_call_has_side_effect=true,
+        frontend_attributes={
+          xla.sdy.in_shardings="#sdy.sharding_per_value<[<@mesh, [{\"x\"}]>, <@mesh, [{}]>]>",
+          xla.sdy.manual_axes="#sdy<manual_axes{\"x\"}>"
+        }
+      %g0 = f32[8] get-tuple-element(%g2l), index=0
+      %g1 = f32[4] get-tuple-element(%g2l), index=1
+      %call = (f32[8], f32[4]) call(%g0, %g1),
+        to_apply=%xla.sdy.manual_computation_body,
+        frontend_attributes={inlineable="xla_late"}
+      %c0 = f32[8] get-tuple-element(%call), index=0
+      %c1 = f32[4] get-tuple-element(%call), index=1
+      ROOT %l2g = (f32[8], f32[4]) custom-call(%c0, %c1),
+        custom_call_target="xla.sdy.LocalToGlobalShape",
+        custom_call_has_side_effect=true,
+        frontend_attributes={
+          xla.sdy.manual_axes="#sdy<manual_axes{\"x\"}>",
+          xla.sdy.out_shardings="#sdy.sharding_per_value<[<@mesh, [{\"x\"}]>, <@mesh, [{}]>]>"
+        }
+    })hlo";
+
+  for (bool useTupleArgs : {false, true}) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                         ParseAndReturnVerifiedModule(hloString));
+    if (useTupleArgs) {
+      module->add_frontend_attribute(std::string(kUseTupleArgs), "t");
+    }
+    runShardy(module.get(), /*stablehloImport=*/false,
+              /*runSdyShardingPropagation=*/false, /*expectChanged=*/true);
+
+    for (const HloComputation* computation : module->computations()) {
+      for (const HloInstruction* inst : computation->instructions()) {
+        EXPECT_FALSE(inst->IsCustomCall("xla.sdy.GlobalToLocalShape"));
+        EXPECT_FALSE(inst->IsCustomCall("xla.sdy.LocalToGlobalShape"));
+      }
+    }
+    const HloInstruction* call =
+        FindInstruction(module.get(), HloOpcode::kCall);
+    ASSERT_NE(call, nullptr);
+    EXPECT_FALSE(call->has_frontend_attributes());
+    EXPECT_THAT(call->to_apply()->name(), HasSubstr("inlineable_callee"));
+    EXPECT_EQ(module->entry_computation()->num_parameters(),
+              useTupleArgs ? 1 : 2);
+  }
+
+  // A size-1 mesh whose global and local shapes disagree must still be
+  // rejected rather than producing invalid HLO.
+  constexpr absl::string_view kShapeMismatchSizeOneHlo = R"hlo(
+    HloModule bad_size_one, num_partitions=1,
+      frontend_attributes={xla.sdy.meshes={mesh = #sdy.mesh<["x"=1]>}}
+
+    ENTRY %main (p0: f32[8]) -> f32[4] {
+      %p0 = f32[8] parameter(0)
+      ROOT %g2l = f32[4] custom-call(%p0),
+        custom_call_target="xla.sdy.GlobalToLocalShape",
+        custom_call_has_side_effect=true,
+        frontend_attributes={
+          xla.sdy.in_shardings="#sdy.sharding_per_value<[<@mesh, [{\"x\"}]>]>",
+          xla.sdy.manual_axes="#sdy<manual_axes{\"x\"}>"
+        }
+    })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> badSizeOneModule,
+                       ParseAndReturnVerifiedModule(kShapeMismatchSizeOneHlo));
+  EXPECT_THAT(
+      ShardyXLA(/*runSdyShardingPropagation=*/false)
+          .Run(badSizeOneModule.get()),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               AllOf(HasSubstr("mesh [\"x\"=1] with 1 device"),
+                     HasSubstr("incompatible global and local shapes"),
+                     HasSubstr("global shape f32[8] -> local shape f32[4]"))));
+
+  // A size-1 manual axis on a multi-device mesh must still be rejected even if
+  // the custom call's own sharding references an empty mesh.
+  const char* const sizeOneManualAxisOnMultiDeviceMeshHlo = enableV3 ? R"hlo(
+    HloModule empty_result_mesh, num_partitions=1
+
+    %xla.sdy.manual_computation_body () -> f32[8] {
+      ROOT %c = f32[8] constant({0, 1, 2, 3, 4, 5, 6, 7})
+    }
+
+    ENTRY %main () -> f32[8] {
+      %call = f32[8] call(),
+        to_apply=%xla.sdy.manual_computation_body,
+        frontend_attributes={inlineable="xla_late"},
+        sharding={mesh['x'=1,'y'=2], [{}], manual={'x'}}
+      ROOT %l2g = f32[8] custom-call(%call),
+        custom_call_target="xla.sdy.LocalToGlobalShape",
+        custom_call_has_side_effect=true,
+        sharding={mesh[], replicated}
+    })hlo"
+                                                                     : R"hlo(
+    HloModule empty_operand_mesh, num_partitions=1,
+      frontend_attributes={
+        xla.sdy.meshes={
+          empty_mesh = #sdy.mesh<[]>,
+          mesh = #sdy.mesh<["x"=1, "y"=2]>
+        }
+      }
+
+    %xla.sdy.manual_computation_body (arg: f32[8]) -> f32[8] {
+      ROOT %arg = f32[8] parameter(0)
+    }
+
+    ENTRY %main (p0: f32[8]) -> f32[8] {
+      %p0 = f32[8] parameter(0)
+      %g2l = f32[8] custom-call(%p0),
+        custom_call_target="xla.sdy.GlobalToLocalShape",
+        custom_call_has_side_effect=true,
+        frontend_attributes={
+          xla.sdy.in_shardings="#sdy.sharding_per_value<[<@empty_mesh, [{}]>]>",
+          xla.sdy.manual_axes="#sdy<manual_axes{\"x\"}>"
+        }
+      ROOT %call = f32[8] call(%g2l),
+        to_apply=%xla.sdy.manual_computation_body,
+        frontend_attributes={inlineable="xla_late"}
+    })hlo";
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<VerifiedHloModule> emptyOperandMeshModule,
+      ParseAndReturnVerifiedModule(sizeOneManualAxisOnMultiDeviceMeshHlo));
+  emptyOperandMeshModule->mutable_config()
+      .mutable_debug_options()
+      .set_xla_enable_hlo_sharding_v3(enableV3);
+  EXPECT_THAT(
+      ShardyXLA(/*runSdyShardingPropagation=*/false)
+          .Run(emptyOperandMeshModule.get()),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               AllOf(HasSubstr("mesh [\"x\"=1, \"y\"=2] with 2 devices"),
+                     HasSubstr("manual_axes={\"x\"}, size 1"),
+                     HasSubstr("num_partitions=1"))));
 }
 
 // NOLINTEND(misc-override-with-different-visibility)
