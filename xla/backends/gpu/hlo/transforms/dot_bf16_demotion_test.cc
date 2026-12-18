@@ -465,15 +465,8 @@ TEST_F(DotBf16DemotionTest, DemotedDotMatchesIeeeF32Dot) {
 }
 
 TEST_F(DotBf16DemotionTest,
-       CompilerAvoidsMaskDuplicationForConditionalTupleAlignNoTriton) {
-  if (!SupportsBf16Dot()) {
-    GTEST_SKIP() << "Requires BF16 dot support.";
-  }
-  // Models `alt, mask = cond(is_indel, align_fn, lambda: (alt, mask))` followed
-  // by two einsums sharing `mask` with Triton GEMM disabled: `align_branch`
-  // computes reduce-max + select on `alt`, so after HloCSE merges the two
-  // `convert(mask)` ops, both dots stay F32 with no duplicate BF16 `mask`.
-  ASSERT_OK_AND_ASSIGN(auto optimized, GetOptimizedModuleNoTriton(R"(
+       DemotesBf16ExactConditionalTupleAlignAndReusesNarrowedConvert) {
+  ASSERT_OK_AND_ASSIGN(auto module, RunPass(R"(
         HloModule module
         max_f32 {
           lhs = f32[] parameter(0)
@@ -481,15 +474,337 @@ TEST_F(DotBf16DemotionTest,
           ROOT out = f32[] maximum(lhs, rhs)
         }
         align_branch {
+          arg = (f32[64,16], pred[64,32], pred[64], s32[64]) parameter(0)
+          alt_in = f32[64,16] get-tuple-element(arg), index=0
+          mask_in = pred[64,32] get-tuple-element(arg), index=1
+          align_mask = pred[64] get-tuple-element(arg), index=2
+          reindex = s32[64] get-tuple-element(arg), index=3
+          neg_inf = f32[] constant(-inf)
+          zero = f32[] constant(0.0)
+          zero_bcast = f32[64,16] broadcast(zero), dimensions={}
+          alt_max = f32[16] reduce(alt_in, neg_inf), dimensions={0}, to_apply=max_f32
+          alt_max_bcast = f32[64,16] broadcast(alt_max), dimensions={1}
+          align_bcast = pred[64,16] broadcast(align_mask), dimensions={0}
+          with_max = f32[64,16] select(align_bcast, alt_max_bcast, alt_in)
+          with_zero = f32[64,16] select(align_bcast, zero_bcast, with_max)
+          aligned_alt = f32[64,16] gather(with_zero, reindex),
+              offset_dims={1}, collapsed_slice_dims={0}, start_index_map={0},
+              index_vector_dim=1, slice_sizes={1,16}
+          align_mask_bcast = pred[64,32] broadcast(align_mask), dimensions={0}
+          aligned_mask = pred[64,32] and(mask_in, align_mask_bcast)
+          ROOT res = (f32[64,16], pred[64,32]) tuple(aligned_alt, aligned_mask)
+        }
+        identity_branch {
+          arg = (f32[64,16], pred[64,32]) parameter(0)
+          ROOT res = (f32[64,16], pred[64,32]) copy(arg)
+        }
+        ENTRY main {
+          is_indel = pred[] parameter(0)
+          ref = bf16[64,16] parameter(1)
+          alt = bf16[64,16] parameter(2)
+          mask = pred[64,32] parameter(3)
+          align_mask = pred[64] parameter(4)
+          reindex = s32[64] parameter(5)
+          c_ref = f32[64,16] convert(ref)
+          c_alt = f32[64,16] convert(alt)
+          true_arg = (f32[64,16], pred[64,32], pred[64], s32[64]) tuple(
+              c_alt, mask, align_mask, reindex)
+          false_arg = (f32[64,16], pred[64,32]) tuple(c_alt, mask)
+          cond = (f32[64,16], pred[64,32]) conditional(is_indel, true_arg, false_arg),
+              true_computation=align_branch, false_computation=identity_branch
+          alt_aligned = f32[64,16] get-tuple-element(cond), index=0
+          mask_aligned = pred[64,32] get-tuple-element(cond), index=1
+          c_mask = f32[64,32] convert(mask_aligned)
+          dot_ref = f32[16,32] dot(c_ref, c_mask), lhs_contracting_dims={0}, rhs_contracting_dims={0}
+          dot_alt1 = f32[16,32] dot(alt_aligned, c_mask), lhs_contracting_dims={0}, rhs_contracting_dims={0}
+          dot_alt2 = f32[16,32] dot(alt_aligned, c_mask), lhs_contracting_dims={0}, rhs_contracting_dims={0}
+          ROOT out = (f32[16,32], f32[16,32], f32[16,32]) tuple(dot_ref, dot_alt1, dot_alt2)
+        })",
+                                            /*expect_changed=*/true));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  const HloInstruction* dot_ref = root->operand(0);
+  const HloInstruction* dot_alt1 = root->operand(1);
+  const HloInstruction* dot_alt2 = root->operand(2);
+  EXPECT_THAT(dot_ref->operand(0), op::Parameter(1));
+  EXPECT_THAT(dot_ref->operand(1),
+              AllOf(op::Convert(op::GetTupleElement(op::Conditional(), 1)),
+                    op::Shape("bf16[64,32]{1,0}")));
+  EXPECT_EQ(dot_ref->operand(1), dot_alt1->operand(1));
+  EXPECT_EQ(dot_alt1->operand(0), dot_alt2->operand(0));
+  EXPECT_THAT(dot_alt1->operand(0),
+              AllOf(op::Convert(op::GetTupleElement(op::Conditional(), 0)),
+                    op::Shape("bf16[64,16]{1,0}")));
+  EXPECT_THAT(module->ToString(), Not(HasSubstr("f32[64,32]")));
+}
+
+TEST_F(DotBf16DemotionTest,
+       DemotesSequentialConditionalsAndValuePreservingMultiOperandOps) {
+  ASSERT_OK_AND_ASSIGN(auto module, RunPass(R"(
+        HloModule module
+        branch_id {
+          arg = f32[16,8] parameter(0)
+          ROOT out = f32[16,8] reverse(arg), dimensions={0}
+        }
+        branch_minmax {
+          arg = f32[16,8] parameter(0)
+          zero = f32[] constant(0.0)
+          zero_bcast = f32[16,8] broadcast(zero), dimensions={}
+          lo = f32[16,8] maximum(arg, zero_bcast)
+          one = f32[] constant(1.0)
+          one_bcast = f32[16,8] broadcast(one), dimensions={}
+          ROOT out = f32[16,8] minimum(lo, one_bcast)
+        }
+        ENTRY main {
+          p_cond1 = pred[] parameter(0)
+          p_cond2 = pred[] parameter(1)
+          a = bf16[8,8] parameter(2)
+          b = bf16[8,8] parameter(3)
+          mask = pred[16,32] parameter(4)
+          ca = f32[8,8] convert(a)
+          cb = f32[8,8] convert(b)
+          cat = f32[16,8] concatenate(ca, cb), dimensions={0}
+          c1 = f32[16,8] conditional(p_cond1, cat, cat),
+              true_computation=branch_id, false_computation=branch_minmax
+          c2 = f32[16,8] conditional(p_cond2, c1, c1),
+              true_computation=branch_minmax, false_computation=branch_id
+          c_mask = f32[16,32] convert(mask)
+          ROOT dot = f32[8,32] dot(c2, c_mask), lhs_contracting_dims={0}, rhs_contracting_dims={0}
+        })",
+                                            /*expect_changed=*/true));
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      op::Dot(
+          AllOf(op::Convert(op::Conditional()), op::Shape("bf16[16,8]{1,0}")),
+          AllOf(op::Convert(op::Parameter(4)), op::Shape("bf16[16,32]{1,0}"))));
+}
+
+TEST_F(DotBf16DemotionTest,
+       DoesNotDemoteNonBf16ExactConditionalOrReduceOrConst) {
+  // (1) Conditional branch performs F32 arithmetic (add).
+  ASSERT_OK(RunPass(R"(
+        HloModule module
+        add_branch {
+          arg = f32[16,8] parameter(0)
+          one = f32[] constant(1.0)
+          one_bcast = f32[16,8] broadcast(one), dimensions={}
+          ROOT out = f32[16,8] add(arg, one_bcast)
+        }
+        id_branch {
+          arg = f32[16,8] parameter(0)
+          ROOT out = f32[16,8] copy(arg)
+        }
+        ENTRY main {
+          p = pred[] parameter(0)
+          a = bf16[16,8] parameter(1)
+          mask = pred[16,32] parameter(2)
+          ca = f32[16,8] convert(a)
+          cond = f32[16,8] conditional(p, ca, ca),
+              true_computation=add_branch, false_computation=id_branch
+          c_mask = f32[16,32] convert(mask)
+          ROOT dot = f32[8,32] dot(cond, c_mask), lhs_contracting_dims={0}, rhs_contracting_dims={0}
+        })",
+                    /*expect_changed=*/false));
+
+  // (2) Reduce uses add instead of min/max.
+  ASSERT_OK(RunPass(R"(
+        HloModule module
+        add_f32 {
+          lhs = f32[] parameter(0)
+          rhs = f32[] parameter(1)
+          ROOT out = f32[] add(lhs, rhs)
+        }
+        ENTRY main {
+          a = bf16[16,8] parameter(0)
+          mask = pred[16,32] parameter(1)
+          ca = f32[16,8] convert(a)
+          zero = f32[] constant(0.0)
+          red = f32[8] reduce(ca, zero), dimensions={0}, to_apply=add_f32
+          bcast = f32[16,8] broadcast(red), dimensions={1}
+          c_mask = f32[16,32] convert(mask)
+          ROOT dot = f32[8,32] dot(bcast, c_mask), lhs_contracting_dims={0}, rhs_contracting_dims={0}
+        })",
+                    /*expect_changed=*/false));
+
+  // (3) Select uses a constant (0.1) that is not exactly representable in BF16.
+  ASSERT_OK(RunPass(R"(
+        HloModule module
+        ENTRY main {
+          p = pred[16,8] parameter(0)
+          a = bf16[16,8] parameter(1)
+          mask = pred[16,32] parameter(2)
+          ca = f32[16,8] convert(a)
+          non_bf16 = f32[] constant(0.1)
+          non_bf16_bcast = f32[16,8] broadcast(non_bf16), dimensions={}
+          sel = f32[16,8] select(p, non_bf16_bcast, ca)
+          c_mask = f32[16,32] convert(mask)
+          ROOT dot = f32[8,32] dot(sel, c_mask), lhs_contracting_dims={0}, rhs_contracting_dims={0}
+        })",
+                    /*expect_changed=*/false));
+}
+
+TEST_F(DotBf16DemotionTest,
+       DoesNotDemoteNarrowedOperandWhenMaterializedBytesIncrease) {
+  // (1) Narrowed LHS (bf16[64,32] = 4 KiB) exceeds mask savings (bf16[64,4] =
+  // 512 B).
+  ASSERT_OK(RunPass(R"(
+        HloModule module
+        ENTRY main {
+          p = pred[64,32] parameter(0)
+          a = bf16[64,32] parameter(1)
+          mask = pred[64,4] parameter(2)
+          ca = f32[64,32] convert(a)
+          zero = f32[] constant(0.0)
+          zero_bcast = f32[64,32] broadcast(zero), dimensions={}
+          sel = f32[64,32] select(p, zero_bcast, ca)
+          c_mask = f32[64,4] convert(mask)
+          ROOT dot = f32[32,4] dot(sel, c_mask), lhs_contracting_dims={0}, rhs_contracting_dims={0}
+        })",
+                    /*expect_changed=*/false));
+
+  // (2) Both operands require narrowing (zero saved bytes).
+  ASSERT_OK(RunPass(R"(
+        HloModule module
+        ENTRY main {
+          p = pred[64,16] parameter(0)
+          a = bf16[64,16] parameter(1)
+          b = bf16[64,16] parameter(2)
+          ca = f32[64,16] convert(a)
+          cb = f32[64,16] convert(b)
+          zero = f32[] constant(0.0)
+          zero_bcast = f32[64,16] broadcast(zero), dimensions={}
+          sel_a = f32[64,16] select(p, zero_bcast, ca)
+          sel_b = f32[64,16] select(p, zero_bcast, cb)
+          ROOT dot = f32[16,16] dot(sel_a, sel_b), lhs_contracting_dims={0}, rhs_contracting_dims={0}
+        })",
+                    /*expect_changed=*/false));
+
+  // (3) Free BF16 bypass `c_ref` has an external F32 user so it cannot die,
+  // leaving only tiny `c_mask` savings (< narrowed `sel` cost).
+  ASSERT_OK(RunPass(R"(
+        HloModule module
+        ENTRY main {
+          p = pred[64,32] parameter(0)
+          ref = bf16[64,32] parameter(1)
+          alt = bf16[64,32] parameter(2)
+          mask = pred[64,4] parameter(3)
+          bias = f32[64,32] parameter(4)
+          c_ref = f32[64,32] convert(ref)
+          c_alt = f32[64,32] convert(alt)
+          keep_ref = f32[64,32] add(c_ref, bias)
+          zero = f32[] constant(0.0)
+          zero_bcast = f32[64,32] broadcast(zero), dimensions={}
+          sel = f32[64,32] select(p, zero_bcast, c_alt)
+          c_mask = f32[64,4] convert(mask)
+          dot_ref = f32[32,4] dot(c_ref, c_mask), lhs_contracting_dims={0}, rhs_contracting_dims={0}
+          dot_alt = f32[32,4] dot(sel, c_mask), lhs_contracting_dims={0}, rhs_contracting_dims={0}
+          ROOT out = (f32[64,32], f32[32,4], f32[32,4]) tuple(keep_ref, dot_ref, dot_alt)
+        })",
+                    /*expect_changed=*/false));
+
+  // (4) Dynamic shape on a narrowed operand conservatively skips demotion.
+  ASSERT_OK(RunPass(R"(
+        HloModule module
+        ENTRY main {
+          p = pred[64,16] parameter(0)
+          a = bf16[64,16] parameter(1)
+          mask = pred[64,128] parameter(2)
+          dyn = s32[] parameter(3)
+          ca = f32[64,16] convert(a)
+          zero = f32[] constant(0.0)
+          zero_bcast = f32[64,16] broadcast(zero), dimensions={}
+          sel = f32[64,16] select(p, zero_bcast, ca)
+          sel_dyn = f32[<=64,16] set-dimension-size(sel, dyn), dimensions={0}
+          c_mask = f32[64,128] convert(mask)
+          c_mask_dyn = f32[<=64,128] set-dimension-size(c_mask, dyn), dimensions={0}
+          ROOT dot = f32[16,128] dot(sel_dyn, c_mask_dyn), lhs_contracting_dims={0}, rhs_contracting_dims={0}
+        })",
+                    /*expect_changed=*/false));
+}
+
+constexpr absl::string_view kConditionalTupleAlignTemplate = R"(
+  HloModule module
+  max_f32 {
+    lhs = f32[] parameter(0)
+    rhs = f32[] parameter(1)
+    ROOT out = f32[] maximum(lhs, rhs)
+  }
+  align_branch {
+    arg = (f32[1024,32], pred[1024,8,16], pred[1024]) parameter(0)
+    alt_in = f32[1024,32] get-tuple-element(arg), index=0
+    mask_in = pred[1024,8,16] get-tuple-element(arg), index=1
+    align_mask = pred[1024] get-tuple-element(arg), index=2
+    neg_inf = f32[] constant(-inf)
+    alt_max = f32[32] reduce(alt_in, neg_inf), dimensions={0}, to_apply=max_f32
+    alt_max_bcast = f32[1024,32] broadcast(alt_max), dimensions={1}
+    align_alt_bcast = pred[1024,32] broadcast(align_mask), dimensions={0}
+    aligned_alt = f32[1024,32] select(align_alt_bcast, alt_max_bcast, alt_in)
+    align_mask_bcast = pred[1024,8,16] broadcast(align_mask), dimensions={0}
+    aligned_mask = pred[1024,8,16] and(mask_in, align_mask_bcast)
+    ROOT res = (f32[1024,32], pred[1024,8,16]) tuple(aligned_alt, aligned_mask)
+  }
+  identity_branch {
+    arg = (f32[1024,32], pred[1024,8,16]) parameter(0)
+    ROOT res = (f32[1024,32], pred[1024,8,16]) copy(arg)
+  }
+  ENTRY main {
+    is_indel = pred[] parameter(0)
+    ref = bf16[1024,32] parameter(1)
+    alt = bf16[1024,32] parameter(2)
+    mask = pred[1024,8,16] parameter(3)
+    align_mask = pred[1024] parameter(4)
+    c_ref = f32[1024,32] convert(ref)
+    c_alt = f32[1024,32] convert(alt)
+    true_arg = (f32[1024,32], pred[1024,8,16], pred[1024]) tuple(c_alt, mask, align_mask)
+    false_arg = (f32[1024,32], pred[1024,8,16]) tuple(c_alt, mask)
+    cond = (f32[1024,32], pred[1024,8,16]) conditional(is_indel, true_arg, false_arg),
+        true_computation=align_branch, false_computation=identity_branch
+    alt_aligned = f32[1024,32] get-tuple-element(cond), index=0
+    mask_aligned = pred[1024,8,16] get-tuple-element(cond), index=1
+    c_mask_ref = f32[1024,8,16] convert(mask_aligned)
+    c_mask_alt = f32[1024,8,16] convert(mask_aligned)
+    dot_ref = f32[32,8,16] dot(c_ref, c_mask_ref), lhs_contracting_dims={0}, rhs_contracting_dims={0}$0
+    dot_alt = f32[32,8,16] dot(alt_aligned, c_mask_alt), lhs_contracting_dims={0}, rhs_contracting_dims={0}$0
+    ROOT out = (f32[32,8,16], f32[32,8,16]) tuple(dot_ref, dot_alt)
+  })";
+
+TEST_F(DotBf16DemotionTest,
+       CompilerDemotesConditionalTupleAlignWithBf16ExactBranchesNoTriton) {
+  if (!SupportsBf16Dot()) {
+    GTEST_SKIP() << "Requires BF16 dot support.";
+  }
+  ASSERT_OK_AND_ASSIGN(auto optimized,
+                       GetOptimizedModuleNoTriton(absl::Substitute(
+                           kConditionalTupleAlignTemplate, "")));
+  const std::string hlo = optimized->ToString();
+  EXPECT_THAT(hlo, HasSubstr("__cublas$"));
+  EXPECT_THAT(hlo, HasSubstr("bf16[1024,"));
+  EXPECT_THAT(hlo, Not(HasSubstr("f32[1024,8,16]")));
+  EXPECT_THAT(hlo, Not(HasSubstr("f32[1024,128]")));
+  EXPECT_TRUE(RunAndCompareTwoModules(
+      absl::Substitute(kConditionalTupleAlignTemplate, ""),
+      absl::Substitute(kConditionalTupleAlignTemplate,
+                       ", operand_precision={HIGHEST, HIGHEST}"),
+      ErrorSpec{1e-3, 1e-5}));
+}
+
+TEST_F(DotBf16DemotionTest,
+       CompilerAvoidsMaskDuplicationForNonBf16ExactConditionalBranchNoTriton) {
+  if (!SupportsBf16Dot()) {
+    GTEST_SKIP() << "Requires BF16 dot support.";
+  }
+  // When a conditional branch produces non-BF16-exact F32 values (e.g., via
+  // F32 addition), both dots sharing the mask must stay F32 with no duplicate
+  // BF16 mask buffer.
+  ASSERT_OK_AND_ASSIGN(auto optimized, GetOptimizedModuleNoTriton(R"(
+        HloModule module
+        align_branch {
           arg = (f32[1024,32], pred[1024,8,16], pred[1024]) parameter(0)
           alt_in = f32[1024,32] get-tuple-element(arg), index=0
           mask_in = pred[1024,8,16] get-tuple-element(arg), index=1
           align_mask = pred[1024] get-tuple-element(arg), index=2
-          neg_inf = f32[] constant(-inf)
-          alt_max = f32[32] reduce(alt_in, neg_inf), dimensions={0}, to_apply=max_f32
-          alt_max_bcast = f32[1024,32] broadcast(alt_max), dimensions={1}
-          align_alt_bcast = pred[1024,32] broadcast(align_mask), dimensions={0}
-          aligned_alt = f32[1024,32] select(align_alt_bcast, alt_max_bcast, alt_in)
+          eps = f32[] constant(0.1)
+          eps_bcast = f32[1024,32] broadcast(eps), dimensions={}
+          aligned_alt = f32[1024,32] add(alt_in, eps_bcast)
           align_mask_bcast = pred[1024,8,16] broadcast(align_mask), dimensions={0}
           aligned_mask = pred[1024,8,16] and(mask_in, align_mask_bcast)
           ROOT res = (f32[1024,32], pred[1024,8,16]) tuple(aligned_alt, aligned_mask)
