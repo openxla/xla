@@ -218,6 +218,8 @@ cc_library(
         "//xla/service:gpu_topology",
         "//xla/service:hlo_module_config",
         "//xla/stream_executor:device_description",
+        "//xla/stream_executor:semantic_version",
+        "//xla/stream_executor/gpu:nccl_cumem_env",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/container:flat_hash_map",

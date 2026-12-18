@@ -37,7 +37,7 @@ limitations under the License.
 #include "xla/core/collectives/rank_id.h"
 #include "xla/future.h"
 #include "xla/stream_executor/device_address.h"
-#include "xla/stream_executor/rocm/rocm_vmm_allocator.h"
+#include "xla/stream_executor/gpu/nccl_cumem_env.h"
 #include "xla/tsl/concurrency/executor.h"
 #include "xla/util.h"
 

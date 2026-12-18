@@ -100,6 +100,10 @@ bool IsIntraNVLinkDomain(const HloModuleConfig& config, int64_t slice_size);
 // symmetric memory.
 bool IsLsaPossible(const GpuTopology& gpu_topology);
 
+// Returns true if LSA symmetric memory is usable across the processes of a
+// slice, i.e. the target supports LSA and a slice spans several processes.
+bool IsCrossHostLsaPossible(const GpuTopology& gpu_topology);
+
 // Returns the size of the block of consecutive global device ids that a
 // collective kernel may span: one NVLink partition (slice) if LSA is supported,
 // xla_gpu_unsupported_use_cross_host_one_shot_kernel is enabled for `op_type`,

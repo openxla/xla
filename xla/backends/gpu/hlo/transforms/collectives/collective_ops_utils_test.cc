@@ -1037,6 +1037,58 @@ TEST(GetCollectiveKernelDomainSizeTest, IsProcessForAsymmetricTopology) {
             topology.num_devices_per_process());
 }
 
+TEST(IsCrossHostLsaPossibleTest, TrueWhenSliceSpansProcesses) {
+  // One NVLink partition of 2 hosts with one 4-device process each.
+  GpuTopology topology = MakeGpuTopology(
+      /*num_partitions=*/1,
+      /*num_hosts_per_partition=*/2,
+      /*num_devices_per_host=*/4,
+      /*num_devices_per_process=*/4);
+
+  EXPECT_TRUE(IsCrossHostLsaPossible(topology));
+}
+
+TEST(IsCrossHostLsaPossibleTest, FalseWhenSliceIsOneProcess) {
+  GpuTopology topology = MakeGpuTopology(
+      /*num_partitions=*/2,
+      /*num_hosts_per_partition=*/1,
+      /*num_devices_per_host=*/8,
+      /*num_devices_per_process=*/8);
+
+  EXPECT_TRUE(IsLsaPossible(topology));
+  EXPECT_FALSE(IsCrossHostLsaPossible(topology));
+}
+
+TEST(IsCrossHostLsaPossibleTest, FalseWhenLsaNotPossible) {
+  GpuTopology topology = MakeGpuTopology(
+      /*num_partitions=*/1,
+      /*num_hosts_per_partition=*/2,
+      /*num_devices_per_host=*/4,
+      /*num_devices_per_process=*/4,
+      /*is_cuda=*/false);
+
+  EXPECT_FALSE(IsLsaPossible(topology));
+  EXPECT_FALSE(IsCrossHostLsaPossible(topology));
+}
+
+TEST(IsCrossHostLsaPossibleTest, FalseForNonPositiveDevicesPerProcess) {
+  GpuTopology topology = MakeGpuTopology(
+      /*num_partitions=*/1,
+      /*num_hosts_per_partition=*/2,
+      /*num_devices_per_host=*/4,
+      /*num_devices_per_process=*/0);
+
+  EXPECT_FALSE(IsCrossHostLsaPossible(topology));
+}
+
+TEST(IsCrossHostLsaPossibleTest, FalseWithoutTargetConfig) {
+  GpuTopology topology(/*platform_version=*/"", /*num_partitions=*/1,
+                       /*num_hosts_per_partition=*/2,
+                       /*num_devices_per_host=*/4);
+
+  EXPECT_FALSE(IsCrossHostLsaPossible(topology));
+}
+
 TEST(OpcodesForTritonCollectivesTest,
      AllCollectivesEnablesAllSupportedOpcodes) {
   DebugOptions debug_options;

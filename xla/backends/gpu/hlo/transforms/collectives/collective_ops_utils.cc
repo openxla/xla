@@ -58,6 +58,8 @@ limitations under the License.
 #include "xla/side_effect_util.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu/nccl_cumem_env.h"
+#include "xla/stream_executor/semantic_version.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
@@ -360,9 +362,29 @@ bool IsSpmdGenerated(const HloInstruction& instr) {
 }
 
 bool IsLsaPossible(const GpuTopology& gpu_topology) {
-  return gpu_topology.has_gpu_target_config() &&
-         gpu_topology.gpu_target_config()
-             .device_description.symmetric_memory_supported();
+  if (!gpu_topology.has_gpu_target_config()) {
+    return false;
+  }
+  const se::DeviceDescription& desc =
+      gpu_topology.gpu_target_config().device_description;
+  const se::GpuComputeCapability& cc = desc.gpu_compute_capability();
+  if (cc.IsCuda()) {
+    return true;
+  }
+  if (cc.IsRocm()) {
+    // RCCL ships the symmetric memory window APIs from ROCm 10.0, which
+    // reports HIP runtime 7.15, and only uses them when its cuMem allocator
+    // is enabled.
+    return desc.runtime_version() >= se::SemanticVersion{7, 15, 0} &&
+           se::gpu::IsNcclCuMemEnabled();
+  }
+  return false;
+}
+
+bool IsCrossHostLsaPossible(const GpuTopology& gpu_topology) {
+  return IsLsaPossible(gpu_topology) &&
+         gpu_topology.num_devices_per_process() > 0 &&
+         gpu_topology.slice_size() > gpu_topology.num_devices_per_process();
 }
 
 int64_t GetCollectiveKernelDomainSize(
