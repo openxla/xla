@@ -29,6 +29,7 @@ limitations under the License.
 #include "xla/hlo/builder/lib/constants.h"
 #include "xla/hlo/builder/lib/math.h"
 #include "xla/hlo/builder/xla_builder.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla {
 namespace math_impl {
@@ -217,11 +218,18 @@ std::pair<XlaOp, XlaOp> AsinAcosKernel(XlaOp z) {
              ScalarLike(signed_x, (safe_max_) * (100.0)));
   XlaOp y_gt_safe_max_opt = Ge(y, safe_max_opt);
   XlaOp mx = Select(y_gt_safe_max_opt, y, x);
+  // Scale by an exact power of two (2^-32 for float, 2^-64 for double) so both
+  // 1 / (y * scale) and its Newton-Raphson correction term stay normal on FTZ
+  // reciprocal-division backends up to max.
+  constexpr FloatType kRcpScale = std::is_same_v<FloatType, float>
+                                      ? FloatType{0x1p-32}
+                                      : FloatType{0x1p-64};
+  XlaOp rcp_scale = ScalarLike(signed_x, kRcpScale);
   XlaOp xoy = Select(
       And(y_gt_safe_max_opt,
           Not(Eq(y, ScalarLike(signed_y,
                                std::numeric_limits<FloatType>::infinity())))),
-      Div(x, y), zero);
+      Div(Mul(x, rcp_scale), Mul(y, rcp_scale)), zero);
   XlaOp logical_and_lt_y_safe_min_lt_x_one = And(
       Lt(y,
          ScalarLike(signed_x,
@@ -252,6 +260,36 @@ XlaOp AsinComplex(XlaOp z) {
   XlaOp zero = ScalarLike(signed_y, 0);
   return Complex(Atan2(Real(z), real),
                  Select(Lt(signed_y, zero), Neg(imag), imag));
+}
+
+// Ported from StableHLO ChloDecompositionPatternsMath.td (CHLO_AcosOp):
+//   acos(z) = complex(atan2(w.real, z.real), -sign(z.imag) * w.imag)
+// where w = AsinAcosKernel(z). Checks the sign bit of z.imag (rather than
+// z.imag < 0) so -0.0 stays on the C99 lower branch cut, keeps NaN sign bits
+// from flipping -inf to +inf when z.real is infinite, and propagates NaN in
+// z.imag for finite |z.real| >= safe_max. Leaves (+/-0, NaN) -> (NaN, NaN) to
+// match CHLO (and AsinComplex and AtanhComplex) rather than C99 G.6.1.1.
+template <typename FloatType>
+XlaOp AcosComplex(XlaOp z) {
+  static_assert(std::is_same_v<FloatType, float> ||
+                std::is_same_v<FloatType, double>);
+  auto [real, imag] = AsinAcosKernel<FloatType>(z);
+  XlaOp signed_x = Real(z);
+  XlaOp signed_y = Imag(z);
+  // Keep NaN from z.imag when z.real is finite; the overflow branch of
+  // AsinAcosKernel drops it for large |z.real|.
+  XlaOp acos_imag =
+      Select(And(Ne(signed_y, signed_y), Not(IsInf(signed_x))), signed_y, imag);
+  // Read the raw sign bit so -0.0 is treated as negative, while ignoring NaN
+  // payloads whose sign bit happens to be set.
+  constexpr PrimitiveType kSignedIntType =
+      std::is_same_v<FloatType, float> ? S32 : S64;
+  XlaOp y_bits = BitcastConvertType(signed_y, kSignedIntType);
+  XlaOp y_is_negative =
+      And(Eq(signed_y, signed_y), Lt(y_bits, ScalarLike(y_bits, 0)));
+  // Negate the imaginary magnitude for non-negative z.imag (upper half-plane).
+  return Complex(Atan2(real, signed_x),
+                 Select(y_is_negative, acos_imag, Neg(acos_imag)));
 }
 
 // Ported 1:1 from StableHLO ChloDecompositionPatternsMath.td (CHLO_AcoshOp):
@@ -300,10 +338,21 @@ XlaOp AtanhComplex(XlaOp z) {
   // Real part: safe region, overflow region, and near-pole (|x| ~= 1, |y| << 1)
   // where 4*|x| / ((1-|x|)^2 + y^2) would overflow FloatType.
   XlaOp safe_arg = ax / (one_minus_ax * one_minus_ax + y2);
+  // Scale by an exact power of two (2^-32 for float, 2^-64 for double) so
+  // 1 / (ax * scale), 1 / (ay * scale), and their Newton-Raphson correction
+  // terms stay normal on FTZ reciprocal-division backends; otherwise both
+  // ratios flush to zero near max and produce 1 / 0.
+  constexpr FloatType kRcpScale = std::is_same_v<FloatType, float>
+                                      ? FloatType{0x1p-32}
+                                      : FloatType{0x1p-64};
+  XlaOp rcp_scale = ScalarLike(x, kRcpScale);
+  XlaOp ax_scaled = ax * rcp_scale;
+  XlaOp ay_scaled = ay * rcp_scale;
   XlaOp overflow_arg =
       Select(Lt(ay * inv_negeps, ax), one / ax,
              Select(Or(IsInf(x), IsInf(y)), zero,
-                    (one / (ax / ay + ay / ax)) / ay));
+                    (one / (ax_scaled / ay_scaled + ay_scaled / ax_scaled)) /
+                        ay));
   XlaOp near_pole = And(And(in_safe_region, Gt(ax, zero)),
                         And(Lt(dx, safe_min), Lt(ay, safe_min)));
   XlaOp hypot_max = Max(dx, ay);

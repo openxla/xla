@@ -36,6 +36,14 @@ limitations under the License.
 namespace xla {
 namespace {
 
+// Multiplies a complex value by a real scalar component-wise so backends
+// without fast-math do not produce inf * 0.0 = NaN on overflowed components.
+XlaOp ScaleComplexByReal(XlaOp z, double factor) {
+  XlaOp real = Real(z);
+  XlaOp scale = ScalarLike(real, factor);
+  return Complex(real * scale, Imag(z) * scale);
+}
+
 // For real floating-point types:
 //   Sinh(x) = sign(x) * (t - t^2 / (2 * (1 + t)))                  if |x| < 1
 //           = sign(x) * (e^(|x| - c) +
@@ -73,16 +81,21 @@ XlaOp ExpandSinh(XlaOp x, PrimitiveType type) {
   // scale directly is accurate enough. We combine the two smaller terms
   // (e^(|x| - c) * scale_lo - e^(-c - |x|) * scale) before adding them to
   // e^(|x| - c).
+  constexpr double kScale = 0x1.000de868e1828p+0;     // e^c / 2
+  constexpr double kScaleLo = 0x1.bd0d1c3050e04p-13;  // e^c / 2 - 1
   auto c = ScalarLike(x, 0x1.63p-1);
-  auto scale = ScalarLike(x, 0x1.000de868e1828p+0);      // e^c / 2
-  auto scale_lo = ScalarLike(x, 0x1.bd0d1c3050e04p-13);  // e^c / 2 - 1
-  XlaOp y = primitive_util::IsComplexType(type) ? x : Abs(x);
+  if (primitive_util::IsComplexType(type)) {
+    XlaOp exp_add = Exp(x - c, highest_accuracy);
+    XlaOp exp_sub = Exp(-c - x, highest_accuracy);
+    return exp_add + (ScaleComplexByReal(exp_add, kScaleLo) -
+                      ScaleComplexByReal(exp_sub, kScale));
+  }
+  auto scale = ScalarLike(x, kScale);
+  auto scale_lo = ScalarLike(x, kScaleLo);
+  XlaOp y = Abs(x);
   auto exp_add = Exp(y - c, highest_accuracy);
   auto exp_sub = Exp(-c - y, highest_accuracy);
   auto large_sinh_result = exp_add + (exp_add * scale_lo - exp_sub * scale);
-  if (primitive_util::IsComplexType(type)) {
-    return large_sinh_result;
-  }
 
   // For float64 and |x| < 1, avoid cancellation in e^|x| - e^-|x| near 0 by
   // writing sinh(|x|) in terms of t = expm1(|x|) = e^|x| - 1 (so e^|x| = 1 +
@@ -122,16 +135,21 @@ XlaOp ExpandCosh(XlaOp x, PrimitiveType type) {
   // For |x| >= 1 (and complex types), shift by the exact 10-bit binary
   // constant c = 0x1.63p-1 (0.693359375) and apply a split scale factor
   // e^c / 2 = 1 + scale_lo.
+  constexpr double kScale = 0x1.000de868e1828p+0;
+  constexpr double kScaleLo = 0x1.bd0d1c3050e04p-13;
   auto c = ScalarLike(x, 0x1.63p-1);
-  auto scale = ScalarLike(x, 0x1.000de868e1828p+0);
-  auto scale_lo = ScalarLike(x, 0x1.bd0d1c3050e04p-13);
-  XlaOp y = primitive_util::IsComplexType(type) ? x : Abs(x);
+  if (primitive_util::IsComplexType(type)) {
+    XlaOp exp_add = Exp(x - c, highest_accuracy);
+    XlaOp exp_sub = Exp(-c - x, highest_accuracy);
+    return exp_add + (ScaleComplexByReal(exp_add, kScaleLo) +
+                      ScaleComplexByReal(exp_sub, kScale));
+  }
+  auto scale = ScalarLike(x, kScale);
+  auto scale_lo = ScalarLike(x, kScaleLo);
+  XlaOp y = Abs(x);
   auto exp_add = Exp(y - c, highest_accuracy);
   auto exp_sub = Exp(-c - y, highest_accuracy);
   auto large_cosh_result = exp_add + (exp_add * scale_lo + exp_sub * scale);
-  if (primitive_util::IsComplexType(type)) {
-    return large_cosh_result;
-  }
 
   // For real types and |x| < 1, compute cosh(|x|) = 1 + 0.5 * t^2 / (1 + t)
   // where t = expm1(|x|).
@@ -144,8 +162,7 @@ XlaOp ExpandCosh(XlaOp x, PrimitiveType type) {
 
 // For real floating-point types:
 //   acos(x) = atan2(sqrt(select(x^2 <= 0.5, 1 - x^2, (1 - x) * (1 + x))), x)
-// For complex types:
-//   acos(x) = -(i * log(x + i * sqrt((1 + x) * (1 - x))))
+// For complex types (c64, c128), uses the Hull et al. algorithm in math_impl.h.
 // Sub-32-bit floats are upcast to f32.
 XlaOp ExpandAcos(XlaOp x, PrimitiveType type) {
   if (primitive_util::IsFloatingPointType(type) &&
@@ -153,18 +170,19 @@ XlaOp ExpandAcos(XlaOp x, PrimitiveType type) {
     return ConvertElementType(ExpandAcos(ConvertElementType(x, F32), F32),
                               type);
   }
-  if (primitive_util::IsComplexType(type)) {
-    PrimitiveType component_type = primitive_util::ComplexComponentType(type);
-    auto one = ScalarLike(x, 1);
-    auto imag_one = Complex(Zero(x.builder(), component_type),
-                            One(x.builder(), component_type));
-    return Neg(imag_one * Log(x + imag_one * Sqrt((one + x) * (one - x))));
+  switch (type) {
+    case C128:
+      return math_impl::AcosComplex<double>(x);
+    case C64:
+      return math_impl::AcosComplex<float>(x);
+    default: {
+      XlaOp x2 = x * x;
+      XlaOp half = ScalarLike(x, 0.5);
+      XlaOp one = ScalarLike(x, 1.0);
+      XlaOp radicand = Select(Le(x2, half), one - x2, (one - x) * (one + x));
+      return Atan2(Sqrt(radicand), x);
+    }
   }
-  auto x2 = x * x;
-  auto half = ScalarLike(x, 0.5);
-  auto one = ScalarLike(x, 1.0);
-  auto radicand = Select(Le(x2, half), one - x2, (one - x) * (one + x));
-  return Atan2(Sqrt(radicand), x);
 }
 
 // For real floating-point types:
