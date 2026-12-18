@@ -954,17 +954,18 @@ CodegenDecision IsTritonSupportedInstructionImpl(
     return IsTritonSupportedConcatenate(*concat);
   }
 
-  // Special handling for the kPad instruction. Right now we only support "high"
-  // padding. "Interior" and "low" padding are not supported.
+  // Special handling for the kPad instruction. Low and high edge padding are
+  // supported, while interior padding is not.
   if (instr.opcode() == HloOpcode::kPad) {
     auto pad = Cast<HloPadInstruction>(&instr);
     bool no_op = true;
     for (const auto& dim_config : pad->padding_config().dimensions()) {
-      if (dim_config.edge_padding_low() != 0 ||
-          dim_config.interior_padding() != 0) {
-        return CodegenDecision::Forbid("Only high padding is supported.");
+      if (dim_config.interior_padding() != 0) {
+        return CodegenDecision::Forbid(
+            "Only low and high edge padding are supported.");
       }
-      no_op = no_op && dim_config.edge_padding_high() == 0;
+      no_op = no_op && dim_config.edge_padding_low() == 0 &&
+              dim_config.edge_padding_high() == 0;
     }
     if (no_op) {
       return CodegenDecision::Forbid("No-op pad ops are not allowed.");
