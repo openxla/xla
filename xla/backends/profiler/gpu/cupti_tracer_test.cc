@@ -22,8 +22,10 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <thread>  // NOLINT(build/c++11)
 #include <utility>
+#include <vector>
 
 #include "absl/base/log_severity.h"
 #include "absl/log/scoped_mock_log.h"
@@ -63,9 +65,11 @@ using ::testing::_;
 using ::testing::DoAll;
 using ::testing::HasSubstr;
 using ::testing::Invoke;
+using ::testing::Pair;
 using ::testing::Return;
 using ::testing::SetArgPointee;
 using ::testing::StrictMock;
+using ::testing::UnorderedElementsAre;
 
 auto SetTimestampAndReturnSuccess(uint64_t timestamp) {
   return DoAll(SetArgPointee<1>(timestamp), Return(CUPTI_SUCCESS));
@@ -831,6 +835,344 @@ TEST_F(CuptiTracerTest, CuGraphLaunchRecordsLaunchStreamId) {
   ASSERT_EQ(gpu_plane->lines_size(), 1);
   EXPECT_EQ(gpu_plane->lines(0).id(), 99);
   EXPECT_EQ(gpu_plane->lines(0).events_size(), 2);
+}
+
+// Host events of stream APIs carry the id of the stream they were called on.
+TEST_F(CuptiTracerTest, StreamApis) {
+  auto* const subscriber =
+      reinterpret_cast<CUpti_SubscriberHandle>(uintptr_t{1});
+  CuptiTracerOptions options;
+  options.activities_selected = {CUPTI_ACTIVITY_KIND_KERNEL};
+  options.cbids_selected = {CUPTI_DRIVER_TRACE_CBID_cuStreamWaitEvent,
+                            CUPTI_DRIVER_TRACE_CBID_cuLaunchHostFunc};
+
+  ::testing::InSequence in_sequence;
+  EXPECT_CALL(*mock_, SubscribeV2(_, _, _))
+      .WillOnce(DoAll(SetArgPointee<0>(subscriber), Return(CUPTI_SUCCESS)));
+  EXPECT_CALL(*mock_, GetTimestampV2(subscriber, _))
+      .WillOnce(SetTimestampAndReturnSuccess(1));
+  ExpectV2ResourceCallbacks(subscriber, /*enable=*/1);
+  for (CUpti_driver_api_trace_cbid cbid : options.cbids_selected) {
+    EXPECT_CALL(*mock_,
+                EnableCallback(1, subscriber, CUPTI_CB_DOMAIN_DRIVER_API, cbid))
+        .WillOnce(Return(CUPTI_SUCCESS));
+  }
+  EXPECT_CALL(*mock_, ActivityUseSystemThreadIdV2(subscriber))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, ActivityUsePerThreadBufferV2())
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, ActivityRegisterCallbacksV2(subscriber, _, _))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_,
+              ActivityEnableV2(subscriber, CUPTI_ACTIVITY_KIND_KERNEL, _))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EnableProfiling(options);
+
+  const uint64_t start_ns = cupti_collector_->GetProfileStartTimeNs();
+  auto* const context = reinterpret_cast<CUcontext>(uintptr_t{1});
+  auto* const stream = reinterpret_cast<CUstream>(uintptr_t{2});
+  auto* const cuda_event = reinterpret_cast<CUevent>(uintptr_t{3});
+  cuStreamWaitEvent_params wait_params{stream, cuda_event, /*Flags=*/0};
+  cuLaunchHostFunc_params host_func_params{stream, /*fn=*/nullptr,
+                                           /*userData=*/nullptr};
+
+  auto handle_api_exit = [&](CUpti_driver_api_trace_cbid cbid, const char* name,
+                             const void* params, uint32_t idx) {
+    uint64_t enter_ts = start_ns + 10 + idx * 20;
+    CUpti_CallbackData cbdata{};
+    cbdata.callbackSite = CUPTI_API_EXIT;
+    cbdata.context = context;
+    cbdata.functionName = name;
+    cbdata.functionParams = params;
+    cbdata.correlationData = &enter_ts;
+    cbdata.correlationId = 10 + idx;
+
+    EXPECT_CALL(*mock_, GetDeviceId(context, _))
+        .WillOnce(DoAll(SetArgPointee<1>(0), Return(CUPTI_SUCCESS)));
+    EXPECT_CALL(*mock_, GetTimestampV2(subscriber, _))
+        .WillOnce(SetTimestampAndReturnSuccess(enter_ts + 10));
+    EXPECT_CALL(*mock_, GetStreamIdEx(nullptr, stream, 0, _))
+        .WillOnce(DoAll(SetArgPointee<3>(42), Return(CUPTI_SUCCESS)));
+    EXPECT_OK(cupti_tracer_->HandleCallback(CUPTI_CB_DOMAIN_DRIVER_API, cbid,
+                                            &cbdata));
+  };
+  handle_api_exit(CUPTI_DRIVER_TRACE_CBID_cuStreamWaitEvent,
+                  "cuStreamWaitEvent", &wait_params, /*idx=*/0);
+  handle_api_exit(CUPTI_DRIVER_TRACE_CBID_cuLaunchHostFunc, "cuLaunchHostFunc",
+                  &host_func_params, /*idx=*/1);
+
+  EXPECT_CALL(*mock_, GetTimestampV2(subscriber, _))
+      .WillOnce(SetTimestampAndReturnSuccess(start_ns + 50));
+  EXPECT_CALL(*mock_, GetTimestampV2(subscriber, _))
+      .WillOnce(SetTimestampAndReturnSuccess(start_ns + 60));
+  ExpectV2ResourceCallbacks(subscriber, /*enable=*/0);
+  for (CUpti_driver_api_trace_cbid cbid : options.cbids_selected) {
+    EXPECT_CALL(*mock_,
+                EnableCallback(0, subscriber, CUPTI_CB_DOMAIN_DRIVER_API, cbid))
+        .WillOnce(Return(CUPTI_SUCCESS));
+  }
+  EXPECT_CALL(*mock_,
+              ActivityDisableV2(subscriber, CUPTI_ACTIVITY_KIND_KERNEL, _))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, ActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, Unsubscribe(subscriber)).WillOnce(Return(CUPTI_SUCCESS));
+  DisableProfiling();
+
+  tensorflow::profiler::XSpace space;
+  cupti_collector_->Export(&space, /*end_gpu_ns=*/start_ns + 60);
+  const tensorflow::profiler::XPlane* host_plane =
+      tsl::profiler::FindPlaneWithName(space,
+                                       tsl::profiler::kCuptiDriverApiPlaneName);
+  ASSERT_NE(host_plane, nullptr);
+  std::vector<std::pair<std::string, int64_t>> event_streams;
+  for (const tensorflow::profiler::XLine& line : host_plane->lines()) {
+    for (const tensorflow::profiler::XEvent& event : line.events()) {
+      for (const tensorflow::profiler::XStat& stat : event.stats()) {
+        if (host_plane->stat_metadata().at(stat.metadata_id()).name() ==
+            tsl::profiler::GetStatTypeStr(tsl::profiler::StatType::kStream)) {
+          event_streams.emplace_back(
+              host_plane->event_metadata().at(event.metadata_id()).name(),
+              stat.int64_value());
+        }
+      }
+    }
+  }
+  EXPECT_THAT(event_streams,
+              UnorderedElementsAre(Pair("cuStreamWaitEvent", 42),
+                                   Pair("cuLaunchHostFunc", 42)));
+}
+
+// Only the call that created a graph is named with its id. Later calls on the
+// same thread, like cuGraphDestroy, do not get the id of the last created
+// graph.
+TEST_F(CuptiTracerTest, GraphCallsAfterCreate) {
+  auto* const subscriber =
+      reinterpret_cast<CUpti_SubscriberHandle>(uintptr_t{1});
+  CuptiTracerOptions options;
+  options.activities_selected = {CUPTI_ACTIVITY_KIND_KERNEL};
+  options.cbids_selected = {
+      CUPTI_DRIVER_TRACE_CBID_cuGraphCreate,
+      CUPTI_DRIVER_TRACE_CBID_cuGraphKernelNodeSetAttribute,
+      CUPTI_DRIVER_TRACE_CBID_cuGraphDestroy};
+
+  ::testing::InSequence in_sequence;
+  EXPECT_CALL(*mock_, SubscribeV2(_, _, _))
+      .WillOnce(DoAll(SetArgPointee<0>(subscriber), Return(CUPTI_SUCCESS)));
+  EXPECT_CALL(*mock_, GetTimestampV2(subscriber, _))
+      .WillOnce(SetTimestampAndReturnSuccess(1));
+  ExpectV2ResourceCallbacks(subscriber, /*enable=*/1);
+  for (CUpti_driver_api_trace_cbid cbid : options.cbids_selected) {
+    EXPECT_CALL(*mock_,
+                EnableCallback(1, subscriber, CUPTI_CB_DOMAIN_DRIVER_API, cbid))
+        .WillOnce(Return(CUPTI_SUCCESS));
+  }
+  EXPECT_CALL(*mock_, ActivityUseSystemThreadIdV2(subscriber))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, ActivityUsePerThreadBufferV2())
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, ActivityRegisterCallbacksV2(subscriber, _, _))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_,
+              ActivityEnableV2(subscriber, CUPTI_ACTIVITY_KIND_KERNEL, _))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EnableProfiling(options);
+
+  const uint64_t start_ns = cupti_collector_->GetProfileStartTimeNs();
+  auto* const context = reinterpret_cast<CUcontext>(uintptr_t{1});
+  auto* const graph = reinterpret_cast<CUgraph>(uintptr_t{2});
+
+  auto handle_api_exit = [&](CUpti_driver_api_trace_cbid cbid, const char* name,
+                             uint32_t idx) {
+    uint64_t enter_ts = start_ns + 10 + idx * 20;
+    CUpti_CallbackData cbdata{};
+    cbdata.callbackSite = CUPTI_API_EXIT;
+    cbdata.context = context;
+    cbdata.functionName = name;
+    cbdata.correlationData = &enter_ts;
+    cbdata.correlationId = 10 + idx;
+
+    EXPECT_CALL(*mock_, GetDeviceId(context, _))
+        .WillOnce(DoAll(SetArgPointee<1>(0), Return(CUPTI_SUCCESS)));
+    EXPECT_CALL(*mock_, GetTimestampV2(subscriber, _))
+        .WillOnce(SetTimestampAndReturnSuccess(enter_ts + 10));
+    EXPECT_OK(cupti_tracer_->HandleCallback(CUPTI_CB_DOMAIN_DRIVER_API, cbid,
+                                            &cbdata));
+  };
+
+  // The driver creates the graph inside cuGraphCreate.
+  CUpti_GraphData graph_data{};
+  graph_data.graph = graph;
+  CUpti_ResourceData resource_data{};
+  resource_data.context = context;
+  resource_data.resourceDescriptor = &graph_data;
+  EXPECT_CALL(*mock_, GetGraphId(graph, _))
+      .WillOnce(DoAll(SetArgPointee<1>(5), Return(CUPTI_SUCCESS)));
+  EXPECT_OK(cupti_tracer_->HandleCallback(
+      CUPTI_CB_DOMAIN_RESOURCE, CUPTI_CBID_RESOURCE_GRAPH_CREATED,
+      reinterpret_cast<const CUpti_CallbackData*>(&resource_data)));
+  handle_api_exit(CUPTI_DRIVER_TRACE_CBID_cuGraphCreate, "cuGraphCreate",
+                  /*idx=*/0);
+  handle_api_exit(CUPTI_DRIVER_TRACE_CBID_cuGraphKernelNodeSetAttribute,
+                  "cuGraphKernelNodeSetAttribute", /*idx=*/1);
+  handle_api_exit(CUPTI_DRIVER_TRACE_CBID_cuGraphDestroy, "cuGraphDestroy",
+                  /*idx=*/2);
+
+  EXPECT_CALL(*mock_, GetTimestampV2(subscriber, _))
+      .WillOnce(SetTimestampAndReturnSuccess(start_ns + 70));
+  EXPECT_CALL(*mock_, GetTimestampV2(subscriber, _))
+      .WillOnce(SetTimestampAndReturnSuccess(start_ns + 80));
+  ExpectV2ResourceCallbacks(subscriber, /*enable=*/0);
+  for (CUpti_driver_api_trace_cbid cbid : options.cbids_selected) {
+    EXPECT_CALL(*mock_,
+                EnableCallback(0, subscriber, CUPTI_CB_DOMAIN_DRIVER_API, cbid))
+        .WillOnce(Return(CUPTI_SUCCESS));
+  }
+  EXPECT_CALL(*mock_,
+              ActivityDisableV2(subscriber, CUPTI_ACTIVITY_KIND_KERNEL, _))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, ActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, Unsubscribe(subscriber)).WillOnce(Return(CUPTI_SUCCESS));
+  DisableProfiling();
+
+  tensorflow::profiler::XSpace space;
+  cupti_collector_->Export(&space, /*end_gpu_ns=*/start_ns + 80);
+  const tensorflow::profiler::XPlane* host_plane =
+      tsl::profiler::FindPlaneWithName(space,
+                                       tsl::profiler::kCuptiDriverApiPlaneName);
+  ASSERT_NE(host_plane, nullptr);
+  std::vector<std::string> event_names;
+  for (const tensorflow::profiler::XLine& line : host_plane->lines()) {
+    for (const tensorflow::profiler::XEvent& event : line.events()) {
+      event_names.push_back(
+          host_plane->event_metadata().at(event.metadata_id()).name());
+    }
+  }
+  EXPECT_THAT(event_names, UnorderedElementsAre("cuGraphCreate (CudaGraph:5)",
+                                                "cuGraphKernelNodeSetAttribute",
+                                                "cuGraphDestroy"));
+}
+
+// Graph node ids created during stream capture are cleared on
+// cuStreamEndCapture so later node updates on the same thread do not inherit
+// stale graph/node ids.
+TEST_F(CuptiTracerTest, GraphNodeUpdateAfterStreamEndCapture) {
+  auto* const subscriber =
+      reinterpret_cast<CUpti_SubscriberHandle>(uintptr_t{1});
+  CuptiTracerOptions options;
+  options.activities_selected = {CUPTI_ACTIVITY_KIND_KERNEL};
+  options.cbids_selected = {
+      CUPTI_DRIVER_TRACE_CBID_cuStreamEndCapture,
+      CUPTI_DRIVER_TRACE_CBID_cuGraphKernelNodeSetAttribute};
+
+  ::testing::InSequence in_sequence;
+  EXPECT_CALL(*mock_, SubscribeV2(_, _, _))
+      .WillOnce(DoAll(SetArgPointee<0>(subscriber), Return(CUPTI_SUCCESS)));
+  EXPECT_CALL(*mock_, GetTimestampV2(subscriber, _))
+      .WillOnce(SetTimestampAndReturnSuccess(1));
+  ExpectV2ResourceCallbacks(subscriber, /*enable=*/1);
+  for (CUpti_driver_api_trace_cbid cbid : options.cbids_selected) {
+    EXPECT_CALL(*mock_,
+                EnableCallback(1, subscriber, CUPTI_CB_DOMAIN_DRIVER_API, cbid))
+        .WillOnce(Return(CUPTI_SUCCESS));
+  }
+  EXPECT_CALL(*mock_, ActivityUseSystemThreadIdV2(subscriber))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, ActivityUsePerThreadBufferV2())
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, ActivityRegisterCallbacksV2(subscriber, _, _))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_,
+              ActivityEnableV2(subscriber, CUPTI_ACTIVITY_KIND_KERNEL, _))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EnableProfiling(options);
+
+  const uint64_t start_ns = cupti_collector_->GetProfileStartTimeNs();
+  auto* const context = reinterpret_cast<CUcontext>(uintptr_t{1});
+  auto* const graph = reinterpret_cast<CUgraph>(uintptr_t{2});
+  auto* const node = reinterpret_cast<CUgraphNode>(uintptr_t{3});
+
+  CUpti_GraphData node_data{};
+  node_data.graph = graph;
+  node_data.node = node;
+  CUpti_ResourceData node_resource{};
+  node_resource.context = context;
+  node_resource.resourceDescriptor = &node_data;
+  EXPECT_CALL(*mock_, GetGraphNodeId(node, _))
+      .WillOnce(DoAll(SetArgPointee<1>(11), Return(CUPTI_SUCCESS)));
+  EXPECT_OK(cupti_tracer_->HandleCallback(
+      CUPTI_CB_DOMAIN_RESOURCE, CUPTI_CBID_RESOURCE_GRAPHNODE_CREATED,
+      reinterpret_cast<const CUpti_CallbackData*>(&node_resource)));
+
+  CUpti_GraphData graph_data{};
+  graph_data.graph = graph;
+  CUpti_ResourceData graph_resource{};
+  graph_resource.context = context;
+  graph_resource.resourceDescriptor = &graph_data;
+  EXPECT_CALL(*mock_, GetGraphId(graph, _))
+      .WillOnce(DoAll(SetArgPointee<1>(9), Return(CUPTI_SUCCESS)));
+  EXPECT_OK(cupti_tracer_->HandleCallback(
+      CUPTI_CB_DOMAIN_RESOURCE, CUPTI_CBID_RESOURCE_GRAPH_CREATED,
+      reinterpret_cast<const CUpti_CallbackData*>(&graph_resource)));
+
+  auto handle_api_exit = [&](CUpti_driver_api_trace_cbid cbid, const char* name,
+                             uint32_t idx) {
+    uint64_t enter_ts = start_ns + 10 + idx * 20;
+    CUpti_CallbackData cbdata{};
+    cbdata.callbackSite = CUPTI_API_EXIT;
+    cbdata.context = context;
+    cbdata.functionName = name;
+    cbdata.correlationData = &enter_ts;
+    cbdata.correlationId = 10 + idx;
+
+    EXPECT_CALL(*mock_, GetDeviceId(context, _))
+        .WillOnce(DoAll(SetArgPointee<1>(0), Return(CUPTI_SUCCESS)));
+    EXPECT_CALL(*mock_, GetTimestampV2(subscriber, _))
+        .WillOnce(SetTimestampAndReturnSuccess(enter_ts + 10));
+    EXPECT_OK(cupti_tracer_->HandleCallback(CUPTI_CB_DOMAIN_DRIVER_API, cbid,
+                                            &cbdata));
+  };
+
+  handle_api_exit(CUPTI_DRIVER_TRACE_CBID_cuStreamEndCapture,
+                  "cuStreamEndCapture", /*idx=*/0);
+  handle_api_exit(CUPTI_DRIVER_TRACE_CBID_cuGraphKernelNodeSetAttribute,
+                  "cuGraphKernelNodeSetAttribute", /*idx=*/1);
+
+  EXPECT_CALL(*mock_, GetTimestampV2(subscriber, _))
+      .WillOnce(SetTimestampAndReturnSuccess(start_ns + 50));
+  EXPECT_CALL(*mock_, GetTimestampV2(subscriber, _))
+      .WillOnce(SetTimestampAndReturnSuccess(start_ns + 60));
+  ExpectV2ResourceCallbacks(subscriber, /*enable=*/0);
+  for (CUpti_driver_api_trace_cbid cbid : options.cbids_selected) {
+    EXPECT_CALL(*mock_,
+                EnableCallback(0, subscriber, CUPTI_CB_DOMAIN_DRIVER_API, cbid))
+        .WillOnce(Return(CUPTI_SUCCESS));
+  }
+  EXPECT_CALL(*mock_,
+              ActivityDisableV2(subscriber, CUPTI_ACTIVITY_KIND_KERNEL, _))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, ActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, Unsubscribe(subscriber)).WillOnce(Return(CUPTI_SUCCESS));
+  DisableProfiling();
+
+  tensorflow::profiler::XSpace space;
+  cupti_collector_->Export(&space, /*end_gpu_ns=*/start_ns + 60);
+  const tensorflow::profiler::XPlane* host_plane =
+      tsl::profiler::FindPlaneWithName(space,
+                                       tsl::profiler::kCuptiDriverApiPlaneName);
+  ASSERT_NE(host_plane, nullptr);
+  std::vector<std::string> event_names;
+  for (const tensorflow::profiler::XLine& line : host_plane->lines()) {
+    for (const tensorflow::profiler::XEvent& event : line.events()) {
+      event_names.push_back(
+          host_plane->event_metadata().at(event.metadata_id()).name());
+    }
+  }
+  EXPECT_THAT(event_names,
+              UnorderedElementsAre("cuStreamEndCapture (CudaGraph:9)",
+                                   "cuGraphKernelNodeSetAttribute"));
 }
 
 TEST_F(CuptiTracerTest,

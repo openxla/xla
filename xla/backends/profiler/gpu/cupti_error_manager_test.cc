@@ -466,6 +466,16 @@ INSTANTIATE_TEST_SUITE_P(NonfatalEnvironmentActivityErrors,
                                            CUPTI_ERROR_MIG_DEVICE_NOT_SUPPORTED,
                                            CUPTI_ERROR_UNKNOWN));
 
+TEST_F(CuptiErrorManagerTest, InvalidStreamDoesNotDisableCupti) {
+  auto* const stream = reinterpret_cast<CUstream>(uintptr_t{2});
+  uint32_t stream_id = 0;
+  EXPECT_CALL(*mock_, GetStreamIdEx(nullptr, stream, 0, &stream_id))
+      .WillOnce(Return(CUPTI_ERROR_INVALID_STREAM));
+  EXPECT_EQ(cupti_error_manager_->GetStreamIdEx(nullptr, stream, 0, &stream_id),
+            CUPTI_ERROR_INVALID_STREAM);
+  EXPECT_FALSE(CuptiDisabled());
+}
+
 }  // namespace test
 }  // namespace profiler
 }  // namespace xla

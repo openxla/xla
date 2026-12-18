@@ -160,7 +160,11 @@ cc_library(
 
 xla_cc_test(
     name = "cuda_version_variants_test",
-    srcs = ["cuda_version_variants_test.cc"],
+    srcs = ["cuda_version_variants_test.cc"] + if_cuda_newer_than(
+        "12_3",
+        ["cuda_version_variants_12030_newer_test.cc"],
+        ["cuda_version_variants_12030_older_test.cc"],
+    ),
     tags = [
         "cuda-only",
         "gpu",
@@ -348,6 +352,7 @@ cc_library(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cupti_headers",
         "@tsl//tsl/profiler/protobuf:profiler_options_proto_cc",
     ],
 )

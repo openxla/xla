@@ -31,6 +31,7 @@ limitations under the License.
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "third_party/gpus/cuda/extras/CUPTI/include/cupti_activity.h"
+#include "third_party/gpus/cuda/extras/CUPTI/include/cupti_driver_cbid.h"
 #include "tsl/profiler/protobuf/profiler_options.pb.h"
 #include "xla/backends/profiler/gpu/cupti_collector.h"
 #include "xla/backends/profiler/gpu/cupti_tracer.h"
@@ -95,6 +96,17 @@ absl::Status UpdateCuptiTracerOptionsFromProfilerOptions(
                              CUPTI_ACTIVITY_KIND_GRAPH_TRACE);
                        }
                      }));
+
+  ABSL_RETURN_IF_ERROR(SetValue<bool>(
+      profile_options, "gpu_enable_cupti_graph_updates_trace", input_keys,
+      [&](bool value) {
+        if (value && !tracer_options.cbids_selected.empty()) {
+          std::vector<CUpti_driver_api_trace_cbid_enum> cbids =
+              CuptiTracer::CreateCudaGraphNodeUpdateCallbackIds();
+          tracer_options.cbids_selected.insert(
+              tracer_options.cbids_selected.end(), cbids.begin(), cbids.end());
+        }
+      }));
 
   ABSL_RETURN_IF_ERROR(SetValue<std::string>(
       profile_options, "gpu_pm_sample_counters", input_keys,
