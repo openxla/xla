@@ -159,23 +159,6 @@ cc_library(
 )
 
 cc_library(
-    name = "nccl_cumem_env",
-    srcs = ["nccl_cumem_env.cc"],
-    hdrs = ["nccl_cumem_env.h"],
-    deps = ["//xla/tsl/util:env_var"],
-)
-
-xla_cc_test(
-    name = "nccl_cumem_env_test",
-    srcs = ["nccl_cumem_env_test.cc"],
-    deps = [
-        ":nccl_cumem_env",
-        "//xla/tsl/platform:env",
-        "@com_google_googletest//:gtest_main",
-    ],
-)
-
-cc_library(
     name = "read_numa_node",
     srcs = ["read_numa_node.cc"],
     hdrs = ["read_numa_node.h"],

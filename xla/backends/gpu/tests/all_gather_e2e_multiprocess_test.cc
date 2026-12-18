@@ -70,11 +70,10 @@ TEST_F(AllGatherMultiProcessE2ETest, OneShotAllGather2Processes) {
   const auto* gpu_topology =
       dynamic_cast<const StreamExecutorGpuTopologyDescription*>(topology);
   ASSERT_NE(gpu_topology, nullptr);
-  // Cross-host one-shot collectives read peer pointers out of a
-  // load/store-accessible window shared by the processes of a slice.
-  if (!gpu::IsCrossHostLsaPossible(gpu_topology->gpu_topology())) {
-    GTEST_SKIP() << "Cross-host one-shot all-gather requires LSA symmetric "
-                    "memory across the processes of a slice.";
+  // One-shot collectives read peer pointers out of a
+  // load/store-accessible symmetric memory window.
+  if (!gpu::IsLsaPossible(gpu_topology->gpu_topology())) {
+    GTEST_SKIP() << "One-shot all-gather requires LSA symmetric memory.";
   }
 
   ASSERT_EQ(client()->addressable_device_count(), 1);
