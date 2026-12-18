@@ -16,23 +16,29 @@ limitations under the License.
 #ifndef XLA_STREAM_EXECUTOR_ENGINE_OPTIONS_H_
 #define XLA_STREAM_EXECUTOR_ENGINE_OPTIONS_H_
 
+#include <cstdint>
+#include <optional>
+
 namespace stream_executor {
 
 // Options (used when calling math libraries) that specify the behavior of
 // operations like matrix multiplications and convolutions.
 struct EngineOptions {
   EngineOptions(bool require_determinism, bool allow_tf32,
-                bool require_command_buffer, bool force_tensor_ir = false)
+                bool require_command_buffer, bool force_tensor_ir = false,
+                std::optional<int64_t> max_workspace_size = std::nullopt)
       : require_determinism(require_determinism),
         allow_tf32(allow_tf32),
         require_command_buffer(require_command_buffer),
-        force_tensor_ir(force_tensor_ir) {}
+        force_tensor_ir(force_tensor_ir),
+        max_workspace_size(max_workspace_size) {}
 
   EngineOptions()
       : require_determinism(false),
         allow_tf32(true),
         require_command_buffer(false),
-        force_tensor_ir(false) {}
+        force_tensor_ir(false),
+        max_workspace_size(std::nullopt) {}
 
   // If true, the op must be deterministic
   bool require_determinism;
@@ -46,6 +52,9 @@ struct EngineOptions {
   // CUDNN_GENERIC_MEMBOUND_FUSION_TENSOR_IR_ENGINE (eng3) remains for non-GEMM
   // pointwise fusions.
   bool force_tensor_ir;
+  // Optional inclusive upper bound (in bytes) on the total graph workspace
+  // size.
+  std::optional<int64_t> max_workspace_size = std::nullopt;
 };
 
 }  // namespace stream_executor
