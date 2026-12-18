@@ -119,6 +119,10 @@ class PjRtStreamExecutorRawBuffer : public CommonPjRtRawBufferImpl {
       absl::Span<const DeviceToHostChunk> chunks,
       PjRtDeviceEventRefVector dependencies) override;
 
+  void MaterializeAllocationEvent() override {
+    client_->MaterializeAllocationEvent(*this);
+  }
+
   absl::StatusOr<PjRtDeviceEventRef> MakeAllocationReadyEvent() override;
 
   tsl::AsyncValueRef<ExternalDmaAccess> AcquireExternalDmaAccess() override;
