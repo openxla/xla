@@ -505,6 +505,7 @@ xla_test(
         "//xla/stream_executor/cuda:cuda_compute_capability",
         "//xla/tsl/concurrency:executor",
         "//xla/tsl/platform:env",
+        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:btree",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
@@ -1368,6 +1369,21 @@ xla_cc_test(
 )
 
 cc_library(
+    name = "rccl_peer_device_pointer",
+    hdrs = ["rccl_peer_device_pointer.h"],
+    tags = [
+        "gpu",
+        "no-oneapi",
+        "rocm-only",
+    ],
+    deps = [
+        "@local_config_rocm//rocm:rccl",  # buildcleaner: keep
+        "@local_config_rocm//rocm:rocm_config",
+        "@local_config_rocm//rocm:rocm_headers",
+    ],
+)
+
+cc_library(
     name = "rccl_symmetric_memory",
     srcs = ["rccl_symmetric_memory.cc"],
     hdrs = ["rccl_symmetric_memory.h"],
@@ -1380,6 +1396,7 @@ cc_library(
     deps = [
         ":cancellation_token",
         ":rccl_errors",
+        ":rccl_peer_device_pointer",
         ":rccl_types",
         "//xla:future",
         "//xla:util",

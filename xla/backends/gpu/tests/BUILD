@@ -1558,9 +1558,11 @@ xla_test(
         "@local_config_nccl//:nccl",
     ]) + if_rocm_is_configured([
         ":collective_ops_ffi_kernels_rocm",
+        "//xla/backends/gpu/collectives:rccl_peer_device_pointer",
         "@com_google_absl//absl/base",
         "@local_config_rocm//rocm:hip",
         "@local_config_rocm//rocm:rccl",
+        "@local_config_rocm//rocm:rocm_config",
         "@local_config_rocm//rocm:rocm_headers",
     ]),
 )

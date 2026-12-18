@@ -22,27 +22,10 @@ limitations under the License.
 #include "rocm/include/hip/hip_runtime.h"
 #include "rocm/include/rccl/rccl.h"
 #include "rocm/rocm_config.h"  // defines TF_ROCM_VERSION
+#include "xla/backends/gpu/collectives/rccl_peer_device_pointer.h"
 #include "xla/ffi/api/collectives_c_api.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/stream.h"
-
-#if (TF_ROCM_VERSION >= 100000)
-// ROCm/RCCL 10.0+ exposes the host-side symmetric-memory pointer helper
-// ncclGetPeerDevicePointer as an `NCCL_EXTERN_C __host__` symbol exported from
-// librccl.so.
-//
-// These are declared in RCCL's nccl_device/core.h, but that header is NOT
-// shipped by the ROCm install -- the installed RCCL dev package only provides
-// rocm/include/rccl/rccl.h (nccl_device/ lives solely in the RCCL source
-// tree).
-//
-// PROVENANCE: copied verbatim from RCCL hip-version_10.2.62640,
-// nccl_device/core.h.
-extern "C" {
-ncclResult_t ncclGetPeerDevicePointer(ncclWindow_t window, size_t offset,
-                                      int peer, void** outPtr);
-}  // extern "C"
-#endif  // TF_ROCM_VERSION >= 100000
 
 namespace xla::gpu {
 

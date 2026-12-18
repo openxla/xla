@@ -24,6 +24,7 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/algorithm/container.h"
 #include "absl/container/btree_map.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
@@ -64,27 +65,6 @@ static constexpr GlobalDeviceId kD0(0);
 static constexpr GlobalDeviceId kD1(1);
 static constexpr GlobalDeviceId kD2(2);
 static constexpr GlobalDeviceId kD3(3);
-
-// Symmetric memory registration is optional: a communicator whose backend has
-// no window registration at all reports Unimplemented, and one whose device or
-// clique cannot back a load/store accessible window reports FailedPrecondition.
-// Neither is a test failure.
-bool SymmetricMemoryUnavailable(const absl::Status& status) {
-  return status.code() == absl::StatusCode::kFailedPrecondition ||
-         status.code() == absl::StatusCode::kUnimplemented;
-}
-
-// A macro is used so that the GTEST_SKIP()'s `return` exits the enclosing
-// test body.
-#define SKIP_IF_SYMMETRIC_MEMORY_UNAVAILABLE(status)                 \
-  do {                                                               \
-    const absl::Status& _s = (status);                               \
-    if (SymmetricMemoryUnavailable(_s)) {                            \
-      GTEST_SKIP() << "Symmetric memory is not available for these " \
-                      "communicators: "                              \
-                   << _s;                                            \
-    }                                                                \
-  } while (0)
 
 TEST(GpuCollectivesTest, CreateWithMultipleIds) {
   ASSERT_OK_AND_ASSIGN(se::Platform * platform,
@@ -289,6 +269,13 @@ TEST(GpuCollectivesTest, CreateSymmetricMemory) {
   EXPECT_TRUE(comms[0]->platform_comm().handle);
   EXPECT_TRUE(comms[1]->platform_comm().handle);
 
+  bool is_rocm =
+      executors[0]->GetDeviceDescription().gpu_compute_capability().IsRocm();
+  if (!is_rocm &&
+      !absl::c_all_of(comms, [](auto& c) { return c->SupportsDeviceComm(); })) {
+    GTEST_SKIP() << "GPU communicators do not support symmetric memory";
+  }
+
   ASSERT_OK_AND_ASSIGN(auto allocators, CreateMemoryAllocators(executors));
   ASSERT_OK_AND_ASSIGN(auto allocs, Allocate(allocators, 1024));
 
@@ -300,7 +287,10 @@ TEST(GpuCollectivesTest, CreateSymmetricMemory) {
   // Register allocated buffers as symmetric memory.
   absl::StatusOr<std::vector<std::unique_ptr<SymmetricMemory>>> symm =
       AwaitSymmetricMemory(CreateSymmetricMemory(exec, comms, allocs));
-  SKIP_IF_SYMMETRIC_MEMORY_UNAVAILABLE(symm.status());
+  // RCCL older than 10.0 has no window registration at all.
+  if (is_rocm && absl::IsUnimplemented(symm.status())) {
+    GTEST_SKIP() << symm.status();
+  }
   ASSERT_OK(symm);
 }
 
@@ -354,6 +344,15 @@ TEST(GpuCollectivesTest, CreateSymmetricMemoryOnDifferentComms) {
   ASSERT_OK_AND_ASSIGN(auto comms23,
                        CreateCommunicators(executors.last(2), {kD2, kD3}));
 
+  bool is_rocm =
+      executors[0]->GetDeviceDescription().gpu_compute_capability().IsRocm();
+  auto supports_device_comm = [](auto& c) { return c->SupportsDeviceComm(); };
+  if (!is_rocm && (!absl::c_all_of(comms0123, supports_device_comm) ||
+                   !absl::c_all_of(comms01, supports_device_comm) ||
+                   !absl::c_all_of(comms23, supports_device_comm))) {
+    GTEST_SKIP() << "GPU communicators do not support symmetric memory";
+  }
+
   ASSERT_OK_AND_ASSIGN(auto allocators, CreateMemoryAllocators(executors));
   ASSERT_OK_AND_ASSIGN(auto allocs_vec, Allocate(allocators, 1024));
   auto allocs = absl::MakeSpan(allocs_vec);
@@ -369,7 +368,10 @@ TEST(GpuCollectivesTest, CreateSymmetricMemoryOnDifferentComms) {
   // Create symmetric memory on [0,1,2,3].
   absl::StatusOr<std::vector<std::unique_ptr<SymmetricMemory>>> symm0123 =
       AwaitSymmetricMemory(CreateSymmetricMemory(exec, comms0123, allocs));
-  SKIP_IF_SYMMETRIC_MEMORY_UNAVAILABLE(symm0123.status());
+  // RCCL older than 10.0 has no window registration at all.
+  if (is_rocm && absl::IsUnimplemented(symm0123.status())) {
+    GTEST_SKIP() << symm0123.status();
+  }
   ASSERT_OK(symm0123);
 
   // Create symmetric memory on [0,1].
