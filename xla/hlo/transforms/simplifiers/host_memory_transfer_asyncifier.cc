@@ -16,6 +16,8 @@ limitations under the License.
 #include "xla/hlo/transforms/simplifiers/host_memory_transfer_asyncifier.h"
 
 #include <cstdint>
+#include <functional>
+#include <utility>
 
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/log.h"
@@ -41,8 +43,13 @@ namespace {
 
 class HostMemoryTransferAsyncifierVisitor : public DfsHloVisitorWithDefault {
  public:
-  explicit HostMemoryTransferAsyncifierVisitor(int64_t host_memory_space_color)
-      : kHostMemorySpaceColor(host_memory_space_color) {}
+  explicit HostMemoryTransferAsyncifierVisitor(
+      int64_t host_memory_space_color,
+      const std::function<bool(const HloInstruction*)>&
+          is_host_dynamic_slice_supported_fn)
+      : kHostMemorySpaceColor(host_memory_space_color),
+        is_host_dynamic_slice_supported_fn_(
+            is_host_dynamic_slice_supported_fn) {}
   bool Changed() const { return changed_; }
 
   absl::Status DefaultAction(HloInstruction* hlo_instruction) override {
@@ -78,6 +85,27 @@ class HostMemoryTransferAsyncifierVisitor : public DfsHloVisitorWithDefault {
     if (dynamic_slice->shape().layout().memory_space() !=
         xla::Layout::kDefaultMemorySpace) {
       // Only care about dynamic-slice to device memory.
+      return absl::OkStatus();
+    }
+
+    if (is_host_dynamic_slice_supported_fn_ != nullptr &&
+        !is_host_dynamic_slice_supported_fn_(dynamic_slice)) {
+      Shape device_operand_shape = dynamic_slice_operand->shape();
+      device_operand_shape.mutable_layout()->set_memory_space(
+          xla::Layout::kDefaultMemorySpace);
+      HloInstruction* copy =
+          dynamic_slice->parent()->AddInstruction(HloInstruction::CreateUnary(
+              device_operand_shape, HloOpcode::kCopy, dynamic_slice_operand));
+      copy->set_metadata(dynamic_slice->metadata());
+      const Shape context_shape = ShapeUtil::MakeScalarShape(U32);
+      ABSL_ASSIGN_OR_RETURN(HloInstruction * copy_done,
+                            dynamic_slice->parent()->CreateAsyncInstructions(
+                                copy, {context_shape}));
+      ABSL_RETURN_IF_ERROR(dynamic_slice->ReplaceOperandWith(0, copy_done));
+      VLOG(1) << "DynamicSlice \"" << dynamic_slice->ToString()
+              << "\" is not supported as an async host transfer. Materialized "
+              << "host-to-device async copy " << copy_done->ToString();
+      MarkAsChanged();
       return absl::OkStatus();
     }
 
@@ -192,8 +220,9 @@ class HostMemoryTransferAsyncifierVisitor : public DfsHloVisitorWithDefault {
 
  private:
   const int64_t kHostMemorySpaceColor;
+  const std::function<bool(const HloInstruction*)>&
+      is_host_dynamic_slice_supported_fn_;
   bool changed_ = false;
-
   void MarkAsChanged() { changed_ = true; }
 };
 
@@ -202,7 +231,8 @@ class HostMemoryTransferAsyncifierVisitor : public DfsHloVisitorWithDefault {
 absl::StatusOr<bool> HostMemoryTransferAsyncifier::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
-  HostMemoryTransferAsyncifierVisitor visitor(kHostMemorySpaceColor);
+  HostMemoryTransferAsyncifierVisitor visitor(
+      kHostMemorySpaceColor, is_host_dynamic_slice_supported_fn_);
   for (HloComputation* computation : module->MakeNonfusionComputations()) {
     ABSL_RETURN_IF_ERROR(computation->Accept(&visitor));
   }
