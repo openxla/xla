@@ -26,6 +26,7 @@ limitations under the License.
 #include "xla/service/pattern_matcher.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
@@ -41,7 +42,8 @@ using ::absl_testing::IsOkAndHolds;
 class CublasGemmPadForTensorCoresTest : public HloHardwareIndependentTestBase {
  protected:
   bool PadForF16Gemms(HloModule* module) {
-    return CublasPadForGemms(se::CudaComputeCapability(7, 0))
+    return CublasPadForGemms(
+               se::GpuComputeCapability(se::CudaComputeCapability(7, 0)))
         .Run(module)
         .value();
   }
@@ -99,9 +101,10 @@ TEST_F(CublasGemmPadForTensorCoresTest, OneDotS8RootComputation) {
                 })")
                     .value();
 
-  EXPECT_THAT(
-      CublasPadForGemms(se::CudaComputeCapability(7, 0)).Run(module.get()),
-      IsOkAndHolds(true));
+  EXPECT_THAT(CublasPadForGemms(
+                  se::GpuComputeCapability(se::CudaComputeCapability(7, 0)))
+                  .Run(module.get()),
+              IsOkAndHolds(true));
   SCOPED_TRACE(module->ToString());
 
   auto* root = module->entry_computation()->root_instruction();
@@ -311,12 +314,14 @@ TEST_F(CublasGemmPadForTensorCoresTest, PadsBf16OnlyFromAmpere) {
           lhs_contracting_dims={1}, rhs_contracting_dims={0}
     })"));
 
-  EXPECT_THAT(
-      CublasPadForGemms(se::CudaComputeCapability::Volta()).Run(module.get()),
-      IsOkAndHolds(false));
-  EXPECT_THAT(
-      CublasPadForGemms(se::CudaComputeCapability::Ampere()).Run(module.get()),
-      IsOkAndHolds(true));
+  EXPECT_THAT(CublasPadForGemms(
+                  se::GpuComputeCapability(se::CudaComputeCapability::Volta()))
+                  .Run(module.get()),
+              IsOkAndHolds(false));
+  EXPECT_THAT(CublasPadForGemms(
+                  se::GpuComputeCapability(se::CudaComputeCapability::Ampere()))
+                  .Run(module.get()),
+              IsOkAndHolds(true));
   // Only the contracting dimension is padded, so the result needs no slice.
   EXPECT_THAT(module->entry_computation()->root_instruction(),
               GmockMatch(m::Dot(m::Pad().WithShape(BF16, {16, 16}),

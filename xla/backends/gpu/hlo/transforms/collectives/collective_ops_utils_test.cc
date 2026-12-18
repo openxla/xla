@@ -43,6 +43,7 @@ limitations under the License.
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/device_description.pb.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/xla_data.pb.h"
 
@@ -63,7 +64,8 @@ class CommunicationTypeTest : public Test {
 
  private:
   se::DeviceDescription device_info_ = TestGpuDeviceInfo::RTXA6000DeviceInfo(
-      stream_executor::CudaComputeCapability(9, 0));
+      stream_executor::GpuComputeCapability(
+          stream_executor::CudaComputeCapability(9, 0)));
 };
 
 TEST_F(CommunicationTypeTest, DetectsSingleHost8Devices) {

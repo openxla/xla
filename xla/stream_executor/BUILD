@@ -75,6 +75,7 @@ cc_library(
     local_defines = if_rocm_is_configured(["TENSORFLOW_USE_ROCM=1"]),
     deps = [
         ":device_description",
+        ":gpu_compute_capability",
         ":semantic_version",
         "//xla:xla_data_proto_cc",
         "//xla/stream_executor/cuda:cuda_compute_capability",

@@ -47,6 +47,7 @@ limitations under the License.
 #include "xla/primitive_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
@@ -339,13 +340,15 @@ ENTRY entry {
   RegisterSymbolicExprStorage(&mlir_context);
   ASSERT_OK_AND_ASSIGN(
       TritonWrapperResult result,
-      TritonWrapper("test_fn", *fusion, se::CudaComputeCapability::Blackwell(),
-                    dev_info,
-                    BlockLevelParameters::FromBlockLevelFusionConfig(
-                        fusion->backend_config<GpuBackendConfig>()
-                            ->fusion_backend_config()
-                            .block_level_fusion_config()),
-                    triple, data_layout, mlir_context));
+      TritonWrapper(
+          "test_fn", *fusion,
+          se::GpuComputeCapability(se::CudaComputeCapability::Blackwell()),
+          dev_info,
+          BlockLevelParameters::FromBlockLevelFusionConfig(
+              fusion->backend_config<GpuBackendConfig>()
+                  ->fusion_backend_config()
+                  .block_level_fusion_config()),
+          triple, data_layout, mlir_context));
 
   // Warp specialization influences the total number of threads we end up
   // using. Usually we would expect num_warps * warp_size threads per block, but
@@ -774,12 +777,14 @@ ENTRY entry {
   RegisterSymbolicExprStorage(&mlir_context);
   ASSERT_OK_AND_ASSIGN(const auto gpu_backend_config,
                        fusion->backend_config<GpuBackendConfig>());
-  EXPECT_OK(TritonWrapper("test_fn", *fusion,
-                          se::CudaComputeCapability::Blackwell(), dev_info,
-                          BlockLevelParameters::FromBlockLevelFusionConfig(
-                              gpu_backend_config.fusion_backend_config()
-                                  .block_level_fusion_config()),
-                          triple, data_layout, mlir_context));
+  EXPECT_OK(TritonWrapper(
+      "test_fn", *fusion,
+      se::GpuComputeCapability(se::CudaComputeCapability::Blackwell()),
+      dev_info,
+      BlockLevelParameters::FromBlockLevelFusionConfig(
+          gpu_backend_config.fusion_backend_config()
+              .block_level_fusion_config()),
+      triple, data_layout, mlir_context));
 }
 
 TEST_F(TritonEmitterDevicelessTest, AllGatherFusionUsesTiledHloComputation) {

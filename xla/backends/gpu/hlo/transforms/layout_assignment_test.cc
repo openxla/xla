@@ -49,6 +49,7 @@ limitations under the License.
 #include "xla/shape_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
@@ -1454,9 +1455,10 @@ ENTRY entry {
   ComputationLayout computation_layout(
       hlo_module->entry_computation()->ComputeProgramShape());
 
-  GpuLayoutAssignment layout_assignment(&computation_layout,
-                                        se::CudaComputeCapability::Hopper(),
-                                        default_device_description_);
+  GpuLayoutAssignment layout_assignment(
+      &computation_layout,
+      se::GpuComputeCapability(se::CudaComputeCapability::Hopper()),
+      default_device_description_);
 
   EXPECT_THAT(layout_assignment.Run(hlo_module.get()),
               absl_testing::IsOkAndHolds(true));
@@ -1495,9 +1497,10 @@ ENTRY entry {
   ComputationLayout computation_layout(
       hlo_module->entry_computation()->ComputeProgramShape());
 
-  GpuLayoutAssignment layout_assignment(&computation_layout,
-                                        se::CudaComputeCapability::Hopper(),
-                                        default_device_description_);
+  GpuLayoutAssignment layout_assignment(
+      &computation_layout,
+      se::GpuComputeCapability(se::CudaComputeCapability::Hopper()),
+      default_device_description_);
 
   EXPECT_THAT(layout_assignment.Run(hlo_module.get()),
               absl_testing::IsOkAndHolds(true));
@@ -1532,9 +1535,10 @@ ENTRY entry {
   ComputationLayout computation_layout(
       hlo_module->entry_computation()->ComputeProgramShape());
 
-  GpuLayoutAssignment layout_assignment(&computation_layout,
-                                        se::CudaComputeCapability::Hopper(),
-                                        default_device_description_);
+  GpuLayoutAssignment layout_assignment(
+      &computation_layout,
+      se::GpuComputeCapability(se::CudaComputeCapability::Hopper()),
+      default_device_description_);
 
   EXPECT_THAT(layout_assignment.Run(hlo_module.get()),
               absl_testing::IsOkAndHolds(true));

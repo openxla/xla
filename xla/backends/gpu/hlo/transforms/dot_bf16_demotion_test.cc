@@ -38,6 +38,7 @@ limitations under the License.
 #include "xla/service/hlo_module_config.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla::gpu {
@@ -59,7 +60,7 @@ class DotBf16DemotionTest : public HloPjRtGpuTestBase {
   absl::StatusOr<std::unique_ptr<HloModule>> RunPass(
       absl::string_view hlo, bool expect_changed,
       se::GpuComputeCapability gpu_version =
-          se::CudaComputeCapability::Ampere()) {
+          se::GpuComputeCapability(se::CudaComputeCapability::Ampere())) {
     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
                           ParseAndReturnVerifiedModule(hlo));
     ABSL_ASSIGN_OR_RETURN(bool changed,
@@ -277,8 +278,9 @@ TEST_F(DotBf16DemotionTest,
       c1 = f32[3,2] convert(p1)
       ROOT dot = f32[2,2] dot(c0, c1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
     })";
-  ASSERT_OK(RunPass(kHlo, /*expect_changed=*/false,
-                    se::CudaComputeCapability::Volta()));
+  ASSERT_OK(
+      RunPass(kHlo, /*expect_changed=*/false,
+              se::GpuComputeCapability(se::CudaComputeCapability::Volta())));
   const bool orig_tf32 = tsl::tensor_float_32_execution_enabled();
   tsl::enable_tensor_float_32_execution(false);
   absl::Cleanup restore_tf32 = [orig_tf32] {

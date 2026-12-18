@@ -46,6 +46,7 @@ limitations under the License.
 #include "xla/service/hlo_runner_interface.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/sycl/oneapi_compute_capability.h"
 #include "xla/tests/literal_test_util.h"
 
@@ -188,7 +189,8 @@ TEST_F(RngGetAndUpdateStateTest, CreateAndLowerMlirModule) {
                     IsOkAndHolds(true));
       };
 
-  check_lowered_llvm(stream_executor::CudaComputeCapability::Ampere());
+  check_lowered_llvm(stream_executor::GpuComputeCapability(
+      stream_executor::CudaComputeCapability::Ampere()));
   check_lowered_llvm(stream_executor::GpuComputeCapability(
       stream_executor::OneAPIComputeCapability{}));
 }

@@ -61,6 +61,7 @@ limitations under the License.
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/dnn.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/semantic_version.h"
 #include "xla/tests/hlo_interpreter_reference_mixin.h"
 #include "xla/tsl/protobuf/dnn.pb.h"
@@ -101,12 +102,14 @@ class CudnnFusedConvRewriterHloTest : public HloPjRtGpuTestBase {
   }
 
   ConvRewriter GetConvRewriter() const {
-    return ConvRewriter(GetCudaComputeCapability(), GetDnnVersion());
+    return ConvRewriter(se::GpuComputeCapability(GetCudaComputeCapability()),
+                        GetDnnVersion());
   }
 
   CudnnFusedConvRewriter GetCudnnFusedConvRewriter() const {
-    return CudnnFusedConvRewriter(GetCudaComputeCapability(), GetDnnVersion(),
-                                  GetToolkitVersion());
+    return CudnnFusedConvRewriter(
+        se::GpuComputeCapability(GetCudaComputeCapability()), GetDnnVersion(),
+        GetToolkitVersion());
   }
 
   DebugOptions GetDebugOptionsForTest() const override {
@@ -260,20 +263,24 @@ class CudnnFusedConvRewriterTest
       ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                            ParseAndReturnVerifiedModule(pre_hlo_string));
       ASSERT_OK_AND_ASSIGN(
-          bool changed, RunHloPass(ConvRewriter(se::CudaComputeCapability{
-                                       se::CudaComputeCapability::kHopper, 0}),
-                                   module.get()));
+          bool changed,
+          RunHloPass(
+              ConvRewriter(se::GpuComputeCapability(se::CudaComputeCapability{
+                  se::CudaComputeCapability::kHopper, 0})),
+              module.get()));
       EXPECT_TRUE(changed);
       RunAndFilecheckHloRewrite(
           module->ToString(HloPrintOptions{}.set_print_operand_shape(false)),
           CudnnFusedConvRewriter(
-              se::CudaComputeCapability{se::CudaComputeCapability::kHopper, 0},
+              se::GpuComputeCapability(se::CudaComputeCapability{
+                  se::CudaComputeCapability::kHopper, 0}),
               GetDnnVersion(), GetToolkitVersion()),
           custom_call_string);
       RunAndFilecheckHloRewrite(
           module->ToString(HloPrintOptions{}.set_print_operand_shape(false)),
           CudnnFusedConvRewriter(
-              se::CudaComputeCapability{se::CudaComputeCapability::kHopper, 0},
+              se::GpuComputeCapability(se::CudaComputeCapability{
+                  se::CudaComputeCapability::kHopper, 0}),
               GetDnnVersion(), GetToolkitVersion()),
           serialized_graph_string);
     }
@@ -945,13 +952,15 @@ TEST_F(CudnnFusedConvRewriterTest, TestConvF8InMultipleComputations) {
   const se::CudaComputeCapability hopper{se::CudaComputeCapability::kHopper, 0};
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseAndReturnVerifiedModule(kHloString));
-  ASSERT_OK_AND_ASSIGN(bool changed,
-                       RunHloPass(ConvRewriter(hopper), module.get()));
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      RunHloPass(ConvRewriter(se::GpuComputeCapability(hopper)), module.get()));
   EXPECT_TRUE(changed);
   ASSERT_OK_AND_ASSIGN(
-      changed, RunHloPass(CudnnFusedConvRewriter(hopper, GetDnnVersion(),
-                                                 GetToolkitVersion()),
-                          module.get()));
+      changed,
+      RunHloPass(CudnnFusedConvRewriter(se::GpuComputeCapability(hopper),
+                                        GetDnnVersion(), GetToolkitVersion()),
+                 module.get()));
   EXPECT_TRUE(changed);
   for (absl::string_view name : {"branch_a", "branch_b"}) {
     HloComputation* branch = module->GetComputationWithName(name);
@@ -2106,8 +2115,9 @@ TEST_F(CudnnFusedConvRewriterHloTest, FuseElu) {
   ConvRewriter rewriter = GetConvRewriter();
   ASSERT_OK(RunHloPass(&rewriter, m.get()).status());
   // elu fusion is only active on Ampere+.
-  CudnnFusedConvRewriter fuser{se::CudaComputeCapability(8, 0), GetDnnVersion(),
-                               GetToolkitVersion()};
+  CudnnFusedConvRewriter fuser{
+      se::GpuComputeCapability(se::CudaComputeCapability(8, 0)),
+      GetDnnVersion(), GetToolkitVersion()};
   ASSERT_OK(RunHloPass(&fuser, m.get()).status());
 
   SCOPED_TRACE(m->ToString());
@@ -2201,8 +2211,9 @@ TEST_F(CudnnFusedConvRewriterHloTest, FuseRelu6) {
   ConvRewriter rewriter = GetConvRewriter();
   ASSERT_OK(RunHloPass(&rewriter, m.get()).status());
   // relu6 fusion is only enabled on Ampere+.
-  CudnnFusedConvRewriter fuser{se::CudaComputeCapability(8, 0), GetDnnVersion(),
-                               GetToolkitVersion()};
+  CudnnFusedConvRewriter fuser{
+      se::GpuComputeCapability(se::CudaComputeCapability(8, 0)),
+      GetDnnVersion(), GetToolkitVersion()};
   ASSERT_OK(RunHloPass(&fuser, m.get()).status());
   SCOPED_TRACE(m->ToString());
   const HloInstruction* conv;
@@ -2286,8 +2297,9 @@ TEST_F(CudnnFusedConvRewriterHloTest, FuseLeakyRelu) {
   ConvRewriter rewriter = GetConvRewriter();
   ASSERT_OK(RunHloPass(&rewriter, m.get()).status());
   // Leaky-relu fusion is only enabled on Ampere+.
-  CudnnFusedConvRewriter fuser{se::CudaComputeCapability(8, 0), GetDnnVersion(),
-                               GetToolkitVersion()};
+  CudnnFusedConvRewriter fuser{
+      se::GpuComputeCapability(se::CudaComputeCapability(8, 0)),
+      GetDnnVersion(), GetToolkitVersion()};
   ASSERT_OK(RunHloPass(&fuser, m.get()).status());
 
   SCOPED_TRACE(m->ToString());
@@ -3593,8 +3605,9 @@ TEST_F(CudnnFusedConvRewriterTest, TestConvInt8ToInt8NoClamp) {
     })");
   ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(module_str));
 
-  ASSERT_FALSE(CudnnFusedConvRewriter(GetCudaComputeCapability(),
-                                      GetDnnVersion(), GetToolkitVersion())
+  ASSERT_FALSE(CudnnFusedConvRewriter(
+                   se::GpuComputeCapability(GetCudaComputeCapability()),
+                   GetDnnVersion(), GetToolkitVersion())
                    .Run(m.get())
                    .ok());
 }
@@ -3621,8 +3634,9 @@ TEST_F(CudnnFusedConvRewriterTest, TestFusedConvInt8ToInt8NoClamp) {
     })");
   ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(module_str));
 
-  ASSERT_FALSE(CudnnFusedConvRewriter(GetCudaComputeCapability(),
-                                      GetDnnVersion(), GetToolkitVersion())
+  ASSERT_FALSE(CudnnFusedConvRewriter(
+                   se::GpuComputeCapability(GetCudaComputeCapability()),
+                   GetDnnVersion(), GetToolkitVersion())
                    .Run(m.get())
                    .ok());
 }

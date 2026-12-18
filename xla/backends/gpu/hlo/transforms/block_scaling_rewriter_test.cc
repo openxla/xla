@@ -31,6 +31,7 @@ limitations under the License.
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/dnn.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/gpu_device_info_for_tests.h"
 
 namespace xla::gpu {
@@ -850,7 +851,7 @@ TEST(CudnnScaledDotHelperTest, IsAvailable) {
   for (se::CudaComputeCapability cc :
        {se::CudaComputeCapability(10, 3), se::CudaComputeCapability(12, 0)}) {
     se::DeviceDescription untested = blackwell;
-    untested.set_gpu_compute_capability(cc);
+    untested.set_gpu_compute_capability(se::GpuComputeCapability(cc));
     EXPECT_FALSE(CudnnScaledDotHelper::IsAvailable(untested)) << cc.ToString();
   }
 }
