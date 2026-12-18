@@ -1877,9 +1877,11 @@ absl::StatusOr<HloInstruction*> HloComputation::DeepCopyHelper(
   }
 
   HloInstruction* copy = copy_leaf(instruction, *index, this);
-  // We shouldn't copy buffers.
-  TF_RET_CHECK(instruction->shape().IsArray() ||
-               (instruction->shape().IsBuffer() && copy == instruction));
+  // We shouldn't copy buffers or opaque values.
+  TF_RET_CHECK(
+      instruction->shape().IsArray() ||
+      ((instruction->shape().IsBuffer() || instruction->shape().IsOpaque()) &&
+       copy == instruction));
   return copy;
 }
 

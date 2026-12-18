@@ -4385,6 +4385,162 @@ ENTRY main {
       reverse, {}, call, {}, &alias_info_));
 }
 
+TEST_F(CanShareOperandBufferWithUserTest, CustomCallTupleAliasingCanShare) {
+  const char* hlo_str = R"(
+HloModule custom_call_tuple_sharing
+
+ENTRY main {
+  p0 = ((opaque[], f32[4]), (f32[8], f32[16])) parameter(0)
+  p1 = (f32[8], f32[16]) parameter(1)
+  cc_whole = ((opaque[], f32[4]), (f32[8], f32[16])) custom-call(p0),
+      custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {})}
+  cc_override = ((opaque[], f32[4]), (f32[8], f32[16])) custom-call(p0, p1),
+      custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {1}: (1, {})}
+  cc_dup_op = ((opaque[], f32[4]), (f32[8], f32[16])) custom-call(p0, p0),
+      custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {})}
+  ROOT r = tuple(cc_whole, cc_override, cc_dup_op)
+}
+)";
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(
+                                           hlo_str, GetModuleConfigForTest()));
+  HloInstruction* p0 = FindInstruction(module.get(), "p0");
+  HloInstruction* p1 = FindInstruction(module.get(), "p1");
+  HloInstruction* cc_whole = FindInstruction(module.get(), "cc_whole");
+  HloInstruction* cc_override = FindInstruction(module.get(), "cc_override");
+  HloInstruction* cc_dup_op = FindInstruction(module.get(), "cc_dup_op");
+
+  auto dataflow_analysis = RunAnalysis(*module);
+
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p0, {}, cc_whole, {}, &alias_info_));
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p0, {0}, cc_whole, {0}, &alias_info_));
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p0, {0, 0}, cc_whole, {0, 0}, &alias_info_));
+
+  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p0, {}, cc_override, {}, &alias_info_));
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p0, {0}, cc_override, {0}, &alias_info_));
+  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p0, {1}, cc_override, {1}, &alias_info_));
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p1, {}, cc_override, {1}, &alias_info_));
+
+  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p0, {}, cc_dup_op, {}, &alias_info_));
+}
+
+TEST_F(CanShareOperandBufferWithUserTest,
+       CustomCallOverriddenSubtupleAndMultiOperandAliasing) {
+  const char* hlo_str = R"(
+HloModule custom_call_overridden_and_multi_op
+
+fused_multi {
+  fp0 = f32[4] parameter(0)
+  fp1 = f32[4] parameter(1)
+  ROOT fcc = f32[4] custom-call(fp0, fp1), custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {}: (1, {})}
+}
+
+ENTRY main {
+  p0 = ((f32[4], f32[8]), (f32[4], f32[8])) parameter(0)
+  p1 = (f32[4], f32[8]) parameter(1)
+  a0 = f32[4] parameter(2)
+  a1 = f32[4] parameter(3)
+  cc_leaves_overridden = ((f32[4], f32[8]), (f32[4], f32[8])) custom-call(p0, p1),
+      custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {0, 0}: (1, {0}), {0, 1}: (1, {1})}
+  cc_op_leaves_claimed = ((f32[4], f32[8]), (f32[4], f32[8])) custom-call(p0),
+      custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {0, 0}: (0, {1, 0}), {0, 1}: (0, {1, 1})}
+  cc_multi = f32[4] custom-call(a0, a1), custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {}: (1, {})}
+  f_multi = f32[4] fusion(a0, a1), kind=kCustom, calls=fused_multi
+  ROOT r = tuple(cc_leaves_overridden, cc_op_leaves_claimed, cc_multi, f_multi)
+}
+)";
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(
+                                           hlo_str, GetModuleConfigForTest()));
+  HloInstruction* p0 = FindInstruction(module.get(), "p0");
+  HloInstruction* a0 = FindInstruction(module.get(), "a0");
+  HloInstruction* a1 = FindInstruction(module.get(), "a1");
+  HloInstruction* cc_leaves_overridden =
+      FindInstruction(module.get(), "cc_leaves_overridden");
+  HloInstruction* cc_op_leaves_claimed =
+      FindInstruction(module.get(), "cc_op_leaves_claimed");
+  HloInstruction* cc_multi = FindInstruction(module.get(), "cc_multi");
+  HloInstruction* f_multi = FindInstruction(module.get(), "f_multi");
+
+  auto dataflow_analysis = RunAnalysis(*module);
+
+  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p0, {0}, cc_leaves_overridden, {0}, &alias_info_));
+  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p0, {}, cc_leaves_overridden, {}, &alias_info_));
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p0, {1}, cc_leaves_overridden, {1}, &alias_info_));
+
+  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p0, {1}, cc_op_leaves_claimed, {1}, &alias_info_));
+  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p0, {}, cc_op_leaves_claimed, {}, &alias_info_));
+
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      a0, {}, cc_multi, {}, &alias_info_));
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      a1, {}, cc_multi, {}, &alias_info_));
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      a0, {}, f_multi, {}, &alias_info_));
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      a1, {}, f_multi, {}, &alias_info_));
+}
+
+TEST_F(CanShareOperandBufferWithUserTest,
+       CustomCallRedundantSameMappingChildEntriesShareBuffers) {
+  const char* hlo_str = R"(
+HloModule redundant_child_aliasing
+
+ENTRY main {
+  p_arr = (f32[4], f32[8]) parameter(0)
+  p_opaque = ((opaque[], f32[4]), f32[8]) parameter(1)
+  cc_arr = (f32[4], f32[8]) custom-call(p_arr), custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {1}: (0, {1})}
+  cc_opaque = ((opaque[], f32[4]), f32[8]) custom-call(p_opaque),
+      custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {1}: (0, {1})}
+  ROOT r = tuple(cc_arr, cc_opaque)
+}
+)";
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(
+                                           hlo_str, GetModuleConfigForTest()));
+  HloInstruction* p_arr = FindInstruction(module.get(), "p_arr");
+  HloInstruction* p_opaque = FindInstruction(module.get(), "p_opaque");
+  HloInstruction* cc_arr = FindInstruction(module.get(), "cc_arr");
+  HloInstruction* cc_opaque = FindInstruction(module.get(), "cc_opaque");
+
+  auto dataflow_analysis = RunAnalysis(*module);
+
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p_arr, {}, cc_arr, {}, &alias_info_));
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p_arr, {0}, cc_arr, {0}, &alias_info_));
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p_arr, {1}, cc_arr, {1}, &alias_info_));
+
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p_opaque, {}, cc_opaque, {}, &alias_info_));
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p_opaque, {0}, cc_opaque, {0}, &alias_info_));
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p_opaque, {0, 0}, cc_opaque, {0, 0}, &alias_info_));
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p_opaque, {1}, cc_opaque, {1}, &alias_info_));
+}
+
 // Test to check that the dataflow analysis works with a module that has scalar
 // bitcast user.
 TEST_P(HloDataflowAnalysisTest, b409416499) {

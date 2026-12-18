@@ -18,23 +18,30 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <utility>
 #include <vector>
 
 #include "xla/hlo/analysis/hlo_operand_index.h"
+#include "xla/hlo/ir/hlo_casting_utils.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
+#include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/tsl/platform/statusor.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla {
 namespace {
 
 using ::testing::ElementsAre;
 using ::testing::IsEmpty;
+using ::testing::UnorderedElementsAre;
 
 class GetInPlaceInputOutputPairsTest : public HloHardwareIndependentTestBase {
  protected:
@@ -1016,6 +1023,1146 @@ ENTRY main {
 
   EXPECT_THAT(pairs, ElementsAre(std::pair<HloOperandIndex, ShapeIndex>{
                          HloOperandIndex{0, {1}}, {0}}));
+}
+
+// Verifies that tuple level output_to_operand_aliasing on custom calls expands
+// to non overridden leaf array pairs and omits the parent tuple pair.
+TEST_F(GetInPlaceInputOutputPairsTest, CustomCallTupleAliasingExpandsToLeaves) {
+  const char* const kHlo = R"(
+HloModule test
+
+ENTRY main {
+  p0 = (f32[2,3], f32[4]) parameter(0)
+  p1 = f32[2,3] parameter(1)
+  t = ((f32[2,3], f32[4]), (f32[2,3], f32[4])) tuple(p0, p0)
+  ROOT cc = (f32[2,3], f32[4]) custom-call(t, p1), custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {1}), {0}: (1, {})}
+}
+)";
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  const HloInstruction* cc = FindInstruction(module.get(), "cc");
+
+  auto pairs = alias_info_.GetInPlaceInputOutputPairs(cc);
+
+  EXPECT_THAT(pairs, UnorderedElementsAre(
+                         std::pair<HloOperandIndex, ShapeIndex>{
+                             HloOperandIndex{0, {1, 1}}, {1}},
+                         std::pair<HloOperandIndex, ShapeIndex>{
+                             HloOperandIndex{1, {}}, {0}}));
+}
+
+TEST_F(GetInPlaceInputOutputPairsTest, CallTupleAliasingPreservesRawEntries) {
+  const char* const kHlo = R"(
+HloModule test
+
+callee {
+  p0 = (f32[2,3], f32[4]) parameter(0)
+  p1 = f32[2,3] parameter(1)
+  g1 = f32[4] get-tuple-element(p0), index=1
+  ROOT out = (f32[2,3], f32[4]) tuple(p1, g1)
+}
+
+ENTRY main {
+  p0 = (f32[2,3], f32[4]) parameter(0)
+  p1 = f32[2,3] parameter(1)
+  ROOT c = (f32[2,3], f32[4]) call(p0, p1), to_apply=callee
+}
+)";
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  HloInstruction* c = FindInstruction(module.get(), "c");
+  Cast<HloCallInstruction>(c)->set_output_to_operand_aliasing(
+      {{ShapeIndex{}, {0, ShapeIndex{}}}, {ShapeIndex{0}, {1, ShapeIndex{}}}});
+
+  auto pairs = alias_info_.GetInPlaceInputOutputPairs(c);
+
+  EXPECT_THAT(
+      pairs,
+      UnorderedElementsAre(
+          std::pair<HloOperandIndex, ShapeIndex>{HloOperandIndex{0, {}}, {}},
+          std::pair<HloOperandIndex, ShapeIndex>{HloOperandIndex{1, {}}, {0}}));
+}
+
+TEST_F(GetInPlaceInputOutputPairsTest,
+       CustomCallNestedSubtupleOverrideAvoidsDuplicateLeaves) {
+  const char* const kHlo = R"(
+HloModule test
+
+ENTRY main {
+  p0 = (f32[4], (f32[8], f32[16])) parameter(0)
+  p1 = (f32[8], f32[16]) parameter(1)
+  ROOT cc = (f32[4], (f32[8], f32[16])) custom-call(p0, p1),
+      custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {1}: (1, {})}
+}
+)";
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  const HloInstruction* cc = FindInstruction(module.get(), "cc");
+
+  auto pairs = alias_info_.GetInPlaceInputOutputPairs(cc);
+
+  EXPECT_THAT(pairs, UnorderedElementsAre(
+                         std::pair<HloOperandIndex, ShapeIndex>{
+                             HloOperandIndex{0, {0}}, {0}},
+                         std::pair<HloOperandIndex, ShapeIndex>{
+                             HloOperandIndex{1, {0}}, {1, 0}},
+                         std::pair<HloOperandIndex, ShapeIndex>{
+                             HloOperandIndex{1, {1}}, {1, 1}}));
+}
+
+TEST_F(GetInPlaceInputOutputPairsTest,
+       CustomCallTupleAliasingSkipsNonLeafOperandSubshape) {
+  const char* const kHlo = R"(
+HloModule test
+
+ENTRY main {
+  p0 = ((f32[4], f32[4]), f32[8]) parameter(0)
+  ROOT cc = (f32[4], f32[8]) custom-call(p0), custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {})}
+}
+)";
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(kHlo));
+  const HloInstruction* cc = FindInstruction(module.get(), "cc");
+
+  auto pairs = alias_info_.GetInPlaceInputOutputPairs(cc);
+
+  EXPECT_THAT(pairs,
+              UnorderedElementsAre(std::pair<HloOperandIndex, ShapeIndex>{
+                  HloOperandIndex{0, {1}}, {1}}));
+}
+
+TEST_F(GetInPlaceInputOutputPairsTest,
+       CustomCallTupleAliasingHandlesEmptyTupleAndDuplicates) {
+  {
+    const char* const kHlo = R"(
+HloModule test_empty
+
+ENTRY main {
+  p0 = ((), f32[4]) parameter(0)
+  ROOT cc = ((), f32[4]) custom-call(p0), custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {})}
+}
+)";
+    TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+    const HloInstruction* cc = FindInstruction(module.get(), "cc");
+    EXPECT_THAT(alias_info_.GetInPlaceInputOutputPairs(cc),
+                UnorderedElementsAre(std::pair<HloOperandIndex, ShapeIndex>{
+                    HloOperandIndex{0, {1}}, {1}}));
+  }
+  {
+    const char* const kHlo = R"(
+HloModule test_pure_empty
+
+ENTRY main {
+  p0 = () parameter(0)
+  ROOT cc = () custom-call(p0), custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {})}
+}
+)";
+    TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+    const HloInstruction* cc = FindInstruction(module.get(), "cc");
+    EXPECT_THAT(alias_info_.GetInPlaceInputOutputPairs(cc), IsEmpty());
+  }
+  {
+    const char* const kHlo = R"(
+HloModule test_dup
+
+ENTRY main {
+  p0 = (f32[4], f32[8]) parameter(0)
+  ROOT cc = (f32[4], f32[8]) custom-call(p0), custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {}: (0, {})}
+}
+)";
+    TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(kHlo));
+    const HloInstruction* cc = FindInstruction(module.get(), "cc");
+    EXPECT_THAT(alias_info_.GetInPlaceInputOutputPairs(cc),
+                UnorderedElementsAre(
+                    std::pair<HloOperandIndex, ShapeIndex>{
+                        HloOperandIndex{0, {0}}, {0}},
+                    std::pair<HloOperandIndex, ShapeIndex>{
+                        HloOperandIndex{0, {1}}, {1}}));
+  }
+  {
+    const char* const kHlo = R"(
+HloModule test_dup_output_different_operand
+
+ENTRY main {
+  p0 = (f32[4], f32[8]) parameter(0)
+  p1 = (f32[4], f32[8]) parameter(1)
+  ROOT cc = (f32[4], f32[8]) custom-call(p0, p1), custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {}: (1, {})}
+}
+)";
+    TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+    const HloInstruction* cc = FindInstruction(module.get(), "cc");
+    EXPECT_THAT(alias_info_.GetInPlaceInputOutputPairs(cc),
+                UnorderedElementsAre(
+                    std::pair<HloOperandIndex, ShapeIndex>{
+                        HloOperandIndex{0, {0}}, {0}},
+                    std::pair<HloOperandIndex, ShapeIndex>{
+                        HloOperandIndex{0, {1}}, {1}},
+                    std::pair<HloOperandIndex, ShapeIndex>{
+                        HloOperandIndex{1, {0}}, {0}},
+                    std::pair<HloOperandIndex, ShapeIndex>{
+                        HloOperandIndex{1, {1}}, {1}}));
+  }
+}
+
+TEST_F(GetInPlaceInputOutputPairsTest,
+       CustomCallTupleAliasingSkipsOperandSideOverrides) {
+  {
+    const char* const kHlo = R"(
+HloModule test_leaf_operand_override
+
+ENTRY main {
+  p0 = (f32[4], f32[4]) parameter(0)
+  ROOT cc = (f32[4], f32[4]) custom-call(p0), custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {0}: (0, {1})}
+}
+)";
+    TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+    const HloInstruction* cc = FindInstruction(module.get(), "cc");
+    EXPECT_THAT(alias_info_.GetInPlaceInputOutputPairs(cc),
+                UnorderedElementsAre(std::pair<HloOperandIndex, ShapeIndex>{
+                    HloOperandIndex{0, {1}}, {0}}));
+  }
+  {
+    const char* const kHlo = R"(
+HloModule test_subtuple_operand_override
+
+ENTRY main {
+  p0 = ((f32[4], f32[8]), (f32[4], f32[8])) parameter(0)
+  ROOT cc = ((f32[4], f32[8]), (f32[4], f32[8])) custom-call(p0),
+      custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {0}: (0, {1})}
+}
+)";
+    TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+    const HloInstruction* cc = FindInstruction(module.get(), "cc");
+    EXPECT_THAT(alias_info_.GetInPlaceInputOutputPairs(cc),
+                UnorderedElementsAre(
+                    std::pair<HloOperandIndex, ShapeIndex>{
+                        HloOperandIndex{0, {1, 0}}, {0, 0}},
+                    std::pair<HloOperandIndex, ShapeIndex>{
+                        HloOperandIndex{0, {1, 1}}, {0, 1}}));
+  }
+}
+
+TEST_F(GetInPlaceInputOutputPairsTest,
+       CustomCallAliasingIgnoresInvalidEntriesInUnverifiedHlo) {
+  {
+    const char* const kHlo = R"(
+HloModule test_invalid_with_tuple
+
+ENTRY main {
+  p0 = (f32[4], f32[8]) parameter(0)
+  ROOT cc = (f32[4], f32[8]) custom-call(p0), custom_call_target="foo",
+      output_to_operand_aliasing={{0}: (5, {}), {9}: (0, {}), {}: (0, {})}
+}
+)";
+    TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(kHlo));
+    const HloInstruction* cc = FindInstruction(module.get(), "cc");
+    EXPECT_THAT(alias_info_.GetInPlaceInputOutputPairs(cc),
+                UnorderedElementsAre(
+                    std::pair<HloOperandIndex, ShapeIndex>{
+                        HloOperandIndex{0, {0}}, {0}},
+                    std::pair<HloOperandIndex, ShapeIndex>{
+                        HloOperandIndex{0, {1}}, {1}}));
+  }
+  {
+    const char* const kHlo = R"(
+HloModule test_invalid_fast_path
+
+ENTRY main {
+  p0 = (f32[4], f32[8]) parameter(0)
+  ROOT cc = (f32[4], f32[8]) custom-call(p0), custom_call_target="foo",
+      output_to_operand_aliasing={{0}: (5, {}), {1}: (0, {9}), {0}: (0, {0})}
+}
+)";
+    TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(kHlo));
+    const HloInstruction* cc = FindInstruction(module.get(), "cc");
+    EXPECT_THAT(alias_info_.GetInPlaceInputOutputPairs(cc),
+                UnorderedElementsAre(std::pair<HloOperandIndex, ShapeIndex>{
+                    HloOperandIndex{0, {0}}, {0}}));
+  }
+}
+
+TEST_F(GetInPlaceInputOutputPairsTest, CustomCallManyLeafAliasesFastPath) {
+  constexpr int64_t kNumAliases = 1000;
+  auto module = CreateNewVerifiedModule();
+  HloComputation::Builder builder(TestName());
+  const Shape elem_shape = ShapeUtil::MakeShape(F32, {4});
+  std::vector<HloInstruction*> operands;
+  std::vector<Shape> output_shapes;
+  std::vector<std::pair<ShapeIndex, std::pair<int64_t, ShapeIndex>>> aliasing;
+  operands.reserve(kNumAliases);
+  output_shapes.reserve(kNumAliases);
+  aliasing.reserve(kNumAliases);
+  for (int64_t i = 0; i < kNumAliases; ++i) {
+    operands.push_back(builder.AddInstruction(
+        HloInstruction::CreateParameter(i, elem_shape, "p")));
+    output_shapes.push_back(elem_shape);
+    aliasing.push_back({ShapeIndex{i}, {i, ShapeIndex{}}});
+  }
+  HloInstruction* cc = builder.AddInstruction(HloInstruction::CreateCustomCall(
+      ShapeUtil::MakeTupleShape(output_shapes), operands, "foo"));
+  Cast<HloCustomCallInstruction>(cc)->set_output_to_operand_aliasing(
+      std::move(aliasing));
+  module->AddEntryComputation(builder.Build());
+
+  auto pairs = alias_info_.GetInPlaceInputOutputPairs(cc);
+  ASSERT_EQ(pairs.size(), kNumAliases);
+  for (int64_t i = 0; i < kNumAliases; ++i) {
+    EXPECT_EQ(pairs[i], (std::pair<HloOperandIndex, ShapeIndex>{
+                            HloOperandIndex{i, {}}, {i}}));
+  }
+}
+
+TEST_F(GetInPlaceInputOutputPairsTest,
+       FusedCustomCallLargeTupleAliasLinearTime) {
+  constexpr int64_t kNumLeaves = 1000;
+  auto module = CreateNewVerifiedModule();
+  const Shape leaf_shape = ShapeUtil::MakeShape(F32, {4});
+  const Shape tuple_shape =
+      ShapeUtil::MakeTupleShape(std::vector<Shape>(kNumLeaves, leaf_shape));
+
+  HloComputation::Builder inner_builder("inner_fused");
+  HloInstruction* ip0 = inner_builder.AddInstruction(
+      HloInstruction::CreateParameter(0, tuple_shape, "ip0"));
+  HloInstruction* icc = inner_builder.AddInstruction(
+      HloInstruction::CreateCustomCall(tuple_shape, {ip0}, "foo"));
+  Cast<HloCustomCallInstruction>(icc)->set_output_to_operand_aliasing(
+      {{ShapeIndex{}, {0, ShapeIndex{}}}});
+  HloComputation* inner_comp =
+      module->AddEmbeddedComputation(inner_builder.Build());
+
+  HloComputation::Builder outer_builder("outer_fused");
+  HloInstruction* op0 = outer_builder.AddInstruction(
+      HloInstruction::CreateParameter(0, tuple_shape, "op0"));
+  HloInstruction* inner_fusion =
+      outer_builder.AddInstruction(HloInstruction::CreateFusion(
+          tuple_shape, HloInstruction::FusionKind::kCustom, {op0}, inner_comp));
+  HloInstruction* occ = outer_builder.AddInstruction(
+      HloInstruction::CreateCustomCall(tuple_shape, {inner_fusion}, "bar"));
+  Cast<HloCustomCallInstruction>(occ)->set_output_to_operand_aliasing(
+      {{ShapeIndex{}, {0, ShapeIndex{}}}});
+  HloComputation* outer_comp =
+      module->AddEmbeddedComputation(outer_builder.Build());
+
+  HloComputation::Builder entry_builder(TestName());
+  HloInstruction* p0 = entry_builder.AddInstruction(
+      HloInstruction::CreateParameter(0, tuple_shape, "p0"));
+  HloInstruction* fusion =
+      entry_builder.AddInstruction(HloInstruction::CreateFusion(
+          tuple_shape, HloInstruction::FusionKind::kCustom, {p0}, outer_comp));
+  module->AddEntryComputation(entry_builder.Build());
+
+  auto inner_pairs = alias_info_.GetInPlaceInputOutputPairs(inner_fusion);
+  ASSERT_EQ(inner_pairs.size(), kNumLeaves);
+  for (int64_t i = 0; i < kNumLeaves; ++i) {
+    EXPECT_EQ(inner_pairs[i], (std::pair<HloOperandIndex, ShapeIndex>{
+                                  HloOperandIndex{0, {i}}, {i}}));
+  }
+
+  auto outer_pairs = alias_info_.GetInPlaceInputOutputPairs(fusion);
+  ASSERT_EQ(outer_pairs.size(), kNumLeaves);
+  for (int64_t i = 0; i < kNumLeaves; ++i) {
+    EXPECT_EQ(outer_pairs[i], (std::pair<HloOperandIndex, ShapeIndex>{
+                                  HloOperandIndex{0, {i}}, {i}}));
+  }
+}
+
+TEST_F(GetInPlaceInputOutputPairsTest,
+       CustomCallSiblingTupleOutputsShareOperandRegardlessOfOrder) {
+  auto expected = UnorderedElementsAre(
+      std::pair<HloOperandIndex, ShapeIndex>{HloOperandIndex{0, {0}}, {0, 0}},
+      std::pair<HloOperandIndex, ShapeIndex>{HloOperandIndex{0, {1}}, {0, 1}},
+      std::pair<HloOperandIndex, ShapeIndex>{HloOperandIndex{0, {0}}, {1, 0}},
+      std::pair<HloOperandIndex, ShapeIndex>{HloOperandIndex{0, {1}}, {1, 1}});
+  for (const char* kHlo : {
+           R"(
+HloModule two_tuple_outputs_forward
+
+ENTRY main {
+  p0 = (f32[4], f32[8]) parameter(0)
+  ROOT cc = ((f32[4], f32[8]), (f32[4], f32[8])) custom-call(p0),
+      custom_call_target="foo",
+      output_to_operand_aliasing={{0}: (0, {}), {1}: (0, {})}
+}
+)",
+           R"(
+HloModule two_tuple_outputs_reverse
+
+ENTRY main {
+  p0 = (f32[4], f32[8]) parameter(0)
+  ROOT cc = ((f32[4], f32[8]), (f32[4], f32[8])) custom-call(p0),
+      custom_call_target="foo",
+      output_to_operand_aliasing={{1}: (0, {}), {0}: (0, {})}
+}
+)"}) {
+    TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+    const HloInstruction* cc = FindInstruction(module.get(), "cc");
+    EXPECT_THAT(alias_info_.GetInPlaceInputOutputPairs(cc), expected);
+  }
+}
+
+TEST_F(GetInPlaceInputOutputPairsTest,
+       CustomCallDisjointSiblingDoesNotSuppressTupleLeaf) {
+  const char* const kHlo = R"(
+HloModule sibling_output_tuple_leaf
+
+ENTRY main {
+  p0 = (f32[4], f32[8]) parameter(0)
+  ROOT cc = ((f32[4], f32[8]), f32[4]) custom-call(p0),
+      custom_call_target="foo",
+      output_to_operand_aliasing={{0}: (0, {}), {1}: (0, {0})}
+}
+)";
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  const HloInstruction* cc = FindInstruction(module.get(), "cc");
+  EXPECT_THAT(alias_info_.GetInPlaceInputOutputPairs(cc),
+              UnorderedElementsAre(
+                  std::pair<HloOperandIndex, ShapeIndex>{
+                      HloOperandIndex{0, {0}}, {0, 0}},
+                  std::pair<HloOperandIndex, ShapeIndex>{
+                      HloOperandIndex{0, {1}}, {0, 1}},
+                  std::pair<HloOperandIndex, ShapeIndex>{
+                      HloOperandIndex{0, {0}}, {1}}));
+}
+
+TEST_F(GetInPlaceInputOutputPairsTest,
+       CustomCallThreeLevelNestedOverrideKeepsUnclaimedLeaves) {
+  auto expected = UnorderedElementsAre(
+      std::pair<HloOperandIndex, ShapeIndex>{HloOperandIndex{1, {0}},
+                                             {0, 0, 0}},
+      std::pair<HloOperandIndex, ShapeIndex>{HloOperandIndex{1, {1}},
+                                             {0, 0, 1}},
+      std::pair<HloOperandIndex, ShapeIndex>{HloOperandIndex{0, {1, 1}},
+                                             {0, 1}},
+      std::pair<HloOperandIndex, ShapeIndex>{HloOperandIndex{0, {1, 0, 0}},
+                                             {1, 0, 0}},
+      std::pair<HloOperandIndex, ShapeIndex>{HloOperandIndex{0, {1, 0, 1}},
+                                             {1, 0, 1}});
+  for (const char* kHlo : {
+           R"(
+HloModule three_level_forward
+
+ENTRY main {
+  p0 = (((f32[4], f32[8]), f32[16]), ((f32[4], f32[8]), f32[16])) parameter(0)
+  p1 = (f32[4], f32[8]) parameter(1)
+  ROOT cc = (((f32[4], f32[8]), f32[16]), ((f32[4], f32[8]), f32[16]))
+      custom-call(p0, p1), custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {0}: (0, {1}), {0, 0}: (1, {})}
+}
+)",
+           R"(
+HloModule three_level_reverse
+
+ENTRY main {
+  p0 = (((f32[4], f32[8]), f32[16]), ((f32[4], f32[8]), f32[16])) parameter(0)
+  p1 = (f32[4], f32[8]) parameter(1)
+  ROOT cc = (((f32[4], f32[8]), f32[16]), ((f32[4], f32[8]), f32[16]))
+      custom-call(p0, p1), custom_call_target="foo",
+      output_to_operand_aliasing={{0, 0}: (1, {}), {0}: (0, {1}), {}: (0, {})}
+}
+)"}) {
+    TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+    const HloInstruction* cc = FindInstruction(module.get(), "cc");
+    EXPECT_THAT(alias_info_.GetInPlaceInputOutputPairs(cc), expected);
+  }
+}
+
+TEST_F(GetInPlaceInputOutputPairsTest,
+       CustomCallTupleExpansionSkipsIncompatibleLeafKinds) {
+  {
+    const char* const kHlo = R"(
+HloModule opaque_array_mismatch
+
+ENTRY main {
+  p0 = (opaque[], f32[4], opaque[]) parameter(0)
+  ROOT cc = (f32[4], f32[4], opaque[]) custom-call(p0),
+      custom_call_target="foo",
+      frontend_attributes={xla_skip_custom_call_alias_shape_check="1"},
+      output_to_operand_aliasing={{}: (0, {})}
+}
+)";
+    TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+    const HloInstruction* cc = FindInstruction(module.get(), "cc");
+    EXPECT_THAT(alias_info_.GetInPlaceInputOutputPairs(cc),
+                UnorderedElementsAre(std::pair<HloOperandIndex, ShapeIndex>{
+                    HloOperandIndex{0, {1}}, {1}}));
+  }
+  {
+    const char* const kHlo = R"(
+HloModule buffer_array_opaque_mismatch
+
+ENTRY main {
+  p0 = (b(f32[4]), opaque[], b(f32[8])) parameter(0)
+  ROOT cc = (f32[4], b(f32[4]), b(f32[8])) custom-call(p0),
+      custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {})}
+}
+)";
+    TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(kHlo));
+    const HloInstruction* cc = FindInstruction(module.get(), "cc");
+    EXPECT_THAT(alias_info_.GetInPlaceInputOutputPairs(cc),
+                UnorderedElementsAre(std::pair<HloOperandIndex, ShapeIndex>{
+                    HloOperandIndex{0, {2}}, {2}}));
+  }
+}
+
+TEST_F(GetInPlaceInputOutputPairsTest,
+       CustomCallDuplicateOutputIndexFastPathMatchesSlowPathAndFuses) {
+  const char* const kHlo = R"(
+HloModule dup_output_fast_vs_slow
+
+fused_comp {
+  fp0 = f32[4] parameter(0)
+  fp1 = f32[4] parameter(1)
+  ROOT cc_fast = (f32[4]) custom-call(fp0, fp1), custom_call_target="foo",
+      output_to_operand_aliasing={{0}: (0, {}), {0}: (1, {}), {0}: (0, {})}
+}
+
+nested_inner {
+  np0 = f32[4] parameter(0)
+  np1 = f32[4] parameter(1)
+  ROOT ncc = f32[4] custom-call(np0, np1), custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {}: (1, {})}
+}
+
+nested_outer {
+  op0 = f32[4] parameter(0)
+  op1 = f32[4] parameter(1)
+  inner = f32[4] fusion(op0, op1), kind=kCustom, calls=nested_inner
+  ROOT occ = f32[4] custom-call(inner), custom_call_target="bar",
+      output_to_operand_aliasing={{}: (0, {})}
+}
+
+callee {
+  cp0 = f32[4] parameter(0)
+  cp1 = f32[4] parameter(1)
+  ROOT add = f32[4] add(cp0, cp1)
+}
+
+fused_call_comp {
+  fcp0 = f32[4] parameter(0)
+  fcp1 = f32[4] parameter(1)
+  ROOT c = f32[4] call(fcp0, fcp1), to_apply=callee
+}
+
+ENTRY main {
+  p0 = f32[4] parameter(0)
+  p1 = f32[4] parameter(1)
+  p2 = (f32[8], f32[16]) parameter(2)
+  f = (f32[4]) fusion(p0, p1), kind=kCustom, calls=fused_comp
+  nf = f32[4] fusion(p0, p1), kind=kCustom, calls=nested_outer
+  fc = f32[4] fusion(p0, p1), kind=kCustom, calls=fused_call_comp
+  cc_slow = (f32[4], (f32[8], f32[16])) custom-call(p0, p1, p2),
+      custom_call_target="foo",
+      output_to_operand_aliasing={{0}: (0, {}), {0}: (1, {}), {0}: (0, {}),
+                                  {1}: (2, {})}
+  ROOT r = tuple(f, nf, fc, cc_slow)
+}
+)";
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  auto* inner_call =
+      Cast<HloCallInstruction>(FindInstruction(module.get(), "c"));
+  inner_call->set_output_to_operand_aliasing(
+      {{ShapeIndex{}, {0, ShapeIndex{}}}, {ShapeIndex{}, {1, ShapeIndex{}}}});
+
+  const HloInstruction* cc_fast = FindInstruction(module.get(), "cc_fast");
+  const HloInstruction* f = FindInstruction(module.get(), "f");
+  const HloInstruction* nf = FindInstruction(module.get(), "nf");
+  const HloInstruction* fc = FindInstruction(module.get(), "fc");
+  const HloInstruction* cc_slow = FindInstruction(module.get(), "cc_slow");
+
+  EXPECT_THAT(
+      alias_info_.GetInPlaceInputOutputPairs(cc_fast),
+      UnorderedElementsAre(
+          std::pair<HloOperandIndex, ShapeIndex>{HloOperandIndex{0, {}}, {0}},
+          std::pair<HloOperandIndex, ShapeIndex>{HloOperandIndex{1, {}}, {0}}));
+  EXPECT_THAT(
+      alias_info_.GetInPlaceInputOutputPairs(f),
+      UnorderedElementsAre(
+          std::pair<HloOperandIndex, ShapeIndex>{HloOperandIndex{0, {}}, {0}},
+          std::pair<HloOperandIndex, ShapeIndex>{HloOperandIndex{1, {}}, {0}}));
+  EXPECT_THAT(
+      alias_info_.GetInPlaceInputOutputPairs(nf),
+      UnorderedElementsAre(
+          std::pair<HloOperandIndex, ShapeIndex>{HloOperandIndex{0, {}}, {}},
+          std::pair<HloOperandIndex, ShapeIndex>{HloOperandIndex{1, {}}, {}}));
+  EXPECT_THAT(
+      alias_info_.GetInPlaceInputOutputPairs(fc),
+      UnorderedElementsAre(
+          std::pair<HloOperandIndex, ShapeIndex>{HloOperandIndex{0, {}}, {}},
+          std::pair<HloOperandIndex, ShapeIndex>{HloOperandIndex{1, {}}, {}}));
+  EXPECT_THAT(
+      alias_info_.GetInPlaceInputOutputPairs(cc_slow),
+      UnorderedElementsAre(
+          std::pair<HloOperandIndex, ShapeIndex>{HloOperandIndex{0, {}}, {0}},
+          std::pair<HloOperandIndex, ShapeIndex>{HloOperandIndex{1, {}}, {0}},
+          std::pair<HloOperandIndex, ShapeIndex>{HloOperandIndex{2, {0}},
+                                                 {1, 0}},
+          std::pair<HloOperandIndex, ShapeIndex>{HloOperandIndex{2, {1}},
+                                                 {1, 1}}));
+}
+
+TEST_F(GetInPlaceInputOutputPairsTest,
+       CustomCallDuplicateOutputIndexLargeFastPath) {
+  constexpr int64_t kNumLeaves = 12;
+  auto module = CreateNewVerifiedModule();
+  HloComputation::Builder builder(TestName());
+  const Shape elem_shape = ShapeUtil::MakeShape(F32, {4});
+  std::vector<HloInstruction*> operands;
+  std::vector<Shape> output_shapes;
+  std::vector<std::pair<ShapeIndex, std::pair<int64_t, ShapeIndex>>> aliasing;
+  for (int64_t i = 0; i < kNumLeaves; ++i) {
+    operands.push_back(builder.AddInstruction(
+        HloInstruction::CreateParameter(i, elem_shape, "p")));
+    output_shapes.push_back(elem_shape);
+    aliasing.push_back({ShapeIndex{i}, {i, ShapeIndex{}}});
+  }
+  // Exact duplicate entry must be deduplicated, while a distinct operand
+  // aliasing output index {0} must be preserved.
+  aliasing.push_back({ShapeIndex{0}, {0, ShapeIndex{}}});
+  aliasing.push_back({ShapeIndex{0}, {1, ShapeIndex{}}});
+  HloInstruction* cc = builder.AddInstruction(HloInstruction::CreateCustomCall(
+      ShapeUtil::MakeTupleShape(output_shapes), operands, "foo"));
+  Cast<HloCustomCallInstruction>(cc)->set_output_to_operand_aliasing(
+      std::move(aliasing));
+  module->AddEntryComputation(builder.Build());
+
+  auto pairs = alias_info_.GetInPlaceInputOutputPairs(cc);
+  ASSERT_EQ(pairs.size(), kNumLeaves + 1);
+  for (int64_t i = 0; i < kNumLeaves; ++i) {
+    EXPECT_EQ(pairs[i], (std::pair<HloOperandIndex, ShapeIndex>{
+                            HloOperandIndex{i, {}}, {i}}));
+  }
+  EXPECT_EQ(pairs.back(), (std::pair<HloOperandIndex, ShapeIndex>{
+                              HloOperandIndex{1, {}}, {0}}));
+}
+
+TEST_F(GetInPlaceInputOutputPairsTest,
+       FusedCustomCallDedupExceedsLinearThreshold) {
+  // Exercises record_param's transition from linear scan to seen_for_leaf
+  // (leaf_pair_count >= 8) and hash set deduplication across direct operands,
+  // tuple indirection, and a nested fusion.
+  const char* const kHlo = R"(
+HloModule fused_dedup_exceeds_linear_threshold
+
+nested_comp {
+  np0 = f32[4] parameter(0)
+  np1 = f32[4] parameter(1)
+  np2 = f32[4] parameter(2)
+  np3 = f32[4] parameter(3)
+  ROOT ncc = f32[4] custom-call(np0, np1, np2, np3), custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {}: (1, {}), {}: (2, {}),
+                                  {}: (3, {})}
+}
+
+fused_comp {
+  op0 = f32[4] parameter(0)
+  op1 = f32[4] parameter(1)
+  op2 = f32[4] parameter(2)
+  op3 = f32[4] parameter(3)
+  op4 = f32[4] parameter(4)
+  op5 = f32[4] parameter(5)
+  op6 = f32[4] parameter(6)
+  op7 = f32[4] parameter(7)
+  op8 = f32[4] parameter(8)
+  op9 = f32[4] parameter(9)
+  op10 = f32[4] parameter(10)
+  tup = (f32[4], f32[4]) tuple(op1, op2)
+  gte1 = f32[4] get-tuple-element(tup), index=0
+  inner = f32[4] fusion(op0, op8, op9, op10), kind=kCustom, calls=nested_comp
+  ROOT occ = (f32[4], f32[4], f32[4], f32[4], f32[4],
+              f32[4], f32[4], f32[4], f32[4], f32[4])
+      custom-call(op0, op0, op1, op2, op3, op4, op5, op6, op7, op0, op8, op8,
+                  gte1, inner, op9),
+      custom_call_target="bar",
+      output_to_operand_aliasing={
+        {0}: (0, {}), {0}: (1, {}), {0}: (2, {}), {0}: (3, {}), {0}: (4, {}),
+        {0}: (5, {}), {0}: (6, {}), {0}: (7, {}), {0}: (8, {}), {0}: (9, {}),
+        {0}: (10, {}), {0}: (11, {}), {0}: (12, {}), {0}: (13, {}),
+        {0}: (14, {}),
+        {1}: (2, {}), {2}: (3, {}), {3}: (4, {}), {4}: (5, {}), {5}: (6, {}),
+        {6}: (7, {}), {7}: (8, {}), {8}: (10, {}), {9}: (14, {})
+      }
+}
+
+ENTRY main {
+  p0 = f32[4] parameter(0)
+  p1 = f32[4] parameter(1)
+  p2 = f32[4] parameter(2)
+  p3 = f32[4] parameter(3)
+  p4 = f32[4] parameter(4)
+  p5 = f32[4] parameter(5)
+  p6 = f32[4] parameter(6)
+  p7 = f32[4] parameter(7)
+  p8 = f32[4] parameter(8)
+  p9 = f32[4] parameter(9)
+  p10 = f32[4] parameter(10)
+  ROOT f = (f32[4], f32[4], f32[4], f32[4], f32[4],
+            f32[4], f32[4], f32[4], f32[4], f32[4])
+      fusion(p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10),
+      kind=kCustom, calls=fused_comp
+}
+)";
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  const HloInstruction* f = FindInstruction(module.get(), "f");
+
+  std::vector<std::pair<HloOperandIndex, ShapeIndex>> expected_pairs;
+  for (int64_t i = 0; i <= 10; ++i) {
+    expected_pairs.push_back({HloOperandIndex{i, {}}, {0}});
+  }
+  for (int64_t k = 1; k < 10; ++k) {
+    expected_pairs.push_back({HloOperandIndex{k, {}}, {k}});
+  }
+  EXPECT_EQ(alias_info_.GetInPlaceInputOutputPairs(f), expected_pairs);
+}
+
+TEST_F(GetInPlaceInputOutputPairsTest, MustAliasCustomCallTupleSubshapes) {
+  const char* const kHlo = R"(
+HloModule test_must_alias_tuple
+
+ENTRY main {
+  p0 = ((f32[4], f32[8]), (f32[4], f32[8])) parameter(0)
+  p1 = (f32[4], f32[8]) parameter(1)
+  cc_whole = ((f32[4], f32[8]), (f32[4], f32[8])) custom-call(p0),
+      custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {})}
+  cc_override = ((f32[4], f32[8]), (f32[4], f32[8])) custom-call(p0, p1),
+      custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {1}: (1, {})}
+  cc_op_override = ((f32[4], f32[8]), (f32[4], f32[8])) custom-call(p0),
+      custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {0}: (0, {1})}
+  ROOT r = tuple(cc_whole, cc_override, cc_op_override)
+}
+)";
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  const HloInstruction* p0 = FindInstruction(module.get(), "p0");
+  const HloInstruction* p1 = FindInstruction(module.get(), "p1");
+  const HloInstruction* cc_whole = FindInstruction(module.get(), "cc_whole");
+  const HloInstruction* cc_override =
+      FindInstruction(module.get(), "cc_override");
+  const HloInstruction* cc_op_override =
+      FindInstruction(module.get(), "cc_op_override");
+
+  EXPECT_TRUE(alias_info_.MustAlias(p0, {}, cc_whole, {}));
+  EXPECT_TRUE(alias_info_.MustAlias(p0, {0}, cc_whole, {0}));
+  EXPECT_TRUE(alias_info_.MustAlias(p0, {0, 0}, cc_whole, {0, 0}));
+
+  // Subtuple {0} is intact, while root {} has overridden child {1}.
+  EXPECT_FALSE(alias_info_.MustAlias(p0, {}, cc_override, {}));
+  EXPECT_TRUE(alias_info_.MustAlias(p0, {0}, cc_override, {0}));
+  EXPECT_FALSE(alias_info_.MustAlias(p0, {1}, cc_override, {1}));
+  EXPECT_TRUE(alias_info_.MustAlias(p1, {}, cc_override, {1}));
+
+  // Subtuple {0} is intact via {0}: (0, {1}); root {} and {1} are not.
+  EXPECT_FALSE(alias_info_.MustAlias(p0, {}, cc_op_override, {}));
+  EXPECT_TRUE(alias_info_.MustAlias(p0, {1}, cc_op_override, {0}));
+  EXPECT_FALSE(alias_info_.MustAlias(p0, {1}, cc_op_override, {1}));
+}
+
+TEST_F(GetInPlaceInputOutputPairsTest,
+       MustAliasCustomCallTupleExcludesOverriddenClaimedAndMismatchedSubtrees) {
+  // 1. Subtuple whose leaves are all explicitly overridden to another operand.
+  {
+    const char* const kHlo = R"(
+HloModule all_leaves_overridden
+
+ENTRY main {
+  p0 = ((f32[4], f32[8]), f32[16]) parameter(0)
+  p1 = (f32[4], f32[8]) parameter(1)
+  ROOT cc = ((f32[4], f32[8]), f32[16]) custom-call(p0, p1),
+      custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {0, 0}: (1, {0}), {0, 1}: (1, {1})}
+}
+)";
+    TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+    const HloInstruction* p0 = FindInstruction(module.get(), "p0");
+    const HloInstruction* p1 = FindInstruction(module.get(), "p1");
+    const HloInstruction* cc = FindInstruction(module.get(), "cc");
+    EXPECT_FALSE(alias_info_.MustAlias(p0, {}, cc, {}));
+    EXPECT_FALSE(alias_info_.MustAlias(p0, {0}, cc, {0}));
+    EXPECT_TRUE(alias_info_.MustAlias(p0, {1}, cc, {1}));
+    EXPECT_TRUE(alias_info_.MustAlias(p1, {0}, cc, {0, 0}));
+    EXPECT_TRUE(alias_info_.MustAlias(p1, {1}, cc, {0, 1}));
+  }
+  // 2. Operand subtuple whose leaves are all claimed at leaf granularity.
+  {
+    const char* const kHlo = R"(
+HloModule all_operand_subtuple_leaves_claimed
+
+ENTRY main {
+  p0 = ((f32[4], f32[8]), (f32[4], f32[8])) parameter(0)
+  ROOT cc = ((f32[4], f32[8]), (f32[4], f32[8])) custom-call(p0),
+      custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {0, 0}: (0, {1, 0}), {0, 1}: (0, {1, 1})}
+}
+)";
+    TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+    const HloInstruction* p0 = FindInstruction(module.get(), "p0");
+    const HloInstruction* cc = FindInstruction(module.get(), "cc");
+    EXPECT_FALSE(alias_info_.MustAlias(p0, {}, cc, {}));
+    EXPECT_FALSE(alias_info_.MustAlias(p0, {0}, cc, {0}));
+    EXPECT_FALSE(alias_info_.MustAlias(p0, {1}, cc, {1}));
+    EXPECT_TRUE(alias_info_.MustAlias(p0, {1, 0}, cc, {0, 0}));
+    EXPECT_TRUE(alias_info_.MustAlias(p0, {1, 1}, cc, {0, 1}));
+  }
+  // 3. Root tuple whose children are all overridden to other operands.
+  {
+    const char* const kHlo = R"(
+HloModule root_completely_overridden
+
+ENTRY main {
+  p0 = (f32[4], f32[8]) parameter(0)
+  p1 = f32[4] parameter(1)
+  p2 = f32[8] parameter(2)
+  ROOT cc = (f32[4], f32[8]) custom-call(p0, p1, p2),
+      custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {0}: (1, {}), {1}: (2, {})}
+}
+)";
+    TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+    const HloInstruction* p0 = FindInstruction(module.get(), "p0");
+    const HloInstruction* cc = FindInstruction(module.get(), "cc");
+    EXPECT_FALSE(alias_info_.MustAlias(p0, {}, cc, {}));
+  }
+  // 4. Mismatched tuple arity (top level and nested) under shape check skip.
+  {
+    const char* const kHlo = R"(
+HloModule mismatched_tuple_arity
+
+ENTRY main {
+  p0 = (f32[4], f32[8], f32[16]) parameter(0)
+  p1 = ((f32[4], f32[8], f32[16]), f32[4]) parameter(1)
+  cc_top = (f32[4], f32[8]) custom-call(p0), custom_call_target="foo",
+      frontend_attributes={xla_skip_custom_call_alias_shape_check="1"},
+      output_to_operand_aliasing={{}: (0, {})}
+  cc_nested = ((f32[4], f32[8]), f32[4]) custom-call(p1),
+      custom_call_target="foo",
+      frontend_attributes={xla_skip_custom_call_alias_shape_check="1"},
+      output_to_operand_aliasing={{}: (0, {})}
+  ROOT r = tuple(cc_top, cc_nested)
+}
+)";
+    TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+    const HloInstruction* p0 = FindInstruction(module.get(), "p0");
+    const HloInstruction* p1 = FindInstruction(module.get(), "p1");
+    const HloInstruction* cc_top = FindInstruction(module.get(), "cc_top");
+    const HloInstruction* cc_nested =
+        FindInstruction(module.get(), "cc_nested");
+    EXPECT_FALSE(alias_info_.MustAlias(p0, {}, cc_top, {}));
+    EXPECT_TRUE(alias_info_.MustAlias(p0, {0}, cc_top, {0}));
+    EXPECT_TRUE(alias_info_.MustAlias(p0, {1}, cc_top, {1}));
+    EXPECT_FALSE(alias_info_.MustAlias(p1, {}, cc_nested, {}));
+    EXPECT_FALSE(alias_info_.MustAlias(p1, {0}, cc_nested, {0}));
+    EXPECT_TRUE(alias_info_.MustAlias(p1, {1}, cc_nested, {1}));
+  }
+  // 5. Empty tuple operand claimed by a descendant override.
+  {
+    const char* const kHlo = R"(
+HloModule empty_tuple_operand_claimed
+
+ENTRY main {
+  p0 = ((), ()) parameter(0)
+  ROOT cc = ((), ()) custom-call(p0), custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {0}: (0, {1})}
+}
+)";
+    TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+    const HloInstruction* p0 = FindInstruction(module.get(), "p0");
+    const HloInstruction* cc = FindInstruction(module.get(), "cc");
+    EXPECT_TRUE(alias_info_.MustAlias(p0, {1}, cc, {0}));
+    EXPECT_FALSE(alias_info_.MustAlias(p0, {1}, cc, {1}));
+    EXPECT_FALSE(alias_info_.MustAlias(p0, {}, cc, {}));
+  }
+}
+
+TEST_F(GetInPlaceInputOutputPairsTest,
+       CustomCallKindMismatchedDescendantClaimsOperandSubtree) {
+  // Descendant leaf claims an entire operand subtuple under shape check skip.
+  {
+    const char* const kHlo = R"(
+HloModule kind_mismatch_descendant_claim
+
+ENTRY main {
+  p0 = (f32[4], (f32[4], f32[8])) parameter(0)
+  ROOT cc = (f32[4], (f32[4], f32[8])) custom-call(p0),
+      custom_call_target="foo",
+      frontend_attributes={xla_skip_custom_call_alias_shape_check="1"},
+      output_to_operand_aliasing={{}: (0, {}), {0}: (0, {1})}
+}
+)";
+    TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+    const HloInstruction* p0 = FindInstruction(module.get(), "p0");
+    const HloInstruction* cc = FindInstruction(module.get(), "cc");
+    EXPECT_THAT(alias_info_.GetInPlaceInputOutputPairs(cc),
+                UnorderedElementsAre(std::pair<HloOperandIndex, ShapeIndex>{
+                    HloOperandIndex{0, {1}}, {0}}));
+    EXPECT_FALSE(alias_info_.MustAlias(p0, {}, cc, {}));
+    EXPECT_FALSE(alias_info_.MustAlias(p0, {1}, cc, {1}));
+    EXPECT_FALSE(alias_info_.MustAlias(p0, {1, 0}, cc, {1, 0}));
+  }
+  // Descendant claims an ancestor of a parent tuple entry's operand index.
+  {
+    const char* const kHlo = R"(
+HloModule kind_mismatch_ancestor_claim
+
+ENTRY main {
+  p0 = ((f32[4], f32[8]), f32[16]) parameter(0)
+  ROOT cc = (f32[4], f32[8]) custom-call(p0),
+      custom_call_target="foo",
+      frontend_attributes={xla_skip_custom_call_alias_shape_check="1"},
+      output_to_operand_aliasing={{}: (0, {0}), {0}: (0, {})}
+}
+)";
+    TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+    const HloInstruction* cc = FindInstruction(module.get(), "cc");
+    EXPECT_THAT(alias_info_.GetInPlaceInputOutputPairs(cc),
+                UnorderedElementsAre(std::pair<HloOperandIndex, ShapeIndex>{
+                    HloOperandIndex{0, {}}, {0}}));
+  }
+}
+
+TEST_F(GetInPlaceInputOutputPairsTest,
+       CustomCallTupleExpansionOmitsOpaqueLeavesInPublicPairs) {
+  const char* const kHlo = R"(
+HloModule opaque_tuple_leaf
+
+ENTRY main {
+  p0 = ((opaque[], f32[4])) parameter(0)
+  ROOT cc = ((opaque[], f32[4])) custom-call(p0), custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {})}
+}
+)";
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  const HloInstruction* p0 = FindInstruction(module.get(), "p0");
+  const HloInstruction* cc = FindInstruction(module.get(), "cc");
+  EXPECT_THAT(alias_info_.GetInPlaceInputOutputPairs(cc),
+              UnorderedElementsAre(std::pair<HloOperandIndex, ShapeIndex>{
+                  HloOperandIndex{0, {0, 1}}, {0, 1}}));
+  EXPECT_TRUE(alias_info_.MustAlias(p0, {}, cc, {}));
+  EXPECT_TRUE(alias_info_.MustAlias(p0, {0}, cc, {0}));
+  EXPECT_TRUE(alias_info_.MustAlias(p0, {0, 0}, cc, {0, 0}));
+  EXPECT_TRUE(alias_info_.MustAlias(p0, {0, 1}, cc, {0, 1}));
+
+  // Explicit opaque[] entries are preserved in both GetInPlaceInputOutputPairs
+  // and MustAlias.
+  const char* const kExplicitOpaqueHlo = R"(
+HloModule explicit_opaque_entry
+
+ENTRY main {
+  p0 = (opaque[], f32[4]) parameter(0)
+  ROOT cc = (opaque[], f32[4]) custom-call(p0), custom_call_target="foo",
+      output_to_operand_aliasing={{0}: (0, {0})}
+}
+)";
+  TF_ASSERT_OK_AND_ASSIGN(auto explicit_module,
+                          ParseAndReturnVerifiedModule(kExplicitOpaqueHlo));
+  const HloInstruction* ep0 = FindInstruction(explicit_module.get(), "p0");
+  const HloInstruction* ecc = FindInstruction(explicit_module.get(), "cc");
+  EXPECT_THAT(alias_info_.GetInPlaceInputOutputPairs(ecc),
+              UnorderedElementsAre(std::pair<HloOperandIndex, ShapeIndex>{
+                  HloOperandIndex{0, {0}}, {0}}));
+  EXPECT_TRUE(alias_info_.MustAlias(ep0, {0}, ecc, {0}));
+}
+
+TEST_F(GetInPlaceInputOutputPairsTest,
+       CustomCallRedundantSameMappingChildEntriesKeepParentIntact) {
+  // 1. Array tuple with redundant child entry: parent remains intact.
+  {
+    const char* const kHlo = R"(
+HloModule redundant_child_array
+
+ENTRY main {
+  p0 = (f32[4], f32[8]) parameter(0)
+  ROOT cc = (f32[4], f32[8]) custom-call(p0), custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {1}: (0, {1})}
+}
+)";
+    TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+    const HloInstruction* p0 = FindInstruction(module.get(), "p0");
+    const HloInstruction* cc = FindInstruction(module.get(), "cc");
+    EXPECT_THAT(alias_info_.GetInPlaceInputOutputPairs(cc),
+                UnorderedElementsAre(
+                    std::pair<HloOperandIndex, ShapeIndex>{
+                        HloOperandIndex{0, {0}}, {0}},
+                    std::pair<HloOperandIndex, ShapeIndex>{
+                        HloOperandIndex{0, {1}}, {1}}));
+    EXPECT_TRUE(alias_info_.MustAlias(p0, {}, cc, {}));
+    EXPECT_TRUE(alias_info_.MustAlias(p0, {0}, cc, {0}));
+    EXPECT_TRUE(alias_info_.MustAlias(p0, {1}, cc, {1}));
+  }
+  // 2. Nested tuple containing opaque[] with redundant child entry.
+  {
+    const char* const kHlo = R"(
+HloModule redundant_child_opaque
+
+ENTRY main {
+  p0 = ((opaque[], f32[4]), f32[8]) parameter(0)
+  ROOT cc = ((opaque[], f32[4]), f32[8]) custom-call(p0),
+      custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {1}: (0, {1})}
+}
+)";
+    TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+    const HloInstruction* p0 = FindInstruction(module.get(), "p0");
+    const HloInstruction* cc = FindInstruction(module.get(), "cc");
+    EXPECT_THAT(alias_info_.GetInPlaceInputOutputPairs(cc),
+                UnorderedElementsAre(
+                    std::pair<HloOperandIndex, ShapeIndex>{
+                        HloOperandIndex{0, {0, 1}}, {0, 1}},
+                    std::pair<HloOperandIndex, ShapeIndex>{
+                        HloOperandIndex{0, {1}}, {1}}));
+    EXPECT_TRUE(alias_info_.MustAlias(p0, {}, cc, {}));
+    EXPECT_TRUE(alias_info_.MustAlias(p0, {0}, cc, {0}));
+    EXPECT_TRUE(alias_info_.MustAlias(p0, {1}, cc, {1}));
+  }
+  // 3. Conflicting multi operand override on child clears parent intactness.
+  {
+    const char* const kHlo = R"(
+HloModule conflicting_child_override
+
+ENTRY main {
+  p0 = (f32[4], f32[8]) parameter(0)
+  p1 = f32[4] parameter(1)
+  ROOT cc = (f32[4], f32[8]) custom-call(p0, p1), custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {0}: (0, {0}), {0}: (1, {})}
+}
+)";
+    TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+    const HloInstruction* p0 = FindInstruction(module.get(), "p0");
+    const HloInstruction* cc = FindInstruction(module.get(), "cc");
+    EXPECT_FALSE(alias_info_.MustAlias(p0, {}, cc, {}));
+    EXPECT_TRUE(alias_info_.MustAlias(p0, {0}, cc, {0}));
+    EXPECT_TRUE(alias_info_.MustAlias(p0, {1}, cc, {1}));
+  }
+  // 4. Child tuple entry whose own child is overridden also invalidates root.
+  {
+    const char* const kHlo = R"(
+HloModule broken_child_tuple_override
+
+ENTRY main {
+  p0 = ((f32[4], f32[8]), f32[16]) parameter(0)
+  p1 = f32[4] parameter(1)
+  ROOT cc = ((f32[4], f32[8]), f32[16]) custom-call(p0, p1),
+      custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {0}: (0, {0}), {0, 0}: (1, {})}
+}
+)";
+    TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+    const HloInstruction* p0 = FindInstruction(module.get(), "p0");
+    const HloInstruction* cc = FindInstruction(module.get(), "cc");
+    EXPECT_FALSE(alias_info_.MustAlias(p0, {}, cc, {}));
+    EXPECT_FALSE(alias_info_.MustAlias(p0, {0}, cc, {0}));
+    EXPECT_TRUE(alias_info_.MustAlias(p0, {1}, cc, {1}));
+  }
+}
+
+TEST_F(GetInPlaceInputOutputPairsTest,
+       CustomCallTupleExpansionSkipsMismatchedArrayLeafShapes) {
+  const char* const kHlo = R"(
+HloModule mismatched_array_leaf_shapes
+
+ENTRY main {
+  p0 = (f32[4], f32[8]) parameter(0)
+  cc_whole = (f32[4], f32[16]) custom-call(p0), custom_call_target="foo",
+      frontend_attributes={xla_skip_custom_call_alias_shape_check="1"},
+      output_to_operand_aliasing={{}: (0, {})}
+  cc_redundant = (f32[4], f32[16]) custom-call(p0), custom_call_target="foo",
+      frontend_attributes={xla_skip_custom_call_alias_shape_check="1"},
+      output_to_operand_aliasing={{}: (0, {}), {1}: (0, {1})}
+  ROOT r = tuple(cc_whole, cc_redundant)
+}
+)";
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  const HloInstruction* p0 = FindInstruction(module.get(), "p0");
+  const HloInstruction* cc_whole = FindInstruction(module.get(), "cc_whole");
+  const HloInstruction* cc_redundant =
+      FindInstruction(module.get(), "cc_redundant");
+
+  EXPECT_THAT(alias_info_.GetInPlaceInputOutputPairs(cc_whole),
+              UnorderedElementsAre(std::pair<HloOperandIndex, ShapeIndex>{
+                  HloOperandIndex{0, {0}}, {0}}));
+  EXPECT_FALSE(alias_info_.MustAlias(p0, {}, cc_whole, {}));
+  EXPECT_TRUE(alias_info_.MustAlias(p0, {0}, cc_whole, {0}));
+  EXPECT_FALSE(alias_info_.MustAlias(p0, {1}, cc_whole, {1}));
+
+  EXPECT_FALSE(alias_info_.MustAlias(p0, {}, cc_redundant, {}));
+}
+
+TEST_F(GetInPlaceInputOutputPairsTest,
+       CustomCallDeepNestedTupleOverridePrunesLinearly) {
+  constexpr int64_t kDepth = 64;
+  constexpr int64_t kNumLeaves = 1000;
+  const Shape leaf_shape = ShapeUtil::MakeShape(F32, {4});
+  std::vector<Shape> shapes(kDepth + 1);
+  shapes[kDepth] =
+      ShapeUtil::MakeTupleShape(std::vector<Shape>(kNumLeaves, leaf_shape));
+  for (int64_t d = kDepth - 1; d >= 0; --d) {
+    shapes[d] = ShapeUtil::MakeTupleShape({shapes[d + 1]});
+  }
+
+  // Distinct operands at every depth: overriding {0^D} prunes all ancestors.
+  {
+    auto module = CreateNewVerifiedModule();
+    HloComputation::Builder builder(TestName());
+    std::vector<HloInstruction*> operands;
+    std::vector<std::pair<ShapeIndex, std::pair<int64_t, ShapeIndex>>> aliasing;
+    operands.reserve(kDepth + 1);
+    aliasing.reserve(kDepth + 1);
+    ShapeIndex out_idx;
+    for (int64_t d = 0; d <= kDepth; ++d) {
+      operands.push_back(builder.AddInstruction(
+          HloInstruction::CreateParameter(d, shapes[d], "p")));
+      aliasing.push_back({out_idx, {d, ShapeIndex{}}});
+      out_idx.push_back(0);
+    }
+    HloInstruction* cc = builder.AddInstruction(
+        HloInstruction::CreateCustomCall(shapes[0], operands, "foo"));
+    Cast<HloCustomCallInstruction>(cc)->set_output_to_operand_aliasing(
+        std::move(aliasing));
+    module->AddEntryComputation(builder.Build());
+
+    auto pairs = alias_info_.GetInPlaceInputOutputPairs(cc);
+    ASSERT_EQ(pairs.size(), kNumLeaves);
+    for (int64_t i = 0; i < kNumLeaves; ++i) {
+      ShapeIndex expected_out = out_idx;
+      expected_out.back() = i;
+      EXPECT_EQ(pairs[i], (std::pair<HloOperandIndex, ShapeIndex>{
+                              HloOperandIndex{kDepth, {i}}, expected_out}));
+    }
+  }
+  // Same operand at every depth: intact subtree collapses claimed roots.
+  {
+    auto module = CreateNewVerifiedModule();
+    HloComputation::Builder builder(TestName());
+    HloInstruction* p0 = builder.AddInstruction(
+        HloInstruction::CreateParameter(0, shapes[0], "p0"));
+    std::vector<std::pair<ShapeIndex, std::pair<int64_t, ShapeIndex>>> aliasing;
+    aliasing.reserve(kDepth + 1);
+    ShapeIndex idx;
+    for (int64_t d = 0; d <= kDepth; ++d) {
+      aliasing.push_back({idx, {0, idx}});
+      idx.push_back(0);
+    }
+    HloInstruction* cc = builder.AddInstruction(
+        HloInstruction::CreateCustomCall(shapes[0], {p0}, "foo"));
+    Cast<HloCustomCallInstruction>(cc)->set_output_to_operand_aliasing(
+        std::move(aliasing));
+    module->AddEntryComputation(builder.Build());
+
+    auto pairs = alias_info_.GetInPlaceInputOutputPairs(cc);
+    ASSERT_EQ(pairs.size(), kNumLeaves);
+    for (int64_t i = 0; i < kNumLeaves; ++i) {
+      ShapeIndex expected_idx = idx;
+      expected_idx.back() = i;
+      EXPECT_EQ(pairs[i], (std::pair<HloOperandIndex, ShapeIndex>{
+                              HloOperandIndex{0, expected_idx}, expected_idx}));
+    }
+  }
 }
 
 // Verifies in-place behavior for set-dimension-size.

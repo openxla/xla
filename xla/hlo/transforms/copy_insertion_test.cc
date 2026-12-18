@@ -7513,5 +7513,282 @@ ENTRY main {
             FindInstruction(module.get(), "c1"));
 }
 
+TEST_F(CopyInsertionTest,
+       SpecialCaseCopiesWhileTupleAliasedCustomCallWithOpaque) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule while_tuple_aliased_cc_with_opaque
+
+cond {
+  p = ((opaque[], f32[4]), f32[8]) parameter(0)
+  ROOT c = pred[] constant(true)
+}
+
+body {
+  p = ((opaque[], f32[4]), f32[8]) parameter(0)
+  ROOT cc = ((opaque[], f32[4]), f32[8]) custom-call(p),
+      custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {})}
+}
+
+ENTRY main {
+  init = ((opaque[], f32[4]), f32[8]) custom-call(),
+      custom_call_target="init_state"
+  ROOT w = ((opaque[], f32[4]), f32[8]) while(init), condition=cond, body=body,
+      frontend_attributes={xla_disjoint_read_write_regions="true"}
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  CopyInsertion copy_insertion(&alias_info_);
+  ASSERT_OK(copy_insertion.AddSpecialCaseCopies(module.get()));
+  const HloInstruction* cc = FindInstruction(module.get(), "cc");
+  EXPECT_EQ(cc->operand(0)->opcode(), HloOpcode::kParameter);
+  EXPECT_EQ(cc->parent()->instruction_count(), 2);
+}
+
+TEST_F(CopyInsertionTest,
+       SpecialCaseCopiesWhileTupleAliasedCustomCallNoSpuriousRebuild) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule while_tuple_aliased_cc_arrays
+
+cond {
+  p = (f32[4], f32[8]) parameter(0)
+  ROOT c = pred[] constant(true)
+}
+
+body {
+  p = (f32[4], f32[8]) parameter(0)
+  ROOT cc = (f32[4], f32[8]) custom-call(p), custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {})}
+}
+
+ENTRY main {
+  init = (f32[4], f32[8]) parameter(0)
+  ROOT w = (f32[4], f32[8]) while(init), condition=cond, body=body,
+      frontend_attributes={xla_disjoint_read_write_regions="true"}
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  CopyInsertion copy_insertion(&alias_info_);
+  ASSERT_OK(copy_insertion.AddSpecialCaseCopies(module.get()));
+  const HloInstruction* cc = FindInstruction(module.get(), "cc");
+  EXPECT_EQ(cc->operand(0)->opcode(), HloOpcode::kParameter);
+  EXPECT_EQ(cc->parent()->instruction_count(), 2);
+}
+
+TEST_F(CopyInsertionTest,
+       AddCopiesForMultiOperandCustomCallAliasingSameOutput) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule multi_op_same_output_copy
+
+ENTRY main {
+  p0 = f32[4] parameter(0)
+  p1 = f32[4] parameter(1)
+  cc = f32[4] custom-call(p0, p1), custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {}: (1, {})}
+  ROOT out = (f32[4], f32[4], f32[4]) tuple(p0, p1, cc)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  InsertCopies(module.get());
+  const HloInstruction* cc = FindInstruction(module.get(), "cc");
+  EXPECT_EQ(cc->operand(0)->opcode(), HloOpcode::kCopy);
+  EXPECT_EQ(cc->operand(1)->opcode(), HloOpcode::kCopy);
+}
+
+TEST_F(CopyInsertionTest,
+       AddCopiesForMultiOperandFusionAliasingSameOutputNoDoubleCopies) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule multi_op_fusion_same_output_copy
+
+fused_multi {
+  fp0 = f32[4] parameter(0)
+  fp1 = f32[4] parameter(1)
+  ROOT fcc = f32[4] custom-call(fp0, fp1), custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {}: (1, {})}
+}
+
+ENTRY main {
+  p0 = f32[4] parameter(0)
+  p1 = f32[4] parameter(1)
+  a0 = f32[4] negate(p0)
+  a1 = f32[4] negate(p1)
+  f_multi = f32[4] fusion(a0, a1), kind=kCustom, calls=fused_multi
+  ROOT out = (f32[4], f32[4], f32[4]) tuple(a0, a1, f_multi)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  InsertCopies(module.get());
+  const HloInstruction* f_multi = FindInstruction(module.get(), "f_multi");
+  EXPECT_EQ(CountCopies(*module), 2);
+  EXPECT_EQ(f_multi->operand(0)->opcode(), HloOpcode::kCopy);
+  EXPECT_EQ(f_multi->operand(0)->operand(0)->opcode(), HloOpcode::kNegate);
+  EXPECT_EQ(f_multi->operand(1)->opcode(), HloOpcode::kCopy);
+  EXPECT_EQ(f_multi->operand(1)->operand(0)->opcode(), HloOpcode::kNegate);
+}
+
+TEST_F(CopyInsertionTest, SpecialCaseCopiesCustomCallWithOpaqueTupleLeaf) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule custom_call_opaque_tuple_leaf
+
+ENTRY main {
+  op = opaque[] parameter(0)
+  arr = f32[4] parameter(1)
+  t = (opaque[], f32[4]) tuple(op, arr)
+  cc_flat = (opaque[], f32[4]) custom-call(t), custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {})}
+  nested = ((opaque[], f32[4])) tuple(t)
+  cc_nested = ((opaque[], f32[4])) custom-call(nested),
+      custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {})}
+  ROOT out = ((opaque[], f32[4]), ((opaque[], f32[4]))) tuple(cc_flat, cc_nested)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  CopyInsertion copy_insertion(&alias_info_);
+  ASSERT_OK(copy_insertion.AddSpecialCaseCopies(module.get()));
+  EXPECT_EQ(CountCopies(*module), 2);
+}
+
+TEST_F(CopyInsertionTest, SpecialCaseCopiesWhileRedundantChildAliasing) {
+  // Array while loop with redundant child entry: no spurious tuple rebuild.
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule while_redundant_child_arrays
+
+cond {
+  p = (f32[4], f32[8]) parameter(0)
+  ROOT c = pred[] constant(true)
+}
+
+body {
+  p = (f32[4], f32[8]) parameter(0)
+  ROOT cc = (f32[4], f32[8]) custom-call(p), custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {1}: (0, {1})}
+}
+
+ENTRY main {
+  init = (f32[4], f32[8]) parameter(0)
+  ROOT w = (f32[4], f32[8]) while(init), condition=cond, body=body,
+      frontend_attributes={xla_disjoint_read_write_regions="true"}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kHlo));
+    CopyInsertion copy_insertion(&alias_info_);
+    ASSERT_OK(copy_insertion.AddSpecialCaseCopies(module.get()));
+    const HloInstruction* cc = FindInstruction(module.get(), "cc");
+    EXPECT_EQ(cc->operand(0)->opcode(), HloOpcode::kParameter);
+    EXPECT_EQ(cc->parent()->instruction_count(), 2);
+  }
+  // Nested opaque[] while loop with redundant child entry: no RET_CHECK crash.
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule while_redundant_child_opaque
+
+cond {
+  p = ((opaque[], f32[4]), f32[8]) parameter(0)
+  ROOT c = pred[] constant(true)
+}
+
+body {
+  p = ((opaque[], f32[4]), f32[8]) parameter(0)
+  ROOT cc = ((opaque[], f32[4]), f32[8]) custom-call(p),
+      custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {1}: (0, {1})}
+}
+
+ENTRY main {
+  init = ((opaque[], f32[4]), f32[8]) custom-call(),
+      custom_call_target="init_state"
+  ROOT w = ((opaque[], f32[4]), f32[8]) while(init), condition=cond, body=body,
+      frontend_attributes={xla_disjoint_read_write_regions="true"}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kHlo));
+    CopyInsertion copy_insertion(&alias_info_);
+    ASSERT_OK(copy_insertion.AddSpecialCaseCopies(module.get()));
+    const HloInstruction* cc = FindInstruction(module.get(), "cc");
+    EXPECT_EQ(cc->operand(0)->opcode(), HloOpcode::kParameter);
+    EXPECT_EQ(cc->parent()->instruction_count(), 2);
+  }
+}
+
+TEST_F(CopyInsertionTest, RunCustomCallSkippedShapeCheckMismatchedTupleLeaves) {
+  // Non parameter producers: no copies are inserted for mismatched leaf {1}.
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule skip_shape_check_mismatched_leaf
+
+ENTRY main {
+  a = f32[4] custom-call(), custom_call_target="gen_a"
+  b = f32[8] custom-call(), custom_call_target="gen_b"
+  t = (f32[4], f32[8]) tuple(a, b)
+  ROOT cc = (f32[4], f32[16]) custom-call(t), custom_call_target="foo",
+      frontend_attributes={xla_skip_custom_call_alias_shape_check="1"},
+      output_to_operand_aliasing={{}: (0, {})}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kHlo));
+    InsertCopies(module.get());
+    EXPECT_EQ(CountCopies(*module), 0);
+  }
+  // Entry parameter producers: only the matched leaf {0} is copied for root,
+  // never the mismatched leaf {1}.
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule skip_shape_check_mismatched_leaf_params
+
+ENTRY main {
+  a = f32[4] parameter(0)
+  b = f32[8] parameter(1)
+  t = (f32[4], f32[8]) tuple(a, b)
+  ROOT cc = (f32[4], f32[16]) custom-call(t), custom_call_target="foo",
+      frontend_attributes={xla_skip_custom_call_alias_shape_check="1"},
+      output_to_operand_aliasing={{}: (0, {})}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kHlo));
+    InsertCopies(module.get());
+    EXPECT_EQ(CountCopies(*module), 1);
+  }
+}
+
+TEST_F(CopyInsertionTest,
+       SpecialCaseCopiesWhilePartiallyOverriddenOpaqueTuple) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule while_partial_override_opaque
+
+cond {
+  p = (f32[4], opaque[]) parameter(0)
+  ROOT c = pred[] constant(true)
+}
+
+body {
+  p = (f32[4], opaque[]) parameter(0)
+  upd = f32[4] custom-call(), custom_call_target="gen"
+  ROOT cc = (f32[4], opaque[]) custom-call(p, upd), custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {0}: (1, {})}
+}
+
+ENTRY main {
+  init = (f32[4], opaque[]) custom-call(), custom_call_target="init_state"
+  ROOT w = (f32[4], opaque[]) while(init), condition=cond, body=body,
+      frontend_attributes={xla_disjoint_read_write_regions="true"}
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  CopyInsertion copy_insertion(&alias_info_);
+  ASSERT_OK(copy_insertion.AddSpecialCaseCopies(module.get()));
+}
+
 }  // namespace
 }  // namespace xla
