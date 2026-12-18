@@ -1052,8 +1052,33 @@ class GlobalDecreasingSizeBestFitHeap : public HeapAlgorithm<BufferType> {
 
   SliceTimePermutationIterator::Ty slice_time_permutation_iterator_type() const;
 
+  // Allocates buffers for a single heap, processing them one by one in the
+  // given order, keeping the ones that did not fit within
+  // `size_limit_per_heap` in the list.
+  int64_t AllocateBuffersInSingleHeap(
+      std::list<BufferInterval>& buffer_intervals_in_order,
+      uint64_t size_limit_per_heap);
+
+  // Same as AllocateBuffersInSingleHeap, but optimized for the case where the
+  // buffers are ordered by start time.
+  absl::Status AllocateBuffersSortedByTimeInSingleHeap(
+      std::list<BufferInterval>& buffer_intervals_in_order,
+      FreeChunksManager& chunks_manager, uint64_t size_limit_per_heap);
+
+  // Checks if the buffer interval requires an allocation attempt. Returns
+  // false if the buffer doesn't need allocation, and returns true if space
+  // needs to be found for it in the heap. Also logs a warning if the size
+  // exceeds `size_limit_per_heap`.
+  bool RequiresAllocation(const BufferInterval& buffer_interval,
+                          uint64_t size_limit_per_heap) const;
+
+  // Finish() implementations for fast packing strategies.
+  absl::StatusOr<Result> FinishFastMerge(uint64_t size_limit_per_heap);
+  absl::StatusOr<Result> FinishFastSplit(uint64_t size_limit_per_heap);
+
   absl::flat_hash_map<const BufferType*, BufferInterval> buffer_intervals_;
   HeapResult result_;
+  PackingStrategy packing_strategy_;
   BufferIntervalCompare buffer_interval_compare_;
   BufferIntervalTree interval_tree_;
 
@@ -1115,37 +1140,15 @@ class ConstrainedGlobalDecreasingSizeBestFitHeap
       BufferIntervalCompare buffer_interval_compare = nullptr)
       : GlobalDecreasingSizeBestFitHeap<HloValue>(alignment, packing_strategy,
                                                   buffer_interval_compare),
-        size_limit_per_heap_(size_limit_per_heap),
-        packing_strategy_(packing_strategy) {}
+        size_limit_per_heap_(size_limit_per_heap) {}
   ~ConstrainedGlobalDecreasingSizeBestFitHeap() override = default;
 
   absl::StatusOr<Result> Finish() override;
 
  private:
-  // Allocate buffers for a single heap, processing them one by one in the
-  // given order, keeping the ones that did not fit in the list.
-  int64_t AllocateBuffersInSingleHeap(
-      std::list<BufferInterval>& buffer_intervals_in_order);
-
-  // Same as AllocateBuffersInSingleHeap, but optimized for the case where the
-  // buffers are ordered by start time.
-  absl::Status AllocateBuffersSortedByTimeInSingleHeap(
-      std::list<BufferInterval>& buffer_intervals_in_order,
-      FreeChunksManager& chunks_manager);
-
-  // Checks if the buffer interval requires an allocation attempt. Returns
-  // false if the buffer doesn't need allocation, and returns true if space
-  // needs to be found for it in the heap. Also logs a warning if the size
-  // exceeds the heap limit.
-  bool RequiresAllocation(const BufferInterval& buffer_interval) const;
-
-  // Finish() implementation for various packing strategies.
   absl::StatusOr<Result> FinishBestOfSpatialTemporal();
-  absl::StatusOr<Result> FinishFastMerge();
-  absl::StatusOr<Result> FinishFastSplit();
 
   uint64_t size_limit_per_heap_;
-  PackingStrategy packing_strategy_;
 };
 
 // A heap algorithm that chooses the best results from other algorithms added to
