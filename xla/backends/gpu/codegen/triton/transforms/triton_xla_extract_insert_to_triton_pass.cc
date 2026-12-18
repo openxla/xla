@@ -18,6 +18,7 @@ limitations under the License.
 #include <functional>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <utility>
 
 #include "mlir/Pass/Pass.h"
@@ -59,8 +60,9 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/triton/lowering_util.h"
 #include "xla/backends/gpu/codegen/triton/transforms/passes.h"
 #include "xla/backends/gpu/codegen/triton/transforms/tdm_lowering_util.h"
-#include "xla/codegen/emitters/ir/xla_ops.h"  // IWYU pragma: keep
+#include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
+#include "xla/hlo/analysis/interval.h"
 #include "xla/stream_executor/gpu/tma_metadata.h"
 
 namespace mlir::triton::xla {
@@ -209,6 +211,17 @@ bool CanUseTma(Operation* op, bool allow_tma, int num_stages,
   if (!IsOffsetDivisibilityGuaranteed(offsets[minor_to_major_layout[0]],
                                       element_byte_size)) {
     return false;
+  }
+
+  // TMA stores (cp.async.bulk.tensor shared -> global) do not support negative
+  // coordinates, whereas TMA loads zero-fill negative out-of-bounds elements.
+  if (mlir::isa<InsertOp>(op)) {
+    for (mlir::Value offset : offsets) {
+      std::optional<::xla::Interval> range = ::xla::GetRange(offset);
+      if (range.has_value() && (!range->IsFeasible() || range->lower < 0)) {
+        return false;
+      }
+    }
   }
   return true;
 }
