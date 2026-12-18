@@ -15,7 +15,9 @@ limitations under the License.
 
 #include "xla/service/spmd/shardy/shardy_xla_pass.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -30,19 +32,25 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/escaping.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "mlir/AsmParser/AsmParser.h"
+#include "mlir/IR/Attributes.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Support/LLVM.h"
 #include "re2/re2.h"
 #include "shardy/common/file_utils.h"
+#include "shardy/dialect/sdy/ir/dialect.h"
 #include "shardy/dialect/sdy/transforms/common/partitioner_stage.h"
 #include "shardy/dialect/sdy/transforms/common/propagation_options.h"
 #include "shardy/dialect/sdy/transforms/export/utils.h"
@@ -51,9 +59,13 @@ limitations under the License.
 #include "tsl/platform/platform.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_input_output_alias_config.h"
+#include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/ir/hlo_module_metadata.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_sharding.h"
+#include "xla/hlo/ir/mesh_and_axis.h"
+#include "xla/hlo/ir/named_sharding.h"
 #include "xla/hlo/ir/stack_frames.h"
 #include "xla/hlo/parallel/hlo_parallel_utils.h"
 #include "xla/hlo/pass/hlo_pass_context.h"
@@ -509,14 +521,796 @@ absl::Status runShardingPropagation(HloModule* hloModule,
   return diagnosticHandler.consumeStatus(pm.run(mlirModule));
 }
 
+constexpr int64_t kMaxDisplayedItems = 8;
+
+bool isManualComputationShapeCustomCall(const HloInstruction* instruction) {
+  if (instruction->opcode() != HloOpcode::kCustomCall) {
+    return false;
+  }
+  absl::string_view target = instruction->custom_call_target();
+  return target == toStringView(kGlobalToLocalShapeCallTargetName) ||
+         target == toStringView(kLocalToGlobalShapeCallTargetName);
+}
+
+std::optional<int64_t> checkedMultiply(int64_t lhs, int64_t rhs) {
+  if (lhs < 0 || rhs < 0) {
+    return std::nullopt;
+  }
+  if (lhs == 0 || rhs == 0) {
+    return 0;
+  }
+  if (lhs > std::numeric_limits<int64_t>::max() / rhs) {
+    return std::nullopt;
+  }
+  return lhs * rhs;
+}
+
+struct ParsedMeshInfo {
+  std::string description;
+  // Total number of devices (1 for empty or single-device meshes), or
+  // std::nullopt if multiplying axis sizes overflows int64_t.
+  std::optional<int64_t> numDevices;
+  bool isEmpty = false;
+  bool isSingleDevice = false;
+  // First explicit device ID outside [0, numPartitions), if any.
+  std::optional<int64_t> outOfRangeDeviceId;
+};
+
+void appendDeviceIdsInfo(ParsedMeshInfo& info,
+                         absl::Span<const int64_t> deviceIds,
+                         int64_t numPartitions) {
+  int64_t count = std::min<int64_t>(deviceIds.size(), kMaxDisplayedItems);
+  std::string formatted = absl::StrJoin(deviceIds.first(count), ", ");
+  if (deviceIds.size() > count) {
+    absl::StrAppend(&formatted, ", ...");
+  }
+  absl::StrAppend(&info.description, ", device_ids=[", formatted, "]");
+  const int64_t* outOfRangeIt = absl::c_find_if(
+      deviceIds,
+      [numPartitions](int64_t id) { return id < 0 || id >= numPartitions; });
+  if (outOfRangeIt != deviceIds.end()) {
+    info.outOfRangeDeviceId = *outOfRangeIt;
+  }
+}
+
+ParsedMeshInfo parseSdyMesh(mlir::sdy::MeshAttr mesh, int64_t numPartitions) {
+  ParsedMeshInfo info;
+  info.isEmpty = mesh.empty();
+  info.isSingleDevice = mesh.isSingleDevice();
+
+  std::vector<std::string> axes;
+  axes.reserve(mesh.getAxes().size());
+  std::optional<int64_t> totalSize = 1;
+  for (mlir::sdy::MeshAxisAttr axis : mesh.getAxes()) {
+    axes.push_back(absl::StrCat("\"", toStringView(axis.getName()),
+                                "\"=", axis.getSize()));
+    if (totalSize.has_value()) {
+      totalSize = checkedMultiply(*totalSize, axis.getSize());
+    }
+  }
+  info.description = absl::StrCat("[", absl::StrJoin(axes, ", "), "]");
+
+  if (mlir::ArrayRef<int64_t> deviceIds = mesh.getDeviceIds();
+      !deviceIds.empty()) {
+    appendDeviceIdsInfo(info,
+                        absl::MakeConstSpan(deviceIds.data(), deviceIds.size()),
+                        numPartitions);
+  }
+
+  info.numDevices = (info.isEmpty || info.isSingleDevice) ? 1 : totalSize;
+  return info;
+}
+
+ParsedMeshInfo parseXlaMesh(const Mesh& mesh, int64_t numPartitions) {
+  ParsedMeshInfo info;
+  info.isSingleDevice = mesh.IsSingleDevice();
+  if (info.isSingleDevice) {
+    int64_t deviceId = mesh.device_assignment().first();
+    info.description = "[]";
+    info.numDevices = 1;
+    appendDeviceIdsInfo(info, absl::MakeConstSpan(&deviceId, 1), numPartitions);
+    return info;
+  }
+
+  absl::Span<const std::string> axisNames = mesh.axis_names();
+  if (axisNames.empty()) {
+    info.description = "[]";
+    info.isEmpty = true;
+    info.numDevices = 1;
+    return info;
+  }
+
+  absl::Span<const int64_t> axisSizes = mesh.axis_sizes();
+  std::vector<std::string> axes;
+  axes.reserve(axisNames.size());
+  std::optional<int64_t> totalSize = 1;
+  for (int64_t i = 0; i < axisNames.size(); ++i) {
+    axes.push_back(absl::StrCat("\"", axisNames[i], "\"=", axisSizes[i]));
+    if (totalSize.has_value()) {
+      totalSize = checkedMultiply(*totalSize, axisSizes[i]);
+    }
+  }
+  info.description = absl::StrCat("[", absl::StrJoin(axes, ", "), "]");
+  info.numDevices = totalSize;
+
+  if (!mesh.device_assignment().iota().has_value()) {
+    const auto& array = mesh.device_assignment().array();
+    appendDeviceIdsInfo(info,
+                        absl::MakeConstSpan(array.data(), array.num_elements()),
+                        numPartitions);
+  }
+  return info;
+}
+
+// Lazily parses Shardy frontend attributes when a manual computation shape
+// custom call is present, so modules without such calls pay no MLIR setup cost.
+class FrontendMeshParser {
+ public:
+  explicit FrontendMeshParser(const HloModule& hloModule)
+      : hloModule(hloModule) {}
+
+  template <typename AttrTy>
+  AttrTy parseAttr(absl::string_view rawValue) {
+    ensureInitialized();
+    if (mlir::Attribute attr = mlir::parseAttribute(
+            mlir::StringRef(rawValue.data(), rawValue.size()), context.get())) {
+      if (auto typed = mlir::dyn_cast<AttrTy>(attr)) {
+        return typed;
+      }
+    }
+    std::string unescaped;
+    std::string error;
+    if (!absl::CUnescape(rawValue, &unescaped, &error) ||
+        unescaped == rawValue) {
+      return nullptr;
+    }
+    return mlir::dyn_cast_or_null<AttrTy>(
+        mlir::parseAttribute(unescaped, context.get()));
+  }
+
+  mlir::sdy::MeshAttr lookupMesh(mlir::StringRef name) {
+    ensureInitialized();
+    if (!moduleMeshes) {
+      return nullptr;
+    }
+    return mlir::dyn_cast_or_null<mlir::sdy::MeshAttr>(moduleMeshes.get(name));
+  }
+
+  mlir::sdy::MeshAttr findUniqueMeshWithAxes(
+      mlir::ArrayRef<mlir::sdy::AxisRefAttr> axes) {
+    ensureInitialized();
+    if (!moduleMeshes || axes.empty()) {
+      return nullptr;
+    }
+    mlir::sdy::MeshAttr match;
+    for (mlir::NamedAttribute entry : moduleMeshes) {
+      auto mesh = mlir::dyn_cast<mlir::sdy::MeshAttr>(entry.getValue());
+      if (!mesh) {
+        continue;
+      }
+      bool hasAllAxes = absl::c_all_of(axes, [&](mlir::sdy::AxisRefAttr axis) {
+        return mesh.hasAxis(axis.getName());
+      });
+      if (!hasAllAxes) {
+        continue;
+      }
+      if (match) {
+        return nullptr;
+      }
+      match = mesh;
+    }
+    return match;
+  }
+
+ private:
+  void ensureInitialized() {
+    if (context != nullptr) {
+      return;
+    }
+    context = std::make_unique<mlir::MLIRContext>(
+        mlir::MLIRContext::Threading::DISABLED);
+    context->loadDialect<mlir::sdy::SdyDialect>();
+    diagnosticHandler.emplace(
+        context.get(), [](mlir::Diagnostic&) { return mlir::success(); });
+    const auto& moduleAttrs = hloModule.frontend_attributes().map();
+    if (auto it = moduleAttrs.find(toStringView(kMeshesRoundTripAttr));
+        it != moduleAttrs.end()) {
+      moduleMeshes = parseAttr<mlir::DictionaryAttr>(it->second);
+    }
+  }
+
+  const HloModule& hloModule;
+  std::unique_ptr<mlir::MLIRContext> context;
+  std::optional<mlir::ScopedDiagnosticHandler> diagnosticHandler;
+  mlir::DictionaryAttr moduleMeshes;
+};
+
+struct ManualComputationInfo {
+  std::vector<ParsedMeshInfo> meshes;
+  // Set when value shardings had only empty (or missing) meshes and
+  // `manual_axes` uniquely identified a module mesh.
+  std::optional<ParsedMeshInfo> manualAxesMesh;
+  bool allMeshesResolved = false;
+  std::string unresolvedMeshName;
+  std::string manualAxesDescription;
+  // Product of manual axis sizes (1 when manual axes are empty), or
+  // std::nullopt if manual axes are unresolved or overflow int64_t.
+  std::optional<int64_t> manualAxesSize = 1;
+};
+
+void populateXlaManualAxesInfo(const Mesh& mesh,
+                               absl::Span<const AxisRef> manualAxes,
+                               ManualComputationInfo& info) {
+  if (manualAxes.empty()) {
+    return;
+  }
+  absl::Span<const std::string> axisNames = mesh.axis_names();
+  std::vector<std::string> formattedAxes;
+  formattedAxes.reserve(manualAxes.size());
+  std::optional<int64_t> totalSize = 1;
+  for (const AxisRef& axisRef : manualAxes) {
+    int64_t axisIndex = axisRef.mesh_axis_index();
+    if (axisIndex < 0 || axisIndex >= axisNames.size()) {
+      totalSize = std::nullopt;
+      continue;
+    }
+    if (axisRef.sub_axis_info().has_value()) {
+      formattedAxes.push_back(absl::StrCat("\"", axisNames[axisIndex], "\":(",
+                                           axisRef.sub_axis_info()->pre_size,
+                                           ")", axisRef.sub_axis_info()->size));
+    } else {
+      formattedAxes.push_back(absl::StrCat("\"", axisNames[axisIndex], "\""));
+    }
+    if (totalSize.has_value()) {
+      totalSize = checkedMultiply(*totalSize, axisRef.size(mesh));
+    }
+  }
+  if (!formattedAxes.empty()) {
+    info.manualAxesDescription =
+        absl::StrCat("{", absl::StrJoin(formattedAxes, ", "), "}");
+  }
+  info.manualAxesSize = totalSize;
+}
+
+const NamedSharding* findNamedShardingWithManualAxes(
+    const HloSharding& sharding) {
+  if (sharding.IsTuple()) {
+    for (const HloSharding& element : sharding.tuple_elements()) {
+      if (const NamedSharding* found =
+              findNamedShardingWithManualAxes(element)) {
+        return found;
+      }
+    }
+    return nullptr;
+  }
+  if (sharding.UseNamedShardingLeaf() &&
+      !sharding.named_sharding().manual_axes().empty()) {
+    return &sharding.named_sharding();
+  }
+  return nullptr;
+}
+
+// Under HloShardingV3, `LocalToGlobalShape` holds global out shardings while
+// its manual computation call operand carries the manual axes.
+const NamedSharding* findProducerCallManualAxesSharding(
+    const HloInstruction* localToGlobal) {
+  for (const HloInstruction* operand : localToGlobal->operands()) {
+    const HloInstruction* candidate =
+        operand->opcode() == HloOpcode::kGetTupleElement ? operand->operand(0)
+                                                         : operand;
+    if (candidate->opcode() == HloOpcode::kCall && candidate->has_sharding() &&
+        absl::StrContains(candidate->to_apply()->name(),
+                          toStringView(kManualComputationFuncName))) {
+      if (const NamedSharding* named =
+              findNamedShardingWithManualAxes(candidate->sharding())) {
+        return named;
+      }
+    }
+  }
+  return nullptr;
+}
+
+ManualComputationInfo parseManualComputationInfo(
+    const HloInstruction* instruction, int64_t numPartitions,
+    FrontendMeshParser& parser) {
+  ManualComputationInfo info;
+  bool isGlobalToLocal = instruction->custom_call_target() ==
+                         toStringView(kGlobalToLocalShapeCallTargetName);
+  absl::string_view shardingsKey =
+      toStringView(isGlobalToLocal ? kInShardings : kOutShardings);
+  absl::string_view manualAxesKey = toStringView(kManualAxes);
+
+  const auto& feAttrs = instruction->frontend_attributes().map();
+  auto shardingsIt = feAttrs.find(shardingsKey);
+  auto manualAxesIt = feAttrs.find(manualAxesKey);
+  if (shardingsIt != feAttrs.end() || manualAxesIt != feAttrs.end()) {
+    mlir::sdy::MeshAttr primaryMesh;
+    if (shardingsIt != feAttrs.end()) {
+      if (auto shardings =
+              parser.parseAttr<mlir::sdy::TensorShardingPerValueAttr>(
+                  shardingsIt->second);
+          shardings && !shardings.empty()) {
+        bool allResolved = true;
+        for (mlir::sdy::TensorShardingAttr sharding :
+             shardings.getShardings()) {
+          mlir::sdy::MeshAttr mesh =
+              mlir::dyn_cast<mlir::sdy::MeshAttr>(sharding.getMeshOrRef());
+          if (!mesh) {
+            if (auto symRef = mlir::dyn_cast<mlir::FlatSymbolRefAttr>(
+                    sharding.getMeshOrRef())) {
+              mesh = parser.lookupMesh(symRef.getValue());
+              if (!mesh && info.unresolvedMeshName.empty()) {
+                info.unresolvedMeshName =
+                    absl::StrCat("@", toStringView(symRef.getValue()));
+              }
+            }
+          }
+          if (!mesh) {
+            allResolved = false;
+            continue;
+          }
+          info.meshes.push_back(parseSdyMesh(mesh, numPartitions));
+          if (!primaryMesh || (primaryMesh.empty() && !mesh.empty())) {
+            primaryMesh = mesh;
+          }
+        }
+        info.allMeshesResolved = allResolved;
+      }
+    }
+
+    if (manualAxesIt != feAttrs.end()) {
+      auto manualAxes =
+          parser.parseAttr<mlir::sdy::ManualAxesAttr>(manualAxesIt->second);
+      if (!manualAxes) {
+        info.manualAxesSize = std::nullopt;
+        info.allMeshesResolved = false;
+      } else if (!manualAxes.empty()) {
+        std::vector<std::string> axisStrings;
+        axisStrings.reserve(manualAxes.getValue().size());
+        for (mlir::sdy::AxisRefAttr axis : manualAxes.getValue()) {
+          axisStrings.push_back(axis.toString());
+        }
+        info.manualAxesDescription =
+            absl::StrCat("{", absl::StrJoin(axisStrings, ", "), "}");
+
+        mlir::sdy::MeshAttr meshForAxes = primaryMesh;
+        if (!meshForAxes || meshForAxes.empty()) {
+          if (mlir::sdy::MeshAttr fallback =
+                  parser.findUniqueMeshWithAxes(manualAxes.getValue())) {
+            meshForAxes = fallback;
+            info.manualAxesMesh = parseSdyMesh(fallback, numPartitions);
+          }
+        }
+
+        std::optional<int64_t> totalSize = 1;
+        for (mlir::sdy::AxisRefAttr axis : manualAxes.getValue()) {
+          if (!meshForAxes || !meshForAxes.hasAxis(axis.getName())) {
+            totalSize = std::nullopt;
+            break;
+          }
+          totalSize = checkedMultiply(*totalSize, axis.getSize(meshForAxes));
+          if (!totalSize.has_value()) {
+            break;
+          }
+        }
+        info.manualAxesSize = totalSize;
+      }
+    }
+    return info;
+  }
+
+  if (!instruction->has_sharding()) {
+    return info;
+  }
+  const HloSharding& hloSharding = instruction->sharding();
+  absl::Span<const HloSharding> leaves =
+      hloSharding.IsTuple()
+          ? absl::Span<const HloSharding>(hloSharding.tuple_elements())
+          : absl::MakeConstSpan(&hloSharding, 1);
+  if (leaves.empty()) {
+    return info;
+  }
+
+  bool allResolved = true;
+  for (const HloSharding& leaf : leaves) {
+    if (!leaf.UseNamedShardingLeaf()) {
+      allResolved = false;
+      continue;
+    }
+    info.meshes.push_back(
+        parseXlaMesh(leaf.named_sharding().mesh(), numPartitions));
+  }
+  info.allMeshesResolved = allResolved;
+
+  if (const NamedSharding* manualNamed =
+          findNamedShardingWithManualAxes(hloSharding)) {
+    populateXlaManualAxesInfo(manualNamed->mesh(), manualNamed->manual_axes(),
+                              info);
+  } else if (!isGlobalToLocal) {
+    if (const NamedSharding* callNamed =
+            findProducerCallManualAxesSharding(instruction)) {
+      populateXlaManualAxesInfo(callNamed->mesh(), callNamed->manual_axes(),
+                                info);
+      if (absl::c_all_of(info.meshes, [](const ParsedMeshInfo& mesh) {
+            return mesh.isEmpty;
+          })) {
+        info.manualAxesMesh = parseXlaMesh(callNamed->mesh(), numPartitions);
+      }
+    }
+  }
+  return info;
+}
+
+bool isDirectIdentityCustomCall(const HloInstruction* instruction) {
+  return instruction->operand_count() == 1 &&
+         Shape::Equal().IgnoreLayout()(instruction->operand(0)->shape(),
+                                       instruction->shape());
+}
+
+bool hasIdentityShapes(const HloInstruction* instruction) {
+  if (isDirectIdentityCustomCall(instruction)) {
+    return true;
+  }
+  const Shape& resultShape = instruction->shape();
+  if (!resultShape.IsTuple() ||
+      resultShape.tuple_shapes().size() != instruction->operand_count()) {
+    return false;
+  }
+  for (int64_t i = 0; i < instruction->operand_count(); ++i) {
+    if (!Shape::Equal().IgnoreLayout()(instruction->operand(i)->shape(),
+                                       resultShape.tuple_shapes(i))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Returns true when `instruction` comes from a manual computation over a single
+// device (such as `#sdy.mesh<["x"=1]>` or `#sdy.mesh<[]>`) in a
+// single-partition module, where replacing the shape custom call with its
+// operand(s) is semantically exact.
+bool isDegenerateSinglePartitionCustomCall(const HloInstruction* instruction,
+                                           const ManualComputationInfo& info,
+                                           int64_t numPartitions) {
+  if (numPartitions != 1 || !info.allMeshesResolved || info.meshes.empty() ||
+      static_cast<int64_t>(info.meshes.size()) !=
+          instruction->operand_count() ||
+      info.manualAxesSize != 1 || !hasIdentityShapes(instruction)) {
+    return false;
+  }
+  auto isValidSingleDeviceMesh = [](const ParsedMeshInfo& mesh) {
+    return mesh.numDevices == 1 && !mesh.outOfRangeDeviceId.has_value();
+  };
+  if (info.manualAxesMesh.has_value() &&
+      !isValidSingleDeviceMesh(*info.manualAxesMesh)) {
+    return false;
+  }
+  return absl::c_all_of(info.meshes, isValidSingleDeviceMesh);
+}
+
+const ParsedMeshInfo* findMismatchedMesh(const ManualComputationInfo& info,
+                                         int64_t numPartitions) {
+  auto isMismatched = [numPartitions](const ParsedMeshInfo& mesh) {
+    return (!mesh.isEmpty && !mesh.isSingleDevice &&
+            mesh.numDevices != numPartitions) ||
+           mesh.outOfRangeDeviceId.has_value();
+  };
+  for (const ParsedMeshInfo& mesh : info.meshes) {
+    if (isMismatched(mesh)) {
+      return &mesh;
+    }
+  }
+  if (info.manualAxesMesh.has_value() && isMismatched(*info.manualAxesMesh)) {
+    return &*info.manualAxesMesh;
+  }
+  return nullptr;
+}
+
+const ParsedMeshInfo* selectDiagnosticMesh(const ManualComputationInfo& info,
+                                           int64_t numPartitions) {
+  if (const ParsedMeshInfo* mismatched =
+          findMismatchedMesh(info, numPartitions)) {
+    return mismatched;
+  }
+  for (const ParsedMeshInfo& mesh : info.meshes) {
+    if (!mesh.isEmpty) {
+      return &mesh;
+    }
+  }
+  if (info.manualAxesMesh.has_value() && !info.manualAxesMesh->isEmpty) {
+    return &*info.manualAxesMesh;
+  }
+  if (!info.meshes.empty()) {
+    return &info.meshes.front();
+  }
+  return info.manualAxesMesh.has_value() ? &*info.manualAxesMesh : nullptr;
+}
+
+template <typename GetShapeFn>
+std::string formatShapeTuple(int64_t total, GetShapeFn getShape) {
+  int64_t count = std::min<int64_t>(total, kMaxDisplayedItems);
+  std::vector<std::string> parts;
+  parts.reserve(count + (total > count ? 1 : 0));
+  for (int64_t i = 0; i < count; ++i) {
+    parts.push_back(ShapeUtil::HumanString(getShape(i)));
+  }
+  if (total > count) {
+    parts.push_back("...");
+  }
+  return absl::StrCat("(", absl::StrJoin(parts, ", "), ")");
+}
+
+std::string formatOperandShapes(const HloInstruction& instruction) {
+  if (instruction.operand_count() == 1) {
+    return ShapeUtil::HumanString(instruction.operand(0)->shape());
+  }
+  return formatShapeTuple(instruction.operand_count(),
+                          [&](int64_t i) -> const Shape& {
+                            return instruction.operand(i)->shape();
+                          });
+}
+
+std::string formatResultShapes(const HloInstruction& instruction) {
+  const Shape& shape = instruction.shape();
+  if (!shape.IsTuple()) {
+    return ShapeUtil::HumanString(shape);
+  }
+  if (shape.tuple_shapes().size() == 1 && instruction.operand_count() == 1 &&
+      !instruction.operand(0)->shape().IsTuple()) {
+    return ShapeUtil::HumanString(shape.tuple_shapes(0));
+  }
+  return formatShapeTuple(
+      shape.tuple_shapes().size(),
+      [&](int64_t i) -> const Shape& { return shape.tuple_shapes(i); });
+}
+
+std::string formatDeviceCount(int64_t numDevices) {
+  return absl::StrCat(numDevices, numDevices == 1 ? " device" : " devices");
+}
+
+std::string formatSourceLocation(const HloModule& hloModule,
+                                 const HloInstruction& instruction) {
+  const OpMetadata& metadata = instruction.metadata();
+  if (metadata.stack_frame_id() != 0) {
+    HloStackFrame frame =
+        hloModule.get_stack_frame(StackFrameId{metadata.stack_frame_id()});
+    if (!frame.empty()) {
+      return absl::StrCat(frame);
+    }
+  }
+  if (!metadata.source_file().empty()) {
+    if (metadata.source_line() > 0) {
+      return absl::StrCat(metadata.source_file(), ":", metadata.source_line());
+    }
+    return metadata.source_file();
+  }
+  return "";
+}
+
+absl::Status formatManualComputationError(const HloModule& hloModule,
+                                          const HloInstruction& instruction,
+                                          const ManualComputationInfo& info,
+                                          const ParsedMeshInfo* mesh,
+                                          bool runSdyShardingPropagation) {
+  int64_t numPartitions = hloModule.config().num_partitions();
+  int64_t replicaCount = hloModule.config().replica_count();
+  std::string moduleConfig = absl::StrCat("num_partitions=", numPartitions);
+  if (replicaCount > 1) {
+    absl::StrAppend(&moduleConfig, " and replica_count=", replicaCount);
+  }
+
+  std::string manualAxesClause;
+  if (!info.manualAxesDescription.empty()) {
+    if (info.manualAxesSize.has_value()) {
+      manualAxesClause =
+          absl::StrCat(" (manual_axes=", info.manualAxesDescription, ", size ",
+                       *info.manualAxesSize, ")");
+    } else {
+      manualAxesClause =
+          absl::StrCat(" (manual_axes=", info.manualAxesDescription, ")");
+    }
+  }
+
+  constexpr absl::string_view kPrefix = "Shardy manual computation (shard_map)";
+  std::string meshSubject;
+  if (mesh != nullptr && mesh->numDevices.has_value()) {
+    meshSubject =
+        absl::StrCat(kPrefix, " uses mesh ", mesh->description, " with ",
+                     formatDeviceCount(*mesh->numDevices), manualAxesClause);
+  }
+
+  std::string headline;
+  absl::string_view guidance =
+      "Ensure the enclosing computation is compiled with a mesh and partition "
+      "count matching the manual computation.";
+  if (mesh != nullptr && mesh->outOfRangeDeviceId.has_value() &&
+      (mesh->isSingleDevice || mesh->numDevices == numPartitions)) {
+    headline = absl::StrCat(
+        kPrefix, " uses mesh ", mesh->description, manualAxesClause,
+        " with device id ", *mesh->outOfRangeDeviceId, " outside [0, ",
+        numPartitions, ") for a module compiled with ", moduleConfig);
+  } else if (mesh != nullptr && !mesh->numDevices.has_value()) {
+    headline = absl::StrCat(
+        kPrefix, " uses mesh ", mesh->description, manualAxesClause,
+        " whose device count overflows int64_t and cannot be partitioned for a "
+        "module compiled with ",
+        moduleConfig);
+  } else if (mesh != nullptr && !mesh->isSingleDevice &&
+             mesh->numDevices != numPartitions) {
+    headline = absl::StrCat(
+        meshSubject,
+        ", which cannot be partitioned for a module compiled with ",
+        moduleConfig);
+  } else if (!runSdyShardingPropagation && numPartitions > 1) {
+    if (!hloModule.config().use_spmd_partitioning()) {
+      absl::StrAppend(&moduleConfig, " and use_spmd_partitioning=false");
+    }
+    headline =
+        !meshSubject.empty()
+            ? absl::StrCat(
+                  meshSubject,
+                  ", which cannot be partitioned because Shardy sharding "
+                  "propagation is disabled for a module compiled with ",
+                  moduleConfig)
+            : absl::StrCat(
+                  kPrefix, manualAxesClause,
+                  " cannot be partitioned because Shardy sharding "
+                  "propagation is disabled for a module compiled with ",
+                  moduleConfig);
+    guidance =
+        "Enable SPMD partitioning with Shardy sharding propagation for this "
+        "module.";
+  } else if (!meshSubject.empty() && mesh->numDevices == 1 &&
+             numPartitions == 1 && info.allMeshesResolved &&
+             info.manualAxesSize == 1) {
+    headline = absl::StrCat(
+        meshSubject,
+        ", which has incompatible global and local shapes or shardings for a "
+        "module compiled with ",
+        moduleConfig);
+  } else if (!info.unresolvedMeshName.empty()) {
+    headline = absl::StrCat(
+        kPrefix, " references unresolved mesh ", info.unresolvedMeshName,
+        manualAxesClause,
+        " and cannot be partitioned for a module compiled with ", moduleConfig);
+  } else if (!meshSubject.empty()) {
+    headline = absl::StrCat(
+        meshSubject,
+        ", which cannot be partitioned for a module compiled with ",
+        moduleConfig);
+  } else {
+    headline = absl::StrCat(
+        kPrefix, manualAxesClause,
+        " cannot be partitioned for a module compiled with ", moduleConfig);
+  }
+
+  bool isGlobalToLocal = instruction.custom_call_target() ==
+                         toStringView(kGlobalToLocalShapeCallTargetName);
+  std::string operandShapes = formatOperandShapes(instruction);
+  std::string resultShapes = formatResultShapes(instruction);
+  std::vector<std::string> details = {
+      absl::StrCat("instruction %", instruction.name()),
+      absl::StrCat("target ", instruction.custom_call_target()),
+      isGlobalToLocal ? absl::StrCat("global shape ", operandShapes,
+                                     " -> local shape ", resultShapes)
+                      : absl::StrCat("local shape ", operandShapes,
+                                     " -> global shape ", resultShapes),
+  };
+  if (!instruction.metadata().op_name().empty()) {
+    details.push_back(
+        absl::StrCat("op_name=\"", instruction.metadata().op_name(), "\""));
+  }
+  std::string sourceLocation = formatSourceLocation(hloModule, instruction);
+  if (!sourceLocation.empty()) {
+    details.push_back(absl::StrCat("source ", sourceLocation));
+  }
+
+  return absl::InvalidArgumentError(absl::StrCat(
+      headline, " (", absl::StrJoin(details, ", "), "). ", guidance));
+}
+
+// When Shardy sharding propagation is disabled, placeholder
+// `xla.sdy.GlobalToLocalShape` and `xla.sdy.LocalToGlobalShape` custom calls
+// will not be imported by `SdyRoundTripShardMapImportPass` and have no backend
+// emitter. Erases verified single-device no-op calls on `num_partitions == 1`
+// and rejects all remaining calls with an actionable compile-time diagnostic.
+absl::StatusOr<bool> validateOrEraseManualComputationCustomCalls(
+    HloModule* hloModule,
+    const absl::flat_hash_set<absl::string_view>& executionThreads,
+    absl::string_view passName) {
+  int64_t numPartitions = hloModule->config().num_partitions();
+  FrontendMeshParser parser(*hloModule);
+  std::vector<HloInstruction*> toErase;
+
+  // Visit callers before callees so nested manual computations report the
+  // outermost mismatch first, while keeping post-order within each computation
+  // so `GlobalToLocalShape` precedes its paired `LocalToGlobalShape`.
+  std::vector<HloComputation*> computations =
+      hloModule->MakeComputationPostOrder(executionThreads);
+  for (auto it = computations.rbegin(); it != computations.rend(); ++it) {
+    for (HloInstruction* instruction : (*it)->MakeInstructionPostOrder()) {
+      if (!isManualComputationShapeCustomCall(instruction)) {
+        continue;
+      }
+      ManualComputationInfo info =
+          parseManualComputationInfo(instruction, numPartitions, parser);
+      if (!isDegenerateSinglePartitionCustomCall(instruction, info,
+                                                 numPartitions)) {
+        return formatManualComputationError(
+            *hloModule, *instruction, info,
+            selectDiagnosticMesh(info, numPartitions),
+            /*runSdyShardingPropagation=*/false);
+      }
+      toErase.push_back(instruction);
+    }
+  }
+
+  for (HloInstruction* instruction : toErase) {
+    HloComputation* computation = instruction->parent();
+    if (isDirectIdentityCustomCall(instruction)) {
+      HloInstruction* operand = instruction->mutable_operand(0);
+      ABSL_RETURN_IF_ERROR(instruction->SafelyDropAllControlDependencies());
+      ABSL_RETURN_IF_ERROR(instruction->ReplaceAllUsesWith(operand, passName));
+      ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(instruction));
+    } else {
+      instruction->clear_sharding();
+      ABSL_RETURN_IF_ERROR(computation->ReplaceWithNewInstruction(
+          instruction, HloInstruction::CreateTuple(instruction->operands()),
+          /*preserve_sharding=*/false, /*relay_control_dependency=*/true,
+          /*remove_unused_operands=*/false,
+          /*preserve_frontend_attributes=*/false));
+    }
+  }
+  return !toErase.empty();
+}
+
+// Rejects manual computations whose mesh size (or explicit device IDs) does not
+// match the module partition count when running Shardy sharding propagation.
+// Modules with `num_partitions == 1` and neither SPMD partitioning nor Shardy
+// device-local partitioning enabled are skipped so standalone propagation tests
+// that omit `num_partitions` continue to run.
+absl::Status validateManualComputationMeshSizes(
+    const HloModule& hloModule,
+    const absl::flat_hash_set<absl::string_view>& executionThreads,
+    const mlir::sdy::PropagationOptions& propagationOptions) {
+  int64_t numPartitions = hloModule.config().num_partitions();
+  if (numPartitions < 1 ||
+      (numPartitions == 1 && !hloModule.config().use_spmd_partitioning() &&
+       !mlir::sdy::shardyGeneratesDeviceCode(propagationOptions))) {
+    return absl::OkStatus();
+  }
+
+  FrontendMeshParser parser(hloModule);
+  std::vector<HloComputation*> computations =
+      hloModule.MakeComputationPostOrder(executionThreads);
+  for (auto it = computations.rbegin(); it != computations.rend(); ++it) {
+    for (const HloInstruction* instruction :
+         (*it)->MakeInstructionPostOrder()) {
+      if (!isManualComputationShapeCustomCall(instruction)) {
+        continue;
+      }
+      ManualComputationInfo info =
+          parseManualComputationInfo(instruction, numPartitions, parser);
+      if (const ParsedMeshInfo* mismatched =
+              findMismatchedMesh(info, numPartitions)) {
+        return formatManualComputationError(hloModule, *instruction, info,
+                                            mismatched,
+                                            /*runSdyShardingPropagation=*/true);
+      }
+    }
+  }
+  return absl::OkStatus();
+}
+
 absl::StatusOr<bool> eraseInlineableAttrForShardyManualComputations(
-    HloModule* module) {
+    HloModule* module,
+    const absl::flat_hash_set<absl::string_view>& executionThreads) {
   bool changed = false;
-  for (HloComputation* computation : module->computations()) {
+  for (HloComputation* computation : module->computations(executionThreads)) {
     for (HloInstruction* instruction : computation->instructions()) {
       if (instruction->opcode() == HloOpcode::kCall &&
           absl::StrContains(instruction->to_apply()->name(),
-                            sdy::kManualComputationFuncName.str())) {
+                            toStringView(kManualComputationFuncName))) {
         if (std::optional<std::string> inlineable =
                 instruction->get_frontend_attribute(
                     parallel::kInlineableAttr)) {
@@ -552,13 +1346,19 @@ absl::StatusOr<bool> ShardyXLA::RunImpl(
   // If propagation is enabled, we don't need to erase the inlineable attribute
   // for manual computations, since StablehloExportPipeline can handle it.
   if (!runSdyShardingPropagation) {
-    ABSL_ASSIGN_OR_RETURN(
-        bool changed,
-        eraseInlineableAttrForShardyManualComputations(hloModule));
+    ABSL_ASSIGN_OR_RETURN(bool erasedCustomCalls,
+                          validateOrEraseManualComputationCustomCalls(
+                              hloModule, executionThreads, name()));
+    ABSL_ASSIGN_OR_RETURN(bool erasedInlineableAttrs,
+                          eraseInlineableAttrForShardyManualComputations(
+                              hloModule, executionThreads));
     if (!useTupleArgs) {
       // Nothing more to do.
-      return changed;
+      return erasedCustomCalls || erasedInlineableAttrs;
     }
+  } else {
+    ABSL_RETURN_IF_ERROR(validateManualComputationMeshSizes(
+        *hloModule, executionThreads, propagationOptions));
   }
 
   // The auto-spmd flag is present in both the HLO module and the config. Apply
