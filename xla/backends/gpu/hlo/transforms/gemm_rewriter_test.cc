@@ -4035,6 +4035,130 @@ ENTRY main {
 )");
 }
 
+TEST_F(GemmRewriteTest, DoesNotOverwriteMultiUserBitcastedBias) {
+  if (SkipGpuBlasLtTest()) {
+    GTEST_SKIP() << "BlasLt is not supported on this GPU architecture";
+  }
+
+  constexpr absl::string_view kHloText = R"(
+HloModule module
+
+ENTRY main {
+  p0 = f32[32,16]{1,0} parameter(0)
+  p1 = f32[16,64]{0,1} parameter(1)
+  dot = f32[32,64]{1,0} dot(p0, p1),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  r0 = f32[1,32,64]{2,1,0} parameter(2)
+  r1 = f32[1,32,64]{2,1,0} parameter(3)
+  res = f32[1,32,64]{2,1,0} add(r0, r1)
+  res_bc = f32[32,64]{1,0} bitcast(res)
+  out = f32[32,64]{1,0} add(res_bc, dot)
+  out_bc = f32[1,32,64]{2,1,0} bitcast(out)
+  ROOT tup = (f32[1,32,64]{2,1,0}, f32[1,32,64]{2,1,0}) tuple(res, out_bc)
+}
+)";
+  RunAndFilecheckHloRewrite(
+      kHloText,
+      GemmRewriter(se::CudaComputeCapability::Hopper(),
+                   stream_executor::SemanticVersion{12, 4, 0}),
+      R"(
+; CHECK: custom-call(%p0, %p1, %res_bc), custom_call_target="__cublas$lt$matmul"
+; CHECK-NOT: output_to_operand_aliasing
+; CHECK-SAME: "beta":1
+)");
+}
+
+TEST_F(GemmRewriteTest, DoesNotOverwriteParameterBitcastedBias) {
+  if (SkipGpuBlasLtTest()) {
+    GTEST_SKIP() << "BlasLt is not supported on this GPU architecture";
+  }
+
+  constexpr absl::string_view kHloText = R"(
+HloModule module
+
+ENTRY main {
+  p0 = f32[32,16]{1,0} parameter(0)
+  p1 = f32[16,64]{0,1} parameter(1)
+  dot = f32[32,64]{1,0} dot(p0, p1),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  res = f32[1,32,64]{2,1,0} parameter(2)
+  res_bc = f32[32,64]{1,0} bitcast(res)
+  ROOT out = f32[32,64]{1,0} add(res_bc, dot)
+}
+)";
+  RunAndFilecheckHloRewrite(
+      kHloText,
+      GemmRewriter(se::CudaComputeCapability::Hopper(),
+                   stream_executor::SemanticVersion{12, 4, 0}),
+      R"(
+; CHECK: custom-call(%p0, %p1, %res_bc), custom_call_target="__cublas$lt$matmul"
+; CHECK-NOT: output_to_operand_aliasing
+; CHECK-SAME: "beta":1
+)");
+}
+
+TEST_F(GemmRewriteTest, DoesNotOverwriteRootBitcastedBias) {
+  if (SkipGpuBlasLtTest()) {
+    GTEST_SKIP() << "BlasLt is not supported on this GPU architecture";
+  }
+
+  constexpr absl::string_view kHloText = R"(
+HloModule module
+
+ENTRY main {
+  p0 = f32[32,16]{1,0} parameter(0)
+  p1 = f32[16,64]{0,1} parameter(1)
+  dot = f32[32,64]{1,0} dot(p0, p1),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  r0 = f32[1,32,64]{2,1,0} parameter(2)
+  r1 = f32[1,32,64]{2,1,0} parameter(3)
+  ROOT res = f32[1,32,64]{2,1,0} add(r0, r1)
+  res_bc = f32[32,64]{1,0} bitcast(res)
+  out = f32[32,64]{1,0} add(res_bc, dot)
+}
+)";
+  RunAndFilecheckHloRewrite(
+      kHloText,
+      GemmRewriter(se::CudaComputeCapability::Hopper(),
+                   stream_executor::SemanticVersion{12, 4, 0}),
+      R"(
+; CHECK: custom-call(%p0, %p1, %res_bc), custom_call_target="__cublas$lt$matmul"
+; CHECK-NOT: output_to_operand_aliasing
+; CHECK-SAME: "beta":1
+)");
+}
+
+TEST_F(GemmRewriteTest, OverwritesSingleUserNonParameterBitcastedBias) {
+  if (SkipGpuBlasLtTest()) {
+    GTEST_SKIP() << "BlasLt is not supported on this GPU architecture";
+  }
+
+  constexpr absl::string_view kHloText = R"(
+HloModule module
+
+ENTRY main {
+  p0 = f32[32,16]{1,0} parameter(0)
+  p1 = f32[16,64]{0,1} parameter(1)
+  dot = f32[32,64]{1,0} dot(p0, p1),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  r0 = f32[1,32,64]{2,1,0} parameter(2)
+  r1 = f32[1,32,64]{2,1,0} parameter(3)
+  res = f32[1,32,64]{2,1,0} add(r0, r1)
+  res_bc = f32[32,64]{1,0} bitcast(res)
+  ROOT out = f32[32,64]{1,0} add(res_bc, dot)
+}
+)";
+  RunAndFilecheckHloRewrite(
+      kHloText,
+      GemmRewriter(se::CudaComputeCapability::Hopper(),
+                   stream_executor::SemanticVersion{12, 4, 0}),
+      R"(
+; CHECK: custom-call(%p0, %p1, %res_bc), custom_call_target="__cublas$lt$matmul"
+; CHECK-SAME: output_to_operand_aliasing={{.*}}(2, {})
+; CHECK-SAME: "beta":1
+)");
+}
+
 }  // namespace
 }  // namespace gpu
 }  // namespace xla
