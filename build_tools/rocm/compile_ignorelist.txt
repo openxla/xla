@@ -1,0 +1,48 @@
+# Clang -fsanitize-ignorelist for ROCm sanitizer CI (asan and tsan builds).
+#
+# Excludes third-party libraries that are pure computation/parsing/codegen
+# with no cross-thread synchronization of their own, so instrumenting them
+# buys no race coverage but still pays shadow-memory (tsan) or
+# redzone/interception (asan) overhead on every test invocation. XLA's own
+# GPU runtime/orchestration code (streams, PjRt, thunks, collectives) --
+# the actual target of these sanitizers -- is unaffected.
+#
+# Deliberately NOT included, because they implement or are commonly used
+# for actual cross-thread synchronization that this sanitizer CI exists to
+# catch bugs in: abseil-cpp (Mutex/CondVar/etc., used pervasively by XLA's
+# own concurrent code), grpc, c-ares, curl, boringssl (networking/TLS,
+# inherently concurrent), or-tools (CP-SAT uses internal parallel search).
+#
+# No [section] header: these entries apply regardless of which single
+# sanitizer (-fsanitize=thread or -fsanitize=address) is active for a given
+# build, since asan and tsan are never both enabled at once here.
+#
+# Wired in via rules_ml_toolchain's shared
+# //common:compile_ignorelist flag (see rocm_xla.bazelrc) -- that plumbing
+# makes this a real cc_toolchain `compiler_files` input, so it's available
+# under remote execution and not just locally.
+
+# LLVM/MLIR: the HLO-to-device JIT compilation path exercised fresh by
+# every test invocation. Largely single-threaded per compile.
+src:*/llvm-project/*
+
+# Eigen: CPU reference math used for test comparisons.
+src:*/eigen/*
+src:*/eigen_archive/*
+
+# Verified against actual bzlmod repo directory names in this checkout
+# (e.g. "zlib+", "protobuf+"); globs are deliberately loose to tolerate
+# Bazel's repo-name-mangling changing across versions.
+src:*/zlib*/*
+src:*/protobuf*/*
+src:*/re2*/*
+src:*/snappy*/*
+src:*/jsoncpp*/*
+src:*/highway*/*
+src:*/highwayhash*/*
+
+# Not verified against an actual on-disk repo name in this checkout --
+# double check the glob still matches if these ever stop being excluded
+# silently (e.g. after a Bazel/bzlmod naming scheme change).
+src:*/flatbuffers*/*
+src:*/libxml2*/*
