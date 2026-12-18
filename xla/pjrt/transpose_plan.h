@@ -94,12 +94,17 @@ struct Loop {
   int64_t lda = 0;  // Stride in A for this loop.
   int64_t ldb = 0;  // Stride in B for this loop.
 
+  // True for the leading contiguous plane dimension kept unpartitioned across
+  // chunks when `num_chunk_planes > 1`.
+  bool is_plane = false;
+
   // Number of parallel threads to use for this loop.
   int64_t parallelism = -1;
 
-  // Chunk-partitioning alignment granularity for this loop (1 unless aligned
-  // to a cache line, ef57 float pair, or sub-byte byte boundary).
-  int64_t inc = 1;
+  // Minimum step size (in iterations) when partitioning this loop across chunks
+  // (1 unless constrained by cache-line, ef57 pair, sub-byte, or
+  // `chunk_alignment_bytes` boundaries).
+  int64_t chunk_step = 1;
 
   // Is this loop which should remain contiguous to ensure the requested
   // chunk contiguity?
@@ -124,6 +129,8 @@ struct PlanOptions {
   std::optional<int> dest_bits_per_element;
   int num_threads = 1;
   ChunkContiguity chunk_contiguity = ChunkContiguity::kNone;
+  bool chunk_leading_dim_as_planes = false;
+  int64_t chunk_alignment_bytes = 1;
   std::optional<uint8_t> tile_padding;
 };
 
@@ -161,6 +168,9 @@ struct FlattenedPlan {
   std::vector<int64_t> output_chunk_size_bytes;
   int64_t max_input_chunk_size_bytes = 0;
   int64_t max_output_chunk_size_bytes = 0;
+
+  int num_chunk_planes = 1;
+  int64_t chunk_plane_stride_bytes = 0;
 
   // Flattened preorder plan ops per chunk (indexed by chunk_id).
   absl::InlinedVector<std::vector<TransposeOp>, 1> chunk_ops;

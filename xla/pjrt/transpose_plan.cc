@@ -2083,6 +2083,10 @@ struct Planner {
   int bits_per_element = 0;
 
   ChunkContiguity chunk_contiguity = ChunkContiguity::kNone;
+  int num_chunk_planes = 1;
+  int64_t chunk_plane_stride_bytes = 0;
+  int plane_a_dim = -1;
+  int64_t chunk_alignment_bytes = 1;
   std::optional<uint8_t> tile_padding;
 
   // Padded input and output sizes in number of elements, accounting for tiling
@@ -2412,8 +2416,10 @@ static absl::Status CheckLoopGroupInvariants(
 
 std::string Loop::ToString() const {
   return absl::StrFormat(
-      "g%d[unit=%d,inc=%d,lda=%d,ldb=%d,parallelism=%d,contiguity=%d]",
-      group_id, unit_size, inc, lda, ldb, parallelism, contiguity);
+      "g%d[unit=%d,chunk_step=%d,is_plane=%d,lda=%d,ldb=%d,parallelism=%d,"
+      "contiguity=%d]",
+      group_id, unit_size, chunk_step, is_plane, lda, ldb, parallelism,
+      contiguity);
 }
 
 // Builds the naive (pre-`OptimizePlan`) `Plan` tree for a single chunk from its
@@ -2850,6 +2856,20 @@ Plan Planner::BuildChunkPlan(int chunk_id) const {
   }
 
   std::vector<Loop> loops = loop_order;
+  if (num_chunk_planes > 1) {
+    const bool out_planes = chunk_contiguity == ChunkContiguity::kOutput;
+    const int64_t local_stride = out_planes ? output_chunk_size_bytes[chunk_id]
+                                            : input_chunk_size_bytes[chunk_id];
+    for (Loop& l : loops) {
+      if (l.is_plane) {
+        if (out_planes) {
+          l.ldb = local_stride;
+        } else {
+          l.lda = local_stride;
+        }
+      }
+    }
+  }
   DCHECK_OK(CheckLoopGroupInvariants(loops, bounds));
 
   const int input_elements_per_byte =
@@ -2893,6 +2913,8 @@ FlattenedPlan Planner::ToFlattenedPlan() {
   out.output_chunk_size_bytes = std::move(output_chunk_size_bytes);
   out.max_input_chunk_size_bytes = max_input_chunk_size_bytes;
   out.max_output_chunk_size_bytes = max_output_chunk_size_bytes;
+  out.num_chunk_planes = num_chunk_planes;
+  out.chunk_plane_stride_bytes = chunk_plane_stride_bytes;
   out.chunk_ops = std::move(chunk_ops);
   out.scratch_size = scratch_size;
   return out;
@@ -2917,8 +2939,47 @@ absl::StatusOr<FlattenedPlan> BuildTransposePlan(const PlanOptions& o) {
     return InvalidArgument("num_threads argument must be >= 1, got: %d",
                            o.num_threads);
   }
-
+  constexpr int64_t kMaxChunkAlignmentBytes = 32 * 1024;
+  if (o.chunk_alignment_bytes < 1 ||
+      o.chunk_alignment_bytes > kMaxChunkAlignmentBytes) {
+    return InvalidArgument("chunk_alignment_bytes out of range, got: %d",
+                           o.chunk_alignment_bytes);
+  }
+  if (o.chunk_alignment_bytes > 1 &&
+      o.chunk_contiguity == ChunkContiguity::kNone) {
+    return InvalidArgument(
+        "chunk_alignment_bytes > 1 requires chunk_contiguity != kNone");
+  }
+  if (o.chunk_alignment_bytes > 1 &&
+      o.chunk_contiguity == ChunkContiguity::kInput &&
+      o.input_striding.has_value()) {
+    return InvalidArgument(
+        "chunk_alignment_bytes > 1 with kInput cannot be combined with "
+        "input_striding");
+  }
   int ndim = o.dims.size();
+  if (o.chunk_leading_dim_as_planes) {
+    if (ndim == 0) {
+      return InvalidArgument(
+          "chunk_leading_dim_as_planes requires at least one dimension");
+    }
+    if (o.chunk_contiguity == ChunkContiguity::kNone) {
+      return InvalidArgument(
+          "chunk_leading_dim_as_planes requires chunk_contiguity != kNone");
+    }
+    if (o.chunk_contiguity == ChunkContiguity::kInput &&
+        o.input_striding.has_value()) {
+      return InvalidArgument(
+          "chunk_leading_dim_as_planes with kInput cannot be combined with "
+          "input_striding");
+    }
+    if (o.src_bits_per_element.has_value() ||
+        o.dest_bits_per_element.has_value()) {
+      return InvalidArgument(
+          "chunk_leading_dim_as_planes cannot be combined with sub-byte "
+          "packing or unpacking");
+    }
+  }
 
   Planner plan;
   plan.num_chunks_requested = o.num_threads;
@@ -3014,6 +3075,27 @@ absl::StatusOr<FlattenedPlan> BuildTransposePlan(const PlanOptions& o) {
       axis.dim = inv_dim_order[axis.dim];
     }
   }
+  if (o.chunk_leading_dim_as_planes) {
+    const int a_dim = output_contiguity ? static_cast<int>(plan.permutation[0])
+                                        : static_cast<int>(inv_dim_order[0]);
+    const int b_dim =
+        output_contiguity
+            ? 0
+            : static_cast<int>(InversePermutation(plan.permutation)[a_dim]);
+    auto is_tiled_at = [](absl::Span<const TiledAxis> axes, int d) {
+      return absl::c_any_of(axes, [d](const TiledAxis& a) {
+        return a.dim == d && a.is_inner && a.extent > 1;
+      });
+    };
+    if (is_tiled_at(plan.a_axes, a_dim) || is_tiled_at(plan.b_axes, b_dim)) {
+      return InvalidArgument("Chunk plane dimension cannot be tiled");
+    }
+    if (plan.a_dims[a_dim] > std::numeric_limits<int>::max()) {
+      return InvalidArgument("Chunk plane count overflows int");
+    }
+    plan.plane_a_dim = a_dim;
+    plan.num_chunk_planes = static_cast<int>(plan.a_dims[a_dim]);
+  }
 
   plan.a_is_tiled = HasNonTrivialTiling(plan.a_axes);
   plan.b_is_tiled = HasNonTrivialTiling(plan.b_axes);
@@ -3036,6 +3118,7 @@ absl::StatusOr<FlattenedPlan> BuildTransposePlan(const PlanOptions& o) {
   }
   plan.transformation = transformation;
   plan.chunk_contiguity = o.chunk_contiguity;
+  plan.chunk_alignment_bytes = o.chunk_alignment_bytes;
   plan.tile_padding = o.tile_padding;
 
   auto validate_subbyte = [&](const char* op_name, const char* bits_name,
@@ -3142,6 +3225,12 @@ absl::StatusOr<FlattenedPlan> BuildTransposePlan(const PlanOptions& o) {
           "dest_bits_per_element", o.dest_bits_per_element));
       break;
   }
+  if (o.chunk_leading_dim_as_planes && plan.num_chunk_planes > 0) {
+    const int64_t plane_elems =
+        (output_contiguity ? plan.OutputNumElems() : plan.InputNumElems()) /
+        plan.num_chunk_planes;
+    plan.chunk_plane_stride_bytes = plane_elems * plan.elem_size_in_bytes;
+  }
 
   ABSL_RETURN_IF_ERROR(plan.Initialize());
   return plan.ToFlattenedPlan();
@@ -3182,14 +3271,14 @@ void PartitionLoops(int num_chunks, absl::Span<const Loop> loop_order,
 
       DCHECK(CanParallelizeLoop(base_loop, loop_order, group_bounds));
       const int64_t iterations = extents[i];
-      const int64_t blocks = CeilOfRatio(iterations, base_loop.inc);
+      const int64_t blocks = CeilOfRatio(iterations, base_loop.chunk_step);
       const int64_t blocks_per_task =
           CeilOfRatio<int64_t>(blocks, base_loop.parallelism);
 
-      const int64_t start =
-          std::min(iterations, task_id * blocks_per_task * base_loop.inc);
-      const int64_t end =
-          std::min(iterations, (task_id + 1) * blocks_per_task * base_loop.inc);
+      const int64_t start = std::min(
+          iterations, task_id * blocks_per_task * base_loop.chunk_step);
+      const int64_t end = std::min(
+          iterations, (task_id + 1) * blocks_per_task * base_loop.chunk_step);
       const int64_t count = end - start;
       const int g = base_loop.group_id;
       DCHECK_EQ(chunk_bounds[chunk_id][g], group_bounds[g]);
@@ -3286,8 +3375,13 @@ absl::Status Planner::Initialize() {
   }
   for (int i = 0; i < ndim; ++i) {
     const int b_dim = inverse_permutation[i];
+    const size_t before = loop_order.size();
     emit_dim_loops(a_dims[i], axes_by_dim[a_is_tiled ? i : b_dim],
                    untiled_strides[a_is_tiled ? b_dim : i]);
+    if (num_chunk_planes > 1 && i == plane_a_dim) {
+      DCHECK_EQ(loop_order.size(), before + 1);
+      loop_order.back().is_plane = true;
+    }
   }
   for (int s = static_cast<int>(synth_axes.size()) - 1; s >= 0; --s) {
     emit_dim_loops(/*valid=*/1, synth_axes[s], /*untiled_stride=*/0);
@@ -3412,9 +3506,9 @@ absl::Status Planner::Initialize() {
     num_chunks_requested = 1;
   }
 
-  // Set chunk-partitioning alignment (`Loop::inc`) on the stride-1 axes: keep
-  // sub-byte chunks byte-aligned, ef57 chunks float-pair-aligned, and 2D
-  // transpose chunks aligned to 64-byte cache lines
+  // Set chunk-partitioning granularity (`Loop::chunk_step`) on the stride-1
+  // axes: keep sub-byte chunks byte-aligned, ef57 chunks float-pair-aligned,
+  // and 2D transpose chunks aligned to 64-byte cache lines
   // (`kMaxOuterBlockSizeBytes`). Kernel selection itself is deferred to
   // `OptimizePlan` below.
   const int input_elements_per_byte =
@@ -3439,19 +3533,37 @@ absl::Status Planner::Initialize() {
   const int input_align = element_alignment(/*for_output=*/false);
   const int output_align = element_alignment(/*for_output=*/true);
   if (loop_a_idx >= 0 && loop_a_idx == loop_b_idx) {
-    loop_order[loop_a_idx].inc = std::max(input_align, output_align);
+    loop_order[loop_a_idx].chunk_step = std::max(input_align, output_align);
   } else {
     const int64_t cacheline_elems =
         std::max<int64_t>(1, kMaxOuterBlockSizeBytes / elem_size_in_bytes);
     auto align_axis = [&](Loop& l, int64_t align) {
       const int64_t trip = MaxValidTripCount(l, loop_order, group_bounds);
-      l.inc = RoundUpTo<int64_t>(std::min(trip, cacheline_elems), align);
+      l.chunk_step = RoundUpTo<int64_t>(std::min(trip, cacheline_elems), align);
     };
     if (loop_b_idx >= 0) {
       align_axis(loop_order[loop_b_idx], output_align);
     }
     if (loop_a_idx >= 0) {
       align_axis(loop_order[loop_a_idx], input_align);
+    }
+  }
+  if (chunk_alignment_bytes > 1) {
+    const bool out_contig = chunk_contiguity == ChunkContiguity::kOutput;
+    const int64_t align_units =
+        chunk_alignment_bytes *
+        (out_contig ? output_elements_per_byte : input_elements_per_byte);
+    for (Loop& l : loop_order) {
+      const int64_t stride = out_contig ? l.ldb : l.lda;
+      if (!l.is_plane && stride > 0) {
+        // Every interior chunk boundary sits at `k * l.chunk_step`, advancing
+        // the contiguous buffer by `k * l.chunk_step * stride` units; make
+        // `l.chunk_step` a multiple of `align_units / gcd(stride, align_units)`
+        // so that product is always divisible by `align_units`.
+        const int64_t step_align = align_units / std::gcd(stride, align_units);
+        l.chunk_step = std::min(LoopExtent(l, loop_order, group_bounds),
+                                std::lcm(l.chunk_step, step_align));
+      }
     }
   }
 
@@ -3863,19 +3975,19 @@ int Planner::ChooseParallelizationStrategy() {
                : MaxValidTripCount(loop, loop_order, group_bounds);
   };
   auto loop_iterations = [&](const Loop& loop) {
-    return CeilOfRatio<int64_t>(loop_size(loop), loop.inc);
+    return CeilOfRatio<int64_t>(loop_size(loop), loop.chunk_step);
   };
 
   // Estimate the number of bytes each iteration of each loop processes.
   absl::InlinedVector<int64_t, 4> work_in_bytes(loop_order.size());
   int64_t acc = elem_size_in_bytes;
   for (const Loop& l : loop_order) {
-    acc *= l.inc;
+    acc *= l.chunk_step;
   }
   auto work_it = work_in_bytes.rbegin();
   for (auto it = loop_order.rbegin(); it != loop_order.rend(); ++it) {
     *work_it++ = acc;
-    acc = (acc / it->inc) * loop_size(*it);
+    acc = (acc / it->chunk_step) * loop_size(*it);
   }
   VLOG(7) << "Per-loop iteration work in bytes: "
           << absl::StrJoin(work_in_bytes, ",");
@@ -3894,6 +4006,10 @@ int Planner::ChooseParallelizationStrategy() {
     // Contiguous loops must not be parallelized to maintain chunk contiguity.
     // In partial groups, skip loops that cannot be split without creating
     // pure-padding or mid-tile chunks.
+    if (loop.is_plane) {
+      loop.parallelism = 1;
+      continue;
+    }
     if (loop.contiguity > 1 ||
         !CanParallelizeLoop(loop, loop_order, group_bounds)) {
       loop.parallelism = 1;
@@ -3990,9 +4106,17 @@ void Planner::ComputeChunkSizes() {
       max_offset += std::max<int64_t>(0, last_off);
     };
 
+    // Exclude the plane loop on the contiguous side so chunk sizes reflect a
+    // single plane's contiguous slice rather than spanning the global stride
+    // across all planes.
     for (const Loop& loop : loop_order) {
-      accumulate_byte_range(loop, loop.lda, a_is_tiled, input_min, input_max);
-      accumulate_byte_range(loop, loop.ldb, b_is_tiled, output_min, output_max);
+      if (!(loop.is_plane && chunk_contiguity == ChunkContiguity::kInput)) {
+        accumulate_byte_range(loop, loop.lda, a_is_tiled, input_min, input_max);
+      }
+      if (!(loop.is_plane && chunk_contiguity == ChunkContiguity::kOutput)) {
+        accumulate_byte_range(loop, loop.ldb, b_is_tiled, output_min,
+                              output_max);
+      }
     }
 
     input_chunk_offset_bytes[chunk_id] =
@@ -4109,7 +4233,8 @@ std::string Planner::ToString(
 void Planner::IdentifyContiguousLoops() {
   if (chunk_contiguity != ChunkContiguity::kNone) {
     int64_t target_chunk_bytes = CeilOfRatio<int64_t>(
-        num_elems * elem_size_in_bytes, num_chunks_requested);
+        (num_elems / num_chunk_planes) * elem_size_in_bytes,
+        num_chunks_requested);
 
     // Sort loops by stride in the contiguous buffer (ascending).
     auto contiguous_stride = [&](const Loop& l) {
@@ -4183,6 +4308,7 @@ void CoalesceLoops(std::vector<Loop>& loops, std::vector<GroupBounds>& bounds) {
                              !bounds[outer.group_id].is_partial() &&
                              !bounds[inner.group_id].is_partial();
     if (independent && outer.unit_size == 1 && inner.unit_size == 1 &&
+        (outer.is_plane == inner.is_plane) &&
         outer.lda == inner.lda * bounds[inner.group_id].alloc &&
         outer.ldb == inner.ldb * bounds[inner.group_id].alloc) {
       const int64_t merged_ext =
@@ -4262,7 +4388,7 @@ bool CacheBlockLoops(std::vector<Loop>& loops,
     outer.unit_size *= factor;
     outer.lda *= factor;
     outer.ldb *= factor;
-    outer.inc = 1;
+    outer.chunk_step = 1;
     dst.push_back(outer);
     dst.push_back(orig);
   };
