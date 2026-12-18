@@ -446,8 +446,8 @@ absl::StatusOr<std::optional<DynamicSliceDescriptor>> AnalyzeDynamicSlice(
   // sliced at full extent always have offset 0 and are fine.
   for (int32_t i = 0; i < static_cast<int32_t>(strides->size()); ++i) {
     if ((*strides)[i] < 0 && !IsZeroOffset(instr, i)) {
-      VLOG(5) << "Non-byte-aligned dimension " << i << " in slice: "
-              << instr->name();
+      VLOG(5) << "Non-byte-aligned dimension " << i
+              << " in slice: " << instr->name();
       return std::nullopt;
     }
   }
