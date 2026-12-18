@@ -63,10 +63,17 @@ class ConcatenateFusionKernelEmitter final
   // For concatenate, this is the largest shape.
   static const Shape& GetIndexingShape(const HloFusionSpec& fusion_spec);
 
-  // Get the maximum valid unroll factor for the given fusion spec and maximum
-  // unroll factor.
-  // For concatenate, this is the greatest common divisor of the concatenate
-  // dimension of all operands.
+  // Returns the maximum valid unroll factor (at most `max_unroll_factor`) for
+  // the given fusion spec.
+  //
+  // Starts from the GCD of `max_unroll_factor` and each operand's size along
+  // the concatenate dimension. When that is smaller than `max_unroll_factor`
+  // and the concatenate output and indexing shape share the same minor-to-major
+  // layout prefix up to the concatenate dimension, also factors in dimensions
+  // more minor than the concatenate dimension from minor-most outward (stopping
+  // at the first minor dimension that does not divide the remaining budget so
+  // new unrolling stays aligned to minor boundaries), returning the larger of
+  // the two factors.
   static int GetValidUnrollFactor(const HloFusionSpec& fusion_spec,
                                   int max_unroll_factor);
 

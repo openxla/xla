@@ -67,6 +67,7 @@ xla_cc_test(
         "//xla:debug_options_flags",
         "//xla:xla_proto_cc",
         "//xla/backends/gpu/hlo/analysis:hlo_fusion_analysis",
+        "//xla/codegen/emitters:concatenate_kernel_emitter",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "//xla/stream_executor:device_description",
