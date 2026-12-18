@@ -56,7 +56,6 @@ bool IsOneDnnSupportedDType(PrimitiveType dtype,
       return cpu_features->has_avx512fp16();
     case F8E5M2:
     case F8E4M3FN:
-    case F8E4M3:
       if (cpu_features->has_amx_fp8()) {
         return true;
       }
