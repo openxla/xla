@@ -26,7 +26,6 @@ limitations under the License.
 #include <variant>
 #include <vector>
 
-#include "absl/algorithm/container.h"
 #include "absl/base/casts.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/inlined_vector.h"
@@ -42,14 +41,12 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
 #include "absl/types/span.h"
-#include "tsl/profiler/lib/scoped_annotation.h"
 #include "xla/backends/gpu/collectives/gpu_clique_key.h"
 #include "xla/backends/gpu/collectives/gpu_collectives.h"
 #include "xla/backends/gpu/collectives/gpu_communicator.h"
 #include "xla/backends/gpu/collectives/gxl_communicator.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/ici_bandwidth.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_ops_utils.h"
-#include "xla/backends/gpu/runtime/annotation.h"
 #include "xla/backends/gpu/runtime/collective_clique_requests.h"
 #include "xla/backends/gpu/runtime/collective_cliques.h"
 #include "xla/backends/gpu/runtime/collective_memory.h"
@@ -57,7 +54,6 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/collective_thunk.h"
 #include "xla/backends/gpu/runtime/collective_thunk.pb.h"
 #include "xla/backends/gpu/runtime/command_state.h"
-#include "xla/backends/gpu/runtime/multi_gpu_barrier.h"
 #include "xla/backends/gpu/runtime/ragged_all_to_all.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
@@ -70,7 +66,6 @@ limitations under the License.
 #include "xla/primitive_util.h"
 #include "xla/service/buffer_allocation.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/rendezvous.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
@@ -82,11 +77,8 @@ limitations under the License.
 #include "xla/stream_executor/gpu/ragged_all_to_all_device_kernel.h"
 #include "xla/stream_executor/gpu/ragged_all_to_all_kernel.h"
 #include "xla/stream_executor/memory_allocation.h"
-#include "xla/stream_executor/memory_allocator.h"
-#include "xla/stream_executor/memory_space.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/stream.h"
-#include "xla/stream_executor/trace_command_buffer_factory.h"
 #include "xla/util.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
@@ -157,31 +149,6 @@ struct RaggedAllToAllCommandState : CommandState {
   absl::flat_hash_map<const se::CommandBuffer::Command*, RecordedNodes>
       recorded_nodes;
 };
-
-int64_t BarrierSignalBufferBytes() {
-  return se::gpu::MultiGpuBarrierKernel::kMaxPeers * sizeof(uint32_t);
-}
-
-absl::Status ZeroBarrierSignalBuffers(
-    se::Stream& stream, se::DeviceAddressBase barrier_signal_buffer,
-    se::DeviceAddressBase barrier_signal_value) {
-  ABSL_RETURN_IF_ERROR(
-      stream.MemZero(&barrier_signal_buffer, barrier_signal_buffer.size()));
-  ABSL_RETURN_IF_ERROR(
-      stream.MemZero(&barrier_signal_value, barrier_signal_value.size()));
-  return stream.BlockHostUntilDone();
-}
-
-absl::StatusOr<std::shared_ptr<std::vector<RaggedAllToAllRendezvousValue>>>
-RendezvousRaggedAllToAllBuffers(
-    int device_ordinal, RankId rank, const GpuCliqueKey& clique_key,
-    absl::Span<DeviceBufferPair const> device_buffers,
-    const se::DeviceAddressBase& barrier_signal_buffer) {
-  const se::DeviceAddressBase& output_buffer =
-      device_buffers[1].destination_buffer;
-  return RendezvousResources(device_ordinal, rank, clique_key, output_buffer,
-                             barrier_signal_buffer);
-}
 
 RaggedAllToAllConfig GetRaggedAllToAllConfig(
     const HloRaggedAllToAllInstruction* instr) {
@@ -307,21 +274,6 @@ absl::Status RunAllToAllOnIndexBuffer(
   });
   ABSL_RETURN_IF_ERROR(future.Await());
   return stream.BlockHostUntilDone();
-}
-
-// Helper to launch the MultiGpuBarrierKernel.
-absl::Status LaunchMultiGpuBarrier(
-    se::Stream* stream, RankId rank, int64_t num_ranks,
-    const std::vector<RaggedAllToAllRendezvousValue>& participants,
-    se::DeviceAddressBase local_barrier_signal_value) {
-  std::vector<se::DeviceAddressBase> barrier_peer_addresses;
-  barrier_peer_addresses.reserve(participants.size());
-  for (const auto& participant : participants) {
-    barrier_peer_addresses.push_back(participant.barrier_signal_buffer);
-  }
-  return xla::gpu::LaunchMultiGpuBarrier(stream, num_ranks, rank,
-                                         std::move(barrier_peer_addresses),
-                                         local_barrier_signal_value);
 }
 
 absl::Status CheckRaggedAllToAllBounds(
@@ -874,11 +826,7 @@ absl::Status RaggedAllToAllThunk::Initialize(const InitializeParams& params) {
                     ? absl::StrCat(state->lsa_size.value())
                     : "null");
 
-        ABSL_ASSIGN_OR_RETURN(
-            bool peer_access_enabled,
-            params.collective_cliques->peer_access_enabled(state->clique_key));
-        state->kernel_strategy = SelectKernelStrategy(
-            *state, params.local_device_count, peer_access_enabled);
+        state->kernel_strategy = SelectKernelStrategy(*state);
 
         if (state->kernel_strategy ==
             RaggedAllToAllKernelStrategy::kSymmetricMemory) {
@@ -887,65 +835,10 @@ absl::Status RaggedAllToAllThunk::Initialize(const InitializeParams& params) {
               LoadRaggedAllToAllWithSymmetricMemoryKernel(
                   executor, config_.config.operand_element_type[0],
                   config_.num_row_elements));
-        } else if (state->kernel_strategy ==
-                   RaggedAllToAllKernelStrategy::kPeerAccess) {
-          using MultiGpuBarrierKernel = se::gpu::MultiGpuBarrierKernel;
-
-          ABSL_ASSIGN_OR_RETURN(
-              std::unique_ptr<se::MemoryAllocator> collective_allocator,
-              executor->CreateMemoryAllocator(se::MemorySpace::kCollective));
-
-          // We allocate kMaxPeers to be safe and avoid bounds issues,
-          // aligning with the fixed-size kernel logic.
-          ABSL_ASSIGN_OR_RETURN(
-              state->barrier_signal_buffer,
-              collective_allocator->Allocate(BarrierSignalBufferBytes()));
-
-          // This value acts as the local step counter.
-          ABSL_ASSIGN_OR_RETURN(
-              state->barrier_signal_value,
-              collective_allocator->Allocate(sizeof(uint32_t)));
-
-          ABSL_ASSIGN_OR_RETURN(
-              state->output_buffer_ptr_storage,
-              collective_allocator->Allocate(MultiGpuBarrierKernel::kMaxPeers *
-                                             sizeof(void*)));
-
-          ABSL_RETURN_IF_ERROR(ZeroBarrierSignalBuffers(
-              *params.stream, state->barrier_signal_buffer->address(),
-              state->barrier_signal_value->address()));
-
-          ABSL_ASSIGN_OR_RETURN(
-              std::vector<DeviceBufferPair> device_buffers,
-              ConvertToDeviceBuffers(params.buffer_allocations, buffers(),
-                                     config_.config.operand_element_type));
         }
 
         return absl::OkStatus();
       }));
-  RaggedAllToAllStreamState* state =
-      per_device_states_.Find(executor->device_ordinal());
-
-  // If the symmetric memory handlers are not initialized, initialize it.
-  // This can happen in two scenarios:
-  //   1. This is the first time the thunk is initialized.
-  //   2. Original NCCL communicator was destroyed and symmetric memory handler
-  //      was released. NCCL communicator can be destroyed in comm splitting
-  //      process, but generally it should not change between executions, so
-  //      it's safe to cache the symmetric handler.
-  if (state->kernel_strategy == RaggedAllToAllKernelStrategy::kPeerAccess) {
-    // Rendezvous - Exchange output pointers and barrier signal buffers.
-    ABSL_ASSIGN_OR_RETURN(
-        std::vector<DeviceBufferPair> device_buffers,
-        ConvertToDeviceBuffers(params.buffer_allocations, buffers(),
-                               config_.config.operand_element_type));
-
-    ABSL_ASSIGN_OR_RETURN(
-        state->participants,
-        RendezvousRaggedAllToAllBuffers(
-            state->device_ordinal, state->rank, state->clique_key,
-            device_buffers, state->barrier_signal_buffer->address()));
-  }
   return absl::OkStatus();
 }
 
@@ -959,22 +852,21 @@ absl::StatusOr<const se::CommandBuffer::Command*> RaggedAllToAllThunk::Record(
         "RaggedAllToAllThunk requires collective parameters and cliques");
   }
 
-  ABSL_ASSIGN_OR_RETURN(GpuCliqueKey clique_key,
-                        GetCollectiveGpuCliqueKey(
-                            *execute_params.collective_params, config_.config));
-
   int device_ordinal = executor->device_ordinal();
-  const std::optional<RankId> rank_opt =
-      clique_key.rank(execute_params.collective_params->global_device_id);
-  TF_RET_CHECK(rank_opt.has_value())
-      << "RaggedAllToAllThunk::Record: Current device is not part of the "
-         "clique";
-  RankId rank = rank_opt.value();
 
   if (config_.enable_gxl) {
     ABSL_ASSIGN_OR_RETURN(
+        GpuCliqueKey clique_key,
+        GetCollectiveGpuCliqueKey(*execute_params.collective_params,
+                                  config_.config));
+    const std::optional<RankId> rank =
+        clique_key.rank(execute_params.collective_params->global_device_id);
+    TF_RET_CHECK(rank.has_value())
+        << "RaggedAllToAllThunk::Record: Current device is not part of the "
+           "clique";
+    ABSL_ASSIGN_OR_RETURN(
         Communicator * comm,
-        execute_params.collective_cliques->GetComm(clique_key, rank));
+        execute_params.collective_cliques->GetComm(clique_key, *rank));
     if (absl::down_cast<GpuCommunicator*>(comm)->gxl_communicator() !=
         nullptr) {
       // Traces RunCollective, which dispatches to the GXL communicator.
@@ -992,72 +884,14 @@ absl::StatusOr<const se::CommandBuffer::Command*> RaggedAllToAllThunk::Record(
   TF_RET_CHECK(state != nullptr)
       << "RaggedAllToAllThunk::Record: Initialize must be called first";
 
-  if (state->kernel_strategy ==
-      RaggedAllToAllKernelStrategy::kSymmetricMemory) {
-    return RecordRaggedAllToAllWithSymmetricMemory(
-        *this, execute_params, record_params, record_action, command_buffer,
-        state, device_buffers);
-  }
-
   TF_RET_CHECK(state->kernel_strategy ==
-               RaggedAllToAllKernelStrategy::kPeerAccess)
-      << "RaggedAllToAllThunk::Record: requires the symmetric-memory or "
-         "peer-access kernel strategy";
+               RaggedAllToAllKernelStrategy::kSymmetricMemory)
+      << "RaggedAllToAllThunk::Record: requires the symmetric-memory kernel "
+         "strategy";
 
-  ABSL_ASSIGN_OR_RETURN(
-      std::unique_ptr<se::CommandBuffer> nested_cmd,
-      se::TraceCommandBufferFactory::Create(
-          executor, execute_params.command_buffer_trace_stream,
-          [&](se::Stream* stream) -> absl::Status {
-            std::optional<tsl::profiler::ScopedAnnotation> annotation =
-                std::holds_alternative<RecordUpdate>(record_action)
-                    ? GetInstructionAnnotation(profile_annotation())
-                    : std::nullopt;
-            // Re-exchange the output buffer pointers, since a RecordUpdate
-            // may bring buffer addresses that differ from those exchanged in
-            // Initialize. The barrier buffers are reused from Initialize.
-            ABSL_ASSIGN_OR_RETURN(
-                std::shared_ptr<std::vector<RaggedAllToAllRendezvousValue>>
-                    participants,
-                RendezvousRaggedAllToAllBuffers(
-                    device_ordinal, rank, clique_key, device_buffers,
-                    state->barrier_signal_buffer->address()));
-            return RunOneShotRaggedAllToAll(
-                clique_key, *stream, rank,
-                state->barrier_signal_buffer->address(),
-                state->barrier_signal_value->address(),
-                config_.num_total_updates, config_.num_input_rows,
-                config_.num_row_elements, device_buffers, *participants);
-          }));
-
-  if (priority() != se::StreamPriority::Default) {
-    ABSL_RETURN_IF_ERROR(nested_cmd->SetPriority(priority()));
-  }
-
-  if (auto* create = std::get_if<RecordCreate>(&record_action)) {
-    return command_buffer->CreateChildCommand(*nested_cmd,
-                                              create->dependencies);
-  }
-  if (auto* update = std::get_if<RecordUpdate>(&record_action)) {
-    ABSL_RETURN_IF_ERROR(
-        command_buffer->UpdateChildCommand(update->command, *nested_cmd));
-    return update->command;
-  }
-  return Internal("Invalid record action");
-}
-
-bool RaggedAllToAllThunk::IsOneShotKernelSupported() const {
-  if (config_.config.replica_groups.empty() ||
-      config_.config.operand_element_type.empty()) {
-    return false;
-  }
-
-  // In a collective, the number of ranks/outputs matches the size of the
-  // replica group.
-  int64_t num_outputs = config_.config.replica_groups[0].replica_ids_size();
-  PrimitiveType element_type = config_.config.operand_element_type[0];
-
-  return IsRaggedAllToAllKernelSupported(num_outputs, element_type);
+  return RecordRaggedAllToAllWithSymmetricMemory(
+      *this, execute_params, record_params, record_action, command_buffer,
+      state, device_buffers);
 }
 
 bool RaggedAllToAllThunk::IsSymmetricMemoryKernelSupported() const {
@@ -1186,8 +1020,7 @@ absl::StatusOr<bool> RaggedAllToAllThunk::SupportsLaunchCompletion(
     }
   }
   return state->kernel_strategy ==
-             RaggedAllToAllKernelStrategy::kSymmetricMemory ||
-         state->kernel_strategy == RaggedAllToAllKernelStrategy::kPeerAccess;
+         RaggedAllToAllKernelStrategy::kSymmetricMemory;
 }
 
 absl::Status RaggedAllToAllThunk::RunCollective(const ExecuteParams& params,
@@ -1305,22 +1138,6 @@ absl::Status RaggedAllToAllThunk::RunCollective(const ExecuteParams& params,
           config_.num_input_rows, config_.num_row_elements, device_buffers,
           launch_event);
     }
-    case RaggedAllToAllKernelStrategy::kPeerAccess: {
-      TF_RET_CHECK(state->participants != nullptr)
-          << "RaggedAllToAllThunk::RunCollective: participants were not "
-             "exchanged during Initialize";
-      ABSL_ASSIGN_OR_RETURN(se::Event * launch_event,
-                            params.TakeLaunchEvent(this, &stream));
-      return RunOneShotRaggedAllToAll(
-          clique_key, stream, state->rank,
-          state->barrier_signal_buffer
-              ->address(),  // Buff peers write signals to
-          state->barrier_signal_value
-              ->address(),  // Local monotonic step counter
-          config_.num_total_updates, config_.num_input_rows,
-          config_.num_row_elements, device_buffers, *state->participants,
-          launch_event);
-    }
     case RaggedAllToAllKernelStrategy::kNone:
       break;
   }
@@ -1368,40 +1185,6 @@ absl::Status RaggedAllToAllThunk::RunCollective(const ExecuteParams& params,
       output_sym_mem, output_base_offset, state->rank.value());
 }
 
-// Executes the rendezvous to exchange buffer addresses and barrier signal
-// buffers.
-absl::StatusOr<std::shared_ptr<std::vector<RaggedAllToAllRendezvousValue>>>
-RendezvousResources(int device_ordinal, RankId rank,
-                    const GpuCliqueKey& clique_key,
-                    const se::DeviceAddressBase& output_buffer,
-                    const se::DeviceAddressBase& barrier_signal_buffer) {
-  int64_t num_ranks = clique_key.num_local_participants();
-
-  RaggedAllToAllRendezvousValue rendezvous_value;
-  rendezvous_value.rank = rank;
-  rendezvous_value.output_buffer = output_buffer;
-  rendezvous_value.barrier_signal_buffer = barrier_signal_buffer;
-
-  auto rendezvous_fn =
-      [](absl::Span<const RaggedAllToAllRendezvousValue* const> values) {
-        std::vector<RaggedAllToAllRendezvousValue> values_copy;
-        for (const auto& value : values) {
-          values_copy.push_back(*value);
-        }
-        // Sort to make sure that values are in the same order as the devices
-        // are ordered in the communicator.
-        absl::c_sort(values_copy);
-        return values_copy;
-      };
-
-  auto rendezvous_name = absl::StrFormat(
-      "[%d] [rank=%v] One-shot ragged-all-to-all rendezvous, clique: %v",
-      device_ordinal, rank, clique_key);
-
-  return Rendezvous<std::vector<RaggedAllToAllRendezvousValue>>(
-      rendezvous_name, clique_key, rendezvous_value, num_ranks, rendezvous_fn);
-}
-
 absl::Status RaggedAllToAllThunk::PrepareCollective(
     const PrepareParams& params, const GpuCliqueKey& clique_key) {
   if ((config_.use_multi_gpu_barrier_with_nccl_in_one_shot_kernel &&
@@ -1438,11 +1221,9 @@ struct CharFormatter {
   }
 };
 
-// Executes the RaggedAllToAll collective using a "One-Shot" kernel with
-// explicit device-side synchronization.
+// Executes the RaggedAllToAll collective using a "One-Shot" kernel on NCCL
+// symmetric memory with explicit device-side synchronization.
 // The execution flow is:
-// Prerequisite: Rendezvous - Exchange output buffers and barrier signal
-// buffers with peers.
 // 1. Pre-Kernel Barrier: Wait until all peers are ready to receive data.
 // 2. Execution: Run the RaggedAllToAll kernel (direct P2P writes).
 // 3. Post-Kernel Barrier: Wait until all peers have finished writing.
@@ -1477,11 +1258,10 @@ absl::Status RunOneShotRaggedAllToAllWithNccl(
   // Global synchronization before P2P writes.
   // Ensures that all peers have reached this point and their output buffers
   // are ready to receive data. This prevents the kernel from attempting to
-  // write to a peer's memory before that peer has completed the rendezvous
-  // setup.
+  // write to a peer's memory before that peer has set up its output buffer.
   ABSL_RETURN_IF_ERROR(comm->LaunchMultiGpuBarrier(GpuCollectives::On(stream)));
 
-  // 2. Execution of RunRaggedAllToAllKernel
+  // 2. Execution of the symmetric-memory kernel
   const int64_t num_updates_per_replica = num_total_updates / num_ranks;
 
   if (VLOG_IS_ON(5)) {
@@ -1530,78 +1310,10 @@ absl::Status RunOneShotRaggedAllToAllWithNccl(
   return absl::OkStatus();
 }
 
-// Executes the RaggedAllToAll collective using a "One-Shot" kernel with
-// explicit device-side synchronization.
-// The execution flow is:
-// Prerequisite: Rendezvous - Exchange output buffers and barrier signal
-// buffers with peers.
-// 1. Pre-Kernel Barrier: Wait until all peers are ready to receive data.
-// 2. Execution: Run the RaggedAllToAll kernel (direct P2P writes).
-// 3. Post-Kernel Barrier: Wait until all peers have finished writing.
-absl::Status RunOneShotRaggedAllToAll(
-    const GpuCliqueKey& clique_key, se::Stream& stream, RankId rank,
-    const se::DeviceAddressBase& barrier_signal_buffer,
-    const se::DeviceAddressBase& barrier_signal_value,
-    int64_t num_total_updates, int64_t num_input_rows, int64_t num_row_elements,
-    absl::Span<DeviceBufferPair const> buffers,
-    const std::vector<RaggedAllToAllRendezvousValue>& participants,
-    se::Event* launch_event) {
-  int device_ordinal = stream.parent()->device_ordinal();
-  const int64_t num_ranks = clique_key.num_local_participants();
-
-  XLA_VLOG_DEVICE(3, device_ordinal)
-      << "Performing one-shot ragged-all-to-all rank: " << rank.value();
-
-  PrimitiveType element_type = buffers[0].element_type;
-  se::DeviceAddressBase input_buffer = buffers[0].source_buffer;
-
-  // 1. Barrier (Pre-Kernel)
-  // Global synchronization before P2P writes.
-  // Ensures that all peers have reached this point and their output buffers are
-  // ready to receive data. This prevents the kernel from attempting to write
-  // to a peer's memory before that peer has completed the rendezvous setup.
-  ABSL_RETURN_IF_ERROR(LaunchMultiGpuBarrier(
-      &stream, rank, num_ranks, participants, barrier_signal_value));
-
-  // 2. Execution of RunRaggedAllToAllKernel
-  const int64_t num_updates_per_replica = num_total_updates / num_ranks;
-
-  stream_executor::gpu::RaggedAllToAllOutputPtrs output_ptrs;
-  for (int i = 0; i < participants.size(); ++i) {
-    output_ptrs[i] = participants[i].output_buffer.opaque();
-  }
-
-  ABSL_RETURN_IF_ERROR(RunRaggedAllToAllKernel(
-      &stream, element_type, input_buffer, output_ptrs,
-      buffers[2].source_buffer, buffers[3].source_buffer,
-      buffers[4].source_buffer, num_ranks, num_updates_per_replica,
-      num_input_rows, num_row_elements, launch_event));
-
-  // 3. Barrier (Post-Kernel)
-  // Global synchronization to ensure data consistency.
-  // We wait for all peers to signal completion.
-  // This guarantees that all P2P writes to our output buffer are complete and
-  // safe to consume.
-  ABSL_RETURN_IF_ERROR(LaunchMultiGpuBarrier(
-      &stream, rank, num_ranks, participants, barrier_signal_value));
-
-  return absl::OkStatus();
-}
-
-bool RaggedAllToAllThunk::is_local(int device_count) const {
-  return IsAllReplicasLocal(device_count, config_.config.replica_groups,
-                            config_.config.group_mode);
-}
-
 RaggedAllToAllKernelStrategy RaggedAllToAllThunk::SelectKernelStrategy(
-    const RaggedAllToAllStreamState& state, int local_device_count,
-    bool peer_access_enabled) const {
+    const RaggedAllToAllStreamState& state) const {
   if (ShouldUseSymmetricMemoryKernel(*this, &state)) {
     return RaggedAllToAllKernelStrategy::kSymmetricMemory;
-  }
-  if (is_one_shot_kernel_enabled() && IsOneShotKernelSupported() &&
-      is_local(local_device_count) && peer_access_enabled) {
-    return RaggedAllToAllKernelStrategy::kPeerAccess;
   }
   return RaggedAllToAllKernelStrategy::kNone;
 }

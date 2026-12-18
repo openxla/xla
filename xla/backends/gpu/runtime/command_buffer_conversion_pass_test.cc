@@ -2145,7 +2145,7 @@ TEST(CommandBufferConversionPassTest,
   debug_options.add_xla_gpu_enable_command_buffer(
       DebugOptions::COLLECTIVES_KERNEL);
 
-  se::DeviceDescription device_info = TestGpuDeviceInfo::CudaOrRocmDeviceInfo();
+  se::DeviceDescription device_info = TestGpuDeviceInfo::H100SXMDeviceInfo();
   FakeErrorAllocator allocator;
   CommandBufferConversionPass pass("test", /*devices_in_process=*/4,
                                    /*slice_size=*/0);
@@ -2170,17 +2170,18 @@ TEST(CommandBufferConversionPassTest,
 }
 
 TEST(CommandBufferConversionPassTest,
-     ConvertsNonSymmetricRaggedAllToAllThunkWithCollectives) {
+     DoesNotConvertNonSymmetricRaggedAllToAllThunk) {
   BufferAllocation alloc0(1, 16 * 4, 0);
   BufferAllocation alloc1(1, 16 * 4, 0);
-  se::DeviceDescription device_info = TestGpuDeviceInfo::CudaOrRocmDeviceInfo();
+  se::DeviceDescription device_info = TestGpuDeviceInfo::H100SXMDeviceInfo();
   FakeErrorAllocator allocator;
   CommandBufferConversionPass pass("test", /*devices_in_process=*/2,
                                    /*slice_size=*/0);
 
-  // With only COLLECTIVES_KERNEL enabled, non-symmetric RaggedAllToAllThunk
-  // is not converted.
-  {
+  // Non-symmetric RaggedAllToAllThunk (NCCL/RCCL send/recv fallback) is not
+  // converted, regardless of which command buffer types are enabled.
+  for (DebugOptions::CommandBufferCmdType type :
+       {DebugOptions::COLLECTIVES_KERNEL, DebugOptions::COLLECTIVES}) {
     ThunkSequence thunks;
     thunks.push_back(WrapInAsyncStartThunk(CreateRaggedAllToAllThunk(
         alloc0, alloc1, /*num_replicas=*/2,
@@ -2190,47 +2191,41 @@ TEST(CommandBufferConversionPassTest,
     DebugOptions debug_options = xla::GetDebugOptionsFromFlags();
     debug_options.set_xla_gpu_graph_min_graph_size(1);
     debug_options.clear_xla_gpu_enable_command_buffer();
-    debug_options.add_xla_gpu_enable_command_buffer(
-        DebugOptions::COLLECTIVES_KERNEL);
+    debug_options.add_xla_gpu_enable_command_buffer(type);
 
     ASSERT_THAT(pass.Run(&thunks, debug_options, /*hlo_module=*/nullptr,
                          device_info, allocator),
                 IsOkAndHolds(false));
     EXPECT_THAT(thunks, ThunkKindsAre(Thunk::kAsyncStart, Thunk::kAsyncDone));
   }
+}
 
-  // With COLLECTIVES enabled, non-symmetric RaggedAllToAllThunk is converted.
-  {
-    ThunkSequence thunks;
-    thunks.push_back(WrapInAsyncStartThunk(CreateRaggedAllToAllThunk(
-        alloc0, alloc1, /*num_replicas=*/2,
-        /*use_multi_gpu_barrier_with_nccl_in_one_shot_kernel=*/false)));
-    thunks.push_back(CreateAllGatherDoneThunk(thunks.back().get()));
+TEST(CommandBufferConversionPassTest, DoesNotConvertRaggedAllToAllOnRocm) {
+  ThunkSequence thunks;
+  BufferAllocation alloc0(1, 16 * 4, 0);
+  BufferAllocation alloc1(1, 16 * 4, 0);
+  thunks.push_back(WrapInAsyncStartThunk(CreateRaggedAllToAllThunk(
+      alloc0, alloc1, /*num_replicas=*/16,
+      /*use_multi_gpu_barrier_with_nccl_in_one_shot_kernel=*/true,
+      /*fast_interconnect_slice_size_override=*/16)));
+  thunks.push_back(CreateAllGatherDoneThunk(thunks.back().get()));
 
-    DebugOptions debug_options = xla::GetDebugOptionsFromFlags();
-    debug_options.set_xla_gpu_graph_min_graph_size(1);
-    debug_options.clear_xla_gpu_enable_command_buffer();
-    debug_options.add_xla_gpu_enable_command_buffer(DebugOptions::COLLECTIVES);
+  DebugOptions debug_options = xla::GetDebugOptionsFromFlags();
+  debug_options.set_xla_gpu_graph_min_graph_size(1);
+  debug_options.clear_xla_gpu_enable_command_buffer();
+  debug_options.add_xla_gpu_enable_command_buffer(
+      DebugOptions::COLLECTIVES_KERNEL);
 
-    ASSERT_THAT(pass.Run(&thunks, debug_options, /*hlo_module=*/nullptr,
-                         device_info, allocator),
-                IsOkAndHolds(true));
-    EXPECT_THAT(thunks, ThunkKindsAre(Thunk::kCommandBuffer));
-
-    const auto* command_buffer_thunk =
-        dynamic_cast<const CommandBufferThunk*>(thunks[0].get());
-    ASSERT_NE(command_buffer_thunk, nullptr);
-    int num_commands = 0;
-    EXPECT_THAT(command_buffer_thunk->WalkCommands([&](const Command* command) {
-      ++num_commands;
-      EXPECT_TRUE(command->IsTracedCommand());
-      EXPECT_TRUE(command->requires_update_on_initialize());
-      EXPECT_TRUE(command->requires_warmup());
-      return absl::OkStatus();
-    }),
-                IsOk());
-    EXPECT_EQ(num_commands, 1);
-  }
+  // ROCm has no symmetric-memory ragged-all-to-all kernel, it falls back to
+  // RCCL send/recv, which cannot be recorded into a command buffer.
+  se::DeviceDescription device_info = TestGpuDeviceInfo::AMDMI300DeviceInfo();
+  FakeErrorAllocator allocator;
+  CommandBufferConversionPass pass("test", /*devices_in_process=*/4,
+                                   /*slice_size=*/0);
+  ASSERT_THAT(pass.Run(&thunks, debug_options, /*hlo_module=*/nullptr,
+                       device_info, allocator),
+              IsOkAndHolds(false));
+  EXPECT_THAT(thunks, ThunkKindsAre(Thunk::kAsyncStart, Thunk::kAsyncDone));
 }
 
 TEST(CommandBufferConversionPassTest,
@@ -2250,7 +2245,7 @@ TEST(CommandBufferConversionPassTest,
   debug_options.add_xla_gpu_enable_command_buffer(
       DebugOptions::COLLECTIVES_KERNEL);
 
-  se::DeviceDescription device_info = TestGpuDeviceInfo::CudaOrRocmDeviceInfo();
+  se::DeviceDescription device_info = TestGpuDeviceInfo::H100SXMDeviceInfo();
   FakeErrorAllocator allocator;
   CommandBufferConversionPass pass("test", /*devices_in_process=*/4,
                                    /*slice_size=*/0);
@@ -2268,7 +2263,7 @@ TEST(CommandBufferConversionPassTest, UsesSliceSizeForRaggedAllToAll) {
   debug_options.clear_xla_gpu_enable_command_buffer();
   debug_options.add_xla_gpu_enable_command_buffer(
       DebugOptions::COLLECTIVES_KERNEL);
-  se::DeviceDescription device_info = TestGpuDeviceInfo::CudaOrRocmDeviceInfo();
+  se::DeviceDescription device_info = TestGpuDeviceInfo::H100SXMDeviceInfo();
   FakeErrorAllocator allocator;
 
   // Without a slice size override the pass uses `slice_size` to decide

@@ -58,7 +58,6 @@ using ::testing::NotNull;
 enum class RaggedAllToAllImplType {
   kNcclFallback,
   kDecomposer,
-  kOneShotWithMultiGpuBarrier,
   kOneShotWithMultiGpuBarrierWithNccl,
   kDeviceKernel,
 };
@@ -276,9 +275,6 @@ class RaggedAllToAllTestBase : public CollectiveOpsWithFlagsBase {
     if (IsSymmetricNcclPath()) {
       opts.set_xla_gpu_unsupported_use_ragged_all_to_all_one_shot_kernel(false);
       opts.set_xla_gpu_experimental_nccl_window_symmetric(true);
-    }
-    if (impl_type_ == RaggedAllToAllImplType::kOneShotWithMultiGpuBarrier) {
-      opts.set_xla_gpu_unsupported_use_ragged_all_to_all_one_shot_kernel(true);
     }
     if (impl_type_ ==
             RaggedAllToAllImplType::kOneShotWithMultiGpuBarrierWithNccl &&
@@ -1086,8 +1082,6 @@ std::string RaggedAllToAllImplTypeName(
       return "nccl_fallback";
     case RaggedAllToAllImplType::kDecomposer:
       return "decomposer";
-    case RaggedAllToAllImplType::kOneShotWithMultiGpuBarrier:
-      return "one_shot_with_multi_gpu_barrier";
     case RaggedAllToAllImplType::kOneShotWithMultiGpuBarrierWithNccl:
       return "one_shot_with_multi_gpu_barrier_with_nccl";
     case RaggedAllToAllImplType::kDeviceKernel:
@@ -1129,7 +1123,6 @@ BuildRaggedAllToAllTestParams() {
     }
     for (RaggedAllToAllImplType impl_type :
          {RaggedAllToAllImplType::kDecomposer,
-          RaggedAllToAllImplType::kOneShotWithMultiGpuBarrier,
           RaggedAllToAllImplType::kOneShotWithMultiGpuBarrierWithNccl}) {
       params.emplace_back(enable_async, impl_type,
                           DebugOptions::COLLECTIVES_PRIVATE_MEMORY);
@@ -1182,8 +1175,7 @@ class RaggedAllToAllMultiHostDecomposerTest
   RaggedAllToAllMultiHostDecomposerTest()
       : RaggedAllToAllTestBase(
             /*enable_async=*/false,
-            /*impl_type=*/RaggedAllToAllImplType::kOneShotWithMultiGpuBarrier) {
-  }
+            /*impl_type=*/RaggedAllToAllImplType::kNcclFallback) {}
 
   int64_t num_input_rows() const { return GetParam().num_input_rows; }
   int64_t num_output_rows() const { return GetParam().num_output_rows; }

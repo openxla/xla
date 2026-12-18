@@ -108,17 +108,6 @@ TEST_P(RaggedAllToAllAotTest, OneShotWithNcclBarrier) {
   RunAndExpectRaggedAllToAll(config);
 }
 
-// One-shot kernel synchronized with the local (single process) barrier.
-TEST_P(RaggedAllToAllAotTest, OneShotLocalBarrier) {
-  HloModuleConfig config = GetModuleConfigForTest(kNumReplicas);
-  DebugOptions& debug_options = config.mutable_debug_options();
-  debug_options.set_xla_gpu_unsupported_use_ragged_all_to_all_one_shot_kernel(
-      true);
-  debug_options
-      .set_xla_gpu_experimental_ragged_all_to_all_use_barrier_with_nccl(false);
-  RunAndExpectRaggedAllToAll(config);
-}
-
 // NCCL send/recv fallback in COLLECTIVES_PRIVATE_MEMORY mode.
 TEST_P(RaggedAllToAllAotTest, NcclSendRecvFallback) {
   HloModuleConfig config = GetModuleConfigForTest(kNumReplicas);
@@ -150,8 +139,8 @@ TEST_P(RaggedAllToAllAotTest, SymmetricMemory) {
 }
 
 // Serializes collectives_mode = COLLECTIVES_PEER_MEMORY. The runtime has no
-// peer-memory path yet and runs the default one-shot kernel, so this case
-// guards the serialized mode, not a distinct implementation.
+// peer-memory path yet and runs the default symmetric-memory one-shot kernel,
+// so this case guards the serialized mode, not a distinct implementation.
 TEST_P(RaggedAllToAllAotTest, PeerMemory) {
   HloModuleConfig config = GetModuleConfigForTest(kNumReplicas);
   config.mutable_debug_options().set_xla_gpu_ragged_all_to_all_mode(

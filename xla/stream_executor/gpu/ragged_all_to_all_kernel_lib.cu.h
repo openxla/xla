@@ -16,7 +16,6 @@ limitations under the License.
 #ifndef XLA_STREAM_EXECUTOR_GPU_RAGGED_ALL_TO_ALL_KERNEL_LIB_CU_H_
 #define XLA_STREAM_EXECUTOR_GPU_RAGGED_ALL_TO_ALL_KERNEL_LIB_CU_H_
 
-#include <array>
 #include <cstdint>
 
 #include "xla/stream_executor/gpu/ragged_all_to_all_kernel.h"
@@ -33,10 +32,9 @@ struct alignas(kSize) Vec {
 // tensors. For the semantics of each operand see the documentation of
 // `RaggedAllToAll` HLO instruction.
 //
-// This kernel benefits from direct memory access on GPUs on single host. The
-// kernel itself does not do any collective communication. Runtime is
-// responsible to gather pointers for output buffers on different devices and
-// synchronize streams before and after the kernel.
+// This helper benefits from direct memory access to LSA peers (e.g. NVLink).
+// The kernel itself does not do any collective communication. Runtime is
+// responsible to synchronize streams before and after the kernel.
 //
 // There are `N` devices that participate in the exchange and to each device we
 // need to send `num_updates_per_rank` updates.
@@ -51,7 +49,7 @@ struct alignas(kSize) Vec {
 //  output_offset = output_offsets[update_idx]
 //
 //  update_slice = input[input_offset: input_offset + send_size]
-//  output_ptrs[j][output_offset : output_offset + send_size] = update_slice
+//  lsa_peer_output[j][output_offset : output_offset + send_size] = update_slice
 //
 // The updates to a rank are split evenly into `num_block_clusters` groups, and
 // `blocks_per_group` blocks cooperate on the updates of one group. Each update
@@ -99,23 +97,6 @@ __device__ void TransferDataToLsaPeer(
       output_ptr[output_offset_start + j] = input_ptr[input_offset_start + j];
     }
   }
-}
-
-template <int64_t kVectorSize>
-__global__ void __launch_bounds__(128) RaggedAllToAllKernelImpl(
-    const void* __restrict__ input_ptr,
-    stream_executor::gpu::RaggedAllToAllOutputPtrs output_ptrs,
-    const int64_t* __restrict__ input_offsets_ptr,
-    const int64_t* __restrict__ send_sizes_ptr,
-    const int64_t* __restrict__ output_offsets_ptr,
-    int64_t num_updates_per_replica, int64_t num_row_elements) {
-  using T = Vec<kVectorSize>;
-  const T* typed_input_ptr = static_cast<const T* __restrict__>(input_ptr);
-  T* output_ptr = static_cast<T* __restrict__>(output_ptrs[blockIdx.x]);
-
-  TransferDataToLsaPeer(typed_input_ptr, output_ptr, input_offsets_ptr,
-                        send_sizes_ptr, output_offsets_ptr,
-                        num_updates_per_replica, num_row_elements);
 }
 
 }  // namespace stream_executor::gpu

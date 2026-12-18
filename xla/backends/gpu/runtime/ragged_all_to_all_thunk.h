@@ -59,8 +59,9 @@ struct RaggedAllToAllConfig {
   int64_t num_input_rows = 1;
   int64_t num_row_elements = 1;
 
-  // Whether the one-shot kernel is enabled. If true, the thunk will use the
-  // one-shot kernel when possible.
+  // Whether the symmetric-memory one-shot kernel is enabled. If true, the
+  // thunk will use it when possible; otherwise it falls back to NCCL/RCCL
+  // send/recv (if allowed).
   bool one_shot_kernel_enabled = false;
 
   // If true, the thunk will use the MultiGpuBarrierWithNcclKernel in the
@@ -92,34 +93,16 @@ struct RaggedAllToAllConfig {
   float fabric_cost_weight = 0.0f;
 };
 
-// Contains the values that are passed between host threads with rendezvous.
-struct RaggedAllToAllRendezvousValue {
-  RankId rank;
-  se::DeviceAddressBase output_buffer;
-
-  // Exchange the address of the SIGNAL BUFFER array.
-  // Peers will write to their_rank's-th cell in the signals array.
-  se::DeviceAddressBase barrier_signal_buffer;
-
-  bool operator<(const RaggedAllToAllRendezvousValue& other) const {
-    return rank < other.rank;
-  }
-};
-
 // Ragged-all-to-all kernel strategy selected for a device in
 // RaggedAllToAllThunk::Initialize. The same selection drives resource
 // allocation in Initialize and kernel dispatch in Record and RunCollective.
 enum class RaggedAllToAllKernelStrategy {
   // No strategy selected in Initialize. Use the device kernel, GXL, or the
-  // NCCL fallback.
+  // NCCL/RCCL send/recv fallback.
   kNone,
   // Kernel on symmetric memory, synchronized with the NCCL multi-GPU barrier.
   // Requires all ranks to be in the same fast-interconnect domain.
   kSymmetricMemory,
-  // Kernel using peer access, synchronized with barrier signal buffers that
-  // are exchanged via rendezvous. Requires all ranks to be local and peer
-  // access to be enabled for the clique.
-  kPeerAccess,
 };
 
 struct RaggedAllToAllStreamState {
@@ -138,21 +121,6 @@ struct RaggedAllToAllStreamState {
 
   // Device memory buffer for output offsets.
   se::ScopedDeviceAddress<uint8_t> output_offsets_device_buffer;
-
-  // MultiGpuBarrier: Device memory buffer for signal values (one per peer).
-  // Peers write specific slots in this array to signal this device.
-  std::unique_ptr<se::MemoryAllocation> barrier_signal_buffer;
-
-  // MultiGpuBarrier: Device memory for the current local step counter.
-  // This value is incremented locally by the kernel after every barrier.
-  std::unique_ptr<se::MemoryAllocation> barrier_signal_value;
-
-  // Device memory buffer to store the output buffer pointers.
-  std::unique_ptr<se::MemoryAllocation> output_buffer_ptr_storage;
-
-  // Contains the output buffer pointers and barrier signal buffers for all
-  // peers.
-  std::shared_ptr<std::vector<RaggedAllToAllRendezvousValue>> participants;
 
   // Pre-loaded symmetric-memory kernel for the NCCL one-shot path.
   RaggedAllToAllWithSymmetricMemoryKernelType sym_mem_kernel;
@@ -278,9 +246,6 @@ class RaggedAllToAllThunk : public CollectiveThunk {
     return requirements;
   }
 
-  // Returns true if one shot kernel is supported
-  bool IsOneShotKernelSupported() const;
-
   // Returns true if the symmetric-memory kernel with NCCL multi-GPU barrier is
   // supported.
   bool IsSymmetricMemoryKernelSupported() const;
@@ -293,10 +258,14 @@ class RaggedAllToAllThunk : public CollectiveThunk {
   absl::StatusOr<ThunkProto> ToProto() const override;
 
  protected:
-  // No rendezvous needed when using one-shot kernel in local mode instead of
-  // NCCL.
+  // No host-side rendezvous is needed when the one-shot kernel is enabled
+  // (synchronization is done on the device), unless the thunk may run the
+  // NCCL/RCCL send/recv fallback, which needs the first-call rendezvous to
+  // avoid NCCL deadlocks.
   bool RequiresRendezvous() const override {
-    return !is_one_shot_kernel_enabled();
+    return !is_one_shot_kernel_enabled() ||
+           (config_.allow_fallback_to_nccl &&
+            !IsSymmetricMemoryKernelSupported());
   }
 
   absl::Status PrepareCollective(const PrepareParams& params,
@@ -307,13 +276,10 @@ class RaggedAllToAllThunk : public CollectiveThunk {
                              Communicator& comm) override;
 
  private:
-  bool is_local(int device_count) const;
-
   // Selects the kernel strategy for the given device state. Must be called
   // after `state.lsa_size` is set.
   RaggedAllToAllKernelStrategy SelectKernelStrategy(
-      const RaggedAllToAllStreamState& state, int local_device_count,
-      bool peer_access_enabled) const;
+      const RaggedAllToAllStreamState& state) const;
 
   const RaggedAllToAllConfig config_;
 
@@ -325,33 +291,9 @@ class RaggedAllToAllThunk : public CollectiveThunk {
   PerDeviceState<RaggedAllToAllStreamState> per_device_states_;
 };
 
-// Executes the rendezvous to exchange buffer addresses and barrier signal
-// buffers.
-absl::StatusOr<std::shared_ptr<std::vector<RaggedAllToAllRendezvousValue>>>
-RendezvousResources(int device_ordinal, RankId rank,
-                    const GpuCliqueKey& clique_key,
-                    const se::DeviceAddressBase& output_buffer,
-                    const se::DeviceAddressBase& barrier_signal_buffer);
-
-// Executes an optimized "One-Shot" Ragged All-to-All collective.
+// Executes an optimized "One-Shot" Ragged All-to-All collective on symmetric
+// memory.
 //
-// Unlike the standard implementation, this approach consolidates the
-// coordination and data movement into a single execution path (typically a
-// custom kernel or specialized P2P sequence) to reduce host-device
-// synchronization overhead.
-//
-// It utilizes `MultiGpuBarrierKernel` to enforce device-side synchronization.
-// This ensures input/output buffers are safe to access without requiring
-// Event-based coordination, enabling compatibility with CUDA Graphs.
-absl::Status RunOneShotRaggedAllToAll(
-    const GpuCliqueKey& clique_key, se::Stream& stream, RankId rank,
-    const se::DeviceAddressBase& barrier_signal_buffer,
-    const se::DeviceAddressBase& barrier_signal_value,
-    int64_t num_total_updates, int64_t num_input_rows, int64_t num_row_elements,
-    absl::Span<DeviceBufferPair const> buffers,
-    const std::vector<RaggedAllToAllRendezvousValue>& participants,
-    se::Event* launch_event = nullptr);
-
 // It utilizes `MultiGpuBarrierWithNcclKernel` to enforce device-side
 // synchronization. This ensures input/output buffers are safe to access without
 // requiring Event-based coordination, enabling compatibility with CUDA Graphs.
