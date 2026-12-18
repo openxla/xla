@@ -904,10 +904,10 @@ absl::StatusOr<Tiles> PropagateTileToInputForGatherOp(
 
 absl::StatusOr<Tiles> PropagateTileToInputForPadOp(const HloPadInstruction& pad,
                                                    const OpTile& output_tile) {
-  MLIRContext* ctx = output_tile.mlir_context();
   const PaddingConfig& padding_config = pad.padding_config();
 
-  // For each dimension, the low padding is subtracted from the offsets.
+  // For each dimension, the low padding is subtracted from the offsets and
+  // upper bounds.
   SmallVector<DimTile> dim_tiles;
   dim_tiles.reserve(output_tile.num_dim_tiles());
   for (const auto [result_dim_tile, padding_dim, operand_dim] :
@@ -917,10 +917,20 @@ absl::StatusOr<Tiles> PropagateTileToInputForPadOp(const HloPadInstruction& pad,
       return absl::UnimplementedError(
           "Can't propagate tile to input of pad op with interior padding.");
     }
-    dim_tiles.push_back(
-        DimTile{result_dim_tile.offset - padding_dim.edge_padding_low(),
-                result_dim_tile.size, result_dim_tile.stride,
-                CreateSymbolicConstant(operand_dim, ctx)});
+    int64_t valid_operand_ub = std::max<int64_t>(
+        0, operand_dim + std::min<int64_t>(0, padding_dim.edge_padding_high()));
+    SymbolicExpr upper_bound =
+        (result_dim_tile.upper_bound - padding_dim.edge_padding_low())
+            .min(valid_operand_ub)
+            .max(0)
+            .Canonicalize();
+    dim_tiles.push_back(DimTile{
+        /*offset=*/(result_dim_tile.offset - padding_dim.edge_padding_low())
+            .Canonicalize(),
+        /*size=*/result_dim_tile.size,
+        /*stride=*/result_dim_tile.stride,
+        /*upper_bound=*/upper_bound,
+    });
   }
   OpTile operand_tile = output_tile.CloneWithNewDims(std::move(dim_tiles));
 
@@ -1966,6 +1976,15 @@ absl::StatusOr<Tiles> PropagateTileToInputForReduceScatterOp(
   const TilingSpace::DimensionInfo& replica_dim_info =
       tiling_space.GetDimensionInfo(reduce_scatter,
                                     total_result_dims + output_index);
+  if (!tiling_space.IsSymbolic()) {
+    Interval offset_range = ComputeExpressionRange(
+        tiling_space, scatter_tile.offset, output_tile.constraints());
+    if (offset_range.IsFeasible() && offset_range.lower < 0) {
+      return absl::UnimplementedError(absl::StrCat(
+          "Negative output tile offset is not supported for reduce-scatter: ",
+          scatter_tile.offset.ToString()));
+    }
+  }
   SymbolicExpr replica_id =
       CreateDimExpr(replica_dim_info.id.value(), tiling_space.mlir_context());
   scatter_tile.offset = (scatter_tile.offset + replica_id * shard_size -
@@ -2069,6 +2088,13 @@ absl::StatusOr<Tiles> PropagateTileToInputForAllGatherOp(
   if (!tiling_space.IsSymbolic()) {
     DimTile simplified_dim_tile = output_dim_tile;
     simplified_dim_tile.Simplify(tiling_space, output_tile.constraints());
+    Interval offset_range = ComputeExpressionRange(
+        tiling_space, simplified_dim_tile.offset, output_tile.constraints());
+    if (offset_range.IsFeasible() && offset_range.lower < 0) {
+      return absl::UnimplementedError(absl::StrCat(
+          "Negative output tile offset is not supported for all-gather: ",
+          simplified_dim_tile.offset.ToString()));
+    }
     if (simplified_dim_tile.size.GetType() != SymbolicExprType::kConstant ||
         simplified_dim_tile.size.GetValue() <= 0 ||
         local_size % simplified_dim_tile.size.GetValue() != 0) {
@@ -2115,6 +2141,13 @@ absl::StatusOr<Tiles> PropagateTileToInputForAllToAllOp(
       tiling_space, split_dim_tile, output_tile.constraints(), all_to_all));
   if (!tiling_space.IsSymbolic()) {
     split_dim_tile.Simplify(tiling_space, output_tile.constraints());
+    Interval offset_range = ComputeExpressionRange(
+        tiling_space, split_dim_tile.offset, output_tile.constraints());
+    if (offset_range.IsFeasible() && offset_range.lower < 0) {
+      return absl::UnimplementedError(absl::StrCat(
+          "Negative output tile offset is not supported for all-to-all: ",
+          split_dim_tile.offset.ToString()));
+    }
     if (split_dim_tile.size.GetType() != SymbolicExprType::kConstant ||
         split_dim_tile.size.GetValue() <= 0 ||
         shard_size % split_dim_tile.size.GetValue() != 0 ||
