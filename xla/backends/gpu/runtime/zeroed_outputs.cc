@@ -47,7 +47,7 @@ namespace {
 // recorded nodes the same way.
 struct ZeroedOutputsState : public CommandState {
   absl::flat_hash_map<const se::CommandBuffer::Command*,
-                      std::vector<const se::CommandBuffer::Command*>>
+                      std::vector<se::CommandBuffer::Dependency>>
       memsets;
 };
 
@@ -95,7 +95,7 @@ absl::StatusOr<ZeroedOutputs> RecordZeroedOutputs(
         << "No zeroing memsets were recorded alongside command node "
         << update->command;
 
-    const std::vector<const se::CommandBuffer::Command*>& memsets = it->second;
+    const std::vector<se::CommandBuffer::Dependency>& memsets = it->second;
     TF_RET_CHECK(memsets.size() == num_to_zero)
         << "Recorded " << memsets.size() << " zeroing memsets but have "
         << num_to_zero << " buffers to zero; the set of non-empty buffers must "
@@ -107,7 +107,8 @@ absl::StatusOr<ZeroedOutputs> RecordZeroedOutputs(
         continue;
       }
       ABSL_RETURN_IF_ERROR(command_buffer->UpdateMemset(
-          memsets[i++], &buffer, uint8_t{0}, /*num_elements=*/buffer.size()));
+          memsets[i++].command, &buffer, uint8_t{0},
+          /*num_elements=*/buffer.size()));
     }
     return zeroed;
   }

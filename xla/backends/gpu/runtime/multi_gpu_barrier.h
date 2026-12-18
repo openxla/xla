@@ -74,8 +74,7 @@ RecordMultiGpuBarrierWithNccl(
     int64_t num_devices, RankId rank, xla::SymmetricMemory* symmetric_memory,
     stream_executor::DeviceAddressBase local_barrier_signal_value,
     const stream_executor::CommandBuffer::Command* absl_nullable cmd,
-    absl::Span<const stream_executor::CommandBuffer::Command* const>
-        dependencies);
+    absl::Span<const stream_executor::CommandBuffer::Dependency> dependencies);
 
 // Returns the size of the barrier signal buffer in bytes.
 size_t GetMultiGpuBarrierSignalBufferSize();

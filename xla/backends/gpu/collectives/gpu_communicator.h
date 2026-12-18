@@ -364,7 +364,7 @@ class GpuCommunicator : public Communicator {
   RecordMultiGpuBarrier(
       se::CommandBuffer* command_buffer,
       const se::CommandBuffer::Command* absl_nullable cmd,
-      absl::Span<const se::CommandBuffer::Command* const> dependencies) {
+      absl::Span<const se::CommandBuffer::Dependency> dependencies) {
     return Unimplemented("RecordMultiGpuBarrier is not implemented");
   }
 

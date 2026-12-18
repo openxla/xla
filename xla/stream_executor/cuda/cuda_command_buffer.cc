@@ -389,11 +389,11 @@ CudaCommandBuffer* CudaCommandBuffer::Root() {
 // Converts a list of platform independent GraphNodeHandles into a list of
 // CUDA specific CUgraphNodes.
 std::vector<CUgraphNode> CudaCommandBuffer::ToCudaGraphHandles(
-    absl::Span<const GraphNodeHandle> opaque_handles) {
+    absl::Span<const GraphNodeDependency> opaque_handles) {
   std::vector<CUgraphNode> handles;
   handles.reserve(opaque_handles.size());
-  for (const GraphNodeHandle opaque_handle : opaque_handles) {
-    handles.push_back(ToCudaGraphHandle(opaque_handle));
+  for (const GraphNodeDependency& opaque_handle : opaque_handles) {
+    handles.push_back(ToCudaGraphHandle(opaque_handle.handle));
   }
   return handles;
 }
@@ -408,7 +408,7 @@ GraphConditionalHandle CudaCommandBuffer::FromCudaGraphHandle(
 }
 
 std::string CudaCommandBuffer::FormatGraphNodeHandles(
-    absl::Span<const GraphNodeHandle> handles) {
+    absl::Span<const GraphNodeDependency> handles) {
   if (handles.empty()) {
     return "[]";
   }
@@ -417,7 +417,7 @@ std::string CudaCommandBuffer::FormatGraphNodeHandles(
     if (i > 0) {
       absl::StrAppend(&result, ", ");
     }
-    absl::StrAppendFormat(&result, "%p", handles[i]);
+    absl::StrAppendFormat(&result, "%p", handles[i].handle);
   }
   absl::StrAppend(&result, "]");
   return result;
@@ -444,7 +444,7 @@ absl::StatusOr<std::unique_ptr<CudaCommandBuffer>> CudaCommandBuffer::Create(
 
 absl::StatusOr<GraphNodeHandle> CudaCommandBuffer::CreateSetWhileConditionNode(
     GraphConditionalHandle conditional, DeviceAddress<bool> predicate,
-    absl::Span<const GraphNodeHandle> dependencies) {
+    absl::Span<const GraphNodeDependency> dependencies) {
   VLOG(2) << "Add set while condition node to a graph " << graph_
           << "; conditional: " << conditional
           << "; predicate: " << predicate.opaque();
@@ -502,7 +502,7 @@ absl::StatusOr<GraphNodeHandle> CudaCommandBuffer::CreateSetCaseConditionNode(
     absl::Span<const GraphConditionalHandle> conditionals,
     DeviceAddress<uint8_t> index, bool index_is_bool, int32_t batch_offset,
     bool enable_conditional_default,
-    absl::Span<const GraphNodeHandle> dependencies) {
+    absl::Span<const GraphNodeDependency> dependencies) {
   VLOG(2) << "Add set case condition node to a graph " << graph_
           << "; conditionals (" << conditionals.size()
           << "): " << FormatGraphConditionalHandles(conditionals);
@@ -550,7 +550,7 @@ CudaCommandBuffer::GetNoOpKernel() {
 
 absl::StatusOr<GpuCommandBuffer::GraphConditionalNodeHandle>
 CudaCommandBuffer::CreateConditionalNode(
-    absl::Span<const GraphNodeHandle> dependencies,
+    absl::Span<const GraphNodeDependency> dependencies,
     GraphConditionalHandle conditional, ConditionType type) {
   // Add a conditional node to a graph.
   VLOG(2) << "Add conditional node to a graph " << graph_
@@ -596,7 +596,7 @@ CudaCommandBuffer::CreateConditionalNode(
 }
 
 absl::StatusOr<GraphNodeHandle> CudaCommandBuffer::CreateMemsetNode(
-    absl::Span<const GraphNodeHandle> dependencies,
+    absl::Span<const GraphNodeDependency> dependencies,
     DeviceAddressBase destination, BitPattern bit_pattern,
     size_t num_elements) {
   VLOG(2) << "Add memset node to a graph " << graph_
@@ -640,7 +640,7 @@ absl::Status CudaCommandBuffer::UpdateMemsetNode(GraphNodeHandle node_handle,
 }
 
 absl::StatusOr<GraphNodeHandle> CudaCommandBuffer::CreateMemcpyD2DNode(
-    absl::Span<const GraphNodeHandle> dependencies,
+    absl::Span<const GraphNodeDependency> dependencies,
     DeviceAddressBase destination, DeviceAddressBase source, uint64_t size) {
   VLOG(2) << "Add memcpy D2D node to a graph " << graph_
           << "; dst: " << destination.opaque() << "; src: " << source.opaque()
@@ -678,7 +678,7 @@ absl::Status CudaCommandBuffer::UpdateMemcpyD2DNode(
 }
 
 absl::StatusOr<GraphNodeHandle> CudaCommandBuffer::CreateMemcpyD2HNode(
-    absl::Span<const GraphNodeHandle> dependencies, void* destination,
+    absl::Span<const GraphNodeDependency> dependencies, void* destination,
     DeviceAddressBase source, uint64_t size) {
   VLOG(2) << "Add memcpy D2H node to a graph " << graph_
           << "; dst: " << destination << "; src: " << source.opaque()
@@ -717,7 +717,7 @@ absl::Status CudaCommandBuffer::UpdateMemcpyD2HNode(GraphNodeHandle node_handle,
 }
 
 absl::StatusOr<GraphNodeHandle> CudaCommandBuffer::CreateMemcpyH2DNode(
-    absl::Span<const GraphNodeHandle> dependencies,
+    absl::Span<const GraphNodeDependency> dependencies,
     DeviceAddressBase destination, const void* source, uint64_t size) {
   VLOG(2) << "Add memcpy H2D node to a graph " << graph_
           << "; dst: " << destination.opaque() << "; src: " << source
@@ -779,7 +779,7 @@ absl::Status CudaCommandBuffer::UpdateDnnGraphNode(
 }
 
 absl::StatusOr<GraphNodeHandle> CudaCommandBuffer::CreateClonedChildNode(
-    absl::Span<const GraphNodeHandle> dependencies,
+    absl::Span<const GraphNodeDependency> dependencies,
     const CommandBuffer& nested) {
   auto& child_command_buffer =
       absl::down_cast<const CudaCommandBuffer&>(nested);
@@ -808,7 +808,7 @@ absl::StatusOr<GraphNodeHandle> CudaCommandBuffer::CreateClonedChildNode(
 }
 
 absl::StatusOr<GraphNodeHandle> CudaCommandBuffer::CreateMovedChildNode(
-    absl::Span<const GraphNodeHandle> dependencies, CommandBuffer* nested) {
+    absl::Span<const GraphNodeDependency> dependencies, CommandBuffer* nested) {
   if constexpr (kHasCuda12090) {
     return CreateMovedChildNodeImpl(dependencies, nested);
   } else {
@@ -844,7 +844,7 @@ absl::Status CudaCommandBuffer::UpdateClonedChildNode(
 }
 
 absl::StatusOr<GraphNodeHandle> CudaCommandBuffer::CreateHostNode(
-    absl::Span<const GraphNodeHandle> dependencies,
+    absl::Span<const GraphNodeDependency> dependencies,
     absl::AnyInvocable<void()> callback) {
   XLA_VLOG_DEVICE(2, stream_exec_->device_ordinal())
       << "Add host node to a graph " << graph_;
@@ -890,7 +890,7 @@ absl::StatusOr<GraphNodeHandle> CudaCommandBuffer::CreateHostNode(
 }
 
 absl::StatusOr<GraphNodeHandle> CudaCommandBuffer::CreateKernelNode(
-    absl::Span<const GraphNodeHandle> dependencies, StreamPriority priority,
+    absl::Span<const GraphNodeDependency> dependencies, StreamPriority priority,
     const ThreadDim& threads, const BlockDim& blocks,
     const std::optional<ClusterDim>& cluster_dims, const Kernel& kernel,
     const KernelArgsPackedArrayBase& args) {
@@ -915,7 +915,7 @@ absl::StatusOr<GraphNodeHandle> CudaCommandBuffer::CreateKernelNode(
 }
 
 absl::StatusOr<GraphNodeHandle> CudaCommandBuffer::CreateKernelNode(
-    absl::Span<const GraphNodeHandle> dependencies, StreamPriority priority,
+    absl::Span<const GraphNodeDependency> dependencies, StreamPriority priority,
     const ThreadDim& threads, const BlockDim& blocks,
     const std::optional<ClusterDim>& cluster_dims, const NativeKernel& kernel,
     const KernelArgsPackedArrayBase& args) {
@@ -1051,7 +1051,7 @@ absl::Status CudaCommandBuffer::UpdateKernelNode(
 }
 
 absl::StatusOr<GraphNodeHandle> CudaCommandBuffer::CreateEmptyNode(
-    absl::Span<const GraphNodeHandle> dependencies) {
+    absl::Span<const GraphNodeDependency> dependencies) {
   VLOG(2) << "Add empty node to a graph " << graph_ << "; deps("
           << dependencies.size()
           << "): " << FormatGraphNodeHandles(dependencies);

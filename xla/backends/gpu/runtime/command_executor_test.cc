@@ -104,7 +104,7 @@ class FakeRecordedCommand final : public se::CommandBuffer::Command {};
 class DependencyRecordingCmd final : public Command {
  public:
   explicit DependencyRecordingCmd(
-      std::vector<std::vector<const se::CommandBuffer::Command*>>*
+      std::vector<std::vector<se::CommandBuffer::Dependency>>*
           recorded_dependencies,
       Command::BufferUses uses = {})
       : recorded_dependencies_(recorded_dependencies), uses_(std::move(uses)) {}
@@ -128,7 +128,7 @@ class DependencyRecordingCmd final : public Command {
   BufferUses buffer_uses() const override { return uses_; }
 
  private:
-  std::vector<std::vector<const se::CommandBuffer::Command*>>*
+  std::vector<std::vector<se::CommandBuffer::Dependency>>*
       recorded_dependencies_;
   Command::BufferUses uses_;
   FakeRecordedCommand recorded_command_;
@@ -219,8 +219,7 @@ TEST(CommandExecutorTest, RequiresWarmupWithCommandBufferRequests) {
 }
 
 TEST(CommandExecutorTest, SerializeRecordUsesLinearPredecessorChain) {
-  std::vector<std::vector<const se::CommandBuffer::Command*>>
-      recorded_dependencies;
+  std::vector<std::vector<se::CommandBuffer::Dependency>> recorded_dependencies;
   CommandSequence commands;
   auto first = std::make_unique<DependencyRecordingCmd>(&recorded_dependencies);
   const se::CommandBuffer::Command* first_recorded = first->recorded_command();
@@ -282,9 +281,8 @@ TEST(CommandExecutorTest, EmptyExecutorRecordCreateForwardsDependencies) {
 
     FakeRecordedCommand dep0;
     FakeRecordedCommand dep1;
-    std::vector<const se::CommandBuffer::Command*> dependencies = {&dep0,
-                                                                   &dep1};
-    ASSERT_OK_AND_ASSIGN(std::vector<const se::CommandBuffer::Command*> sinks,
+    std::vector<se::CommandBuffer::Dependency> dependencies = {&dep0, &dep1};
+    ASSERT_OK_AND_ASSIGN(std::vector<se::CommandBuffer::Dependency> sinks,
                          executor.RecordCreate(execute_params, record_params,
                                                &command_buffer, dependencies));
     EXPECT_THAT(sinks, ::testing::ElementsAre(&dep0, &dep1));
@@ -311,12 +309,12 @@ TEST(CommandExecutorTest, NoOpCommandsForwardDependencies) {
   };
 
   FakeRecordedCommand ext_dep;
-  std::vector<const se::CommandBuffer::Command*> external_deps = {&ext_dep};
+  std::vector<se::CommandBuffer::Dependency> external_deps = {&ext_dep};
 
   // Source no-op followed by a command that records a real command.
   {
     auto command_buffer = make_command_buffer();
-    std::vector<std::vector<const se::CommandBuffer::Command*>>
+    std::vector<std::vector<se::CommandBuffer::Dependency>>
         recorded_dependencies;
     CommandSequence commands;
     commands.Emplace<FakeCmd>();
@@ -331,7 +329,7 @@ TEST(CommandExecutorTest, NoOpCommandsForwardDependencies) {
         CommandExecutor::Create(std::move(commands), kSerialize));
     Command::RecordParams record_params{state_manager};
     ASSERT_OK_AND_ASSIGN(
-        std::vector<const se::CommandBuffer::Command*> sinks,
+        std::vector<se::CommandBuffer::Dependency> sinks,
         executor.RecordCreate(execute_params, record_params,
                               command_buffer.get(), external_deps));
     ASSERT_EQ(recorded_dependencies.size(), 1);
@@ -349,7 +347,7 @@ TEST(CommandExecutorTest, NoOpCommandsForwardDependencies) {
         CommandExecutor::Create(std::move(commands), kSerialize));
     Command::RecordParams record_params{state_manager};
     ASSERT_OK_AND_ASSIGN(
-        std::vector<const se::CommandBuffer::Command*> sinks,
+        std::vector<se::CommandBuffer::Dependency> sinks,
         executor.RecordCreate(execute_params, record_params,
                               command_buffer.get(), external_deps));
     EXPECT_THAT(sinks, ::testing::ElementsAre(&ext_dep));
@@ -358,7 +356,7 @@ TEST(CommandExecutorTest, NoOpCommandsForwardDependencies) {
   // Real command followed by a no-op sink forwards the real command.
   {
     auto command_buffer = make_command_buffer();
-    std::vector<std::vector<const se::CommandBuffer::Command*>>
+    std::vector<std::vector<se::CommandBuffer::Dependency>>
         recorded_dependencies;
     CommandSequence commands;
     auto first =
@@ -373,7 +371,7 @@ TEST(CommandExecutorTest, NoOpCommandsForwardDependencies) {
         CommandExecutor::Create(std::move(commands), kSerialize));
     Command::RecordParams record_params{state_manager};
     ASSERT_OK_AND_ASSIGN(
-        std::vector<const se::CommandBuffer::Command*> sinks,
+        std::vector<se::CommandBuffer::Dependency> sinks,
         executor.RecordCreate(execute_params, record_params,
                               command_buffer.get(), external_deps));
     EXPECT_THAT(sinks, ::testing::ElementsAre(first_recorded));
@@ -407,8 +405,8 @@ TEST(CommandExecutorTest, NoOpCommandsDeduplicateDependencies) {
 
   FakeRecordedCommand ext_dep0;
   FakeRecordedCommand ext_dep1;
-  std::vector<const se::CommandBuffer::Command*> external_deps = {&ext_dep0,
-                                                                  &ext_dep1};
+  std::vector<se::CommandBuffer::Dependency> external_deps = {&ext_dep0,
+                                                              &ext_dep1};
 
   // Parallel no-op sinks forwarding the same external dependencies deduplicate
   // the returned sink list while preserving order.
@@ -424,7 +422,7 @@ TEST(CommandExecutorTest, NoOpCommandsDeduplicateDependencies) {
         CommandExecutor::Create(std::move(commands), kConcurrent));
     Command::RecordParams record_params{state_manager};
     ASSERT_OK_AND_ASSIGN(
-        std::vector<const se::CommandBuffer::Command*> sinks,
+        std::vector<se::CommandBuffer::Dependency> sinks,
         executor.RecordCreate(execute_params, record_params,
                               command_buffer.get(), external_deps));
     EXPECT_THAT(sinks, ::testing::ElementsAre(&ext_dep0, &ext_dep1));
@@ -434,7 +432,7 @@ TEST(CommandExecutorTest, NoOpCommandsDeduplicateDependencies) {
   // the resolved dependency list while preserving order.
   {
     auto command_buffer = make_command_buffer();
-    std::vector<std::vector<const se::CommandBuffer::Command*>>
+    std::vector<std::vector<se::CommandBuffer::Dependency>>
         recorded_dependencies;
     CommandSequence commands;
     commands.Emplace<FakeCmd>(
@@ -454,7 +452,7 @@ TEST(CommandExecutorTest, NoOpCommandsDeduplicateDependencies) {
         CommandExecutor::Create(std::move(commands), kConcurrent));
     Command::RecordParams record_params{state_manager};
     ASSERT_OK_AND_ASSIGN(
-        std::vector<const se::CommandBuffer::Command*> sinks,
+        std::vector<se::CommandBuffer::Dependency> sinks,
         executor.RecordCreate(execute_params, record_params,
                               command_buffer.get(), external_deps));
     ASSERT_EQ(recorded_dependencies.size(), 1);

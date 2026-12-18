@@ -45,14 +45,14 @@ class MockCommandBuffer : public CommandBuffer {
   MockCommandBuffer() = default;
 
   MOCK_METHOD(absl::StatusOr<const Command*>, CreateEmptyCmd,
-              (absl::Span<const Command* const> dependencies,
+              (absl::Span<const Dependency> dependencies,
                StreamPriority priority),
               (override));
   MOCK_METHOD(absl::StatusOr<const Command*>, CreateLaunch,
               (const ThreadDim& threads, const BlockDim& blocks,
                const std::optional<ClusterDim>& cluster_dims,
                const Kernel& kernel, const KernelArgs& args,
-               absl::Span<const Command* const> dependencies,
+               absl::Span<const Dependency> dependencies,
                StreamPriority priority),
               (override));
   MOCK_METHOD(absl::StatusOr<const Command*>, CreateLaunch,
@@ -60,7 +60,7 @@ class MockCommandBuffer : public CommandBuffer {
                const std::optional<ClusterDim>& cluster_dims,
                const NativeKernel& kernel,
                const KernelArgsPackedArrayBase& args,
-               absl::Span<const Command* const> dependencies,
+               absl::Span<const Dependency> dependencies,
                StreamPriority priority),
               (override));
   MOCK_METHOD(absl::Status, UpdateLaunch,
@@ -78,14 +78,14 @@ class MockCommandBuffer : public CommandBuffer {
               (override));
   MOCK_METHOD(absl::StatusOr<const Command*>, CreateChildCommand,
               (const CommandBuffer& nested,
-               absl::Span<const Command* const> dependencies),
+               absl::Span<const Dependency> dependencies),
               (override));
   MOCK_METHOD(absl::Status, UpdateChildCommand,
               (const Command* command, const CommandBuffer& nested),
               (override));
   MOCK_METHOD(absl::StatusOr<const Command*>, CreateChildCommand,
               (absl::AnyInvocable<absl::Status(CommandBuffer*)> record_fn,
-               absl::Span<const Command* const> dependencies),
+               absl::Span<const Dependency> dependencies),
               (override));
   MOCK_METHOD(absl::Status, UpdateChildCommand,
               (const Command* command,
@@ -93,7 +93,7 @@ class MockCommandBuffer : public CommandBuffer {
               (override));
   MOCK_METHOD(absl::StatusOr<const Command*>, CreateMemcpyD2D,
               (DeviceAddressBase * dst, const DeviceAddressBase& src,
-               uint64_t size, absl::Span<const Command* const> dependencies),
+               uint64_t size, absl::Span<const Dependency> dependencies),
               (override));
   MOCK_METHOD(absl::Status, UpdateMemcpyD2D,
               (const Command* command, DeviceAddressBase* dst,
@@ -101,7 +101,7 @@ class MockCommandBuffer : public CommandBuffer {
               (override));
   MOCK_METHOD(absl::StatusOr<const Command*>, CreateMemcpyD2H,
               (void* dst, const DeviceAddressBase& src, uint64_t size,
-               absl::Span<const Command* const> dependencies),
+               absl::Span<const Dependency> dependencies),
               (override));
   MOCK_METHOD(absl::Status, UpdateMemcpyD2H,
               (const Command* command, void* dst, const DeviceAddressBase& src,
@@ -109,7 +109,7 @@ class MockCommandBuffer : public CommandBuffer {
               (override));
   MOCK_METHOD(absl::StatusOr<const Command*>, CreateMemcpyH2D,
               (DeviceAddressBase * dst, const void* src, uint64_t size,
-               absl::Span<const Command* const> dependencies),
+               absl::Span<const Dependency> dependencies),
               (override));
   MOCK_METHOD(absl::Status, UpdateMemcpyH2D,
               (const Command* command, DeviceAddressBase* dst, const void* src,
@@ -117,8 +117,7 @@ class MockCommandBuffer : public CommandBuffer {
               (override));
   MOCK_METHOD(absl::StatusOr<const Command*>, CreateMemset,
               (DeviceAddressBase * dst, BitPattern bit_pattern,
-               size_t num_elements,
-               absl::Span<const Command* const> dependencies),
+               size_t num_elements, absl::Span<const Dependency> dependencies),
               (override));
   MOCK_METHOD(absl::Status, UpdateMemset,
               (const Command* command, DeviceAddressBase* dst,
@@ -126,7 +125,7 @@ class MockCommandBuffer : public CommandBuffer {
               (override));
   MOCK_METHOD(absl::StatusOr<const Command*>, CreateDnnGraphCommand,
               (dnn::DnnGraph&, Stream&, absl::Span<DeviceAddressBase> operands,
-               absl::Span<const Command* const> dependencies),
+               absl::Span<const Dependency> dependencies),
               (override));
   MOCK_METHOD(absl::Status, UpdateDnnGraphCommand,
               (const Command*, dnn::DnnGraph&, Stream&,
@@ -135,12 +134,12 @@ class MockCommandBuffer : public CommandBuffer {
   MOCK_METHOD(absl::StatusOr<const Command*>, CreateCase,
               (DeviceAddress<int32_t> index,
                std::vector<CreateCommands> create_branches,
-               absl::Span<const Command* const> dependencies),
+               absl::Span<const Dependency> dependencies),
               (override));
   MOCK_METHOD(absl::StatusOr<const Command*>, CreateCase,
               (DeviceAddress<bool> index,
                std::vector<CreateCommands> create_branches,
-               absl::Span<const Command* const> dependencies),
+               absl::Span<const Dependency> dependencies),
               (override));
   MOCK_METHOD(absl::Status, UpdateCase,
               (const Command* command, DeviceAddress<int32_t> index,
@@ -153,7 +152,7 @@ class MockCommandBuffer : public CommandBuffer {
   MOCK_METHOD(absl::StatusOr<const Command*>, CreateWhile,
               (DeviceAddress<bool> pred, CreateCommands create_cond,
                CreateCommands create_body,
-               absl::Span<const Command* const> dependencies),
+               absl::Span<const Dependency> dependencies),
               (override));
   MOCK_METHOD(absl::Status, UpdateWhile,
               (const Command* command, DeviceAddress<bool> pred,
@@ -161,7 +160,7 @@ class MockCommandBuffer : public CommandBuffer {
               (override));
   MOCK_METHOD(absl::StatusOr<const Command*>, CreateHost,
               (absl::AnyInvocable<void()> callback,
-               absl::Span<const Command* const> dependencies),
+               absl::Span<const Dependency> dependencies),
               (override));
   MOCK_METHOD(absl::Status, SetPriority, (StreamPriority priority), (override));
   MOCK_METHOD(absl::Status, Submit, (Stream * stream), (override));

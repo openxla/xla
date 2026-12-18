@@ -82,7 +82,7 @@ class CudaCommandBuffer final : public GpuCommandBuffer {
       absl::Span<const GraphConditionalHandle> conditionals,
       DeviceAddress<uint8_t> index, bool index_is_bool, int32_t batch_offset,
       bool enable_conditional_default,
-      absl::Span<const GraphNodeHandle> dependencies) override;
+      absl::Span<const GraphNodeDependency> dependencies) override;
 
   absl::Status UpdateSetCaseConditionNode(
       GraphNodeHandle handle,
@@ -92,7 +92,7 @@ class CudaCommandBuffer final : public GpuCommandBuffer {
 
   absl::StatusOr<GraphNodeHandle> CreateSetWhileConditionNode(
       GraphConditionalHandle conditional, DeviceAddress<bool> predicate,
-      absl::Span<const GraphNodeHandle> dependencies) override;
+      absl::Span<const GraphNodeDependency> dependencies) override;
 
   absl::Status UpdateSetWhileConditionNode(
       GraphNodeHandle handle, GraphConditionalHandle conditional,
@@ -105,11 +105,11 @@ class CudaCommandBuffer final : public GpuCommandBuffer {
   absl::StatusOr<NoOpKernel*> GetNoOpKernel();
 
   absl::StatusOr<GraphConditionalNodeHandle> CreateConditionalNode(
-      absl::Span<const GraphNodeHandle> dependencies,
+      absl::Span<const GraphNodeDependency> dependencies,
       GraphConditionalHandle conditional, ConditionType type) override;
 
   absl::StatusOr<GraphNodeHandle> CreateMemsetNode(
-      absl::Span<const GraphNodeHandle> dependencies,
+      absl::Span<const GraphNodeDependency> dependencies,
       DeviceAddressBase destination, BitPattern bit_pattern,
       size_t num_elements) override;
 
@@ -119,7 +119,7 @@ class CudaCommandBuffer final : public GpuCommandBuffer {
                                 size_t num_elements) override;
 
   absl::StatusOr<GraphNodeHandle> CreateMemcpyD2DNode(
-      absl::Span<const GraphNodeHandle> dependencies,
+      absl::Span<const GraphNodeDependency> dependencies,
       DeviceAddressBase destination, DeviceAddressBase source,
       uint64_t size) override;
 
@@ -129,7 +129,7 @@ class CudaCommandBuffer final : public GpuCommandBuffer {
                                    uint64_t size) override;
 
   absl::StatusOr<GraphNodeHandle> CreateMemcpyD2HNode(
-      absl::Span<const GraphNodeHandle> dependencies, void* destination,
+      absl::Span<const GraphNodeDependency> dependencies, void* destination,
       DeviceAddressBase source, uint64_t size) override;
 
   absl::Status UpdateMemcpyD2HNode(GraphNodeHandle node_handle,
@@ -137,7 +137,7 @@ class CudaCommandBuffer final : public GpuCommandBuffer {
                                    uint64_t size) override;
 
   absl::StatusOr<GraphNodeHandle> CreateMemcpyH2DNode(
-      absl::Span<const GraphNodeHandle> dependencies,
+      absl::Span<const GraphNodeDependency> dependencies,
       DeviceAddressBase destination, const void* source,
       uint64_t size) override;
 
@@ -153,32 +153,33 @@ class CudaCommandBuffer final : public GpuCommandBuffer {
                                   GraphNodeHandle) override;
 
   absl::StatusOr<GraphNodeHandle> CreateClonedChildNode(
-      absl::Span<const GraphNodeHandle> dependencies,
+      absl::Span<const GraphNodeDependency> dependencies,
       const CommandBuffer& nested) override;
 
   absl::StatusOr<GraphNodeHandle> CreateMovedChildNode(
-      absl::Span<const GraphNodeHandle> dependencies,
+      absl::Span<const GraphNodeDependency> dependencies,
       CommandBuffer* nested) override;
   // Version specific implementation of CreateMovedChildNode.
   absl::StatusOr<GraphNodeHandle> CreateMovedChildNodeImpl(
-      absl::Span<const GraphNodeHandle> dependencies, CommandBuffer* nested);
+      absl::Span<const GraphNodeDependency> dependencies,
+      CommandBuffer* nested);
 
   absl::Status UpdateClonedChildNode(GraphNodeHandle node_handle,
                                      const CommandBuffer& nested) override;
 
   absl::StatusOr<GraphNodeHandle> CreateHostNode(
-      absl::Span<const GraphNodeHandle> dependencies,
+      absl::Span<const GraphNodeDependency> dependencies,
       absl::AnyInvocable<void()> callback) override;
 
   absl::StatusOr<GraphNodeHandle> CreateKernelNode(
-      absl::Span<const GraphNodeHandle> dependencies, StreamPriority priority,
-      const ThreadDim& threads, const BlockDim& blocks,
+      absl::Span<const GraphNodeDependency> dependencies,
+      StreamPriority priority, const ThreadDim& threads, const BlockDim& blocks,
       const std::optional<ClusterDim>& cluster_dims, const Kernel& kernel,
       const KernelArgsPackedArrayBase& args) override;
 
   absl::StatusOr<GraphNodeHandle> CreateKernelNode(
-      absl::Span<const GraphNodeHandle> dependencies, StreamPriority priority,
-      const ThreadDim& threads, const BlockDim& blocks,
+      absl::Span<const GraphNodeDependency> dependencies,
+      StreamPriority priority, const ThreadDim& threads, const BlockDim& blocks,
       const std::optional<ClusterDim>& cluster_dims, const NativeKernel& kernel,
       const KernelArgsPackedArrayBase& args) override;
 
@@ -197,7 +198,7 @@ class CudaCommandBuffer final : public GpuCommandBuffer {
                                 const KernelArgsPackedArrayBase& args) override;
 
   absl::StatusOr<GraphNodeHandle> CreateEmptyNode(
-      absl::Span<const GraphNodeHandle> dependencies) override;
+      absl::Span<const GraphNodeDependency> dependencies) override;
 
   absl::Status Trace(
       Stream* stream,
@@ -256,7 +257,7 @@ class CudaCommandBuffer final : public GpuCommandBuffer {
   // to all versions.
   // Helper to print a list of graph conditional handles for debugging
   static std::string FormatGraphNodeHandles(
-      absl::Span<const GraphNodeHandle> handles);
+      absl::Span<const GraphNodeDependency> handles);
   // Converts a CUDA specific CUgraphNode into a platform independent
   // GraphNodeHandle.
   static GraphNodeHandle FromCudaGraphHandle(CUgraphNode handle);
@@ -265,7 +266,7 @@ class CudaCommandBuffer final : public GpuCommandBuffer {
   static GraphConditionalHandle FromCudaGraphHandle(
       CUgraphConditionalHandle handle);
   static std::vector<CUgraphNode> ToCudaGraphHandles(
-      absl::Span<const GraphNodeHandle> opaque_handles);
+      absl::Span<const GraphNodeDependency> opaque_handles);
 
   // A signature of a device kernels updating conditional handle(s).
   using SetCaseConditionKernel =

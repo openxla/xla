@@ -77,11 +77,12 @@ hipGraphNode_t ToHipGraphHandle(GpuCommandBuffer::GraphNodeHandle handle) {
 // Converts a list of platform independent GraphNodeHandles into a list of
 // HIP specific hipGraphNode_t.
 std::vector<hipGraphNode_t> ToHipGraphHandles(
-    absl::Span<const GraphNodeHandle> opaque_handles) {
+    absl::Span<const GpuCommandBuffer::GraphNodeDependency> opaque_handles) {
   std::vector<hipGraphNode_t> handles;
   handles.reserve(opaque_handles.size());
-  for (const GraphNodeHandle opaque_handle : opaque_handles) {
-    handles.push_back(ToHipGraphHandle(opaque_handle));
+  for (const GpuCommandBuffer::GraphNodeDependency& opaque_handle :
+       opaque_handles) {
+    handles.push_back(ToHipGraphHandle(opaque_handle.handle));
   }
   return handles;
 }
@@ -126,7 +127,7 @@ absl::StatusOr<std::unique_ptr<RocmCommandBuffer>> RocmCommandBuffer::Create(
 
 absl::StatusOr<GpuCommandBuffer::GraphConditionalNodeHandle>
 RocmCommandBuffer::CreateConditionalNode(
-    absl::Span<const GraphNodeHandle> dependencies,
+    absl::Span<const GraphNodeDependency> dependencies,
     GraphConditionalHandle conditional, ConditionType type) {
   return absl::UnimplementedError("Conditionals are not supported on ROCM.");
 }
@@ -135,7 +136,7 @@ absl::StatusOr<GraphNodeHandle> RocmCommandBuffer::CreateSetCaseConditionNode(
     absl::Span<const GraphConditionalHandle> conditionals,
     DeviceAddress<uint8_t> index, bool index_is_bool, int32_t batch_offset,
     bool enable_conditional_default,
-    absl::Span<const GraphNodeHandle> dependencies) {
+    absl::Span<const GraphNodeDependency> dependencies) {
   return absl::UnimplementedError("Conditionals are not supported on ROCM.");
 }
 
@@ -149,7 +150,7 @@ absl::Status RocmCommandBuffer::UpdateSetCaseConditionNode(
 
 absl::StatusOr<GraphNodeHandle> RocmCommandBuffer::CreateSetWhileConditionNode(
     GraphConditionalHandle conditional, DeviceAddress<bool> predicate,
-    absl::Span<const GraphNodeHandle> dependencies) {
+    absl::Span<const GraphNodeDependency> dependencies) {
   return absl::UnimplementedError("Conditionals are not supported on ROCM.");
 }
 
@@ -160,7 +161,7 @@ absl::Status RocmCommandBuffer::UpdateSetWhileConditionNode(
 }
 
 absl::StatusOr<GraphNodeHandle> RocmCommandBuffer::CreateMemsetNode(
-    absl::Span<const GraphNodeHandle> dependencies,
+    absl::Span<const GraphNodeDependency> dependencies,
     DeviceAddressBase destination, BitPattern bit_pattern,
     size_t num_elements) {
   VLOG(2) << "Add memset node to a graph " << graph_
@@ -210,7 +211,7 @@ absl::Status RocmCommandBuffer::UpdateMemsetNode(GraphNodeHandle node_handle,
 }
 
 absl::StatusOr<GraphNodeHandle> RocmCommandBuffer::CreateMemcpyD2DNode(
-    absl::Span<const GraphNodeHandle> dependencies,
+    absl::Span<const GraphNodeDependency> dependencies,
     DeviceAddressBase destination, DeviceAddressBase source, uint64_t size) {
   VLOG(2) << "Add memcpy d2d node to a graph " << graph_
           << "; dst: " << destination.opaque() << "; src: " << source.opaque()
@@ -243,7 +244,7 @@ absl::Status RocmCommandBuffer::UpdateMemcpyD2DNode(
 }
 
 absl::StatusOr<GraphNodeHandle> RocmCommandBuffer::CreateMemcpyD2HNode(
-    absl::Span<const GraphNodeHandle> dependencies, void* destination,
+    absl::Span<const GraphNodeDependency> dependencies, void* destination,
     DeviceAddressBase source, uint64_t size) {
   VLOG(2) << "Add memcpy d2h node to a graph " << graph_
           << "; dst: " << destination << "; src: " << source.opaque()
@@ -275,7 +276,7 @@ absl::Status RocmCommandBuffer::UpdateMemcpyD2HNode(GraphNodeHandle node_handle,
 }
 
 absl::StatusOr<GraphNodeHandle> RocmCommandBuffer::CreateMemcpyH2DNode(
-    absl::Span<const GraphNodeHandle> dependencies,
+    absl::Span<const GraphNodeDependency> dependencies,
     DeviceAddressBase destination, const void* source, uint64_t size) {
   VLOG(2) << "Add memcpy h2d node to a graph " << graph_
           << "; dst: " << destination.opaque() << "; src: " << source
@@ -308,7 +309,7 @@ absl::Status RocmCommandBuffer::UpdateMemcpyH2DNode(
 }
 
 absl::StatusOr<GraphNodeHandle> RocmCommandBuffer::CreateClonedChildNode(
-    absl::Span<const GraphNodeHandle> dependencies,
+    absl::Span<const GraphNodeDependency> dependencies,
     const CommandBuffer& nested) {
   auto& child_command_buffer =
       absl::down_cast<RocmCommandBuffer&>(const_cast<CommandBuffer&>(nested));
@@ -330,7 +331,7 @@ absl::StatusOr<GraphNodeHandle> RocmCommandBuffer::CreateClonedChildNode(
 }
 
 absl::StatusOr<GraphNodeHandle> RocmCommandBuffer::CreateMovedChildNode(
-    absl::Span<const GraphNodeHandle> dependencies, CommandBuffer* nested) {
+    absl::Span<const GraphNodeDependency> dependencies, CommandBuffer* nested) {
   return absl::UnimplementedError("Moved child nodes are not supported");
 }
 
@@ -348,7 +349,7 @@ absl::Status RocmCommandBuffer::UpdateClonedChildNode(
 }
 
 absl::StatusOr<GraphNodeHandle> RocmCommandBuffer::CreateKernelNode(
-    absl::Span<const GraphNodeHandle> dependencies, StreamPriority priority,
+    absl::Span<const GraphNodeDependency> dependencies, StreamPriority priority,
     const ThreadDim& threads, const BlockDim& blocks,
     const std::optional<ClusterDim>& cluster_dims, const Kernel& kernel,
     const KernelArgsPackedArrayBase& args) {
@@ -367,7 +368,7 @@ absl::StatusOr<GraphNodeHandle> RocmCommandBuffer::CreateKernelNode(
 }
 
 absl::StatusOr<GraphNodeHandle> RocmCommandBuffer::CreateKernelNode(
-    absl::Span<const GraphNodeHandle> dependencies, StreamPriority priority,
+    absl::Span<const GraphNodeDependency> dependencies, StreamPriority priority,
     const ThreadDim& threads, const BlockDim& blocks,
     const std::optional<ClusterDim>& cluster_dims, const NativeKernel& kernel,
     const KernelArgsPackedArrayBase& args) {
@@ -462,7 +463,7 @@ absl::Status RocmCommandBuffer::UpdateKernelNode(
 }
 
 absl::StatusOr<GraphNodeHandle> RocmCommandBuffer::CreateEmptyNode(
-    absl::Span<const GraphNodeHandle> dependencies) {
+    absl::Span<const GraphNodeDependency> dependencies) {
   VLOG(2) << "Add empty node to a graph " << graph_
           << "; deps: " << dependencies.size();
 

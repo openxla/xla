@@ -67,6 +67,18 @@ class GpuCommandBuffer : public CommandBuffer {
   // define it.
   using GraphNodeHandle = GraphNodeHandleOpaque*;
 
+  // A graph node dependency with its ordering kind.
+  struct GraphNodeDependency {
+    GraphNodeHandle handle = nullptr;
+    DependencyKind kind = DependencyKind::kExecution;
+
+    GraphNodeDependency() = default;
+    GraphNodeDependency(  // NOLINT(google-explicit-constructor)
+        GraphNodeHandle handle,
+        DependencyKind kind = DependencyKind::kExecution)
+        : handle(handle), kind(kind) {}
+  };
+
   // A graph conditional handle is an opaque handle that is tied to a nested
   // command buffer. Its value determines whether the nested command buffer is
   // executed or not. Set condition functions will update the conditional
@@ -126,20 +138,20 @@ class GpuCommandBuffer : public CommandBuffer {
   using CommandBuffer::UpdateLaunch;
 
   absl::StatusOr<const Command*> CreateEmptyCmd(
-      absl::Span<const Command* const> dependencies,
+      absl::Span<const Dependency> dependencies,
       StreamPriority priority) override;
 
   absl::StatusOr<const Command*> CreateLaunch(
       const ThreadDim& threads, const BlockDim& blocks,
       const std::optional<ClusterDim>& cluster_dims, const Kernel& kernel,
-      const KernelArgs& args, absl::Span<const Command* const> dependencies,
+      const KernelArgs& args, absl::Span<const Dependency> dependencies,
       StreamPriority priority) override;
 
   absl::StatusOr<const Command*> CreateLaunch(
       const ThreadDim& threads, const BlockDim& blocks,
       const std::optional<ClusterDim>& cluster_dims, const NativeKernel& kernel,
       const KernelArgsPackedArrayBase& args,
-      absl::Span<const Command* const> dependencies,
+      absl::Span<const Dependency> dependencies,
       StreamPriority priority) override;
 
   absl::Status UpdateLaunch(const Command* command, const ThreadDim& threads,
@@ -156,14 +168,14 @@ class GpuCommandBuffer : public CommandBuffer {
 
   absl::StatusOr<const Command*> CreateChildCommand(
       const CommandBuffer& nested,
-      absl::Span<const Command* const> dependencies) override;
+      absl::Span<const Dependency> dependencies) override;
 
   absl::Status UpdateChildCommand(const Command* command,
                                   const CommandBuffer& nested) override;
 
   absl::StatusOr<const Command*> CreateChildCommand(
       absl::AnyInvocable<absl::Status(CommandBuffer*)> record_fn,
-      absl::Span<const Command* const> dependencies) override;
+      absl::Span<const Dependency> dependencies) override;
 
   absl::Status UpdateChildCommand(
       const Command* command,
@@ -171,7 +183,7 @@ class GpuCommandBuffer : public CommandBuffer {
 
   absl::StatusOr<const Command*> CreateMemcpyD2D(
       DeviceAddressBase* dst, const DeviceAddressBase& src, uint64_t size,
-      absl::Span<const Command* const> dependencies) override;
+      absl::Span<const Dependency> dependencies) override;
 
   absl::Status UpdateMemcpyD2D(const Command* command, DeviceAddressBase* dst,
                                const DeviceAddressBase& src,
@@ -179,7 +191,7 @@ class GpuCommandBuffer : public CommandBuffer {
 
   absl::StatusOr<const Command*> CreateMemcpyD2H(
       void* dst, const DeviceAddressBase& src, uint64_t size,
-      absl::Span<const Command* const> dependencies) override;
+      absl::Span<const Dependency> dependencies) override;
 
   absl::Status UpdateMemcpyD2H(const Command* command, void* dst,
                                const DeviceAddressBase& src,
@@ -187,14 +199,14 @@ class GpuCommandBuffer : public CommandBuffer {
 
   absl::StatusOr<const Command*> CreateMemcpyH2D(
       DeviceAddressBase* dst, const void* src, uint64_t size,
-      absl::Span<const Command* const> dependencies) override;
+      absl::Span<const Dependency> dependencies) override;
 
   absl::Status UpdateMemcpyH2D(const Command* command, DeviceAddressBase* dst,
                                const void* src, uint64_t size) override;
 
   absl::StatusOr<const Command*> CreateMemset(
       DeviceAddressBase* dst, BitPattern bit_pattern, size_t num_elements,
-      absl::Span<const Command* const> dependencies) override;
+      absl::Span<const Dependency> dependencies) override;
 
   absl::Status UpdateMemset(const Command* command, DeviceAddressBase* dst,
                             const BitPattern& bit_pattern,
@@ -202,7 +214,7 @@ class GpuCommandBuffer : public CommandBuffer {
 
   absl::StatusOr<const Command*> CreateDnnGraphCommand(
       dnn::DnnGraph&, Stream&, absl::Span<DeviceAddressBase> operands,
-      absl::Span<const Command* const> dependencies) override;
+      absl::Span<const Dependency> dependencies) override;
 
   absl::Status UpdateDnnGraphCommand(
       const Command*, dnn::DnnGraph&, Stream&,
@@ -210,11 +222,11 @@ class GpuCommandBuffer : public CommandBuffer {
 
   absl::StatusOr<const Command*> CreateCase(
       DeviceAddress<int32_t> index, std::vector<CreateCommands> create_branches,
-      absl::Span<const Command* const> dependencies) override;
+      absl::Span<const Dependency> dependencies) override;
 
   absl::StatusOr<const Command*> CreateCase(
       DeviceAddress<bool> index, std::vector<CreateCommands> create_branches,
-      absl::Span<const Command* const> dependencies) override;
+      absl::Span<const Dependency> dependencies) override;
 
   absl::Status UpdateCase(const Command* command, DeviceAddress<int32_t> index,
                           std::vector<UpdateCommands> update_branches) override;
@@ -225,7 +237,7 @@ class GpuCommandBuffer : public CommandBuffer {
   absl::StatusOr<const Command*> CreateWhile(
       DeviceAddress<bool> pred, CreateCommands create_cond,
       CreateCommands create_body,
-      absl::Span<const Command* const> dependencies) override;
+      absl::Span<const Dependency> dependencies) override;
 
   absl::Status UpdateWhile(const Command* command, DeviceAddress<bool> pred,
                            UpdateCommands update_cond,
@@ -233,7 +245,7 @@ class GpuCommandBuffer : public CommandBuffer {
 
   absl::StatusOr<const Command*> CreateHost(
       absl::AnyInvocable<void()> callback,
-      absl::Span<const Command* const> dependencies) override;
+      absl::Span<const Dependency> dependencies) override;
 
   absl::Status Finalize() override;
   absl::Status Update() override;
@@ -254,7 +266,7 @@ class GpuCommandBuffer : public CommandBuffer {
   static int64_t NotifyExecCreated();
   static int64_t NotifyExecDestroyed();
 
-  using Dependencies = absl::InlinedVector<GraphNodeHandle, 1>;
+  using Dependencies = absl::InlinedVector<GraphNodeDependency, 1>;
 
  private:
   absl::StatusOr<std::vector<GraphConditionalHandle>> CreateConditionalHandles(
@@ -272,7 +284,7 @@ class GpuCommandBuffer : public CommandBuffer {
       absl::Span<const GraphConditionalHandle> conditionals,
       DeviceAddress<uint8_t> index, bool index_is_bool, int32_t batch_offset,
       bool enable_conditional_default,
-      absl::Span<const GraphNodeHandle> dependencies) = 0;
+      absl::Span<const GraphNodeDependency> dependencies) = 0;
 
   virtual absl::Status UpdateSetCaseConditionNode(
       GraphNodeHandle handle,
@@ -285,7 +297,7 @@ class GpuCommandBuffer : public CommandBuffer {
   // 1, otherwise to 0.
   virtual absl::StatusOr<GraphNodeHandle> CreateSetWhileConditionNode(
       GraphConditionalHandle conditional, DeviceAddress<bool> predicate,
-      absl::Span<const GraphNodeHandle> dependencies) = 0;
+      absl::Span<const GraphNodeDependency> dependencies) = 0;
 
   virtual absl::Status UpdateSetWhileConditionNode(
       GraphNodeHandle handle, GraphConditionalHandle conditional,
@@ -298,7 +310,7 @@ class GpuCommandBuffer : public CommandBuffer {
       const ThreadDim& threads, const BlockDim& blocks,
       const std::optional<ClusterDim>& cluster_dims, const Kernel& kernel,
       const KernelArgsPackedArrayBase& packed_args,
-      absl::Span<const Command* const> dependencies,
+      absl::Span<const Dependency> dependencies,
       StreamPriority priority = StreamPriority::Default);
 
   // Updates a kernel launch command with packed arguments.
@@ -323,7 +335,7 @@ class GpuCommandBuffer : public CommandBuffer {
   absl::StatusOr<const Command*> CreateCase(
       DeviceAddress<uint8_t> index, bool index_is_bool,
       std::vector<CreateCommands> create_branches,
-      absl::Span<const Command* const> dependencies);
+      absl::Span<const Dependency> dependencies);
 
   absl::Status UpdateCase(const Command* command, DeviceAddress<uint8_t> index,
                           bool index_is_bool,
@@ -338,9 +350,10 @@ class GpuCommandBuffer : public CommandBuffer {
     return commands_.back().get();
   }
 
-  // Converts a list of command dependencies to a list of graph node handles.
-  std::vector<GraphNodeHandle> ToGraphNodeDependencies(
-      absl::Span<const Command* const> dependencies);
+  // Converts a list of command dependencies to a list of graph node
+  // dependencies.
+  std::vector<GraphNodeDependency> ToGraphNodeDependencies(
+      absl::Span<const Dependency> dependencies);
 
   //===--------------------------------------------------------------------===//
   // APIs for creating and updating underlying GPU graph nodes.
@@ -348,17 +361,17 @@ class GpuCommandBuffer : public CommandBuffer {
 
   // Adds a new empty node to the underlying graph.
   virtual absl::StatusOr<GraphNodeHandle> CreateEmptyNode(
-      absl::Span<const GraphNodeHandle> dependencies) = 0;
+      absl::Span<const GraphNodeDependency> dependencies) = 0;
 
   // Adds a new conditional node to the graph and creates a corresponding
   // nested command buffer.
   virtual absl::StatusOr<GraphConditionalNodeHandle> CreateConditionalNode(
-      absl::Span<const GraphNodeHandle> dependencies,
+      absl::Span<const GraphNodeDependency> dependencies,
       GraphConditionalHandle conditional, ConditionType type) = 0;
 
   // Adds a new memset node to the underlying graph.
   virtual absl::StatusOr<GraphNodeHandle> CreateMemsetNode(
-      absl::Span<const GraphNodeHandle> dependencies,
+      absl::Span<const GraphNodeDependency> dependencies,
       DeviceAddressBase destination, BitPattern bit_pattern,
       size_t num_elements) = 0;
 
@@ -371,7 +384,7 @@ class GpuCommandBuffer : public CommandBuffer {
 
   // Adds a new memcpy node to the graph.
   virtual absl::StatusOr<GraphNodeHandle> CreateMemcpyD2DNode(
-      absl::Span<const GraphNodeHandle> dependencies,
+      absl::Span<const GraphNodeDependency> dependencies,
       DeviceAddressBase destination, DeviceAddressBase source,
       uint64_t size) = 0;
 
@@ -381,7 +394,7 @@ class GpuCommandBuffer : public CommandBuffer {
                                            uint64_t size) = 0;
 
   virtual absl::StatusOr<GraphNodeHandle> CreateMemcpyD2HNode(
-      absl::Span<const GraphNodeHandle> dependencies, void* destination,
+      absl::Span<const GraphNodeDependency> dependencies, void* destination,
       DeviceAddressBase source, uint64_t size) = 0;
 
   virtual absl::Status UpdateMemcpyD2HNode(GraphNodeHandle node_handle,
@@ -390,7 +403,7 @@ class GpuCommandBuffer : public CommandBuffer {
                                            uint64_t size) = 0;
 
   virtual absl::StatusOr<GraphNodeHandle> CreateMemcpyH2DNode(
-      absl::Span<const GraphNodeHandle> dependencies,
+      absl::Span<const GraphNodeDependency> dependencies,
       DeviceAddressBase destination, const void* source, uint64_t size) = 0;
 
   virtual absl::Status UpdateMemcpyH2DNode(GraphNodeHandle node_handle,
@@ -408,7 +421,7 @@ class GpuCommandBuffer : public CommandBuffer {
   // Adds a new nested command node to the graph by cloning nested command
   // buffer graph into the underlying graph.
   virtual absl::StatusOr<GraphNodeHandle> CreateClonedChildNode(
-      absl::Span<const GraphNodeHandle> dependencies,
+      absl::Span<const GraphNodeDependency> dependencies,
       const CommandBuffer& nested) = 0;
 
   // Adds a new nested command node to the graph by moving nested command buffer
@@ -418,7 +431,7 @@ class GpuCommandBuffer : public CommandBuffer {
   // execution. This enables efficient child command updates, withiut having to
   // replace the whole graph.
   virtual absl::StatusOr<GraphNodeHandle> CreateMovedChildNode(
-      absl::Span<const GraphNodeHandle> dependencies,
+      absl::Span<const GraphNodeDependency> dependencies,
       CommandBuffer* nested) = 0;
 
   // Updates an existing child node that was created by cloning a command
@@ -428,14 +441,14 @@ class GpuCommandBuffer : public CommandBuffer {
 
   // Adds a new kernel launch node to the graph.
   virtual absl::StatusOr<GraphNodeHandle> CreateKernelNode(
-      absl::Span<const GraphNodeHandle> dependencies, StreamPriority priority,
-      const ThreadDim& threads, const BlockDim& blocks,
+      absl::Span<const GraphNodeDependency> dependencies,
+      StreamPriority priority, const ThreadDim& threads, const BlockDim& blocks,
       const std::optional<ClusterDim>& cluster_dims, const Kernel& kernel,
       const KernelArgsPackedArrayBase& args) = 0;
 
   virtual absl::StatusOr<GraphNodeHandle> CreateKernelNode(
-      absl::Span<const GraphNodeHandle> dependencies, StreamPriority priority,
-      const ThreadDim& threads, const BlockDim& blocks,
+      absl::Span<const GraphNodeDependency> dependencies,
+      StreamPriority priority, const ThreadDim& threads, const BlockDim& blocks,
       const std::optional<ClusterDim>& cluster_dims, const NativeKernel& kernel,
       const KernelArgsPackedArrayBase& args) = 0;
 
@@ -452,7 +465,7 @@ class GpuCommandBuffer : public CommandBuffer {
       const NativeKernel& kernel, const KernelArgsPackedArrayBase& args) = 0;
 
   virtual absl::StatusOr<GraphNodeHandle> CreateHostNode(
-      absl::Span<const GraphNodeHandle> dependencies,
+      absl::Span<const GraphNodeDependency> dependencies,
       absl::AnyInvocable<void()> callback) = 0;
 
   //===--------------------------------------------------------------------===//

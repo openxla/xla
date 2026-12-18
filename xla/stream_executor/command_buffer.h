@@ -74,14 +74,47 @@ class CommandBuffer {
     Command& operator=(Command&&) = default;
   };
 
+  // Kind of ordering constraint imposed by a dependency edge between two
+  // commands.
+  enum class DependencyKind {
+    // Dependent command must wait for the dependency command to finish
+    // executing.
+    kExecution,
+    // TODO(b/595157432): Add kLaunchOrder for launch-order dependencies.
+  };
+
+  template <typename Sink>
+  friend void AbslStringify(Sink& sink, DependencyKind kind) {
+    switch (kind) {
+      case CommandBuffer::DependencyKind::kExecution:
+        sink.Append("execution");
+        break;
+    }
+  }
+
+  // A dependency edge from `command` to a newly created command.
+  struct Dependency {
+    const Command* command = nullptr;
+    DependencyKind kind = DependencyKind::kExecution;
+
+    Dependency() = default;
+    // Implicit conversion from `const Command*` for ordinary execution
+    // dependencies.
+    Dependency(const Command* command,  // NOLINT(google-explicit-constructor)
+               DependencyKind kind = DependencyKind::kExecution)
+        : command(command), kind(kind) {}
+
+    bool operator==(const Dependency& other) const = default;
+  };
+
   // A callback to construct a nested `command_buffer` by creating commands in
   // it. Created commands must execute after `dependencies`, and the callback
   // must return a vector of commands that will be used as external dependencies
   // for the next callback recording into the same command buffer.
   using CreateCommands =
-      absl::AnyInvocable<absl::StatusOr<std::vector<const Command*>>(
+      absl::AnyInvocable<absl::StatusOr<std::vector<Dependency>>(
           CommandBuffer* command_buffer,
-          absl::Span<const Command* const> dependencies)>;
+          absl::Span<const Dependency> dependencies)>;
 
   // A callback to update a nested `command_buffer` owned by a conditional
   // command. At command buffer update time we can't change the dependency
@@ -159,14 +192,14 @@ class CommandBuffer {
 
   // Creates an empty command.
   virtual absl::StatusOr<const Command*> CreateEmptyCmd(
-      absl::Span<const Command* const> dependencies,
+      absl::Span<const Dependency> dependencies,
       StreamPriority priority = StreamPriority::Default) = 0;
 
   // Creates a kernel launch command.
   virtual absl::StatusOr<const Command*> CreateLaunch(
       const ThreadDim& threads, const BlockDim& blocks,
       const std::optional<ClusterDim>& cluster_dims, const Kernel& kernel,
-      const KernelArgs& args, absl::Span<const Command* const> dependencies,
+      const KernelArgs& args, absl::Span<const Dependency> dependencies,
       StreamPriority priority = StreamPriority::Default) = 0;
 
   // Creates a kernel launch command from an externally-managed native function.
@@ -177,7 +210,7 @@ class CommandBuffer {
       const ThreadDim& threads, const BlockDim& blocks,
       const std::optional<ClusterDim>& cluster_dims, const NativeKernel& kernel,
       const KernelArgsPackedArrayBase& args,
-      absl::Span<const Command* const> dependencies,
+      absl::Span<const Dependency> dependencies,
       StreamPriority priority = StreamPriority::Default) = 0;
 
   // Updates a kernel launch command.
@@ -197,7 +230,7 @@ class CommandBuffer {
   absl::StatusOr<const Command*> CreateLaunch(
       const TypedKernel<Params...>& kernel, const ThreadDim& threads,
       const BlockDim& blocks, const std::optional<ClusterDim>& cluster_dims,
-      absl::Span<const Command* const> dependencies, Args... args);
+      absl::Span<const Dependency> dependencies, Args... args);
 
   // Type-safe wrapper for updating typed kernels. Notice that the order of
   // arguments is different do disambiguate from the regular launch API.
@@ -211,7 +244,7 @@ class CommandBuffer {
   // Creates a child command from a pre-recorded command buffer.
   virtual absl::StatusOr<const Command*> CreateChildCommand(
       const CommandBuffer& nested,
-      absl::Span<const Command* const> dependencies) = 0;
+      absl::Span<const Dependency> dependencies) = 0;
 
   // Updates a child command with a new command buffer. New command buffer must
   // be compatible with the one that was used to create command.
@@ -225,7 +258,7 @@ class CommandBuffer {
   // command buffer itself.
   virtual absl::StatusOr<const Command*> CreateChildCommand(
       absl::AnyInvocable<absl::Status(CommandBuffer*)> record_fn,
-      absl::Span<const Command* const> dependencies) = 0;
+      absl::Span<const Dependency> dependencies) = 0;
 
   // Updates a child command using a user-provided callback to record command
   // updates into the child command buffer owned by this command buffer. In
@@ -240,7 +273,7 @@ class CommandBuffer {
   // Creates a device-to-device memory copy.
   virtual absl::StatusOr<const Command*> CreateMemcpyD2D(
       DeviceAddressBase* dst, const DeviceAddressBase& src, uint64_t size,
-      absl::Span<const Command* const> dependencies) = 0;
+      absl::Span<const Dependency> dependencies) = 0;
 
   // Updates a device-to-device memory copy.
   virtual absl::Status UpdateMemcpyD2D(const Command* command,
@@ -251,7 +284,7 @@ class CommandBuffer {
   // Creates a device-to-host memory copy.
   virtual absl::StatusOr<const Command*> CreateMemcpyD2H(
       void* dst, const DeviceAddressBase& src, uint64_t size,
-      absl::Span<const Command* const> dependencies) = 0;
+      absl::Span<const Dependency> dependencies) = 0;
 
   // Updates a device-to-host memory copy.
   virtual absl::Status UpdateMemcpyD2H(const Command* command, void* dst,
@@ -261,7 +294,7 @@ class CommandBuffer {
   // Creates a host-to-device memory copy.
   virtual absl::StatusOr<const Command*> CreateMemcpyH2D(
       DeviceAddressBase* dst, const void* src, uint64_t size,
-      absl::Span<const Command* const> dependencies) = 0;
+      absl::Span<const Dependency> dependencies) = 0;
 
   // Updates a host-to-device memory copy.
   virtual absl::Status UpdateMemcpyH2D(const Command* command,
@@ -271,7 +304,7 @@ class CommandBuffer {
   // Creates a memset command.
   virtual absl::StatusOr<const Command*> CreateMemset(
       DeviceAddressBase* dst, BitPattern bit_pattern, size_t num_elements,
-      absl::Span<const Command* const> dependencies) = 0;
+      absl::Span<const Dependency> dependencies) = 0;
 
   // Updates a memset command.
   virtual absl::Status UpdateMemset(const Command* command,
@@ -286,7 +319,7 @@ class CommandBuffer {
   // Creates a DNN graph launch command.
   virtual absl::StatusOr<const Command*> CreateDnnGraphCommand(
       dnn::DnnGraph&, Stream&, absl::Span<DeviceAddressBase> operands,
-      absl::Span<const Command* const> dependencies) = 0;
+      absl::Span<const Dependency> dependencies) = 0;
 
   // Updates a DNN graph command.
   virtual absl::Status UpdateDnnGraphCommand(
@@ -305,11 +338,11 @@ class CommandBuffer {
   // See: https://github.com/openxla/stablehlo/blob/main/docs/spec.md#case
   virtual absl::StatusOr<const Command*> CreateCase(
       DeviceAddress<int32_t> index, std::vector<CreateCommands> create_branches,
-      absl::Span<const Command* const> dependencies) = 0;
+      absl::Span<const Dependency> dependencies) = 0;
 
   virtual absl::StatusOr<const Command*> CreateCase(
       DeviceAddress<bool> index, std::vector<CreateCommands> create_branches,
-      absl::Span<const Command* const> dependencies) = 0;
+      absl::Span<const Dependency> dependencies) = 0;
 
   // Updates a Case command.
   virtual absl::Status UpdateCase(
@@ -336,7 +369,7 @@ class CommandBuffer {
   virtual absl::StatusOr<const Command*> CreateWhile(
       DeviceAddress<bool> pred, CreateCommands create_cond,
       CreateCommands create_body,
-      absl::Span<const Command* const> dependencies) = 0;
+      absl::Span<const Dependency> dependencies) = 0;
 
   // Updates a While command.
   virtual absl::Status UpdateWhile(const Command* command,
@@ -349,7 +382,7 @@ class CommandBuffer {
   // processed during command buffer execution.
   virtual absl::StatusOr<const Command*> CreateHost(
       absl::AnyInvocable<void()> callback,
-      absl::Span<const Command* const> dependencies) = 0;
+      absl::Span<const Dependency> dependencies) = 0;
 
   // Set the priority of all nodes in the command buffer.
   virtual absl::Status SetPriority(StreamPriority priority) = 0;
@@ -457,7 +490,7 @@ template <typename... Params, typename... Args>
 absl::StatusOr<const CommandBuffer::Command*> CommandBuffer::CreateLaunch(
     const TypedKernel<Params...>& kernel, const ThreadDim& threads,
     const BlockDim& blocks, const std::optional<ClusterDim>& cluster_dims,
-    absl::Span<const Command* const> dependencies, Args... args) {
+    absl::Span<const Dependency> dependencies, Args... args) {
   auto kernel_args = PackKernelArgs(kernel, args...);
   return CreateLaunch(threads, blocks, cluster_dims, *kernel, *kernel_args,
                       dependencies);

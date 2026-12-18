@@ -428,7 +428,7 @@ TEST(WhileThunkTest, RecordCreatesAndUpdatesCommandBufferWhile) {
   int create_while_calls = 0;
   int update_while_calls = 0;
 
-  std::vector<const se::CommandBuffer::Command*> dependencies = {
+  std::vector<se::CommandBuffer::Dependency> dependencies = {
       &dependency_command};
   EXPECT_CALL(command_buffer,
               CreateWhile(::testing::A<se::DeviceAddress<bool>>(), ::testing::_,
@@ -436,7 +436,7 @@ TEST(WhileThunkTest, RecordCreatesAndUpdatesCommandBufferWhile) {
       .WillOnce([&](se::DeviceAddress<bool>,
                     se::CommandBuffer::CreateCommands create_cond,
                     se::CommandBuffer::CreateCommands create_body,
-                    absl::Span<const se::CommandBuffer::Command* const>
+                    absl::Span<const se::CommandBuffer::Dependency>
                         create_dependencies)
                     -> absl::StatusOr<const se::CommandBuffer::Command*> {
         ++create_while_calls;
@@ -452,7 +452,7 @@ TEST(WhileThunkTest, RecordCreatesAndUpdatesCommandBufferWhile) {
         ABSL_RETURN_IF_ERROR(
             create_cond(&command_buffer, create_dependencies).status());
         ABSL_ASSIGN_OR_RETURN(
-            std::vector<const se::CommandBuffer::Command*> body_commands,
+            std::vector<se::CommandBuffer::Dependency> body_commands,
             create_body(body_command_buffer->command_buffer.get(),
                         /*dependencies=*/{}));
         ABSL_RETURN_IF_ERROR(
@@ -658,7 +658,7 @@ TEST(WhileThunkTest, UnrollDecisionIsReadyBeforeDeviceInitialization) {
   EXPECT_CALL(command_buffer,
               CreateChildCommand(::testing::A<RecordChild>(), ::testing::_))
       .WillOnce([&](RecordChild record,
-                    absl::Span<const se::CommandBuffer::Command* const>)
+                    absl::Span<const se::CommandBuffer::Dependency>)
                     -> absl::StatusOr<const se::CommandBuffer::Command*> {
         ABSL_RETURN_IF_ERROR(record(child.command_buffer.get()));
         ABSL_RETURN_IF_ERROR(child.command_buffer->Finalize());

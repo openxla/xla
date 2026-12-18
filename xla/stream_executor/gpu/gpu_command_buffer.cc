@@ -55,6 +55,7 @@ namespace stream_executor::gpu {
 using Mode = CommandBuffer::Mode;
 using State = CommandBuffer::State;
 using GraphNodeHandle = GpuCommandBuffer::GraphNodeHandle;
+using GraphNodeDependency = GpuCommandBuffer::GraphNodeDependency;
 using GraphConditionalHandle = GpuCommandBuffer::GraphConditionalHandle;
 
 //===----------------------------------------------------------------------===//
@@ -101,36 +102,40 @@ absl::Status GpuCommandBuffer::CheckInState(State state) {
   return absl::OkStatus();
 }
 
-std::vector<GpuCommandBuffer::GraphNodeHandle>
-GpuCommandBuffer::ToGraphNodeDependencies(
-    absl::Span<const Command* const> dependencies) {
-  std::vector<GraphNodeHandle> handles;
+std::vector<GraphNodeDependency> GpuCommandBuffer::ToGraphNodeDependencies(
+    absl::Span<const Dependency> dependencies) {
+  std::vector<GraphNodeDependency> graph_dependencies;
+  graph_dependencies.reserve(dependencies.size());
 
-  for (const Command* dep : dependencies) {
-    DCHECK(dep) << "Dependency command must be not null";
+  for (const Dependency& dep : dependencies) {
+    DCHECK(dep.command) << "Dependency command must be not null";
 
-    if (auto* gpu_command = dynamic_cast<const GpuCommand*>(dep)) {
-      handles.push_back(gpu_command->handle);
+    if (auto* gpu_command = dynamic_cast<const GpuCommand*>(dep.command)) {
+      graph_dependencies.emplace_back(gpu_command->handle, dep.kind);
 
-    } else if (auto* gpu_command = dynamic_cast<const GpuCaseCommand*>(dep)) {
+    } else if (auto* gpu_command =
+                   dynamic_cast<const GpuCaseCommand*>(dep.command)) {
       for (const auto& conditional_node : gpu_command->conditional_nodes) {
-        handles.push_back(conditional_node.handle);
+        graph_dependencies.emplace_back(conditional_node.handle, dep.kind);
       }
 
-    } else if (auto* gpu_command = dynamic_cast<const GpuWhileCommand*>(dep)) {
-      handles.push_back(gpu_command->conditional_node.handle);
-    } else if (auto* gpu_command = dynamic_cast<const GpuChildCommand*>(dep)) {
-      handles.push_back(gpu_command->handle);
+    } else if (auto* gpu_command =
+                   dynamic_cast<const GpuWhileCommand*>(dep.command)) {
+      graph_dependencies.emplace_back(gpu_command->conditional_node.handle,
+                                      dep.kind);
+    } else if (auto* gpu_command =
+                   dynamic_cast<const GpuChildCommand*>(dep.command)) {
+      graph_dependencies.emplace_back(gpu_command->handle, dep.kind);
     } else {
       LOG(FATAL) << "Unsupported command type";  // Crash OK
     }
   }
 
-  return handles;
+  return graph_dependencies;
 }
 
 absl::StatusOr<const CommandBuffer::Command*> GpuCommandBuffer::CreateEmptyCmd(
-    absl::Span<const Command* const> dependencies, StreamPriority priority) {
+    absl::Span<const Dependency> dependencies, StreamPriority priority) {
   ABSL_RETURN_IF_ERROR(CheckInState(State::kCreate));
   ABSL_ASSIGN_OR_RETURN(GraphNodeHandle handle,
                         CreateEmptyNode(ToGraphNodeDependencies(dependencies)));
@@ -142,7 +147,7 @@ GpuCommandBuffer::CreateLaunchWithPackedArgs(
     const ThreadDim& threads, const BlockDim& blocks,
     const std::optional<ClusterDim>& cluster_dims, const Kernel& kernel,
     const KernelArgsPackedArrayBase& packed_args,
-    absl::Span<const Command* const> dependencies, StreamPriority priority) {
+    absl::Span<const Dependency> dependencies, StreamPriority priority) {
   ABSL_RETURN_IF_ERROR(CheckInState(State::kCreate));
 
   // Adds a new kernel node to the graph under construction.
@@ -168,7 +173,7 @@ absl::StatusOr<const CommandBuffer::Command*> GpuCommandBuffer::CreateLaunch(
     const ThreadDim& threads, const BlockDim& blocks,
     const std::optional<ClusterDim>& cluster_dims, const NativeKernel& kernel,
     const KernelArgsPackedArrayBase& args,
-    absl::Span<const Command* const> dependencies, StreamPriority priority) {
+    absl::Span<const Dependency> dependencies, StreamPriority priority) {
   ABSL_RETURN_IF_ERROR(CheckInState(State::kCreate));
 
   ABSL_ASSIGN_OR_RETURN(
@@ -192,7 +197,7 @@ absl::Status GpuCommandBuffer::UpdateLaunch(
 absl::StatusOr<const CommandBuffer::Command*> GpuCommandBuffer::CreateLaunch(
     const ThreadDim& threads, const BlockDim& blocks,
     const std::optional<ClusterDim>& cluster_dims, const Kernel& kernel,
-    const KernelArgs& args, absl::Span<const Command* const> dependencies,
+    const KernelArgs& args, absl::Span<const Dependency> dependencies,
     StreamPriority priority) {
   ABSL_RETURN_IF_ERROR(CheckInState(State::kCreate));
 
@@ -250,8 +255,7 @@ absl::Status GpuCommandBuffer::UpdateLaunch(
 
 absl::StatusOr<const CommandBuffer::Command*>
 GpuCommandBuffer::CreateChildCommand(
-    const CommandBuffer& nested,
-    absl::Span<const Command* const> dependencies) {
+    const CommandBuffer& nested, absl::Span<const Dependency> dependencies) {
   ABSL_RETURN_IF_ERROR(CheckInState(State::kCreate));
   ABSL_ASSIGN_OR_RETURN(
       GraphNodeHandle handle,
@@ -270,7 +274,7 @@ absl::Status GpuCommandBuffer::UpdateChildCommand(const Command* command,
 absl::StatusOr<const CommandBuffer::Command*>
 GpuCommandBuffer::CreateChildCommand(
     absl::AnyInvocable<absl::Status(CommandBuffer*)> record_fn,
-    absl::Span<const Command* const> dependencies) {
+    absl::Span<const Dependency> dependencies) {
   ABSL_RETURN_IF_ERROR(CheckInState(State::kCreate));
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<CommandBuffer> nested,
                         executor_->CreateCommandBuffer(Mode::kNested));
@@ -299,7 +303,7 @@ absl::Status GpuCommandBuffer::UpdateChildCommand(
 
 absl::StatusOr<const CommandBuffer::Command*> GpuCommandBuffer::CreateMemcpyD2D(
     DeviceAddressBase* dst, const DeviceAddressBase& src, uint64_t size,
-    absl::Span<const Command* const> dependencies) {
+    absl::Span<const Dependency> dependencies) {
   ABSL_RETURN_IF_ERROR(CheckInState(State::kCreate));
 
   ABSL_ASSIGN_OR_RETURN(
@@ -321,7 +325,7 @@ absl::Status GpuCommandBuffer::UpdateMemcpyD2D(const Command* command,
 
 absl::StatusOr<const CommandBuffer::Command*> GpuCommandBuffer::CreateMemcpyD2H(
     void* dst, const DeviceAddressBase& src, uint64_t size,
-    absl::Span<const Command* const> dependencies) {
+    absl::Span<const Dependency> dependencies) {
   ABSL_RETURN_IF_ERROR(CheckInState(State::kCreate));
 
   ABSL_ASSIGN_OR_RETURN(
@@ -343,7 +347,7 @@ absl::Status GpuCommandBuffer::UpdateMemcpyD2H(const Command* command,
 
 absl::StatusOr<const CommandBuffer::Command*> GpuCommandBuffer::CreateMemcpyH2D(
     DeviceAddressBase* dst, const void* src, uint64_t size,
-    absl::Span<const Command* const> dependencies) {
+    absl::Span<const Dependency> dependencies) {
   ABSL_RETURN_IF_ERROR(CheckInState(State::kCreate));
 
   ABSL_ASSIGN_OR_RETURN(
@@ -364,7 +368,7 @@ absl::Status GpuCommandBuffer::UpdateMemcpyH2D(const Command* command,
 
 absl::StatusOr<const CommandBuffer::Command*> GpuCommandBuffer::CreateMemset(
     DeviceAddressBase* dst, BitPattern bit_pattern, size_t num_elements,
-    absl::Span<const Command* const> dependencies) {
+    absl::Span<const Dependency> dependencies) {
   ABSL_RETURN_IF_ERROR(CheckInState(State::kCreate));
 
   ABSL_ASSIGN_OR_RETURN(GraphNodeHandle handle,
@@ -391,7 +395,7 @@ absl::StatusOr<const CommandBuffer::Command*>
 GpuCommandBuffer::CreateDnnGraphCommand(
     dnn::DnnGraph& dnn_graph, Stream& stream,
     absl::Span<DeviceAddressBase> operands,
-    absl::Span<const Command* const> dependencies) {
+    absl::Span<const Dependency> dependencies) {
   ABSL_RETURN_IF_ERROR(CheckInState(State::kCreate));
 
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<CommandBuffer> nested,
@@ -433,14 +437,14 @@ GpuCommandBuffer::CreateConditionalHandles(size_t num_handles) {
 absl::StatusOr<const CommandBuffer::Command*> GpuCommandBuffer::CreateCase(
     DeviceAddress<uint8_t> index, bool index_is_bool,
     std::vector<CreateCommands> create_branches,
-    absl::Span<const Command* const> dependencies) {
+    absl::Span<const Dependency> dependencies) {
   ABSL_RETURN_IF_ERROR(CheckInState(State::kCreate));
 
   constexpr size_t kBranchBatchSize = 8;
 
   GpuCaseCommand command = {};
 
-  std::vector<GraphNodeHandle> node_dependencies =
+  std::vector<GraphNodeDependency> node_dependencies =
       ToGraphNodeDependencies(dependencies);
 
   int32_t batch_offset = 0;
@@ -548,7 +552,7 @@ absl::Status GpuCommandBuffer::UpdateCase(
 
 absl::StatusOr<const CommandBuffer::Command*> GpuCommandBuffer::CreateCase(
     DeviceAddress<int32_t> index, std::vector<CreateCommands> create_branches,
-    absl::Span<const Command* const> dependencies) {
+    absl::Span<const Dependency> dependencies) {
   return CreateCase(
       DeviceAddress<uint8_t>::MakeFromByteSize(index.opaque(), index.size()),
       /*index_is_bool=*/false, std::move(create_branches), dependencies);
@@ -556,7 +560,7 @@ absl::StatusOr<const CommandBuffer::Command*> GpuCommandBuffer::CreateCase(
 
 absl::StatusOr<const CommandBuffer::Command*> GpuCommandBuffer::CreateCase(
     DeviceAddress<bool> index, std::vector<CreateCommands> create_branches,
-    absl::Span<const Command* const> dependencies) {
+    absl::Span<const Dependency> dependencies) {
   return CreateCase(
       DeviceAddress<uint8_t>::MakeFromByteSize(index.opaque(), index.size()),
       /*index_is_bool=*/true, std::move(create_branches), dependencies);
@@ -582,7 +586,7 @@ absl::Status GpuCommandBuffer::UpdateCase(
 
 absl::StatusOr<const CommandBuffer::Command*> GpuCommandBuffer::CreateWhile(
     DeviceAddress<bool> pred, CreateCommands create_cond,
-    CreateCommands create_body, absl::Span<const Command* const> dependencies) {
+    CreateCommands create_body, absl::Span<const Dependency> dependencies) {
   ABSL_RETURN_IF_ERROR(CheckInState(State::kCreate));
 
   GpuWhileCommand command = {};
@@ -640,7 +644,7 @@ absl::Status GpuCommandBuffer::UpdateWhile(const Command* command,
 
 absl::StatusOr<const CommandBuffer::Command*> GpuCommandBuffer::CreateHost(
     absl::AnyInvocable<void()> callback,
-    absl::Span<const Command* const> dependencies) {
+    absl::Span<const Dependency> dependencies) {
   ABSL_RETURN_IF_ERROR(CheckInState(State::kCreate));
 
   ABSL_ASSIGN_OR_RETURN(GraphNodeHandle handle,
