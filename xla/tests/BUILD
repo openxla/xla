@@ -1162,6 +1162,7 @@ xla_test(
     srcs = ["dot_operation_test.cc"],
     aot_compile_test = False,
     args = ["--xla_gpu_autotune_level=0"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 7}},
     backend_tags = {
         # TODO(b/445172709): Re-enable once fixed.
         "b200": ["broken"],
@@ -1459,6 +1460,7 @@ xla_test(
 xla_test(
     name = "convolution_test",
     srcs = ["convolution_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 17}},
     shard_count = 50,
     tags = [
         "optonly",
@@ -1524,6 +1526,7 @@ xla_test(
     name = "convolution_autotune_disabled_test",
     srcs = ["convolution_test.cc"],
     args = ["--xla_gpu_autotune_level=0"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 9}},
     backends = GPU_DEFAULT_BACKENDS,
     shard_count = 40,
     tags = [
@@ -1560,6 +1563,7 @@ xla_test(
     name = "convolution_1d_autotune_disabled_test",
     srcs = ["convolution_test_1d.cc"],
     args = ["--xla_gpu_autotune_level=0"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 7}},
     backends = GPU_DEFAULT_BACKENDS,
     shard_count = 40,
     tags = ["optonly"],
@@ -3041,6 +3045,7 @@ xla_test(
         {gpu: ["--heap_check="] for gpu in GPU_DEFAULT_BACKENDS},
         {},
     ),
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 1}},
     backends = [
         "cpu",
         "interpreter",
@@ -3193,6 +3198,7 @@ xla_cc_test(
 xla_test(
     name = "transfer_manager_test",
     srcs = ["transfer_manager_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 1}},
     backends = [
         "cpu",
         "interpreter",
