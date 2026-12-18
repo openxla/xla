@@ -101,15 +101,20 @@ std::string TiledHloInstruction::ToString(
 
 llvm::SmallVector<const TiledHloInstruction*, 2>
 TiledHloInstruction::runtime_variables() const {
+  // `operands_` might be empty and inconsistent with `hlo_->operand_count()`
+  // if the instruction lies outside the fusion boundary (we skip populating
+  // its operands during traversal).
+  if (operands_.empty()) {
+    return {};
+  }
   llvm::SmallVector<const TiledHloInstruction*, 2> runtime_variables;
   if (auto dyn_index = DynCast<HloDynamicIndexInstruction>(hlo_)) {
-    // `operands_` might be empty and inconsistent with `hlo_->operand_count()`
-    // if the instruction lies outside the fusion boundary (we skip populating
-    // its operands during traversal).
     for (int i = dyn_index->first_index_operand_number(); i < operands_.size();
          ++i) {
       runtime_variables.push_back(operands_[i]);
     }
+  } else if (hlo_->opcode() == HloOpcode::kGather) {
+    runtime_variables.push_back(operands_[1]);
   }
   return runtime_variables;
 }
@@ -661,13 +666,15 @@ absl::StatusOr<TiledHloRegion> CreateHloRegion(
     }
 
     for (int64_t id : spec.operand_ids) {
-      std::optional<const TilingSpace::RTVarInfo*> rt_var_info =
-          tiling_space.GetRTVarInfo(*hlo, id);
+      absl::Span<const TilingSpace::RTVarInfo* const> rt_var_infos =
+          tiling_space.GetRTVarInfos(*hlo, id);
       // Hoists and deduplicates loop-invariant instructions. Runtime variables
       // are tile-independent scalars that map to a single tiled instruction,
       // so they are placed in the root region to dominate all their uses.
+      bool is_scalar_rt_var =
+          !rt_var_infos.empty() && !rt_var_infos.front()->is_index_tensor();
       RegionContext* target_region =
-          rt_var_info.has_value()
+          is_scalar_rt_var
               ? GetRootRegion(&current_context)
               : FindTargetRegion(&current_context, operands_tiles[id]);
       ABSL_ASSIGN_OR_RETURN(
@@ -679,10 +686,10 @@ absl::StatusOr<TiledHloRegion> CreateHloRegion(
         target_region->worklist->push_back(operand_tiled_hlo);
       }
 
-      if (rt_var_info.has_value()) {
+      for (const TilingSpace::RTVarInfo* rt_var_info : rt_var_infos) {
         rt_symbol_to_tiled_hlo.insert(std::make_pair(
-            rt_var_info.value()->id + tiling_space.num_dimensions(),
-            std::make_pair(operand_tiled_hlo, rt_var_info.value()->bounds)));
+            rt_var_info->id + tiling_space.num_dimensions(),
+            std::make_pair(operand_tiled_hlo, rt_var_info->bounds)));
       }
     }
 

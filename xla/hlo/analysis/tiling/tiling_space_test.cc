@@ -2243,5 +2243,47 @@ TEST_F(TilingSpaceTest,
   EXPECT_THAT(candidate_tilings, Not(Contains(ElementsAre(4, 2, 1, 1))));
   EXPECT_THAT(candidate_tilings, Not(Contains(ElementsAre(2, 4, 8, 2))));
 }
+
+TEST_F(TilingSpaceTest, MultiTileRTVarsClone) {
+  HloInstruction* root = ParseAndGetRoot(R"hlo(
+    HloModule m
+    ENTRY e {
+      p0 = f32[16] parameter(0)
+      ROOT neg = f32[16] negate(p0)
+    }
+  )hlo");
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
+  ASSERT_OK_AND_ASSIGN(auto space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+
+  space->AppendRTVar(root, /*operand_id=*/0, root->operand(0),
+                     /*upper_bound=*/10,
+                     TilingSpace::RTVarInfo::IndexVectorSlice{/*dim=*/1,
+                                                              /*index=*/0});
+  space->AppendRTVar(root, /*operand_id=*/0, root->operand(0),
+                     /*upper_bound=*/20,
+                     TilingSpace::RTVarInfo::IndexVectorSlice{/*dim=*/1,
+                                                              /*index=*/1});
+
+  EXPECT_EQ(space->num_rt_vars(), 2);
+  EXPECT_EQ(space->GetRTVarInfos(*root, /*operand_id=*/0).size(), 2);
+  auto rt0 = space->GetRTVarInfo(*root, /*operand_id=*/0, /*coord=*/0);
+  auto rt1 = space->GetRTVarInfo(*root, /*operand_id=*/0, /*coord=*/1);
+  ASSERT_TRUE(rt0.has_value());
+  ASSERT_TRUE(rt1.has_value());
+  EXPECT_TRUE((*rt0)->is_index_tensor());
+  EXPECT_EQ((*rt0)->index_vector_slice->dim, 1);
+  EXPECT_EQ((*rt0)->index_vector_slice->index, 0);
+  EXPECT_EQ((*rt1)->index_vector_slice->dim, 1);
+  EXPECT_EQ((*rt1)->index_vector_slice->index, 1);
+
+  std::unique_ptr<TilingSpace> cloned = space->Clone();
+  EXPECT_EQ(cloned->GetRTVarInfos(*root, /*operand_id=*/0).size(), 2);
+  auto cloned_rt1 = cloned->GetRTVarInfo(*root, /*operand_id=*/0, /*coord=*/1);
+  ASSERT_TRUE(cloned_rt1.has_value());
+  EXPECT_TRUE((*cloned_rt1)->is_index_tensor());
+  EXPECT_EQ((*cloned_rt1)->index_vector_slice->index, 1);
+}
+
 }  // namespace
 }  // namespace xla

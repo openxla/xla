@@ -161,8 +161,7 @@ Tiles PropagateTileToInputForBroadcastOp(const HloBroadcastInstruction& bcast,
   dim_tiles.reserve(bcast.operand(0)->shape().dimensions().size());
   for (auto broadcast_dim : bcast.dimensions()) {
     dim_tiles.push_back(output_tile.dim_tiles()[broadcast_dim]);
-  };
-
+  }
   return {output_tile.CloneWithNewDims(std::move(dim_tiles))};
 }
 
@@ -807,7 +806,7 @@ absl::StatusOr<Tiles> PropagateTileToInputForGatherOp(
   // and `XTile` only allows rank-0 `tensor.extract` without `stablehlo.slice`).
   // TODO(b/576975649) Supporting `operand_batching_dims` /
   // `start_indices_batching_dims` would be a follow-up in `ProcessGather` and
-  // below (forwarding the size-1 batch tiles to `operand` as well).
+  // below.
   if (dnums.start_index_map_size() != 1 ||
       !dnums.operand_batching_dims().empty() ||
       !dnums.start_indices_batching_dims().empty()) {
@@ -816,7 +815,7 @@ absl::StatusOr<Tiles> PropagateTileToInputForGatherOp(
   }
   const Shape& indices_shape = gather.operand(1)->shape();
   // Sub-byte element types cannot be extracted at dynamic offsets, and unsigned
-  // index types fail MLIR verification in `EmitClampedRTVar` before
+  // index types fail MLIR verification before
   // `LegalizeUnsignedIntegersAsSignlessPass`.
   if (primitive_util::IsSubByteNonPredType(gather.shape().element_type()) ||
       !primitive_util::IsSignedIntegralType(indices_shape.element_type()) ||
@@ -840,11 +839,6 @@ absl::StatusOr<Tiles> PropagateTileToInputForGatherOp(
     }
     DimTile batch_tile = output_tile.dim_tiles()[out_dim];
     batch_tile.Simplify(tiling_space, output_tile.constraints());
-    if (!tiling_space.IsSymbolic() && !batch_tile.size.IsConstantValue(1)) {
-      return absl::UnimplementedError(absl::StrCat(
-          "Gather batch dimension ", out_dim,
-          " must have tile size 1, got size=", batch_tile.size.ToString()));
-    }
     batch_dim_tiles.push_back(std::move(batch_tile));
   }
   SmallVector<DimTile> indices_dim_tiles;
@@ -866,9 +860,9 @@ absl::StatusOr<Tiles> PropagateTileToInputForGatherOp(
     return absl::InternalError(absl::StrCat(
         "Runtime variable not found for gather ", gather.ToString()));
   }
+  const int64_t rt_sym_idx = tiling_space.num_dimensions() + (*rt_var_info)->id;
   SymbolicExpr rt_offset =
-      CreateSymbolExpr(tiling_space.num_dimensions() + (*rt_var_info)->id,
-                       tiling_space.num_dimensions(), ctx);
+      CreateSymbolExpr(rt_sym_idx, tiling_space.num_dimensions(), ctx);
 
   const Shape& operand_shape = gather.operand(0)->shape();
   int64_t indexed_dim = dnums.start_index_map(0);
@@ -2333,6 +2327,11 @@ absl::StatusOr<Tiles> PropagateTileToOutput(TilingSpace& tiling_space,
           << "  input_tile: " << input_tile.ToString() << "\n"
           << "  input_index: " << input_index;
   VLOG(2) << "tiling_space: " << tiling_space.ToString();
+  if (input_tile.IsMultiTile()) {
+    return absl::UnimplementedError(absl::StrCat(
+        "Propagating multi-tile tiles to outputs is not supported for ",
+        HloOpcodeString(hlo.opcode())));
+  }
   if (HloInstruction::IsOpElementwise(hlo.opcode()) ||
       hlo.opcode() == HloOpcode::kMap) {
     return PropagateTileToOutputForCwiseOp(hlo, input_tile, input_index);

@@ -2568,5 +2568,152 @@ TEST_F(TiledHloTest,
   EXPECT_THAT(tilings.candidates, IsSupersetOf(tilings.accepted));
 }
 
+TEST_F(TiledHloTest, BatchedGatherOrdersIndicesBeforeSourceAndDropsBiasBatch) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+    HloModule m
+    f {
+      p0 = f32[64,200] parameter(0)
+      bias = f32[64] parameter(1)
+      indices = s32[16,1] parameter(2)
+      tr = f32[200,64] transpose(p0), dimensions={1,0}
+      bcast = f32[200,64] broadcast(bias), dimensions={1}
+      add = f32[200,64] add(tr, bcast)
+      ROOT g = f32[16,64] gather(add, indices),
+        offset_dims={1}, collapsed_slice_dims={0}, start_index_map={0},
+        index_vector_dim=1, slice_sizes={1,64}
+    }
+    ENTRY e {
+      p0 = f32[64,200] parameter(0)
+      bias = f32[64] parameter(1)
+      indices = s32[16,1] parameter(2)
+      ROOT fusion = f32[16,64] fusion(p0, bias, indices), kind=kCustom, calls=f
+    })hlo"));
+  HloInstruction* fusion = module->entry_computation()->root_instruction();
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(auto tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({4, 32}));
+  ASSERT_OK_AND_ASSIGN(
+      TiledHloComputation tiled,
+      TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space)));
+  tiled.SortInstructionsPostOrder();
+
+  int64_t indices_pos = -1;
+  int64_t p0_pos = -1;
+  for (auto [idx, instr] : llvm::enumerate(tiled.instructions())) {
+    if (instr->hlo() == fusion->operand(2)) {
+      indices_pos = idx;
+      EXPECT_FALSE(instr->tile().IsMultiTile());
+    } else if (instr->hlo() == fusion->operand(0)) {
+      p0_pos = idx;
+      EXPECT_TRUE(instr->tile().IsMultiTile());
+      EXPECT_TRUE(instr->tile().IsMultiTile());
+    } else if (instr->hlo() == fusion->operand(1)) {
+      EXPECT_FALSE(instr->tile().IsMultiTile());
+    }
+  }
+  ASSERT_GE(indices_pos, 0);
+  ASSERT_GE(p0_pos, 0);
+  EXPECT_LT(indices_pos, p0_pos);
+}
+
+TEST_F(TiledHloTest,
+       ChainedGatherOrdersOuterIndicesBeforeInnerIndicesBeforeSource) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+    HloModule m
+    f {
+      src = f32[200,64] parameter(0)
+      idx_inner = s32[50,1] parameter(1)
+      idx_outer = s32[16,1] parameter(2)
+      g_inner = f32[50,64] gather(src, idx_inner),
+        offset_dims={1}, collapsed_slice_dims={0}, start_index_map={0},
+        index_vector_dim=1, slice_sizes={1,64}
+      ROOT g_outer = f32[16,64] gather(g_inner, idx_outer),
+        offset_dims={1}, collapsed_slice_dims={0}, start_index_map={0},
+        index_vector_dim=1, slice_sizes={1,64}
+    }
+    ENTRY e {
+      src = f32[200,64] parameter(0)
+      idx_inner = s32[50,1] parameter(1)
+      idx_outer = s32[16,1] parameter(2)
+      ROOT fusion = f32[16,64] fusion(src, idx_inner, idx_outer), kind=kCustom,
+        calls=f
+    })hlo"));
+  HloInstruction* fusion = module->entry_computation()->root_instruction();
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(auto tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({4, 32}));
+  ASSERT_OK_AND_ASSIGN(
+      TiledHloComputation tiled,
+      TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space)));
+  tiled.SortInstructionsPostOrder();
+
+  int64_t outer_idx_pos = -1;
+  int64_t inner_idx_pos = -1;
+  int64_t src_pos = -1;
+  for (auto [idx, instr] : llvm::enumerate(tiled.instructions())) {
+    if (instr->hlo() == fusion->operand(2)) {
+      outer_idx_pos = idx;
+      EXPECT_FALSE(instr->tile().IsMultiTile());
+    } else if (instr->hlo() == fusion->operand(1)) {
+      inner_idx_pos = idx;
+      EXPECT_TRUE(instr->tile().IsMultiTile());
+    } else if (instr->hlo() == fusion->operand(0)) {
+      src_pos = idx;
+      EXPECT_TRUE(instr->tile().IsMultiTile());
+    }
+  }
+  ASSERT_GE(outer_idx_pos, 0);
+  ASSERT_GE(inner_idx_pos, 0);
+  ASSERT_GE(src_pos, 0);
+  EXPECT_LT(outer_idx_pos, inner_idx_pos);
+  EXPECT_LT(inner_idx_pos, src_pos);
+}
+
+TEST_F(TiledHloTest, ChainedGatherOnOffsetDimPropagatesBothRuntimeVars) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+    HloModule m
+    f {
+      src = f32[100,64] parameter(0)
+      idx_inner = s32[50,1] parameter(1)
+      idx_outer = s32[16,1] parameter(2)
+      g_inner = f32[50,64] gather(src, idx_inner),
+        offset_dims={1}, collapsed_slice_dims={0}, start_index_map={0},
+        index_vector_dim=1, slice_sizes={1,64}
+      ROOT g_outer = f32[50,16] gather(g_inner, idx_outer),
+        offset_dims={0}, collapsed_slice_dims={1}, start_index_map={1},
+        index_vector_dim=1, slice_sizes={50,1}
+    }
+    ENTRY e {
+      src = f32[100,64] parameter(0)
+      idx_inner = s32[50,1] parameter(1)
+      idx_outer = s32[16,1] parameter(2)
+      ROOT fusion = f32[50,16] fusion(src, idx_inner, idx_outer), kind=kCustom,
+        calls=f
+    })hlo"));
+  HloInstruction* fusion = module->entry_computation()->root_instruction();
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(auto tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({8, 4}));
+  ASSERT_OK_AND_ASSIGN(
+      TiledHloComputation tiled,
+      TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space)));
+  tiled.SortInstructionsPostOrder();
+
+  const TiledHloInstruction* src_tiled = nullptr;
+  for (const TiledHloInstruction* instr : tiled.instructions()) {
+    if (instr->hlo() == fusion->operand(0)) {
+      src_tiled = instr;
+    }
+  }
+  ASSERT_NE(src_tiled, nullptr);
+  EXPECT_EQ(src_tiled->tile().GetMultiTileVarIds().size(), 2);
+}
+
 }  // namespace
 }  // namespace xla
