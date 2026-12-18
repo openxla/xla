@@ -308,6 +308,7 @@ message DebugOptions {
 
   // Call oneDNN custom call thunks in the CPU backend
   optional bool xla_cpu_experimental_onednn_custom_call = 412;
+  optional bool xla_cpu_experimental_onednn_fixed_weights = 603;
 
   // Stores the fusion types enabled for oneDNN in LibraryRewriter pass.
   repeated LibraryFusionType xla_cpu_experimental_onednn_fusion_type = 399;
@@ -2195,7 +2196,7 @@ message DebugOptions {
   // updated in place, or an operand of a custom call, dot or convolution).
   optional bool xla_gpu_experimental_while_loop_sink_broadcast_constants = 601;
 
-  // Next id: 603
+  // Next id: 604
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.

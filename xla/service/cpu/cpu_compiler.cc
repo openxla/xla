@@ -341,6 +341,13 @@ void AddHloVerifier(HloPassPipeline* pipeline, HloVerifierOpts&& opts = {},
   }
 }
 
+bool UseOneDnnCustomCall(const DebugOptions& options, bool is_host_offload,
+                         bool is_aot_compile) {
+  return !is_host_offload &&
+         options.xla_cpu_experimental_onednn_custom_call() &&
+         IsOneDnnCompatible(is_aot_compile);
+}
+
 bool IsHostOffload(const HloModule* module) {
   const auto& extra_options =
       module->config().debug_options().xla_backend_extra_options();
@@ -693,12 +700,8 @@ absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
   pipeline.AddPass<DotDecomposer>();
 
   // Rewrite to custom calls with target as oneDNN library calls.
-  bool use_onednn_custom_call =
-      !is_host_offload &&
-      module->config()
-          .debug_options()
-          .xla_cpu_experimental_onednn_custom_call() &&
-      IsOneDnnCompatible(is_aot_compile);
+  bool use_onednn_custom_call = UseOneDnnCustomCall(
+      module->config().debug_options(), is_host_offload, is_aot_compile);
 #ifdef XLA_ONEDNN
   if (use_onednn_custom_call) {
     // Placing OneDnnOpsRewriter here to match the flax patterns
@@ -957,9 +960,7 @@ absl::Status CpuCompiler::RunHloPassesAfterLayoutAssn(
           : tsl::port::NumSchedulableCPUs();
 
   bool use_onednn_custom_call =
-      !is_host_offload &&
-      debug_options.xla_cpu_experimental_onednn_custom_call() &&
-      IsOneDnnCompatible(is_aot_compile);
+      UseOneDnnCustomCall(debug_options, is_host_offload, is_aot_compile);
 
 #ifdef XLA_ONEDNN
   if (use_onednn_custom_call) {
@@ -1570,7 +1571,12 @@ CpuCompiler::CompileCpuExecutable(std::unique_ptr<HloModule> module,
   ThunkEmitter thunk_emitter(
       *GetCompilationThreadPool(), *assignment, target_machine_features,
       *module,
-      ThunkEmitter::Options{/*is_aot_compilation=*/is_aot_compilation});
+      ThunkEmitter::Options{
+          .is_aot_compilation = is_aot_compilation,
+          .capture_onednn_weights =
+              debug_options.xla_cpu_experimental_onednn_fixed_weights() &&
+              UseOneDnnCustomCall(debug_options, IsHostOffload(module.get()),
+                                  is_aot_compilation)});
   ABSL_ASSIGN_OR_RETURN(ThunkSequence thunks,
                         thunk_emitter.EmitEntryComputation(*module));
 

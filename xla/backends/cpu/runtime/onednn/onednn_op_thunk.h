@@ -30,6 +30,8 @@ limitations under the License.
 
 namespace xla::cpu {
 
+struct OneDnnRhsCapture;
+
 class OneDnnOpThunk : public Thunk {
  public:
   ~OneDnnOpThunk() override;
@@ -52,7 +54,7 @@ class OneDnnOpThunk : public Thunk {
 
   static absl::StatusOr<std::unique_ptr<OneDnnOpThunk>> Create(
       const std::string& custom_call_target, Info info, OpBuffers buffers,
-      OneDnnOpConfig config);
+      OneDnnOpConfig config, bool capture_rhs = false);
 
   // Same as `Create`, but keeps `info` verbatim instead of appending the target
   // to `info.op_name`. Used to restore a thunk from its serialized form, whose
@@ -70,12 +72,15 @@ class OneDnnOpThunk : public Thunk {
   const OneDnnOpConfig& onednn_op_config() const { return config_; }
 
  private:
+  friend class OneDnnOpThunkTestPeer;
+
   OneDnnOpThunk(const std::string& custom_call_target, Info info,
                 OpBuffers buffers, OneDnnOpConfig config);
 
   // oneDNN runtime instantiated for the oneDNN operation.
   struct OneDnnRuntime;
 
+  std::shared_ptr<OneDnnRhsCapture> capture_;
   OpBuffers op_buffers_;
   OneDnnOpConfig config_;
   std::string target_;

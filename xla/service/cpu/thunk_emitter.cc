@@ -1320,27 +1320,44 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitOneDnnOpThunk(
     const HloInstruction* instruction) {
   auto custom_call = Cast<HloCustomCallInstruction>(instruction);
   auto custom_call_target = custom_call->custom_call_target();
-  auto backend_config = custom_call->backend_config<BackendConfig>();
-
+  ABSL_ASSIGN_OR_RETURN(auto backend_config,
+                        custom_call->backend_config<BackendConfig>());
+  ABSL_ASSIGN_OR_RETURN(auto op_buffers, GetOpBuffers<OneDnnOpThunk::OpBuffers>(
+                                             instruction, buffer_assignment_));
+  bool capture_rhs = false;
   OneDnnOpThunk::OneDnnOpConfig config;
   if (custom_call_target == "__onednn$matmul") {
-    config = backend_config->onednn_matmul_config();
+    const auto& matmul = backend_config.onednn_matmul_config();
+    config = matmul;
+    if (options_.capture_onednn_weights &&
+        !matmul.optimization_config().weights_prepacked() &&
+        op_buffers.arguments_buffers.size() > 1 &&
+        !op_buffers.arguments_buffers[1].empty() &&
+        op_buffers.arguments_shapes[1].element_type() == F32) {
+      // Follow the allocation through zero-copy views. A materialized
+      // transpose uses a temporary, not the marked entry parameter.
+      const auto& rhs = *op_buffers.arguments_buffers[1].allocation();
+      const auto* entry = instruction->GetModule()->entry_computation();
+      capture_rhs =
+          rhs.is_entry_computation_parameter() && rhs.is_readonly() &&
+          rhs.param_shape_index().empty() &&
+          IsConstant(entry->parameter_instruction(rhs.parameter_number()));
+    }
   } else if (custom_call_target == "__onednn$convolution") {
-    config = backend_config->onednn_conv_config();
+    config = backend_config.onednn_conv_config();
   } else if (custom_call_target == "__onednn$layernorm") {
-    config = backend_config->onednn_layer_norm_config();
+    config = backend_config.onednn_layer_norm_config();
   } else if (custom_call_target == "__onednn$softmax") {
-    config = backend_config->onednn_softmax_config();
+    config = backend_config.onednn_softmax_config();
   } else {
     return Unimplemented(
         "Custom call target %s is not supported in thunk runtime",
         custom_call_target);
   }
 
-  ABSL_ASSIGN_OR_RETURN(auto op_buffers, GetOpBuffers<OneDnnOpThunk::OpBuffers>(
-                                             instruction, buffer_assignment_));
   return ThunkSequence::Of<OneDnnOpThunk>(
-      custom_call_target, ThunkInfo(custom_call), op_buffers, config);
+      custom_call_target, ThunkInfo(custom_call), std::move(op_buffers), config,
+      capture_rhs);
 }
 #endif  // XLA_ONEDNN
 

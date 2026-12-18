@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/backends/cpu/runtime/onednn/onednn_op_thunk.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -60,6 +61,7 @@ struct OneDnnOpThunk::OneDnnRuntime {
       Eigen::ThreadPoolInterface* thread_pool,
       const OneDnnOpThunk::OneDnnOpConfig& config, const std::string& target);
 
+  OneDnnRhsRun rhs;
   std::unique_ptr<OneDnnThreadPool> threadpool;
 
   dnnl::engine cpu_engine;
@@ -105,8 +107,15 @@ OneDnnOpThunk::OneDnnRuntime::Invoke(
 
   if (target == "__onednn$matmul") {
     const auto& matmul_config = std::get<OneDnnMatMulConfig>(config);
-    ExecuteOneDnnMatMul(matmul_config, cpu_engine, onednn_stream,
-                        prim_resources());
+    absl::Status status = ExecuteOneDnnMatMul(
+        matmul_config, cpu_engine, onednn_stream, prim_resources(), rhs);
+    if (!status.ok()) {
+      // MatMul submission can fail while the reorder is still in flight.
+      return threadpool->done_event().TryMap(
+          [status](ExecuteEvent) -> absl::StatusOr<ExecuteEvent> {
+            return status;
+          });
+    }
   } else if (target == "__onednn$convolution") {
     const auto& conv_config = std::get<OneDnnConvolutionConfig>(config);
     ExecuteOneDnnConvolution(conv_config, cpu_engine, onednn_stream,
@@ -129,11 +138,17 @@ OneDnnOpThunk::OneDnnRuntime::Invoke(
 
 absl::StatusOr<std::unique_ptr<OneDnnOpThunk>> OneDnnOpThunk::Create(
     const std::string& custom_call_target, Info info, OpBuffers buffers,
-    OneDnnOpConfig config) {
+    OneDnnOpConfig config, bool capture_rhs) {
   // Update custom_call op_name with target
   info.op_name = absl::StrCat(info.op_name, custom_call_target);
-  return CreateFromSerialized(custom_call_target, std::move(info),
-                              std::move(buffers), std::move(config));
+  ABSL_ASSIGN_OR_RETURN(
+      auto thunk, CreateFromSerialized(custom_call_target, std::move(info),
+                                       std::move(buffers), std::move(config)));
+  if (capture_rhs) {
+    // Only freshly emitted thunks opt in. Allocate packed storage lazily.
+    thunk->capture_ = std::make_shared<OneDnnRhsCapture>();
+  }
+  return thunk;
 }
 
 absl::StatusOr<std::unique_ptr<OneDnnOpThunk>>
@@ -216,9 +231,37 @@ tsl::AsyncValueRef<OneDnnOpThunk::ExecuteEvent> OneDnnOpThunk::Execute(
     base_resources.result_memrefs.push_back(std::move(memref));
   }
 
+  // Only the owner may read or replace the packed copy. Overlapping calls
+  // use their own RHS without waiting, even for the same address.
+  // TODO: Allow concurrent readers to share a completed packed copy once
+  // weight identity and lifetime are guaranteed.
+  if (capture_ && !capture_->busy.exchange(true, std::memory_order_acquire)) {
+    runtime->rhs.slot = capture_;
+  }
+
   auto executed = runtime->Invoke(thread_pool, config_, target_);
 
-  // Do not return runtime to the pool until the execution is done.
+  if (runtime->rhs.slot) {
+    // Hold the slot until MatMul stops reading it. On failure, discard any
+    // partially written copy before allowing another caller to claim it.
+    auto completed = tsl::MakeConstructedAsyncValueRef<ExecuteEvent>();
+    executed.AndThen(
+        [runtime = std::move(runtime), completed](absl::Status status) mutable {
+          auto slot = std::move(runtime->rhs.slot);
+          runtime.reset();
+          if (!status.ok()) {
+            slot->packed = {};
+          }
+          slot->busy.store(false, std::memory_order_release);
+          if (status.ok()) {
+            completed.SetStateConcrete();
+          } else {
+            completed.SetError(std::move(status));
+          }
+        });
+    return completed;
+  }
+
   executed.AndThen([runtime = std::move(runtime)]() {
     // runtime will be destroyed here when going out of scope.
     VLOG(3) << "OneDnnOpThunk execution completed and destroying runtime now.";

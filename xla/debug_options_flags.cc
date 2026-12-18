@@ -253,6 +253,7 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   opts.set_xla_debug_buffer_assignment_show_max(15);
   opts.set_xla_cpu_use_onednn(false);
   opts.set_xla_cpu_experimental_onednn_custom_call(false);
+  opts.set_xla_cpu_experimental_onednn_fixed_weights(false);
 #ifdef XLA_CPU_USE_ACL
   opts.set_xla_cpu_use_acl(true);
 #endif
@@ -1673,6 +1674,14 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
             &DebugOptions::set_xla_cpu_experimental_onednn_custom_call),
         debug_options->xla_cpu_experimental_onednn_custom_call(),
         "Call oneDNN custom call thunks in the CPU backend."));
+    flag_list->push_back(tsl::Flag(
+        "xla_cpu_experimental_onednn_fixed_weights",
+        bool_setter_for(
+            &DebugOptions::set_xla_cpu_experimental_onednn_fixed_weights),
+        debug_options->xla_cpu_experimental_onednn_fixed_weights(),
+        "Reuse packed oneDNN MatMul weights marked is_constant. The caller "
+        "must keep these weights immutable and must not reuse their addresses "
+        "for different contents during the executable's lifetime."));
     flag_list->push_back(tsl::Flag(
         "xla_cpu_experimental_onednn_fusion_type",
         SetterForRepeatedEnum<DebugOptions::LibraryFusionType>(
