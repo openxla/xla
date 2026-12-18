@@ -37,11 +37,10 @@ absl::StatusOr<std::vector<uint8_t>> BundleGpuAsm(
     std::vector<HsacoImage> images) {
   clang::OffloadBundlerConfig config;
   config.FilesType = "o";
-  // Shrink the resulting fatbin; OffloadBundlerConfig already picks a
-  // suitable compression format/level based on what the build was linked
-  // against.
-  config.Compress = true;
-
+  // Keep bundling uncompressed, matching the previous clang-offload-bundler
+  // CLI invocation: compression emits CCOB v3 bundles that older HIP
+  // runtimes may reject, and requires LLVM to have been built with
+  // zlib/zstd support.
   config.InputFileNames.push_back("/dev/null");
   std::vector<std::string> raw_targets = {"host-x86_64-unknown-linux-gnu"};
 
