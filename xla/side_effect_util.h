@@ -200,6 +200,15 @@ extern const char kXlaVocabSizeAttr[];
 extern const char kXlaFeatureWidthAttr[];
 extern const char kXlaSampleCountAttr[];
 
+// XLA frontend attribute for specifying the minibatching mode for
+// SparseDenseMatmulOp.
+extern const char kXlaMinibatchingModeAttr[];
+
+// XLA frontend attribute values for kXlaMinibatchingModeAttr.
+extern const char kXlaMinibatchingModeDisabled[];
+extern const char kXlaMinibatchingModeHost[];
+extern const char kXlaMinibatchingModeDevice[];
+
 // Frontend attribute key marking collectives selected for explicit pipelining.
 extern const char kIsPipelineableAttr[];
 
