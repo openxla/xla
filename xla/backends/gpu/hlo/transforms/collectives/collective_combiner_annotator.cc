@@ -67,9 +67,10 @@ void AnnotateCollectives(HloModule* module) {
       });
 }
 
-absl::Status AnnotateSyncCollectives(HloModule* module) {
+absl::Status AnnotateSyncCollectives(HloModule* module,
+                                     const se::DeviceDescription& device_info) {
   HloPassPipeline pipeline("annotate-sync-collectives");
-  pipeline.AddPass<GpuConvertAsyncCollectivesToSync>();
+  pipeline.AddPass<GpuConvertAsyncCollectivesToSync>(device_info);
   return pipeline.Run(module).status();
 }
 
@@ -108,7 +109,8 @@ absl::StatusOr<Metadata> GetSchedulingMetadata(
       ScheduleMetadata schedule_metadata,
       ScheduleGpuModule(cloned_module.get(), pointer_size, device_info,
                         mlir_context, alias_info));
-  ABSL_RETURN_IF_ERROR(AnnotateSyncCollectives(cloned_module.get()));
+  ABSL_RETURN_IF_ERROR(
+      AnnotateSyncCollectives(cloned_module.get(), device_info));
   return Metadata{schedule_metadata.peak_memory_usage,
                   SyncCollectiveIds(*cloned_module)};
 }

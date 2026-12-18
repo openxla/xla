@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_HLO_TRANSFORMS_COLLECTIVES_CONVERT_ASYNC_COLLECTIVES_TO_SYNC_H_
 #define XLA_BACKENDS_GPU_HLO_TRANSFORMS_COLLECTIVES_CONVERT_ASYNC_COLLECTIVES_TO_SYNC_H_
 
+#include <optional>
 #include <utility>
 
 #include "absl/container/flat_hash_set.h"
@@ -27,6 +28,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/transforms/collectives/convert_async_collectives_to_sync.h"
+#include "xla/stream_executor/device_description.h"
 
 namespace xla::gpu {
 
@@ -62,14 +64,16 @@ namespace xla::gpu {
 //   bitcast = f32[8] bitcast(p0)
 //   all-reduce = f32[8] all-reduce(p0), to_apply=add
 //
-// If an unmarked pair has non-NOP work between start and done, it remains in
-// async form.
+// When `device_info` is a ROCm device, hoisted pure parameter/constant fusions
+// are sunk adjacent to their consumer within sync-free segments and out of
+// low-overlap standalone async collective windows before sync conversion.
 //
 // Async execution scopes that wrap calls, including multi-operation collective
 // groups, are not async collective pairs and are intentionally left unchanged.
 class GpuConvertAsyncCollectivesToSync : public ConvertAsyncCollectivesToSync {
  public:
-  GpuConvertAsyncCollectivesToSync();
+  explicit GpuConvertAsyncCollectivesToSync(
+      std::optional<se::DeviceDescription> device_info = std::nullopt);
 
   absl::string_view name() const override {
     return "gpu-convert-async-collectives-to-sync";
@@ -84,6 +88,9 @@ class GpuConvertAsyncCollectivesToSync : public ConvertAsyncCollectivesToSync {
   absl::StatusOr<bool> RunImpl(
       HloModule* module,
       const absl::flat_hash_set<absl::string_view>& execution_threads) override;
+
+ private:
+  std::optional<se::DeviceDescription> device_info_;
 };
 
 }  // namespace xla::gpu
