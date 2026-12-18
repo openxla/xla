@@ -13,6 +13,7 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -27,6 +28,7 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/any_span.h"
 #include "llvm/ADT/StringMap.h"  // IWYU pragma: keep
 #include "llvm/ADT/StringRef.h"
 #include "llvm/MC/TargetRegistry.h"
@@ -35,13 +37,21 @@ limitations under the License.
 #include "tsl/platform/casts.h"
 #include "xla/backends/cpu/codegen/cpu_features.h"
 #include "xla/backends/cpu/codegen/ir_compiler.h"
+#include "xla/backends/cpu/codegen/shared_object_linker.h"
+#include "xla/backends/cpu/runtime/shared_object_function_library.h"
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/debug_options_flags.h"
+#include "xla/error_spec.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
 #include "xla/service/compiler.h"
 #include "xla/service/cpu/cpu_aot_compilation_result.h"
+#include "xla/service/cpu/cpu_aot_loader.h"
+#include "xla/service/cpu/executable.pb.h"
+#include "xla/service/cpu/function_library_loader.h"
+#include "xla/service/cpu/orc_function_library_loader.h"
+#include "xla/service/cpu/shared_object_function_library_loader.h"
 #include "xla/service/cpu/test_target_triple_helper.h"
 #include "xla/service/executable.h"
 #include "xla/service/hlo.pb.h"
@@ -52,6 +62,7 @@ limitations under the License.
 #include "xla/tests/literal_test_util.h"
 #include "xla/tests/restricted/hlo_test_base_legacy.h"
 #include "xla/tsl/platform/test.h"
+#include "xla/types.h"
 #include "xla/xla.pb.h"
 
 namespace xla {
@@ -59,6 +70,7 @@ namespace cpu {
 namespace {
 
 using ::testing::Contains;
+using ::testing::IsSupersetOf;
 using ::testing::Not;
 
 using CpuAotCompilerTest = HloTestBaseLegacy;
@@ -72,11 +84,24 @@ bool IsLlvmTargetAvailable(absl::string_view triple) {
              llvm::Triple(llvm::StringRef(triple)), error) != nullptr;
 }
 
+class CpuAotExecutionTest : public CpuAotCompilerTest,
+                            public ::testing::WithParamInterface<bool> {
+ protected:
+  void SetUp() override {
+    CpuAotCompilerTest::SetUp();
+    if (GetParam() && !SharedObjectFunctionLibrary::IsSupported()) {
+      GTEST_SKIP()
+          << "Shared objects are only supported on Linux x86-64 and aarch64";
+    }
+  }
+};
+
 // Separate from cpu_compiler_test.cc because we have to use HloTestBaseLegacy
 // to get the HloRunnerLegacy since HloRunnerAgnosticTestBase doesn't support
 // AOT compilation.
 // TODO(basioli): Unify this test with the gpu_compiler one.
-TEST_F(CpuAotCompilerTest, AheadOfTimeCompilation) {
+TEST_P(CpuAotExecutionTest, AheadOfTimeCompilation) {
+  const bool use_shared_object = GetParam();
   constexpr absl::string_view kHloAdd1 = R"(
 add1 {
   p = s32[] parameter(0)
@@ -113,13 +138,16 @@ ENTRY e {
       /*triple=*/kTargetTripleForHost, /*cpu_name=*/kTargetCpuForHost,
       /*features=*/"",
       /*entry_point_name=*/"entry",
-      /*relocation_model=*/CpuAotCompilationOptions::RelocationModel::BigPic);
+      /*relocation_model=*/
+      use_shared_object ? CpuAotCompilationOptions::RelocationModel::SmallPic
+                        : CpuAotCompilationOptions::RelocationModel::BigPic);
   aot_options->set_executor(stream_exec);
   aot_options->set_sanitize_memory(IrCompiler::HostMsanEnabled());
   aot_options->set_sanitize_memory_track_origins(
       IrCompiler::HostMsanTrackOrigins());
 
-  auto test = [this, &compiler, aot_options = std::move(aot_options)](
+  auto test = [this, compiler, use_shared_object,
+               aot_options = std::move(aot_options)](
                   absl::string_view test_name, absl::string_view hlo, int input,
                   int expected_result) {
     SCOPED_TRACE(test_name);
@@ -134,9 +162,26 @@ ENTRY e {
     if (IrCompiler::HostMsanEnabled()) {
       EXPECT_TRUE(absl::StrContains(serialized_aot_result, "__msan_"));
     }
-    ASSERT_OK_AND_ASSIGN(
-        std::unique_ptr<CompiledModule> aot_result,
-        compiler->LoadAotCompilationResult(serialized_aot_result));
+    std::unique_ptr<CompiledModule> aot_result;
+    if (use_shared_object) {
+      CompilationResultProto proto;
+      ASSERT_TRUE(proto.ParseFromString(serialized_aot_result));
+      ASSERT_OK_AND_ASSIGN(
+          SharedObjectProto shared_object,
+          LinkSharedObject(
+              proto.object_files(),
+              absl::AnySpan<const std::string>(proto.compiled_symbols(),
+                                               &SymbolProto::name),
+              proto.target_machine_options().triple(),
+              /*allow_msan_symbols=*/IrCompiler::HostMsanEnabled()));
+      *proto.mutable_shared_object() = std::move(shared_object);
+      ASSERT_OK_AND_ASSIGN(aot_result,
+                           CpuAotLoader::LoadAotCompilationResult(
+                               proto, LoadFunctionLibraryWithSharedObject));
+    } else {
+      ASSERT_OK_AND_ASSIGN(aot_result, compiler->LoadAotCompilationResult(
+                                           serialized_aot_result));
+    }
 
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<Executable> executable,
                          std::move(*aot_result).LoadExecutable());
@@ -158,6 +203,12 @@ ENTRY e {
   test("Test kHloAdd1", kHloAdd1, 1, 2);
   test("Test kHloAdd2", kHloAdd2, 1, 3);
 }
+
+INSTANTIATE_TEST_SUITE_P(CpuAotExecutionTestSuite, CpuAotExecutionTest,
+                         ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return info.param ? "SharedObject" : "Orc";
+                         });
 
 TEST_F(CpuAotCompilerTest,
        ExportedExecutableTargetMachineOptionsMatchTheCompilationMachine) {
@@ -623,6 +674,95 @@ ENTRY main {
     GTEST_SKIP() << "This build can't compile for " << triple;
   }
   EXPECT_OK(aot_results);
+}
+
+TEST_F(CpuAotCompilerTest, F16ConversionsOnGenericX86) {
+  if (!llvm::Triple(kTargetTripleForHost).isX86()) {
+    GTEST_SKIP() << "Only x86-64 without F16C lowers f16 conversions to "
+                    "compiler-rt calls.";
+  }
+  constexpr absl::string_view kHlo = R"(
+HloModule module
+
+ENTRY main {
+  a = f16[1024] parameter(0)
+  ROOT b = f16[1024] tanh(a)
+})";
+
+  CpuAotCompilationOptions aot_options(
+      /*triple=*/kTargetTripleForHost, /*cpu_name=*/"x86-64",
+      /*features=*/"",
+      /*entry_point_name=*/"entry",
+      /*relocation_model=*/CpuAotCompilationOptions::RelocationModel::SmallPic);
+  aot_options.set_sanitize_memory(IrCompiler::HostMsanEnabled());
+  aot_options.set_sanitize_memory_track_origins(
+      IrCompiler::HostMsanTrackOrigins());
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_cpu_aot_emit_shared_object(true);
+
+  Compiler* compiler = backend().compiler();
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<std::unique_ptr<CompiledModule>> aot_results,
+      compiler->CompileAheadOfTime(std::move(module), aot_options));
+  ASSERT_EQ(aot_results.size(), 1);
+  CompilationResultProto proto =
+      absl::down_cast<CpuAotCompilationResult*>(aot_results[0].get())->proto();
+
+  std::vector<half> values(1024);
+  for (int i = 0; i < values.size(); ++i) {
+    values[i] = static_cast<half>(-4.0f + 0.008f * i);
+  }
+  const Literal argument = LiteralUtil::CreateR1<half>(values);
+
+  auto run = [&](FunctionLibraryLoader loader) -> absl::StatusOr<Literal> {
+    ABSL_ASSIGN_OR_RETURN(
+        std::unique_ptr<CompiledModule> loaded,
+        CpuAotLoader::LoadAotCompilationResult(proto, loader));
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<Executable> executable,
+                          std::move(*loaded).LoadExecutable());
+    std::unique_ptr<OpaqueExecutable> wrapped =
+        test_runner_as_hlo_runner().WrapExecutable(std::move(executable));
+    return test_runner_as_hlo_runner().ExecuteWithExecutable(wrapped.get(),
+                                                             {&argument});
+  };
+
+  ASSERT_OK_AND_ASSIGN(Literal orc_result, run(&LoadFunctionLibraryWithOrc));
+
+  // Check against a reference to catch a wrong conversion.
+  std::vector<half> expected_values(values.size());
+  for (int i = 0; i < values.size(); ++i) {
+    expected_values[i] =
+        static_cast<half>(std::tanh(static_cast<float>(values[i])));
+  }
+  const Literal expected = LiteralUtil::CreateR1<half>(expected_values);
+  EXPECT_TRUE(
+      LiteralTestUtil::Near(expected, orc_result, ErrorSpec{1e-3, 1e-3}));
+
+  // Linking and loading shared objects is only supported on Linux.
+  const llvm::Triple host_triple(llvm::sys::getProcessTriple());
+  if (host_triple.isOSLinux() && !host_triple.isX32() &&
+      host_triple.getArch() == llvm::Triple::x86_64) {
+    ASSERT_OK_AND_ASSIGN(
+        SharedObjectProto shared_object,
+        LinkSharedObject(proto.object_files(),
+                         absl::AnySpan<const std::string>(
+                             proto.compiled_symbols(), &SymbolProto::name),
+                         proto.target_machine_options().triple(),
+                         /*allow_msan_symbols=*/IrCompiler::HostMsanEnabled()));
+    *proto.mutable_shared_object() = std::move(shared_object);
+    EXPECT_THAT(proto.shared_object().imports(),
+                IsSupersetOf({"__extendhfsf2", "__truncsfhf2"}));
+
+    ASSERT_OK_AND_ASSIGN(Literal shared_object_result,
+                         run(&LoadFunctionLibraryWithSharedObject));
+    EXPECT_TRUE(LiteralTestUtil::Near(expected, shared_object_result,
+                                      ErrorSpec{1e-3, 1e-3}));
+    EXPECT_EQ(shared_object_result, orc_result);
+  }
 }
 
 }  // namespace
