@@ -262,6 +262,14 @@ CreateAllocatorMemoryRegistration(GpuAllocatorConfig* allocator_config);
 absl::StatusOr<MemFraction> ResolveBfcMemFraction(
     const GpuAllocatorConfig& allocator_config);
 
+// Picks the share of device-to-device copy streams reserved for ready
+// transfers:
+//  - XLA_PJRT_GPU_READY_D2D_STREAM_FRACTION if set and valid.
+//  - Otherwise `option` if set (including 0 = off).
+//  - Otherwise 0.25 when `num_nodes > 1`, or 0 on a single host.
+double ResolveReadyD2dStreamFraction(std::optional<double> option,
+                                     int num_nodes);
+
 }  // namespace xla
 
 #endif  // XLA_PJRT_GPU_SE_GPU_PJRT_CLIENT_H_
