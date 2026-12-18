@@ -27,6 +27,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -231,6 +232,115 @@ ENTRY main.24 {
             LayoutUtil::MakeLayout({0, 1}, {Tile{{8, 128}}}));
   EXPECT_EQ(custom_call->users()[0]->shape().layout(),
             LayoutUtil::MakeLayout({1, 0}));
+}
+
+TEST_F(HostOffloadLegalizeTest, DoNotMoveCopyDownIntoNonCarriedWhileSlot) {
+  constexpr absl::string_view kHeader =
+      "HloModule m, entry_computation_layout={(f32[16,16]{0,1}, "
+      "f32[16,16]{1,0}, s32[])->(f32[1,16,16]{2,1,0}, f32[1,16,16]{2,1,0})}\n";
+  constexpr absl::string_view kStepCond = R"hlo(
+while_cond {
+  p = (s32[], f32[16,16]{1,0}, f32[16,16]{1,0}, s32[]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  n = s32[] get-tuple-element(p), index=3
+  ROOT cmp = pred[] compare(i, n), direction=LT
+}
+)hlo";
+  constexpr absl::string_view kSlotReadCond = R"hlo(
+while_cond {
+  p = (s32[], f32[16,16]{1,0}, f32[16,16]{1,0}, s32[]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  a = f32[16,16]{1,0} get-tuple-element(p), index=1
+  n = s32[] get-tuple-element(p), index=3
+  cond_dev = f32[16,16]{1,0} custom-call(a), custom_call_target="MoveToDevice"
+  sl = f32[1,1]{1,0} slice(cond_dev), slice={[0:1], [0:1]}
+  ok_val = pred[] compare(f32[] reshape(sl), f32[] constant(42)), direction=LT
+  ok_step = pred[] compare(i, n), direction=LT
+  ROOT cmp = pred[] and(ok_step, ok_val)
+}
+)hlo";
+  constexpr absl::string_view kEntry = R"hlo(
+ENTRY main {
+  init_offload = f32[16,16]{0,1} custom-call(f32[16,16]{0,1} parameter(0)), custom_call_target="MoveToHost"
+  offload_b = f32[16,16]{1,0} custom-call(f32[16,16]{1,0} parameter(1)), custom_call_target="MoveToHost"
+  init = (s32[], f32[16,16]{1,0}, f32[16,16]{1,0}, s32[]) tuple(s32[] constant(0), f32[16,16]{1,0} copy(init_offload), offload_b, s32[] parameter(2))
+  loop = (s32[], f32[16,16]{1,0}, f32[16,16]{1,0}, s32[]) while(init), condition=while_cond, body=while_body
+  slot_a = f32[16,16]{1,0} get-tuple-element(loop), index=1
+  slot_b = f32[16,16]{1,0} get-tuple-element(loop), index=2
+  load_a = f32[1,16,16]{2,1,0} custom-call(f32[1,16,16]{2,1,0} bitcast(slot_a)), custom_call_target="MoveToDevice"
+  load_b = f32[1,16,16]{2,1,0} custom-call(f32[1,16,16]{2,1,0} bitcast(slot_b)), custom_call_target="MoveToDevice"
+  ROOT out = (f32[1,16,16]{2,1,0}, f32[1,16,16]{2,1,0}) tuple(load_a, load_b)
+}
+)hlo";
+  struct Case {
+    absl::string_view cond;
+    absl::string_view body;
+  };
+  constexpr Case kCases[] = {
+      {kStepCond, R"hlo(
+while_body {
+  p = (s32[], f32[16,16]{1,0}, f32[16,16]{1,0}, s32[]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  b = f32[16,16]{1,0} get-tuple-element(p), index=2
+  n = s32[] get-tuple-element(p), index=3
+  bcast = f32[16,16]{1,0} broadcast(f32[] constant(42)), dimensions={}
+  fresh = f32[16,16]{1,0} custom-call(bcast), custom_call_target="MoveToHost"
+  ROOT t = (s32[], f32[16,16]{1,0}, f32[16,16]{1,0}, s32[]) tuple(s32[] add(i, s32[] constant(1)), fresh, b, n)
+}
+)hlo"},
+      {kStepCond, R"hlo(
+while_body {
+  p = (s32[], f32[16,16]{1,0}, f32[16,16]{1,0}, s32[]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  a = f32[16,16]{1,0} get-tuple-element(p), index=1
+  b = f32[16,16]{1,0} get-tuple-element(p), index=2
+  n = s32[] get-tuple-element(p), index=3
+  prev = f32[16,16]{1,0} custom-call(a), custom_call_target="MoveToDevice"
+  bcast = f32[16,16]{1,0} broadcast(f32[] constant(5)), dimensions={}
+  fresh = f32[16,16]{1,0} custom-call(f32[16,16]{1,0} add(prev, bcast)), custom_call_target="MoveToHost"
+  ROOT t = (s32[], f32[16,16]{1,0}, f32[16,16]{1,0}, s32[]) tuple(s32[] add(i, s32[] constant(1)), fresh, b, n)
+}
+)hlo"},
+      {kSlotReadCond, R"hlo(
+while_body {
+  p = (s32[], f32[16,16]{1,0}, f32[16,16]{1,0}, s32[]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  a = f32[16,16]{1,0} get-tuple-element(p), index=1
+  b = f32[16,16]{1,0} get-tuple-element(p), index=2
+  n = s32[] get-tuple-element(p), index=3
+  ROOT t = (s32[], f32[16,16]{1,0}, f32[16,16]{1,0}, s32[]) tuple(s32[] add(i, s32[] constant(1)), a, b, n)
+}
+)hlo"},
+      {kStepCond, R"hlo(
+while_body {
+  p = (s32[], f32[16,16]{1,0}, f32[16,16]{1,0}, s32[]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  a = f32[16,16]{1,0} get-tuple-element(p), index=1
+  b = f32[16,16]{1,0} get-tuple-element(p), index=2
+  n = s32[] get-tuple-element(p), index=3
+  ROOT t = (s32[], f32[16,16]{1,0}, f32[16,16]{1,0}, s32[]) tuple(s32[] add(i, s32[] constant(1)), b, a, n)
+}
+)hlo"},
+  };
+  for (const Case& tc : kCases) {
+    const std::string hlo_text =
+        absl::StrCat(kHeader, tc.cond, tc.body, kEntry);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(hlo_text));
+    ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloadLegalize(module.get()));
+    EXPECT_TRUE(changed);
+    HloInstruction* init_offload =
+        FindInstruction(module.get(), "init_offload");
+    ASSERT_NE(init_offload, nullptr);
+    EXPECT_EQ(init_offload->operand(0)->opcode(), HloOpcode::kCopy);
+    EXPECT_EQ(init_offload->shape().layout(), LayoutUtil::MakeLayout({1, 0}));
+    HloInstruction* loop = FindInstruction(module.get(), "loop");
+    ASSERT_NE(loop, nullptr);
+    EXPECT_EQ(loop->shape().tuple_shapes(1).layout(),
+              LayoutUtil::MakeLayout({1, 0}));
+    EXPECT_EQ(loop->shape().tuple_shapes(2).layout(),
+              LayoutUtil::MakeLayout({1, 0}));
+  }
 }
 
 TEST_F(HostOffloadLegalizeTest, DUSSameLayoutForOperandAndUpdate_1) {
