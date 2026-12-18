@@ -442,6 +442,14 @@ message AllToAllThunkProto {
 
   bool has_split_dimension = 4;
   bool p2p_memcpy_enabled = 5;
+  // When true on the local P2P memcpy path, skip the intra-device self-copy
+  // (`rank -> rank`). Only safe when the caller guarantees the diagonal slot
+  // of the destination buffer is never read downstream.
+  bool skip_self_copy = 6;
+  // Clique communication ID differentiating `all-to-all` ops routed to a
+  // dedicated communication stream (e.g. `CommunicationStreamId(1)`) from
+  // default `CommunicationId(0)` collectives.
+  uint64 communication_id = 7;
 }
 
 message RaggedAllToAllThunkProto {

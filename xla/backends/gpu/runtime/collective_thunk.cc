@@ -432,7 +432,7 @@ absl::Status CollectiveThunk::Prepare(const PrepareParams& params) {
 absl::Status CollectiveThunk::FirstCallRendezvous(
     const ExecuteParams& params, const GpuCliqueKey& clique_key,
     absl::string_view label, RendezvousFlag& flag) {
-  if (!RequiresRendezvous() || flag.IsCompleted()) {
+  if (!RequiresRendezvousForCall(params, clique_key) || flag.IsCompleted()) {
     return absl::OkStatus();
   }
 
@@ -501,8 +501,11 @@ absl::StatusOr<const se::CommandBuffer::Command*> CollectiveThunk::Record(
     const ExecuteParams& execute_params, const RecordParams& record_params,
     RecordAction record_action, se::CommandBuffer* command_buffer) {
   std::unique_ptr<se::CommandBuffer> nested_cmd;
+  ExecuteParams record_execute_params = execute_params;
+  record_execute_params.launch_ordering = nullptr;
+  record_execute_params.is_recording_command_buffer = true;
   ABSL_RETURN_IF_ERROR(RunWithCommAndRendezvous(
-      execute_params,
+      record_execute_params,
       [&](const GpuCliqueKey& clique_key, Communicator& comm) -> absl::Status {
         ABSL_ASSIGN_OR_RETURN(
             nested_cmd,
@@ -514,8 +517,6 @@ absl::StatusOr<const se::CommandBuffer::Command*> CollectiveThunk::Record(
                       std::holds_alternative<RecordUpdate>(record_action)
                           ? GetInstructionAnnotation(profile_annotation())
                           : std::nullopt;
-                  ExecuteParams record_execute_params = execute_params;
-                  record_execute_params.launch_ordering = nullptr;
                   return RunCollective(record_execute_params, clique_key,
                                        *stream, comm);
                 }));

@@ -16,6 +16,8 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_THUNK_EMITTER_EXECUTION_STREAM_ASSIGNMENT_H_
 #define XLA_BACKENDS_GPU_THUNK_EMITTER_EXECUTION_STREAM_ASSIGNMENT_H_
 
+#include <cstdint>
+
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/statusor.h"
 #include "xla/backends/gpu/runtime/execution_stream_id.h"
@@ -42,6 +44,12 @@ class ExecutionStreamAssignment {
     // Whether to assign dedicated D2H, H2D, and D2D streams for memory copies
     // instead of the general compute stream pool.
     bool enable_dedicated_memcpy_streams = true;
+    // Number of local GPU devices per process. When positive, intra-process
+    // `all-to-all` ops annotated with `_xla_gpu_collective_stream="p2p"` under
+    // `xla_gpu_use_memcpy_local_p2p=true` are routed to the dedicated P2P
+    // communication stream (`CommunicationStreamId(1)`) so local DMA transfers
+    // can overlap with NCCL collectives on `CommunicationStreamId(0)`.
+    int64_t num_devices_per_process = 0;
   };
 
   // The `HloModule` must be flat. In other words, there must be a one-to-one

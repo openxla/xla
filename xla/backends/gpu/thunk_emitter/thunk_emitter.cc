@@ -90,6 +90,7 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/triton/triton_kernel_source.h"
 #include "xla/backends/gpu/codegen/triton/triton_wrapper_result.h"
 #include "xla/backends/gpu/codegen/triton/xtile_compiler.h"
+#include "xla/backends/gpu/collectives/gpu_clique_key.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/core/metrics.h"
 #include "xla/backends/gpu/executable/dense_data_intermediate.h"
@@ -2439,6 +2440,36 @@ Future<ThunkSequence> ThunkEmitter::EmitCollective(
                            std::vector<CollectiveThunk::Buffer>>) {
     thunks = ThunkSequence::Of<CollectiveThunkType>(
         info, inst, /*buffers=*/std::move(buffers));
+  } else if constexpr (std::is_same_v<CollectiveThunkType, AllToAllThunk>) {
+    CommunicationId communication_id = CommunicationId(0);
+    if (inst->parent() != nullptr) {
+      const ExecutionStreamAssignment& streams =
+          thunk_emitter_context_->execution_stream_assignment();
+      for (const HloInstruction* caller :
+           inst->parent()->caller_instructions()) {
+        if (caller->opcode() != HloOpcode::kAsyncStart) {
+          continue;
+        }
+        absl::StatusOr<ExecutionStreamId> stream_id =
+            streams.GetExecutionStreamId(caller);
+        if (stream_id.ok() && stream_id->is_communication() &&
+            stream_id->communication_id() == CommunicationStreamId(1)) {
+          // Use a dedicated communicator clique distinct from both default
+          // collectives (`CommunicationId(0)` on stream 0) and P2P
+          // `SendThunk`/`RecvThunk`/`CollectivePermuteThunk`
+          // (`CommunicationId(1)` on streams 0/1/2) so any NCCL fallback on
+          // `CommunicationStreamId(1)` cannot share a communicator
+          // concurrently across different streams.
+          communication_id = CommunicationId(2);
+          break;
+        }
+      }
+    }
+    thunks = ThunkSequence::Of<AllToAllThunk>(
+        info, inst, /*buffers=*/std::move(buffers),
+        thunk_emitter_context_->debug_options().xla_gpu_use_memcpy_local_p2p(),
+        thunk_emitter_context_->gpu_topology().num_devices_per_host(),
+        communication_id);
   } else {
     thunks = ThunkSequence::Of<CollectiveThunkType>(
         info, inst, /*buffers=*/std::move(buffers),
@@ -3104,7 +3135,8 @@ namespace {
 
 using tsl::profiler::ScopedAnnotation;
 
-CompileModuleResults InitializeResults(const HloModule* hlo_module) {
+CompileModuleResults InitializeResults(const HloModule* hlo_module,
+                                       int64_t num_devices_per_process) {
   CompileModuleResults results;
   results.module_name = hlo_module->name();
   results.execution_stream_assignment =
@@ -3119,6 +3151,7 @@ CompileModuleResults InitializeResults(const HloModule* hlo_module) {
                   ? kDefaultNumCommunicationStreams
                   : 1,
               /*enable_dedicated_memcpy_streams=*/true,
+              /*num_devices_per_process=*/num_devices_per_process,
           });
   return results;
 }
@@ -3278,7 +3311,8 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
       gpu_topology.gpu_target_config().device_description;
   const bool use_cache = UseCache(hlo_module->config().debug_options());
 
-  CompileModuleResults results = InitializeResults(hlo_module);
+  CompileModuleResults results =
+      InitializeResults(hlo_module, gpu_topology.num_devices_per_process());
 
   ABSL_ASSIGN_OR_RETURN(
       results.buffer_assignment,

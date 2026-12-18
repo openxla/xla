@@ -31,6 +31,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
+#include "xla/service/device_assignment.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/side_effect_util.h"
 
@@ -1157,6 +1158,200 @@ TEST_F(ExecutionStreamAssignmentTest,
       assignment.GetExecutionStreamId(FindInstruction(module.get(), "done0")),
       absl_testing::StatusIs(absl::StatusCode::kNotFound,
                              ::testing::HasSubstr("No ExecutionStreamId")));
+}
+
+TEST_F(ExecutionStreamAssignmentTest,
+       LocalMemcpyP2pAllToAllUsesDedicatedStream) {
+  constexpr absl::string_view kModuleStr = R"hlo(
+    HloModule m, replica_count=1, num_partitions=8
+
+    inner_p2p_a2a {
+      p0 = f32[8,8] parameter(0)
+      ROOT a2a = f32[8,8] all-to-all(p0),
+          dimensions={0}, channel_id=8,
+          replica_groups={{0,1,2,3},{4,5,6,7}},
+          frontend_attributes={_xla_gpu_collective_stream="p2p"}
+    }
+
+    ENTRY main {
+      p0 = f32[8,8] parameter(0)
+      p1 = f32[8] parameter(1)
+      ag_p2p = (f32[8], f32[32]) all-gather-start(p1),
+          dimensions={0}, channel_id=1, use_global_device_ids=true,
+          replica_groups={{0,1,2,3},{4,5,6,7}},
+          frontend_attributes={_xla_gpu_collective_stream="p2p"}
+      a2a_local_p2p = ((f32[8,8]), f32[8,8]) all-to-all-start(p0),
+          dimensions={0}, channel_id=2,
+          replica_groups={{0,1,2,3},{4,5,6,7}},
+          frontend_attributes={_xla_gpu_collective_stream="p2p"}
+      a2a_local_unannotated = ((f32[8,8]), f32[8,8]) all-to-all-start(p0),
+          dimensions={0}, channel_id=3,
+          replica_groups={{0,1,2,3},{4,5,6,7}}
+      a2a_cross_host_p2p = ((f32[8,8]), f32[8,8]) all-to-all-start(p0),
+          dimensions={0}, channel_id=4,
+          replica_groups={{0,4,1,5},{2,6,3,7}},
+          frontend_attributes={_xla_gpu_collective_stream="p2p"}
+      a2a_empty_rg_p2p = ((f32[8,8]), f32[8,8]) all-to-all-start(p0),
+          dimensions={0}, channel_id=5, replica_groups={},
+          frontend_attributes={_xla_gpu_collective_stream="p2p"}
+      a2a_explicit = ((f32[8,8]), f32[8,8]) all-to-all-start(p0),
+          dimensions={0}, channel_id=6,
+          replica_groups={{0,1,2,3},{4,5,6,7}},
+          frontend_attributes={_xla_gpu_collective_stream="p2p",_xla_stream_annotation="5"}
+      a2a_local_iota_p2p = ((f32[8,8]), f32[8,8]) all-to-all-start(p0),
+          dimensions={0}, channel_id=7,
+          replica_groups=[2,4]<=[8],
+          frontend_attributes={_xla_gpu_collective_stream="p2p"}
+      a2a_inner_p2p = ((f32[8,8]), f32[8,8]) async-start(p0),
+          calls=inner_p2p_a2a
+      ag_done = f32[32] all-gather-done(ag_p2p)
+      d0 = f32[8,8] all-to-all-done(a2a_local_p2p)
+      d1 = f32[8,8] all-to-all-done(a2a_local_unannotated)
+      d2 = f32[8,8] all-to-all-done(a2a_cross_host_p2p)
+      d3 = f32[8,8] all-to-all-done(a2a_empty_rg_p2p)
+      d4 = f32[8,8] all-to-all-done(a2a_explicit)
+      d5 = f32[8,8] all-to-all-done(a2a_local_iota_p2p)
+      d6 = f32[8,8] async-done(a2a_inner_p2p)
+      ROOT out = (f32[32], f32[8,8], f32[8,8], f32[8,8], f32[8,8], f32[8,8], f32[8,8], f32[8,8])
+          tuple(ag_done, d0, d1, d2, d3, d4, d5, d6)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModuleStr));
+
+  // Disabled when xla_gpu_use_memcpy_local_p2p is false.
+  {
+    ExecutionStreamAssignment assignment(
+        module.get(), {/*number_of_compute_execution_streams=*/4,
+                       /*number_of_communication_execution_streams=*/1,
+                       /*enable_dedicated_memcpy_streams=*/true,
+                       /*num_devices_per_process=*/4});
+    EXPECT_THAT(assignment.GetExecutionStreamId(
+                    FindInstruction(module.get(), "a2a_local_p2p")),
+                absl_testing::IsOkAndHolds(
+                    ExecutionStreamId(CommunicationStreamId(0))));
+  }
+
+  // Enable local P2P memcpy.
+  module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_gpu_use_memcpy_local_p2p(true);
+
+  // Guarded when num_devices_per_process == 0 (default Options).
+  {
+    ExecutionStreamAssignment assignment(module.get());
+    EXPECT_THAT(assignment.GetExecutionStreamId(
+                    FindInstruction(module.get(), "a2a_local_p2p")),
+                absl_testing::IsOkAndHolds(
+                    ExecutionStreamId(CommunicationStreamId(0))));
+  }
+
+  // Without a static device assignment on a multi-process program
+  // (num_partitions=8 > num_devices_per_process=4), conservatively stay on the
+  // default collective stream so cross-process NCCL fallback cannot share the
+  // dedicated P2P stream.
+  {
+    ExecutionStreamAssignment assignment(
+        module.get(), {/*number_of_compute_execution_streams=*/4,
+                       /*number_of_communication_execution_streams=*/1,
+                       /*enable_dedicated_memcpy_streams=*/true,
+                       /*num_devices_per_process=*/4});
+    EXPECT_THAT(assignment.GetExecutionStreamId(
+                    FindInstruction(module.get(), "a2a_local_p2p")),
+                absl_testing::IsOkAndHolds(
+                    ExecutionStreamId(CommunicationStreamId(0))));
+  }
+
+  // Also stay on the default stream with a sentinel all-zero device assignment.
+  {
+    DeviceAssignment zero_da(1, 8);
+    zero_da.Fill(0);
+    module->mutable_config().set_static_device_assignment(zero_da);
+    ExecutionStreamAssignment assignment(
+        module.get(), {/*number_of_compute_execution_streams=*/4,
+                       /*number_of_communication_execution_streams=*/1,
+                       /*enable_dedicated_memcpy_streams=*/true,
+                       /*num_devices_per_process=*/4});
+    EXPECT_THAT(assignment.GetExecutionStreamId(
+                    FindInstruction(module.get(), "a2a_local_p2p")),
+                absl_testing::IsOkAndHolds(
+                    ExecutionStreamId(CommunicationStreamId(0))));
+  }
+
+  // With a non-local static device assignment placing logical group {0,1,2,3}
+  // across processes, stay on CommunicationStreamId(0).
+  {
+    DeviceAssignment cross_host_da(1, 8);
+    cross_host_da.SetValues({0, 4, 1, 5, 2, 6, 3, 7});
+    module->mutable_config().set_static_device_assignment(cross_host_da);
+    ExecutionStreamAssignment assignment(
+        module.get(), {/*number_of_compute_execution_streams=*/4,
+                       /*number_of_communication_execution_streams=*/1,
+                       /*enable_dedicated_memcpy_streams=*/true,
+                       /*num_devices_per_process=*/4});
+    EXPECT_THAT(assignment.GetExecutionStreamId(
+                    FindInstruction(module.get(), "a2a_local_p2p")),
+                absl_testing::IsOkAndHolds(
+                    ExecutionStreamId(CommunicationStreamId(0))));
+  }
+
+  // Single-process program (num_devices_per_process == 8 >= total_devices == 8)
+  // routes without needing a static device assignment.
+  {
+    module->mutable_config().reset_static_device_assignment();
+    ExecutionStreamAssignment assignment(
+        module.get(), {/*number_of_compute_execution_streams=*/4,
+                       /*number_of_communication_execution_streams=*/1,
+                       /*enable_dedicated_memcpy_streams=*/true,
+                       /*num_devices_per_process=*/8});
+    EXPECT_THAT(assignment.GetExecutionStreamId(
+                    FindInstruction(module.get(), "a2a_local_p2p")),
+                absl_testing::IsOkAndHolds(
+                    ExecutionStreamId(CommunicationStreamId(1))));
+  }
+
+  // With an IOTA static device assignment, num_devices_per_process == 4, and
+  // xla_gpu_use_memcpy_local_p2p=true, only intra-host p2p-annotated
+  // all-to-all-start gets CommunicationStreamId(1).
+  DeviceAssignment iota_da(1, 8);
+  iota_da.FillIota(0);
+  module->mutable_config().set_static_device_assignment(iota_da);
+  ExecutionStreamAssignment assignment(
+      module.get(), {/*number_of_compute_execution_streams=*/4,
+                     /*number_of_communication_execution_streams=*/1,
+                     /*enable_dedicated_memcpy_streams=*/true,
+                     /*num_devices_per_process=*/4});
+  EXPECT_THAT(
+      assignment.GetExecutionStreamId(
+          FindInstruction(module.get(), "a2a_local_p2p")),
+      absl_testing::IsOkAndHolds(ExecutionStreamId(CommunicationStreamId(1))));
+  EXPECT_THAT(
+      assignment.GetExecutionStreamId(FindInstruction(module.get(), "ag_p2p")),
+      absl_testing::IsOkAndHolds(ExecutionStreamId(CommunicationStreamId(0))));
+  EXPECT_THAT(
+      assignment.GetExecutionStreamId(
+          FindInstruction(module.get(), "a2a_local_unannotated")),
+      absl_testing::IsOkAndHolds(ExecutionStreamId(CommunicationStreamId(0))));
+  EXPECT_THAT(
+      assignment.GetExecutionStreamId(
+          FindInstruction(module.get(), "a2a_cross_host_p2p")),
+      absl_testing::IsOkAndHolds(ExecutionStreamId(CommunicationStreamId(0))));
+  EXPECT_THAT(
+      assignment.GetExecutionStreamId(
+          FindInstruction(module.get(), "a2a_empty_rg_p2p")),
+      absl_testing::IsOkAndHolds(ExecutionStreamId(CommunicationStreamId(0))));
+  EXPECT_THAT(
+      assignment.GetExecutionStreamId(
+          FindInstruction(module.get(), "a2a_explicit")),
+      absl_testing::IsOkAndHolds(ExecutionStreamId(CommunicationStreamId(5))));
+  EXPECT_THAT(
+      assignment.GetExecutionStreamId(
+          FindInstruction(module.get(), "a2a_local_iota_p2p")),
+      absl_testing::IsOkAndHolds(ExecutionStreamId(CommunicationStreamId(1))));
+  EXPECT_THAT(
+      assignment.GetExecutionStreamId(
+          FindInstruction(module.get(), "a2a_inner_p2p")),
+      absl_testing::IsOkAndHolds(ExecutionStreamId(CommunicationStreamId(1))));
 }
 
 }  // namespace

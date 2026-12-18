@@ -173,6 +173,15 @@ class CollectiveThunk : public Command {
   // one that calls CUDA APIs that trigger a deadlock.
   virtual bool RequiresRendezvous() const = 0;
 
+  // Per-call variant of `RequiresRendezvous()`. Subclasses that dispatch to a
+  // non-NCCL path (such as local P2P memcpy) on some calls can return false on
+  // those calls so the one-shot rendezvous flags remain intact until the first
+  // actual NCCL execution or command-buffer capture.
+  virtual bool RequiresRendezvousForCall(const ExecuteParams& params,
+                                         const GpuCliqueKey& clique_key) const {
+    return RequiresRendezvous();
+  }
+
   // Prepares collective operation for execution.
   //
   // At this stage it is possible to request symmetric or multicast memory for
