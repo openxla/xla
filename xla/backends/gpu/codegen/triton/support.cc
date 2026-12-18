@@ -860,6 +860,16 @@ CodegenDecision IsTritonSupportedScaledDot(
         absl::StrCat("RHS scale is ignored for operand type ",
                      PrimitiveType_Name(rhs_type), " but is not all ones."));
   }
+  if (CodegenDecision decision = IsTritonSupportedConversion(
+          dot.shape().element_type(), F32, gpu_version);
+      !decision) {
+    return decision;
+  }
+  if (CodegenDecision decision = IsTritonSupportedConversion(
+          dot.shape().element_type(), F32, gpu_version);
+      !decision) {
+    return decision;
+  }
   if (const auto* cc = gpu_version.cuda_compute_capability();
       cc && cc->IsAtLeastBlackwell()) {
     return CheckBlackwellScaledDotSupport(dot);
