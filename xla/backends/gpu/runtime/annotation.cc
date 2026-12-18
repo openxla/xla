@@ -39,6 +39,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "tsl/profiler/lib/nvtx_utils.h"
 #include "tsl/profiler/lib/scoped_annotation.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/hlo/ir/dfs_hlo_visitor_with_default.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -47,7 +48,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_print_options.h"
 #include "xla/hlo/utils/hlo_longest_prefix.h"
 #include "xla/printer.h"
-#include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/side_effect_util.h"
 #include "xla/xla_data.pb.h"
 
