@@ -19,6 +19,7 @@ limitations under the License.
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/log.h"
@@ -32,6 +33,7 @@ limitations under the License.
 #include "xla/stream_executor/device_description.pb.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/platform_manager.h"
+#include "xla/stream_executor/semantic_version.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/test.h"
@@ -147,6 +149,10 @@ TEST(EmbeddedTargetConfigTest, DeviceInfoMatches) {
 
     auto it = gpu_specs.find(physical_device_description.name());
     if (it == gpu_specs.end()) {
+      const GpuDeviceInfoProto physical_device_info =
+          physical_device_description.ToProto();
+      VLOG(1) << physical_device_description.name();
+      VLOG(1) << physical_device_info.DebugString();
       if (!tsl::kIsOpenSource) {
         FAIL() << "No spec file for " << physical_device_description.name();
       }
@@ -189,6 +195,16 @@ TEST(EmbeddedTargetConfigTest, DeviceInfoMatches) {
         "device_memory_size"));
     diff.IgnoreField(
         GpuDeviceInfoProto::GetDescriptor()->FindFieldByName("model_str"));
+    // Below ROCm 7.13, rocm_smi cannot report the cache hierarchy, so
+    // RocmExecutor falls back to populating only L2 from HIP.
+    const bool ignore_rocm_data_caches_hierarchy =
+        physical_device_description.gpu_compute_capability().IsRocm() &&
+        physical_device_description.compile_time_toolkit_version() <
+            SemanticVersion{7, 13, 0};
+    if (ignore_rocm_data_caches_hierarchy) {
+      diff.IgnoreField(
+          GpuDeviceInfoProto::GetDescriptor()->FindFieldByName("data_caches"));
+    }
     diff.set_message_field_comparison(
         tsl::protobuf::util::MessageDifferencer::EQUIVALENT);
     std::string result;
@@ -199,6 +215,14 @@ TEST(EmbeddedTargetConfigTest, DeviceInfoMatches) {
                 stored_device_info.device_memory_size(), 1024 * 1024 * 1024);
     ASSERT_OK_AND_ASSIGN(DeviceDescription stored_device_description,
                          DeviceDescription::FromProto(stored_device_info));
+    if (ignore_rocm_data_caches_hierarchy) {
+      EXPECT_EQ(physical_device_description.l2_cache_size(),
+                stored_device_description.l2_cache_size());
+      ASSERT_OK(
+          stored_device_description.set_data_caches(std::vector<DataCacheInfo>(
+              physical_device_description.data_caches().begin(),
+              physical_device_description.data_caches().end())));
+    }
     EXPECT_TRUE(compared_device_description.EqualsTo(
         stored_device_description,
         {DeviceDescription::CompareOptions::kIgnoreVersionNumbers,

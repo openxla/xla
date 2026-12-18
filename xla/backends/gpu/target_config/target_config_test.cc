@@ -25,6 +25,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "google/protobuf/text_format.h"
 #include "tsl/platform/path.h"
+#include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/device_description.pb.h"
 #include "xla/stream_executor/semantic_version.h"
 #include "xla/tsl/platform/env.h"
@@ -162,6 +163,65 @@ TEST(TargetConfigTest, LegacyTargetStillRequiresOtherFieldsToMatch) {
   target.platform_name = "CUDA";
   target.device_description_str = "different GPU";
   EXPECT_FALSE(local.MatchesTargetConfig(target));
+}
+
+TEST(TargetConfigTest, MatchesTargetConfigLegacyDataCaches) {
+  stream_executor::GpuTargetConfigProto legacy_proto;
+  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
+      R"pb(
+        platform_name: "CUDA"
+        device_description_str: "test GPU"
+        gpu_device_info { core_count: 80 l2_cache_size: 52428800 }
+      )pb",
+      &legacy_proto));
+  ASSERT_OK_AND_ASSIGN(auto legacy_target,
+                       GpuTargetConfig::FromProto(legacy_proto));
+
+  // Matches a live config with concrete L2 num_instances and missing
+  // memory_bus_width on the legacy target.
+  ASSERT_OK_AND_ASSIGN(auto local_cuda,
+                       GpuTargetConfig::FromProto(legacy_proto));
+  local_cuda.device_description.set_memory_bus_width(5120);
+  ASSERT_OK(local_cuda.device_description.set_data_caches(
+      {stream_executor::DataCacheInfo{/*level=*/2, 52428800,
+                                      /*num_instances=*/1}}));
+  const auto local_before = local_cuda;
+  const auto target_before = legacy_target;
+  EXPECT_TRUE(local_cuda.MatchesTargetConfig(legacy_target));
+  EXPECT_FALSE(legacy_target.MatchesTargetConfig(local_cuda));
+  EXPECT_NE(local_cuda, legacy_target);
+  EXPECT_EQ(local_cuda, local_before);
+  EXPECT_EQ(legacy_target, target_before);
+
+  // Matches a multi-level cache hierarchy when L2 size matches.
+  auto local_multi = local_cuda;
+  ASSERT_OK(local_multi.device_description.set_data_caches({
+      stream_executor::DataCacheInfo{/*level=*/1, 32768, /*num_instances=*/80},
+      stream_executor::DataCacheInfo{/*level=*/2, 52428800,
+                                     /*num_instances=*/8},
+      stream_executor::DataCacheInfo{/*level=*/3, 268435456,
+                                     /*num_instances=*/1},
+  }));
+  EXPECT_TRUE(local_multi.MatchesTargetConfig(legacy_target));
+
+  // Fails when L2 size differs or local has no L2.
+  auto local_diff_l2 = local_cuda;
+  ASSERT_OK(local_diff_l2.device_description.set_data_caches(
+      {stream_executor::DataCacheInfo{/*level=*/2, 41943040,
+                                      /*num_instances=*/1}}));
+  EXPECT_FALSE(local_diff_l2.MatchesTargetConfig(legacy_target));
+
+  auto local_no_l2 = local_cuda;
+  ASSERT_OK(local_no_l2.device_description.set_data_caches(
+      {stream_executor::DataCacheInfo{/*level=*/1, 32768,
+                                      /*num_instances=*/80}}));
+  EXPECT_FALSE(local_no_l2.MatchesTargetConfig(legacy_target));
+
+  // Explicit num_instances on target requires exact cache hierarchy match.
+  auto modern_target = local_cuda;
+  EXPECT_TRUE(local_cuda.MatchesTargetConfig(modern_target));
+  EXPECT_FALSE(local_multi.MatchesTargetConfig(modern_target));
+  EXPECT_FALSE(legacy_target.MatchesTargetConfig(modern_target));
 }
 
 TEST(TargetConfigTest, GetTargetConfigFromFile) {
