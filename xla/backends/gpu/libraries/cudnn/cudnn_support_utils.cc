@@ -227,6 +227,11 @@ bool IsCustomCallToBlockScaledDot(const HloInstruction& hlo) {
          hlo.custom_call_target() == kCudnnBlockScaledDotCallTarget;
 }
 
+bool IsCustomCallToCudnnGraph(const HloInstruction& hlo) {
+  return IsCustomCallTofMHA(hlo) || IsCustomCallTofMHAF8(hlo) ||
+         IsCustomCallToBlockScaledDot(hlo);
+}
+
 absl::StatusOr<CudnnConvKind> GetCudnnConvKind(
     const HloCustomCallInstruction* instr) {
   absl::string_view target = instr->custom_call_target();

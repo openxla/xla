@@ -214,6 +214,9 @@ TEST_F(GpuIrEmitterUnnestedTest,
 
   std::unique_ptr<VerifiedHloModule> module = CreateNewVerifiedModule();
   module->AddEntryComputation(computation_builder.Build());
+  // PDL would make both kernels treat the parameters as possibly written.
+  module->mutable_config().mutable_debug_options().set_xla_gpu_enable_pdl(
+      false);
 
   EXPECT_OK(CompileAndVerifyIr(std::move(module),
                                R"(

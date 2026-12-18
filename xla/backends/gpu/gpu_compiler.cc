@@ -42,7 +42,6 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/optional_ref.h"
-#include "google/protobuf/text_format.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/AsmParser/Parser.h"
 #include "llvm/IR/DataLayout.h"
@@ -56,6 +55,7 @@ limitations under the License.
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Support/LLVM.h"
+#include "google/protobuf/text_format.h"
 #include "riegeli/bytes/string_reader.h"
 #include "riegeli/bytes/string_writer.h"
 #include "tsl/platform/cpu_info.h"
@@ -151,6 +151,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/matmul_ptable_stats_collection.h"
 #include "xla/backends/gpu/hlo/transforms/move_copy_to_users.h"
 #include "xla/backends/gpu/hlo/transforms/pdl_launch_annotation.h"
+#include "xla/backends/gpu/hlo/transforms/pdl_non_invariant_operands.h"
 #include "xla/backends/gpu/hlo/transforms/ragged_all_to_all_canonicalizer.h"
 #include "xla/backends/gpu/hlo/transforms/ragged_all_to_all_decomposer.h"
 #include "xla/backends/gpu/hlo/transforms/ragged_all_to_all_multi_host_decomposer.h"
@@ -3422,6 +3423,13 @@ absl::Status GpuCompiler::RunPostSchedulingPipelines(
     HloPassPipeline& pipeline =
         main_pipeline.AddPass<HloPassPipeline>("pdl-launch-annotation");
     pipeline.AddPass<PdlLaunchAnnotationPass>();
+  }
+
+  if (IsPdlEnabled(module->config().debug_options(),
+                   gpu_device_info.gpu_compute_capability())) {
+    HloPassPipeline& pipeline =
+        main_pipeline.AddPass<HloPassPipeline>("pdl-non-invariant-operands");
+    pipeline.AddPass<PdlNonInvariantOperandsPass>();
   }
 
   if (module->config().debug_options().xla_gpu_pgle_accuracy_checker() ==

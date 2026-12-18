@@ -299,10 +299,16 @@ cc_library(
     hdrs = ["hlo_utils.h"],
     # copybara:uncomment compatible_with = ["//buildenv/target:non_prod"],
     deps = [
+        "//xla:shape_util",
+        "//xla/backends/gpu/libraries/cublas:cublas_support_utils",
+        "//xla/backends/gpu/libraries/cudnn:cudnn_support_utils",
         "//xla/backends/gpu/runtime:gpu_constants",
         "//xla/codegen:ir_emission_utils",
         "//xla/hlo/ir:hlo",
+        "//xla/hlo/utils:hlo_traversal",
         "//xla/service:collective_ops_utils",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
