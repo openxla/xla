@@ -55,16 +55,10 @@ absl::StatusOr<bool> RunOnComputation(HloComputation& computation) {
     if (convert_chain_length < 2) {
       continue;
     }
-    // Chains of wider floating-point types (>8-bit) through an <=8-bit float
-    // (e.g. FP8, FP4, FP8xN dot emulation) are deliberate quantization, not
-    // excess precision, so keep them.
-    auto is_wider_float = [](PrimitiveType type) {
-      return primitive_util::IsFloatingPointType(type) &&
-             primitive_util::BitWidth(type) > 8;
-    };
-    if (has_8_bit_intermediate &&
-        is_wider_float(instruction->shape().element_type()) &&
-        is_wider_float(input->shape().element_type())) {
+    // Chains through an <=8-bit float (e.g. FP8, FP4, FP8xN dot emulation) are
+    // deliberate quantization, not excess precision, so keep them regardless of
+    // the endpoint types.
+    if (has_8_bit_intermediate) {
       continue;
     }
 
