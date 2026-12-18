@@ -18,9 +18,13 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
+#include <vector>
 
+#include "absl/log/check.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
 #include "xla/hlo/analysis/alias_info.h"
@@ -32,7 +36,10 @@ limitations under the License.
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/transforms/copy_insertion.h"
 #include "xla/hlo/utils/hlo_matchers.h"
+#include "xla/service/hlo_module_config.h"
+#include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/tsl/platform/test_benchmark.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
@@ -1415,6 +1422,291 @@ TEST_F(InstructionFusionTest, ShouldFuseInPlaceOpMatchesClonedFusedBitcasts) {
   EXPECT_THAT(decide(*different_views).Explain(),
               HasSubstr("operands or shapes do not match"));
 }
+
+// Fuses only kCos consumers regularly (running an optional hook afterwards)
+// and offers multi output fusion for shared producers other than
+// get-tuple-element into consumers other than tuple. RunHloPass runs
+// HloVerifier afterwards, which fails if any cycle is formed.
+class MultiOutputCycleFusion : public InstructionFusion {
+ public:
+  using FusionHook = void (*)(HloComputation*, HloInstruction*);
+
+  explicit MultiOutputCycleFusion(const AliasInfo* alias_info,
+                                  FusionHook after_fuse = nullptr,
+                                  bool may_duplicate = true)
+      : InstructionFusion(InstructionFusion::IsExpensive, alias_info,
+                          may_duplicate),
+        after_fuse_(after_fuse) {}
+
+ protected:
+  HloInstruction* Fuse(HloInstruction* producer, HloInstruction* consumer,
+                       HloComputation* computation) override {
+    HloInstruction* fusion =
+        InstructionFusion::Fuse(producer, consumer, computation);
+    if (after_fuse_ != nullptr) {
+      after_fuse_(computation, fusion);
+    }
+    return fusion;
+  }
+
+  FusionDecision ShouldFuse(HloInstruction* consumer,
+                            int64_t operand_index) override {
+    return FusionDecision(consumer->opcode() == HloOpcode::kCos,
+                          "not a regular fusion candidate");
+  }
+
+  FusionDecision IsConsumerSuitableForMultiOutputFusion(
+      const HloInstruction* consumer) const override {
+    return FusionDecision(consumer->opcode() != HloOpcode::kTuple,
+                          "tuple root");
+  }
+
+  FusionDecision ShouldFuseOperandIntoMultiOutputFusion(
+      HloInstruction* consumer, int64_t operand_index) override {
+    const HloInstruction* producer = consumer->operand(operand_index);
+    return FusionDecision(producer->user_count() > 1 &&
+                              producer->opcode() != HloOpcode::kGetTupleElement,
+                          "not a multi output fusion candidate");
+  }
+
+ private:
+  FusionHook after_fuse_;
+};
+
+// Verifies both legal multi output fusions (including when the consumer's other
+// operand has no predecessors) and refusal of a direct cycle b -> x2 -> y.
+TEST_F(InstructionFusionTest,
+       MultiOutputCycleCheckAllowsAcyclicAndRefusesDirectCycle) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+    HloModule test_module
+    ENTRY entry_computation {
+      p = f32[4] parameter(0)
+      q = f32[4] parameter(1)
+      a = f32[4] negate(p)
+      a2 = f32[4] abs(a)
+      c1 = f32[4] add(a, q)
+      b = f32[4] exponential(p)
+      x2 = f32[4] tanh(b)
+      y = f32[4] add(b, x2)
+      k = f32[4] sine(q)
+      d = f32[4] floor(p)
+      d2 = f32[4] abs(d)
+      w = f32[4] add(d, k)
+      ROOT r = (f32[4], f32[4], f32[4], f32[4], f32[4]) tuple(a2, c1, y, d2, w)
+    })hlo"));
+  MultiOutputCycleFusion fusion(&alias_info_);
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&fusion, module.get()));
+  EXPECT_TRUE(changed);
+  EXPECT_EQ(module->entry_computation()->GetInstructionWithName("c1"), nullptr);
+  EXPECT_EQ(module->entry_computation()->GetInstructionWithName("w"), nullptr);
+  EXPECT_NE(module->entry_computation()->GetInstructionWithName("y"), nullptr);
+}
+
+// A multi output fusion into an instruction whose level was raised by an
+// earlier fusion: fusing p1 into c gives x1 a level greater than c's, and
+// fusing u into x1's fusion must give n1, n2, and z levels greater than that,
+// or the check for w into z prunes the fusion and misses the cycle through
+// w1, the fusion, n1, and n2.
+TEST_F(InstructionFusionTest, MultiOutputCycleCheckAfterNestedMove) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+    HloModule test_module
+    ENTRY entry_computation {
+      p = f32[4] parameter(0)
+      p1 = f32[4] abs(p)
+      u = f32[4] exponential(p)
+      w = f32[4] floor(p)
+      w1 = f32[4] negate(w)
+      x1 = f32[4] clamp(p1, u, w1)
+      n1 = f32[4] negate(u)
+      n2 = f32[4] tanh(n1)
+      z = f32[4] add(n2, w)
+      d1 = f32[4] tanh(p)
+      d2 = f32[4] tanh(d1)
+      d3 = f32[4] tanh(d2)
+      c = f32[4] multiply(p1, d3)
+      ROOT r = (f32[4], f32[4], f32[4]) tuple(z, x1, c)
+    })hlo"));
+  MultiOutputCycleFusion fusion(&alias_info_);
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&fusion, module.get()));
+  EXPECT_TRUE(changed);
+  EXPECT_EQ(module->entry_computation()->GetInstructionWithName("c"), nullptr);
+  EXPECT_EQ(module->entry_computation()->GetInstructionWithName("x1"), nullptr);
+  EXPECT_NE(module->entry_computation()->GetInstructionWithName("z"), nullptr);
+}
+
+// After m0 fuses into m (initializing levels), b's fusion hook adds two
+// instructions disconnected from the fusion in reverse topological order: n2
+// is created before n1, reads n1 = negate(k3), and x comes to read n1. Both
+// scanning new local_ids and pushing unlevelled predecessors found during
+// ComputeLevelFromPredecessors(n2) are needed to give x and z levels greater
+// than k3's so that the check for q into z does not prune k1 and miss the
+// cycle through k3, n1, and x.
+TEST_F(InstructionFusionTest, MultiOutputCycleCheckAfterFusionHook) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+    HloModule test_module
+    ENTRY entry_computation {
+      p = f32[4] parameter(0)
+      t = f32[4] parameter(1)
+      m0 = f32[4] negate(p)
+      m1 = f32[4] abs(p)
+      m2 = f32[4] tanh(m0)
+      m = f32[4] add(m0, m1)
+      q = f32[4] exponential(t)
+      k1 = f32[4] tanh(q)
+      k2 = f32[4] tanh(k1)
+      k3 = f32[4] tanh(k2)
+      a = f32[4] negate(p)
+      b = f32[4] cosine(a)
+      x = f32[4] abs(p)
+      z = f32[4] add(x, q)
+      ROOT r = (f32[4], f32[4], f32[4], f32[4], f32[4]) tuple(k3, z, b, m2, m)
+    })hlo"));
+  MultiOutputCycleFusion fusion(
+      &alias_info_, [](HloComputation* computation, HloInstruction*) {
+        HloInstruction* k3 = computation->GetInstructionWithName("k3");
+        HloInstruction* x = computation->GetInstructionWithName("x");
+        HloInstruction* n2 = computation->AddInstruction(
+            HloInstruction::CreateBinary(k3->shape(), HloOpcode::kAdd, k3, k3));
+        HloInstruction* n1 = computation->AddInstruction(
+            HloInstruction::CreateUnary(k3->shape(), HloOpcode::kNegate, k3));
+        CHECK_OK(n2->ReplaceOperandWith(1, n1));
+        CHECK_OK(x->ReplaceOperandWith(0, n1));
+      });
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&fusion, module.get()));
+  EXPECT_TRUE(changed);
+  EXPECT_EQ(module->entry_computation()->GetInstructionWithName("m"), nullptr);
+  EXPECT_EQ(module->entry_computation()->GetInstructionWithName("b"), nullptr);
+  EXPECT_NE(module->entry_computation()->GetInstructionWithName("z"), nullptr);
+}
+
+// Verifies cycle detection across control-dependency edges:
+// - z1 reads a and a zero-operand constant c0 with control predecessor a_mid(a)
+//   (cycle a -> a_mid ->(ctrl) c0 -> z1; must refuse).
+// - z2 has control predecessor b_mid(b) (cycle b -> b_mid ->(ctrl) z2; must
+//   refuse).
+// - ok has an unrelated control predecessor p1 (acyclic; must fuse g into ok).
+TEST_F(InstructionFusionTest, MultiOutputCycleCheckControlDependencies) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+    HloModule test_module
+    ENTRY entry_computation {
+      p0 = f32[4] parameter(0)
+      p1 = f32[4] parameter(1)
+      a = f32[4] negate(p0)
+      a_mid = f32[4] abs(a)
+      c0 = f32[4] constant({1, 2, 3, 4}), control-predecessors={a_mid}
+      z1 = f32[4] add(a, c0)
+      b = f32[4] exponential(p1)
+      b_mid = f32[4] negate(b)
+      k = f32[4] abs(p1)
+      z2 = f32[4] add(b, k), control-predecessors={b_mid}
+      g = f32[4] floor(p0)
+      g_use = f32[4] tanh(g)
+      k_ok = f32[4] sine(p1)
+      ok = f32[4] add(g, k_ok), control-predecessors={p1}
+      ROOT r = (f32[4], f32[4], f32[4], f32[4]) tuple(z1, z2, g_use, ok)
+    })hlo"));
+  MultiOutputCycleFusion fusion(&alias_info_);
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&fusion, module.get()));
+  EXPECT_TRUE(changed);
+  EXPECT_NE(module->entry_computation()->GetInstructionWithName("z1"), nullptr);
+  EXPECT_NE(module->entry_computation()->GetInstructionWithName("z2"), nullptr);
+  EXPECT_EQ(module->entry_computation()->GetInstructionWithName("ok"), nullptr);
+}
+
+// Exercises diamond propagation where a raised fusion reaches m via both a
+// direct edge (u -> m) and a longer chain (u -> n1 -> n2 -> m), and m feeds z.
+// Fusing w into z must still detect the cycle w -> w1 -> fusion(x1, u) -> ...
+// -> m -> z.
+TEST_F(InstructionFusionTest, MultiOutputCycleCheckDiamondPropagation) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+    HloModule test_module
+    ENTRY entry_computation {
+      p = f32[4] parameter(0)
+      p1 = f32[4] abs(p)
+      u = f32[4] exponential(p)
+      w = f32[4] floor(p)
+      w1 = f32[4] negate(w)
+      x1 = f32[4] clamp(p1, u, w1)
+      n1 = f32[4] negate(u)
+      n2 = f32[4] tanh(n1)
+      m = f32[4] add(u, n2)
+      z = f32[4] add(m, w)
+      d1 = f32[4] tanh(p)
+      d2 = f32[4] tanh(d1)
+      d3 = f32[4] tanh(d2)
+      d4 = f32[4] tanh(d3)
+      d5 = f32[4] tanh(d4)
+      c = f32[4] multiply(p1, d5)
+      ROOT r = (f32[4], f32[4], f32[4]) tuple(z, x1, c)
+    })hlo"));
+  MultiOutputCycleFusion fusion(&alias_info_);
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&fusion, module.get()));
+  EXPECT_TRUE(changed);
+  EXPECT_EQ(module->entry_computation()->GetInstructionWithName("c"), nullptr);
+  EXPECT_EQ(module->entry_computation()->GetInstructionWithName("x1"), nullptr);
+  EXPECT_NE(module->entry_computation()->GetInstructionWithName("z"), nullptr);
+}
+
+// Benchmarks MultiOutputFusionCreatesCycle on a deep chain of N layers where
+// each layer has a shared producer (prod) feeding both a side output (side) and
+// a binary consumer (cons = add(prod, other)) that feeds the next layer.
+// Because prod does not reach other (which has a predecessor), every layer runs
+// the cycle-check DFS over prod's forward cone: O(N^2) node visits when walking
+// past cons, vs. O(N) when pruned at cons's topological level.
+void BM_MultiOutputFusionCycleCheckDeepChain(benchmark::State& state) {
+  const int num_layers = state.range(0);
+  const Shape shape = ShapeUtil::MakeShape(F32, {4});
+  AliasInfo alias_info;
+
+  for (auto s : state) {
+    state.PauseTiming();
+    HloModuleConfig config;
+    HloModule module("BM_MultiOutputFusionCycleCheckDeepChain", config);
+    HloComputation::Builder builder("entry");
+    HloInstruction* p0 =
+        builder.AddInstruction(HloInstruction::CreateParameter(0, shape, "p0"));
+    HloInstruction* p1 =
+        builder.AddInstruction(HloInstruction::CreateParameter(1, shape, "p1"));
+
+    std::vector<HloInstruction*> root_elements;
+    root_elements.reserve(num_layers + 1);
+    HloInstruction* prev = p0;
+    for (int i = 0; i < num_layers; ++i) {
+      HloInstruction* prod = builder.AddInstruction(
+          HloInstruction::CreateUnary(shape, HloOpcode::kAbs, prev));
+      HloInstruction* side = builder.AddInstruction(
+          HloInstruction::CreateUnary(shape, HloOpcode::kNegate, prod));
+      HloInstruction* other = builder.AddInstruction(
+          HloInstruction::CreateUnary(shape, HloOpcode::kExp, p1));
+      HloInstruction* cons = builder.AddInstruction(
+          HloInstruction::CreateBinary(shape, HloOpcode::kAdd, prod, other));
+      root_elements.push_back(side);
+      prev = cons;
+    }
+    root_elements.push_back(prev);
+    builder.AddInstruction(HloInstruction::CreateTuple(root_elements));
+    module.AddEntryComputation(builder.Build());
+
+    MultiOutputCycleFusion fusion(&alias_info, /*after_fuse=*/nullptr,
+                                  /*may_duplicate=*/false);
+    state.ResumeTiming();
+    absl::StatusOr<bool> changed = fusion.Run(&module);
+    CHECK_OK(changed.status());
+    CHECK(*changed);
+    benchmark::DoNotOptimize(*changed);
+  }
+}
+
+BENCHMARK(BM_MultiOutputFusionCycleCheckDeepChain)
+    ->Arg(256)
+    ->Arg(512)
+    ->Arg(1024)
+    ->Arg(2048);
 
 }  // namespace
 
