@@ -38,8 +38,8 @@ namespace stream_executor::cuda {
 enum class ShflType { kSync, kUp, kDown, kXor };
 
 template <ShflType Type>
-__device__ __forceinline__ uint32_t GpuShuffleWord(
-    uint32_t val, uint32_t idx, uint32_t allmsk = 0xffffffffu) {
+__device__ __forceinline__ uint32_t GpuShuffleWord(uint32_t val, uint32_t idx,
+                                                   uint32_t allmsk) {
   if constexpr (Type == ShflType::kSync) {
     return __shfl_sync(allmsk, val, idx);
   } else if constexpr (Type == ShflType::kUp) {
