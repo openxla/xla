@@ -50,6 +50,7 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/triton/collective_emitter.h"
 #include "xla/backends/gpu/codegen/triton/triton_kernel_source.h"
 #include "xla/backends/gpu/codegen/triton/xtile_compiler.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/runtime/collective_kernel_thunk.h"
@@ -71,8 +72,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_traversal.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/shape.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/device_description.h"
@@ -258,6 +257,9 @@ xla::Future<KernelReuseCache::Kernel> TritonFusion::EmitKernel(
   // `TextFormat::Printer` rather than `ShortDebugString` so the key is
   // deterministic across processes).
   std::string discriminator = "TritonFusion";
+  if (frontend::DoesPdlLaunch(fusion)) {
+    absl::StrAppend(&discriminator, ",pdl_launch");
+  }
   if (analysis_.fusion_backend_config().has_block_level_fusion_config()) {
     tsl::protobuf::TextFormat::Printer printer;
     printer.SetSingleLineMode(true);

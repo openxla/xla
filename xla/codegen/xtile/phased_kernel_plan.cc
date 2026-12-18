@@ -16,8 +16,10 @@ limitations under the License.
 #include "xla/codegen/xtile/phased_kernel_plan.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -57,6 +59,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_traversal.h"
+#include "xla/primitive_util.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -852,6 +855,277 @@ TileOrder CompareTileOrder(const PeerOpGraph& graph, const PeerOpTiling& tiling,
     }
   }
   return TileOrder::kSame;
+}
+
+namespace {
+
+constexpr int64_t kMaxInt32 = std::numeric_limits<int32_t>::max();
+
+int64_t PhaseTileCount(const PeerOpTiling& tiling, const ComputePhase& phase) {
+  int64_t tiles = 0;
+  for (int32_t id : phase.node_ids) {
+    tiles += tiling.nodes[id].num_tiles;
+  }
+  return tiles;
+}
+
+// Counts blocks per group for one stage, capped at `max_blocks / groups`.
+// Example: 2 GPUs, max 128, GPU-split phases of 20 and 30 total tiles
+// (10 and 15 per GPU) -> 25 blocks per GPU.
+absl::StatusOr<int32_t> CountStageBlocksPerGroup(const PeerOpTiling& tiling,
+                                                 int32_t groups,
+                                                 int64_t max_blocks,
+                                                 const ComputeStep& stage) {
+  const bool split = groups > 1;
+  const int64_t cap = max_blocks / groups;
+  int64_t blocks_per_group = 0;
+  for (const ComputePhase& phase : stage.phases) {
+    if (tiling.nodes[phase.node_ids.front()].peer_dim.has_value() != split) {
+      return absl::UnimplementedError(
+          "Mixed GPU-split and unsplit phases in one stage are not supported.");
+    }
+    blocks_per_group += std::min(PhaseTileCount(tiling, phase) / groups,
+                                 cap - blocks_per_group);
+  }
+  if (blocks_per_group == 0) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("Cannot fit plan in %d blocks.", max_blocks));
+  }
+  return static_cast<int32_t>(blocks_per_group);
+}
+
+// Assigns each phase in `stage` its PeerSchedule under `max_blocks`.
+// Example: 2 GPUs, 4 blocks/GPU, phases of 5 and 3 tiles/GPU -> starts 0, 1.
+absl::Status AssignStageBlocks(const PeerOpTiling& tiling, int32_t world_size,
+                               int64_t max_blocks, ComputeStep& stage) {
+  const int32_t groups =
+      tiling.nodes[stage.phases.front().node_ids.front()].peer_dim.has_value()
+          ? world_size
+          : 1;
+  ABSL_ASSIGN_OR_RETURN(
+      const int32_t blocks_per_group,
+      CountStageBlocksPerGroup(tiling, groups, max_blocks, stage));
+  int32_t start = 0;
+  for (ComputePhase& phase : stage.phases) {
+    const int64_t tiles_per_group = PhaseTileCount(tiling, phase) / groups;
+    if (CeilOfRatio<int64_t>(tiles_per_group, blocks_per_group) > kMaxInt32) {
+      return absl::InvalidArgumentError(
+          "Plan needs more than INT32_MAX tiles per block.");
+    }
+    phase.schedule = {
+        .num_blocks = groups * blocks_per_group,
+        .num_groups = groups,
+        .start_block = start,
+        .group_dim = tiling.nodes[phase.node_ids.front()].peer_dim.value_or(0),
+        .tiles_per_group = tiles_per_group};
+    start = (int64_t{start} + tiles_per_group) % blocks_per_group;
+  }
+  return absl::OkStatus();
+}
+
+// Every boundary uses the same barrier setting, merged from all edges.
+// Example: 2 GPUs, boundary 0 needs pairwise and boundary 1 needs
+// producer-symmetric (both stride 4) -> both boundaries use
+// producer-symmetric, which also waits for the one GPU pairwise needs.
+//  - Needed because barriers of different kinds share one signal area today.
+absl::StatusOr<BarrierStep> ResolveKernelBarrier(
+    const PeerOpGraph& graph, const PeerOpTiling& tiling,
+    absl::Span<const ComputeStep> stages,
+    absl::Span<const size_t> phase_of_node, int64_t grid_size) {
+  std::optional<BarrierStep> resolved;
+  for (size_t e = 0; e < graph.edges.size(); ++e) {
+    const PeerOpEdge& edge = graph.edges[e];
+    const int32_t from_stage = graph.nodes[edge.from].stage;
+    const int32_t to_stage = graph.nodes[edge.to].stage;
+    ABSL_ASSIGN_OR_RETURN(
+        BarrierStep edge_barrier,
+        ResolveEdgeBarrier(
+            stages[from_stage].phases[phase_of_node[edge.from]].schedule,
+            stages[to_stage].phases[phase_of_node[edge.to]].schedule,
+            tiling.edge_needs[e], CompareTileOrder(graph, tiling, e),
+            graph.world_size, grid_size));
+    if (!resolved.has_value()) {
+      resolved = edge_barrier;
+      continue;
+    }
+    const BarrierStep previous = *resolved;
+    resolved = MergeEdgeBarriers(previous, edge_barrier);
+    CHECK(resolved.has_value())
+        << "edge " << e << " needs barrier mode "
+        << stringifyBarrierMode(edge_barrier.mode).str() << " stride "
+        << edge_barrier.signal_stride << ", which can't merge with mode "
+        << stringifyBarrierMode(previous.mode).str() << " stride "
+        << previous.signal_stride
+        << "; every sending stage should use the same signal stride";
+  }
+  CHECK(resolved.has_value()) << "peer-op graph has no edges";
+  return *resolved;
+}
+
+// Which phase each node is in, indexed by node id.
+// Example: stage 0 phases {node 0}, {node 1} -> phase_of_node = {0, 1, ...}.
+std::vector<size_t> PhaseOfNode(absl::Span<const ComputeStep> stages,
+                                size_t num_nodes) {
+  std::vector<size_t> phase_of_node(num_nodes, 0);
+  for (const ComputeStep& stage : stages) {
+    for (size_t p = 0; p < stage.phases.size(); ++p) {
+      for (int32_t id : stage.phases[p].node_ids) {
+        phase_of_node[id] = p;
+      }
+    }
+  }
+  return phase_of_node;
+}
+
+// True if `phase` writes fusion outputs.
+//  - A phase never mixes outputs and sends, so the first node is enough.
+bool IsOutputPhase(const PeerOpGraph& graph, const ComputePhase& phase) {
+  return !graph.nodes[phase.node_ids.front()].sends();
+}
+
+// True if a and b give the same tiles to the same blocks.
+bool SameTileMapping(const PeerSchedule& a, const PeerSchedule& b) {
+  return a.num_blocks == b.num_blocks && a.num_groups == b.num_groups &&
+         a.group_dim == b.group_dim && a.tiles_per_group == b.tiles_per_group &&
+         a.start_block == b.start_block;
+}
+
+// Combines output phases in one stage that share the same tile-to-block
+// mapping, and moves each batched phase to the front of the stage.
+// Example: outputs A (2 tiles/block), B (1), C (1) -> [{B, C}, A].
+//  - Output phases with no matching partner stay untouched.
+void BatchOutputPhases(const PeerOpGraph& graph,
+                       std::vector<ComputePhase>& phases) {
+  std::vector<ComputePhase> result;
+  result.reserve(phases.size());
+  for (ComputePhase& phase : phases) {
+    if (!IsOutputPhase(graph, phase)) {
+      result.push_back(std::move(phase));
+      continue;
+    }
+    auto it = absl::c_find_if(result, [&](const ComputePhase& existing) {
+      return IsOutputPhase(graph, existing) &&
+             SameTileMapping(existing.schedule, phase.schedule);
+    });
+    if (it != result.end()) {
+      it->node_ids.insert(it->node_ids.end(), phase.node_ids.begin(),
+                          phase.node_ids.end());
+    } else {
+      result.push_back(std::move(phase));
+    }
+  }
+  absl::c_stable_partition(result, [&](const ComputePhase& p) {
+    return IsOutputPhase(graph, p) && p.node_ids.size() > 1;
+  });
+  phases = std::move(result);
+}
+
+// Largest tile size in bytes among the nodes in `phase`.
+// Example: two f32 nodes with tiles [8] (32 bytes) and [8, 8] (256 bytes) ->
+// 256.
+int64_t MaxPhaseTileBytes(const PeerOpGraph& graph, const PeerOpTiling& tiling,
+                          const ComputePhase& phase) {
+  int64_t max_bytes = 0;
+  for (int32_t id : phase.node_ids) {
+    const int64_t elements = Product(tiling.nodes[id].tile_sizes);
+    const int64_t byte_width =
+        primitive_util::ByteWidth(graph.nodes[id].root->shape().element_type());
+    if (elements > std::numeric_limits<int64_t>::max() / byte_width) {
+      return std::numeric_limits<int64_t>::max();
+    }
+    max_bytes = std::max(max_bytes, elements * byte_width);
+  }
+  return max_bytes;
+}
+
+// Picks how many tiles one block loads before storing them.
+// Example: budget 128 KB, 16 KB tiles, 16 tiles/block -> 8.
+//  - Picks the largest power of two <= max_bytes_in_flight / tile_bytes.
+//  - Caps at tiles_per_block * number of nodes (without rounding the cap down).
+//  - Returns at least 1.
+int32_t ComputeUnrollFactor(const PeerOpGraph& graph,
+                            const PeerOpTiling& tiling,
+                            const ComputePhase& phase,
+                            int64_t max_bytes_in_flight) {
+  const int64_t tile_bytes = MaxPhaseTileBytes(graph, tiling, phase);
+  if (max_bytes_in_flight < tile_bytes) {
+    return 1;
+  }
+  const uint64_t power_of_two =
+      std::bit_floor(static_cast<uint64_t>(max_bytes_in_flight / tile_bytes));
+  const uint64_t total_tiles =
+      static_cast<uint64_t>(phase.schedule.MaxTilesPerBlock()) *
+      static_cast<uint64_t>(phase.node_ids.size());
+  return static_cast<int32_t>(
+      std::clamp<uint64_t>(std::min(power_of_two, total_tiles), 1, kMaxInt32));
+}
+
+// Batches output phases (if enabled) and sets each phase's unroll_factor.
+// Example: stage with outputs A and B sharing a tile mapping -> [{A, B}],
+// with unroll_factor picked from the larger tile of A and B; sends and outputs
+// alike get unroll_factor.
+void PlanStagePhases(const PeerOpGraph& graph, const PeerOpTiling& tiling,
+                     const PhasedKernelPlanOptions& options,
+                     ComputeStep& stage) {
+  if (options.batch_output_phases) {
+    BatchOutputPhases(graph, stage.phases);
+  }
+  for (ComputePhase& phase : stage.phases) {
+    phase.unroll_factor =
+        ComputeUnrollFactor(graph, tiling, phase, options.max_bytes_in_flight);
+  }
+}
+
+}  // namespace
+
+absl::StatusOr<std::vector<ComputeStep>> SchedulePhases(
+    const PeerOpGraph& graph, const PeerOpTiling& tiling,
+    int64_t max_num_blocks) {
+  if (max_num_blocks <= 0 || max_num_blocks > kMaxInt32) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "max_num_blocks must be in [1, INT32_MAX], got %d.", max_num_blocks));
+  }
+  std::vector<ComputeStep> stages(graph.num_stages);
+  for (int32_t id = 0; id < static_cast<int32_t>(graph.nodes.size()); ++id) {
+    stages[graph.nodes[id].stage].phases.push_back({.node_ids = {id}});
+  }
+  for (ComputeStep& stage : stages) {
+    ABSL_RETURN_IF_ERROR(
+        AssignStageBlocks(tiling, graph.world_size, max_num_blocks, stage));
+  }
+  return stages;
+}
+
+absl::StatusOr<PhasedKernelPlan> BuildPhasedKernelPlan(
+    const PeerOpGraph& graph, const PeerOpTiling& tiling,
+    const PhasedKernelPlanOptions& options) {
+  if (options.max_bytes_in_flight <= 0) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("max_bytes_in_flight must be > 0, got %d.",
+                        options.max_bytes_in_flight));
+  }
+  ABSL_ASSIGN_OR_RETURN(std::vector<ComputeStep> compute_steps,
+                        SchedulePhases(graph, tiling, options.max_num_blocks));
+  int64_t grid_size = 0;
+  for (const ComputeStep& stage : compute_steps) {
+    for (const ComputePhase& phase : stage.phases) {
+      grid_size = std::max<int64_t>(grid_size, phase.schedule.num_blocks);
+    }
+  }
+  const std::vector<size_t> phase_of_node =
+      PhaseOfNode(compute_steps, graph.nodes.size());
+  ABSL_ASSIGN_OR_RETURN(BarrierStep barrier,
+                        ResolveKernelBarrier(graph, tiling, compute_steps,
+                                             phase_of_node, grid_size));
+  PhasedKernelPlan plan{.grid_size = grid_size};
+  for (int32_t s = 0; s < graph.num_stages; ++s) {
+    PlanStagePhases(graph, tiling, options, compute_steps[s]);
+    plan.steps.push_back(std::move(compute_steps[s]));
+    if (s + 1 < graph.num_stages) {
+      plan.steps.push_back(barrier);
+    }
+  }
+  return plan;
 }
 
 }  // namespace xla::xtile

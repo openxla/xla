@@ -1424,7 +1424,10 @@ class PjRtBuffer {
   // Copies a strided slice of the buffer's on-device bytes into a new buffer
   // of `dst_shape` in `dst_memory_space` without layout conversion.
   // `dst_memory_space` must be a non-null, addressable memory space belonging
-  // to the same client. Unsupported memory-space combinations fail with
+  // to the same client. Both buffers must have static shapes without dynamic
+  // shape metadata prefixes, and the destination buffer's layout must match
+  // this buffer's layout (ignoring layout memory space); otherwise fails with
+  // INVALID_ARGUMENT. Unsupported memory-space combinations fail with
   // UNIMPLEMENTED.
   virtual absl::StatusOr<std::unique_ptr<PjRtBuffer>> CopySlice(
       const StridedGather& gather, const xla::Shape& dst_shape,
@@ -1432,9 +1435,15 @@ class PjRtBuffer {
     return absl::UnimplementedError("CopySlice is not supported.");
   }
 
-  // Updates a strided slice of the buffer's on-device bytes with the contents
-  // of `slice` in the same memory space. The original buffer will be donated,
-  // and underlying device memory will be handed over to the new buffer.
+  // Updates a strided slice of the buffer's on-device bytes with the raw bytes
+  // of `slice` without layout conversion. `slice` must be non-null and reside
+  // in an addressable memory space belonging to the same client (which may
+  // differ from this buffer's memory space). Both buffers must have static
+  // shapes without dynamic shape metadata prefixes, and `slice`'s layout must
+  // match this buffer's layout (ignoring layout memory space); otherwise fails
+  // with INVALID_ARGUMENT. The original buffer will be donated, and underlying
+  // device memory will be handed over to the new buffer. Unsupported
+  // memory-space combinations fail with UNIMPLEMENTED.
   virtual absl::StatusOr<std::unique_ptr<PjRtBuffer>> UpdateSlice(
       const StridedGather& gather, PjRtBuffer* slice) {
     return absl::UnimplementedError("UpdateSlice is not supported.");
@@ -1453,6 +1462,27 @@ class PjRtBuffer {
     return absl::UnimplementedError(
         "DonateWithControlDependency is not supported.");
   }
+
+  // Donates this buffer and returns a new buffer on the same memory, to be
+  // populated by an external write. Returns an error and leaves this buffer
+  // unchanged if the donation cannot start (e.g. this buffer is deleted or
+  // donated, has an external reference, is immutable, is not an array, or the
+  // backend does not support raw-buffer access).
+  //
+  // `cb` is called before this method returns and must not block. `writable`
+  // signals when this buffer is defined and all prior uses have finished, or
+  // carries this buffer's definition error. An error from a prior use does not
+  // affect `writable` or the new buffer. The external write must not touch the
+  // memory before `writable` is ready.
+  //
+  // The future returned by `cb` defines the new buffer. The caller must fulfill
+  // that future with OK only after the full write completes, or with an error
+  // after the writer has stopped touching the memory. The memory stays alive
+  // until that future is ready, even if the new buffer is deleted first. If
+  // this buffer's definition failed, the new buffer carries that error even
+  // when the future returned by `cb` is OK.
+  virtual absl::StatusOr<std::unique_ptr<PjRtBuffer>> DonateToExternalWrite(
+      absl::FunctionRef<Future<>(PjRtRawBufferRef raw, Future<> writable)> cb);
 
   // Returns a future that can be used to discover when the data in the
   // PjRtBuffer has been computed, or an error has occurred.

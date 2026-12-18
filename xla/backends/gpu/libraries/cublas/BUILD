@@ -18,9 +18,27 @@ cc_library(
     hdrs = ["cublas_support_utils.h"],
     compatible_with = get_compatible_with_portable(),
     deps = [
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
+        "//xla/backends/gpu/core:backend_configs_proto_cc",
         "//xla/hlo/ir:hlo",
-        "//xla/service/gpu:backend_configs_cc",
+        "//xla/service:matmul_indexing_utils",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+xla_cc_test(
+    name = "cublas_support_utils_test",
+    srcs = ["cublas_support_utils_test.cc"],
+    deps = [
+        ":cublas_support_utils",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/tsl/platform:statusor",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 
@@ -33,9 +51,9 @@ cc_library(
         "//xla:status_macros",
         "//xla:util",
         "//xla:xla_data_proto_cc",
+        "//xla/backends/gpu/core:backend_configs_proto_cc",
         "//xla/hlo/ir:hlo",
         "//xla/service:matmul_indexing_utils",
-        "//xla/service/gpu:backend_configs_cc",
         "//xla/stream_executor:blas",
         "//xla/stream_executor:device_address",
         "//xla/stream_executor:device_description",

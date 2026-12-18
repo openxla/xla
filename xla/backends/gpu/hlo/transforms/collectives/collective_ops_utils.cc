@@ -38,6 +38,8 @@ limitations under the License.
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/bit.h"
+#include "xla/backends/gpu/codegen/triton/triton_build_config.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -50,8 +52,6 @@ limitations under the License.
 #include "xla/runtime/device_id.h"
 #include "xla/service/collective_ops_utils.h"
 #include "xla/service/device_assignment.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/shape.h"
@@ -533,6 +533,9 @@ bool IsTritonTwoShotAllGather(const HloInstruction& instr) {
 
 absl::StatusOr<absl::flat_hash_set<HloOpcode>> OpcodesForTritonCollectives(
     const DebugOptions& debug_options) {
+  if (!IsTritonEnabledInBuild()) {
+    return absl::flat_hash_set<HloOpcode>{};
+  }
   absl::flat_hash_set<HloOpcode> instructions_to_annotate;
   for (auto collective :
        debug_options.xla_gpu_experimental_use_collective_kernels()) {

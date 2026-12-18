@@ -53,6 +53,7 @@ limitations under the License.
 #include "xla/array2d.h"
 #include "xla/autotuning.pb.h"
 #include "xla/backends/gpu/codegen/triton/test_utils.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/profiler/kernel_name_tracer.h"
 #include "xla/backends/gpu/tests/gpu_pjrt_codegen_test.h"
@@ -65,8 +66,6 @@ limitations under the License.
 #include "xla/literal.h"
 #include "xla/literal_util.h"
 #include "xla/service/dump.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
@@ -515,7 +514,6 @@ TEST_F(BlasAlgorithmTest, Algorithm_BF16_BF16_F32_X6) {
               ::testing::HasSubstr("loop_convert_fusion"),
               ::testing::HasSubstr("loop_convert_fusion"),
               ::testing::HasSubstr("loop_select_fusion"),
-              ::testing::HasSubstr("wrapped_add"),
               ::testing::HasSubstr("nvjet"), ::testing::HasSubstr("nvjet"),
               ::testing::HasSubstr("nvjet"), ::testing::HasSubstr("nvjet"),
               ::testing::HasSubstr("nvjet"), ::testing::HasSubstr("nvjet")));
@@ -525,7 +523,6 @@ TEST_F(BlasAlgorithmTest, Algorithm_BF16_BF16_F32_X6) {
                                     ::testing::HasSubstr("loop_convert_fusion"),
                                     ::testing::HasSubstr("loop_convert_fusion"),
                                     ::testing::HasSubstr("loop_select_fusion"),
-                                    ::testing::HasSubstr("wrapped_add"),
                                     ::testing::HasSubstr("gemm_bf16_"),
                                     ::testing::HasSubstr("gemm_bf16_"),
                                     ::testing::HasSubstr("gemm_bf16_"),

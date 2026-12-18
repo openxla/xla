@@ -34,6 +34,7 @@ load(
     "//xla/tsl:tsl.bzl",
     "internal_visibility",
 )
+load("//xla/tsl/platform:build_config.bzl", "tf_proto_library")
 load("//xla/tsl/platform:build_config_root.bzl", "if_static")
 load("//xla/tsl/platform:rules_cc.bzl", "cc_library")
 
@@ -48,11 +49,16 @@ package_group(
     packages = stream_executor_friends(),
 )
 
+tf_proto_library(
+    name = "rocm_compute_capability_proto",
+    srcs = ["rocm_compute_capability.proto"],
+)
+
 cc_library(
     name = "rocm_compute_capability",
     hdrs = ["rocm_compute_capability.h"],
     deps = [
-        "//xla/stream_executor:device_description_proto_cc",
+        ":rocm_compute_capability_proto_cc",
         "@com_google_absl//absl/strings",
     ],
 )
@@ -87,7 +93,7 @@ xla_cc_test(
     srcs = ["rocm_compute_capability_test.cc"],
     deps = [
         ":rocm_compute_capability",
-        "//xla/stream_executor:device_description_proto_cc",
+        ":rocm_compute_capability_proto_cc",
         "//xla/tsl/util/proto:proto_matchers",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
@@ -485,6 +491,7 @@ cc_library(
     deps = [
         ":smi_util",
         "//xla/tsl/platform:logging",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
@@ -505,6 +512,7 @@ cc_library(
         ":rocm_compute_capability",
         ":smi_util",
         "//xla/tsl/platform:logging",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
@@ -1131,20 +1139,24 @@ xla_test(
     backends = AMD_GPU_DEFAULT_BACKENDS,
     tags = ["rocm-only"],
     deps = [
+        ":rocm_compute_capability",
         ":rocm_event",
         ":rocm_executor",
         ":rocm_platform_id",
         ":rocm_stream",
         "//xla/stream_executor:device_address",
+        "//xla/stream_executor:device_description",
         "//xla/stream_executor:kernel",
         "//xla/stream_executor:launch_dim",
         "//xla/stream_executor:platform",
         "//xla/stream_executor:platform_manager",
+        "//xla/stream_executor:semantic_version",
         "//xla/stream_executor/gpu:gpu_test_kernels",
         "//xla/tsl/platform:statusor",
         "//xla/tsl/platform:test",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",  # build_cleaner: keep
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",

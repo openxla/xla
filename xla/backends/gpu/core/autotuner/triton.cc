@@ -36,21 +36,23 @@ limitations under the License.
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "google/protobuf/text_format.h"
-#include "triton/Version.h"
 #include "xla/autotuning.pb.h"
-#include "xla/backends/core/autotuner/codegen_backend.h"
-#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
+#include "xla/backends/gpu/codegen/triton/triton_build_config.h"
 #include "xla/backends/gpu/codegen/triton/triton_gemm_config.h"
+#include "xla/backends/gpu/codegen/triton/triton_version.h"
 #include "xla/backends/gpu/core/autotuner/triton/cost_model_config_optimization.h"
 #include "xla/backends/gpu/core/autotuner/triton/dot_search_space.h"
 #include "xla/backends/gpu/core/autotuner/triton/triton_configs.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/convert_triton_gemm_config.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/fusion_wrapper.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/priority_fusion.h"
 #include "xla/backends/gpu/hlo/utils/gpu_float_support.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
+#include "xla/core/autotuner/codegen_backend.h"
+#include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
 #include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -62,8 +64,6 @@ limitations under the License.
 #include "xla/hlo/utils/hlo_query.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/service/compiler.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/shape.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
@@ -728,6 +728,9 @@ absl::StatusOr<std::unique_ptr<HloModule>> TritonBackend::RunHloPasses(
 }
 
 bool TritonBackend::IsSupported(const HloInstruction& instr) {
+  if (!IsTritonEnabledInBuild()) {
+    return false;
+  }
   if (instr.opcode() != HloOpcode::kFusion) {
     return false;
   }
@@ -801,7 +804,9 @@ bool TritonBackend::IsSupported(const HloInstruction& instr) {
   return true;
 }
 
-std::string TritonBackend::version() const { return TRITON_VERSION; }
+std::string TritonBackend::version() const {
+  return std::string(GetTritonVersion());
+}
 
 }  // namespace gpu
 }  // namespace xla

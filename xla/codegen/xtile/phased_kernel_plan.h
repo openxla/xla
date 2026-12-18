@@ -19,6 +19,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <variant>
 #include <vector>
 
 #include "absl/base/nullability.h"
@@ -34,6 +35,11 @@ limitations under the License.
 #include "xla/util.h"
 
 namespace xla::xtile {
+
+// Default for PhasedKernelPlanOptions::max_num_blocks.
+//  - Every block of the kernel must be running at once, since blocks wait on
+//    each other at barriers. The caller makes sure the GPU can do that.
+inline constexpr int32_t kMaxPeerOpBlocksPerGrid = 128;
 
 // One piece of the fusion that runs without waiting on other GPUs. See the
 // examples on PeerOpGraph. A node writes exactly one thing and may read any
@@ -187,7 +193,8 @@ absl::StatusOr<PeerOpTiling> TilePeerOpGraph(
 //  - With num_groups > 1 there is one group of blocks per GPU, and group g
 //    handles GPU g's part of group_dim.
 struct PeerSchedule {
-  // Blocks this phase runs on; the same for every phase in a stage (<= 128).
+  // Blocks this phase runs on; the same for every phase in a stage (at most
+  // max_num_blocks).
   int32_t num_blocks = 0;
   // 1 = blocks are not split by GPU; world_size = one group of blocks per GPU.
   int32_t num_groups = 1;
@@ -198,8 +205,8 @@ struct PeerSchedule {
   // Output dim split between groups (parallel dims only). Unused if
   // num_groups == 1.
   int64_t group_dim = 0;
-  // Tiles each group handles in this phase, counting every node in it.
-  // Example: 2 GPUs, 3 merged outputs of 128 tiles each -> 3 * 128 / 2 = 192.
+  // Tiles each group handles in this phase.
+  // Example: 2 GPUs, 1 output of 128 tiles -> 128 / 2 = 64.
   int64_t tiles_per_group = 0;
 
   int32_t stride() const {
@@ -298,6 +305,89 @@ std::optional<BarrierStep> MergeEdgeBarriers(const BarrierStep& a,
 //    statically.
 TileOrder CompareTileOrder(const PeerOpGraph& graph, const PeerOpTiling& tiling,
                            size_t edge_index);
+
+// How graph nodes map to the kernel.
+// Example: two @all_to_all ops added into one output -> stage 0: {send0},
+// {send1}; barrier; stage 1: {add}.
+//  - node: one write (an @all_to_all send or one fusion output).
+//  - phase (ComputePhase): nodes sharing one set of blocks (one PeerSchedule).
+//  - stage (ComputeStep): phases running between two barriers.
+struct ComputePhase {
+  // Blocks and tiles for one node; every node in the phase uses the same.
+  PeerSchedule schedule;
+  // How many tiles one block loads before storing them.
+  // Example: unroll_factor = 4 -> load 4 tiles, then store those 4.
+  //  - Derived from max_bytes_in_flight / largest tile bytes.
+  int32_t unroll_factor = 1;
+  std::vector<int32_t> node_ids;
+};
+struct ComputeStep {
+  std::vector<ComputePhase> phases;
+};
+
+// Splits `graph` into stages (one phase per node) and assigns blocks per phase.
+// Example: 2 GPUs, max 128 blocks, a send with 64 total tiles -> 64 blocks
+// (32 per GPU).
+//  - `graph` and `tiling` must come from BuildPeerOpGraph and TilePeerOpGraph.
+//  - Every phase in a stage shares the same `num_groups` and `num_blocks`
+//    (`num_groups * per_group`), where `per_group` sums each phase's
+//    `tiles_per_group`, capped at `max_num_blocks / num_groups`.
+//  - `start_block` advances by `tiles_per_group` (mod `per_group`) after each
+//    phase in `graph.nodes` order, so extra tiles spread across blocks.
+//  - Does not align `num_blocks` or `start_block` across stages; callers still
+//    validate edges with ResolveEdgeBarrier.
+//  - Rejects mixed GPU-split and unsplit stages (UnimplementedError).
+//  - Rejects `max_num_blocks` outside [1, INT32_MAX] (InvalidArgumentError).
+//  - Rejects GPU-split stages with `max_num_blocks < world_size` or phases
+//    needing more than INT32_MAX tiles per block (InvalidArgumentError).
+absl::StatusOr<std::vector<ComputeStep>> SchedulePhases(
+    const PeerOpGraph& graph, const PeerOpTiling& tiling,
+    int64_t max_num_blocks);
+
+using PhasedKernelStep = std::variant<ComputeStep, BarrierStep>;
+
+// Full kernel plan: compute stages separated by barriers.
+// Example: 3 stages -> steps = [compute 0, barrier, compute 1, barrier,
+// compute 2].
+//  - steps alternate ComputeStep and BarrierStep, starting and ending with a
+//    ComputeStep.
+//  - grid_size is the largest num_blocks of any phase.
+struct PhasedKernelPlan {
+  std::vector<PhasedKernelStep> steps;
+  // Blocks to launch. Every barrier in `steps` was checked against it.
+  int64_t grid_size = 0;
+};
+
+// Options for BuildPhasedKernelPlan.
+struct PhasedKernelPlanOptions {
+  int32_t max_num_blocks = kMaxPeerOpBlocksPerGrid;
+  // Merges output phases in a stage that share the same tile-to-block mapping
+  // into one phase at the front of the stage. Off by default.
+  // Example: outputs A (2 tiles/block), B (1), C (1) -> [{B, C}, A].
+  bool batch_output_phases = false;
+  // Most bytes one block loads before storing them.
+  // Example: 128 KB budget, 16 KB tiles -> each block loads 8 tiles, then
+  // stores them.
+  //  - Must be > 0.
+  int64_t max_bytes_in_flight = 128 * 1024;
+};
+
+// Runs SchedulePhases, picks one barrier setting for the kernel, and
+// interleaves stages and barriers into a PhasedKernelPlan.
+// Example: 2 GPUs, boundary 0 needs pairwise and boundary 1 needs
+// producer-symmetric (both stride 4) -> both boundaries use
+// producer-symmetric, which also waits for the one GPU pairwise needs.
+//  - `graph` and `tiling` must come from BuildPeerOpGraph and TilePeerOpGraph.
+//  - Merges every edge's barrier into one setting used at every boundary
+//    (barriers of different kinds share one signal area today).
+//  - Passes on SchedulePhases and ResolveEdgeBarrier errors.
+//  - With `options.batch_output_phases`, merges eligible output phases after
+//    barriers are picked, so barrier choice never sees a merged phase.
+//  - Sets `unroll_factor` on every phase (sends and outputs alike) from
+//    `options.max_bytes_in_flight`.
+absl::StatusOr<PhasedKernelPlan> BuildPhasedKernelPlan(
+    const PeerOpGraph& graph, const PeerOpTiling& tiling,
+    const PhasedKernelPlanOptions& options);
 
 }  // namespace xla::xtile
 

@@ -1831,6 +1831,7 @@ xla_test(
     deps = [
         ":cuda_compute_capability",
         ":cuda_executor",
+        ":cuda_kernel",
         ":cuda_platform",
         ":cuda_platform_id",
         "//xla:debug_options_flags",
@@ -1850,6 +1851,7 @@ xla_test(
         "//xla/stream_executor/gpu:dma_buf",
         "//xla/stream_executor/gpu:gpu_executor_header",
         "//xla/stream_executor/gpu:gpu_test_kernels",
+        "//xla/tsl/cuda",
         "//xla/tsl/platform:statusor",
         "//xla/tsl/util:command_line_flags",
         "@com_google_absl//absl/cleanup",
@@ -3140,6 +3142,7 @@ cc_library(
     ]),
     deps = [
         ":cuda_compute_capability_proto_cc",
+        "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
@@ -3163,6 +3166,7 @@ xla_cc_test(
         "@com_google_absl//absl/hash:hash_testing",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",  # build_cleaner: keep
+        "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest_main",
     ],
 )

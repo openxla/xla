@@ -74,6 +74,7 @@ cc_library(
         "convert_index_type.cc",
         "insert_pdl_ops.cc",
         "lower_pdl_ops.cc",
+        "lower_shuffle_reduce.cc",
         "lower_tensors.cc",
         "lower_xla_shared.cc",
         "optimize_loops.cc",
@@ -98,6 +99,8 @@ cc_library(
         "//xla/hlo/analysis:symbolic_map",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor:device_description_proto_cc",
+        "//xla/stream_executor:gpu_compute_capability",
+        "//xla/stream_executor:gpu_compute_capability_proto_cc",
         "//xla/stream_executor/cuda:cuda_compute_capability",
         "//xla/stream_executor/rocm:rocm_compute_capability",
         "@com_google_absl//absl/algorithm:container",
@@ -112,6 +115,7 @@ cc_library(
         "@llvm-project//mlir:AMDGPUDialect",
         "@llvm-project//mlir:ArithDialect",
         "@llvm-project//mlir:ComplexDialect",
+        "@llvm-project//mlir:ControlFlowDialect",
         "@llvm-project//mlir:DataLayoutInterfaces",
         "@llvm-project//mlir:FuncDialect",
         "@llvm-project//mlir:FunctionInterfaces",
@@ -129,7 +133,6 @@ cc_library(
         "@llvm-project//mlir:TensorDialect",
         "@llvm-project//mlir:TransformUtils",
         "@llvm-project//mlir:VectorDialect",
-        "@triton//:TritonDialects",
     ],
 )
 
@@ -153,8 +156,8 @@ cc_library(
     deps = [
         ":lower_to_llvm_inc_gen",
         "//xla/codegen/emitters/transforms:lower_to_llvm_common",
-        "//xla/stream_executor:device_description",
-        "//xla/stream_executor:device_description_proto_cc",
+        "//xla/stream_executor:gpu_compute_capability",
+        "//xla/stream_executor:gpu_compute_capability_proto_cc",
         "//xla/stream_executor/rocm:rocm_compute_capability",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",

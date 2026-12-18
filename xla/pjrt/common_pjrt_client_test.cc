@@ -40,6 +40,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "benchmark/benchmark.h"  // IWYU pragma: keep
 #include "tsl/profiler/lib/scoped_memory_debug_annotation.h"
+#include "xla/backends/cpu/target_machine_options.h"
 #include "xla/future.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -52,10 +53,13 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api_raw_client.h"
 #include "xla/pjrt/c/pjrt_c_api_status_utils.h"
 #include "xla/pjrt/device_event.h"
+#include "xla/pjrt/host_memory_allocator.h"
 #include "xla/pjrt/host_memory_spaces.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_client_options.h"
+#include "xla/pjrt/plugin/xla_cpu/cpu_topology.h"
+#include "xla/pjrt/plugin/xla_cpu/cpu_topology_description.h"
 #include "xla/pjrt/plugin/xla_cpu/xla_cpu_pjrt_client.h"
 #include "xla/pjrt/raw_buffer.h"
 #include "xla/pjrt/raw_pjrt_client.h"
@@ -692,6 +696,297 @@ TEST(ExternalBufferAccessTest, AcquireRawBufferUsageFailsOnDeletedBuffer) {
 }
 
 TEST(ExternalBufferAccessTest,
+     DonateToExternalWriteWaitsForReadersAndDefinesNewBuffer) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetXlaPjrtCpuClient(CpuClientOptions{}));
+  PjRtDevice* device = client->addressable_devices()[0];
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * memory_space,
+                       device->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> buffer,
+      client->BufferFromHostLiteral(
+          LiteralUtil::CreateR1<int32_t>({1, 2, 3, 4}), memory_space));
+  ASSERT_OK(buffer->GetReadyFuture().Await());
+
+  // An external reader is still using the buffer.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer::RawBufferUsage> reader,
+                       buffer->AcquireRawBufferUsage());
+
+  auto [write_promise, write_future] = MakePromise<>();
+  PjRtRawBufferRef raw;
+  Future<> writable;
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> new_buffer,
+      buffer->DonateToExternalWrite(
+          [&, write_future = std::move(write_future)](
+              PjRtRawBufferRef cb_raw, Future<> cb_writable) mutable {
+            raw = std::move(cb_raw);
+            writable = std::move(cb_writable);
+            return std::move(write_future);
+          }));
+  EXPECT_TRUE(buffer->IsDeleted());
+  ASSERT_NE(raw, nullptr);
+  // The reader is still there, so the write may not start yet.
+  EXPECT_FALSE(writable.IsReady());
+  EXPECT_FALSE(new_buffer->GetReadyFuture().IsReady());
+
+  // The reader finishes. Now the write may start.
+  reader.reset();
+  ASSERT_THAT(writable.Await(), IsOk());
+  EXPECT_FALSE(new_buffer->GetReadyFuture().IsReady());
+
+  const int32_t kNew[4] = {5, 6, 7, 8};
+  ASSERT_THAT(
+      raw->CopyRawHostToDevice(kNew, /*offset=*/0, sizeof(kNew)).Await(),
+      IsOk());
+  write_promise.Set();
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> literal,
+                       new_buffer->ToLiteral().Await());
+  EXPECT_THAT(literal->data<int32_t>(), ElementsAre(5, 6, 7, 8));
+}
+
+TEST(ExternalBufferAccessTest, DonateToExternalWriteWaitsForDefinition) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetXlaPjrtCpuClient(CpuClientOptions{}));
+  PjRtDevice* device = client->addressable_devices()[0];
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * memory_space,
+                       device->default_memory_space());
+
+  // `buffer` is not defined until `def_promise` is set.
+  auto [def_promise, def_future] = MakePromise<>();
+  Shape shape = ShapeUtil::MakeShape(S32, {4});
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> buffer,
+      client->CreateBufferFromExternalWrite(
+          shape, memory_space,
+          [def_future = std::move(def_future)](PjRtRawBufferRef) mutable {
+            return std::move(def_future);
+          }));
+
+  Future<> writable;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> new_buffer,
+                       buffer->DonateToExternalWrite(
+                           [&](PjRtRawBufferRef, Future<> cb_writable) {
+                             writable = std::move(cb_writable);
+                             return Future<>(absl::OkStatus());
+                           }));
+  EXPECT_FALSE(writable.IsReady());
+
+  def_promise.Set();
+  EXPECT_THAT(writable.Await(), IsOk());
+  EXPECT_THAT(new_buffer->GetReadyFuture().Await(), IsOk());
+}
+
+TEST(ExternalBufferAccessTest, DonateToExternalWriteErrorPoisonsNewBuffer) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetXlaPjrtCpuClient(CpuClientOptions{}));
+  PjRtDevice* device = client->addressable_devices()[0];
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * memory_space,
+                       device->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> buffer,
+      client->BufferFromHostLiteral(LiteralUtil::CreateR1<int32_t>({1, 2}),
+                                    memory_space));
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> new_buffer,
+      buffer->DonateToExternalWrite([](PjRtRawBufferRef, Future<>) -> Future<> {
+        return absl::UnavailableError("short write");
+      }));
+  EXPECT_THAT(new_buffer->GetReadyFuture().Await(),
+              StatusIs(absl::StatusCode::kUnavailable));
+}
+
+TEST(ExternalBufferAccessTest,
+     DonateToExternalWriteOnErrorBufferCarriesItsError) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetXlaPjrtCpuClient(CpuClientOptions{}));
+  PjRtDevice* device = client->addressable_devices()[0];
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * memory_space,
+                       device->default_memory_space());
+
+  // A buffer with memory whose definition failed.
+  Shape shape = ShapeUtil::MakeShape(S32, {4});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> buffer,
+                       client->CreateBufferFromExternalWrite(
+                           shape, memory_space, [](PjRtRawBufferRef) {
+                             return Future<>(absl::InternalError("bad write"));
+                           }));
+
+  Future<> writable;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> new_buffer,
+                       buffer->DonateToExternalWrite(
+                           [&](PjRtRawBufferRef, Future<> cb_writable) {
+                             writable = std::move(cb_writable);
+                             return Future<>(absl::OkStatus());
+                           }));
+  EXPECT_THAT(writable.Await(),
+              StatusIs(absl::StatusCode::kInternal, HasSubstr("bad write")));
+  // The new buffer carries the error even though `cb` returned OK.
+  EXPECT_THAT(new_buffer->GetReadyFuture().Await(),
+              StatusIs(absl::StatusCode::kInternal, HasSubstr("bad write")));
+}
+
+TEST(ExternalBufferAccessTest, DonateToExternalWriteIgnoresFailedReaderError) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetXlaPjrtCpuClient(CpuClientOptions{}));
+  PjRtDevice* device = client->addressable_devices()[0];
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * memory_space,
+                       device->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> buffer,
+      client->BufferFromHostLiteral(
+          LiteralUtil::CreateR1<int32_t>({1, 2, 3, 4}), memory_space));
+  ASSERT_OK(buffer->GetReadyFuture().Await());
+
+  // Start a D2H read whose destination future will fail, leaving an error on
+  // the buffer's usage event.
+  auto [dst_promise, dst_future] = MakePromise<void*>();
+  Future<> d2h_future =
+      buffer->CopyRawToHostFuture(std::move(dst_future), /*offset=*/0,
+                                  /*transfer_size=*/4 * sizeof(int32_t));
+
+  auto [write_promise, write_future] = MakePromise<>();
+  PjRtRawBufferRef raw;
+  Future<> writable;
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> new_buffer,
+      buffer->DonateToExternalWrite(
+          [&, write_future = std::move(write_future)](
+              PjRtRawBufferRef cb_raw, Future<> cb_writable) mutable {
+            raw = std::move(cb_raw);
+            writable = std::move(cb_writable);
+            return std::move(write_future);
+          }));
+  EXPECT_FALSE(writable.IsReady());
+
+  // Fail the earlier reader. `writable` should still become OK once the reader
+  // finishes, and the new buffer should not inherit the reader's error.
+  dst_promise.Set(absl::CancelledError("d2h cancelled"));
+  EXPECT_THAT(d2h_future.Await(), StatusIs(absl::StatusCode::kCancelled));
+  EXPECT_THAT(writable.Await(), IsOk());
+
+  const int32_t kNew[4] = {5, 6, 7, 8};
+  ASSERT_THAT(
+      raw->CopyRawHostToDevice(kNew, /*offset=*/0, sizeof(kNew)).Await(),
+      IsOk());
+  write_promise.Set();
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> literal,
+                       new_buffer->ToLiteral().Await());
+  EXPECT_THAT(literal->data<int32_t>(), ElementsAre(5, 6, 7, 8));
+}
+
+TEST(ExternalBufferAccessTest,
+     DonateToExternalWriteKeepsMemoryUntilWriteCompletes) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetXlaPjrtCpuClient(CpuClientOptions{}));
+  PjRtDevice* device = client->addressable_devices()[0];
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * memory_space,
+                       device->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> buffer,
+      client->BufferFromHostLiteral(
+          LiteralUtil::CreateR1<int32_t>({1, 2, 3, 4}), memory_space));
+
+  auto [write_promise, write_future] = MakePromise<>();
+  void* raw_host_ptr = nullptr;
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> new_buffer,
+      buffer->DonateToExternalWrite(
+          [&, write_future = std::move(write_future)](
+              PjRtRawBufferRef raw, Future<> writable) mutable -> Future<> {
+            EXPECT_THAT(writable.Await(), IsOk());
+            raw_host_ptr = raw->GetHostPointer();
+            return std::move(write_future);
+          }));
+  ASSERT_NE(raw_host_ptr, nullptr);
+
+  // Deleting the new buffer while the write is still in flight must not free
+  // the memory until write_future resolves.
+  new_buffer->Delete();
+  const int32_t kNew[4] = {5, 6, 7, 8};
+  std::memcpy(raw_host_ptr, kNew, sizeof(kNew));
+  write_promise.Set();
+}
+
+TEST(ExternalBufferAccessTest, DonateToExternalWriteFailsOnDeletedBuffer) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetXlaPjrtCpuClient(CpuClientOptions{}));
+  PjRtDevice* device = client->addressable_devices()[0];
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * memory_space,
+                       device->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> buffer,
+      client->BufferFromHostLiteral(LiteralUtil::CreateR1<int32_t>({1, 2}),
+                                    memory_space));
+  buffer->Delete();
+
+  bool called = false;
+  EXPECT_THAT(buffer->DonateToExternalWrite(
+                  [&](PjRtRawBufferRef, Future<>) -> Future<> {
+                    called = true;
+                    return absl::OkStatus();
+                  }),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_FALSE(called);
+}
+
+TEST(ExternalBufferAccessTest,
+     DonateToExternalWriteFailsOnBufferWithExternalReference) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetXlaPjrtCpuClient(CpuClientOptions{}));
+  PjRtDevice* device = client->addressable_devices()[0];
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * memory_space,
+                       device->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> buffer,
+      client->BufferFromHostLiteral(LiteralUtil::CreateR1<int32_t>({1, 2}),
+                                    memory_space));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer::ExternalReference> reference,
+                       buffer->AcquireExternalReference());
+
+  bool called = false;
+  EXPECT_THAT(buffer->DonateToExternalWrite(
+                  [&](PjRtRawBufferRef, Future<>) -> Future<> {
+                    called = true;
+                    return absl::OkStatus();
+                  }),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("external reference")));
+  EXPECT_FALSE(called);
+  // The failed donation leaves the buffer unchanged.
+  EXPECT_FALSE(buffer->IsDeleted());
+}
+
+TEST(ExternalBufferAccessTest, DonateToExternalWriteFailsOnImmutableBuffer) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetXlaPjrtCpuClient(CpuClientOptions{}));
+  PjRtDevice* device = client->addressable_devices()[0];
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * memory_space,
+                       device->default_memory_space());
+  alignas(64) int32_t backing[4] = {1, 2, 3, 4};
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> buffer,
+      client->CreateViewOfDeviceBuffer(backing, ShapeUtil::MakeShape(S32, {4}),
+                                       memory_space,
+                                       /*on_delete_callback=*/nullptr,
+                                       /*stream=*/std::nullopt,
+                                       /*is_mutable=*/false));
+
+  bool called = false;
+  EXPECT_THAT(
+      buffer->DonateToExternalWrite(
+          [&](PjRtRawBufferRef, Future<>) -> Future<> {
+            called = true;
+            return absl::OkStatus();
+          }),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("immutable")));
+  EXPECT_FALSE(called);
+  // The failed donation leaves the buffer unchanged.
+  EXPECT_FALSE(buffer->IsDeleted());
+}
+
+TEST(ExternalBufferAccessTest,
      CreateBufferFromExternalWriteRejectsNonArrayShape) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
                        GetXlaPjrtCpuClient(CpuClientOptions{}));
@@ -892,6 +1187,100 @@ TEST(CommonPjRtClientTest, SwapMemorySpaceRejectsMakeUndonatable) {
   EXPECT_THAT(absl::down_cast<CommonPjRtClient*>(client.get())
                   ->MakeUndonatable(std::move(swap_buf)),
               StatusIs(absl::StatusCode::kUnimplemented));
+}
+
+std::unique_ptr<CommonPjRtClient> MakeClientWithHostAllocator(
+    PJRT_HostMemoryAllocator* allocator) {
+  struct RawClient : PJRT_RawClient {
+    PJRT_HostMemoryAllocator* allocator = nullptr;
+  };
+  static const PJRT_RawClient_FunctionTable kVtable = []() {
+    PJRT_RawClient_FunctionTable table = {};
+    table.struct_size = PJRT_RawClient_FunctionTable_STRUCT_SIZE;
+    table.instance_size = sizeof(RawClient);
+    table.destroy =
+        +[](PJRT_RawClient* client) { delete static_cast<RawClient*>(client); };
+    table.quiesce = +[](PJRT_RawClient*) {};
+    table.get_async_work_runner =
+        +[](const PJRT_RawClient*) -> PJRT_AsyncWorkRunner* { return nullptr; };
+    table.get_host_memory_allocator =
+        +[](const PJRT_RawClient* client) -> PJRT_HostMemoryAllocator* {
+      return static_cast<const RawClient*>(client)->allocator;
+    };
+    return table;
+  }();
+  auto raw_client = std::make_unique<RawClient>();
+  raw_client->vtable = &kVtable;
+  raw_client->allocator = allocator;
+  PJRT_RawClient* c_raw_client = raw_client.release();
+  return std::make_unique<CommonPjRtClient>(
+      /*platform_id=*/0, /*platform_name=*/"test", /*platform_version=*/"0",
+      /*process_index=*/0,
+      std::make_shared<CpuTopologyDescription>(
+          /*platform_id=*/0, /*platform_name=*/"test",
+          /*platform_version=*/"0",
+          CpuTopology(/*cpu_devices=*/{}, cpu::TargetMachineOptions())),
+      PjRtRawClientRef(static_cast<PjRtRawClientInterface*>(c_raw_client)),
+      /*kv_store=*/nullptr);
+}
+
+TEST(CommonPjRtClientTest,
+     GetHostMemoryAllocatorReturnsUnderlyingInProcessAllocator) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetXlaPjrtCpuClient({}));
+  auto* common_client = absl::down_cast<CommonPjRtClient*>(client.get());
+  PjRtHostMemoryAllocatorInterface* raw_allocator =
+      common_client->raw_client()->GetHostMemoryAllocator();
+  ASSERT_NE(raw_allocator, nullptr);
+  HostMemoryAllocator* underlying = raw_allocator->AsHostMemoryAllocator();
+  ASSERT_NE(underlying, nullptr);
+  EXPECT_EQ(client->GetHostMemoryAllocator(), underlying);
+}
+
+TEST(CommonPjRtClientTest, GetHostMemoryAllocatorWrapsForeignCApiAllocator) {
+  struct ForeignAllocator : PJRT_HostMemoryAllocator {
+    size_t allocated_size = 0;
+    int delete_count = 0;
+  };
+  static constexpr PJRT_HostMemoryAllocator_FunctionTable kAllocVtable = {
+      /*struct_size=*/PJRT_HostMemoryAllocator_FunctionTable_STRUCT_SIZE,
+      /*instance_size=*/sizeof(ForeignAllocator),
+      /*extension_start=*/nullptr,
+      /*destroy=*/+[](PJRT_HostMemoryAllocator*) {},
+      /*allocate=*/
+      +[](PJRT_HostMemoryAllocator* alloc, size_t size,
+          const PJRT_HostMemoryAllocateOptions*,
+          void (** out_deleter)(void* ptr, void* arg),
+          void** out_deleter_arg) -> void* {
+        auto* self = static_cast<ForeignAllocator*>(alloc);
+        self->allocated_size = size;
+        *out_deleter = +[](void* ptr, void* arg) {
+          ++static_cast<ForeignAllocator*>(arg)->delete_count;
+          delete[] static_cast<uint8_t*>(ptr);
+        };
+        *out_deleter_arg = self;
+        return new uint8_t[size];
+      },
+  };
+  ForeignAllocator foreign_alloc;
+  foreign_alloc.vtable = &kAllocVtable;
+
+  std::unique_ptr<CommonPjRtClient> client =
+      MakeClientWithHostAllocator(&foreign_alloc);
+  HostMemoryAllocator* allocator = client->GetHostMemoryAllocator();
+  ASSERT_NE(allocator, nullptr);
+  {
+    HostMemoryAllocator::OwnedPtr ptr = allocator->Allocate(16);
+    ASSERT_NE(ptr, nullptr);
+    EXPECT_EQ(foreign_alloc.allocated_size, 16);
+  }
+  EXPECT_EQ(foreign_alloc.delete_count, 1);
+}
+
+TEST(CommonPjRtClientTest, GetHostMemoryAllocatorReturnsNullWhenAbsent) {
+  std::unique_ptr<CommonPjRtClient> client =
+      MakeClientWithHostAllocator(/*allocator=*/nullptr);
+  EXPECT_EQ(client->GetHostMemoryAllocator(), nullptr);
 }
 
 absl::StatusOr<std::unique_ptr<CommonPjRtClient>> MakeMultiDeviceCpuClient(

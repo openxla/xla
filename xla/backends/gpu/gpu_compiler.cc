@@ -65,9 +65,6 @@ limitations under the License.
 #include "tsl/platform/protobuf.h"  // IWYU pragma: keep
 #include "tsl/profiler/lib/scoped_annotation.h"
 #include "tsl/profiler/lib/traceme.h"
-#include "xla/backends/core/autotuner/backends.pb.h"
-#include "xla/backends/core/autotuner/codegen_backend.h"
-#include "xla/backends/core/autotuner/in_memory_store.h"
 #include "xla/backends/cpu/nanort/nanort_client.h"
 #include "xla/backends/cpu/nanort/nanort_executable.h"
 #include "xla/backends/cpu/target_machine_options.h"
@@ -76,8 +73,11 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/gpu_kernel_spec.h"
 #include "xla/backends/gpu/codegen/gpu_kernel_spec.pb.h"
 #include "xla/backends/gpu/codegen/kernel_compiler.h"
+#include "xla/backends/gpu/codegen/pdl_utils.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
+#include "xla/backends/gpu/codegen/triton/triton_build_config.h"
 #include "xla/backends/gpu/core/autotuner/autotuner_cache.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/core/metrics.h"
 #include "xla/backends/gpu/executable/dense_data_intermediate.h"
 #include "xla/backends/gpu/executable/gpu_executable.pb.h"
@@ -193,12 +193,16 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/thunk_executor.h"
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/backends/gpu/thunk_emitter/thunk_emitter.h"
+#include "xla/core/autotuner/backends.pb.h"
+#include "xla/core/autotuner/codegen_backend.h"
+#include "xla/core/autotuner/in_memory_store.h"
 #include "xla/core/host_offloading/hlo_host_device_type_call_wrapper.h"
 #include "xla/core/host_offloading/host_compute_asyncifier.h"
 #include "xla/core/host_offloading/host_offloading_executable.h"
 #include "xla/ffi/ffi_registry.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_alias_analysis.h"
+#include "xla/hlo/analysis/hlo_dataflow_analysis.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -320,8 +324,6 @@ limitations under the License.
 #include "xla/service/dynamic_dimension_inference.h"
 #include "xla/service/executable.h"
 #include "xla/service/float_support.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_buffer.h"
@@ -372,6 +374,9 @@ bool IsPdlLaunchInsertionEnabled(const DebugOptions& debug_options,
 }
 
 bool IsTritonEnabled(const se::GpuComputeCapability& gpu_version) {
+  if (!IsTritonEnabledInBuild()) {
+    return false;
+  }
   const auto* cuda_cc = gpu_version.cuda_compute_capability();
   const auto* rocm_cc = gpu_version.rocm_compute_capability();
   return (cuda_cc != nullptr &&
@@ -807,6 +812,72 @@ Decision IsScaledDotSupportedByBackend(const HloInstruction* instr,
       absl::StrCat("Triton: ", triton.Explain(), "; cuDNN: ", cudnn.Explain()));
 }
 
+// Whether no use of `instr`, other than operand `skip_index` of `skip_user`,
+// could fuse a broadcast in its place: every use is an operand that its user
+// updates in place (e.g. operand 0 of a dynamic-update-slice or a scatter), an
+// operand of a custom call, or an operand of a dot or convolution. Whether a
+// dot becomes a library call (cuBLAS/hipBLASLt), which reads a materialized
+// buffer, or a GEMM fusion is only decided later, so a dot operand does not
+// count as a fusing use. Bitcasts, reshapes, transposes, copies and converts
+// are looked through, since the simplifier folds them into a sunk broadcast.
+bool NoUseCanFuseBroadcast(const HloInstruction* instr,
+                           const HloInstruction* skip_user,
+                           int64_t skip_index) {
+  for (const HloInstruction* user : instr->users()) {
+    switch (user->opcode()) {
+      case HloOpcode::kBitcast:
+      case HloOpcode::kReshape:
+      case HloOpcode::kTranspose:
+      case HloOpcode::kCopy:
+      case HloOpcode::kConvert:
+        if (!NoUseCanFuseBroadcast(user, /*skip_user=*/nullptr,
+                                   /*skip_index=*/-1)) {
+          return false;
+        }
+        continue;
+      case HloOpcode::kCustomCall:
+      case HloOpcode::kDot:
+      case HloOpcode::kScaledDot:
+      case HloOpcode::kRaggedDot:
+      case HloOpcode::kConvolution:
+        continue;
+      default:
+        break;
+    }
+    const auto in_place_pairs =
+        HloDataflowAnalysis::GetInPlaceInputOutputPairs(user);
+    for (int64_t i = 0, e = user->operand_count(); i < e; ++i) {
+      if (user->operand(i) != instr || (user == skip_user && i == skip_index)) {
+        continue;
+      }
+      const bool in_place =
+          absl::c_any_of(in_place_pairs, [&](const auto& pair) {
+            return pair.first.operand_number == i &&
+                   pair.first.operand_index.empty();
+          });
+      if (!in_place) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// WhileLoopConstantSinking hook: keeps a broadcast of a constant in the loop
+// state when no use of it in the body can fuse it. Sinking it would only add a
+// broadcast kernel to every iteration, where a custom call or a GEMM library
+// call reads the carried buffer as is and copy insertion gives an in-place
+// user a copy of the same size.
+bool ShouldSinkIntoWhileLoop(const HloInstruction& init_value,
+                             const HloInstruction& body_gte) {
+  if (init_value.opcode() != HloOpcode::kBroadcast ||
+      body_gte.user_count() <= 1) {
+    return true;
+  }
+  return !NoUseCanFuseBroadcast(
+      &body_gte, body_gte.parent()->root_instruction(), body_gte.tuple_index());
+}
+
 absl::Status RunOptimizationPasses(
     const GpuCompiler& compiler, HloModule* hlo_module,
     const GpuTargetConfig& gpu_target_config,
@@ -1029,7 +1100,14 @@ absl::Status RunOptimizationPasses(
                                              gpu_version);
     pipeline.AddPass<SortSimplifier>();
     pipeline.AddPass<TupleSimplifier>();
-    pipeline.AddPass<WhileLoopConstantSinking>();
+    if (debug_options
+            .xla_gpu_experimental_while_loop_sink_broadcast_constants()) {
+      pipeline.AddPass<WhileLoopConstantSinking>(
+          /*sink_broadcast_of_constants=*/true,
+          /*sink_only_scalar_constants=*/false, ShouldSinkIntoWhileLoop);
+    } else {
+      pipeline.AddPass<WhileLoopConstantSinking>();
+    }
     pipeline.AddPass<WhileLoopSimplifier>();
     pipeline.AddPass<SliceSinker>();
 
@@ -2012,9 +2090,7 @@ absl::Status GpuCompiler::RunPreSchedulingCopyInsertion(
 
   // Therefore, in that case, we set the output to be a copy of the parameter.
   HloPassPipeline pipeline("pre-scheduling-copy-insertion");
-  HloVerifierOpts opts =
-      HloVerifierOpts{}.MakeLayoutSensitive().WithInstructionCanChangeLayout(
-          LayoutAssignment::InstructionCanChangeLayout);
+  HloVerifierOpts opts = EnableGPULayoutChecks(HloVerifierOpts{});
   auto verifier_metadata =
       std::make_unique<CpuGpuVerifierMetadata>(std::move(opts));
   pipeline.AddInvariantCheckerDebug<HloVerifier>(std::move(verifier_metadata),
@@ -2279,14 +2355,11 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
   }
 
   HloPassPipeline pipeline("post-layout_assignment", compilation_stats);
-  AddHloVerifier(&pipeline,
-                 HloVerifierOpts{}
-                     .MakeLayoutSensitive()
-                     .WithInstructionCanChangeLayout(
-                         LayoutAssignment::InstructionCanChangeLayout)
-                     .VerifyBroadcastDimensionsOrder()
-                     .VerifyReshapeIsBitcast(),
-                 /*debug_only=*/true);
+  HloVerifierOpts verifier_opts = HloVerifierOpts{}
+                                      .VerifyBroadcastDimensionsOrder()
+                                      .VerifyReshapeIsBitcast();
+  verifier_opts = EnableGPULayoutChecks(std::move(verifier_opts));
+  AddHloVerifier(&pipeline, std::move(verifier_opts), /*debug_only=*/true);
 
   pipeline.AddPass<SubByteCollectiveNormalization>();
 
@@ -2359,11 +2432,9 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
     // Verify the module in non-debug builds. For debug builds, the verifier
     // already runs after every pass.
     HloVerifierOpts opts = HloVerifierOpts{}
-                               .MakeLayoutSensitive()
-                               .WithInstructionCanChangeLayout(
-                                   LayoutAssignment::InstructionCanChangeLayout)
                                .VerifyBroadcastDimensionsOrder()
                                .VerifyReshapeIsBitcast();
+    opts = EnableGPULayoutChecks(std::move(opts));
     pipeline.AddPass<HloVerifier>(CreateGpuVerifierMetadata(std::move(opts)),
                                   "end-of-post-layout_assignment");
   }
@@ -2374,9 +2445,39 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
   return absl::OkStatus();
 }
 
+namespace {
+// Turns each symmetric mode option into the private mode and a list entry.
+void ConsolidateSymmetricMemoryOptions(DebugOptions& opts) {
+  auto consolidate_mode = [&](DebugOptions::CollectivesMode mode,
+                              void (DebugOptions::*set_mode)(
+                                  DebugOptions::CollectivesMode),
+                              DebugOptions::CollectiveOpType collective) {
+    // The symmetric mode runs one sided transfers, kept for backward
+    // compatibility of AOT executables. The private mode calls NCCL,
+    // and the added filter puts the collective on symmetric memory.
+    if (mode == DebugOptions::COLLECTIVES_SYMMETRIC_MEMORY) {
+      (opts.*set_mode)(DebugOptions::COLLECTIVES_PRIVATE_MEMORY);
+      opts.add_xla_gpu_use_symmetric_memory_for_collectives()->set_collective(
+          collective);
+    }
+  };
+  consolidate_mode(opts.xla_gpu_all_gather_mode(),
+                   &DebugOptions::set_xla_gpu_all_gather_mode,
+                   DebugOptions::ALLGATHER);
+  consolidate_mode(opts.xla_gpu_collective_permute_mode(),
+                   &DebugOptions::set_xla_gpu_collective_permute_mode,
+                   DebugOptions::COLLECTIVEPERMUTE);
+  consolidate_mode(opts.xla_gpu_ragged_all_to_all_mode(),
+                   &DebugOptions::set_xla_gpu_ragged_all_to_all_mode,
+                   DebugOptions::RAGGEDALLTOALL);
+}
+}  // namespace
+
 absl::StatusOr<std::unique_ptr<HloModule>> GpuCompiler::RunHloPasses(
     std::unique_ptr<HloModule> module, se::StreamExecutor* stream_exec,
     const CompileOptions& options) {
+  ConsolidateSymmetricMemoryOptions(
+      module->mutable_config().mutable_debug_options());
   const DebugOptions debug_opts = module->config().debug_options();
   ABSL_RETURN_IF_ERROR(LoadAutotuneResultsFromFile(debug_opts));
 
@@ -2890,6 +2991,8 @@ absl::StatusOr<std::unique_ptr<Executable>> GpuCompiler::RunBackend(
     }
   }
 
+  ConsolidateSymmetricMemoryOptions(
+      module->mutable_config().mutable_debug_options());
   const DebugOptions& debug_opts = module->config().debug_options();
   XLA_SCOPED_LOGGING_TIMER_IF(
       absl::StrCat("GpuCompiler::RunBackend for ", module->name()),

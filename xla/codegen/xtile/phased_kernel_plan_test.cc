@@ -20,10 +20,12 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "absl/algorithm/container.h"
@@ -63,12 +65,14 @@ using ::testing::Each;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 using ::testing::EndsWith;
+using ::testing::Field;
 using ::testing::FieldsAre;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::Not;
 using ::testing::Optional;
 using ::testing::Property;
+using ::testing::VariantWith;
 
 constexpr int64_t kTestMaxTileElements = int64_t{1} << 20;
 
@@ -189,6 +193,20 @@ class PhasedKernelPlanTest : public HloHardwareIndependentTestBase {
         module->AddEmbeddedComputation(builder.Build()));
     modules_.push_back(std::move(module));
     return fusion;
+  }
+
+  // Builds and tiles `hlo` (aborting on setup errors), then plans the kernel.
+  absl::StatusOr<PhasedKernelPlan> PlanHlo(
+      absl::string_view hlo, const std::vector<std::vector<int64_t>>& tiles,
+      const PhasedKernelPlanOptions& options) {
+    absl::StatusOr<const HloFusionInstruction*> fusion = ParseFusionBody(hlo);
+    CHECK_OK(fusion);
+    absl::StatusOr<PeerOpGraph> graph = BuildPeerOpGraph(**fusion);
+    CHECK_OK(graph);
+    absl::StatusOr<PeerOpTiling> tiling =
+        TilePeerOpGraph(*graph, tiles, kTestMaxTileElements, &mlir_context_);
+    CHECK_OK(tiling);
+    return BuildPhasedKernelPlan(*graph, *tiling, options);
   }
 
   mlir::MLIRContext mlir_context_;
@@ -1589,6 +1607,658 @@ INSTANTIATE_TEST_SUITE_P(
          .expected_order = TileOrder::kDifferent},
     }),
     [](const auto& info) { return info.param.name; });
+
+struct SchedulePhasesCase {
+  std::string name;
+  std::string hlo;
+  std::vector<std::vector<int64_t>> out_tiles;
+  int64_t max_num_blocks;
+  std::vector<std::vector<ComputePhase>> expected_stages;
+};
+class SchedulePhasesTest
+    : public PhasedKernelPlanTest,
+      public testing::WithParamInterface<SchedulePhasesCase> {};
+
+TEST_P(SchedulePhasesTest, SplitsStagesAndAssignsBlocks) {
+  const SchedulePhasesCase& test_case = GetParam();
+  ASSERT_OK_AND_ASSIGN(const HloFusionInstruction* fusion,
+                       ParseFusionBody(test_case.hlo));
+  ASSERT_OK_AND_ASSIGN(PeerOpGraph graph, BuildPeerOpGraph(*fusion));
+  ASSERT_OK_AND_ASSIGN(PeerOpTiling tiling,
+                       TilePeerOpGraph(graph, test_case.out_tiles,
+                                       kTestMaxTileElements, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(std::vector<ComputeStep> stages,
+                       SchedulePhases(graph, tiling, test_case.max_num_blocks));
+  ASSERT_EQ(stages.size(), test_case.expected_stages.size());
+  for (size_t s = 0; s < stages.size(); ++s) {
+    const std::vector<ComputePhase>& got = stages[s].phases;
+    const std::vector<ComputePhase>& want = test_case.expected_stages[s];
+    ASSERT_EQ(got.size(), want.size()) << "stage " << s;
+    for (size_t p = 0; p < got.size(); ++p) {
+      SCOPED_TRACE(absl::StrCat("stage ", s, ", phase ", p));
+      EXPECT_EQ(got[p].node_ids, want[p].node_ids);
+      const PeerSchedule& sched = want[p].schedule;
+      EXPECT_THAT(got[p].schedule, FieldsAre(sched.num_blocks, sched.num_groups,
+                                             sched.start_block, sched.group_dim,
+                                             sched.tiles_per_group));
+    }
+  }
+}
+
+// Three exchanges in stage 0 feeding two outputs in stage 1.
+constexpr absl::string_view kThreeExchangesHlo = R"(
+  ENTRY f {
+    p0 = f32[2,32] parameter(0)
+    x0 = f32[2,32] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+    x1 = f32[2,32] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+    x2 = f32[2,32] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+    s = f32[2,32] add(x0, x1)
+    ROOT t = (f32[2,32], f32[2,32]) tuple(s, x2)
+  })";
+
+INSTANTIATE_TEST_SUITE_P(
+    SchedulePhasesTests, SchedulePhasesTest,
+    testing::ValuesIn<SchedulePhasesCase>({
+        {.name = "WorldSizeOne",
+         .hlo = PeerHlo(kWorldSizeOneHlo, 1),
+         .out_tiles = {{16}},
+         .max_num_blocks = std::numeric_limits<int32_t>::max(),
+         .expected_stages = {
+             {{.schedule = {
+                   .num_blocks = 4, .num_groups = 1, .tiles_per_group = 4},
+               .node_ids = {0}}},
+             {{.schedule = {
+                   .num_blocks = 4, .num_groups = 1, .tiles_per_group = 4},
+               .node_ids = {1}}}}},
+        {.name = "SplitByDistinctPeerDims",
+         .hlo = PeerHlo(kExchange64Hlo, 2,
+                        "tr = f32[64,2] transpose(ld), dimensions={1,0}\n"
+                        "ROOT t = (f32[2,64], f32[64,2]) tuple(ld, tr)"),
+         .out_tiles = {{1, 2}, {2, 1}},
+         .max_num_blocks = 128,
+         .expected_stages = {
+             {{.schedule = {
+                   .num_blocks = 64, .num_groups = 2, .tiles_per_group = 32},
+               .node_ids = {0}}},
+             {{.schedule = {
+                   .num_blocks = 128, .num_groups = 2, .tiles_per_group = 32},
+               .node_ids = {1}},
+              {.schedule = {.num_blocks = 128,
+                            .num_groups = 2,
+                            .start_block = 32,
+                            .group_dim = 1,
+                            .tiles_per_group = 32},
+               .node_ids = {2}}}}},
+        {.name = "UnsplitReduceScatter",
+         .hlo = PeerHlo(kReduceScatterHlo, 4),
+         .out_tiles = {{16}},
+         .max_num_blocks = 128,
+         .expected_stages = {
+             {{.schedule = {
+                   .num_blocks = 16, .num_groups = 4, .tiles_per_group = 4},
+               .node_ids = {0}}},
+             {{.schedule = {
+                   .num_blocks = 4, .num_groups = 1, .tiles_per_group = 4},
+               .node_ids = {1}}}}},
+        {.name = "CapsSplitAndUnsplitBlocks",
+         .hlo = PeerHlo(kReduceScatterHlo, 4),
+         .out_tiles = {{8}},
+         .max_num_blocks = 4,
+         .expected_stages = {
+             {{.schedule = {
+                   .num_blocks = 4, .num_groups = 4, .tiles_per_group = 8},
+               .node_ids = {0}}},
+             {{.schedule = {
+                   .num_blocks = 4, .num_groups = 1, .tiles_per_group = 8},
+               .node_ids = {1}}}}},
+        {.name = "RoundsCappedSplitBlocksDownToMultipleOfWorldSize",
+         .hlo = PeerHlo(kReduceScatterHlo, 4),
+         .out_tiles = {{4}},
+         .max_num_blocks = 10,
+         .expected_stages = {
+             {{.schedule = {
+                   .num_blocks = 8, .num_groups = 4, .tiles_per_group = 16},
+               .node_ids = {0}}},
+             {{.schedule = {
+                   .num_blocks = 10, .num_groups = 1, .tiles_per_group = 16},
+               .node_ids = {1}}}}},
+        {.name = "ThreePhasesInOneStageRotateStartBlock",
+         .hlo = PeerHlo(kThreeExchangesHlo, 2),
+         .out_tiles = {{1, 16}, {1, 32}},
+         .max_num_blocks = 6,
+         .expected_stages = {
+             {{.schedule = {
+                   .num_blocks = 6, .num_groups = 2, .tiles_per_group = 2},
+               .node_ids = {0}},
+              {.schedule = {.num_blocks = 6,
+                            .num_groups = 2,
+                            .start_block = 2,
+                            .tiles_per_group = 2},
+               .node_ids = {1}},
+              {.schedule = {.num_blocks = 6,
+                            .num_groups = 2,
+                            .start_block = 1,
+                            .tiles_per_group = 1},
+               .node_ids = {3}}},
+             {{.schedule = {
+                   .num_blocks = 6, .num_groups = 2, .tiles_per_group = 2},
+               .node_ids = {2}},
+              {.schedule = {.num_blocks = 6,
+                            .num_groups = 2,
+                            .start_block = 2,
+                            .tiles_per_group = 1},
+               .node_ids = {4}}}}},
+        {.name = "SumsMultiplePhasesBelowCap",
+         .hlo = PeerHlo(kThreeExchangesHlo, 2),
+         .out_tiles = {{1, 16}, {1, 32}},
+         .max_num_blocks = 128,
+         .expected_stages = {
+             {{.schedule = {
+                   .num_blocks = 10, .num_groups = 2, .tiles_per_group = 2},
+               .node_ids = {0}},
+              {.schedule = {.num_blocks = 10,
+                            .num_groups = 2,
+                            .start_block = 2,
+                            .tiles_per_group = 2},
+               .node_ids = {1}},
+              {.schedule = {.num_blocks = 10,
+                            .num_groups = 2,
+                            .start_block = 4,
+                            .tiles_per_group = 1},
+               .node_ids = {3}}},
+             {{.schedule = {
+                   .num_blocks = 6, .num_groups = 2, .tiles_per_group = 2},
+               .node_ids = {2}},
+              {.schedule = {.num_blocks = 6,
+                            .num_groups = 2,
+                            .start_block = 2,
+                            .tiles_per_group = 1},
+               .node_ids = {4}}}}},
+        {.name = "ExactInt32MaxTilesPerBlock",
+         .hlo = PeerHlo(kSingleExchangeBodyHlo, 1, "f32[1,2147483647]"),
+         .out_tiles = {{1, 1}},
+         .max_num_blocks = 1,
+         .expected_stages = {{{.schedule = {.num_blocks = 1,
+                                            .num_groups = 1,
+                                            .tiles_per_group = 2147483647},
+                               .node_ids = {0}}},
+                             {{.schedule = {.num_blocks = 1,
+                                            .num_groups = 1,
+                                            .tiles_per_group = 2147483647},
+                               .node_ids = {1}}}}},
+        {.name = "ExactInt32MaxTilesPerBlockAcrossMultipleBlocksAndGpus",
+         .hlo = PeerHlo(kSingleExchangeBodyHlo, 2, "f32[2,4294967294]"),
+         .out_tiles = {{1, 1}},
+         .max_num_blocks = 4,
+         .expected_stages = {
+             {{.schedule = {.num_blocks = 4,
+                            .num_groups = 2,
+                            .tiles_per_group = int64_t{4294967294}},
+               .node_ids = {0}}},
+             {{.schedule = {.num_blocks = 4,
+                            .num_groups = 2,
+                            .tiles_per_group = int64_t{4294967294}},
+               .node_ids = {1}}}}},
+    }),
+    [](const auto& info) { return info.param.name; });
+
+struct InvalidSchedulePhasesCase {
+  std::string name;
+  std::string hlo;
+  std::vector<std::vector<int64_t>> out_tiles;
+  int64_t max_num_blocks;
+  absl::StatusCode expected_status = absl::StatusCode::kInvalidArgument;
+  std::string expected_error;
+};
+class InvalidSchedulePhasesTest
+    : public PhasedKernelPlanTest,
+      public testing::WithParamInterface<InvalidSchedulePhasesCase> {};
+
+TEST_P(InvalidSchedulePhasesTest, RejectsInvalidSchedule) {
+  const InvalidSchedulePhasesCase& test_case = GetParam();
+  ASSERT_OK_AND_ASSIGN(const HloFusionInstruction* fusion,
+                       ParseFusionBody(test_case.hlo));
+  ASSERT_OK_AND_ASSIGN(PeerOpGraph graph, BuildPeerOpGraph(*fusion));
+  ASSERT_OK_AND_ASSIGN(PeerOpTiling tiling,
+                       TilePeerOpGraph(graph, test_case.out_tiles,
+                                       kTestMaxTileElements, &mlir_context_));
+  EXPECT_THAT(
+      SchedulePhases(graph, tiling, test_case.max_num_blocks),
+      StatusIs(test_case.expected_status, HasSubstr(test_case.expected_error)));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    InvalidSchedulePhasesTests, InvalidSchedulePhasesTest,
+    testing::ValuesIn<InvalidSchedulePhasesCase>({
+        {.name = "RejectsNonPositiveMaxBlocks",
+         .hlo = PeerHlo(kWorldSizeOneHlo, 1),
+         .out_tiles = {{16}},
+         .max_num_blocks = 0,
+         .expected_error = "max_num_blocks"},
+        {.name = "RejectsMaxBlocksOverInt32Max",
+         .hlo = PeerHlo(kWorldSizeOneHlo, 1),
+         .out_tiles = {{16}},
+         .max_num_blocks = int64_t{std::numeric_limits<int32_t>::max()} + 1,
+         .expected_error = "max_num_blocks"},
+        {.name = "RejectsWorldSizeExceedsMaxBlocks",
+         .hlo = PeerHlo(kSingleExchangeBodyHlo, 2, "f32[2,16]"),
+         .out_tiles = {{1, 16}},
+         .max_num_blocks = 1,
+         .expected_error = "Cannot fit plan"},
+        {.name = "RejectsMixedSplitAndUnsplitStage",
+         .hlo = PeerHlo(kExchange64Hlo, 2,
+                        "n = f32[64] negate(p0)\n"
+                        "ROOT t = (f32[2,64], f32[64]) tuple(ld, n)"),
+         .out_tiles = {{1, 64}, {64}},
+         .max_num_blocks = 128,
+         .expected_status = absl::StatusCode::kUnimplemented,
+         .expected_error = "Mixed GPU-split and unsplit"},
+        {.name = "RejectsMixedUnsplitAndSplitStage",
+         .hlo = PeerHlo(kExchange64Hlo, 2,
+                        "n = f32[64] negate(p0)\n"
+                        "ROOT t = (f32[64], f32[2,64]) tuple(n, ld)"),
+         .out_tiles = {{64}, {1, 64}},
+         .max_num_blocks = 128,
+         .expected_status = absl::StatusCode::kUnimplemented,
+         .expected_error = "Mixed GPU-split and unsplit"},
+        {.name = "RejectsMoreThanInt32MaxTilesPerBlock",
+         .hlo = PeerHlo(kSingleExchangeBodyHlo, 1, "f32[1,4294967295]"),
+         .out_tiles = {{1, 1}},
+         .max_num_blocks = 2,
+         .expected_error = "INT32_MAX tiles per block"},
+    }),
+    [](const auto& info) { return info.param.name; });
+
+// One BuildPhasedKernelPlan case.
+//  - Non-empty `expected_error` expects InvalidArgumentError containing it.
+//  - Otherwise expects `expected_steps` in plan order (node ids for a compute
+//    step, or a BarrierStep), and `grid_size == expected_grid_size`.
+struct BuildPlanCase {
+  std::string name;
+  std::string hlo;
+  std::vector<std::vector<int64_t>> out_tiles;
+  std::optional<int32_t> max_num_blocks;
+  int64_t expected_grid_size = 0;
+  std::vector<std::variant<std::vector<int32_t>, BarrierStep>> expected_steps;
+  std::string expected_error;
+};
+
+class BuildPhasedKernelPlanTest
+    : public PhasedKernelPlanTest,
+      public testing::WithParamInterface<BuildPlanCase> {};
+
+TEST_P(BuildPhasedKernelPlanTest, BuildsStagesAndBarriers) {
+  const BuildPlanCase& tc = GetParam();
+  PhasedKernelPlanOptions options;
+  if (tc.max_num_blocks.has_value()) {
+    options.max_num_blocks = *tc.max_num_blocks;
+  }
+  absl::StatusOr<PhasedKernelPlan> plan =
+      PlanHlo(tc.hlo, tc.out_tiles, options);
+  if (!tc.expected_error.empty()) {
+    EXPECT_THAT(plan, StatusIs(absl::StatusCode::kInvalidArgument,
+                               HasSubstr(tc.expected_error)));
+    return;
+  }
+  ASSERT_OK(plan);
+  EXPECT_EQ(plan->grid_size, tc.expected_grid_size);
+  auto match_stage = [](const std::vector<int32_t>& ids) {
+    std::vector<testing::Matcher<const ComputePhase&>> phases;
+    phases.reserve(ids.size());
+    for (int32_t id : ids) {
+      phases.push_back(Field(&ComputePhase::node_ids, ElementsAre(id)));
+    }
+    return VariantWith<ComputeStep>(
+        Field(&ComputeStep::phases, ElementsAreArray(phases)));
+  };
+  std::vector<testing::Matcher<const PhasedKernelStep&>> want;
+  want.reserve(tc.expected_steps.size());
+  for (const auto& step : tc.expected_steps) {
+    if (const auto* b = std::get_if<BarrierStep>(&step)) {
+      want.push_back(
+          VariantWith<BarrierStep>(FieldsAre(b->mode, b->signal_stride)));
+    } else {
+      want.push_back(match_stage(std::get<std::vector<int32_t>>(step)));
+    }
+  }
+  EXPECT_THAT(plan->steps, ElementsAreArray(want));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    BuildPhasedKernelPlanTests, BuildPhasedKernelPlanTest,
+    testing::ValuesIn<BuildPlanCase>({
+        {.name = "AllToAllRootIsSplitIntoSendAndOutput",
+         .hlo = PeerHlo(kSingleExchangeBodyHlo, 2, "f32[2,8]"),
+         .out_tiles = {{1, 8}},
+         .expected_grid_size = 2,
+         .expected_steps = {std::vector<int32_t>{0},
+                            BarrierStep{BarrierMode::kPairwiseSymmetric, 1},
+                            std::vector<int32_t>{1}}},
+        {.name = "ReduceScatterProducerSymmetric",
+         .hlo = PeerHlo(kReduceScatterHlo, 4),
+         .out_tiles = {{16}},
+         .expected_grid_size = 16,
+         .expected_steps = {std::vector<int32_t>{0},
+                            BarrierStep{BarrierMode::kProducerSymmetric, 4},
+                            std::vector<int32_t>{1}}},
+        {.name = "WorldSizeOneSymmetric",
+         .hlo = PeerHlo(kWorldSizeOneHlo, 1),
+         .out_tiles = {{16}},
+         .expected_grid_size = 4,
+         .expected_steps = {std::vector<int32_t>{0},
+                            BarrierStep{BarrierMode::kSymmetric, 0},
+                            std::vector<int32_t>{1}}},
+        {.name = "MergesPairwiseAndProducerSymmetric",
+         .hlo = PeerHlo(R"(
+           add {
+             a = f32[] parameter(0)
+             b = f32[] parameter(1)
+             ROOT s = f32[] add(a, b)
+           }
+           ENTRY f {
+             p0 = f32[64] parameter(0)
+             b = f32[2,64] broadcast(p0), dimensions={1}
+             x0 = f32[2,64] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+             x1 = f32[2,64] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+             z = f32[] constant(0)
+             red = f32[64] reduce(x1, z), dimensions={0}, to_apply=add
+             rb = f32[2,64] broadcast(red), dimensions={1}
+             sum = f32[2,64] add(x0, rb)
+             x2 = f32[2,64] custom-call(sum), custom_call_target="%1$s", backend_config=%2$s
+             ROOT out = f32[64] reduce(x2, z), dimensions={0}, to_apply=add
+           })",
+                        2),
+         .out_tiles = {{16}},
+         .max_num_blocks = 8,
+         .expected_grid_size = 8,
+         .expected_steps = {std::vector<int32_t>{0, 1},
+                            BarrierStep{BarrierMode::kProducerSymmetric, 4},
+                            std::vector<int32_t>{2},
+                            BarrierStep{BarrierMode::kProducerSymmetric, 4},
+                            std::vector<int32_t>{3}}},
+        {.name = "MultiStageCompatiblePairwiseBarriers",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[64] parameter(0)
+             b = f32[2,64] broadcast(p0), dimensions={1}
+             ld0 = f32[2,64] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+             neg = f32[2,64] negate(ld0)
+             ld1 = f32[2,64] custom-call(neg), custom_call_target="%1$s", backend_config=%2$s
+             ROOT out = f32[128] bitcast(ld1)
+           })",
+                        2),
+         .out_tiles = {{16}},
+         .expected_grid_size = 8,
+         .expected_steps = {std::vector<int32_t>{0},
+                            BarrierStep{BarrierMode::kPairwiseSymmetric, 4},
+                            std::vector<int32_t>{1},
+                            BarrierStep{BarrierMode::kPairwiseSymmetric, 4},
+                            std::vector<int32_t>{2}}},
+        {.name = "PromotesPairwiseToProducerSymmetricAcrossBoundaries",
+         .hlo = PeerHlo(R"(
+           add {
+             a = f32[] parameter(0)
+             b = f32[] parameter(1)
+             ROOT s = f32[] add(a, b)
+           }
+           ENTRY f {
+             p0 = f32[64] parameter(0)
+             b = f32[2,64] broadcast(p0), dimensions={1}
+             x0 = f32[2,64] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+             neg = f32[2,64] negate(x0)
+             x1 = f32[2,64] custom-call(neg), custom_call_target="%1$s", backend_config=%2$s
+             z = f32[] constant(0)
+             ROOT out = f32[64] reduce(x1, z), dimensions={0}, to_apply=add
+           })",
+                        2),
+         .out_tiles = {{16}},
+         .expected_grid_size = 8,
+         .expected_steps = {std::vector<int32_t>{0},
+                            BarrierStep{BarrierMode::kProducerSymmetric, 4},
+                            std::vector<int32_t>{1},
+                            BarrierStep{BarrierMode::kProducerSymmetric, 4},
+                            std::vector<int32_t>{2}}},
+        {.name = "MultiPhaseStagesWithMatchingRotatedStarts",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[2,32] parameter(0)
+             x0 = f32[2,32] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             x1 = f32[2,32] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             ROOT t = (f32[2,32], f32[2,32]) tuple(x0, x1)
+           })",
+                        2),
+         .out_tiles = {{1, 32}, {1, 32}},
+         .expected_grid_size = 4,
+         .expected_steps = {std::vector<int32_t>{0, 2},
+                            BarrierStep{BarrierMode::kPairwiseSymmetric, 2},
+                            std::vector<int32_t>{1, 3}}},
+        {.name = "RejectsReverseDataDim",
+         .hlo = PeerHlo(kExchange64Hlo, 2,
+                        "rev = f32[2,64] reverse(ld), dimensions={1}\n"
+                        "ROOT out = f32[128] reshape(rev)"),
+         .out_tiles = {{16}},
+         .expected_error = "No valid barrier mode"},
+    }),
+    [](const auto& info) { return info.param.name; });
+
+struct ExpectedPhase {
+  std::optional<PeerSchedule> schedule;
+  int32_t unroll_factor = 1;
+  std::vector<int32_t> node_ids;
+};
+
+struct OutputPhasePlanCase {
+  std::string name;
+  std::string hlo;
+  std::vector<std::vector<int64_t>> out_tiles;
+  int32_t max_num_blocks = 2;
+  bool batch_output_phases = true;
+  // Default budget below any tile size keeps batching rows at unroll_factor = 1
+  // so only the dedicated unroll-factor rows exercise the unroll-factor logic.
+  int64_t max_bytes_in_flight = 1;
+  std::vector<ExpectedPhase> expected_phases;
+};
+
+class OutputPhaseBatchAndUnrollTest
+    : public PhasedKernelPlanTest,
+      public testing::WithParamInterface<OutputPhasePlanCase> {};
+
+TEST_P(OutputPhaseBatchAndUnrollTest, PlansOutputPhases) {
+  const OutputPhasePlanCase& tc = GetParam();
+  ASSERT_OK_AND_ASSIGN(
+      PhasedKernelPlan plan,
+      PlanHlo(tc.hlo, tc.out_tiles,
+              {.max_num_blocks = tc.max_num_blocks,
+               .batch_output_phases = tc.batch_output_phases,
+               .max_bytes_in_flight = tc.max_bytes_in_flight}));
+  // Stage 1 is at index 2 (stage 0, barrier, stage 1, ...).
+  constexpr size_t kStage1StepIndex = 2;
+  ASSERT_GT(plan.steps.size(), kStage1StepIndex);
+  ASSERT_TRUE(
+      std::holds_alternative<ComputeStep>(plan.steps[kStage1StepIndex]));
+  const auto& step = std::get<ComputeStep>(plan.steps[kStage1StepIndex]);
+  ASSERT_EQ(step.phases.size(), tc.expected_phases.size());
+  for (size_t i = 0; i < tc.expected_phases.size(); ++i) {
+    SCOPED_TRACE(absl::StrCat("phase ", i));
+    if (tc.expected_phases[i].schedule.has_value()) {
+      const PeerSchedule& sched = *tc.expected_phases[i].schedule;
+      EXPECT_THAT(
+          step.phases[i].schedule,
+          FieldsAre(sched.num_blocks, sched.num_groups, sched.start_block,
+                    sched.group_dim, sched.tiles_per_group));
+    }
+    EXPECT_EQ(step.phases[i].unroll_factor,
+              tc.expected_phases[i].unroll_factor);
+    EXPECT_EQ(step.phases[i].node_ids, tc.expected_phases[i].node_ids);
+  }
+}
+
+// 3 outputs on 2 GPUs, each reading its own exchange: r2 (s32[64]),
+// r0 (s32[16]), r1 (f32[16,8]).
+constexpr absl::string_view kThreeExchangeOutputsHlo = R"(
+  ENTRY f {
+    p0 = s32[8] parameter(0)
+    p1 = f32[8,8] parameter(1)
+    p2 = s32[32] parameter(2)
+    b0 = s32[2,8] broadcast(p0), dimensions={1}
+    b1 = f32[2,8,8] broadcast(p1), dimensions={1,2}
+    b2 = s32[2,32] broadcast(p2), dimensions={1}
+    ld0 = s32[2,8] custom-call(b0), custom_call_target="%1$s", backend_config=%2$s
+    ld1 = f32[2,8,8] custom-call(b1), custom_call_target="%1$s", backend_config=%2$s
+    ld2 = s32[2,32] custom-call(b2), custom_call_target="%1$s", backend_config=%2$s
+    r0 = s32[16] bitcast(ld0)
+    r1 = f32[16,8] bitcast(ld1)
+    r2 = s32[64] bitcast(ld2)
+    ROOT t = (s32[64], s32[16], f32[16,8]) tuple(r2, r0, r1)
+  })";
+
+// Two chained exchanges on 2 GPUs so stage 1 holds two send nodes (nodes 1, 4).
+constexpr absl::string_view kTwoStageSendsHlo = R"(
+  ENTRY f {
+    p0 = f32[8] parameter(0)
+    b = f32[2,8] broadcast(p0), dimensions={1}
+    ld0 = f32[2,8] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+    ld1 = f32[2,8] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+    n0 = f32[2,8] negate(ld0)
+    n1 = f32[2,8] negate(ld1)
+    x0 = f32[2,8] custom-call(n0), custom_call_target="%1$s", backend_config=%2$s
+    x1 = f32[2,8] custom-call(n1), custom_call_target="%1$s", backend_config=%2$s
+    r0 = f32[16] bitcast(x0)
+    r1 = f32[16] bitcast(x1)
+    ROOT t = (f32[16], f32[16]) tuple(r0, r1)
+  })";
+
+INSTANTIATE_TEST_SUITE_P(
+    OutputPhaseBatchAndUnrollTests, OutputPhaseBatchAndUnrollTest,
+    testing::ValuesIn<OutputPhasePlanCase>({
+        {.name = "DisabledLeavesPhasesUnbatched",
+         .hlo = PeerHlo(kThreeExchangeOutputsHlo, 2),
+         .out_tiles = {{16}, {8}, {8, 8}},
+         .batch_output_phases = false,
+         .expected_phases = {
+             {.node_ids = {1}}, {.node_ids = {3}}, {.node_ids = {5}}}},
+        {.name = "SkipsDifferentTileCounts",
+         .hlo = PeerHlo(kThreeExchangeOutputsHlo, 2),
+         .out_tiles = {{16}, {8}, {8, 8}},
+         .expected_phases = {{.node_ids = {3, 5}}, {.node_ids = {1}}}},
+        {.name = "BatchesSameNonZeroStartBlock",
+         .hlo = PeerHlo(kThreeExchangeOutputsHlo, 2),
+         .out_tiles = {{32}, {4}, {4, 8}},
+         .max_num_blocks = 4,
+         .expected_phases = {
+             {.schedule = Schedule(4, 2, 1, 2), .node_ids = {3, 5}},
+             {.schedule = Schedule(4, 2, 0, 1), .node_ids = {1}}}},
+        {.name = "SkipsDifferentStartBlock",
+         .hlo = PeerHlo(kThreeExchangeOutputsHlo, 2),
+         .out_tiles = {{32}, {8}, {8, 8}},
+         .max_num_blocks = 6,
+         .expected_phases = {
+             {.node_ids = {1}}, {.node_ids = {3}}, {.node_ids = {5}}}},
+        {.name = "SkipsMismatchedGroupDim",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[8,8] parameter(0)
+             b = f32[2,8,8] broadcast(p0), dimensions={1,2}
+             ld0 = f32[2,8,8] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+             ld1 = f32[2,8,8] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+             ld2 = f32[2,8,8] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+             r0 = f32[16,8] bitcast(ld0)
+             tr1 = f32[8,2,8] transpose(ld1), dimensions={1,0,2}
+             r1 = f32[8,16] reshape(tr1)
+             r2 = f32[16,8] bitcast(ld2)
+             ROOT t = (f32[16,8], f32[8,16], f32[16,8]) tuple(r0, r1, r2)
+           })",
+                        2),
+         .out_tiles = {{8, 8}, {8, 8}, {8, 8}},
+         .expected_phases = {{.node_ids = {1, 5}}, {.node_ids = {3}}}},
+        {.name = "SkipsSendNodes",
+         .hlo = PeerHlo(kTwoStageSendsHlo, 2),
+         .out_tiles = {{8}, {8}},
+         .expected_phases = {{.node_ids = {1}}, {.node_ids = {4}}}},
+        {.name = "SkipsSendNodeBetweenMatchingOutputs",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[8] parameter(0)
+             b = f32[2,8] broadcast(p0), dimensions={1}
+             ld0 = f32[2,8] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+             out0 = f32[16] bitcast(ld0)
+             n0 = f32[2,8] negate(ld0)
+             x0 = f32[2,8] custom-call(n0), custom_call_target="%1$s", backend_config=%2$s
+             out1 = f32[16] bitcast(x0)
+             a0 = f32[2,8] abs(ld0)
+             out2 = f32[16] bitcast(a0)
+             ROOT t = (f32[16], f32[16], f32[16]) tuple(out0, out1, out2)
+           })",
+                        2),
+         .out_tiles = {{8}, {8}, {8}},
+         .expected_phases = {{.node_ids = {1, 4}}, {.node_ids = {2}}}},
+        {.name = "UnrollFactorAppliesToSendPhases",
+         .hlo = PeerHlo(kTwoStageSendsHlo, 2),
+         .out_tiles = {{4}, {4}},
+         .max_bytes_in_flight = 64,
+         .expected_phases = {{.unroll_factor = 2, .node_ids = {1}},
+                             {.unroll_factor = 2, .node_ids = {4}}}},
+        {.name = "UnrollFactorRoundsBudgetDownToPowerOfTwo",
+         .hlo = PeerHlo(kExchange64Hlo, 2, "ROOT r0 = f32[128] bitcast(ld)"),
+         .out_tiles = {{4}},
+         .batch_output_phases = false,
+         .max_bytes_in_flight = 112,
+         .expected_phases = {{.unroll_factor = 4, .node_ids = {1}}}},
+        {.name = "UnrollFactorCappedByTilesPerBlockWithoutRounding",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[20] parameter(0)
+             b0 = f32[2,20] broadcast(p0), dimensions={1}
+             ld0 = f32[2,20] custom-call(b0), custom_call_target="%1$s", backend_config=%2$s
+             ROOT r0 = f32[40] bitcast(ld0)
+           })",
+                        2),
+         .out_tiles = {{4}},
+         .max_num_blocks = 4,
+         .max_bytes_in_flight = 64,
+         .expected_phases = {{.unroll_factor = 3, .node_ids = {1}}}},
+        {.name = "UnrollFactorUsesLargestTileInBatch",
+         .hlo = PeerHlo(kThreeExchangeOutputsHlo, 2),
+         .out_tiles = {{16}, {4}, {4, 8}},
+         .max_bytes_in_flight = 256,
+         .expected_phases = {{.unroll_factor = 2, .node_ids = {1, 3, 5}}}},
+        {.name = "UnrollFactorCapCountsEveryNodeInBatch",
+         .hlo = PeerHlo(kThreeExchangeOutputsHlo, 2),
+         .out_tiles = {{16}, {4}, {4, 8}},
+         .max_bytes_in_flight = 1024,
+         .expected_phases = {{.unroll_factor = 6, .node_ids = {1, 3, 5}}}},
+        {.name = "UnrollFactorClampsToOneWhenTileExceedsBudget",
+         .hlo = PeerHlo(kExchange64Hlo, 2, "ROOT r0 = f32[128] bitcast(ld)"),
+         .out_tiles = {{4}},
+         .max_bytes_in_flight = 8,
+         .expected_phases = {{.unroll_factor = 1, .node_ids = {1}}}},
+        {.name = "UnrollFactorClampsToInt32Max",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[1,1073741824] parameter(0)
+             x0 = f32[1,1073741824] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             n0 = f32[1,1073741824] negate(x0)
+             a0 = f32[1,1073741824] abs(x0)
+             ROOT t = (f32[1,1073741824], f32[1,1073741824]) tuple(n0, a0)
+           })",
+                        1),
+         .out_tiles = {{1, 1}, {1, 1}},
+         .max_num_blocks = 1,
+         .max_bytes_in_flight = std::numeric_limits<int64_t>::max(),
+         .expected_phases = {
+             {.unroll_factor = std::numeric_limits<int32_t>::max(),
+              .node_ids = {1, 2}}}},
+    }),
+    [](const auto& info) { return info.param.name; });
+
+TEST_F(PhasedKernelPlanTest, RejectsNonPositiveMaxBytesInFlight) {
+  const std::string hlo =
+      PeerHlo(kExchange64Hlo, 2, "ROOT r0 = f32[128] bitcast(ld)");
+  EXPECT_THAT(PlanHlo(hlo, {{4}}, {.max_bytes_in_flight = 0}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(PlanHlo(hlo, {{4}}, {.max_bytes_in_flight = -1}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
 
 }  // namespace
 }  // namespace xla::xtile

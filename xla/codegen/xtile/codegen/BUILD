@@ -101,6 +101,7 @@ cc_library(
         "//xla:status_macros",
         "//xla:util",
         "//xla:xla_data_proto_cc",
+        "//xla/backends/gpu/core:backend_configs_proto_cc",
         "//xla/codegen/emitters/ir:xla",
         "//xla/codegen/xtile:xtile_config_proto_cc",
         "//xla/codegen/xtile/ir:xtile",
@@ -114,7 +115,6 @@ cc_library(
         "//xla/hlo/analysis/tiling:tiling_util",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/translate/hlo_to_mhlo:attribute_importer",
-        "//xla/service/gpu:backend_configs_cc",
         "//xla/service/llvm_ir:llvm_util",
         "//xla/stream_executor:device_description",
         "//xla/tools:hlo_decomposer_lib",
@@ -224,6 +224,27 @@ xla_cc_test(
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Support",
         "@stablehlo//:stablehlo_ops",
+    ],
+)
+
+xla_cc_test(
+    name = "fusion_emitter_test",
+    srcs = ["fusion_emitter_test.cc"],
+    deps = [
+        ":fusion_emitter",
+        "//xla/codegen/emitters/ir:xla",
+        "//xla/codegen/xtile/ir:xtile",
+        "//xla/hlo/analysis:indexing_analysis",
+        "//xla/hlo/analysis:interval",
+        "//xla/hlo/analysis:symbolic_map",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//mlir:ArithDialect",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Parser",
+        "@llvm-project//mlir:SCFDialect",
+        "@llvm-project//mlir:Support",
     ],
 )
 

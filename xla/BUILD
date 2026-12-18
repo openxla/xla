@@ -79,7 +79,7 @@ tf_proto_library(
     visibility = ["//visibility:public"],
     deps = [
         ":xla_data_proto",
-        "//xla/backends/core/autotuner:backends_proto",
+        "//xla/core/autotuner:backends_proto",
         "//xla/service:hlo_proto",
         "@com_google_protobuf//:any_proto",
     ],
@@ -219,6 +219,7 @@ cc_library(
         "@com_google_absl//absl/numeric:int128",
         "@com_google_absl//absl/strings",
         "@eigen_archive//:eigen3",
+        "@ml_dtypes_py//ml_dtypes:complex_types",
         "@ml_dtypes_py//ml_dtypes:intn",
         "@tsl//tsl/platform:ml_dtypes",
     ],
@@ -621,7 +622,6 @@ xla_cc_test(
         "//xla/tsl/platform:test_benchmark",
         "//xla/tsl/platform:test_main",
         "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
@@ -1366,7 +1366,7 @@ cc_library(
             ":parse_flags_from_env",
             ":xla_data_proto_cc",
             ":xla_proto_cc",
-            "//xla/backends/core/autotuner:backends_proto_cc",
+            "//xla/core/autotuner:backends_proto_cc",
             "//xla/hlo/pass:hlo_pass_filter",
             "//xla/service:collective_utils",
             "//xla/stream_executor/cuda:ptx_compiler_support",
@@ -1444,7 +1444,7 @@ xla_cc_test(
             ":debug_options_flags",
             ":parse_flags_from_env",
             ":xla_proto_cc",
-            "//xla/backends/core/autotuner:backends_proto_cc",
+            "//xla/core/autotuner:backends_proto_cc",
             "//xla/service:dump",
             "//xla/tsl/platform:env",
             "//xla/tsl/platform:test",
@@ -1558,8 +1558,8 @@ tf_proto_library(
     srcs = ["autotune_cache.proto"],
     visibility = ["//visibility:public"],
     deps = [
-        "//xla/backends/core/autotuner:backend_config_proto",
-        "//xla/backends/core/autotuner:backends_proto",
+        "//xla/core/autotuner:backend_config_proto",
+        "//xla/core/autotuner:backends_proto",
     ],
 )
 

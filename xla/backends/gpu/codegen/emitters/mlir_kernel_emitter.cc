@@ -96,6 +96,7 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/kernel_compiler.h"
 #include "xla/backends/gpu/codegen/kernels/custom_kernel.h"
 #include "xla/backends/gpu/codegen/kernels/ptx_custom_kernel.h"
+#include "xla/backends/gpu/codegen/pdl_utils.h"
 #include "xla/backends/gpu/codegen/target_util.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
@@ -132,13 +133,13 @@ limitations under the License.
 #include "xla/runtime/work_dimensions.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/dump.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/llvm_ir/llvm_util.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/launch_dim.h"
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/stream_executor/semantic_version.h"
 #include "xla/tsl/framework/mlir/status_scoped_diagnostic_handler.h"
@@ -302,6 +303,19 @@ MlirKernelEmitter::MaybeSplitGridDimensionX(uint64_t num_threads_x,
   return {dimx, dimy};
 }
 
+/* static */ LaunchDimensions MlirKernelEmitter::MaybeSplitLaunchDimensionsX(
+    const LaunchDimensions& dims, const se::DeviceDescription& info) {
+  const se::BlockDim& blocks = dims.block_counts();
+  std::array<uint64_t, 2> split_x = MaybeSplitGridDimensionX(
+      dims.thread_counts_per_block().x, blocks.x, info);
+  if (split_x[0] == blocks.x) {
+    return dims;
+  }
+  CHECK_EQ(blocks.z, 1) << "Unable to split launch dimensions";
+  return LaunchDimensions(se::BlockDim(split_x[0], split_x[1], blocks.y),
+                          dims.thread_counts_per_block());
+}
+
 Value MlirKernelEmitter::EmitWorkGroupId(mlir::ImplicitLocOpBuilder& builder,
                                          WorkGroupDimension dim) const {
   const auto counts = launch_dimensions().block_counts();
@@ -410,9 +424,12 @@ AsyncThunkSequence MlirKernelFusion::Emit(
                         emitters::KernelArguments::Create(
                             thunk_emitter_context.buffer_assignment(),
                             GetDefaultBufferAlignment(), &fusion));
+  std::string discriminator = "MlirKernelFusion";
+  if (frontend::DoesPdlLaunch(fusion)) {
+    absl::StrAppend(&discriminator, ",pdl_launch");
+  }
   // The hints depend on which operands other instructions read, which the
   // fused computation and the arguments do not capture.
-  std::string discriminator = "MlirKernelFusion";
   if (NontemporalHintsEnabled(fusion,
                               thunk_emitter_context.gpu_device_info())) {
     absl::StrAppend(&discriminator, ",nontemporal_hints,read_elsewhere=");
@@ -749,10 +766,11 @@ void AddLoopTransformationPasses(mlir::OpPassManager& pm,
                                  const se::DeviceDescription& device,
                                  int max_unroll_factor) {
   pm.addNestedPass<FuncOp>(createLowerXlaSharedPass());
-  emitters::LowerXlaToScfPassOptions lower_xla_to_scf_options;
-  lower_xla_to_scf_options.warp_size = device.threads_per_warp();
+  pm.addNestedPass<FuncOp>(emitters::createLowerXlaToScfPass());
+  LowerShuffleReducePassOptions lower_shuffle_reduce_options;
+  lower_shuffle_reduce_options.warp_size_ = device.threads_per_warp();
   pm.addNestedPass<FuncOp>(
-      emitters::createLowerXlaToScfPass(lower_xla_to_scf_options));
+      createLowerShuffleReducePass(lower_shuffle_reduce_options));
   pm.addPass(mlir::createInlinerPass({}, [&](mlir::OpPassManager& pm) {
     // CSE after inlining because inlining can introduce duplicates.
     pm.addPass(mlir::createCSEPass());

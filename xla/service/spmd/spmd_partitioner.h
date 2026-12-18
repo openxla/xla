@@ -835,6 +835,15 @@ class SpmdPartitioningVisitor : public DfsHloVisitorWithDefault {
 
   SpmdBuilder* builder() { return &b_; }
 
+  // Partitions a wrap of `left_amount` + `right_amount` elements along `dim`
+  // (see HandleCustomCallSPMDInternal_Wrap) of an array of `pre_wrap_shape`
+  // laid out by `element_sharding`. `local_input` is the shard of that array
+  // and the shard of the wrapped array is returned.
+  absl::StatusOr<HloInstruction*> EmitWrapOnLocalShard(
+      HloInstruction* local_input, const Shape& pre_wrap_shape,
+      const HloSharding& element_sharding, int64_t dim, int64_t left_amount,
+      int64_t right_amount);
+
   virtual absl::StatusOr<bool> DoPartition(HloComputation* computation,
                                            const HloSharding& root_sharding);
 
@@ -1007,6 +1016,18 @@ class SpmdPartitioningVisitor : public DfsHloVisitorWithDefault {
       std::vector<int64_t> piece_dus_starts, HloInstruction* current_input,
       const Shape* region_shape = nullptr);
 
+  // Builds `piece_update_tensor`, written at `piece_dus_starts` into a target
+  // of `target_shape` partitioned like `hlo`, on the shards that it is written
+  // to. This applies to an update that is narrow: along at least one
+  // partitioned dimension it lies within one shard of the target. Only what
+  // the update reads from other shards is then moved, with collective-permutes.
+  // Returns the update padded to the shard shape of the target, or nullptr if
+  // the update is not narrow or is not computed from ops that this handles.
+  absl::StatusOr<HloInstruction*> TryLocalizeNarrowBoundaryUpdate(
+      const HloInstruction* hlo, const HloInstruction* piece_update_tensor,
+      const std::vector<int64_t>& piece_dus_starts, const Shape& target_shape,
+      HloInstruction* zero_elem_op);
+
   absl::StatusOr<HloInstruction*> ProcessUpdatePieceExtractOperand(
       HloInstruction* hlo, const HloInstruction* input_tensor,
       const HloInstruction* piece_update_tensor,
@@ -1067,6 +1088,16 @@ class SpmdPartitioningVisitor : public DfsHloVisitorWithDefault {
                                   int64_t post_halo_shard_size,
                                   HloInstruction* pad_value = nullptr,
                                   bool first_shard_uses_pad_value = false);
+
+  // Overload for `local_input`, the shard of an array of `pre_wrap_shape` laid
+  // out by `element_sharding`, which need not be a partitioned instruction.
+  absl::StatusOr<std::pair<HloInstruction*, HloInstruction*>>
+  ConstructHaloExchangeSuperShard(
+      HloInstruction* local_input, const Shape& pre_wrap_shape,
+      HloSharding element_sharding, int64_t dim, int64_t left_amount,
+      int64_t right_amount, bool handle_last_shard, int64_t max_start_index,
+      int64_t post_halo_shard_size, HloInstruction* pad_value = nullptr,
+      bool first_shard_uses_pad_value = false);
 };
 
 }  // namespace spmd

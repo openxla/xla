@@ -1044,6 +1044,7 @@ CudaExecutor::VmmMemoryHandle& CudaExecutor::VmmMemoryHandle::operator=(
 
 absl::StatusOr<CudaExecutor::VmmMemoryHandle>
 CudaExecutor::RetainVmmMemoryHandle(void* ptr) const {
+  ScopedActivateContext activation(cuda_context_);
   CUmemGenericAllocationHandle handle;
   ABSL_RETURN_IF_ERROR(
       cuda::ToStatus(cuMemRetainAllocationHandle(&handle, ptr)));
@@ -1091,6 +1092,7 @@ absl::StatusOr<std::string> CudaExecutor::ExportFabricHandle(void* ptr) const {
         "ExportFabricHandle requires CUDA driver 12.3 or newer");
   }
 
+  ScopedActivateContext activation(cuda_context_);
   ABSL_ASSIGN_OR_RETURN(VmmMemoryHandle handle, RetainVmmMemoryHandle(ptr));
 
   FabricHandle fabric_handle;
@@ -1126,6 +1128,7 @@ absl::StatusOr<DeviceAddressBase> CudaExecutor::ImportFabricHandle(
   FabricHandle fabric_handle;
   memcpy(&fabric_handle, serialized.data(), sizeof(FabricHandle));
 
+  std::unique_ptr<ActivateContext> activation = Activate();
   CUmemGenericAllocationHandle handle;
   ABSL_RETURN_IF_ERROR(cuda::ToStatus(cuMemImportFromShareableHandle(
       &handle, &fabric_handle.handle, CU_MEM_HANDLE_TYPE_FABRIC)));
@@ -2082,6 +2085,11 @@ CudaExecutor::CreateDeviceDescription(int device_ordinal) {
       GetDeviceAttribute(CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE, device_ordinal);
   absl::StatusOr<int> mem_bus_width_bits = GetDeviceAttribute(
       CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH, device_ordinal);
+  // Keep the reported width, including zero, independently of clock discovery
+  // and the bandwidth workaround below.
+  if (mem_bus_width_bits.ok()) {
+    desc.set_memory_bus_width(*mem_bus_width_bits);
+  }
   if (mem_clock_khz.ok() && mem_bus_width_bits.ok()) {
     // Temporary fix when driver reports 0.
     // Affected CUDA 13.1, driver r590, should be fixed in later releases.
@@ -2445,6 +2453,30 @@ absl::StatusOr<const CudaKernel*> CudaExecutor::GetCudaKernel(
   return static_cast<const CudaKernel*>(*it);
 }
 
+absl::StatusOr<size_t> CudaExecutor::GetKernelParamOffset(
+    CUfunction func, uint32_t param_index) {
+  const SemanticVersion driver_version =
+      GetDeviceDescription().driver_version();
+  if (driver_version < SemanticVersion{12, 4, 0}) {
+    return absl::UnimplementedError(absl::StrFormat(
+        "cuFuncGetParamInfo requires CUDA driver >= 12.4 (found %v).",
+        driver_version));
+  }
+  std::unique_ptr<ActivateContext> activation = Activate();
+  size_t param_offset = 0;
+  size_t param_size = 0;
+  const CUresult result =
+      cuFuncGetParamInfo(func, param_index, &param_offset, &param_size);
+  if (result == CUDA_ERROR_INVALID_VALUE) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Invalid kernel parameter index %u for cuFuncGetParamInfo.",
+        param_index));
+  }
+  ABSL_RETURN_IF_ERROR(
+      cuda::ToStatus(result, "Failed to query kernel param info"));
+  return param_offset;
+}
+
 absl::StatusOr<TensorMap> CudaExecutor::CreateTensorMap(
     const TmaDescriptor& tma_desc, void* global_address) {
   ABSL_ASSIGN_OR_RETURN(CUtensorMapDataType data_type,
@@ -2493,6 +2525,7 @@ CudaExecutor::CreateMulticastMemory(uint64_t size, int num_devices) const {
 
 CudaExecutor::CudaMulticastMemory::~CudaMulticastMemory() {
   if (handle_ != 0) {
+    ScopedActivateContext activation(context_);
     for (auto const& [device_ordinal, mapped_memory_ptr] : mapped_devices_) {
       XLA_VLOG_DEVICE(3, device_ordinal) << "Unbind multicast: " << handle_;
       CHECK_OK(cuda::ToStatus(cuMulticastUnbind(handle_, device_ordinal,
@@ -2529,6 +2562,8 @@ absl::Status CudaExecutor::CudaMulticastMemory::Initialize(
                      num_devices, "."));
   }
 
+  context_ = cuda_executor->cuda_context_;
+  ScopedActivateContext activation(context_);
   CUmemAllocationProp properties = BuildVmmAllocationProp(
       cuda_executor->device_, cuda_executor->device_allocator_options_);
   ABSL_RETURN_IF_ERROR(cuda::ToStatus(cuMemGetAllocationGranularity(
@@ -2560,6 +2595,7 @@ absl::Status CudaExecutor::CudaMulticastMemory::SubscribeDevice(
   }
 
   XLA_VLOG_DEVICE(3, device_number) << "Subscribe to multicast: " << handle_;
+  ScopedActivateContext activation(context_);
   ABSL_RETURN_IF_ERROR(
       cuda::ToStatus(cuMulticastAddDevice(handle_, device_number)));
   subscribed_devices_++;
@@ -2587,6 +2623,7 @@ absl::StatusOr<void*> CudaExecutor::CudaMulticastMemory::MapMemory(
     return absl::FailedPreconditionError("All devices should be subscribed.");
   }
 
+  ScopedActivateContext activation(cuda_executor->cuda_context_);
   ABSL_ASSIGN_OR_RETURN(
       CudaExecutor::VmmMemoryHandle memory_handle,
       cuda_executor->RetainVmmMemoryHandle(location.opaque()));

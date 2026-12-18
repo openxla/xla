@@ -276,13 +276,6 @@ cc_library(
 )
 
 cc_library(
-    name = "pjrt_c_api_multi_slice_internal_types",
-    hdrs = ["pjrt_c_api_multi_slice_internal_types.h"],
-    visibility = ["//visibility:public"],
-    deps = ["//xla/pjrt:pjrt_executable"],
-)
-
-cc_library(
     name = "pjrt_c_api_multi_slice_internal",
     srcs = ["pjrt_c_api_multi_slice_internal.cc"],
     hdrs = ["pjrt_c_api_multi_slice_internal.h"],
@@ -291,8 +284,8 @@ cc_library(
         ":pjrt_c_api_hdrs",
         ":pjrt_c_api_helpers",
         ":pjrt_c_api_multi_slice_extension_hdrs",
-        ":pjrt_c_api_multi_slice_internal_types",
         ":pjrt_c_api_wrapper_impl",
+        "//xla/pjrt:pjrt_executable",
         "@com_google_absl//absl/container:flat_hash_map",
     ],
 )
@@ -479,7 +472,6 @@ cc_library(
         ":pjrt_c_api_helpers",
         ":pjrt_c_api_layouts_extension_hdrs",
         ":pjrt_c_api_memory_descriptions_extension_hdrs",
-        ":pjrt_c_api_multi_slice_internal_types",
         ":pjrt_c_api_shardings_extension_hdrs",
         ":pjrt_c_api_status_utils",
         "//xla:custom_options",
@@ -509,6 +501,7 @@ cc_library(
         "//xla/runtime:device_id",
         "//xla/service:device_assignment",
         "//xla/service:hlo_proto_cc",
+        "//xla/tsl/concurrency:ref_count",
         "//xla/tsl/distributed_runtime:call_options",
         "//xla/tsl/distributed_runtime/coordination:coordination_service_agent",
         "//xla/tsl/framework:allocator",
@@ -859,6 +852,7 @@ xla_test(
         "//xla/ffi/api:ffi",
         "//xla/pjrt:pjrt_common",
         "//xla/pjrt:pjrt_compiler",
+        "//xla/pjrt:pjrt_executable",
         "//xla/pjrt/distributed:in_memory_key_value_store",
         "//xla/pjrt/gpu:se_gpu_pjrt_client",
         "//xla/pjrt/se:pjrt_stream_executor_client",

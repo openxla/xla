@@ -30,6 +30,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/conv_kind_assignment.h"
 #include "xla/backends/gpu/tests/hlo_pjrt_gpu_test_base.h"
@@ -42,8 +43,6 @@ limitations under the License.
 #include "xla/hlo/transforms/simplifiers/algebraic_simplifier.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
@@ -2638,6 +2637,34 @@ TEST_F(ConvFusionRewriterUnitTest, NonChannel1DBroadcastNotFusedIntoCudnn) {
           .WithFusionKind(HloInstruction::FusionKind::kCustom)
           .WithShape(F32, {4, 8, 8, 3}),
       /*run_algebraic_simplifier=*/false, ampere_device);
+}
+
+TEST_F(ConvFusionRewriterUnitTest,
+       UnnormalizedNHWC1DBroadcastUsesOutputFeatureDim) {
+  se::DeviceDescription ampere_device;
+  ampere_device.set_gpu_compute_capability(se::CudaComputeCapability::Ampere());
+
+  constexpr absl::string_view kHloTemplate = R"(
+    HloModule Test
+    ENTRY Test {
+      input = f32[1,4,5,5]{1,3,2,0} parameter(0)
+      filter = f32[3,3,4,8]{2,1,0,3} parameter(1)
+      conv = f32[1,8,5,5]{1,3,2,0} convolution(input, filter),
+               window={size=3x3 pad=1_1x1_1}, dim_labels=bf01_01io->bf01
+      vec = f32[SIZE] parameter(2)
+      bcast = f32[1,8,5,5]{1,3,2,0} broadcast(vec), dimensions={DIM}
+      ROOT add = f32[1,8,5,5]{1,3,2,0} add(conv, bcast)
+    })";
+  // Spatial dim 3 is not fused; output feature dim 1 is fused.
+  RunAndMatch(
+      absl::StrReplaceAll(kHloTemplate, {{"SIZE", "5"}, {"DIM", "3"}}),
+      m::Fusion(m::Parameter(0), m::Parameter(1), m::Broadcast(m::Parameter(2)))
+          .WithFusionKind(HloInstruction::FusionKind::kCustom),
+      /*run_algebraic_simplifier=*/false, ampere_device);
+  RunAndMatch(absl::StrReplaceAll(kHloTemplate, {{"SIZE", "8"}, {"DIM", "1"}}),
+              m::Fusion(m::Parameter(0), m::Parameter(1), m::Parameter(2))
+                  .WithFusionKind(HloInstruction::FusionKind::kCustom),
+              /*run_algebraic_simplifier=*/false, ampere_device);
 }
 
 TEST_F(ConvFusionRewriterIntegrationTest,

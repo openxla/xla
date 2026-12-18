@@ -118,7 +118,7 @@ PJRT_DEFINE_STRUCT_TRAITS(PJRT_Extension_Base, next);
 // Changes include:
 // * Adding a new field to the PJRT_Api or argument structs
 // * Renaming a method or argument (doesn't affect ABI)
-#define PJRT_API_MINOR 120
+#define PJRT_API_MINOR 122
 
 // The plugin should set the major_version and minor_version of
 // PJRT_Api.pjrt_api_version to be the `PJRT_API_MAJOR` and `PJRT_API_MINOR` in
@@ -432,6 +432,33 @@ typedef struct PJRT_ShapeSpec PJRT_ShapeSpec;
 typedef struct PJRT_DeviceDescription PJRT_DeviceDescription;
 typedef struct PJRT_TopologyDescription PJRT_TopologyDescription;
 typedef struct PJRT_Executable PJRT_Executable;
+typedef struct PJRT_Executable_FunctionTable PJRT_Executable_FunctionTable;
+
+struct PJRT_Executable_FunctionTable {
+  size_t struct_size;
+  struct PJRT_Extension_Base* extension_start;
+  size_t instance_struct_size; /* = PJRT_Executable_STRUCT_SIZE; */
+  void (*inc_ref)(struct PJRT_Executable* executable);
+  void (*dec_ref)(struct PJRT_Executable* executable);
+  // Fetches or creates caller-side cached state keyed by pointer identity of
+  // `key`. If `key` is absent and `create` is null, returns null without
+  // inserting. Otherwise `create` may be called concurrently without holding
+  // internal locks; if `create` returns null, nothing is inserted and null is
+  // returned. On a concurrent-creation race, one value wins and is returned to
+  // all callers, and losing values are immediately passed to `dtor` (if
+  // non-null). Stored values are destroyed via `dtor` when `executable` is
+  // destroyed, in insertion order.
+  void* (*get_or_create_user_data)(
+      struct PJRT_Executable* executable, const void* key,
+      void* (*create)(struct PJRT_Executable* executable), void (*dtor)(void*));
+};
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_Executable_FunctionTable,
+                          get_or_create_user_data);
+
+struct PJRT_Executable {
+  const struct PJRT_Executable_FunctionTable* vtable;
+};
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_Executable, vtable);
 typedef struct PJRT_LoadedExecutable PJRT_LoadedExecutable;
 typedef struct PJRT_Buffer PJRT_Buffer;
 typedef struct PJRT_FulfillAliasBufferCallback PJRT_FulfillAliasBufferCallback;
@@ -2004,6 +2031,22 @@ typedef struct PJRT_HloOutputCallbackInfo {
 PJRT_DEFINE_STRUCT_TRAITS(PJRT_HloOutputCallbackInfo, num_operands);
 
 typedef struct PJRT_MultiSlice_Config PJRT_MultiSlice_Config;
+typedef struct PJRT_MultiSlice_Config_FunctionTable
+    PJRT_MultiSlice_Config_FunctionTable;
+
+struct PJRT_MultiSlice_Config_FunctionTable {
+  size_t struct_size;
+  struct PJRT_Extension_Base* extension_start;
+  size_t instance_struct_size; /* = PJRT_MultiSlice_Config_STRUCT_SIZE; */
+  void (*inc_ref)(const struct PJRT_MultiSlice_Config* config);
+  void (*dec_ref)(const struct PJRT_MultiSlice_Config* config);
+};
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_MultiSlice_Config_FunctionTable, dec_ref);
+
+struct PJRT_MultiSlice_Config {
+  const struct PJRT_MultiSlice_Config_FunctionTable* vtable;
+};
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_MultiSlice_Config, vtable);
 
 struct PJRT_ExecuteOptions {
   size_t struct_size;
@@ -2053,7 +2096,7 @@ struct PJRT_ExecuteOptions {
   size_t num_tasks;
   int* task_ids;
   int64_t* incarnation_ids;
-  PJRT_MultiSlice_Config* multi_slice_config;
+  const PJRT_MultiSlice_Config* multi_slice_config;
   // If true, transpose the array from the device native format into major to
   // minor format.
   bool use_major_to_minor_data_layout_for_callbacks;
@@ -2327,7 +2370,7 @@ struct PJRT_LoadOptions {
   size_t struct_size;
   const int32_t* computation_origin;
   size_t computation_origin_size;
-  PJRT_MultiSlice_Config* multi_slice_config;
+  const PJRT_MultiSlice_Config* multi_slice_config;
 };
 PJRT_DEFINE_STRUCT_TRAITS(PJRT_LoadOptions, multi_slice_config);
 

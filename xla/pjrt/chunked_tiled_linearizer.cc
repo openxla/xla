@@ -22,12 +22,10 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/base/no_destructor.h"
-#include "absl/base/thread_annotations.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
-#include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "xla/layout.h"
 #include "xla/pjrt/tiled_linearizer.h"
@@ -36,17 +34,12 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/util.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla {
 namespace {
 
-struct ChunkedPlanCache {
-  ChunkedPlanCache() : cache(1024) {}
-  absl::Mutex mu;
-  TransposePlanCache cache ABSL_GUARDED_BY(mu);
-};
-
-absl::NoDestructor<ChunkedPlanCache> chunked_plan_cache;
+absl::NoDestructor<ThreadSafeTransposePlanCache> chunked_plan_cache(1024);
 
 }  // namespace
 
@@ -55,7 +48,8 @@ TiledLinearizer::CreateChunkedTransposePlan(
     bool is_h2d, const Shape& host_shape,
     std::optional<absl::Span<int64_t const>> host_byte_strides,
     const Shape& device_shape, int64_t target_chunk_bytes,
-    int64_t offset_alignment, int64_t size_alignment) {
+    int64_t offset_alignment, int64_t size_alignment,
+    bool split_wide_elements_into_32bit_planes) {
   if (target_chunk_bytes <= 0 || !device_shape.IsArray() ||
       !device_shape.is_static() || !device_shape.has_layout() ||
       !host_shape.IsArray() || !host_shape.is_static() ||
@@ -86,22 +80,26 @@ TiledLinearizer::CreateChunkedTransposePlan(
   // - On-device element bit widths that match neither the primitive storage
   //   width nor the unpacked host byte width (e.g., `E(16)` or `E(32)` padding
   //   on 8/16-bit types).
-  // - `> 32`-bit types (`elem_bits > 32`): TPU splits 64-bit elements into
-  //   separate high/low 32-bit words across tiles.
-  // - Any bit width where `packing_factor` elements do not make a 32-bit word.
-  if (elem_bits <= 0 || elem_bits > 32 || 32 % elem_bits != 0 ||
-      (elem_bits !=
-           primitive_util::StorageBitWidth(device_shape.element_type()) &&
+  // - Non-power-of-two bit widths or widths above 128 bits.
+  const PrimitiveType element_type = device_shape.element_type();
+  if (elem_bits <= 0 || elem_bits > 128 || 128 % elem_bits != 0 ||
+      (elem_bits != primitive_util::StorageBitWidth(element_type) &&
        elem_bits != host_bits)) {
     return nullptr;
   }
-  const int64_t elem_byte_width = std::max<int64_t>(1, elem_bits / 8);
+  const bool has_planes =
+      split_wide_elements_into_32bit_planes && elem_bits > 32;
+  const int num_planes = has_planes ? static_cast<int>(elem_bits / 32) : 1;
+  const int64_t elem_byte_width =
+      has_planes ? 4 : std::max<int64_t>(1, elem_bits / 8);
+  const int bits_per_pack = static_cast<int>(std::min<int64_t>(elem_bits, 32));
+  const int ndim = static_cast<int>(dims.size());
   absl::InlinedVector<int64_t, 6> tiling_storage;
   std::vector<TransposePlan::Tiling> device_tilings;
   if (!TiledLinearizer::ResolveDeviceTilings(
-           dims, static_cast<int>(dims.size()), elem_byte_width, device_layout,
-           static_cast<int>(elem_bits), /*keep_single_1d_tile=*/true,
-           tiling_storage, device_tilings)
+           dims, ndim + (has_planes ? 1 : 0), elem_byte_width, device_layout,
+           bits_per_pack, /*keep_single_1d_tile=*/true, tiling_storage,
+           device_tilings)
            .ok()) {
     return nullptr;
   }
@@ -109,6 +107,11 @@ TiledLinearizer::CreateChunkedTransposePlan(
   constexpr int64_t kMaxChunks = 1024;
   TransposePlan::Options options;
   options.elem_size_in_bytes = elem_byte_width;
+  options.chunk_leading_dim_as_planes = has_planes;
+  if (has_planes && (element_type == F64 || element_type == C128)) {
+    options.transformation = is_h2d ? TransposePlan::Transformation::kF64ToEf57
+                                    : TransposePlan::Transformation::kEf57ToF64;
+  }
   options.num_threads = static_cast<int>(
       std::min(kMaxChunks,
                CeilOfRatio<int64_t>(total_device_bytes, target_chunk_bytes)));
@@ -142,7 +145,13 @@ TiledLinearizer::CreateChunkedTransposePlan(
       return nullptr;
     }
     plan_dims.assign(dims.begin(), dims.end());
-    permutation.assign(minor_to_major.rbegin(), minor_to_major.rend());
+    if (has_planes) {
+      input_strides.push_back(4);
+      plan_dims.push_back(num_planes);
+      permutation.push_back(ndim);
+    }
+    permutation.insert(permutation.end(), minor_to_major.rbegin(),
+                       minor_to_major.rend());
     options.input_striding = TransposePlan::Striding{input_strides};
     options.output_tiling = std::move(device_tilings);
     if (elem_bits < 8) {
@@ -155,6 +164,9 @@ TiledLinearizer::CreateChunkedTransposePlan(
     if (!has_unpacked_host_layout(host_shape)) {
       return nullptr;
     }
+    if (has_planes) {
+      plan_dims.push_back(num_planes);
+    }
     absl::InlinedVector<int64_t, 4> logical_to_phys(dims.size());
     for (auto it = minor_to_major.rbegin(); it != minor_to_major.rend(); ++it) {
       logical_to_phys[*it] = plan_dims.size();
@@ -163,6 +175,9 @@ TiledLinearizer::CreateChunkedTransposePlan(
     absl::Span<int64_t const> host_m2m = host_shape.layout().minor_to_major();
     for (auto it = host_m2m.rbegin(); it != host_m2m.rend(); ++it) {
       permutation.push_back(logical_to_phys[*it]);
+    }
+    if (has_planes) {
+      permutation.push_back(0);
     }
     options.input_tiling = std::move(device_tilings);
     if (elem_bits < 8) {
@@ -173,16 +188,12 @@ TiledLinearizer::CreateChunkedTransposePlan(
   options.dims = plan_dims;
   options.permutation = permutation;
 
-  std::shared_ptr<TransposePlan> plan;
-  {
-    absl::MutexLock lock(chunked_plan_cache->mu);
-    absl::StatusOr<std::shared_ptr<TransposePlan>> cached =
-        chunked_plan_cache->cache.GetOrCreate(options);
-    if (!cached.ok() || (*cached)->Parallelism() <= 1) {
-      return nullptr;
-    }
-    plan = *std::move(cached);
+  absl::StatusOr<std::shared_ptr<TransposePlan>> cached =
+      chunked_plan_cache->GetOrCreate(options);
+  if (!cached.ok() || (*cached)->Parallelism() <= 1) {
+    return nullptr;
   }
+  std::shared_ptr<TransposePlan> plan = *std::move(cached);
   offset_alignment = std::max<int64_t>(1, offset_alignment);
   size_alignment =
       std::max(offset_alignment, std::max<int64_t>(1, size_alignment));
@@ -197,6 +208,9 @@ TiledLinearizer::CreateChunkedTransposePlan(
       }
     }
   }
+  DCHECK(!has_planes ||
+         plan->NumChunkPlanes() * plan->ChunkPlaneStrideBytes() ==
+             total_device_bytes);
   return plan;
 }
 

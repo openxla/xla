@@ -23,9 +23,7 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/types/span.h"
 #include "mlir/IR/MLIRContext.h"
-#include "xla/backends/core/autotuner/backends.pb.h"
-#include "xla/backends/core/autotuner/codegen_backend.h"
-#include "xla/backends/core/mlir_context_pool.h"
+#include "xla/backends/gpu/codegen/triton/triton_build_config.h"
 #include "xla/backends/gpu/core/autotuner/block_level_emitter.h"
 #include "xla/backends/gpu/core/autotuner/factory.h"
 #include "xla/backends/gpu/core/autotuner/fission_backend.h"
@@ -36,6 +34,9 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/dot_algorithm_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/gemm_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/scaled_dot_rewriter.h"
+#include "xla/core/autotuner/backends.pb.h"
+#include "xla/core/autotuner/codegen_backend.h"
+#include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
 #include "xla/service/compiler.h"
@@ -86,8 +87,10 @@ std::vector<std::unique_ptr<CodegenBackend>> GetCodegenBackendsForROCm(
     absl::Span<const autotuner::Backend> backend_allowlist,
     tsl::thread::ThreadPool* thread_pool, MlirContextPool* mlir_context_pool) {
   std::vector<std::unique_ptr<CodegenBackend>> backends;
-  backends.push_back(std::make_unique<TritonBackend>(
-      debug_options, compiler, target_config, alias_info, mlir_context_pool));
+  if (IsTritonEnabledInBuild()) {
+    backends.push_back(std::make_unique<TritonBackend>(
+        debug_options, compiler, target_config, alias_info, mlir_context_pool));
+  }
   backends.push_back(
       std::make_unique<MIOpenBackend>(stream_executor, debug_options, compiler,
                                       target_config, device_allocator));
@@ -102,9 +105,11 @@ std::vector<std::unique_ptr<CodegenBackend>> GetCodegenBackendsForROCm(
       alias_info, mlir_context_pool));
   backends.push_back(std::make_unique<NativeEmitterBackend>(
       debug_options, compiler, target_config));
-  backends.push_back(std::make_unique<BlockLevelEmitterBackend>(
-      debug_options, compiler, shape_size_fn, target_config, thread_pool,
-      mlir_context_pool));
+  if (IsTritonEnabledInBuild()) {
+    backends.push_back(std::make_unique<BlockLevelEmitterBackend>(
+        debug_options, compiler, shape_size_fn, target_config, thread_pool,
+        mlir_context_pool));
+  }
 
   if (!backend_allowlist.empty()) {
     std::erase_if(backends,

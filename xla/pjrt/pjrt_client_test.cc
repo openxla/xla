@@ -47,9 +47,11 @@ limitations under the License.
 #include "mlir/Parser/Parser.h"
 #include "tsl/platform/statusor.h"
 #include "xla/backends/cpu/alignment.h"
+#include "xla/error_spec.h"
 #include "xla/future.h"
 #include "xla/hlo/builder/xla_builder.h"
 #include "xla/hlo/builder/xla_computation.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/testlib/test.h"
 #include "xla/layout.h"
@@ -66,6 +68,7 @@ limitations under the License.
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_device_description.h"
 #include "xla/pjrt/pjrt_executable.h"
+#include "xla/pjrt/pjrt_layout.h"
 #include "xla/pjrt/strided_gather.h"
 #include "xla/pjrt/transpose.h"
 #include "xla/runtime/device_id.h"
@@ -119,6 +122,9 @@ void RegisterTestClientFactory(
 }
 
 namespace {
+
+using ::absl_testing::StatusIs;
+using ::testing::HasSubstr;
 
 std::unique_ptr<PjRtLoadedExecutable> MakeIncrementProgram(
     PjRtClient* client, bool alias, int device, bool tuplize_arg = false) {
@@ -1485,6 +1491,67 @@ TEST(PjRtClientTest, ChunkedLinearizeAndDelinearizeRoundTrip) {
   EXPECT_TRUE(LiteralTestUtil::Equal(src_literal, *dst_literal));
 }
 
+TEST(PjRtClientTest, ChunkedMultiPlaneRoundTrip) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client, GetClient());
+  auto* common_client = dynamic_cast<CommonPjRtClient*>(client.get());
+  if (common_client == nullptr || !IsTpuId(common_client->platform_id())) {
+    GTEST_SKIP() << "Requires TPU CommonPjRtClient.";
+  }
+  ASSERT_FALSE(client->addressable_devices().empty());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * memory_space,
+      client->addressable_devices()[0]->default_memory_space());
+  const int64_t prev_chunk_bytes =
+      common_client->chunked_transfer_target_bytes();
+  common_client->set_chunked_transfer_target_bytes(2LL << 20);
+  absl::Cleanup restore_chunk_bytes = [&] {
+    common_client->set_chunked_transfer_target_bytes(prev_chunk_bytes);
+  };
+
+  for (PrimitiveType type : {S64, C64, F64, C128}) {
+    SCOPED_TRACE(PrimitiveType_Name(type));
+    Shape wide_shape = ShapeUtil::MakeShape(type, {8, 8, 65, 257});
+    ASSERT_OK_AND_ASSIGN(Shape wide_device_shape,
+                         common_client->MakeDefaultShapeForMemorySpace(
+                             memory_space, wide_shape, /*layout=*/nullptr));
+    const int expected_planes = type == C128 ? 4 : 2;
+    for (bool is_h2d : {true, false}) {
+      std::shared_ptr<TransposePlan> wide_plan =
+          common_client->CreateChunkedTransposePlan(
+              is_h2d, wide_shape, /*host_byte_strides=*/std::nullopt,
+              wide_device_shape);
+      ASSERT_NE(wide_plan, nullptr);
+      EXPECT_EQ(wide_plan->NumChunkPlanes(), expected_planes);
+    }
+    ASSERT_OK_AND_ASSIGN(Literal wide_src, MakeFakeLiteral(wide_shape));
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<Literal> wide_dst,
+        RoundTripHostBuffer(
+            client.get(), memory_space, wide_src.untyped_data(), wide_shape,
+            /*byte_strides=*/std::nullopt,
+            PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall));
+    if (type == F64 || type == C128) {
+      EXPECT_TRUE(LiteralTestUtil::Near(wide_src, *wide_dst, ErrorSpec(1e-12)));
+    } else {
+      EXPECT_TRUE(LiteralTestUtil::Equal(wide_src, *wide_dst));
+    }
+    if (type == S64) {
+      if (absl::StatusOr<PjRtMemorySpace*> swap_space =
+              client->addressable_devices()[0]->memory_space_by_kind(
+                  SwapMemorySpace::kKind);
+          swap_space.ok()) {
+        ASSERT_OK_AND_ASSIGN(
+            std::shared_ptr<Literal> swap_dst,
+            RoundTripHostBuffer(
+                client.get(), *swap_space, wide_src.untyped_data(), wide_shape,
+                /*byte_strides=*/std::nullopt,
+                PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall));
+        EXPECT_TRUE(LiteralTestUtil::Equal(wide_src, *swap_dst));
+      }
+    }
+  }
+}
+
 class DelegatingTestMemorySpace : public PjRtMemorySpace {
  public:
   explicit DelegatingTestMemorySpace(PjRtMemorySpace* underlying)
@@ -1955,9 +2022,9 @@ TEST(PjRtClientTest, SwapMemorySpaceCopySliceAndUpdateSlice) {
     GTEST_SKIP() << "Client does not support swap memory space.";
   }
 
-  // Use 128-element chunks (granule multiples) so these 1D S32 shapes have
-  // unpadded physical byte layouts (T(512)/T(256) on TPU) matching CPU and GPU.
-  constexpr int64_t kTileElems = 128;
+  // Use 1024-element chunks so both 1D S32 shapes share the same unpadded
+  // physical layout (T(1024) on TPU, untiled on CPU and GPU).
+  constexpr int64_t kTileElems = 1024;
   constexpr int64_t kTotalElems = 4 * kTileElems;
   constexpr int64_t kSliceElems = 2 * kTileElems;
   std::vector<int32_t> src_values(kTotalElems);
@@ -1966,7 +2033,7 @@ TEST(PjRtClientTest, SwapMemorySpaceCopySliceAndUpdateSlice) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> swap_buf,
                        client->BufferFromHostLiteral(src_literal, *swap_space));
 
-  // Gather tiles 0 ([0..128)) and 2 ([256..384)) with a 2-tile stride.
+  // Gather tiles 0 and 2 with a 2-tile stride.
   constexpr int64_t kTileBytes = kTileElems * sizeof(int32_t);
   constexpr int64_t kTotalBytes = kTotalElems * sizeof(int32_t);
   StridedGather gather(StridedGather::Spec{
@@ -1990,7 +2057,7 @@ TEST(PjRtClientTest, SwapMemorySpaceCopySliceAndUpdateSlice) {
 
   // Scatter an updated 2-tile slice back into tiles 0 and 2 via `UpdateSlice`.
   std::vector<int32_t> patch_values(kSliceElems);
-  std::iota(patch_values.begin(), patch_values.end(), 1000);
+  std::iota(patch_values.begin(), patch_values.end(), 10000);
   Literal patch_literal = LiteralUtil::CreateR1<int32_t>(patch_values);
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<PjRtBuffer> patch_buf,
@@ -2008,6 +2075,357 @@ TEST(PjRtClientTest, SwapMemorySpaceCopySliceAndUpdateSlice) {
   std::copy_n(patch_values.begin() + kTileElems, kTileElems,
               expected_updated.begin() + 2 * kTileElems);
   EXPECT_EQ(updated_literal->data<int32_t>(), expected_updated);
+}
+
+class PjRtClientSwapCrossMemorySliceTest
+    : public ::testing::TestWithParam<
+          std::pair<absl::string_view, absl::string_view>> {};
+
+TEST_P(PjRtClientSwapCrossMemorySliceTest, CopySlice) {
+  const auto [src_kind, dst_kind] = GetParam();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client, GetClient());
+  ASSERT_FALSE(client->addressable_devices().empty());
+  PjRtDevice* device = client->addressable_devices()[0];
+  absl::StatusOr<PjRtMemorySpace*> src_space =
+      device->memory_space_by_kind(src_kind);
+  absl::StatusOr<PjRtMemorySpace*> dst_space =
+      device->memory_space_by_kind(dst_kind);
+  if (!src_space.ok() || !dst_space.ok()) {
+    GTEST_SKIP() << "Client does not support required memory spaces.";
+  }
+
+  // Use 1024-element chunks so both 1D S32 shapes share the same unpadded
+  // physical layout (T(1024) on TPU, untiled on CPU and GPU).
+  constexpr int64_t kTileElems = 1024;
+  constexpr int64_t kTotalElems = 4 * kTileElems;
+  constexpr int64_t kSliceElems = 2 * kTileElems;
+  constexpr int64_t kTileBytes = kTileElems * sizeof(int32_t);
+  std::vector<int32_t> src_values(kTotalElems);
+  std::iota(src_values.begin(), src_values.end(), 0);
+  Literal src_literal = LiteralUtil::CreateR1<int32_t>(src_values);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> src_buf,
+                       client->BufferFromHostLiteral(src_literal, *src_space));
+  StridedGather::Spec spec = {
+      .element_size = kTileBytes,
+      .counts = {2},
+      .src_byte_offset = 0,
+      .src_byte_size = kTotalElems * sizeof(int32_t),
+      .src_byte_strides = {2 * kTileBytes},
+  };
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> copied_slice,
+      src_buf->CopySlice(StridedGather(spec),
+                         ShapeUtil::MakeShape(S32, {kSliceElems}), *dst_space));
+
+  EXPECT_EQ(copied_slice->memory_space(), *dst_space);
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> copied_literal,
+                       copied_slice->ToLiteral().Await());
+  std::vector<int32_t> expected_slice(kSliceElems);
+  std::copy_n(src_values.begin(), kTileElems, expected_slice.begin());
+  std::copy_n(src_values.begin() + 2 * kTileElems, kTileElems,
+              expected_slice.begin() + kTileElems);
+  EXPECT_EQ(copied_literal->data<int32_t>(), expected_slice);
+}
+
+TEST_P(PjRtClientSwapCrossMemorySliceTest, UpdateSlice) {
+  const auto [src_kind, dst_kind] = GetParam();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client, GetClient());
+  ASSERT_FALSE(client->addressable_devices().empty());
+  PjRtDevice* device = client->addressable_devices()[0];
+  absl::StatusOr<PjRtMemorySpace*> slice_space =
+      device->memory_space_by_kind(src_kind);
+  absl::StatusOr<PjRtMemorySpace*> target_space =
+      device->memory_space_by_kind(dst_kind);
+  if (!slice_space.ok() || !target_space.ok()) {
+    GTEST_SKIP() << "Client does not support required memory spaces.";
+  }
+
+  constexpr int64_t kTileElems = 1024;
+  constexpr int64_t kTotalElems = 4 * kTileElems;
+  constexpr int64_t kSliceElems = 2 * kTileElems;
+  constexpr int64_t kTileBytes = kTileElems * sizeof(int32_t);
+  std::vector<int32_t> target_values(kTotalElems);
+  std::iota(target_values.begin(), target_values.end(), 0);
+  Literal target_literal = LiteralUtil::CreateR1<int32_t>(target_values);
+  std::vector<int32_t> patch_values(kSliceElems);
+  std::iota(patch_values.begin(), patch_values.end(), 10000);
+  Literal patch_literal = LiteralUtil::CreateR1<int32_t>(patch_values);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> target_buf,
+      client->BufferFromHostLiteral(target_literal, *target_space));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> patch_buf,
+      client->BufferFromHostLiteral(patch_literal, *slice_space));
+  StridedGather::Spec spec = {
+      .element_size = kTileBytes,
+      .counts = {2},
+      .src_byte_offset = 0,
+      .src_byte_size = kTotalElems * sizeof(int32_t),
+      .src_byte_strides = {2 * kTileBytes},
+  };
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> updated_buf,
+      target_buf->UpdateSlice(StridedGather(spec), patch_buf.get()));
+
+  EXPECT_TRUE(target_buf->IsDeleted());
+  EXPECT_FALSE(patch_buf->IsDeleted());
+  EXPECT_EQ(updated_buf->memory_space(), *target_space);
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> updated_literal,
+                       updated_buf->ToLiteral().Await());
+  std::vector<int32_t> expected_updated = target_values;
+  std::copy_n(patch_values.begin(), kTileElems, expected_updated.begin());
+  std::copy_n(patch_values.begin() + kTileElems, kTileElems,
+              expected_updated.begin() + 2 * kTileElems);
+  EXPECT_EQ(updated_literal->data<int32_t>(), expected_updated);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    PinnedHostAndSwap, PjRtClientSwapCrossMemorySliceTest,
+    ::testing::Values(
+        std::make_pair(PinnedHostMemorySpace::kKind, SwapMemorySpace::kKind),
+        std::make_pair(SwapMemorySpace::kKind, PinnedHostMemorySpace::kKind)),
+    [](const ::testing::TestParamInfo<
+        PjRtClientSwapCrossMemorySliceTest::ParamType>& info) {
+      return std::string(info.param.first) + "_to_" +
+             std::string(info.param.second);
+    });
+
+struct PrefixDynamicLayoutTestCase {
+  std::string name;
+  bool expect_prefix_on_param;
+  Shape input_shape;
+  bool expect_ok;
+};
+
+Shape MakePrefixDynamicTestShape(bool dynamic_dim0, int64_t dim0,
+                                 absl::Span<const int64_t> minor_to_major,
+                                 int64_t prefix_bytes = 0,
+                                 std::optional<Tile> tile = std::nullopt) {
+  Shape s = ShapeUtil::MakeShapeWithDenseLayout(
+      F32, {dim0, 128}, minor_to_major,
+      tile ? std::vector<Tile>{*tile} : std::vector<Tile>{});
+  if (dynamic_dim0) {
+    s.set_dynamic_dimension(0, true);
+  }
+  if (prefix_bytes != 0) {
+    s.mutable_layout()->set_dynamic_shape_metadata_prefix_bytes(prefix_bytes);
+  }
+  return s;
+}
+
+class PrefixDynamicLayoutTest
+    : public ::testing::TestWithParam<PrefixDynamicLayoutTestCase> {};
+
+TEST_P(PrefixDynamicLayoutTest, Compatibility) {
+  const PrefixDynamicLayoutTestCase& test_case = GetParam();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client, GetClient());
+  if (!IsTpuId(client->platform_id())) {
+    GTEST_SKIP() << "Requires TPU client for prefix dynamic shapes.";
+  }
+  ASSERT_FALSE(client->addressable_devices().empty());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * memory_space,
+      client->addressable_devices()[0]->default_memory_space());
+
+  constexpr absl::string_view kPrefixedHlo = R"hlo(
+    HloModule dynamic_prefixed
+    ENTRY main {
+      p0 = f32[<=16,128]{1,0} parameter(0)
+      d0 = s32[] parameter(1)
+      ROOT out = s32[] add(d0, d0)
+    }
+  )hlo";
+  constexpr absl::string_view kUnprefixedPadRealToStaticHlo = R"hlo(
+    HloModule pad_real_to_static
+    ENTRY main {
+      p0 = f32[<=16,128]{1,0} parameter(0)
+      d0 = s32[] parameter(1)
+      d1 = s32[] constant(128)
+      padded = f32[16,128]{1,0} custom-call(p0, d0, d1),
+          custom_call_target="PadRealToStatic"
+      static_rows = s32[] constant(16)
+      ROOT out = f32[16,128]{1,0} set-dimension-size(padded, static_rows),
+          dimensions={0}
+    }
+  )hlo";
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      ParseAndReturnUnverifiedModule(test_case.expect_prefix_on_param
+                                         ? kPrefixedHlo
+                                         : kUnprefixedPadRealToStaticHlo,
+                                     {}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtLoadedExecutable> exec,
+                       client->CompileAndLoad(XlaComputation(module->ToProto()),
+                                              CompileOptions{}));
+  ASSERT_OK_AND_ASSIGN(std::vector<std::shared_ptr<const PjRtLayout>> layouts,
+                       exec->GetParameterLayouts());
+  ASSERT_EQ(layouts.size(), 2);
+  if (test_case.expect_prefix_on_param) {
+    ASSERT_GT(layouts[0]->xla_layout().dynamic_shape_metadata_prefix_bytes(),
+              0);
+  } else {
+    ASSERT_EQ(layouts[0]->xla_layout().dynamic_shape_metadata_prefix_bytes(),
+              0);
+  }
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> input_buf,
+      client->CreateUninitializedBuffer(test_case.input_shape, memory_space));
+  int32_t size_4 = 4;
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> size_4_buf,
+      client->BufferFromHostBuffer(
+          &size_4, S32, {}, /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr, memory_space,
+          /*device_layout=*/nullptr));
+
+  auto results =
+      exec->Execute({{input_buf.get(), size_4_buf.get()}}, ExecuteOptions{});
+  if (test_case.expect_ok) {
+    ASSERT_OK(results.status());
+    ASSERT_OK((*results)[0][0]->GetReadyFuture().Await());
+  } else {
+    EXPECT_THAT(results.status(),
+                ::absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                         ::testing::HasSubstr("layout")));
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    PrefixDynamicLayout, PrefixDynamicLayoutTest,
+    ::testing::Values(
+        PrefixDynamicLayoutTestCase{
+            "MatchingPrefixedDynamic",
+            /*expect_prefix_on_param=*/true,
+            MakePrefixDynamicTestShape(/*dynamic_dim0=*/true, 16, {1, 0}),
+            /*expect_ok=*/true},
+        // Static M(0) with T(4,128) into M(1024) T(8,128) dynamic parameter
+        // covers both prefix compatibility and tile-ignoring equality.
+        PrefixDynamicLayoutTestCase{
+            "UnprefixedStaticForPrefixedDynamic",
+            /*expect_prefix_on_param=*/true,
+            MakePrefixDynamicTestShape(/*dynamic_dim0=*/false, 4, {1, 0}),
+            /*expect_ok=*/true},
+        // Prefixed dynamic buffer (bound 32 > 16) into M(0) PadRealToStatic
+        // parameter strips the prefix and keeps runtime bounds checks external.
+        PrefixDynamicLayoutTestCase{
+            "PrefixedDynamicForUnprefixedPadRealToStatic",
+            /*expect_prefix_on_param=*/false,
+            MakePrefixDynamicTestShape(/*dynamic_dim0=*/true, 32, {1, 0}),
+            /*expect_ok=*/true},
+        // Prefixed static buffers are not sliced by PrepareArguments.
+        PrefixDynamicLayoutTestCase{
+            "RejectsPrefixedStaticForUnprefixedDynamic",
+            /*expect_prefix_on_param=*/false,
+            MakePrefixDynamicTestShape(/*dynamic_dim0=*/false, 4, {1, 0}, 1024,
+                                       Tile({8, 128})),
+            /*expect_ok=*/false},
+        PrefixDynamicLayoutTestCase{
+            "RejectsMismatchedPrefixedStaticForPrefixedDynamic",
+            /*expect_prefix_on_param=*/true,
+            MakePrefixDynamicTestShape(/*dynamic_dim0=*/false, 4, {1, 0}, 512,
+                                       Tile({8, 128})),
+            /*expect_ok=*/false},
+        // Non-prefix layout mismatches are still rejected.
+        PrefixDynamicLayoutTestCase{
+            "RejectsMinorToMajorMismatchOnStaticInput",
+            /*expect_prefix_on_param=*/true,
+            MakePrefixDynamicTestShape(/*dynamic_dim0=*/false, 4, {0, 1}),
+            /*expect_ok=*/false},
+        PrefixDynamicLayoutTestCase{
+            "RejectsMinorToMajorMismatchOnDynamicInput",
+            /*expect_prefix_on_param=*/false,
+            MakePrefixDynamicTestShape(/*dynamic_dim0=*/true, 16, {0, 1}),
+            /*expect_ok=*/false}),
+    [](const ::testing::TestParamInfo<PrefixDynamicLayoutTestCase>& info) {
+      return info.param.name;
+    });
+
+TEST(PjRtClientTest, CopySliceWithDynamicMetadataPrefixReturnsInvalidArgument) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client, GetClient());
+  if (!IsTpuId(client->platform_id())) {
+    GTEST_SKIP() << "Requires TPU client for prefix dynamic shapes.";
+  }
+  ASSERT_FALSE(client->addressable_devices().empty());
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * pinned_space,
+                       client->addressable_devices()[0]->memory_space_by_kind(
+                           PinnedHostMemorySpace::kKind));
+  // Both static shapes occupy 8192 bytes and share layout {1,0:T(8,128)},
+  // differing only in the 4096-byte dynamic shape metadata prefix.
+  Shape unprefixed_shape = MakePrefixDynamicTestShape(
+      /*dynamic_dim0=*/false, 16, {1, 0}, /*prefix_bytes=*/0, Tile({8, 128}));
+  Shape prefixed_shape = MakePrefixDynamicTestShape(
+      /*dynamic_dim0=*/false, 8, {1, 0}, /*prefix_bytes=*/4096, Tile({8, 128}));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> unprefixed_buf,
+      client->CreateUninitializedBuffer(unprefixed_shape, pinned_space));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> prefixed_buf,
+      client->CreateUninitializedBuffer(prefixed_shape, pinned_space));
+  constexpr int64_t kBufferBytes = 16 * 128 * sizeof(float);
+  StridedGather::Spec spec = {
+      .element_size = kBufferBytes,
+      .counts = {1},
+      .src_byte_offset = 0,
+      .src_byte_size = kBufferBytes,
+      .src_byte_strides = {kBufferBytes},
+  };
+
+  EXPECT_THAT(unprefixed_buf->CopySlice(StridedGather(spec), prefixed_shape,
+                                        pinned_space),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("dynamic shape metadata prefix")));
+  EXPECT_THAT(prefixed_buf->CopySlice(StridedGather(spec), unprefixed_shape,
+                                      pinned_space),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("dynamic shape metadata prefix")));
+}
+
+TEST(PjRtClientTest,
+     UpdateSliceWithDynamicMetadataPrefixReturnsInvalidArgument) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client, GetClient());
+  if (!IsTpuId(client->platform_id())) {
+    GTEST_SKIP() << "Requires TPU client for prefix dynamic shapes.";
+  }
+  ASSERT_FALSE(client->addressable_devices().empty());
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * pinned_space,
+                       client->addressable_devices()[0]->memory_space_by_kind(
+                           PinnedHostMemorySpace::kKind));
+  // Both static shapes occupy 8192 bytes and share layout {1,0:T(8,128)},
+  // differing only in the 4096-byte dynamic shape metadata prefix.
+  Shape unprefixed_shape = MakePrefixDynamicTestShape(
+      /*dynamic_dim0=*/false, 16, {1, 0}, /*prefix_bytes=*/0, Tile({8, 128}));
+  Shape prefixed_shape = MakePrefixDynamicTestShape(
+      /*dynamic_dim0=*/false, 8, {1, 0}, /*prefix_bytes=*/4096, Tile({8, 128}));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> unprefixed_buf,
+      client->CreateUninitializedBuffer(unprefixed_shape, pinned_space));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> prefixed_buf,
+      client->CreateUninitializedBuffer(prefixed_shape, pinned_space));
+  constexpr int64_t kBufferBytes = 16 * 128 * sizeof(float);
+  StridedGather::Spec spec = {
+      .element_size = kBufferBytes,
+      .counts = {1},
+      .src_byte_offset = 0,
+      .src_byte_size = kBufferBytes,
+      .src_byte_strides = {kBufferBytes},
+  };
+
+  EXPECT_THAT(
+      unprefixed_buf->UpdateSlice(StridedGather(spec), prefixed_buf.get()),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("dynamic shape metadata prefix")));
+  EXPECT_FALSE(unprefixed_buf->IsDeleted());
+  EXPECT_THAT(
+      prefixed_buf->UpdateSlice(StridedGather(spec), unprefixed_buf.get()),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("dynamic shape metadata prefix")));
+  EXPECT_FALSE(prefixed_buf->IsDeleted());
 }
 
 }  // namespace

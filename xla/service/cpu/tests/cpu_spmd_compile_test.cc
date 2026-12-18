@@ -284,9 +284,9 @@ false_branch {
 ENTRY main {
   %cond_pred = pred[] parameter(0), sharding={mesh['x'=2], replicated}
   %x = f32[4] parameter(1), sharding={mesh['x'=2], [{'x'}]}
-  %cond = f32[4] conditional(%cond_pred, %x, %x),
-    true_computation=true_branch, false_computation=false_branch
-  ROOT %out = f32[4] copy(%cond), sharding={mesh['x'=2], [{}]}
+  ROOT %cond = f32[4] conditional(%cond_pred, %x, %x),
+    true_computation=true_branch, false_computation=false_branch,
+    sharding={mesh['x'=2], [{}]}
 }
 )hlo";
 
@@ -331,6 +331,51 @@ ENTRY main {
           LiteralTestUtil::Near(expected, results[i], ErrorSpec{1e-5, 1e-5}));
     }
   }
+}
+
+TEST_F(CpuSpmdCompileTest, GspmdNonTupleConditional) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule gspmd_non_tuple_conditional
+
+true_branch {
+  %arg = f32[4] parameter(0)
+  %ten = f32[] constant(10.0)
+  %ten_bcast = f32[4] broadcast(%ten), dimensions={}
+  ROOT %added = f32[4] add(%arg, %ten_bcast)
+}
+
+false_branch {
+  %arg = f32[4] parameter(0)
+  %two = f32[] constant(2.0)
+  %two_bcast = f32[4] broadcast(%two), dimensions={}
+  ROOT %mul = f32[4] multiply(%arg, %two_bcast)
+}
+
+ENTRY main {
+  %cond_pred = pred[] parameter(0), sharding={replicated}
+  %x = f32[4] parameter(1), sharding={devices=[2]<=[2]}
+  ROOT %cond = f32[4] conditional(%cond_pred, %x, %x),
+    true_computation=true_branch, false_computation=false_branch,
+    sharding={replicated}
+}
+)hlo";
+
+  HloModuleConfig config =
+      GetModuleConfigForTest(/*replica_count=*/1, /*num_partitions=*/2);
+  config.set_use_spmd_partitioning(true);
+  config.set_use_shardy_partitioner(false);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> optimized_module,
+                       GetOptimizedModule(kHlo, config));
+
+  // Verify the conditional honors its explicit replicated sharding rather than
+  // losing it to pre-SPMD ConditionalCanonicalizer and partitioning as f32[2].
+  const HloInstruction* conditional =
+      FindInstruction(optimized_module.get(), HloOpcode::kConditional);
+  ASSERT_NE(conditional, nullptr);
+  EXPECT_TRUE(ShapeUtil::Compatible(
+      conditional->shape(),
+      ShapeUtil::MakeTupleShape({ShapeUtil::MakeShape(F32, {4})})))
+      << conditional->ToString();
 }
 
 TEST_F(CpuSpmdCompileTest, ShardyZeroSizedParameterAndManualComputation) {
@@ -400,6 +445,58 @@ ENTRY main {
   }
 }
 
+TEST_F(CpuSpmdCompileTest, ShardyZeroSizedManualComputationOutput) {
+  ASSERT_GE(test_runner().device_count(), 2);
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule shardy_zero_sized_manual_output
+
+xla.sdy.manual_computation_body {
+  %arg = f32[2,2] parameter(0)
+  ROOT %zero = f32[0,2] slice(%arg), slice={[0:0], [0:2]}
+}
+
+ENTRY main {
+  %p0 = f32[2,4] parameter(0), sharding={mesh['x'=2], [{}, {'x'}]}
+  %p0_sharding = f32[2,4] custom-call(%p0),
+    custom_call_target="Sharding",
+    custom_call_has_side_effect=true,
+    sharding={mesh['x'=2], [{}, {'x'}]}
+  %g2l = f32[2,2] custom-call(%p0_sharding),
+    custom_call_target="xla.sdy.GlobalToLocalShape",
+    custom_call_has_side_effect=true,
+    sharding={mesh['x'=2], manual}
+  %manual = f32[0,2] call(%g2l),
+    to_apply=xla.sdy.manual_computation_body,
+    sharding={mesh['x'=2], manual},
+    frontend_attributes={inlineable="xla_late"}
+  ROOT %l2g = f32[0,4] custom-call(%manual),
+    custom_call_target="xla.sdy.LocalToGlobalShape",
+    custom_call_has_side_effect=true,
+    sharding={mesh['x'=2], [{}, {'x'}]}
+}
+)hlo";
+
+  Literal shard0 = LiteralUtil::CreateR2<float>({{1.0f, 2.0f}, {5.0f, 6.0f}});
+  Literal shard1 = LiteralUtil::CreateR2<float>({{3.0f, 4.0f}, {7.0f, 8.0f}});
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      ParseAndReturnVerifiedModule(kHlo, GetShardySpmdConfig(2)));
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<Literal> results,
+      ExecuteReplicated(
+          std::move(module),
+          std::vector<std::vector<Literal*>>{{&shard0}, {&shard1}},
+          /*num_devices=*/2, /*run_hlo_passes=*/true));
+  ASSERT_EQ(results.size(), 2);
+  Literal expected =
+      Literal::CreateFromShape(ShapeUtil::MakeShape(F32, {0, 2}));
+  for (int64_t i = 0; i < 2; ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_TRUE(LiteralTestUtil::Equal(expected, results[i]));
+  }
+}
+
 TEST_F(CpuSpmdCompileTest, ShardyMemoryPlacementAnnotationsWithRootReshard) {
   ASSERT_GE(test_runner().device_count(), 2);
   constexpr absl::string_view kHlo = R"hlo(
@@ -436,6 +533,58 @@ ENTRY main {
     SCOPED_TRACE(i);
     EXPECT_TRUE(
         LiteralTestUtil::Near(expected, results[i], ErrorSpec{1e-5, 1e-5}));
+  }
+}
+
+TEST_F(CpuSpmdCompileTest,
+       ShardyZeroSizedMemoryPlacementAnnotationWithReshard) {
+  ASSERT_GE(test_runner().device_count(), 2);
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule shardy_zero_sized_memory_placement
+
+ENTRY main {
+  %p0 = f32[0,4] parameter(0), sharding={mesh['x'=2], [{}, {'x'}]}
+  ROOT %annotated = f32[0,4] custom-call(%p0),
+    custom_call_target="annotate_device_placement",
+    custom_call_has_side_effect=true,
+    frontend_attributes={_xla_buffer_placement="device"},
+    sharding={mesh['x'=2], [{}, {}]}
+}
+)hlo";
+
+  using ModuleAndExecutable =
+      std::pair<const HloModule*, std::unique_ptr<OpaqueExecutable>>;
+  ASSERT_OK_AND_ASSIGN(
+      ModuleAndExecutable module_and_executable,
+      GetOptimizedModuleForExecutable(kHlo, GetShardySpmdConfig(2)));
+  const auto& [optimized_module, executable] = module_and_executable;
+  EXPECT_EQ(FindInstruction(optimized_module, HloOpcode::kCustomCall), nullptr);
+  EXPECT_EQ(FindInstruction(optimized_module, HloOpcode::kAllGather), nullptr);
+  const HloInstruction* root =
+      optimized_module->entry_computation()->root_instruction();
+  ASSERT_EQ(root->opcode(), HloOpcode::kCopy);
+  EXPECT_EQ(root->operand(0)->opcode(), HloOpcode::kConstant);
+  EXPECT_EQ(optimized_module->entry_computation()
+                ->parameter_instruction(0)
+                ->user_count(),
+            0);
+
+  Literal empty_input =
+      Literal::CreateFromShape(ShapeUtil::MakeShape(F32, {0, 2}));
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<Literal> results,
+      ExecuteReplicated(
+          /*executable_provider=*/[&](int64_t) { return executable.get(); },
+          /*argument_count_provider=*/[](int64_t) { return 1; },
+          /*argument_provider=*/
+          [&](int64_t, int64_t) { return &empty_input; },
+          /*num_devices=*/2, /*run_hlo_passes=*/true));
+  ASSERT_EQ(results.size(), 2);
+  Literal expected =
+      Literal::CreateFromShape(ShapeUtil::MakeShape(F32, {0, 4}));
+  for (int64_t i = 0; i < 2; ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_TRUE(LiteralTestUtil::Equal(expected, results[i]));
   }
 }
 

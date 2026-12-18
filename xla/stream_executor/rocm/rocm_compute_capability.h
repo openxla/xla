@@ -26,7 +26,7 @@ limitations under the License.
 #include "absl/strings/match.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
-#include "xla/stream_executor/device_description.pb.h"
+#include "xla/stream_executor/rocm/rocm_compute_capability.pb.h"
 
 namespace stream_executor {
 
@@ -234,6 +234,19 @@ class RocmComputeCapability {
   bool has_bf16_transcendental_support() const { return gfx1250(); }
 
   bool has_tdm_support() const { return gfx1250(); }
+
+  // Workgroup clusters: launches with cluster dimensions, cluster IDs and the
+  // cluster barrier.
+  bool has_cluster_support() const { return gfx1250(); }
+
+  // Triton's AMD backend disables cluster multicast loads on gfx1250-strict.
+  bool has_cluster_multicast_support() const {
+    return gfx_version() == "gfx1250";
+  }
+
+  // Maximum number of workgroups in a cluster, 1 without workgroup clusters.
+  // On gfx1250 it is bounded by the workgroup mask of cluster loads.
+  int max_cluster_size() const { return gfx1250() ? 16 : 1; }
 
   int threads_per_warp() const { return gfx9_mi100_or_later() ? 64 : 32; }
 

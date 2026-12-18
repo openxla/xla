@@ -72,13 +72,13 @@ xla_cc_test(
         ":xtile_config_proto_cc",
         "//xla:status_macros",
         "//xla:xla_proto_cc",
+        "//xla/backends/gpu/core:backend_configs_proto_cc",
         "//xla/hlo/analysis:symbolic_map",
         "//xla/hlo/analysis/tiling:tile",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "//xla/hlo/testlib:verified_hlo_module",
         "//xla/hlo/utils:hlo_traversal",
-        "//xla/service/gpu:backend_configs_cc",
         "//xla/tsl/platform:test",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
@@ -92,13 +92,12 @@ xla_cc_test(
 
 cc_library(
     name = "block_level_parameters",
+    srcs = ["block_level_parameters.cc"],
     hdrs = [
         "block_level_parameters.h",
     ],
     compatible_with = get_compatible_with_portable(),
-    deps = [
-        ":xtile_config_proto_cc",
-    ],
+    deps = [":xtile_config_proto_cc"],
 )
 
 xla_cc_test(
@@ -107,6 +106,8 @@ xla_cc_test(
     deps = [
         ":block_level_parameters",
         ":xtile_config_proto_cc",
+        "//xla/tsl/util/proto:parse_text_proto",
+        "//xla/tsl/util/proto:proto_matchers",
         "@com_google_googletest//:gtest_main",
     ],
 )
