@@ -22,9 +22,11 @@ limitations under the License.
 
 #include "absl/status/status_matchers.h"
 #include "absl/strings/str_replace.h"
+#include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "ml_dtypes/include/float8.h"
 #include "tsl/platform/blocking_counter.h"
+#include "xla/backends/cpu/runtime/host_execution_abi.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -118,6 +120,48 @@ class CollectiveOpsTest : public HloTestBase {
          {"OP", op},
          {"DATATYPE", datatype}});
     return ParseAndReturnVerifiedModule(parameterized_hlo, config).value();
+  }
+
+  // Replica r sends {r + 10, r + 10}; replica i should receive
+  // {expected[i], expected[i]}.
+  void RunSyncCollectiveBroadcast(absl::string_view replica_groups,
+                                  absl::Span<const uint32_t> expected) {
+    if (test::DeviceIs(test::kCpu) &&
+        cpu::kHostExecutionAbiVersion <=
+            cpu::kLastAbiBeforeCollectiveBroadcast) {
+      GTEST_SKIP() << "collective-broadcast is not enabled at CPU host "
+                      "execution ABI version "
+                   << cpu::kHostExecutionAbiVersion;
+    }
+    constexpr absl::string_view kModuleTemplate = R"(
+      HloModule test
+
+      ENTRY test_computation {
+        replica = u32[] replica-id()
+        ten = u32[] constant(10)
+        sum = u32[] add(replica, ten)
+        p = u32[2] broadcast(sum), dimensions={}
+        ROOT res = u32[2] collective-broadcast(p), replica_groups=REPLICA_GROUPS
+      }
+    )";
+    const std::string module_str = absl::StrReplaceAll(
+        kModuleTemplate, {{"REPLICA_GROUPS", replica_groups}});
+    const int64_t num_replicas = expected.size();
+    HloModuleConfig config =
+        GetModuleConfigForTest(/*replica_count=*/num_replicas);
+    TF_ASSERT_OK_AND_ASSIGN(auto module,
+                            ParseAndReturnVerifiedModule(module_str, config));
+    TF_ASSERT_OK_AND_ASSIGN(
+        std::vector<Literal> results,
+        ExecuteReplicated(std::move(module), absl::Span<Literal* const>{},
+                          num_replicas, /*use_threads=*/true));
+    ASSERT_EQ(results.size(), num_replicas);
+    for (int64_t i = 0; i < num_replicas; ++i) {
+      EXPECT_TRUE(LiteralTestUtil::Equal(
+          LiteralUtil::CreateR1<uint32_t>({expected[i], expected[i]}),
+          results[i]))
+          << "replica " << i;
+    }
   }
 
   template <typename LiteralType>
@@ -794,6 +838,28 @@ TEST_F(CollectiveOpsTest, CollectiveBroadcast_TwoGPUs) {
                                      results[0]));
   EXPECT_TRUE(LiteralTestUtil::Equal(LiteralUtil::CreateR1<uint32_t>({11, 11}),
                                      results[1]));
+}
+
+// The async tests are skipped on CPU: HLO passes don't run here, so the async
+// pair is never converted to a sync op.
+TEST_F(CollectiveOpsTest, CollectiveBroadcast_Sync) {
+  const int64_t kNumReplicas = 4;
+  if (num_devices() < kNumReplicas) {
+    GTEST_SKIP() << "Test requires at least " << kNumReplicas << " devices ("
+                 << num_devices() << " available)";
+  }
+  // Replica 1 is first in the group, so it is the source.
+  RunSyncCollectiveBroadcast("{{1, 0, 2, 3}}", {11, 11, 11, 11});
+}
+
+TEST_F(CollectiveOpsTest, CollectiveBroadcast_SyncTwoGroups) {
+  const int64_t kNumReplicas = 4;
+  if (num_devices() < kNumReplicas) {
+    GTEST_SKIP() << "Test requires at least " << kNumReplicas << " devices ("
+                 << num_devices() << " available)";
+  }
+  // Replica 3 is the source for {3, 2} and replica 1 for {1, 0}.
+  RunSyncCollectiveBroadcast("{{3, 2}, {1, 0}}", {11, 11, 13, 13});
 }
 
 TEST_F(CollectiveOpsTest, CollectiveBroadcast_Simple) {

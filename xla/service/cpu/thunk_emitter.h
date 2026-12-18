@@ -33,6 +33,7 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/cpu/codegen/fusion_compiler.h"
 #include "xla/backends/cpu/codegen/target_machine_features.h"
+#include "xla/backends/cpu/runtime/host_execution_abi.h"
 #include "xla/backends/cpu/runtime/rng_state_resource.h"
 #include "xla/backends/cpu/runtime/sort_thunk.h"
 #include "xla/backends/cpu/runtime/thunk.h"
@@ -65,6 +66,9 @@ class ThunkEmitter {
     // kernels get linked together and might have to respect certain
     // restrictions, such as having the same module flags.
     bool is_aot_compilation = false;
+
+    // Host execution ABI version to emit thunks for.
+    int32_t host_execution_abi_version = kHostExecutionAbiVersion;
   };
 
   struct EmittedKernel {
@@ -79,7 +83,9 @@ class ThunkEmitter {
                const BufferAssignment& buffer_assignment,
                const TargetMachineFeatures& target_machine_features,
                const HloModule& hlo_module,
-               const Options& options = {/*is_aot_compilation=*/false});
+               const Options& options = {
+                   /*is_aot_compilation=*/false,
+                   /*host_execution_abi_version=*/kHostExecutionAbiVersion});
 
   // Emits HLO module entry computation as a sequence of thunks.
   absl::StatusOr<ThunkSequence> EmitEntryComputation(const HloModule& module);
@@ -180,6 +186,9 @@ class ThunkEmitter {
       const HloInstruction* instruction);
 
   absl::StatusOr<ThunkSequence> EmitAllToAllThunk(
+      const HloInstruction* instruction);
+
+  absl::StatusOr<ThunkSequence> EmitCollectiveBroadcastThunk(
       const HloInstruction* instruction);
 
   absl::StatusOr<ThunkSequence> EmitCollectivePermuteThunk(

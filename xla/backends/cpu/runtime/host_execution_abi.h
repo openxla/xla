@@ -30,6 +30,9 @@ namespace xla::cpu {
 // - A library upgrade that can change numerics (e.g. Eigen)
 constexpr int32_t kHostExecutionAbiVersion = 5;
 
+// The last ABI version without CollectiveBroadcastThunk.
+constexpr int32_t kLastAbiBeforeCollectiveBroadcast = 5;
+
 }  // namespace xla::cpu
 
 #endif  // XLA_BACKENDS_CPU_RUNTIME_HOST_EXECUTION_ABI_H_
