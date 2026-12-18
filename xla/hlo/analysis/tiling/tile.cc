@@ -113,6 +113,17 @@ std::optional<SymbolicExpr> ConvertTileExprToTileSizeExpr(
   return canonical_expr.Replace(sym_to_var);
 }
 
+bool DimTile::DependsOnVariable(VariableID var) const {
+  return offset.IsFunctionOfVariable(var) || size.IsFunctionOfVariable(var) ||
+         stride.IsFunctionOfVariable(var) ||
+         upper_bound.IsFunctionOfVariable(var);
+}
+
+bool DimTile::DependsOnVariables(llvm::ArrayRef<VariableID> variables) const {
+  return llvm::any_of(variables,
+                      [&](VariableID var) { return DependsOnVariable(var); });
+}
+
 std::string DimTile::ToString() const {
   return absl::StrCat("offset [", offset.ToString(), "], size [",
                       size.ToString(), "], stride [", stride.ToString(),
@@ -148,6 +159,8 @@ std::string OpTile::ToString(bool print_variables) const {
   auto tid_names = GetVarNames(num_dimensions, "tid_");
   auto ts_names = GetVarNames(num_dimensions, "ts_");
   auto rt_names = GetVarNames(tiling_space_->num_rt_vars(), "rt_");
+  auto multi_tile_names =
+      GetVarNames(tiling_space_->num_multi_tile_vars(), "mt_");
 
   std::string s;
   llvm::raw_string_ostream ss(s);
@@ -155,16 +168,21 @@ std::string OpTile::ToString(bool print_variables) const {
   if (print_variables) {
     // Tile IDs.
     ss << '(' << absl::StrJoin(tid_names, ", ") << ')';
-    // Runtime identifiers.
-    if (!rt_names.empty()) {
-      ss << '{' << absl::StrJoin(rt_names, ", ") << '}';
+    // Runtime and multi-tile identifiers.
+    if (!rt_names.empty() || !multi_tile_names.empty()) {
+      SmallVector<std::string, 3> var_names;
+      var_names.append(rt_names.begin(), rt_names.end());
+      var_names.append(multi_tile_names.begin(), multi_tile_names.end());
+      ss << '{' << absl::StrJoin(var_names, ", ") << '}';
     }
     ss << " ->";
   }
   SmallVector<std::string, 3> symbol_names;
-  symbol_names.reserve(ts_names.size() + rt_names.size());
+  symbol_names.reserve(ts_names.size() + rt_names.size() +
+                       multi_tile_names.size());
   symbol_names.append(ts_names.begin(), ts_names.end());
   symbol_names.append(rt_names.begin(), rt_names.end());
+  symbol_names.append(multi_tile_names.begin(), multi_tile_names.end());
   auto print_expr = [&](SymbolicExpr expr) {
     ss << expr.ToString(tid_names, symbol_names);
   };
@@ -245,6 +263,43 @@ SmallVector<SymbolicExpr> OpTile::upper_bounds(DimTileType type) const {
   return upper_bounds;
 }
 
+SmallVector<VariableID> OpTile::GetMultiTileVarIds() const {
+  SmallVector<VariableID> active;
+  const int64_t num_dims = tiling_space_->num_dimensions();
+  const int64_t num_rt_vars = tiling_space_->num_rt_vars();
+  for (const TilingSpace::MultiTileVarInfo& mtv :
+       tiling_space_->multi_tile_vars()) {
+    VariableID var_id = 2 * num_dims + num_rt_vars + mtv.id;
+    if (DependsOnVariables({var_id})) {
+      active.push_back(var_id);
+    }
+  }
+  return active;
+}
+
+bool OpTile::is_multi_tile() const { return !GetMultiTileVarIds().empty(); }
+
+SmallVector<VariableID> OpTile::GetIndexTensorRTVarIds() const {
+  SmallVector<VariableID> active;
+  const int64_t num_dims = tiling_space_->num_dimensions();
+  for (const TilingSpace::RTVarInfo& rt_var : tiling_space_->rt_vars()) {
+    if (!rt_var.is_index_tensor()) {
+      continue;
+    }
+    VariableID var_id = 2 * num_dims + rt_var.id;
+    for (const DimTile& dim_tile : dim_tiles_) {
+      if (dim_tile.DependsOnVariable(var_id)) {
+        active.push_back(var_id);
+        break;
+      }
+    }
+  }
+  return active;
+}
+
+bool OpTile::HasIndexTensorRTVars() const {
+  return !GetIndexTensorRTVarIds().empty();
+}
 absl::StatusOr<llvm::SmallVector<int64_t>> OpTile::GetStaticTileSizes() const {
   return ConvertSymbolicExprsToInts(sizes());
 }
@@ -271,13 +326,8 @@ void OpTile::Replace(const llvm::DenseMap<SymbolicExpr, SymbolicExpr>& map) {
 bool OpTile::DependsOnVariables(llvm::ArrayRef<VariableID> variables) const {
   for (const DimTile& dim_tile :
        llvm::concat<const DimTile>(dim_tiles_, replica_ids_)) {
-    for (SymbolicExpr expr : {dim_tile.offset, dim_tile.size, dim_tile.stride,
-                              dim_tile.upper_bound}) {
-      for (VariableID var : variables) {
-        if (expr.IsFunctionOfVariable(var)) {
-          return true;
-        }
-      }
+    if (dim_tile.DependsOnVariables(variables)) {
+      return true;
     }
   }
   for (const auto& [expr, range] : constraints_) {
@@ -368,9 +418,8 @@ void OpTile::AddConstraint(SymbolicExpr expr, Interval range) {
 
 OpTile OpTile::CloneWithNewDims(
     llvm::SmallVector<DimTile> new_dim_tiles) const {
-  OpTile ret{*tiling_space_, std::move(new_dim_tiles), replica_ids_,
-             constraints_};
-  return ret;
+  return OpTile{*tiling_space_, std::move(new_dim_tiles), replica_ids_,
+                constraints_};
 }
 
 OpTile OpTile::CloneWithNewTilingSpace(const TilingSpace& new_space) const {

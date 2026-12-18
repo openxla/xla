@@ -1565,6 +1565,9 @@ TEST_F(TilingSpaceTest, ReduceWindowRegistersOnlyParallelOutputDims) {
           hlo: %rw = f32[4,7,9]{2,1,0} reduce-window(%operand, %init), window={size=1x3x2 stride=1x2x1}, to_apply=%add
         2 type: parallel size: 9 dim ID:2
           hlo: %rw = f32[4,7,9]{2,1,0} reduce-window(%operand, %init), window={size=1x3x2 stride=1x2x1}, to_apply=%add
+    Multi-tile variables:
+        mt_0 bounds: [0, 2] hlo: %rw = f32[4,7,9]{2,1,0} reduce-window(%operand, %init), window={size=1x3x2 stride=1x2x1}, to_apply=%add
+        mt_1 bounds: [0, 1] hlo: %rw = f32[4,7,9]{2,1,0} reduce-window(%operand, %init), window={size=1x3x2 stride=1x2x1}, to_apply=%add
     Root tiles:
         0 root tile:  offsets [tid_0 * ts_0, tid_1 * ts_1, tid_2 * ts_2] sizes [ts_0, ts_1, ts_2] strides [1, 1, 1] upper bounds [4, 7, 9]
   )"));
@@ -1592,6 +1595,9 @@ TEST_F(TilingSpaceTest, ReduceWindowBaseDilationIsSupported) {
     Dimensions:
         0 type: parallel size: 14 dim ID:0 hlo: %rw = f32[14,7]{1,0} reduce-window(%operand, %init), window={size=2x2 lhs_dilate=2x1}, to_apply=%add
         1 type: parallel size: 7 dim ID:1 hlo: %rw = f32[14,7]{1,0} reduce-window(%operand, %init), window={size=2x2 lhs_dilate=2x1}, to_apply=%add
+    Multi-tile variables:
+        mt_0 bounds: [0, 1] hlo: %rw = f32[14,7]{1,0} reduce-window(%operand, %init), window={size=2x2 lhs_dilate=2x1}, to_apply=%add
+        mt_1 bounds: [0, 1] hlo: %rw = f32[14,7]{1,0} reduce-window(%operand, %init), window={size=2x2 lhs_dilate=2x1}, to_apply=%add
     Root tiles:
         0 root tile:  offsets [tid_0 * ts_0, tid_1 * ts_1] sizes [ts_0, ts_1] strides [1, 1] upper bounds [14, 7]
   )"));
@@ -1619,6 +1625,9 @@ TEST_F(TilingSpaceTest, ReduceWindowReversalIsSupported) {
     Dimensions:
         0 type: parallel size: 7 dim ID:0 hlo: %rw = f32[7,7]{1,0} reduce-window(%operand, %init), window={size=2x2 rhs_reversal=1x0}, to_apply=%add
         1 type: parallel size: 7 dim ID:1 hlo: %rw = f32[7,7]{1,0} reduce-window(%operand, %init), window={size=2x2 rhs_reversal=1x0}, to_apply=%add
+    Multi-tile variables:
+        mt_0 bounds: [0, 1] hlo: %rw = f32[7,7]{1,0} reduce-window(%operand, %init), window={size=2x2 rhs_reversal=1x0}, to_apply=%add
+        mt_1 bounds: [0, 1] hlo: %rw = f32[7,7]{1,0} reduce-window(%operand, %init), window={size=2x2 rhs_reversal=1x0}, to_apply=%add
     Root tiles:
         0 root tile:  offsets [tid_0 * ts_0, tid_1 * ts_1] sizes [ts_0, ts_1] strides [1, 1] upper bounds [7, 7]
   )"));
@@ -1650,6 +1659,8 @@ TEST_F(TilingSpaceTest, VariadicReduceWindowIsSupported) {
   EXPECT_THAT(*tiling_space, MatchString(R"(
     Dimensions:
         0 type: parallel size: 7 dim ID:0 hlo: %rw = (f32[7]{0}, f32[7]{0}) reduce-window(%p0, %p1, %c0, %c0), window={size=2}, to_apply=%add_pair
+    Multi-tile variables:
+        mt_0 bounds: [0, 1] hlo: %rw = (f32[7]{0}, f32[7]{0}) reduce-window(%p0, %p1, %c0, %c0), window={size=2}, to_apply=%add_pair
     Root tiles:
         0 root tile:  offsets [tid_0 * ts_0] sizes [ts_0] strides [1] upper bounds [7]
         1 root tile:  offsets [tid_0 * ts_0] sizes [ts_0] strides [1] upper bounds [7]
@@ -1688,6 +1699,8 @@ TEST_F(TilingSpaceTest, InteriorVariadicReduceWindowIsSupported) {
   EXPECT_THAT(*tiling_space, MatchString(R"(
     Dimensions:
         0 type: parallel size: 7 dim ID:0 hlo: %gte = f32[7]{0} get-tuple-element(%rw), index=0
+    Multi-tile variables:
+        mt_0 bounds: [0, 1] hlo: %rw = (f32[7]{0}, f32[7]{0}) reduce-window(%p0, %p1, %c0, %c0), window={size=2}, to_apply=%add_pair
     Root tiles:
         0 root tile:  offsets [tid_0 * ts_0] sizes [ts_0] strides [1] upper bounds [7]
   )"));
@@ -2242,6 +2255,93 @@ TEST_F(TilingSpaceTest,
   EXPECT_THAT(candidate_tilings, Contains(ElementsAre(2, 4, 4, 2)));
   EXPECT_THAT(candidate_tilings, Not(Contains(ElementsAre(4, 2, 1, 1))));
   EXPECT_THAT(candidate_tilings, Not(Contains(ElementsAre(2, 4, 8, 2))));
+}
+TEST_F(TilingSpaceTest, MultiTileVarsCloneAndSimplify) {
+  HloInstruction* root = ParseAndGetRoot(R"hlo(
+    HloModule m
+    add_fn {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT sum = f32[] add(lhs, rhs)
+    }
+    ENTRY e {
+      p0 = f32[16] parameter(0)
+      init = f32[] constant(0)
+      ROOT rw = f32[14] reduce-window(p0, init), window={size=3}, to_apply=add_fn
+    }
+  )hlo");
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
+  ASSERT_OK_AND_ASSIGN(auto space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+
+  EXPECT_EQ(space->num_multi_tile_vars(), 1);
+  auto mt_info = space->GetMultiTileVarInfo(*root, /*dim=*/0);
+  ASSERT_TRUE(mt_info.has_value());
+  EXPECT_EQ((*mt_info)->id, 0);
+  EXPECT_EQ((*mt_info)->bounds, (Interval{0, 2}));
+
+  // Clone deep-copies multi_tile_vars_.
+  std::unique_ptr<TilingSpace> cloned = space->Clone();
+  auto cloned_mt = cloned->GetMultiTileVarInfo(*root, /*dim=*/0);
+  ASSERT_TRUE(cloned_mt.has_value());
+  EXPECT_NE(*mt_info, *cloned_mt);
+  EXPECT_EQ((*cloned_mt)->bounds, (Interval{0, 2}));
+
+  // AssignTileSizes only takes parallel/sequential dims (not multi_tile_vars_)
+  // and SimplifyExpressions uses multi_tile_vars_ bounds [0, 2]
+  // (e.g. mt_0 / 4 == 0).
+  ASSERT_OK(cloned->AssignTileSizes({4}));
+  // D = 1, R = 0, M = 1 -> symbol 0 is ts_0, symbol 1 is mt_0.
+  SymbolicExpr mt0 = CreateSymbolExpr(/*id=*/1, /*num_dims=*/1, &mlir_context_);
+  SymbolicExpr c4 = CreateSymbolicConstant(4, &mlir_context_);
+  auto simplified = cloned->SimplifyExpressions({mt0.floorDiv(c4)});
+  EXPECT_FALSE(simplified.is_known_empty);
+  ASSERT_EQ(simplified.expressions.size(), 1);
+  EXPECT_TRUE(simplified.expressions[0].IsConstantValue(0));
+}
+
+TEST_F(TilingSpaceTest, MultiTileRTVarsClone) {
+  HloInstruction* root = ParseAndGetRoot(R"hlo(
+    HloModule m
+    ENTRY e {
+      p0 = f32[16] parameter(0)
+      ROOT neg = f32[16] negate(p0)
+    }
+  )hlo");
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
+  ASSERT_OK_AND_ASSIGN(auto space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+
+  space->AppendRTVar(root, /*operand_id=*/0, root->operand(0),
+                     /*upper_bound=*/10,
+                     TilingSpace::RTVarInfo::IndexVectorSlice{/*dim=*/1,
+                                                              /*index=*/0});
+  space->AppendRTVar(root, /*operand_id=*/0, root->operand(0),
+                     /*upper_bound=*/20,
+                     TilingSpace::RTVarInfo::IndexVectorSlice{/*dim=*/1,
+                                                              /*index=*/1});
+
+  EXPECT_EQ(space->num_rt_vars(), 2);
+  EXPECT_EQ(space->GetRTVarInfos(*root, /*operand_id=*/0).size(), 2);
+  auto rt0 =
+      space->GetRTVarInfo(*root, /*operand_id=*/0, /*index_vector_coord=*/0);
+  auto rt1 =
+      space->GetRTVarInfo(*root, /*operand_id=*/0, /*index_vector_coord=*/1);
+  ASSERT_TRUE(rt0.has_value());
+  ASSERT_TRUE(rt1.has_value());
+  EXPECT_TRUE((*rt0)->is_index_tensor());
+  EXPECT_EQ((*rt0)->index_vector_slice->dim, 1);
+  EXPECT_EQ((*rt0)->index_vector_slice->index, 0);
+  EXPECT_EQ((*rt1)->index_vector_slice->dim, 1);
+  EXPECT_EQ((*rt1)->index_vector_slice->index, 1);
+
+  std::unique_ptr<TilingSpace> cloned = space->Clone();
+  EXPECT_EQ(cloned->GetRTVarInfos(*root, /*operand_id=*/0).size(), 2);
+  auto cloned_rt1 =
+      cloned->GetRTVarInfo(*root, /*operand_id=*/0, /*index_vector_coord=*/1);
+  ASSERT_TRUE(cloned_rt1.has_value());
+  EXPECT_TRUE((*cloned_rt1)->is_index_tensor());
+  EXPECT_EQ((*cloned_rt1)->index_vector_slice->index, 1);
 }
 }  // namespace
 }  // namespace xla

@@ -56,6 +56,15 @@ limitations under the License.
 #include "xla/util.h"
 
 namespace xla::cpu {
+namespace {
+
+bool IsMsanEnabled(
+    const CompilationResultProto::SanitizerOptions& sanitizer_options) {
+  return sanitizer_options.msan_enabled() ||
+         sanitizer_options.msan_track_origins() > 0;
+}
+
+}  // namespace
 
 CpuAotCompilationOptions::CpuAotCompilationOptions(
     std::string triple, std::string cpu_name, std::string features,
@@ -93,7 +102,8 @@ CpuAotCompilationResult::Create(
     absl::string_view function_name, std::vector<ObjFileProto> obj_files,
     std::vector<SymbolProto> symbols, const ThunkSequence& thunks,
     std::unique_ptr<FunctionLibrary> function_library,
-    TargetMachineOptionsProto target_machine_options, std::string data_layout) {
+    TargetMachineOptionsProto target_machine_options, std::string data_layout,
+    std::optional<CompilationResultProto::SanitizerOptions> sanitizer_options) {
   ThunkSequenceSerDesProtobuf thunk_sequence_serdes(
       hlo_module, &buffer_assignment->Allocations());
   ABSL_ASSIGN_OR_RETURN(ThunkSequenceProto thunk_proto,
@@ -122,7 +132,8 @@ CpuAotCompilationResult::Create(
       hlo_module, buffer_assignment, function_name, std::move(obj_files),
       std::move(symbols), thunk_proto, std::move(temp_allocation_index),
       std::move(buffer_allocation_infos), std::move(function_library),
-      std::move(target_machine_options), std::move(data_layout)));
+      std::move(target_machine_options), std::move(data_layout),
+      std::move(sanitizer_options)));
 }
 
 CpuAotCompilationResult::CpuAotCompilationResult(
@@ -132,7 +143,8 @@ CpuAotCompilationResult::CpuAotCompilationResult(
     std::optional<size_t> temp_allocation_index,
     std::vector<BufferAllocationInfo> buffer_allocation_infos,
     std::unique_ptr<FunctionLibrary> function_library,
-    TargetMachineOptionsProto target_machine_options, std::string data_layout)
+    TargetMachineOptionsProto target_machine_options, std::string data_layout,
+    std::optional<CompilationResultProto::SanitizerOptions> sanitizer_options)
     : temp_allocation_index_(temp_allocation_index),
       buffer_allocation_infos_(std::move(buffer_allocation_infos)),
       function_library_(std::move(function_library)) {
@@ -143,6 +155,9 @@ CpuAotCompilationResult::CpuAotCompilationResult(
   proto_.set_entry_function_name(function_name);
   *proto_.mutable_target_machine_options() = std::move(target_machine_options);
   proto_.set_data_layout(std::move(data_layout));
+  if (sanitizer_options.has_value()) {
+    *proto_.mutable_sanitizer_options() = std::move(*sanitizer_options);
+  }
   for (ObjFileProto& obj_file : obj_files) {
     *proto_.add_object_files() = std::move(obj_file);
   }
@@ -218,12 +233,21 @@ CpuAotCompilationResult::LoadExecutableImpl(bool embed_ir_in_executable) && {
       TargetMachineOptions target_machine_options,
       TargetMachineOptions::FromProto(proto_.target_machine_options()));
 
+  if (function_library_ != nullptr) {
+    function_library_->set_is_msan_instrumented(
+        IsMsanEnabled(proto_.sanitizer_options()));
+  }
+
   ABSL_ASSIGN_OR_RETURN(
       cpu_executable,
       CpuExecutable::Create(std::move(function_library_),
                             std::move(buffer_assignment), std::move(module),
                             std::move(*thunks), std::move(constants),
                             target_machine_options, proto_.data_layout()));
+
+  if (proto_.has_sanitizer_options()) {
+    cpu_executable->set_sanitizer_options(proto_.sanitizer_options());
+  }
 
   // Match CpuCompiler: embed the HloProto only when requested. Snapshot
   // dumping also dereferences hlo_proto(), so attach it then as well.

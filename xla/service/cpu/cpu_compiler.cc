@@ -80,11 +80,15 @@ limitations under the License.
 #include "xla/backends/cpu/codegen/kernel_api_ir_builder.h"
 #include "xla/backends/cpu/codegen/target_machine_features.h"
 #include "xla/backends/cpu/constant_allocation.h"
+#include "xla/backends/cpu/core/backend_config.pb.h"
+#include "xla/backends/cpu/core/cpu_options.h"
+#include "xla/backends/cpu/core/metrics.h"
 #include "xla/backends/cpu/custom_fusion_configs.h"
 #include "xla/backends/cpu/export_hlo.h"
 #include "xla/backends/cpu/runtime/function_library.h"
 #include "xla/backends/cpu/runtime/thunk.h"
 #include "xla/backends/cpu/target_machine_options.h"
+#include "xla/backends/cpu/thunk_emitter/thunk_emitter.h"
 #include "xla/backends/cpu/transforms/collectives/all_reduce_combiner.h"
 #include "xla/backends/cpu/transforms/conv_canonicalization.h"
 #include "xla/backends/cpu/transforms/cpu_instruction_fusion.h"
@@ -193,18 +197,14 @@ limitations under the License.
 #include "xla/service/call_graph.h"
 #include "xla/service/compiled_module.h"
 #include "xla/service/compiler.h"
-#include "xla/service/cpu/backend_config.pb.h"
 #include "xla/service/cpu/cpu_aot_compilation_result.h"
 #include "xla/service/cpu/cpu_aot_loader.h"
 #include "xla/service/cpu/cpu_executable.h"
 #include "xla/service/cpu/cpu_float_support.h"
-#include "xla/service/cpu/cpu_options.h"
 #include "xla/service/cpu/dot_op_emitter.h"
 #include "xla/service/cpu/executable.pb.h"
 #include "xla/service/cpu/function_library_loader.h"
-#include "xla/service/cpu/metrics.h"
 #include "xla/service/cpu/orc_function_library_loader.h"
-#include "xla/service/cpu/thunk_emitter.h"
 #include "xla/service/cpu_gpu_shape_verifier.h"
 #include "xla/service/dump.h"
 #include "xla/service/dynamic_dimension_inference.h"
@@ -242,10 +242,10 @@ limitations under the License.
 #endif
 
 #ifdef XLA_ONEDNN
+#include "xla/backends/cpu/libraries/onednn/onednn_float_support.h"
 #include "xla/backends/cpu/transforms/onednn_contraction_rewriter.h"
 #include "xla/backends/cpu/transforms/onednn_ops_rewriter.h"
 #include "xla/hlo/transforms/simplifiers/simplify_fp_conversions.h"
-#include "xla/service/cpu/onednn_float_support.h"
 #endif  // XLA_ONEDNN
 
 namespace xla {
@@ -1501,6 +1501,14 @@ CpuCompiler::CompileCpuExecutable(std::unique_ptr<HloModule> module,
 
   std::unique_ptr<LlvmMultipleModuleCompiler> llvm_module_compiler;
 
+  std::optional<CompilationResultProto::SanitizerOptions> sanitizer_options;
+  if (ir_compiler->options().msan_enabled) {
+    sanitizer_options.emplace();
+    sanitizer_options->set_msan_enabled(true);
+    sanitizer_options->set_msan_track_origins(
+        ir_compiler->options().msan_track_origins);
+  }
+
   // We don't want to JIT in AOT compilation mode.
   if (!is_aot_compilation) {
     // Options for orchestrating the JIT compilation process.
@@ -1669,6 +1677,11 @@ CpuCompiler::CompileCpuExecutable(std::unique_ptr<HloModule> module,
         return std::move(*llvm_module_compiler).Compile(compiled_symbols);
       }));
 
+  if (function_library != nullptr) {
+    function_library->set_is_msan_instrumented(
+        sanitizer_options.has_value() && sanitizer_options->msan_enabled());
+  }
+
   // Create constant allocations from the buffer assignment.
   ABSL_ASSIGN_OR_RETURN(std::vector<ConstantAllocation> constants,
                         CreateConstantAllocations(*assignment));
@@ -1703,6 +1716,10 @@ CpuCompiler::CompileCpuExecutable(std::unique_ptr<HloModule> module,
   // export them to AOT compilation result.
   cpu_executable->set_symbol_type_id_to_function_type_id(
       symbol_type_id_to_function_type_id);
+
+  if (sanitizer_options.has_value()) {
+    cpu_executable->set_sanitizer_options(std::move(*sanitizer_options));
+  }
 
   if (embed_ir_in_executable) {
     cpu_executable->set_ir_module_string(ir_module_string);
@@ -1806,6 +1823,12 @@ CpuCompiler::CompileAheadOfTime(std::unique_ptr<HloModule> hlo_module,
   }
   const CpuAotCompilationOptions& options =
       static_cast<const CpuAotCompilationOptions&>(aot_options);
+  if (options.sanitize_memory_track_origins() < 0 ||
+      options.sanitize_memory_track_origins() > 2) {
+    return InvalidArgument(
+        "sanitize_memory_track_origins must be 0, 1 or 2; got %d",
+        options.sanitize_memory_track_origins());
+  }
   // Like the JIT path, let callers cross-compile without initializing the LLVM
   // targets themselves.
   IrCompiler::InitializeTargets();
@@ -1965,7 +1988,8 @@ CpuCompiler::CompileAheadOfTimeThunks(
       cpu_executable->get_compiled_symbols_proto(), thunk_sequence,
       std::move(*cpu_executable).consume_function_library(),
       cpu_executable->target_machine_options().ToProto(),
-      target_machine->createDataLayout().getStringRepresentation());
+      target_machine->createDataLayout().getStringRepresentation(),
+      cpu_executable->sanitizer_options());
 }
 
 se::Platform::Id CpuCompiler::PlatformId() const {
@@ -2011,7 +2035,7 @@ absl::StatusOr<std::unique_ptr<CompiledModule>> CpuCompiler::Export(
       std::move(compiled_symbols_proto), *thunk_sequence,
       std::move(function_library),
       cpu_executable->target_machine_options().ToProto(),
-      cpu_executable->data_layout());
+      cpu_executable->data_layout(), cpu_executable->sanitizer_options());
 }
 
 absl::StatusOr<std::unique_ptr<CompiledModule>>

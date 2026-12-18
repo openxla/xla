@@ -19,6 +19,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -68,6 +69,29 @@ class TilePropagationTest : public HloHardwareIndependentTestBase {
     CHECK_OK(module_or);
     module_ = std::move(module_or.value());
     return module_->entry_computation()->root_instruction();
+  }
+
+  absl::StatusOr<std::unique_ptr<TilingSpace>> PropagateToConcat(
+      absl::string_view hlo_text, absl::Span<const int64_t> tile_sizes = {}) {
+    HloInstruction* slice = ParseAndGetRoot(hlo_text);
+    absl::StatusOr<std::unique_ptr<TilingSpace>> space = TilingSpace::Create(
+        *HloFusionAdaptor::ForInstruction(slice), &mlir_context_);
+    if (!space.ok()) return space.status();
+    if (!tile_sizes.empty()) {
+      if (absl::Status s = (*space)->AssignTileSizes(tile_sizes); !s.ok()) {
+        return s;
+      }
+    }
+    absl::StatusOr<Tiles> slice_operands =
+        PropagateTileToInput(**space, *slice, (*space)->tiled_roots()[0], 0);
+    if (!slice_operands.ok()) return slice_operands.status();
+    if (absl::Status s = PropagateTileToInput(**space, *slice->operand(0),
+                                              (*slice_operands)[0], 0)
+                             .status();
+        !s.ok()) {
+      return s;
+    }
+    return space;
   }
 
   mlir::MLIRContext mlir_context_;
@@ -2741,6 +2765,112 @@ TEST_F(TilePropagationTest, ConcatenateRejectsNonPositiveTileSizeSymbolic) {
   }
 }
 
+TEST_F(TilePropagationTest, ConcatenateRejectsInvalidStride) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+    HloModule m
+    ENTRY e {
+      p0 = f32[16] parameter(0)
+      p1 = f32[32] parameter(1)
+      ROOT concatenate = f32[48] concatenate(p0, p1), dimensions={0}
+    }
+  )");
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                          &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({4}));
+  const OpTile& root_tile = tiling_space->tiled_roots()[0];
+
+  auto make_tile_with_stride = [&](SymbolicExpr stride) {
+    return OpTile{*tiling_space, root_tile.offsets(), root_tile.sizes(),
+                  SmallVector<SymbolicExpr, 1>{stride},
+                  root_tile.upper_bounds()};
+  };
+
+  EXPECT_THAT(PropagateTileToInput(
+                  *tiling_space, *root,
+                  make_tile_with_stride(CreateDimExpr(0, &mlir_context_)), 0),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("is not a constant.")));
+
+  for (int64_t bad_stride : {0, -2}) {
+    EXPECT_THAT(
+        PropagateTileToInput(*tiling_space, *root,
+                             make_tile_with_stride(CreateSymbolicConstant(
+                                 bad_stride, &mlir_context_)),
+                             0),
+        StatusIs(absl::StatusCode::kFailedPrecondition,
+                 HasSubstr(absl::StrCat("The tile stride ", bad_stride,
+                                        " must be positive."))));
+  }
+
+  EXPECT_THAT(PropagateTileToInput(
+                  *tiling_space, *root,
+                  make_tile_with_stride(CreateSymbolicConstant(
+                      std::numeric_limits<int64_t>::max(), &mlir_context_)),
+                  0),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("overflows int64_t.")));
+}
+
+constexpr absl::string_view kConcatStride2Hlo = R"(
+  HloModule m
+  ENTRY e {
+    p0 = f32[4] parameter(0)
+    p1 = f32[4] parameter(1)
+    cat = f32[8] concatenate(p0, p1), dimensions={0}
+    ROOT s = f32[4] slice(cat), slice={[0:8:2]}
+  }
+)";
+
+TEST_F(TilePropagationTest,
+       ConcatenateStride2SymbolicRequiresTileSpanAlignment) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> space,
+                       PropagateToConcat(kConcatStride2Hlo));
+  EXPECT_TRUE(space->IsSatisfiedBy({1}));
+  EXPECT_TRUE(space->IsSatisfiedBy({2}));
+  EXPECT_FALSE(space->IsSatisfiedBy({4}));
+}
+
+TEST_F(TilePropagationTest, ConcatenateStride2AllowsAlignedTileSpan) {
+  EXPECT_OK(PropagateToConcat(kConcatStride2Hlo, {2}));
+}
+
+TEST_F(TilePropagationTest, ConcatenateStride2RejectsMisalignedTileSpan) {
+  EXPECT_THAT(PropagateToConcat(kConcatStride2Hlo, {4}),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("tile span 8 (size 4 * stride 2)")));
+}
+
+constexpr absl::string_view kConcatStride3Hlo = R"(
+  HloModule m
+  ENTRY e {
+    p0 = f32[4] parameter(0)
+    p1 = f32[4] parameter(1)
+    cat = f32[8] concatenate(p0, p1), dimensions={0}
+    ROOT s = f32[3] slice(cat), slice={[0:8:3]}
+  }
+)";
+
+// Size 1 is still valid when stride does not divide operand size because a
+// 1-element tile cannot cross an operand boundary.
+TEST_F(TilePropagationTest, ConcatenateStride3SymbolicAllowsOnlyUnitTileSize) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> space,
+                       PropagateToConcat(kConcatStride3Hlo));
+  EXPECT_TRUE(space->IsSatisfiedBy({1}));
+  EXPECT_FALSE(space->IsSatisfiedBy({2}));
+}
+
+TEST_F(TilePropagationTest, ConcatenateStride3AllowsUnitTileSize) {
+  EXPECT_OK(PropagateToConcat(kConcatStride3Hlo, {1}));
+}
+
+TEST_F(TilePropagationTest, ConcatenateStride3RejectsMisalignedTileSpan) {
+  EXPECT_THAT(PropagateToConcat(kConcatStride3Hlo, {2}),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("tile span 6 (size 2 * stride 3)")));
+}
+
 TEST_F(TilePropagationTest, CanPropagateToInputOfScanOp) {
   HloInstruction* root = ParseAndGetRoot(R"(
     HloModule m
@@ -3541,12 +3671,12 @@ TEST_F(TilePropagationTest,
   EXPECT_THAT(PropagateTileToInput(*symbolic_space, *root,
                                    symbolic_space->tiled_roots()[0], 0),
               IsOkAndHolds(MatchToString(R"(
-    0) (tid_0, tid_1)
-         -> offsets [tid_0 * ts_0 * 2 - 1, tid_1 * ts_1]
-            sizes [ts_0 + 2, ts_1 + 1]
+    0) (tid_0, tid_1){mt_0, mt_1}
+         -> offsets [tid_0 * ts_0 * 2 + mt_0 * 2 - 1, tid_1 * ts_1 + mt_1]
+            sizes [ts_0, ts_1]
             strides [2, 1]
             upper bounds [15, 11]
-    1) (tid_0, tid_1)
+    1) (tid_0, tid_1){mt_0, mt_1}
          -> offsets []
             sizes []
             strides []
@@ -3559,12 +3689,12 @@ TEST_F(TilePropagationTest,
   EXPECT_THAT(PropagateTileToInput(*concrete_space, *root,
                                    concrete_space->tiled_roots()[0], 0),
               IsOkAndHolds(MatchToString(R"(
-    0) (tid_0, tid_1)
-         -> offsets [tid_0 * 8 - 1, tid_1 * 8]
-            sizes [8, 16]
+    0) (tid_0, tid_1){mt_0, mt_1}
+         -> offsets [tid_0 * 8 + mt_0 * 2 - 1, tid_1 * 8 + mt_1]
+            sizes [4, 8]
             strides [2, 1]
             upper bounds [15, 11]
-    1) (tid_0, tid_1)
+    1) (tid_0, tid_1){mt_0, mt_1}
          -> offsets []
             sizes []
             strides []
@@ -3595,12 +3725,12 @@ TEST_F(TilePropagationTest,
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root,
                                    tiling_space->tiled_roots()[0], 0),
               IsOkAndHolds(MatchToString(R"(
-    0) (tid_0, tid_1)
-         -> offsets [tid_0 * 4 + 1, tid_1 * 8]
-            sizes [8, 8]
+    0) (tid_0, tid_1){mt_0}
+         -> offsets [tid_0 * 4 + mt_0 + 1, tid_1 * 8]
+            sizes [4, 8]
             strides [1, 1]
             upper bounds [14, 10]
-    1) (tid_0, tid_1)
+    1) (tid_0, tid_1){mt_0}
          -> offsets []
             sizes []
             strides []
@@ -3650,20 +3780,65 @@ TEST_F(TilePropagationTest,
   ASSERT_OK_AND_ASSIGN(
       Tiles reshape_operands,
       PropagateTileToInput(*tiling_space, *reshape, rw_operands[0], 0));
-  EXPECT_THAT(
-      PropagateTileToInput(*tiling_space, *gather, reshape_operands[0], 0),
-      IsOkAndHolds(MatchToString(R"(
-    0) (tid_0, tid_1, tid_2, tid_3){rt_0}
-         -> offsets [rt_0, tid_2 * 1024]
-            sizes [8, 1024]
-            strides [1, 1]
-            upper bounds [rt_0 + 8, tid_2 * 1024 + 1024]
-    1) (tid_0, tid_1, tid_2, tid_3){rt_0}
-         -> offsets [0, 0]
-            sizes [1, 1]
-            strides [1, 1]
-            upper bounds [1, 1]
-  )")));
+  ASSERT_OK_AND_ASSIGN(
+      Tiles gather_operands,
+      PropagateTileToInput(*tiling_space, *gather, reshape_operands[0], 0));
+  ASSERT_EQ(gather_operands.size(), 2);
+  EXPECT_TRUE(gather_operands[0].is_multi_tile());
+  EXPECT_FALSE(gather_operands[1].is_multi_tile());
+}
+
+TEST_F(TilePropagationTest,
+       ReduceWindowBatchedProducersTransposeCwiseBroadcast) {
+  HloInstruction* fusion = ParseAndGetRoot(R"hlo(
+    HloModule m
+    add_fn {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT sum = f32[] add(lhs, rhs)
+    }
+    f {
+      p0 = f32[10,16] parameter(0)
+      bias = f32[10] parameter(1)
+      tr = f32[16,10] transpose(p0), dimensions={1,0}
+      bcast = f32[16,10] broadcast(bias), dimensions={1}
+      add = f32[16,10] add(tr, bcast)
+      init = f32[] constant(0)
+      ROOT rw = f32[14,10] reduce-window(add, init),
+        window={size=3x1 stride=1x1}, to_apply=add_fn
+    }
+    ENTRY e {
+      p0 = f32[10,16] parameter(0)
+      bias = f32[10] parameter(1)
+      ROOT fusion = f32[14,10] fusion(p0, bias), kind=kCustom, calls=f
+    }
+  )hlo");
+  const HloComputation* fused = fusion->fused_instructions_computation();
+  const HloInstruction* rw = fused->root_instruction();
+  const HloInstruction* add = rw->operand(0);
+  const HloInstruction* tr = add->operand(0);
+  const HloInstruction* bcast = add->operand(1);
+
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({4, 8}));
+  ASSERT_OK_AND_ASSIGN(Tiles rw_operands,
+                       PropagateTileToInput(*tiling_space, *rw,
+                                            tiling_space->tiled_roots()[0], 0));
+  ASSERT_OK_AND_ASSIGN(
+      Tiles add_operands,
+      PropagateTileToInput(*tiling_space, *add, rw_operands[0], 0));
+  ASSERT_OK_AND_ASSIGN(
+      Tiles tr_operands,
+      PropagateTileToInput(*tiling_space, *tr, add_operands[0], 0));
+  EXPECT_TRUE(tr_operands[0].is_multi_tile());
+
+  // `bias` broadcasts along dim 1 (window size 1), so mt_0 is dropped!
+  ASSERT_OK_AND_ASSIGN(
+      Tiles bcast_operands,
+      PropagateTileToInput(*tiling_space, *bcast, add_operands[1], 0));
+  EXPECT_FALSE(bcast_operands[0].is_multi_tile());
 }
 
 TEST_F(TilePropagationTest,
@@ -3689,12 +3864,12 @@ TEST_F(TilePropagationTest,
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root,
                                    tiling_space->tiled_roots()[0], 0),
               IsOkAndHolds(MatchToString(R"(
-    0) (tid_0)
-         -> offsets [tid_0]
-            sizes [4]
-            strides [2]
+    0) (tid_0){mt_0}
+         -> offsets [mt_0 * 2 + tid_0]
+            sizes [1]
+            strides [1]
             upper bounds [16]
-    1) (tid_0)
+    1) (tid_0){mt_0}
          -> offsets []
             sizes []
             strides []
@@ -3728,12 +3903,12 @@ TEST_F(TilePropagationTest,
                   *tiling_space, *root,
                   output_tile.CloneWithNewDims(std::move(dim_tiles)), 0),
               IsOkAndHolds(MatchToString(R"(
-    0) (tid_0)
-         -> offsets [tid_0 * ts_0 * 2 - 1]
-            sizes [tid_0 * ts_0 * 2 - tid_0 * 2 + ts_0 * 2 + 3]
-            strides [1]
+    0) (tid_0){mt_0}
+         -> offsets [tid_0 * ts_0 * 2 + mt_0 * 2 - 1]
+            sizes [ts_0]
+            strides [tid_0 * 2 + 2]
             upper bounds [15]
-    1) (tid_0)
+    1) (tid_0){mt_0}
          -> offsets []
             sizes []
             strides []

@@ -144,6 +144,37 @@ class TilingSpace {
     Interval bounds;
     // HLO instruction that defines the runtime variable.
     const HloInstruction* hlo;
+    struct IndexVectorSlice {
+      // Dimension of the indices tensor that holds the coordinate vector.
+      int64_t dim;
+      // Coordinate along `dim` that this runtime variable extracts
+      // (e.g. 0 for `indices[:, 0]`, 1 for `indices[:, 1]`).
+      int64_t index;
+    };
+
+    // For multi-tile index RTVars (gather `start_indices` or scatter
+    // `scatter_indices`), identifies the slice along `index_vector_dim` of the
+    // indices tensor. `std::nullopt` for scalar or non-multi-tile RTVars
+    // (e.g. dynamic-slice, ragged-dot).
+    std::optional<IndexVectorSlice> index_vector_slice;
+
+    // Returns true if this RTVar represents a non-degenerate tensor of indices
+    // (i.e. has an `index_vector_slice` and at least one non-index-vector
+    // dimension).
+    bool is_index_tensor() const;
+  };
+
+  // Information about a direct multi-tile variable (e.g. a reduce-window window
+  // index ranging in [0, window_size - 1]).
+  struct MultiTileVarInfo {
+    // Unique ID within `multi_tile_vars_` (0 .. num_multi_tile_vars() - 1).
+    int64_t id;
+    // Feasible bounds of the multi-tile index, e.g. [0, window_size - 1].
+    Interval bounds;
+    // HLO instruction that introduces this multi-tile variable.
+    const HloInstruction* hlo;
+    // Index among the multi-tile variables introduced by `hlo`.
+    int64_t var_position;
   };
 
   static absl::StatusOr<std::unique_ptr<TilingSpace>> Create(
@@ -197,10 +228,20 @@ class TilingSpace {
   llvm::SmallVector<int64_t, 4> ExpandTileSizes(
       absl::Span<const int64_t> tile_sizes) const;
 
-  // Returns the runtime variable info for `hlo` that uses it and its
-  // `operand_id`.
-  std::optional<const RTVarInfo*> GetRTVarInfo(const HloInstruction& hlo,
-                                               int64_t operand_id) const;
+  // Returns the runtime variable info for `hlo` that uses it, its `operand_id`,
+  // and `index_vector_coord` (0 for scalar or single-index RTVars).
+  std::optional<const RTVarInfo*> GetRTVarInfo(
+      const HloInstruction& hlo, int64_t operand_id,
+      int64_t index_vector_coord = 0) const;
+
+  // Returns all runtime variable infos associated with `(hlo, operand_id)`
+  // in registration order (multiple entries for multi-indexed gather/scatter).
+  absl::Span<const RTVarInfo* const> GetRTVarInfos(const HloInstruction& hlo,
+                                                   int64_t operand_id) const;
+
+  // Returns the multi-tile variable info for `hlo` and its `var_position`.
+  std::optional<const MultiTileVarInfo*> GetMultiTileVarInfo(
+      const HloInstruction& hlo, int64_t var_position) const;
 
   // Returns the list of dimension info for the tiling space in the order they
   // were appended - in increasing order of dimension IDs.
@@ -212,6 +253,12 @@ class TilingSpace {
   // they were appended - in increasing order of runtime variable IDs.
   llvm::SmallVector<RTVarInfo, 4> rt_vars() const {
     return llvm::to_vector(rt_vars_);
+  }
+
+  // Returns the list of multi-tile variable info for the tiling space in the
+  // order they were appended - in increasing order of multi-tile variable IDs.
+  llvm::SmallVector<MultiTileVarInfo, 4> multi_tile_vars() const {
+    return llvm::to_vector(multi_tile_vars_);
   }
 
   // Adds a `constraint` into the tiling space's tile-size constraints.
@@ -239,6 +286,7 @@ class TilingSpace {
   int64_t num_parallel_dimensions() const;
   int64_t num_sequential_dimensions() const;
   int64_t num_rt_vars() const { return rt_vars_.size(); }
+  int64_t num_multi_tile_vars() const { return multi_tile_vars_.size(); }
 
   void AppendDimension(const HloInstruction* hlo, int64_t dim_position,
                        int64_t dim_size, DimensionSemantics dim_type);
@@ -247,7 +295,14 @@ class TilingSpace {
   // `rt_var` is the HLO instruction whose value is the runtime variable.
   // `upper_bound` is a compile-time upper bound on the variable's value.
   void AppendRTVar(const HloInstruction* hlo, int64_t operand_id,
-                   const HloInstruction* rt_var, int64_t upper_bound);
+                   const HloInstruction* rt_var, int64_t upper_bound,
+                   std::optional<RTVarInfo::IndexVectorSlice>
+                       index_vector_slice = std::nullopt);
+
+  // Registers a direct multi-tile variable associated with (`hlo`,
+  // `var_position`), ranging in `[0, upper_bound]`.
+  void AppendMultiTileVar(const HloInstruction* hlo, int64_t var_position,
+                          int64_t upper_bound);
 
   bool IsSymbolic() const { return is_symbolic_; }
 
@@ -307,6 +362,7 @@ class TilingSpace {
 
   void ProcessDotLike(const HloInstruction& hlo);
   void ProcessReduce(const HloInstruction& hlo);
+  void ProcessReduceWindow(const HloInstruction& hlo);
   // Registers a `kReplica` dimension per output and links it to `peer_dim`.
   absl::Status AddReplicaDimensions(const HloInstruction& hlo, int64_t peer_dim,
                                     PeerIndexing mode);
@@ -350,12 +406,20 @@ class TilingSpace {
   // The deque is used to guarantee the pointer stability.
   std::deque<DimensionInfo> dimensions_;
 
-  // Maps from (hlo, operand_id) to the runtime variable info.
+  // Maps from (hlo, operand_id) to the runtime variable infos (multiple for
+  // multi-indexed gather/scatter operands).
   absl::flat_hash_map<std::pair<const HloInstruction*, int64_t>,
-                      const RTVarInfo*>
+                      llvm::SmallVector<const RTVarInfo*, 1>>
       hlo_to_rt_var_;
   // The deque is used to guarantee the pointer stability.
   std::deque<RTVarInfo> rt_vars_;
+
+  // Maps from (hlo, var_position) to the multi-tile variable info.
+  absl::flat_hash_map<std::pair<const HloInstruction*, int64_t>,
+                      const MultiTileVarInfo*>
+      hlo_to_multi_tile_var_;
+  // The deque is used to guarantee the pointer stability.
+  std::deque<MultiTileVarInfo> multi_tile_vars_;
 
   // Symbolic tiles for the fusion roots.
   // For tuple roots, there will be one tile per tuple element. Otherwise,

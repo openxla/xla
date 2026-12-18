@@ -124,6 +124,21 @@ def LowerXlaSharedPass :
   ];
 }
 
+def FlattenTensorsPass : Pass<"xla-gpu-flatten-tensors", "mlir::ModuleOp"> {
+  let summary = "Flatten tensors for GPU.";
+
+  let description = [{
+    Linearizes all tensor and vector loads and stores for XLA:GPU.
+  }];
+
+  let dependentDialects = [
+    "mlir::arith::ArithDialect",
+    "mlir::func::FuncDialect",
+    "mlir::tensor::TensorDialect",
+    "xla::XlaDialect",
+  ];
+}
+
 def LowerTensorsPass : Pass<"xla-gpu-lower-tensors", "mlir::ModuleOp"> {
   let summary = "Lowers tensors to LLVM pointers and loads/stores for GPU.";
 
@@ -174,6 +189,24 @@ def LowerPdlWaitPass : Pass<"xla-gpu-lower-pdl-wait", "mlir::ModuleOp"> {
   let dependentDialects = [
     "xla::gpu::XlaGpuDialect",
     "mlir::NVVM::NVVMDialect",
+  ];
+}
+
+def LowerShuffleReducePass
+    : Pass<"xla-gpu-lower-shuffle-reduce", "mlir::func::FuncOp"> {
+  let summary = "Lowers xla_gpu.shuffle_reduce to gpu.shuffle ops.";
+
+  let dependentDialects = [
+    "mlir::LLVM::LLVMDialect",
+    "mlir::arith::ArithDialect",
+    "mlir::complex::ComplexDialect",
+    "mlir::gpu::GPUDialect",
+    "xla::XlaDialect",
+  ];
+
+  let options = [
+    Option<"warp_size_", "warp_size", "int64_t", /*default=*/"32",
+           "Warp size.">,
   ];
 }
 

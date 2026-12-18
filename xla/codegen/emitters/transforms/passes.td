@@ -65,20 +65,6 @@ def EraseDeadFunctionsPass : Pass<"xla-erase-dead-functions", "mlir::ModuleOp"> 
   ];
 }
 
-def FlattenTensorsPass : Pass<"xla-flatten-tensors", "mlir::ModuleOp"> {
-  let summary = "Flatten tensors.";
-
-  let description = [{
-    Linearizes all tensors loads and stores.
-  }];
-
-  let dependentDialects = [
-    "mlir::func::FuncDialect",
-    "mlir::tensor::TensorDialect",
-    "xla::XlaDialect",
-  ];
-}
-
 def ExpandFloatOpsPass : Pass<"xla-expand-float-ops", "mlir::ModuleOp"> {
   let summary = "Expands float ops that are not natively supported.";
 
@@ -109,13 +95,9 @@ def LowerXlaToScfPass :
   let summary = "Lowers xla to SCF.";
 
   let dependentDialects = [
-    "mlir::LLVM::LLVMDialect", "mlir::scf::SCFDialect",
+    "mlir::scf::SCFDialect",
     "mlir::tensor::TensorDialect",
     "xla::XlaDialect",
-  ];
-
-  let options = [
-    Option<"warp_size", "warp_size", "int64_t", /*default=*/"32", "Warp size.">,
   ];
 }
 
