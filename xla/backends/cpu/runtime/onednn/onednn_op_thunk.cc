@@ -23,6 +23,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/base/dynamic_annotations.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/log/check.h"
 #include "absl/memory/memory.h"
 #include "absl/status/status.h"
@@ -31,6 +32,7 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "oneapi/dnnl/dnnl_common.hpp"
+#include "oneapi/dnnl/dnnl_threadpool.h"
 #include "oneapi/dnnl/dnnl_threadpool.hpp"
 #include "xla/backends/cpu/runtime/onednn/onednn_threadpool.h"
 #include "xla/backends/cpu/runtime/thunk.h"
@@ -105,6 +107,29 @@ OneDnnOpThunk::OneDnnRuntime::Invoke(
 
   if (target == "__onednn$matmul") {
     const auto& matmul_config = std::get<OneDnnMatMulConfig>(config);
+    const int planning_concurrency = matmul_config.primitive_concurrency();
+    if (planning_concurrency < 0) {
+      return absl::InvalidArgumentError(
+          "Invalid oneDNN matmul planning concurrency.");
+    }
+    int previous_concurrency = 0;
+    // Scratch and packed layouts depend on descriptor-selection concurrency.
+    // Keep execution-time creation consistent with the compiler's selection.
+    if constexpr (DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL) {
+      if (planning_concurrency > 0 &&
+          (dnnl_threadpool_interop_get_max_concurrency(&previous_concurrency) !=
+               dnnl_success ||
+           dnnl_threadpool_interop_set_max_concurrency(planning_concurrency) !=
+               dnnl_success)) {
+        return absl::InvalidArgumentError(
+            "Cannot set the planning concurrency for oneDNN matmul.");
+      }
+    }
+    absl::Cleanup restore_concurrency = [previous_concurrency] {
+      if (previous_concurrency > 0) {
+        dnnl_threadpool_interop_set_max_concurrency(previous_concurrency);
+      }
+    };
     ExecuteOneDnnMatMul(matmul_config, cpu_engine, onednn_stream,
                         prim_resources());
   } else if (target == "__onednn$convolution") {

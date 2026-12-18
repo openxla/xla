@@ -101,6 +101,9 @@ message OneDnnMatMulConfig {
   OneDnnTensorLayoutProto lhs = 9;
   OneDnnTensorLayoutProto rhs = 10;
   OneDnnTensorLayoutProto result = 11;
+  // oneDNN concurrency used to select the layout and scratchpad at rewrite
+  // time. Zero denotes a matmul without recorded planning concurrency.
+  int32 primitive_concurrency = 12;
 }
 
 message OneDnnWindowProto {
