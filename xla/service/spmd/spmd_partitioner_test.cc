@@ -4529,6 +4529,50 @@ ENTRY entry {
   EXPECT_THAT(root, op::DynamicSlice(pad, _));
 }
 
+TEST_P(SpmdPartitioningTest, PadShardedNegativeLowWithInteriorPadding) {
+  struct Case {
+    int64_t size;
+    int64_t low;
+    int64_t high;
+    int64_t interior;
+    int64_t num_shards;
+  };
+  constexpr Case kCases[] = {
+      // Negative padding_low values that are not multiples of base_dilation
+      // (interior + 1) require floor division so swd->padding_low() stays
+      // non-negative.
+      {8, -1, 0, 1, 2},
+      {8, -1, 1, 1, 2},
+      {16, -1, 0, 1, 4},
+      {16, -3, 1, 1, 2},
+      {12, -1, 2, 2, 2},
+      {12, -2, 1, 2, 2},
+      {16, -4, 2, 2, 4},
+      {16, -1, -1, 1, 2},
+      // Negative exact multiple of base_dilation (control).
+      {8, -2, 0, 1, 2},
+  };
+  for (const Case& c : kCases) {
+    SCOPED_TRACE(absl::StrCat("size=", c.size, " low=", c.low, " high=", c.high,
+                              " interior=", c.interior,
+                              " num_shards=", c.num_shards));
+    const int64_t out_size =
+        c.size + (c.size - 1) * c.interior + c.low + c.high;
+    const std::string hlo = absl::Substitute(
+        R"hlo(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[$0] parameter(0), sharding={devices=[$5]<=[$5]}
+  %pad_val = f32[] constant(-7.0)
+  ROOT %pad = f32[$1] pad(%param0, %pad_val), padding=$2_$3_$4,
+    sharding={devices=[$5]<=[$5]}
+})hlo",
+        c.size, out_size, c.low, c.high, c.interior, c.num_shards);
+    EXPECT_OK(PartitionAndCheckValues(hlo, c.num_shards));
+  }
+}
+
 TEST_P(SpmdPartitioningTest, PartialReplicatePad) {
   absl::string_view hlo_string = R"(
 HloModule module
