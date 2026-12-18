@@ -34,6 +34,7 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
+#include "xla/pjrt/c/pjrt_c_api_abi_version_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_helpers.h"
 #include "xla/pjrt/c/pjrt_c_api_layouts_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_phase_compile_extension.h"
@@ -42,6 +43,7 @@ limitations under the License.
 #include "xla/pjrt/maybe_owning_mlir_module.h"
 #include "xla/pjrt/mlir_to_hlo.h"
 #include "xla/pjrt/partial_program_utils.h"
+#include "xla/pjrt/pjrt_abi_version.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_executable.h"
@@ -582,6 +584,21 @@ static PJRT_Error* PJRT_Relocatable_ParameterOutputAliases(
   return nullptr;
 }
 
+static PJRT_Error* PJRT_Relocatable_GetAbiVersion(
+    PJRT_Relocatable_GetAbiVersion_Args* args) {
+  PJRT_RETURN_IF_ERROR(ActualStructSizeIsGreaterOrEqual(
+      "PJRT_Relocatable_GetAbiVersion_Args",
+      PJRT_Relocatable_GetAbiVersion_Args_STRUCT_SIZE, args->struct_size));
+  if (args->relocatable == nullptr) {
+    return StatusToPjRtError(absl::InvalidArgumentError(
+        "PJRT_Relocatable_GetAbiVersion: relocatable is null"));
+  }
+  PJRT_ASSIGN_OR_RETURN(std::unique_ptr<xla::PjRtExecutableAbiVersion> version,
+                        args->relocatable->get()->GetAbiVersion());
+  args->abi_version = new PJRT_ExecutableAbiVersion{std::move(version)};
+  return nullptr;
+}
+
 static PJRT_Error* PJRT_PhaseCompile_CompileToRelocatable(
     PJRT_PhaseCompile_CompileToRelocatable_Args* args) {
   PJRT_RETURN_IF_ERROR(ActualStructSizeIsGreaterOrEqual(
@@ -719,6 +736,7 @@ PJRT_PhaseCompile_Extension CreatePhaseCompileExtension(
       /*phase_compile_deserialize_relocatable=*/
       PJRT_PhaseCompile_DeserializeRelocatable,
       /*phase_compile_link_relocatables=*/PJRT_PhaseCompile_LinkRelocatables,
+      /*relocatable_get_abi_version=*/PJRT_Relocatable_GetAbiVersion,
   };
 }
 }  // namespace pjrt
