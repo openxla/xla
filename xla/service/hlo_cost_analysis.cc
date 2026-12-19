@@ -24,15 +24,25 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "absl/algorithm/container.h"
 #include "absl/cleanup/cleanup.h"
+#include "absl/container/flat_hash_map.h"
+#include "absl/container/inlined_vector.h"
+#include "absl/functional/function_ref.h"
+#include "absl/hash/hash.h"
+#include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_format.h"
+#include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
+#include "absl/strings/strip.h"
 #include "tsl/platform/errors.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -116,32 +126,18 @@ absl::Status HloCostAnalysis::Postprocess(const HloInstruction* hlo) {
   if (current_should_compute_bottleneck_time_) {
     // Compute the time as the time of the bottleneck, i.e. the slowest property
     // given the per-second rate of each property.
-    float optimal_seconds = 0.0f;
-    current_properties_.ForEach([&](absl::string_view key, float val) {
-      if (key == kOptimalSecondsKey) {
-        return;
-      }
-      float per_second_rate = options_.per_second_rate(key);
-      if (per_second_rate != 0) {
-        float time_for_key =
-            std::max(val / per_second_rate, options_.min_latency_seconds(key));
-        optimal_seconds = std::max(optimal_seconds, time_for_key);
-      }
-    });
-    current_properties_[kOptimalSecondsKey] = optimal_seconds;
+    current_properties_[kOptimalSecondsKey] =
+        current_properties_.ComputeBottleneckTime(
+            options_.per_second_rates, options_.min_latencies_seconds);
   }
 
   const bool track_active =
       active_computation_tracker_.valid &&
       active_computation_tracker_.computation != nullptr &&
       hlo->parent() == active_computation_tracker_.computation;
-  current_properties_.ForEach([&](absl::string_view key, float val) {
-    properties_sum_[key] += val;
-    if (track_active) {
-      active_computation_tracker_.properties_sum[key] += val;
-    }
-  });
+  properties_sum_.Add(current_properties_);
   if (track_active) {
+    active_computation_tracker_.properties_sum.Add(current_properties_);
     ++active_computation_tracker_.visited_instruction_count;
   }
 
@@ -161,10 +157,9 @@ absl::Status HloCostAnalysis::RemoveInstruction(
   // from HLO graph's total properties_sum_ if instruction was analyzed before.
   auto it = hlo_properties_.find(instruction);
   if (it != hlo_properties_.end()) {
-    current_properties_ = it->second;
-    current_properties_.ForEach(
-        [&](absl::string_view key, float val) { properties_sum_[key] -= val; });
-    hlo_properties_.erase(instruction);
+    properties_sum_.Subtract(it->second);
+    current_properties_ = std::move(it->second);
+    hlo_properties_.erase(it);
   }
   instruction_shape_size_cache_.erase(instruction);
   subcomputation_properties_.clear();
@@ -240,6 +235,16 @@ absl::Status HloCostAnalysis::HandleElementwiseOp(
     current_properties_[kFlopsKey] = computation_count;
   }
   return absl::OkStatus();
+}
+
+/*static*/ float HloCostAnalysis::GetPropertyForHlo(
+    const HloInstruction& hlo, const PropertyKey& key,
+    const HloToProperties& hlo_to_properties) {
+  auto it = hlo_to_properties.find(&hlo);
+  if (it == hlo_to_properties.end()) {
+    return 0.0f;
+  }
+  return it->second[key];
 }
 
 /*static*/ float HloCostAnalysis::GetPropertyForHlo(
@@ -617,11 +622,8 @@ absl::Status HloCostAnalysis::HandleMap(const HloInstruction* map) {
 
   // Compute the cost of all elements for this Map operation.
   const int64_t element_count = ShapeUtil::ElementsIn(map->shape());
-  sub_properties.ForEach([&](absl::string_view key, float val) {
-    if (KeyToCopyFromSubcomputation(key)) {
-      current_properties_[key] = val * element_count;
-    }
-  });
+  CopySubcomputationProperties(sub_properties, element_count,
+                               /*accumulate=*/false);
   return absl::OkStatus();
 }
 
@@ -641,11 +643,8 @@ absl::Status HloCostAnalysis::HandleReduce(const HloInstruction* reduce) {
                           : reduce->shape().tuple_shapes(0);
   int64_t reduction_count =
       ShapeUtil::ElementsIn(arg->shape()) - ShapeUtil::ElementsIn(output_shape);
-  sub_properties.ForEach([&](absl::string_view key, float val) {
-    if (KeyToCopyFromSubcomputation(key)) {
-      current_properties_[key] = val * reduction_count;
-    }
-  });
+  CopySubcomputationProperties(sub_properties, reduction_count,
+                               /*accumulate=*/false);
   return absl::OkStatus();
 }
 
@@ -658,11 +657,8 @@ absl::Status HloCostAnalysis::HandleScan(const HloInstruction* scan) {
   // Compute the cost of all elements for this Scan operation.
   auto input = scan->operand(1);
   int64_t element_count = ShapeUtil::ElementsIn(input->shape());
-  sub_properties.ForEach([&](absl::string_view key, float val) {
-    if (KeyToCopyFromSubcomputation(key)) {
-      current_properties_[key] = val * element_count;
-    }
-  });
+  CopySubcomputationProperties(sub_properties, element_count,
+                               /*accumulate=*/false);
   return absl::OkStatus();
 }
 
@@ -741,11 +737,8 @@ absl::Status HloCostAnalysis::HandleReduceWindow(
                    reduce_window->operand(0)->shape().element_type()));
   }
 
-  sub_properties.ForEach([&](absl::string_view key, float val) {
-    if (KeyToCopyFromSubcomputation(key)) {
-      current_properties_[key] = val * reduction_count;
-    }
-  });
+  CopySubcomputationProperties(sub_properties, reduction_count,
+                               /*accumulate=*/false);
   return absl::OkStatus();
 }
 
@@ -769,16 +762,10 @@ absl::Status HloCostAnalysis::HandleSelectAndScatter(
   }
   const int64_t select_count =
       source_element_count * (window_element_count - 1);
-  select_properties.ForEach([&](absl::string_view key, float val) {
-    if (KeyToCopyFromSubcomputation(key)) {
-      current_properties_[key] += val * select_count;
-    }
-  });
-  scatter_properties.ForEach([&](absl::string_view key, float val) {
-    if (KeyToCopyFromSubcomputation(key)) {
-      current_properties_[key] += val * source_element_count;
-    }
-  });
+  CopySubcomputationProperties(select_properties, select_count,
+                               /*accumulate=*/true);
+  CopySubcomputationProperties(scatter_properties, source_element_count,
+                               /*accumulate=*/true);
   return absl::OkStatus();
 }
 
@@ -1284,8 +1271,8 @@ absl::Status HloCostAnalysis::FusionProcessOutputBytesAccessed(
     propagate_output_size_to_parent =
         [&](const Shape& shape,
             const ShapeIndex& shape_index) -> absl::StatusOr<float> {
-      float& bytes_accessed =
-          current_properties_[GetOutputBytesAccessedKey(shape_index)];
+      float bytes_accessed =
+          current_properties_.output_bytes_accessed(shape_index);
       if (bytes_accessed != 0) {
         return bytes_accessed;
       }
@@ -1307,9 +1294,11 @@ absl::Status HloCostAnalysis::FusionProcessOutputBytesAccessed(
                                                    subshape, subshape_index));
         bytes_accessed += sub_bytes;
       }
+      current_properties_.set_output_bytes_accessed(shape_index,
+                                                    bytes_accessed);
       return bytes_accessed;
     };
-    current_properties_[GetOutputBytesAccessedKey()] = 0;
+    current_properties_.set_output_bytes_accessed(0);
     ABSL_RETURN_IF_ERROR(
         propagate_output_size_to_parent(fusion->shape(), {}).status());
   }
@@ -1468,12 +1457,8 @@ absl::Status HloCostAnalysis::HandleWhile(const HloInstruction* xla_while) {
                         ProcessSubcomputation(xla_while->while_condition()));
 
   current_properties_ = Properties();
-  body_properties.ForEach([&](absl::string_view key, float val) {
-    current_properties_[key] += val;
-  });
-  condition_properties.ForEach([&](absl::string_view key, float val) {
-    current_properties_[key] += val;
-  });
+  current_properties_.Add(body_properties);
+  current_properties_.Add(condition_properties);
   current_should_compute_bottleneck_time_ = false;
 
   return absl::OkStatus();
@@ -1484,18 +1469,14 @@ absl::Status HloCostAnalysis::HandleConditional(
   // Compute the cost of the branch computations and take the maximum from those
   // for each property.
   ABSL_ASSIGN_OR_RETURN(
-      const Properties branch0_computation_properties,
+      Properties branch0_computation_properties,
       ProcessSubcomputation(conditional->branch_computation(0)));
-  current_properties_ = branch0_computation_properties;
+  current_properties_ = std::move(branch0_computation_properties);
   for (int j = 1; j < conditional->branch_count(); ++j) {
     ABSL_ASSIGN_OR_RETURN(
         const Properties branch_computation_properties,
         ProcessSubcomputation(conditional->branch_computation(j)));
-    branch_computation_properties.ForEach(
-        [&](absl::string_view key, float val) {
-          auto& current_property = current_properties_[key];
-          current_property = std::max(current_property, val);
-        });
+    current_properties_.TakeMax(branch_computation_properties);
   }
   current_should_compute_bottleneck_time_ = false;
 
@@ -1541,11 +1522,8 @@ absl::Status HloCostAnalysis::HandleScatter(const HloInstruction* hlo) {
       ShapeUtil::ElementsIn(scatter->scatter_updates()[0]->shape());
   ABSL_ASSIGN_OR_RETURN(const Properties sub_properties,
                         ProcessSubcomputation(scatter->to_apply()));
-  sub_properties.ForEach([&](absl::string_view key, float val) {
-    if (KeyToCopyFromSubcomputation(key)) {
-      current_properties_[key] = val * element_count;
-    }
-  });
+  CopySubcomputationProperties(sub_properties, element_count,
+                               /*accumulate=*/false);
   return absl::OkStatus();
 }
 
@@ -1631,21 +1609,31 @@ int64_t HloCostAnalysis::bytes_accessed(const HloInstruction& hlo) const {
 int64_t HloCostAnalysis::operand_bytes_accessed(const HloInstruction& hlo,
                                                 int64_t operand_num,
                                                 const ShapeIndex& index) const {
-  return saturate_cast<int64_t>(GetPropertyForHlo(
-      hlo, GetOperandBytesAccessedKey(operand_num, index), hlo_properties_));
+  auto it = hlo_properties_.find(&hlo);
+  if (it == hlo_properties_.end()) {
+    return 0;
+  }
+  return saturate_cast<int64_t>(
+      it->second.operand_bytes_accessed(operand_num, index));
 }
 
 float HloCostAnalysis::operand_utilization(const HloInstruction& hlo,
                                            int64_t operand_num,
-                                           ShapeIndex index) const {
-  return GetPropertyForHlo(hlo, GetOperandUtilizationKey(operand_num, index),
-                           hlo_properties_);
+                                           const ShapeIndex& index) const {
+  auto it = hlo_properties_.find(&hlo);
+  if (it == hlo_properties_.end()) {
+    return 0.0f;
+  }
+  return it->second.operand_utilization(operand_num, index);
 }
 
 int64_t HloCostAnalysis::output_bytes_accessed(const HloInstruction& hlo,
-                                               ShapeIndex index) const {
-  return saturate_cast<int64_t>(GetPropertyForHlo(
-      hlo, GetOutputBytesAccessedKey(index), hlo_properties_));
+                                               const ShapeIndex& index) const {
+  auto it = hlo_properties_.find(&hlo);
+  if (it == hlo_properties_.end()) {
+    return 0;
+  }
+  return saturate_cast<int64_t>(it->second.output_bytes_accessed(index));
 }
 
 float HloCostAnalysis::optimal_seconds(const HloInstruction& hlo) const {
@@ -1654,6 +1642,11 @@ float HloCostAnalysis::optimal_seconds(const HloInstruction& hlo) const {
 
 int64_t HloCostAnalysis::GetBytesRead(
     const HloInstruction& hlo, std::optional<int64_t> memory_space) const {
+  auto it = hlo_properties_.find(&hlo);
+  if (it == hlo_properties_.end()) {
+    return 0;
+  }
+  const Properties& props = it->second;
   int64_t bytes_read = 0;
   for (int operand_number = 0; operand_number < hlo.operand_count();
        ++operand_number) {
@@ -1666,7 +1659,8 @@ int64_t HloCostAnalysis::GetBytesRead(
               index_memory_space = sub_shape.layout().memory_space();
             }
             if (!memory_space || memory_space == index_memory_space) {
-              bytes_read += operand_bytes_accessed(hlo, operand_number, index);
+              bytes_read += saturate_cast<int64_t>(
+                  props.operand_bytes_accessed(operand_number, index));
             }
           }
         });
@@ -1676,6 +1670,11 @@ int64_t HloCostAnalysis::GetBytesRead(
 
 int64_t HloCostAnalysis::GetBytesWritten(
     const HloInstruction& hlo, std::optional<int64_t> memory_space) const {
+  auto it = hlo_properties_.find(&hlo);
+  if (it == hlo_properties_.end()) {
+    return 0;
+  }
+  const Properties& props = it->second;
   int64_t bytes_written = 0;
 
   ShapeUtil::ForEachLeafShape(
@@ -1685,7 +1684,8 @@ int64_t HloCostAnalysis::GetBytesWritten(
           index_memory_space = sub_shape.layout().memory_space();
         }
         if (!memory_space || memory_space == index_memory_space) {
-          bytes_written += output_bytes_accessed(hlo, index);
+          bytes_written +=
+              saturate_cast<int64_t>(props.output_bytes_accessed(index));
         }
       });
 
@@ -1774,19 +1774,562 @@ std::unique_ptr<HloCostAnalysis> HloCostAnalysis::CreateNestedCostAnalysis() {
   return std::make_unique<HloCostAnalysis>(options_);
 }
 
-/*static*/ std::string HloCostAnalysis::GetOperandBytesAccessedKey(
-    int64_t operand_num, const ShapeIndex& index) {
-  return absl::StrCat(kBytesAccessedKey, operand_num, index.ToString());
+namespace {
+
+using PropertyKey = HloCostAnalysis::PropertyKey;
+using PropertyKind = HloCostAnalysis::PropertyKind;
+
+struct PropertyKeyView {
+  PropertyKind kind;
+  std::optional<int32_t> operand_num;
+  ShapeIndexView shape_index;
+
+  template <typename H>
+  friend H AbslHashValue(H h, const PropertyKeyView& key) {
+    h = H::combine(std::move(h), key.kind, key.operand_num,
+                   key.shape_index.size());
+    for (int64_t idx : key.shape_index) {
+      h = H::combine(std::move(h), static_cast<int32_t>(idx));
+    }
+    return h;
+  }
+};
+
+struct PropertyKeyHash {
+  using is_transparent = void;
+  size_t operator()(const PropertyKey& key) const {
+    return absl::Hash<PropertyKey>{}(key);
+  }
+  size_t operator()(const PropertyKeyView& key) const {
+    return absl::Hash<PropertyKeyView>{}(key);
+  }
+};
+
+struct PropertyKeyEq {
+  using is_transparent = void;
+  bool operator()(const PropertyKey& lhs, const PropertyKey& rhs) const {
+    return lhs == rhs;
+  }
+  bool operator()(const PropertyKey& lhs, const PropertyKeyView& rhs) const {
+    return lhs.kind == rhs.kind && lhs.operand_num == rhs.operand_num &&
+           absl::c_equal(lhs.shape_index, rhs.shape_index);
+  }
+  bool operator()(const PropertyKeyView& lhs, const PropertyKey& rhs) const {
+    return (*this)(rhs, lhs);
+  }
+};
+
+bool FitsInInt32(int64_t v) {
+  return v >= std::numeric_limits<int32_t>::min() &&
+         v <= std::numeric_limits<int32_t>::max();
 }
 
-/*static*/ std::string HloCostAnalysis::GetOperandUtilizationKey(
-    int64_t operand_num, const ShapeIndex& index) {
-  return absl::StrCat(kUtilizationKey, operand_num, index.ToString());
+std::optional<PropertyKeyView> MakeKeyView(PropertyKind kind,
+                                           std::optional<int64_t> operand,
+                                           ShapeIndexView shape_index) {
+  std::optional<int32_t> op32;
+  if (operand.has_value()) {
+    if (!FitsInInt32(*operand)) {
+      return std::nullopt;
+    }
+    op32 = static_cast<int32_t>(*operand);
+  }
+  if (!absl::c_all_of(shape_index, FitsInInt32)) {
+    return std::nullopt;
+  }
+  return PropertyKeyView{kind, op32, shape_index};
 }
 
-/*static*/ std::string HloCostAnalysis::GetOutputBytesAccessedKey(
-    const ShapeIndex& index) {
-  return absl::StrCat(kBytesAccessedKey, "out", index.ToString());
+PropertyKey MakeIndexedPropertyKey(PropertyKind kind,
+                                   std::optional<int64_t> operand_num,
+                                   ShapeIndexView index) {
+  PropertyKey key{kind};
+  if (operand_num.has_value()) {
+    CHECK(FitsInInt32(*operand_num));
+    key.operand_num = static_cast<int32_t>(*operand_num);
+  }
+  key.shape_index.reserve(index.size());
+  for (int64_t val : index) {
+    CHECK(FitsInInt32(val));
+    key.shape_index.push_back(static_cast<int32_t>(val));
+  }
+  return key;
+}
+
+bool ParseCanonicalNonNegativeInt32(absl::string_view str, int32_t& out) {
+  if (str.empty() || (str.size() > 1 && str[0] == '0')) {
+    return false;
+  }
+  if (!absl::c_all_of(str, [](char c) { return c >= '0' && c <= '9'; })) {
+    return false;
+  }
+  return absl::SimpleAtoi(str, &out);
+}
+
+bool ParseShapeIndex(absl::string_view str,
+                     absl::InlinedVector<int32_t, 4>& index) {
+  if (!absl::ConsumePrefix(&str, "{") || !absl::ConsumeSuffix(&str, "}")) {
+    return false;
+  }
+  index.clear();
+  if (str.empty()) {
+    return true;
+  }
+  while (true) {
+    size_t comma = str.find(',');
+    int32_t val = 0;
+    if (!ParseCanonicalNonNegativeInt32(str.substr(0, comma), val)) {
+      return false;
+    }
+    index.push_back(val);
+    if (comma == absl::string_view::npos) {
+      return true;
+    }
+    str.remove_prefix(comma + 1);
+  }
+}
+
+std::optional<PropertyKey> TryParseIndexedPropertyKey(
+    absl::string_view property) {
+  PropertyKind kind;
+  if (absl::ConsumePrefix(&property, HloCostAnalysis::kBytesAccessedKey)) {
+    if (absl::ConsumePrefix(&property, "out")) {
+      PropertyKey key{PropertyKind::kOutputBytesAccessed};
+      return ParseShapeIndex(property, key.shape_index)
+                 ? std::optional(std::move(key))
+                 : std::nullopt;
+    }
+    kind = PropertyKind::kOperandBytesAccessed;
+  } else if (absl::ConsumePrefix(&property, HloCostAnalysis::kUtilizationKey)) {
+    kind = PropertyKind::kOperandUtilization;
+  } else {
+    return std::nullopt;
+  }
+  size_t brace_pos = property.find('{');
+  int32_t operand = 0;
+  PropertyKey key{kind};
+  if (brace_pos == absl::string_view::npos ||
+      !ParseCanonicalNonNegativeInt32(property.substr(0, brace_pos), operand) ||
+      !ParseShapeIndex(property.substr(brace_pos), key.shape_index)) {
+    return std::nullopt;
+  }
+  key.operand_num = operand;
+  return key;
+}
+
+}  // namespace
+
+struct HloCostAnalysis::Properties::ExtraProperties {
+  absl::flat_hash_map<PropertyKey, float, PropertyKeyHash, PropertyKeyEq>
+      indexed_props;
+  absl::flat_hash_map<std::string, float> custom_props;
+};
+
+void HloCostAnalysis::Properties::ExtraPropertiesDeleter::operator()(
+    ExtraProperties* p) const {
+  delete p;
+}
+
+/*static*/ HloCostAnalysis::PropertyKey
+HloCostAnalysis::GetOperandBytesAccessedKey(int64_t operand_num,
+                                            const ShapeIndex& index) {
+  return MakeIndexedPropertyKey(PropertyKind::kOperandBytesAccessed,
+                                operand_num, index);
+}
+
+/*static*/ HloCostAnalysis::PropertyKey
+HloCostAnalysis::GetOperandUtilizationKey(int64_t operand_num,
+                                          const ShapeIndex& index) {
+  return MakeIndexedPropertyKey(PropertyKind::kOperandUtilization, operand_num,
+                                index);
+}
+
+/*static*/ HloCostAnalysis::PropertyKey
+HloCostAnalysis::GetOutputBytesAccessedKey(const ShapeIndex& index) {
+  return MakeIndexedPropertyKey(PropertyKind::kOutputBytesAccessed,
+                                std::nullopt, index);
+}
+
+std::string HloCostAnalysis::PropertyKey::ToString() const {
+  switch (kind) {
+    case PropertyKind::kFlops:
+      return std::string(kFlopsKey);
+    case PropertyKind::kTranscendentals:
+      return std::string(kTranscendentalsKey);
+    case PropertyKind::kBytesAccessed:
+      return std::string(kBytesAccessedKey);
+    case PropertyKind::kOptimalSeconds:
+      return std::string(kOptimalSecondsKey);
+    case PropertyKind::kUtilization:
+      return std::string(kUtilizationKey);
+    case PropertyKind::kOperandUtilization:
+      return absl::StrCat(kUtilizationKey, operand_num.value_or(0), "{",
+                          absl::StrJoin(shape_index, ","), "}");
+    case PropertyKind::kOperandBytesAccessed:
+      return absl::StrCat(kBytesAccessedKey, operand_num.value_or(0), "{",
+                          absl::StrJoin(shape_index, ","), "}");
+    case PropertyKind::kOutputBytesAccessed:
+      return absl::StrCat(kBytesAccessedKey, "out{",
+                          absl::StrJoin(shape_index, ","), "}");
+    case PropertyKind::kReserved0:
+      return std::string(kReserved0Key);
+  }
+  return "";
+}
+
+HloCostAnalysis::Properties::ExtraProperties&
+HloCostAnalysis::Properties::EnsureExtraProps() {
+  if (extra_props_ == nullptr) {
+    extra_props_.reset(new ExtraProperties());
+  }
+  return *extra_props_;
+}
+
+void HloCostAnalysis::Properties::CopyExtraPropsFrom(const Properties& other) {
+  if (extra_props_ != nullptr) {
+    *extra_props_ = *other.extra_props_;
+  } else {
+    extra_props_.reset(new ExtraProperties(*other.extra_props_));
+  }
+}
+
+void HloCostAnalysis::Properties::UpdateFlagsForKey(const PropertyKey& key) {
+  switch (key.kind) {
+    case PropertyKind::kOperandUtilization:
+      flags_ |= key.shape_index.empty() ? kHasExtraRootOperandUtilization
+                                        : kHasNonRootOperandUtilization;
+      break;
+    case PropertyKind::kOperandBytesAccessed:
+      flags_ |= key.shape_index.empty() ? kHasExtraRootOperandBytesAccessed
+                                        : kHasNonRootOperandBytesAccessed;
+      break;
+    case PropertyKind::kOutputBytesAccessed:
+      if (!key.shape_index.empty()) {
+        flags_ |= kHasNonRootOutputBytesAccessed;
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+/*static*/ std::optional<size_t>
+HloCostAnalysis::Properties::GetInlinePropIndex(const PropertyKey& key) {
+  if (!key.shape_index.empty()) {
+    return std::nullopt;
+  }
+  if (!key.operand_num.has_value()) {
+    switch (key.kind) {
+      case PropertyKind::kFlops:
+        return kInlineFlops;
+      case PropertyKind::kTranscendentals:
+        return kInlineTranscendentals;
+      case PropertyKind::kBytesAccessed:
+        return kInlineBytesAccessed;
+      case PropertyKind::kOptimalSeconds:
+        return kInlineOptimalSeconds;
+      case PropertyKind::kUtilization:
+        return kInlineUtilization;
+      case PropertyKind::kOutputBytesAccessed:
+        return kInlineOutputRootBytesAccessed;
+      case PropertyKind::kReserved0:
+        return kInlineReserved0;
+      default:
+        return std::nullopt;
+    }
+  }
+  if (*key.operand_num == 0 || *key.operand_num == 1) {
+    if (key.kind == PropertyKind::kOperandUtilization) {
+      return *key.operand_num == 0 ? kInlineOperand0Utilization
+                                   : kInlineOperand1Utilization;
+    }
+    if (key.kind == PropertyKind::kOperandBytesAccessed) {
+      return *key.operand_num == 0 ? kInlineOperand0BytesAccessed
+                                   : kInlineOperand1BytesAccessed;
+    }
+  }
+  return std::nullopt;
+}
+
+float HloCostAnalysis::Properties::LookupIndexedProperty(
+    PropertyKind kind, std::optional<int64_t> operand,
+    ShapeIndexView shape_index) const {
+  if (extra_props_ == nullptr) {
+    return 0.0f;
+  }
+  std::optional<PropertyKeyView> key = MakeKeyView(kind, operand, shape_index);
+  if (!key) {
+    return 0.0f;
+  }
+  auto it = extra_props_->indexed_props.find(*key);
+  return it != extra_props_->indexed_props.end() ? it->second : 0.0f;
+}
+
+void HloCostAnalysis::Properties::SetIndexedProperty(
+    PropertyKind kind, std::optional<int64_t> operand,
+    ShapeIndexView shape_index, float value) {
+  if (value == 0.0f) {
+    if (extra_props_ == nullptr) {
+      return;
+    }
+    if (std::optional<PropertyKeyView> key =
+            MakeKeyView(kind, operand, shape_index)) {
+      extra_props_->indexed_props.erase(*key);
+    }
+    return;
+  }
+  PropertyKey key = MakeIndexedPropertyKey(kind, operand, shape_index);
+  UpdateFlagsForKey(key);
+  EnsureExtraProps().indexed_props[std::move(key)] = value;
+}
+
+void HloCostAnalysis::Properties::ForEachExtraProp(
+    absl::FunctionRef<void(absl::string_view, float)> fn) const {
+  // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+  for (const auto& [k, v] : extra_props_->indexed_props) {
+    if (v != 0) {
+      fn(k.ToString(), v);
+    }
+  }
+  // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+  for (const auto& [k, v] : extra_props_->custom_props) {
+    if (v != 0) {
+      fn(k, v);
+    }
+  }
+}
+
+float& HloCostAnalysis::Properties::operator[](const PropertyKey& key) {
+  if (std::optional<size_t> idx = GetInlinePropIndex(key)) {
+    return inline_props_[*idx];
+  }
+  UpdateFlagsForKey(key);
+  return EnsureExtraProps().indexed_props[key];
+}
+
+float HloCostAnalysis::Properties::operator[](const PropertyKey& key) const {
+  if (std::optional<size_t> idx = GetInlinePropIndex(key)) {
+    return inline_props_[*idx];
+  }
+  if (extra_props_ == nullptr) {
+    return 0.0f;
+  }
+  auto it = extra_props_->indexed_props.find(key);
+  return it != extra_props_->indexed_props.end() ? it->second : 0.0f;
+}
+
+float& HloCostAnalysis::Properties::GetPropertyFallbackSlow(
+    absl::string_view property) {
+  if (std::optional<PropertyKey> key = TryParseIndexedPropertyKey(property)) {
+    return (*this)[*key];
+  }
+  return EnsureExtraProps().custom_props[property];
+}
+
+float HloCostAnalysis::Properties::GetPropertyFallbackSlow(
+    absl::string_view property) const {
+  if (extra_props_ == nullptr) {
+    return 0.0f;
+  }
+  if (!extra_props_->indexed_props.empty()) {
+    if (std::optional<PropertyKey> key = TryParseIndexedPropertyKey(property)) {
+      return (*this)[*key];
+    }
+  }
+  if (!extra_props_->custom_props.empty()) {
+    auto it = extra_props_->custom_props.find(property);
+    if (it != extra_props_->custom_props.end()) {
+      return it->second;
+    }
+  }
+  return 0.0f;
+}
+
+std::string HloCostAnalysis::Properties::ToString(
+    bool print_named_properties) const {
+  std::string string = absl::StrFormat(
+      "HloCostAnalysis::Properties{\n"
+      " flops: %f,\n"
+      " transcendentals: %f\n"
+      " bytes_accessed: %f\n"
+      " optimal_seconds: %f\n"
+      " utilization: %f\n"
+      " operand0_utilization: %f\n"
+      " operand1_utilization: %f\n"
+      " operand0_bytes_accessed: %f\n"
+      " operand1_bytes_accessed: %f\n"
+      " output_root_bytes_accessed: %f\n"
+      " reserved0: %f\n",
+      inline_props_[kInlineFlops], inline_props_[kInlineTranscendentals],
+      inline_props_[kInlineBytesAccessed], inline_props_[kInlineOptimalSeconds],
+      inline_props_[kInlineUtilization],
+      inline_props_[kInlineOperand0Utilization],
+      inline_props_[kInlineOperand1Utilization],
+      inline_props_[kInlineOperand0BytesAccessed],
+      inline_props_[kInlineOperand1BytesAccessed],
+      inline_props_[kInlineOutputRootBytesAccessed],
+      inline_props_[kInlineReserved0]);
+  if (print_named_properties && extra_props_ != nullptr) {
+    ForEachExtraProp([&](absl::string_view k, float v) {
+      absl::StrAppend(&string, absl::StrFormat(" %s: %f\n", k, v));
+    });
+  }
+  absl::StrAppend(&string, "}");
+  return string;
+}
+
+void HloCostAnalysis::Properties::Add(const Properties& other) {
+  DCHECK_NE(this, &other);
+  for (size_t i = 0; i < kNumInlineProps; ++i) {
+    inline_props_[i] += other.inline_props_[i];
+  }
+  if (other.extra_props_ == nullptr) {
+    return;
+  }
+  // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+  for (const auto& [k, v] : other.extra_props_->indexed_props) {
+    if (v != 0) {
+      (*this)[k] += v;
+    }
+  }
+  // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+  for (const auto& [k, v] : other.extra_props_->custom_props) {
+    if (v != 0) {
+      EnsureExtraProps().custom_props[k] += v;
+    }
+  }
+}
+
+void HloCostAnalysis::Properties::Subtract(const Properties& other) {
+  DCHECK_NE(this, &other);
+  for (size_t i = 0; i < kNumInlineProps; ++i) {
+    inline_props_[i] -= other.inline_props_[i];
+  }
+  if (other.extra_props_ == nullptr) {
+    return;
+  }
+  // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+  for (const auto& [k, v] : other.extra_props_->indexed_props) {
+    if (v != 0) {
+      (*this)[k] -= v;
+    }
+  }
+  // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+  for (const auto& [k, v] : other.extra_props_->custom_props) {
+    if (v != 0) {
+      EnsureExtraProps().custom_props[k] -= v;
+    }
+  }
+}
+
+void HloCostAnalysis::Properties::TakeMax(const Properties& other) {
+  if (this == &other) {
+    return;
+  }
+  for (size_t i = 0; i < kNumInlineProps; ++i) {
+    if (other.inline_props_[i] != 0) {
+      inline_props_[i] = std::max(inline_props_[i], other.inline_props_[i]);
+    }
+  }
+  if (other.extra_props_ == nullptr) {
+    return;
+  }
+  // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+  for (const auto& [k, v] : other.extra_props_->indexed_props) {
+    if (v != 0) {
+      float& dst = (*this)[k];
+      dst = std::max(dst, v);
+    }
+  }
+  // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+  for (const auto& [k, v] : other.extra_props_->custom_props) {
+    if (v != 0) {
+      float& dst = EnsureExtraProps().custom_props[k];
+      dst = std::max(dst, v);
+    }
+  }
+}
+
+float HloCostAnalysis::Properties::ComputeBottleneckTime(
+    const Properties& per_second_rates,
+    const Properties& min_latencies_seconds) const {
+  float optimal_seconds = 0.0f;
+  auto update = [&](float val, float rate, float min_latency) {
+    if (val != 0 && rate != 0) {
+      optimal_seconds =
+          std::max(optimal_seconds, std::max(val / rate, min_latency));
+    }
+  };
+  for (size_t i = 0; i < kNumInlineProps; ++i) {
+    if (i == kInlineOptimalSeconds) {
+      continue;
+    }
+    update(inline_props_[i], per_second_rates.inline_props_[i],
+           min_latencies_seconds.inline_props_[i]);
+  }
+  if (extra_props_ == nullptr || per_second_rates.extra_props_ == nullptr) {
+    return optimal_seconds;
+  }
+  auto update_map = [&](const auto& vals, const auto& rates, const auto* mins) {
+    if (rates.empty()) {
+      return;
+    }
+    // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+    for (const auto& [k, v] : vals) {
+      if (v == 0) {
+        continue;
+      }
+      if (auto it = rates.find(k); it != rates.end() && it->second != 0) {
+        float min_lat = 0.0f;
+        if (mins != nullptr) {
+          if (auto min_it = mins->find(k); min_it != mins->end()) {
+            min_lat = min_it->second;
+          }
+        }
+        update(v, it->second, min_lat);
+      }
+    }
+  };
+  update_map(extra_props_->indexed_props,
+             per_second_rates.extra_props_->indexed_props,
+             min_latencies_seconds.extra_props_
+                 ? &min_latencies_seconds.extra_props_->indexed_props
+                 : nullptr);
+  update_map(extra_props_->custom_props,
+             per_second_rates.extra_props_->custom_props,
+             min_latencies_seconds.extra_props_
+                 ? &min_latencies_seconds.extra_props_->custom_props
+                 : nullptr);
+  return optimal_seconds;
+}
+
+void HloCostAnalysis::CopySubcomputationProperties(
+    const Properties& sub_properties, int64_t scale, bool accumulate) {
+  auto apply = [scale, accumulate](float& dst, float val) {
+    dst = accumulate ? (dst + val * scale) : (val * scale);
+  };
+  for (size_t i = 0; i < Properties::kNumInlineProps; ++i) {
+    float val = sub_properties.inline_props_[i];
+    if (val != 0 &&
+        KeyToCopyFromSubcomputation(Properties::kInlinePropKeys[i])) {
+      apply(current_properties_.inline_props_[i], val);
+    }
+  }
+  if (sub_properties.extra_props_ == nullptr) {
+    return;
+  }
+  // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+  for (const auto& [k, v] : sub_properties.extra_props_->indexed_props) {
+    if (v != 0 && KeyToCopyFromSubcomputation(k.ToString())) {
+      apply(current_properties_[k], v);
+    }
+  }
+  // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+  for (const auto& [k, v] : sub_properties.extra_props_->custom_props) {
+    if (v != 0 && KeyToCopyFromSubcomputation(k)) {
+      apply(current_properties_.EnsureExtraProps().custom_props[k], v);
+    }
+  }
 }
 
 bool HloCostAnalysis::KeyToCopyFromSubcomputation(absl::string_view key) const {
