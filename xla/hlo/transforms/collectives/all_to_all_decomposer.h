@@ -37,10 +37,12 @@ class AllToAllDecomposer : public OpExpanderPass {
   ~AllToAllDecomposer() override = default;
   absl::string_view name() const override { return "all_to_all_decomposer"; }
 
- private:
+ protected:
   bool InstructionMatchesPattern(HloInstruction* instruction) override;
   absl::StatusOr<HloInstruction*> ExpandInstruction(
       HloInstruction* instruction) override;
+
+ private:
   bool decompose_to_tuple_;
   int64_t min_array_rank_;
 };
