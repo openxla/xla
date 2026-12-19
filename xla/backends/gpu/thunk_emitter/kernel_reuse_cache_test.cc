@@ -17,6 +17,7 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -26,16 +27,22 @@ limitations under the License.
 
 #include "absl/log/check.h"
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
+#include "absl/synchronization/notification.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/thunk_emitter/kernel_reuse_cache.pb.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/stream_executor/launch_dim.h"
 #include "xla/tsl/concurrency/future.h"
 #include "xla/tsl/platform/env.h"
+#include "xla/tsl/platform/threadpool.h"
 #include "xla/tsl/util/proto/proto_matchers.h"
 
 namespace xla::gpu {
 namespace {
+
+using ::absl_testing::IsOkAndHolds;
+using ::absl_testing::StatusIs;
 
 using KernelReuseTest = ::testing::Test;
 
@@ -266,6 +273,175 @@ TEST_F(KernelReuseTest, MovingFromReturnedEntryDoesNotMutateCachedEntry) {
                        second_future.Await());
   EXPECT_EQ(second_result.spec.name(), "shared_kernel");
   EXPECT_EQ(second_result.binary.get(), first_moved.second.get());
+}
+
+MATCHER_P(HasKernelName, name, "") { return arg.spec.name() == name; }
+
+KernelReuseCache::Entry MakeEntry(std::string name) {
+  return KernelReuseCache::Entry{
+      .kernel_name = std::move(name),
+      .binary = std::make_shared<const std::vector<uint8_t>>(
+          std::vector<uint8_t>{1, 2}),
+  };
+}
+
+template <typename Cache, typename Gen>
+std::pair<tsl::Future<KernelReuseCache::Kernel>, bool> GetKernel(Cache& cache,
+                                                                 std::string fp,
+                                                                 Gen&& gen) {
+  return cache.GetWithStatus(std::move(fp), emitters::KernelArguments{{}},
+                             std::forward<Gen>(gen));
+}
+
+tsl::Future<KernelReuseCache::Entry> UnexpectedCompile() {
+  return absl::UnimplementedError("Unexpected compilation");
+}
+
+TEST_F(KernelReuseTest, SharedKernelCacheReusesEntriesAndIsolatesPrefixes) {
+  SharedKernelCache shared_cache(/*max_entries=*/16);
+  KernelCacheView first_view(&shared_cache, "a|b");
+  KernelCacheView second_view(&shared_cache, "a|b");
+  KernelCacheView other_view(&shared_cache, "a");
+
+  auto [f1, cached1] =
+      GetKernel(first_view, "c", []() { return MakeEntry("k1"); });
+  EXPECT_FALSE(cached1);
+  ASSERT_OK_AND_ASSIGN(KernelReuseCache::Kernel k1, f1.Await());
+
+  auto [f1_repeat, cached1_repeat] =
+      GetKernel(first_view, "c", UnexpectedCompile);
+  EXPECT_TRUE(cached1_repeat);
+  EXPECT_OK(f1_repeat.Await());
+
+  auto [f2, cached2] = GetKernel(second_view, "c", UnexpectedCompile);
+  EXPECT_TRUE(cached2);
+  ASSERT_OK_AND_ASSIGN(KernelReuseCache::Kernel k2, f2.Await());
+  EXPECT_EQ(k2.binary.get(), k1.binary.get());
+
+  // ("a", "b|c") must not collide with ("a|b", "c").
+  auto [f_other, cached_other] =
+      GetKernel(other_view, "b|c", []() { return MakeEntry("k_other"); });
+  EXPECT_FALSE(cached_other);
+  EXPECT_THAT(f_other.Await(), IsOkAndHolds(HasKernelName("k_other")));
+}
+
+TEST_F(KernelReuseTest, KernelCacheViewForwardsToLocalKernelReuseCache) {
+  KernelReuseCache local1;
+  KernelReuseCache local2;
+  KernelCacheView view1(&local1);
+  KernelCacheView view2(&local2);
+
+  auto [f1, cached1] = GetKernel(view1, "fp", []() { return MakeEntry("k1"); });
+  EXPECT_FALSE(cached1);
+  EXPECT_THAT(f1.Await(), IsOkAndHolds(HasKernelName("k1")));
+
+  auto [f1_repeat, cached1_repeat] = GetKernel(view1, "fp", UnexpectedCompile);
+  EXPECT_TRUE(cached1_repeat);
+  EXPECT_THAT(f1_repeat.Await(), IsOkAndHolds(HasKernelName("k1")));
+
+  auto [f2, cached2] = GetKernel(view2, "fp", []() { return MakeEntry("k2"); });
+  EXPECT_FALSE(cached2);
+  EXPECT_THAT(f2.Await(), IsOkAndHolds(HasKernelName("k2")));
+
+  EXPECT_EQ(local1.Export().entries_size(), 1);
+}
+
+TEST_F(KernelReuseTest, SharedKernelCacheDeduplicatesConcurrentCallers) {
+  SharedKernelCache shared_cache(/*max_entries=*/16);
+  tsl::thread::ThreadPool pool(tsl::Env::Default(), "compile", 2);
+  auto [promise, generator_future] =
+      tsl::MakePromise<KernelReuseCache::Entry>();
+  KernelCacheView first_view(&shared_cache, "prefix");
+  KernelCacheView second_view(&shared_cache, "prefix");
+
+  absl::Notification compile_started;
+  absl::Notification allow_compile_return;
+  absl::Notification first_returned;
+  std::atomic<int> compile_calls = 0;
+  tsl::Future<KernelReuseCache::Kernel> first_future;
+  bool first_cached = true;
+  pool.Schedule([&]() {
+    std::tie(first_future, first_cached) =
+        GetKernel(first_view, "fp", [&, future = generator_future]() mutable {
+          compile_calls.fetch_add(1, std::memory_order_seq_cst);
+          compile_started.Notify();
+          allow_compile_return.WaitForNotification();
+          return future;
+        });
+    first_returned.Notify();
+  });
+
+  compile_started.WaitForNotification();
+  auto [second_future, second_cached] =
+      GetKernel(second_view, "fp", UnexpectedCompile);
+  allow_compile_return.Notify();
+  first_returned.WaitForNotification();
+  EXPECT_TRUE(second_cached);
+  promise.Set(MakeEntry("k1"));
+
+  ASSERT_OK_AND_ASSIGN(KernelReuseCache::Kernel k1, first_future.Await());
+  ASSERT_OK_AND_ASSIGN(KernelReuseCache::Kernel k2, second_future.Await());
+  EXPECT_EQ(compile_calls.load(std::memory_order_seq_cst), 1);
+  EXPECT_FALSE(first_cached);
+  EXPECT_EQ(k2.binary.get(), k1.binary.get());
+}
+
+TEST_F(KernelReuseTest, SharedKernelCacheDoesNotCacheErrors) {
+  SharedKernelCache shared_cache(/*max_entries=*/2);
+  KernelCacheView first_view(&shared_cache, "prefix");
+  KernelCacheView second_view(&shared_cache, "prefix");
+
+  ASSERT_OK(GetKernel(first_view, "fp_ok", []() {
+              return MakeEntry("k_ok");
+            }).first.Await());
+  auto [f1, cached1] = GetKernel(first_view, "fp_err", []() {
+    return absl::InternalError("ptxas failed");
+  });
+  EXPECT_FALSE(cached1);
+  EXPECT_THAT(f1.Await(), StatusIs(absl::StatusCode::kInternal));
+
+  // Retrying on second_view recovers without evicting fp_ok.
+  auto [f_retry, cached_retry] =
+      GetKernel(second_view, "fp_err", []() { return MakeEntry("recovered"); });
+  EXPECT_FALSE(cached_retry);
+  EXPECT_THAT(f_retry.Await(), IsOkAndHolds(HasKernelName("recovered")));
+
+  auto [ok_hit, ok_cached] = GetKernel(second_view, "fp_ok", UnexpectedCompile);
+  EXPECT_TRUE(ok_cached);
+  EXPECT_THAT(ok_hit.Await(), IsOkAndHolds(HasKernelName("k_ok")));
+}
+
+TEST_F(KernelReuseTest,
+       SharedKernelCacheRespectsMaxEntriesAndInFlightEviction) {
+  auto [p1, f1_gen] = tsl::MakePromise<KernelReuseCache::Entry>();
+  tsl::Future<KernelReuseCache::Kernel> stale_future;
+  {
+    SharedKernelCache shared_cache(/*max_entries=*/1);
+    KernelCacheView first_view(&shared_cache, "prefix");
+    KernelCacheView second_view(&shared_cache, "prefix");
+    stale_future =
+        GetKernel(first_view, "fp1", [f1_gen = std::move(f1_gen)]() mutable {
+          return std::move(f1_gen);
+        }).first;
+
+    // Inserting fp2 clears the full 1-entry cache, evicting in-flight fp1.
+    ASSERT_OK(GetKernel(first_view, "fp2", []() {
+                return MakeEntry("k2");
+              }).first.Await());
+    auto [hit_fp2, fp2_cached] =
+        GetKernel(second_view, "fp2", UnexpectedCompile);
+    EXPECT_TRUE(fp2_cached);
+    EXPECT_THAT(hit_fp2.Await(), IsOkAndHolds(HasKernelName("k2")));
+
+    auto [recompiled, was_cached] =
+        GetKernel(second_view, "fp1", []() { return MakeEntry("new_gen"); });
+    EXPECT_FALSE(was_cached);
+    EXPECT_THAT(recompiled.Await(), IsOkAndHolds(HasKernelName("new_gen")));
+
+    p1.Set(MakeEntry("old_gen"));
+  }
+
+  EXPECT_THAT(stale_future.Await(), IsOkAndHolds(HasKernelName("old_gen")));
 }
 
 }  // namespace

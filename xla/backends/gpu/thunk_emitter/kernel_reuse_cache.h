@@ -19,8 +19,10 @@ limitations under the License.
 #include <memory>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
@@ -109,6 +111,76 @@ class KernelReuseCache {
   // partially compatible cache file. These should not be exported to avoid
   // linking the corresponding kernels later.
   absl::flat_hash_set<std::string> hits_ ABSL_GUARDED_BY(m_);
+};
+
+// Bounded kernel cache shared across multiple compilations.
+// Example: two compilations using prefix "sm_90" share cached kernels; a
+// compilation using "sm_80" misses.
+//  - `max_entries` must be positive.
+//  - Clears all entries once inserting a new key would exceed `max_entries`.
+//  - Thread safe.
+class SharedKernelCache {
+ public:
+  explicit SharedKernelCache(int64_t max_entries);
+
+  SharedKernelCache(const SharedKernelCache&) = delete;
+  SharedKernelCache& operator=(const SharedKernelCache&) = delete;
+
+  // Returns the cached kernel for `(key_prefix, fingerprint)`, or runs
+  // `generator` asynchronously and stores the result.
+  std::pair<tsl::Future<KernelReuseCache::Kernel>, bool /*was_cached*/>
+  GetWithStatus(
+      absl::string_view key_prefix, std::string fingerprint,
+      const emitters::KernelArguments& kernel_arguments,
+      absl::FunctionRef<tsl::Future<KernelReuseCache::Entry>()> generator);
+
+ private:
+  int64_t max_entries_;
+  mutable absl::Mutex m_;
+  absl::flat_hash_map<std::pair<std::string, std::string>,
+                      tsl::Future<KernelReuseCache::Entry>>
+      entries_ ABSL_GUARDED_BY(m_);
+};
+
+// Non-owning lookup handle over either a per-module `KernelReuseCache` or a
+// prefixed `SharedKernelCache`.
+// Example: pass `KernelCacheView(&shared, "sm_90")` to share across compiles,
+// or `KernelCacheView(&local)` to scope caching to one module.
+//  - Only exposes `GetWithStatus`; callers cannot `Load` or `Export` through
+//  it.
+//  - Caller must ensure the underlying cache outlives this view.
+class KernelCacheView {
+ public:
+  explicit KernelCacheView(KernelReuseCache* absl_nonnull cache);
+  KernelCacheView(SharedKernelCache* absl_nonnull cache,
+                  std::string key_prefix);
+
+  // Retrieves the cache entry for the given computation, or generates it
+  // asynchronously using the given generator function and stores it in the
+  // cache.
+  std::pair<tsl::Future<KernelReuseCache::Kernel>, bool /*was_cached*/>
+  GetWithStatus(
+      const HloComputation* fused_computation,
+      const emitters::KernelArguments& kernel_arguments,
+      absl::string_view discriminator,
+      absl::FunctionRef<tsl::Future<KernelReuseCache::Entry>()> generator);
+
+  // Retrieves the cache entry for the given fingerprint, or generates it
+  // asynchronously using the given generator function and stores it in the
+  // cache.
+  std::pair<tsl::Future<KernelReuseCache::Kernel>, bool /*was_cached*/>
+  GetWithStatus(
+      std::string fingerprint,
+      const emitters::KernelArguments& kernel_arguments,
+      absl::FunctionRef<tsl::Future<KernelReuseCache::Entry>()> generator);
+
+ private:
+  struct SharedTarget {
+    SharedKernelCache* absl_nonnull cache;
+    std::string key_prefix;
+  };
+
+  std::variant<KernelReuseCache*, SharedTarget> target_;
 };
 
 // Add kernels to the cache file. Binaries are taken from binaries_to_cache,
