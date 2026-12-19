@@ -27,6 +27,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
+#include "google/protobuf/message.h"
 #include "xla/pjrt/pjrt_common.h"
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/proto/topology_description.pb.h"
@@ -67,6 +68,13 @@ class PjRtTopologyDescriptionRegistry {
       name_deserializers_ ABSL_GUARDED_BY(mu_);
   DynamicCompilerLookup dynamic_compiler_lookup_ ABSL_GUARDED_BY(mu_);
 };
+
+// Builds a `PjRtTopologyDescriptionProto` from `topology_description`'s
+// platform metadata and deterministically packs `platform_specific_topology`
+// into `PjRtTopologyDescriptionProto::platform_specific_topology`.
+absl::StatusOr<PjRtTopologyDescriptionProto> MakePjRtTopologyDescriptionProto(
+    const PjRtTopologyDescription& topology_description,
+    const google::protobuf::Message& platform_specific_topology);
 
 absl::StatusOr<PjRtTopologyDescriptionProto> PjRtTopologyDescriptionToProto(
     const PjRtTopologyDescription* topology_description);
