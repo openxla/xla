@@ -47,7 +47,6 @@ limitations under the License.
 #include "llvm/Support/MathExtras.h"
 #include "mlir/IR/MLIRContext.h"
 #include "tsl/platform/path.h"
-#include "xla/backends/gpu/codegen/triton/fusion.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/coalescing_analysis.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_dot_fusion_cost_model.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
@@ -1876,13 +1875,15 @@ GpuPerformanceModelWithIndexingAnalysis::EstimateRunTimeForTriton(
                                          *block_level_parameters);
   }
 
-  auto launch_config = TritonFusion::GetLaunchConfig(&fusion_analysis);
-  if (!launch_config.has_value()) {
+  if (!fusion_analysis.fusion_backend_config()
+           .has_block_level_fusion_config()) {
     return absl::InvalidArgumentError(
-        "Could not get launch config for Triton fusion.");
+        "Triton fusion is missing a block-level fusion config.");
   }
-  return EstimateRunTimeForTiledFusion(fusion_analysis.fusion(),
-                                       launch_config->block_level_parameters);
+  return EstimateRunTimeForTiledFusion(
+      fusion_analysis.fusion(),
+      BlockLevelParameters::FromBlockLevelFusionConfig(
+          fusion_analysis.fusion_backend_config().block_level_fusion_config()));
 }
 
 /*static*/
