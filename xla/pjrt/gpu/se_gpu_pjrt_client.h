@@ -43,6 +43,7 @@ limitations under the License.
 #include "xla/future.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/layout.h"
+#include "xla/pjrt/async_work_runner.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/device_event.h"
 #include "xla/pjrt/distributed/coordination/coordination_service.pb.h"
@@ -74,6 +75,7 @@ limitations under the License.
 #include "xla/tsl/concurrency/async_value.h"
 #include "xla/tsl/concurrency/ref_count.h"
 #include "xla/tsl/framework/allocator.h"
+#include "xla/tsl/platform/env.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
@@ -105,13 +107,14 @@ class StreamExecutorGpuRawClient : public PjRtStreamExecutorRawClient {
       std::shared_ptr<gpu::AllocatorMemoryRegistration> memory_registration =
           nullptr,
       tsl::RCReference<const GpuMultiSliceConfig> multi_slice_config = {},
-      std::shared_ptr<GpuDmaBufCache> dma_buf_cache = nullptr)
+      std::shared_ptr<GpuDmaBufCache> dma_buf_cache = nullptr,
+      tsl::Env* env = tsl::Env::Default())
       : PjRtStreamExecutorRawClient(
             platform_id, std::move(local_device_states), std::move(allocator),
             client, std::move(host_memory_allocator),
             should_stage_host_to_device_transfers, std::move(async_work_runner),
             executor, std::move(gpu_run_options),
-            confidential_computing_enabled, std::move(multi_slice_config)),
+            confidential_computing_enabled, std::move(multi_slice_config), env),
         kv_store_(std::move(kv_store)),
         cache_fabric_handles_(cache_fabric_handles),
         abort_collectives_on_failure_(abort_collectives_on_failure),
@@ -211,6 +214,12 @@ class StreamExecutorGpuRawClient : public PjRtStreamExecutorRawClient {
 
 absl::StatusOr<std::unique_ptr<PjRtClient>> GetStreamExecutorGpuClient(
     const GpuClientOptions& options);
+
+// Same as GetStreamExecutorGpuClient, with an optional test-only Env override
+// used to create default worker threads.
+absl::StatusOr<std::unique_ptr<PjRtClient>>
+GetStreamExecutorGpuClientForTesting(const GpuClientOptions& options,
+                                     tsl::Env* env = tsl::Env::Default());
 
 // Constructs a StreamExecutorGpuClient which is intended to be used by
 // tensorflow. Don't use this for anything because it has tensorflow specific

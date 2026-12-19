@@ -1929,9 +1929,24 @@ cc_library(
     deps = [
         ":async_work_runner",
         "//xla/tsl/platform:env",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/functional:any_invocable",
+        "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
         "@tsl//tsl/platform:unbounded_work_queue",
+    ],
+)
+
+xla_cc_test(
+    name = "thread_pool_async_work_runner_test",
+    srcs = ["thread_pool_async_work_runner_test.cc"],
+    deps = [
+        ":thread_pool_async_work_runner",
+        "//xla/tsl/platform:env",
+        "@com_google_absl//absl/functional:any_invocable",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 
