@@ -20,6 +20,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -38,6 +39,8 @@ limitations under the License.
 #include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/ir/hlo_instructions.h"
+#include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/runtime/work_dimensions.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/tsl/platform/statusor.h"
@@ -64,9 +67,17 @@ std::optional<std::vector<IndexingMap>>
 InPlaceDynamicUpdateSliceFusion::ComputeThreadIdToInputIndexing(
     int64_t root_index, MLIRContext* mlir_context) const {
   // TODO(b/331355203): Implement thread ID -> operand indexing.
-  std::vector<IndexingMap> result(
-      analysis_.fusion_hero(root_index).GetOperands().size(),
-      IndexingMap::GetUndefined());
+  HloInstructionAdaptor hero = analysis_.fusion_hero(root_index);
+  std::vector<IndexingMap> result(hero.GetOperands().size(),
+                                  IndexingMap::GetUndefined());
+  // In-place dynamic-update-slice fusions are loop fusions, whose heroes are
+  // their roots, so the hero of a root that bitcasts a dynamic-update-slice is
+  // the bitcast. Its operand is the updated buffer, which has no static
+  // indexing.
+  if (hero.opcode() == HloOpcode::kBitcast) {
+    return result;
+  }
+  CHECK_EQ(hero.opcode(), HloOpcode::kDynamicUpdateSlice);
 
   using KernelEmitter = emitters::DynamicUpdateSliceKernelEmitter;
   result[kDUSUpdateIndex] = KernelEmitter::ComputeWorkItemIdToOutputIndexing(
