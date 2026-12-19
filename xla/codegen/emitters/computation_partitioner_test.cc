@@ -567,6 +567,49 @@ TEST_F(ComputationPartitionerTest, EmbeddedComputationSubgraphWithIndexRanges) {
             "index {xla.range = [0 : index, 2 : index]}) -> i32");
 }
 
+TEST_F(ComputationPartitionerTest, DoesNotShatterSharedDagAboveSubgraphLimit) {
+  std::string body = "  %x0 = f32[4] parameter(0)\n";
+  constexpr int kLayers = 800;  // 800 * 3 + 1 = 2401 > kMaxHloOpsPerSubgraph.
+  for (int i = 0; i < kLayers; ++i) {
+    std::string x_cur = "%x" + std::to_string(i);
+    std::string a = "%a" + std::to_string(i);
+    std::string b = "%b" + std::to_string(i);
+    std::string x_next = "%x" + std::to_string(i + 1);
+    body += "  " + a + " = f32[4] sine(" + x_cur + ")\n";
+    body += "  " + b + " = f32[4] multiply(" + a + ", " + x_cur + ")\n";
+    body += (i + 1 == kLayers ? "  ROOT " : "  ") + x_next + " = f32[4] add(" +
+            b + ", " + a + ")\n";
+  }
+  std::string hlo =
+      "HloModule test_module\nENTRY fused_computation {\n" + body + "}\n";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
+  auto* fusion = module->GetComputationWithName("fused_computation");
+  ASSERT_NE(fusion, nullptr);
+
+  PartitionedComputation computation(fusion, &mlir_context_);
+  EXPECT_THAT(computation.subgraphs(), SizeIs(1));
+}
+
+TEST_F(ComputationPartitionerTest, SplitsLongIsolatedChainAtSubgraphLimit) {
+  std::string body = "  %x0 = f32[4] parameter(0)\n";
+  constexpr int kChainLen = 2100;  // > kMaxHloOpsPerSubgraph + 32.
+  for (int i = 0; i < kChainLen; ++i) {
+    std::string x_cur = "%x" + std::to_string(i);
+    std::string x_next = "%x" + std::to_string(i + 1);
+    body += (i + 1 == kChainLen ? "  ROOT " : "  ") + x_next +
+            " = f32[4] negate(" + x_cur + ")\n";
+  }
+  std::string hlo =
+      "HloModule test_module\nENTRY fused_computation {\n" + body + "}\n";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
+  auto* fusion = module->GetComputationWithName("fused_computation");
+  ASSERT_NE(fusion, nullptr);
+
+  PartitionedComputation computation(fusion, &mlir_context_);
+  EXPECT_THAT(computation.subgraphs(), SizeIs(2));
+  EXPECT_EQ(computation.GetRootSubgraph().instructions.size(), 2000);
+}
+
 }  // namespace
 }  // namespace emitters
 }  // namespace xla

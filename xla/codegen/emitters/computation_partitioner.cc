@@ -189,6 +189,13 @@ using SubgraphId = int;
 
 constexpr int kMaxHloOpsPerSubgraph = 2000;
 
+// Minimum number of HLO instructions that must belong exclusively to a split
+// subgraph's subtree before splitting an oversized subgraph. Without this,
+// splitting at an arbitrary `num_users == 1` op inside a shared diamond DAG
+// creates tiny subgraphs whose shared operands then fracture into cascading
+// helper functions.
+constexpr int kMinSplitSubtreeOps = 32;
+
 // HloSubgraphData is associated with a single HLO instruction and contains
 // the necessary information to partition the computation into subgraphs.
 struct HloSubgraphData {
@@ -204,6 +211,41 @@ struct HloSubgraphData {
   int num_users = 0;
 };
 
+// Returns true if splitting `pre_order[root_index]` into a new subgraph yields
+// an isolated subtree of at least `kMinSplitSubtreeOps` instructions whose
+// users all lie inside the subtree (and none of which are forced roots).
+bool HasLargeIsolatedSubtree(
+    absl::Span<const HloInstruction* const> pre_order, int root_index,
+    const absl::flat_hash_map<const HloInstruction*, int>& instr_to_id,
+    absl::Span<const HloSubgraphData> id_to_subgraph_data,
+    absl::Span<const int> total_uses,
+    const std::function<bool(const HloInstruction*)>& is_subgraph_root) {
+  std::vector<int> worklist = {root_index};
+  absl::flat_hash_map<int, int> isolated_uses;
+  int isolated_count = 0;
+
+  while (!worklist.empty()) {
+    int id = worklist.back();
+    worklist.pop_back();
+    ++isolated_count;
+    if (isolated_count >= kMinSplitSubtreeOps) {
+      return true;
+    }
+
+    for (const HloInstruction* operand : pre_order[id]->operands()) {
+      int op_id = instr_to_id.at(operand);
+      if (id_to_subgraph_data[op_id].num_users > 0 ||
+          is_subgraph_root(operand)) {
+        continue;
+      }
+      if (++isolated_uses[op_id] == total_uses[op_id]) {
+        worklist.push_back(op_id);
+      }
+    }
+  }
+  return false;
+}
+
 PartitionedComputation::PartitionedComputation(
     const HloComputation* computation, MLIRContext* mlir_context,
     std::function<bool(const HloInstruction*)> is_subgraph_root)
@@ -215,6 +257,12 @@ PartitionedComputation::PartitionedComputation(
   absl::flat_hash_map<const HloInstruction*, int> instr_to_id;
   for (auto [i, instr] : llvm::enumerate(pre_order)) {
     instr_to_id[instr] = i;
+  }
+  std::vector<int> total_uses(pre_order.size(), 0);
+  for (const HloInstruction* instr : pre_order) {
+    for (const HloInstruction* operand : instr->operands()) {
+      ++total_uses[instr_to_id[operand]];
+    }
   }
 
   SubgraphId subgraph_count = 0;
@@ -230,12 +278,14 @@ PartitionedComputation::PartitionedComputation(
     instr_subgraph_data.is_root =
         is_subgraph_root(instr) ||
         instr_subgraph_data.user_subgraph_ids.size() != 1 ||
-        instr_subgraph_data.indexings.size() > 1;
-    bool is_large_subgraph =
-        instr_subgraph_data.subgraph_id > -1 &&
-        num_ops_per_subgraph[instr_subgraph_data.subgraph_id] >=
-            kMaxHloOpsPerSubgraph;
-    if (instr_subgraph_data.is_root || is_large_subgraph) {
+        instr_subgraph_data.indexings.size() > 1 ||
+        (num_ops_per_subgraph[*instr_subgraph_data.user_subgraph_ids.begin()] >=
+             kMaxHloOpsPerSubgraph &&
+         instr_subgraph_data.num_users == 1 &&
+         HasLargeIsolatedSubtree(pre_order, instr_index, instr_to_id,
+                                 id_to_subgraph_data, total_uses,
+                                 is_subgraph_root));
+    if (instr_subgraph_data.is_root) {
       instr_subgraph_data.subgraph_id = subgraph_count++;
       instr_subgraph_data.indexings.clear();
       num_ops_per_subgraph.push_back(1);
@@ -244,14 +294,6 @@ PartitionedComputation::PartitionedComputation(
       instr_subgraph_data.subgraph_id =
           *instr_subgraph_data.user_subgraph_ids.begin();
       ++num_ops_per_subgraph.at(instr_subgraph_data.subgraph_id);
-    }
-    if (num_ops_per_subgraph.at(instr_subgraph_data.subgraph_id) >
-            kMaxHloOpsPerSubgraph &&
-        instr_subgraph_data.num_users == 1) {
-      instr_subgraph_data.subgraph_id = subgraph_count++;
-      instr_subgraph_data.is_root = true;
-      instr_subgraph_data.indexings.clear();
-      num_ops_per_subgraph.push_back(1);
     }
     auto operands_indexing = ComputeOperandIndexingMaps(instr, mlir_context);
     // Iterate over the operands and add the func_ids of the current instruction
