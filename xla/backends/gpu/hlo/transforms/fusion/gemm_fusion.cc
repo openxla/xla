@@ -1303,10 +1303,120 @@ std::optional<ShapeTracker> ComputeUserTracker(
   return std::nullopt;
 }
 
-FusionDecision ShouldFuseUser(const HloInstruction* user,
-                              const HloInstruction& original_user,
-                              const HloInstruction* fusion,
-                              const std::optional<ShapeTracker>& tracker) {
+// Maximum number of unary ops in a broadcast producer chain fused into a GEMM
+// epilogue.
+constexpr int kMaxEpilogueUnaryChainLength = 4;
+
+bool HasOriginalControlDependencies(
+    HloInstruction* instr,
+    const absl::flat_hash_map<HloInstruction*, HloInstruction*>&
+        fused_to_original) {
+  if (instr->HasControlDependencies()) {
+    return true;
+  }
+  if (auto it = fused_to_original.find(instr); it != fused_to_original.end()) {
+    return it->second->HasControlDependencies();
+  }
+  return false;
+}
+
+bool HasSingleOriginalUser(
+    HloInstruction* instr,
+    const absl::flat_hash_map<HloInstruction*, HloInstruction*>&
+        fused_to_original) {
+  if (instr->user_count() != 1 || instr->IsRoot()) {
+    return false;
+  }
+  if (auto it = fused_to_original.find(instr); it != fused_to_original.end()) {
+    return it->second->user_count() == 1 && !it->second->IsRoot();
+  }
+  return true;
+}
+
+// Matches a broadcast optionally wrapped in same-element-type bitcasts or
+// bitcast-equivalent reshapes that can be hoisted above the broadcast via
+// `CalculateBitcastOfBroadcast`. Sets `*all_single_user` to true iff the
+// matched broadcast and every wrapping bitcast/reshape has a single original
+// user.
+HloBroadcastInstruction* MatchHoistableBroadcast(
+    HloInstruction* operand,
+    const absl::flat_hash_map<HloInstruction*, HloInstruction*>&
+        fused_to_original,
+    bool* all_single_user) {
+  *all_single_user = true;
+  HloInstruction* cur = operand;
+  while (
+      cur->opcode() == HloOpcode::kBitcast ||
+      (cur->opcode() == HloOpcode::kReshape &&
+       ShapeUtil::ReshapeIsBitcast(cur->operand(0)->shape(), cur->shape()))) {
+    if (cur->shape().element_type() !=
+            cur->operand(0)->shape().element_type() ||
+        HasOriginalControlDependencies(cur, fused_to_original)) {
+      return nullptr;
+    }
+    *all_single_user &= HasSingleOriginalUser(cur, fused_to_original);
+    cur = cur->mutable_operand(0);
+  }
+  if (cur->opcode() != HloOpcode::kBroadcast ||
+      HasOriginalControlDependencies(cur, fused_to_original)) {
+    return nullptr;
+  }
+  *all_single_user &= HasSingleOriginalUser(cur, fused_to_original);
+  auto* bcast = Cast<HloBroadcastInstruction>(cur);
+  if (cur != operand &&
+      !CalculateBitcastOfBroadcast(bcast, operand->shape()).ok()) {
+    return nullptr;
+  }
+  return bcast;
+}
+
+// Returns true if `instr` is a constant, an effective parameter, or a bounded
+// single-user chain of unary elementwise/bitcast ops rooted at one.
+bool IsBoundedUnaryChainOfEffectiveParamOrConst(
+    HloInstruction* instr,
+    const absl::flat_hash_map<HloInstruction*, HloInstruction*>&
+        fused_to_original) {
+  HloInstruction* cur = instr;
+  for (int steps = 0; steps <= kMaxEpilogueUnaryChainLength; ++steps) {
+    if (HasOriginalControlDependencies(cur, fused_to_original)) {
+      return false;
+    }
+    if (cur->opcode() == HloOpcode::kConstant ||
+        hlo_query::IsEffectiveParameter(*cur)) {
+      return true;
+    }
+    if (steps == kMaxEpilogueUnaryChainLength || cur->operand_count() != 1 ||
+        !HasSingleOriginalUser(cur, fused_to_original)) {
+      return false;
+    }
+    bool is_supported_unary =
+        (cur->IsElementwise() && cur->opcode() != HloOpcode::kCopy &&
+         ShapeUtil::EqualIgnoringElementType(cur->shape(),
+                                             cur->operand(0)->shape())) ||
+        (cur->opcode() == HloOpcode::kBitcast &&
+         cur->shape().element_type() ==
+             cur->operand(0)->shape().element_type()) ||
+        (cur->opcode() == HloOpcode::kReshape &&
+         ShapeUtil::ReshapeIsBitcast(cur->operand(0)->shape(), cur->shape()));
+    if (!is_supported_unary) {
+      return false;
+    }
+    cur = cur->mutable_operand(0);
+  }
+  return false;
+}
+
+FusionDecision ShouldFuseUser(
+    HloInstruction* user, const HloInstruction& original_user,
+    const HloInstruction* fusion, const std::optional<ShapeTracker>& tracker,
+    const absl::flat_hash_map<HloInstruction*, HloInstruction*>&
+        fused_to_original) {
+  if (NumAddedParameters(*user) > 0 &&
+      fusion->operand_count() + NumAddedParameters(*user) >
+          GemmFusion::kMaxParameterPerDotOperand * 2) {
+    return FusionDecision::Forbid("Too many parameters.");
+  }
+
   switch (user->opcode()) {
     case HloOpcode::kTranspose:
       if (!tracker.has_value()) {
@@ -1322,22 +1432,35 @@ FusionDecision ShouldFuseUser(const HloInstruction* user,
 
   int64_t src_operand_index = user->operand_index(fusion);
   for (int i = 0; i < user->operand_count(); ++i) {
-    const HloInstruction* operand = user->operand(i);
+    HloInstruction* operand = user->mutable_operand(i);
     // Skip source operand.
     if (i == src_operand_index) {
       continue;
     }
     // Currently only
     //  - effective parameters
-    //  - broadcasts of effective parameters
-    //  - broadcasts of scalars
-    // are accepted as other inputs of non-unary operations in
-    // the output fusion.
-    if ((operand->opcode() == HloOpcode::kBroadcast &&
-         (ShapeUtil::IsScalar(operand->operand(0)->shape()) ||
-          hlo_query::IsEffectiveParameter(*operand->operand(0)))) ||
-        hlo_query::IsEffectiveParameter(*operand)) {
+    //  - broadcasts of scalars or bounded single-user unary chains of effective
+    //    parameters/constants (optionally wrapped in hoistable bitcasts)
+    // are accepted as other inputs of non-unary operations in the output
+    // fusion.
+    if (hlo_query::IsEffectiveParameter(*operand)) {
       continue;
+    }
+    bool bcast_chain_single_user = false;
+    if (HloBroadcastInstruction* bcast = MatchHoistableBroadcast(
+            operand, fused_to_original, &bcast_chain_single_user)) {
+      HloInstruction* bcast_src = bcast->mutable_operand(0);
+      bool is_leaf_bcast_src = bcast_src->opcode() == HloOpcode::kConstant ||
+                               hlo_query::IsEffectiveParameter(*bcast_src);
+      if ((ShapeUtil::IsScalar(bcast_src->shape()) &&
+           !HasOriginalControlDependencies(bcast_src, fused_to_original)) ||
+          (is_leaf_bcast_src &&
+           !HasOriginalControlDependencies(bcast_src, fused_to_original)) ||
+          (bcast_chain_single_user &&
+           IsBoundedUnaryChainOfEffectiveParamOrConst(bcast_src,
+                                                      fused_to_original))) {
+        continue;
+      }
     }
     return FusionDecision::Forbid(
         "Has multiple inputs - not properly analyzed yet.");
@@ -1542,7 +1665,8 @@ absl::StatusOr<std::variant<Fusion, FusionDecision>> CreateTileableFusion(
     HloInstruction* original_user =
         fusion_search_space.fused_to_original().at(user);
     if (FusionDecision decision =
-            ShouldFuseUser(user, *original_user, fusion, epilogue_tracker);
+            ShouldFuseUser(user, *original_user, fusion, epilogue_tracker,
+                           fusion_search_space.fused_to_original());
         !decision.IsAllowed()) {
       VLOG(5) << "Not fusing user: " << user->ToString()
               << " due to profitability decision: " << decision.Explain();
