@@ -27,7 +27,10 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "xla/debug_options_flags.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/ir/hlo_schedule.h"
 #include "xla/hlo/transforms/simplifiers/hlo_rewrite_utils.h"
 #include "xla/service/hlo_creation_utils.h"
 #include "xla/shape.h"
@@ -36,6 +39,26 @@ limitations under the License.
 #include "xla/xla_data.pb.h"
 
 namespace xla {
+namespace {
+
+bool IsCandidate(HloOpcode opc, const HloInstruction* hlo) {
+  return opc != HloOpcode::kCopy &&
+         (HloInstruction::IsOpElementwise(opc) || opc == HloOpcode::kMap) &&
+         hlo->shape().IsArray() && hlo->shape().is_static() &&
+         ShapeUtil::HasDegenerateDimensions(hlo->shape()) &&
+         !ShapeUtil::IsEffectiveScalar(hlo->shape()) &&
+         IsTrivialElementwise(*hlo);
+}
+bool HasCandidate(const HloComputation* c) {
+  for (const HloInstructionInfo& i : c->instructions_with_info()) {
+    if (IsCandidate(i.opcode(), i.inst())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
 
 absl::StatusOr<bool> DegenerateDimensionRewriter::RunImpl(
     HloModule* module,
@@ -43,16 +66,13 @@ absl::StatusOr<bool> DegenerateDimensionRewriter::RunImpl(
   bool changed = false;
   for (const auto& computation :
        module->MakeNonfusionComputations(execution_threads)) {
+    if (!HasCandidate(computation)) {
+      continue;
+    }
     HloComputation::CachingPostOrder cpo(computation);
 
     for (HloInstruction* hlo : cpo.PostOrder()) {
-      if (!hlo->shape().IsArray()) {
-        continue;
-      }
-      if (!ShapeUtil::HasDegenerateDimensions(hlo->shape())) {
-        continue;
-      }
-      if (IsTrivialElementwise(*hlo)) {
+      if (IsCandidate(hlo->opcode(), hlo)) {
         Shape shape_to_use = ShapeUtil::DropDegenerateDimensions(hlo->shape());
 
         absl::flat_hash_set<HloInstruction*> finds;
@@ -66,12 +86,18 @@ absl::StatusOr<bool> DegenerateDimensionRewriter::RunImpl(
             continue;
           }
           absl::flat_hash_map<HloInstruction*, HloInstruction*> replacements;
-          ABSL_ASSIGN_OR_RETURN(
-              HloInstruction * reshaped_hlo,
-              MakeReshapeHlo(
-                  hlo->shape(),
-                  ReplaceElementwiseGroupSurroundedByReshapesAndBroadcasts(
-                      shape_to_use, hlo, computation, &replacements)));
+          HloInstruction* replaced =
+              ReplaceElementwiseGroupSurroundedByReshapesAndBroadcasts(
+                  shape_to_use, hlo, computation, &replacements);
+          ABSL_ASSIGN_OR_RETURN(HloInstruction * reshaped_hlo,
+                                MakeReshapeHlo(hlo->shape(), replaced));
+          for (HloInstruction* pred : hlo->control_predecessors()) {
+            ABSL_RETURN_IF_ERROR(pred->AddControlDependencyTo(replaced));
+          }
+          for (HloInstruction* succ : hlo->control_successors()) {
+            ABSL_RETURN_IF_ERROR(reshaped_hlo->AddControlDependencyTo(succ));
+          }
+          ABSL_RETURN_IF_ERROR(hlo->DropAllControlDeps());
           ABSL_RETURN_IF_ERROR(
               computation->ReplaceInstruction(hlo, reshaped_hlo));
           cpo.RecordChange(true);
@@ -79,6 +105,9 @@ absl::StatusOr<bool> DegenerateDimensionRewriter::RunImpl(
         }
       }
     }
+  }
+  if (changed && module->has_schedule()) {
+    ABSL_RETURN_IF_ERROR(module->schedule().Update(execution_threads));
   }
   return changed;
 }
