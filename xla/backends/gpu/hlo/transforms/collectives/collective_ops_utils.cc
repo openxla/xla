@@ -39,6 +39,7 @@ limitations under the License.
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/bit.h"
 #include "xla/backends/gpu/codegen/triton/triton_build_config.h"
+#include "xla/backends/gpu/collectives/gpu_collectives.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/target_config/target_config.h"
@@ -58,6 +59,7 @@ limitations under the License.
 #include "xla/side_effect_util.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/semantic_version.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
@@ -360,10 +362,26 @@ bool IsSpmdGenerated(const HloInstruction& instr) {
 }
 
 bool IsLsaPossible(const GpuTopology& gpu_topology) {
-  return gpu_topology.has_gpu_target_config() &&
-         gpu_topology.gpu_target_config()
-             .device_description.gpu_compute_capability()
-             .IsCuda();
+  if (!gpu_topology.has_gpu_target_config()) {
+    return false;
+  }
+  const se::DeviceDescription& desc =
+      gpu_topology.gpu_target_config().device_description;
+  if (desc.device_interconnect_info().active_links <= 0) {
+    return false;
+  }
+  const se::GpuComputeCapability& cc = desc.gpu_compute_capability();
+  if (cc.IsCuda()) {
+    return true;
+  }
+  if (cc.IsRocm()) {
+    // RCCL ships the symmetric memory window APIs from ROCm 10.0, which
+    // reports HIP runtime 7.15, and only uses them when its cuMem allocator
+    // is enabled.
+    return desc.runtime_version() >= se::SemanticVersion{7, 15, 0} &&
+           IsNcclCuMemEnabled();
+  }
+  return false;
 }
 
 int64_t GetCollectiveKernelDomainSize(
