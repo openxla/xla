@@ -79,6 +79,22 @@ func.func @lower_dot_scaled_in_loop_non_canonical(
 
 // -----
 
+// CHECK-LABEL: func @lower_dot_scaled_unit_scale_k_dim
+func.func @lower_dot_scaled_unit_scale_k_dim(
+  %lhs: tensor<1x16x32xf8E4M3FN>, %lhs_scale: tensor<1x16x1xi8>,
+  %rhs: tensor<1x32x64xf8E4M3FN>, %rhs_scale: tensor<1x64x1xi8>,
+  %acc: tensor<1x16x64xf32>) -> tensor<1x16x64xf32> {
+  // CHECK: tt.dot_scaled {{.*}}, tensor<16x1xi8> * {{.*}}, tensor<64x1xi8> -> tensor<16x64xf32>
+  %0 = xtile.dot_scaled %lhs scale %lhs_scale, %rhs scale %rhs_scale
+    <dot_dimension_numbers = #stablehlo.dot<lhs_batching_dimensions = [0], rhs_batching_dimensions = [0], lhs_contracting_dimensions = [2], rhs_contracting_dimensions = [1]>,
+     fastMath = true, lhs_elem_type = f8E4M3FN, rhs_elem_type = f8E4M3FN> : tensor<1x16x32xf8E4M3FN>,
+    tensor<1x16x1xi8> * tensor<1x32x64xf8E4M3FN>, tensor<1x64x1xi8> -> tensor<1x16x64xf32>
+  %1 = arith.addf %acc, %0 : tensor<1x16x64xf32>
+  return %1 : tensor<1x16x64xf32>
+}
+
+// -----
+
 // CHECK-LABEL: func.func @scan_lowering(
 // CHECK-SAME: %[[INPUT0:.*]]: tensor<16x16x16xf32>, %[[INIT0:.*]]: tensor<16x16x1xf32>
 func.func @scan_lowering(%input0: tensor<16x16x16xf32>, %init0: tensor<16x16x1xf32>) -> (tensor<16x16x16xf32>) {
