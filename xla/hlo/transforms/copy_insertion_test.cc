@@ -7513,5 +7513,82 @@ ENTRY main {
             FindInstruction(module.get(), "c1"));
 }
 
+// Verifies that `RelativeLocationAnalysis::CompareEntries` unwraps a
+// passthrough computation root when checking whether a conditional branch write
+// intercepts a parameter value used by the unwrapped root `kConditional`.
+TEST_F(CopyInsertionTest,
+       CopyRemoverCompareEntriesUnwrapsPassthroughRootConditional) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule PassthroughRootConditionalIntercept
+
+branch_0 {
+  bp0 = (s32[2]{0}) parameter(0)
+  g0 = s32[2]{0} get-tuple-element(bp0), index=0
+  neg = s32[2]{0} negate(g0)
+  ROOT t0 = (s32[2]{0}) tuple(neg)
+}
+
+branch_1 {
+  bp1 = (s32[2]{0}) parameter(0)
+  g1 = s32[2]{0} get-tuple-element(bp1), index=0
+  c1 = s32[2]{0} copy(g1)
+  ROOT t1 = (s32[2]{0}) tuple(c1)
+}
+
+ENTRY main {
+  idx = s32[] parameter(0)
+  p1 = s32[2]{0} parameter(1)
+  p2 = s32[2]{0} parameter(2)
+  tup1 = (s32[2]{0}) tuple(p2)
+  tup2 = (s32[2]{0}) tuple(p1)
+  cond = (s32[2]{0}) conditional(idx, tup1, tup2),
+      branch_computations={branch_0, branch_1}
+  ROOT m_root = (s32[2]{0}) custom-call(cond), custom_call_target="passthrough"
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloAliasAnalysis> alias_analysis,
+                       HloAliasAnalysis::Run(module.get(), &alias_info_,
+                                             IsTestPassthroughCustomCall));
+  DependencyHloOrdering ordering(module.get());
+  CopyRemover copy_remover(*module, *alias_analysis, &alias_info_, &ordering,
+                           /*execution_threads=*/{});
+  EXPECT_FALSE(copy_remover.TryElideCopy(FindInstruction(module.get(), "c1")));
+}
+
+// Verifies that `RelativeLocationAnalysis::ForceRuntimeOrder` refuses to add a
+// control dependency out of an instruction whose output feeds a passthrough
+// computation root.
+TEST_F(CopyInsertionTest, CopyRemoverForceRuntimeOrderUnwrapsPassthroughRoot) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule PassthroughRootForceOrder
+
+ENTRY main {
+  p0 = f32[8]{0} parameter(0)
+  u = f32[2]{0} parameter(1)
+  z = s32[] constant(0)
+  tok = token[] after-all()
+  x = f32[8]{0} add(p0, p0)
+  c = f32[8]{0} copy(x)
+  dus = f32[8]{0} dynamic-update-slice(c, u, z)
+  outf = token[] outfeed(dus, tok)
+  op_root = f32[8]{0} negate(x)
+  ROOT m_root = f32[8]{0} custom-call(op_root), custom_call_target="passthrough"
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloAliasAnalysis> alias_analysis,
+                       HloAliasAnalysis::Run(module.get(), &alias_info_,
+                                             IsTestPassthroughCustomCall));
+  DependencyHloOrdering ordering(module.get());
+  CopyRemover copy_remover(*module, *alias_analysis, &alias_info_, &ordering,
+                           /*execution_threads=*/{});
+  EXPECT_FALSE(copy_remover.TryElideCopy(FindInstruction(module.get(), "c")));
+  EXPECT_THAT(FindInstruction(module.get(), "op_root")->control_successors(),
+              IsEmpty());
+}
+
 }  // namespace
 }  // namespace xla
