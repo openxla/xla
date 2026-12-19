@@ -17,13 +17,17 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -64,9 +68,23 @@ class ThreadBlockSpecializedFusionTest
     return cuda_cc != nullptr && cuda_cc->IsAtLeastHopper();
   }
 
-  bool IsAtLeastAmpere() const {
-    const auto* cuda_cc =
-        device_description().gpu_compute_capability().cuda_compute_capability();
+  // Phases that each fit in a single thread block need no cluster at all, so
+  // such fusions also run on GPUs without thread-block clusters. Pre-Hopper
+  // NVIDIA GPUs still cannot run them: the emitter picks a narrower block
+  // there, so even small phases spill into a 2-block cluster.
+  bool HasSingleBlockPhasedFusionSupport() const {
+    return device_description().gpu_compute_capability().IsRocm() ||
+           HasHopperClusterSupport();
+  }
+
+  // Triton is supported on AMD GPUs and on Ampere and newer NVIDIA GPUs.
+  bool HasTritonSupport() const {
+    const se::GpuComputeCapability& cc =
+        device_description().gpu_compute_capability();
+    if (cc.IsRocm()) {
+      return true;
+    }
+    const auto* cuda_cc = cc.cuda_compute_capability();
     return cuda_cc != nullptr && cuda_cc->IsAtLeastAmpere();
   }
 
@@ -1081,8 +1099,9 @@ ENTRY main {
 
 TEST_F(ThreadBlockSpecializedFusionTest,
        DoesNotOverwriteSharedOuterOperandAcrossPhases) {
-  if (!HasHopperClusterSupport()) {
-    GTEST_SKIP() << "Requires Hopper (SM90+) thread-block clusters.";
+  if (!HasSingleBlockPhasedFusionSupport()) {
+    GTEST_SKIP() << "Requires single-block phases or Hopper (SM90+) "
+                    "thread-block clusters.";
   }
   constexpr absl::string_view kHlo = R"hlo(
 phase_0 { ROOT neg = f32[256] negate(f32[256] parameter(0)) }
@@ -1635,9 +1654,8 @@ ENTRY main {
 }
 
 TEST_F(ThreadBlockSpecializedFusionTest, TritonPlusLoop) {
-  if (!IsAtLeastAmpere()) {
-    GTEST_SKIP() << "Triton is not supported on non-NVIDIA and "
-                    "pre-Ampere NVIDIA GPUs.";
+  if (!HasTritonSupport()) {
+    GTEST_SKIP() << "Triton is not supported on pre-Ampere NVIDIA GPUs.";
   }
 
   absl::string_view kHlo = R"hlo(
@@ -1724,9 +1742,8 @@ ENTRY main {
 
 TEST_F(ThreadBlockSpecializedFusionTest,
        TritonDotPlusTransposeSharedMemoryAndThreadGuard) {
-  if (!IsAtLeastAmpere()) {
-    GTEST_SKIP() << "Triton is not supported on non-NVIDIA and "
-                    "pre-Ampere NVIDIA GPUs.";
+  if (!HasTritonSupport()) {
+    GTEST_SKIP() << "Triton is not supported on pre-Ampere NVIDIA GPUs.";
   }
 
   constexpr absl::string_view kHlo = R"hlo(
@@ -2423,10 +2440,19 @@ ENTRY main {
 
 TEST_F(ThreadBlockSpecializedFusionTest,
        HorizontalOffsetSubKernelPreservesRanges) {
-  if (!IsAtLeastAmpere()) {
-    GTEST_SKIP() << "Triton is not supported on non-NVIDIA and "
-                    "pre-Ampere NVIDIA GPUs.";
+  if (!HasTritonSupport()) {
+    GTEST_SKIP() << "Triton is not supported on pre-Ampere NVIDIA GPUs.";
   }
+  // Triton sizes blocks as `num_warps * threads_per_warp`, so the expected
+  // thread counts depend on the warp width (32 on NVIDIA, 64 on most AMD GPUs).
+  const bool is_rocm = device_description().gpu_compute_capability().IsRocm();
+  const int64_t warp_size = device_description().threads_per_warp();
+  const std::vector<std::pair<std::string, std::string>> replacements = {
+      {"$TID_X", is_rocm ? "llvm.amdgcn.workitem.id.x"
+                         : "llvm.nvvm.read.ptx.sreg.tid.x"},
+      {"$OUTER_THREADS", absl::StrCat(8 * warp_size)},
+      {"$NARROW_MAX_TID", absl::StrCat(2 * warp_size - 1)},
+  };
 
   constexpr absl::string_view kHlo = R"hlo(
 nested_triton_wide {
@@ -2478,29 +2504,32 @@ ENTRY main {
 }
 )hlo";
 
-  // Verify unoptimized LLVM IR annotates `!range` `[0, 256)` on `tid.x` inside
-  // the sub-kernel and clamps both `%rel_bid` (0..127) and `tid.x` (0..63).
+  // Verify unoptimized LLVM IR annotates `!range` `[0, outer threads)` on
+  // `tid.x` inside the sub-kernel and clamps both `%rel_bid` (0..127) and
+  // `tid.x` (to the narrow sibling's thread count).
   EXPECT_OK(CompileAndVerifyIr(kHlo,
-                               R"(
+                               absl::StrReplaceAll(R"(
         ; CHECK-LABEL: define internal void @fusion_nested_1(
         ; CHECK-SAME:    ptr {{[^,]+}}, ptr {{[^,]+}}, i32 %[[REL_BID:[^)]+]])
         ; CHECK:         call i32 @llvm.umin.i32(i32 %[[REL_BID]], i32 127)
-        ; CHECK:         %[[TID:[^ ]+]] = call i32 @llvm.nvvm.read.ptx.sreg.tid.x(), !range ![[RANGE:[0-9]+]]
-        ; CHECK:         call i32 @llvm.umin.i32(i32 %[[TID]], i32 63)
-        ; CHECK:         ![[RANGE]] = !{i32 0, i32 256}
+        ; CHECK:         %[[TID:[^ ]+]] = call {{.*}}i32 @$TID_X(), !range ![[RANGE:[0-9]+]]
+        ; CHECK:         call i32 @llvm.umin.i32(i32 %[[TID]], i32 $NARROW_MAX_TID)
+        ; CHECK:         ![[RANGE]] = !{i32 0, i32 $OUTER_THREADS}
       )",
+                                                   replacements),
                                /*match_optimized_ir=*/false,
                                /*run_optimization_passes=*/false));
-  // Verify optimized LLVM IR preserves `!range` `[0, 256)` on the merged
-  // `tid.x` read after inlining (without `AddRanges` on sub-kernels, CSE drops
-  // `!range` when merging the launcher's read with unannotated sub-kernel
-  // reads).
+  // Verify optimized LLVM IR preserves `!range` `[0, outer threads)` on the
+  // merged `tid.x` read after inlining (without `AddRanges` on sub-kernels,
+  // CSE drops `!range` when merging the launcher's read with unannotated
+  // sub-kernel reads).
   EXPECT_OK(CompileAndVerifyIr(kHlo,
-                               R"(
+                               absl::StrReplaceAll(R"(
         ; CHECK-LABEL: define {{.*}} void @fusion(
-        ; CHECK:         call i32 @llvm.nvvm.read.ptx.sreg.tid.x(), !range ![[RANGE:[0-9]+]]
-        ; CHECK:         ![[RANGE]] = !{i32 0, i32 256}
+        ; CHECK:         call {{.*}}i32 @$TID_X(), !range ![[RANGE:[0-9]+]]
+        ; CHECK:         ![[RANGE]] = !{i32 0, i32 $OUTER_THREADS}
       )",
+                                                   replacements),
                                /*match_optimized_ir=*/true,
                                /*run_optimization_passes=*/false));
   EXPECT_TRUE(RunAndCompareNoHloPasses(kHlo, ErrorSpec{1e-4, 1e-4}));
@@ -2508,9 +2537,8 @@ ENTRY main {
 
 TEST_F(ThreadBlockSpecializedFusionTest,
        HorizontalLoopScalesDownToMatchNarrowTritonSibling) {
-  if (!IsAtLeastAmpere()) {
-    GTEST_SKIP() << "Triton is not supported on non-NVIDIA and "
-                    "pre-Ampere NVIDIA GPUs.";
+  if (!HasTritonSupport()) {
+    GTEST_SKIP() << "Triton is not supported on pre-Ampere NVIDIA GPUs.";
   }
 
   // `nested_triton_dot` uses 4 blocks x 64 threads (`num_warps=2`), while
