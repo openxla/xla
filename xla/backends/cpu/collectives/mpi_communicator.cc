@@ -15,8 +15,12 @@ limitations under the License.
 
 #include "xla/backends/cpu/collectives/mpi_communicator.h"
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <vector>
 
@@ -135,6 +139,93 @@ Future<> MpiCommunicator::AllReduce(se::DeviceAddressBase send_buffer,
   ABSL_ASSIGN_OR_RETURN(MPI_Op op, ReductionKindToMpiOp(reduction_kind, type));
   ABSL_RETURN_IF_ERROR(MpiErrorToAbslStatus(MPI_Allreduce(
       send_buffer.opaque(), recv_buffer.opaque(), count, type, op, comm_)));
+  return absl::OkStatus();
+}
+
+Future<> MpiCommunicator::Broadcast(se::DeviceAddressBase send_buffer,
+                                    se::DeviceAddressBase recv_buffer,
+                                    PrimitiveType dtype, size_t count,
+                                    RankId root, const Executor&) {
+  const bool is_root = mpi_rank_ == root.value();
+  size_t width = 0;
+  absl::Status local_status;
+  if (root.value() < 0 || root.value() >= mpi_size_) {
+    local_status = absl::InvalidArgumentError(
+        absl::StrCat("Broadcast root ", root.value(),
+                     " is outside clique of size ", mpi_size_));
+  } else if (!primitive_util::IsArrayType(dtype) ||
+             primitive_util::IsSubByteNonPredType(dtype)) {
+    local_status = absl::InvalidArgumentError(absl::StrCat(
+        "Unsupported MPI broadcast datatype: ", PrimitiveType_Name(dtype)));
+  } else {
+    width = primitive_util::ByteWidth(dtype);
+    if (count > recv_buffer.size() / width ||
+        (is_root && count > send_buffer.size() / width)) {
+      local_status = absl::InvalidArgumentError(absl::StrCat(
+          "Broadcast buffers on rank ", mpi_rank_, " cannot hold ", count,
+          " elements of ", width, " bytes; source has ", send_buffer.size(),
+          " bytes and destination has ", recv_buffer.size(), " bytes"));
+    } else if (count != 0 &&
+               (!recv_buffer.opaque() || (is_root && !send_buffer.opaque()))) {
+      local_status = absl::InvalidArgumentError(
+          absl::StrCat("Null broadcast buffer on rank ", mpi_rank_, " for ",
+                       count, " elements and root ", root.value()));
+    }
+  }
+
+  // Every rank joins validation before any rank can enter the data collective.
+  // Reducing both each value and its bitwise complement gives its maximum
+  // and minimum in one MPI_MAX reduction.
+  const std::array<uint64_t, 3> descriptor = {
+      static_cast<uint64_t>(root.value()), static_cast<uint64_t>(dtype),
+      static_cast<uint64_t>(count)};
+  std::array<uint64_t, 7> agreement;
+  for (size_t i = 0; i < descriptor.size(); ++i) {
+    agreement[2 * i] = descriptor[i];
+    agreement[2 * i + 1] = ~descriptor[i];
+  }
+  agreement.back() =
+      local_status.ok() ? 0 : static_cast<uint64_t>(mpi_rank_) + 1;
+  ABSL_RETURN_IF_ERROR(MpiErrorToAbslStatus(
+      MPI_Allreduce(MPI_IN_PLACE, agreement.data(), agreement.size(),
+                    MPI_UINT64_T, MPI_MAX, comm_)));
+  if (agreement.back() != 0) {
+    if (!local_status.ok()) {
+      return local_status;
+    }
+    return absl::InvalidArgumentError(absl::StrCat(
+        "MPI broadcast validation failed on rank ", agreement.back() - 1));
+  }
+  for (size_t i = 0; i < descriptor.size(); ++i) {
+    if (agreement[2 * i] != ~agreement[2 * i + 1]) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "MPI broadcast descriptors differ across ranks (local root ",
+          root.value(), ", dtype ", PrimitiveType_Name(dtype), ", count ",
+          count, ")"));
+    }
+  }
+
+  size_t remaining_bytes = count * width;
+  if (remaining_bytes == 0) {
+    // MPI does not access the buffer for a zero-count collective.
+    std::byte dummy{};
+    return MpiErrorToAbslStatus(
+        MPI_Bcast(&dummy, 0, MPI_BYTE, root.value(), comm_));
+  }
+  auto* output = static_cast<std::byte*>(recv_buffer.opaque());
+  if (is_root && send_buffer.opaque() != output) {
+    std::memmove(output, send_buffer.opaque(), remaining_bytes);
+  }
+
+  // Use MPI_BYTE to preserve bit patterns and cap each MPI-3 count at INT_MAX.
+  constexpr size_t kMaxChunk = std::numeric_limits<int>::max();
+  while (remaining_bytes != 0) {
+    const int chunk = static_cast<int>(std::min(remaining_bytes, kMaxChunk));
+    ABSL_RETURN_IF_ERROR(MpiErrorToAbslStatus(
+        MPI_Bcast(output, chunk, MPI_BYTE, root.value(), comm_)));
+    output += chunk;
+    remaining_bytes -= chunk;
+  }
   return absl::OkStatus();
 }
 
