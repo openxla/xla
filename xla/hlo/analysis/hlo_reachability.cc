@@ -31,10 +31,50 @@ limitations under the License.
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
+#include "absl/numeric/bits.h"
 #include "absl/types/span.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/tsl/lib/math/math_util.h"
 
 namespace xla {
+namespace {
+
+struct ChunkRun {
+  size_t begin;
+  size_t end;
+};
+
+// Extracts maximal contiguous [begin, end) runs of set chunk bits from
+// `dirty_mask` and resets every word in `dirty_mask` to zero.
+void ExtractAndClearDirtyRuns(absl::Span<uint64_t> dirty_mask,
+                              absl::InlinedVector<ChunkRun, 16>& runs) {
+  runs.clear();
+  constexpr size_t kBitsPerWord = sizeof(uint64_t) * 8;
+  for (size_t word_idx = 0; word_idx < dirty_mask.size(); ++word_idx) {
+    uint64_t bits = dirty_mask[word_idx];
+    if (bits == 0) {
+      continue;
+    }
+    dirty_mask[word_idx] = 0;
+    while (bits != 0) {
+      const int low = absl::countr_zero(bits);
+      const int count = absl::countr_one(bits >> low);
+      const size_t begin = word_idx * kBitsPerWord + low;
+      const size_t end = begin + count;
+      if (!runs.empty() && runs.back().end == begin) {
+        runs.back().end = end;
+      } else {
+        runs.push_back({begin, end});
+      }
+      if (low + count >= static_cast<int>(kBitsPerWord)) {
+        break;
+      }
+      bits &= (~uint64_t{0}) << (low + count);
+    }
+  }
+}
+
+}  // namespace
 
 HloReachabilityMap::HloReachabilityMap(
     absl::Span<const HloInstruction* const> instructions)
@@ -43,7 +83,8 @@ HloReachabilityMap::HloReachabilityMap(
 HloReachabilityMap::HloReachabilityMap(
     absl::Span<const HloInstruction* const> instructions,
     bool should_fill_with_zeros)
-    : words_per_bitset_((instructions.size() + BitSet::kBits - 1) /
+    : num_rows_(instructions.size()),
+      words_per_bitset_((instructions.size() + BitSet::kBits - 1) /
                         BitSet::kBits),
       total_words_((instructions.size() + 1 /*for tmp_bit_set_*/) *
                    words_per_bitset_) {
@@ -361,28 +402,97 @@ void HloReachabilityMap::UpdateReachabilityForMerge(
 }
 
 void HloReachabilityMap::UpdateMultipleInstructions(
-    absl::flat_hash_map<const HloInstruction*,
-                        absl::flat_hash_set<const HloInstruction*>>
+    const absl::flat_hash_map<const HloInstruction*,
+                              absl::flat_hash_set<const HloInstruction*>>&
         to_update) {
-  while (!to_update.empty()) {
-    auto it = to_update.begin();
-    const HloInstruction* instruction = it->first;
+  if (to_update.empty() || num_rows_ == 0) {
+    return;
+  }
 
-    BitSet bit_set = BitSetFromIndex(GetIndex(instruction));
-    bool changed = false;
-    // NOLINTNEXTLINE the loop aggregation is order independent.
-    for (const HloInstruction* operand : it->second) {
-      BitSet operand_bit_set = BitSetFromIndex(GetIndex(operand));
-      changed |= bit_set.OrUpdate(operand_bit_set);
+  // Round up counts so any trailing partial chunk or word is covered.
+  const size_t num_chunks =
+      tsl::MathUtil::CeilOfRatio(words_per_bitset_, BitSet::kWordsPerChunk);
+  const size_t mask_words =
+      tsl::MathUtil::CeilOfRatio(num_chunks, size_t{BitSet::kBits});
+  const size_t worklist_words =
+      tsl::MathUtil::CeilOfRatio(num_rows_, size_t{BitSet::kBits});
+  if (tmp_dirty_masks_.empty()) {
+    tmp_dirty_masks_.resize(num_rows_ * mask_words, 0);
+    tmp_in_worklist_.resize(worklist_words, 0);
+  }
+  auto dirty_mask_of = [&](Index index) {
+    return BitSet(
+        tmp_dirty_masks_.data() + static_cast<size_t>(index) * mask_words,
+        mask_words);
+  };
+
+  // Min-heap of pending rows ordered by row Index. Build assigns indices in
+  // post-order, so popping the smallest index processes predecessors before
+  // successors along forward edges and avoids redundant re-visits. Rows that
+  // later gain bits via a backward edge are re-queued.
+  BitSet in_worklist(tmp_in_worklist_.data(), worklist_words);
+  auto& worklist = tmp_pending_rows_;
+  DCHECK(worklist.empty());
+  auto enqueue = [&](Index index, const HloInstruction* instruction) {
+    if (!in_worklist.Get(index)) {
+      in_worklist.Set(index);
+      worklist.push({index, instruction});
     }
-    to_update.erase(it);
+  };
+
+  // Seed each updated instruction by unioning its new predecessors and
+  // recording every chunk that gained bits. The loop aggregation is order
+  // independent.
+  // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+  for (const auto& [instruction, new_predecessors] : to_update) {
+    const Index index = GetIndex(instruction);
+    BitSet row = BitSetFromIndex(index);
+    BitSet dirty_mask = dirty_mask_of(index);
+    bool changed = false;
+    // The loop aggregation is order independent.
+    // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+    for (const HloInstruction* operand : new_predecessors) {
+      changed |= row.OrUpdateChunks(BitSetFromIndex(GetIndex(operand)), 0,
+                                    num_chunks, dirty_mask);
+    }
     if (changed) {
-      for (const HloInstruction* user : instruction->users()) {
-        to_update[user].insert(instruction);
-      }
-      for (const HloInstruction* succ : instruction->control_successors()) {
-        to_update[succ].insert(instruction);
-      }
+      enqueue(index, instruction);
+    }
+  }
+
+  auto propagate_to = [&](const HloInstruction* target, const BitSet& source,
+                          absl::Span<const ChunkRun> runs) {
+    const Index target_index = GetIndex(target);
+    BitSet target_row = BitSetFromIndex(target_index);
+    BitSet target_mask = dirty_mask_of(target_index);
+    bool changed = false;
+    for (const ChunkRun& run : runs) {
+      changed |=
+          target_row.OrUpdateChunks(source, run.begin, run.end, target_mask);
+    }
+    if (changed) {
+      enqueue(target_index, target);
+    }
+  };
+
+  absl::InlinedVector<ChunkRun, 16> runs;
+  while (!worklist.empty()) {
+    const PendingRow current = worklist.top();
+    worklist.pop();
+    // Clear worklist membership on pop so this row can be re-queued if a
+    // backward edge later adds new bits, and so `tmp_in_worklist_` returns to
+    // all zeros once propagation finishes.
+    in_worklist.Clear(current.index);
+
+    ExtractAndClearDirtyRuns(dirty_mask_of(current.index).Words(), runs);
+
+    const BitSet row = BitSetFromIndex(current.index);
+    for (const HloInstruction* user : current.instruction->users()) {
+      propagate_to(user, row, runs);
+    }
+    for (const HloInstruction* succ :
+         current.instruction->control_successors()) {
+      propagate_to(succ, row, runs);
     }
   }
 }
