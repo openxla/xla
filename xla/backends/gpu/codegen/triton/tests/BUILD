@@ -80,6 +80,7 @@ deviceless_tests = [
     "ragged_dot/group_size_padded_tile.hlo",
     "reduce/reduce_minor_extra_out.hlo",
     "reduce/reduce_to_scalar_extra_out.hlo",
+    "scaled_dot/scaled_dot_batch_dim_after_contracting_dim.hlo",
     "slice/slice_extra_out_padding.hlo",
 ]
 
