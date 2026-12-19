@@ -90,6 +90,7 @@ limitations under the License.
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/backends/cpu/thunk_emitter/thunk_emitter.h"
 #include "xla/backends/cpu/transforms/collectives/all_reduce_combiner.h"
+#include "xla/backends/cpu/transforms/collectives/bitwise_all_reduce_expander.h"
 #include "xla/backends/cpu/transforms/conv_canonicalization.h"
 #include "xla/backends/cpu/transforms/cpu_instruction_fusion.h"
 #include "xla/backends/cpu/transforms/cpu_layout_assignment.h"
@@ -895,6 +896,7 @@ absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
       },
       TransposeFolding::NeverFoldTranspose);
   pipeline.AddPass<HloCSE>(/*is_layout_sensitive=*/false);
+  pipeline.AddPass<BitwiseAllReduceExpander>();
 
   // Annotate while loops with statically known trip counts, so that at run time
   // we can avoid running the loop condition computations.
