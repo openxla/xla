@@ -947,9 +947,17 @@ static absl::StatusOr<bool> TryRemoveConstantParams(HloInstruction* while_op) {
   if (frontend::HasDisableWhileLoopDceAttr(while_op)) {
     return false;
   }
+  HloComputation* computation = while_op->parent();
+  // Don't try this transformation if the while loop isn't removable, since if
+  // it succeeds we have to replace the old while loop with a new one (or with
+  // its init value).
+  if (!computation->IsSafelyRemovable(while_op)) {
+    VLOG(2) << "Can't remove constant parameters from non-removable while op: "
+            << while_op->ToShortString();
+    return false;
+  }
   HloModule* module = while_op->GetModule();
 
-  HloComputation* computation = while_op->parent();
   auto* while_init = while_op->mutable_operand(0);
   auto* while_body = while_op->while_body();
   auto* while_cond = while_op->while_condition();
@@ -1056,7 +1064,8 @@ static absl::StatusOr<bool> TryRemoveConstantParams(HloInstruction* while_op) {
 
   // Special case: constant_tuple_indices covers the whole while parameter, so
   // the new while shape is the empty tuple.  In this case, the value of the
-  // while loop is simply equal to the value of `init`.
+  // while loop is simply equal to the value of `init`, so a side-effect-free
+  // loop can be replaced directly with `init`.
   //
   // It's unfortunate to special-case this, but it's simpler than the
   // alternative.  The problem is that if our while parameter has no
@@ -1065,6 +1074,12 @@ static absl::StatusOr<bool> TryRemoveConstantParams(HloInstruction* while_op) {
   // CloneWithReplacementPairs will *leave the parameter out entirely*, creating
   // invalid HLO.
   if (ShapeUtil::IsEmptyTuple(new_while_shape)) {
+    if (while_body->HasSideEffect() || while_cond->HasSideEffect()) {
+      VLOG(2) << "Not removing while loop with all-constant carry because it "
+                 "contains side-effecting instructions: "
+              << while_op->ToShortString();
+      return false;
+    }
     ABSL_RETURN_IF_ERROR(computation->ReplaceInstruction(while_op, while_init));
     return true;
   }
