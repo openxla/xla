@@ -8645,7 +8645,7 @@ TEST_F(HloParserTest, DeeplyNestedInlineComputationsExceedsRecursionLimit) {
 
 // Regression test for OSS-Fuzz stack overflow finding #390461336.
 // Generate deeply nested valid HLO that triggers ParseOperands recursion.
-TEST_F(HloParserTest, DISABLED_DeeplyNestedOperandsDoesNotStackOverflow) {
+TEST_F(HloParserTest, DeeplyNestedOperandsDoesNotStackOverflow) {
   constexpr int kDepth = 9000;
   std::string deeply_nested = "f32[] ";
   for (int i = 0; i < kDepth; ++i) {
@@ -8657,6 +8657,22 @@ TEST_F(HloParserTest, DISABLED_DeeplyNestedOperandsDoesNotStackOverflow) {
   }
   auto result = ParseAndReturnUnverifiedModule(deeply_nested);
   // The key assertion: parsing fails gracefully instead of crashing.
+  EXPECT_FALSE(result.ok());
+  ExpectHasSubstr(result.status().message(),
+                  "maximum recursion depth exceeded");
+}
+
+// Same regression, shape-nesting path (ParseShape self-recursion), at
+// default options: the guard must fire before stack exhaustion.
+TEST_F(HloParserTest, DeeplyNestedShapesDoesNotStackOverflow) {
+  constexpr int kDepth = 9000;
+  std::string ty = "f32[]";
+  for (int i = 0; i < kDepth; ++i) {
+    ty = "(" + ty + ", f32[])";
+  }
+  std::string hlo_string = "HloModule test\nENTRY entry {\n  p0 = " + ty +
+                           " parameter(0)\n  ROOT r = " + ty + " copy(p0)\n}";
+  auto result = ParseAndReturnUnverifiedModule(hlo_string);
   EXPECT_FALSE(result.ok());
   ExpectHasSubstr(result.status().message(),
                   "maximum recursion depth exceeded");
