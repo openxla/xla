@@ -1,5 +1,10 @@
 # PJRT C API changelog
 
+## 0.123
+
+*   Added `PJRT_Extension_Type::PJRT_Extension_Type_CommandBuffer` and
+    `PJRT_CommandBuffer_Extension` (experimental).
+
 ## 0.122
 
 *   Added `PJRT_MultiSlice_Config_FunctionTable*` to `PJRT_MultiSlice_Config`.

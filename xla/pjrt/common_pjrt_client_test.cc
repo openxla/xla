@@ -25,15 +25,19 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>  // NOLINT(build/c++11)
+#include <tuple>
 #include <utility>
 #include <vector>
 
 #include "absl/base/casts.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/check.h"
 #include "absl/memory/memory.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -49,10 +53,12 @@ limitations under the License.
 #include "xla/layout_util.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
+#include "xla/pjrt/abstract_tracked_device_buffer.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_raw_client.h"
 #include "xla/pjrt/c/pjrt_c_api_status_utils.h"
 #include "xla/pjrt/device_event.h"
+#include "xla/pjrt/device_event_utils.h"
 #include "xla/pjrt/host_memory_allocator.h"
 #include "xla/pjrt/host_memory_spaces.h"
 #include "xla/pjrt/pjrt_client.h"
@@ -1003,6 +1009,233 @@ TEST(ExternalBufferAccessTest,
                   }),
               StatusIs(absl::StatusCode::kInvalidArgument));
   EXPECT_FALSE(called);
+}
+
+class ScopedInPlaceWriteTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    ASSERT_OK_AND_ASSIGN(client_, GetXlaPjrtCpuClient(CpuClientOptions{}));
+    common_client_ = absl::down_cast<CommonPjRtClient*>(client_.get());
+    ASSERT_OK_AND_ASSIGN(
+        space_, client_->addressable_devices()[0]->default_memory_space());
+  }
+
+  absl::StatusOr<std::unique_ptr<PjRtBuffer>> MakeReadyBuffer(
+      absl::Span<const int32_t> values) {
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<PjRtBuffer> buf,
+                          client_->BufferFromHostLiteral(
+                              LiteralUtil::CreateR1<int32_t>(values), space_));
+    ABSL_RETURN_IF_ERROR(buf->GetReadyFuture().Await());
+    return buf;
+  }
+
+  std::unique_ptr<PjRtClient> client_;
+  CommonPjRtClient* common_client_ = nullptr;
+  PjRtMemorySpace* space_ = nullptr;
+};
+
+TEST_F(ScopedInPlaceWriteTest,
+       HoldLifecycleCommitTryAcquireAndPreservesUsageEvents) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> buf,
+                       MakeReadyBuffer({7, 8}));
+  auto* common_buf = absl::down_cast<CommonPjRtBufferImpl*>(buf.get());
+
+  // Uncommitted drop restores normal access without replacing the event.
+  {
+    // Move-assignment transfers the active hold and leaves the moved-from
+    // holder inert when destroyed.
+    CommonPjRtBuffer::ScopedInPlaceWrite moved;
+    {
+      CommonPjRtBuffer::ScopedInPlaceWrite dropped =
+          common_buf->GetBufferForInPlaceWrite();
+      ASSERT_TRUE(dropped.ok());
+      moved = std::move(dropped);
+    }
+    EXPECT_TRUE(moved.ok());
+    EXPECT_FALSE(common_buf->TryGetBufferForInPlaceWrite().has_value());
+  }
+  ASSERT_THAT(common_buf->GetReadyFuture().Await(), IsOk());
+
+  // Try-acquire succeeds when uncontended and WaitUntilHoldAcquirable returns.
+  common_buf->WaitUntilHoldAcquirable(CommonPjRtBuffer::ScopedHold::kUsage);
+  common_buf->WaitUntilHoldAcquirable(CommonPjRtBuffer::ScopedHold::kDonation);
+  {
+    std::optional<CommonPjRtBuffer::ScopedHold> try_usage =
+        common_buf->TryGetBufferWithHold(CommonPjRtBuffer::ScopedHold::kUsage);
+    ASSERT_TRUE(try_usage.has_value());
+    ASSERT_TRUE(try_usage->ok());
+    EXPECT_FALSE(common_buf->TryGetBufferForInPlaceWrite().has_value());
+    ASSERT_OK_AND_ASSIGN(
+        auto linked_usage,
+        common_client_->CreateLinkedEventPromise(space_, "PriorUsage"));
+    auto [usage_promise, usage_event] = std::move(linked_usage);
+    try_usage->ConvertUsageHold(std::move(usage_event));
+
+    // Commit replaces definition event, invalidates cached GetReadyFuture(),
+    // preserves prior usage events, and does not block GetReadyFuture() while
+    // a donation hold is active.
+    std::optional<CommonPjRtBuffer::ScopedInPlaceWrite> try_write =
+        common_buf->TryGetBufferForInPlaceWrite();
+    ASSERT_TRUE(try_write.has_value());
+    ASSERT_TRUE(try_write->ok());
+    EXPECT_FALSE(common_buf->TryGetBufferForInPlaceWrite().has_value());
+    EXPECT_FALSE(
+        common_buf->TryGetBufferWithHold(CommonPjRtBuffer::ScopedHold::kUsage)
+            .has_value());
+    // GetReadyFuture() must not block on an active donation/in-place hold.
+    EXPECT_THAT(common_buf->GetReadyFuture().Await(), IsOk());
+    // Prior usage event must remain tracked after Commit().
+    ASSERT_OK_AND_ASSIGN(
+        auto linked_inplace,
+        common_client_->CreateLinkedEventPromise(space_, "InPlaceTest"));
+    auto [write_promise, new_def_event] = std::move(linked_inplace);
+    AbstractTrackedDeviceBuffer* tracked = try_write->buffer();
+    try_write->Commit(std::move(new_def_event));
+    EXPECT_FALSE(tracked->usage_events().empty());
+
+    Future<> post_commit_future = common_buf->GetReadyFuture();
+    EXPECT_FALSE(post_commit_future.IsReady());
+    write_promise.SetReady();
+    EXPECT_THAT(post_commit_future.Await(), IsOk());
+    usage_promise.SetReady();
+  }
+
+  // Deleted buffers reject both blocking and try in-place write holds.
+  buf->Delete();
+  CommonPjRtBuffer::ScopedInPlaceWrite deleted_hold =
+      common_buf->GetBufferForInPlaceWrite();
+  EXPECT_FALSE(deleted_hold.ok());
+  EXPECT_THAT(deleted_hold.status(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       testing::HasSubstr("deleted or donated")));
+  std::optional<CommonPjRtBuffer::ScopedInPlaceWrite> try_deleted =
+      common_buf->TryGetBufferForInPlaceWrite();
+  ASSERT_TRUE(try_deleted.has_value());
+  EXPECT_FALSE(try_deleted->ok());
+  EXPECT_THAT(try_deleted->status(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       testing::HasSubstr("deleted or donated")));
+}
+
+TEST_F(ScopedInPlaceWriteTest,
+       TryAcquireWithBackoffPreventsDeadlockAgainstInvertedOrderUsageHolds) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> buf_a,
+                       MakeReadyBuffer({1, 2}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> buf_b,
+                       MakeReadyBuffer({3, 4}));
+  auto* x = absl::down_cast<CommonPjRtBufferImpl*>(buf_a.get());
+  auto* y = absl::down_cast<CommonPjRtBufferImpl*>(buf_b.get());
+
+  constexpr int kIterations = 250;
+  // Thread 1: Acquires in-place write holds on (x, y) using non-blocking
+  // `TryGetBufferForInPlaceWrite` + full backoff.
+  std::thread writer([&]() {
+    for (int i = 0; i < kIterations; ++i) {
+      CommonPjRtBuffer::ScopedInPlaceWrite hx;
+      CommonPjRtBuffer::ScopedInPlaceWrite hy;
+      while (true) {
+        std::optional<CommonPjRtBuffer::ScopedInPlaceWrite> tx =
+            x->TryGetBufferForInPlaceWrite();
+        if (!tx.has_value()) {
+          x->WaitUntilHoldAcquirable(CommonPjRtBuffer::ScopedHold::kDonation);
+          continue;
+        }
+        std::optional<CommonPjRtBuffer::ScopedInPlaceWrite> ty =
+            y->TryGetBufferForInPlaceWrite();
+        if (!ty.has_value()) {
+          tx.reset();
+          y->WaitUntilHoldAcquirable(CommonPjRtBuffer::ScopedHold::kDonation);
+          continue;
+        }
+        hx = std::move(*tx);
+        hy = std::move(*ty);
+        break;
+      }
+      auto linked_x =
+          common_client_->CreateLinkedEventPromise(space_, "WriteX");
+      CHECK_OK(linked_x);
+      auto [px, ev_x] = *std::move(linked_x);
+      auto linked_y =
+          common_client_->CreateLinkedEventPromise(space_, "WriteY");
+      CHECK_OK(linked_y);
+      auto [py, ev_y] = *std::move(linked_y);
+      px.SetReady();
+      py.SetReady();
+      hx.Commit(std::move(ev_x));
+      hy.Commit(std::move(ev_y));
+    }
+  });
+
+  // Thread 2: Simulates an ordinary PJRT execute acquiring blocking `kUsage`
+  // holds in the OPPOSITE order `(y, x)`.
+  std::thread inverted_reader([&]() {
+    for (int i = 0; i < kIterations; ++i) {
+      CommonPjRtBuffer::ScopedHold uy =
+          y->GetBufferWithHold(CommonPjRtBuffer::ScopedHold::kUsage);
+      CommonPjRtBuffer::ScopedHold ux =
+          x->GetBufferWithHold(CommonPjRtBuffer::ScopedHold::kUsage);
+      ASSERT_TRUE(uy.ok());
+      ASSERT_TRUE(ux.ok());
+      auto linked_r =
+          common_client_->CreateLinkedEventPromise(space_, "ReadYX");
+      CHECK_OK(linked_r);
+      auto [pr, ev_r] = *std::move(linked_r);
+      pr.SetReady();
+      uy.ConvertUsageHold(ev_r);
+      ux.ConvertUsageHold(std::move(ev_r));
+    }
+  });
+
+  writer.join();
+  inverted_reader.join();
+}
+
+TEST_F(ScopedInPlaceWriteTest,
+       GetRawBufferForUsageSnapshotsPreWriteDefinitionFuture) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> buf,
+                       MakeReadyBuffer({1, 2}));
+  auto* common_buf = absl::down_cast<CommonPjRtBufferImpl*>(buf.get());
+
+  // A writer committing in-place writes conditioned on collected usage events
+  // must never cause `GetRawBufferForUsage` readers to wait on a write that
+  // depends on their own `usage_done_cb`.
+  constexpr int kIterations = 200;
+  std::atomic<bool> stop{false};
+  std::thread reader([&]() {
+    absl::Cleanup set_stop = [&]() {
+      stop.store(true, std::memory_order_release);
+    };
+    for (int i = 0; i < kIterations; ++i) {
+      ASSERT_OK_AND_ASSIGN(CommonPjRtBuffer::RawBufferForUsage r,
+                           common_buf->GetRawBufferForUsage("concurrent"));
+      ASSERT_THAT(r.definition_future.Await(), IsOk());
+      std::move(r.usage_done_cb)();
+    }
+  });
+
+  std::thread writer([&]() {
+    while (!stop.load(std::memory_order_acquire)) {
+      std::optional<CommonPjRtBuffer::ScopedInPlaceWrite> w =
+          common_buf->TryGetBufferForInPlaceWrite();
+      if (!w.has_value()) {
+        common_buf->WaitUntilHoldAcquirable(
+            CommonPjRtBuffer::ScopedHold::kDonation);
+        continue;
+      }
+      PjRtDeviceEventRefVector deps =
+          w->buffer()->GetAsyncValueDefinitionAndUsageDeviceEvents();
+      auto linked =
+          common_client_->CreateLinkedEventPromise(space_, "ConcurrentWrite");
+      CHECK_OK(linked);
+      auto [wp, we] = *std::move(linked);
+      w->Commit(std::move(we));
+      RunWhenReady(deps, [wp = std::move(wp)]() mutable { wp.SetReady(); });
+    }
+  });
+
+  reader.join();
+  writer.join();
+  ASSERT_THAT(common_buf->GetReadyFuture().Await(), IsOk());
 }
 
 // NOLINTBEGIN(misc-include-cleaner): benchmark/benchmark.h is the public
