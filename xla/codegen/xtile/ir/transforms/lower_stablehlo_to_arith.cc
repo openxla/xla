@@ -303,6 +303,98 @@ Value LowerIntegerToFloatConvert(ImplicitLocOpBuilder& builder, Location loc,
   return arith::SIToFPOp::create(builder, loc, dst_ty, value);
 }
 
+Value EmitRoundToOddInt64ToF64(ImplicitLocOpBuilder& builder, Location loc,
+                               Value value, IntegerType src_element_ty,
+                               Value f64_val, Type fp64_ty, Type i64_ty) {
+  Value f64_zero = ZerosLike(builder, f64_val);
+  Value signless_val = src_element_ty.isUnsignedInteger()
+                           ? UnsignedIntegerToSignlessInteger(builder, value)
+                           : value;
+  Value zero = ZerosLike(builder, signless_val);
+  Value one = ConstLike(builder, signless_val, int64_t{1});
+  Value neg_one = ConstLike(builder, signless_val, int64_t{-1});
+
+  Value rounded_down_mag;
+  Value rounded_up_mag;
+  if (src_element_ty.isUnsignedInteger()) {
+    Value limit = ConstLike(builder, f64_val, 18446744073709551616.0);
+    Value in_range = arith::CmpFOp::create(
+        builder, loc, arith::CmpFPredicate::OLT, f64_val, limit);
+    Value safe_f64 =
+        arith::SelectOp::create(builder, loc, in_range, f64_val, f64_zero);
+    Value x_back = arith::FPToUIOp::create(builder, loc, i64_ty, safe_f64);
+    Value lt = arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::ult,
+                                     x_back, signless_val);
+    Value gt = arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::ugt,
+                                     x_back, signless_val);
+    rounded_down_mag = arith::AndIOp::create(builder, loc, in_range, lt);
+    rounded_up_mag = arith::AndIOp::create(builder, loc, in_range, gt);
+  } else {
+    Value min_limit = ConstLike(builder, f64_val, -9223372036854775808.0);
+    Value max_limit = ConstLike(builder, f64_val, 9223372036854775808.0);
+    Value ge_min = arith::CmpFOp::create(
+        builder, loc, arith::CmpFPredicate::OGE, f64_val, min_limit);
+    Value lt_max = arith::CmpFOp::create(
+        builder, loc, arith::CmpFPredicate::OLT, f64_val, max_limit);
+    Value in_range = arith::AndIOp::create(builder, loc, ge_min, lt_max);
+    Value safe_f64 =
+        arith::SelectOp::create(builder, loc, in_range, f64_val, f64_zero);
+    Value x_back = arith::FPToSIOp::create(builder, loc, i64_ty, safe_f64);
+    Value is_neg = arith::CmpIOp::create(
+        builder, loc, arith::CmpIPredicate::slt, signless_val, zero);
+    Value lt = arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::slt,
+                                     x_back, signless_val);
+    Value gt = arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::sgt,
+                                     x_back, signless_val);
+    rounded_down_mag = arith::AndIOp::create(
+        builder, loc, in_range,
+        arith::SelectOp::create(builder, loc, is_neg, gt, lt));
+    rounded_up_mag = arith::AndIOp::create(
+        builder, loc, in_range,
+        arith::SelectOp::create(builder, loc, is_neg, lt, gt));
+  }
+
+  Value f64_bits = arith::BitcastOp::create(builder, loc, i64_ty, f64_val);
+  Value lsb = arith::AndIOp::create(builder, loc, f64_bits, one);
+  Value is_even = arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::eq,
+                                        lsb, zero);
+  Value delta = arith::SelectOp::create(
+      builder, loc, rounded_down_mag, one,
+      arith::SelectOp::create(builder, loc, rounded_up_mag, neg_one, zero));
+  Value adj_bits = arith::SelectOp::create(
+      builder, loc, is_even,
+      arith::AddIOp::create(builder, loc, f64_bits, delta), f64_bits);
+  return arith::BitcastOp::create(builder, loc, fp64_ty, adj_bits);
+}
+
+Value EmitF64ToF32RoundToOdd(ImplicitLocOpBuilder& builder, Location loc,
+                              Value value, Type fp64_ty, Type fp32_ty,
+                              Type i32_ty) {
+  Value f32_val = arith::TruncFOp::create(builder, loc, fp32_ty, value);
+  Value f64_back = arith::ExtFOp::create(builder, loc, fp64_ty, f32_val);
+  Value abs_x = math::AbsFOp::create(builder, loc, value);
+  Value abs_back = math::AbsFOp::create(builder, loc, f64_back);
+  Value rounded_down = arith::CmpFOp::create(
+      builder, loc, arith::CmpFPredicate::OLT, abs_back, abs_x);
+  Value rounded_up = arith::CmpFOp::create(
+      builder, loc, arith::CmpFPredicate::OGT, abs_back, abs_x);
+
+  Value f32_bits = arith::BitcastOp::create(builder, loc, i32_ty, f32_val);
+  Value zero = ZerosLike(builder, f32_bits);
+  Value one = ConstLike(builder, f32_bits, int64_t{1});
+  Value neg_one = ConstLike(builder, f32_bits, int64_t{-1});
+  Value lsb = arith::AndIOp::create(builder, loc, f32_bits, one);
+  Value is_even = arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::eq,
+                                        lsb, zero);
+  Value delta = arith::SelectOp::create(
+      builder, loc, rounded_down, one,
+      arith::SelectOp::create(builder, loc, rounded_up, neg_one, zero));
+  Value adj_bits = arith::SelectOp::create(
+      builder, loc, is_even,
+      arith::AddIOp::create(builder, loc, f32_bits, delta), f32_bits);
+  return arith::BitcastOp::create(builder, loc, fp32_ty, adj_bits);
+}
+
 }  // namespace
 
 absl::StatusOr<Value> LowerConvert(ImplicitLocOpBuilder& builder, Location loc,
@@ -326,6 +418,32 @@ absl::StatusOr<Value> LowerConvert(ImplicitLocOpBuilder& builder, Location loc,
                 dst_element_ty);
   }
   if (dst_element_ty.isBF16()) {
+    auto clone_ty = [&](Type elem_ty) -> Type {
+      if (auto src_shaped_ty = mlir::dyn_cast<ShapedType>(src_ty)) {
+        return src_shaped_ty.clone(src_shaped_ty.getShape(), elem_ty);
+      }
+      return elem_ty;
+    };
+    if (src_element_ty.isF64()) {
+      Value rto_f32 = EmitF64ToF32RoundToOdd(
+          builder, loc, value, src_ty, fp32_ty, clone_ty(builder.getI32Type()));
+      return arith::TruncFOp::create(builder, loc, dst_ty, rto_f32);
+    }
+    if (auto src_int_ty = mlir::dyn_cast<IntegerType>(src_element_ty);
+        src_int_ty && src_int_ty.getIntOrFloatBitWidth() > 24) {
+      Type fp64_ty = clone_ty(builder.getF64Type());
+      Value f64_val =
+          LowerIntegerToFloatConvert(builder, loc, value, src_int_ty, fp64_ty);
+      if (src_int_ty.getIntOrFloatBitWidth() > 53) {
+        f64_val = EmitRoundToOddInt64ToF64(builder, loc, value, src_int_ty,
+                                           f64_val, fp64_ty,
+                                           clone_ty(builder.getI64Type()));
+      }
+      Value rto_f32 = EmitF64ToF32RoundToOdd(builder, loc, f64_val, fp64_ty,
+                                             fp32_ty,
+                                             clone_ty(builder.getI32Type()));
+      return arith::TruncFOp::create(builder, loc, dst_ty, rto_f32);
+    }
     // S8 -> BF16 is directly supported and doesn't need to go through f32.
     if (!src_element_ty.isInteger(8)) {
       return arith::TruncFOp::create(

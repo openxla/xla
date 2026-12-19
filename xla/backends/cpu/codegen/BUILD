@@ -64,6 +64,7 @@ cc_library(
     copts = tsl_copts(),
     deps = [
         ":builtin_atan2",
+        ":builtin_bf16",
         ":builtin_fp16",
         ":builtin_pow",
         "@com_google_absl//absl/base:no_destructor",
@@ -112,6 +113,22 @@ cc_library(
     hdrs = ["builtin_fp16.h"],
     visibility = internal_visibility([":friends"]),
     deps = ["@com_google_absl//absl/base:core_headers"],
+)
+
+cc_library(
+    name = "builtin_bf16",
+    srcs = ["builtin_bf16.cc"],
+    visibility = internal_visibility([":friends"]),
+)
+
+xla_cc_test(
+    name = "builtin_bf16_test",
+    srcs = ["builtin_bf16_test.cc"],
+    linkstatic = True,
+    deps = [
+        ":builtin_bf16",
+        "@com_google_googletest//:gtest_main",
+    ],
 )
 
 cc_library(
