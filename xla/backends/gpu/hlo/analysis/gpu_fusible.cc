@@ -816,9 +816,10 @@ static int64_t NumUnnestedReductions(const HloInstruction& instr,
 // If the fusion is a producer/consumer fusion and instr1 is the
 // consumer and instr2 is the producer, set is_consumer_producer_fusion
 // to true to enable more fusion.
-FusionDecision FusionFitsInParameterLimit(const HloInstruction& instr1,
-                                          const HloInstruction& instr2,
-                                          bool is_consumer_producer_fusion) {
+FusionDecision FusionFitsInParameterLimit(
+    const HloInstruction& instr1, const HloInstruction& instr2,
+    bool is_consumer_producer_fusion,
+    absl::FunctionRef<bool(const HloInstruction*)> is_inlined_operand) {
   // Compute the number of outputs of the (possibly multi-output) fusion node
   // we're considering creating.
   //
@@ -866,18 +867,26 @@ FusionDecision FusionFitsInParameterLimit(const HloInstruction& instr1,
   // producer -> consumer relationship.
   operands.erase(&instr1);
   operands.erase(&instr2);
+  auto num_parameters =
+      [&](const absl::flat_hash_set<const HloInstruction*>& operands) {
+        return operands.size() - absl::c_count_if(operands, is_inlined_operand);
+      };
+  const int64_t num_operands = num_parameters(operands);
 
   // If we generate the same numbers of inputs and outputs as
   // before, it won't be bigger after fusion. So accept the fusion.
   // As this is a consumer_producer fusion, this does not change the
   // consumer numbers of output. So no need to check it.
-  if (is_consumer_producer_fusion &&
-      operands.size() <= instr1.operands().size()) {
-    return FusionDecision::Allow();
+  if (is_consumer_producer_fusion) {
+    absl::flat_hash_set<const HloInstruction*> consumer_operands(
+        instr1.operands().begin(), instr1.operands().end());
+    if (num_operands <= num_parameters(consumer_operands)) {
+      return FusionDecision::Allow();
+    }
   }
 
   // Does the new fusion have more operands and outputs than the max?
-  if (operands.size() + num_output_buffers > MaxOperandsAndOutputsPerFusion()) {
+  if (num_operands + num_output_buffers > MaxOperandsAndOutputsPerFusion()) {
     return FusionDecision::Forbid(
         "Number of operands and output buffers is larger than allowed budget "
         "per fusion");
@@ -892,11 +901,11 @@ FusionDecision FusionFitsInParameterLimit(const HloInstruction& instr1,
 // If the fusion is a producer/consumer fusion and instr1 is the
 // consumer and instr2 is the producer, set is_consumer_producer_fusion
 // to true to enable more fusion.
-FusionDecision FusionFitsInBudget(const HloInstruction& instr1,
-                                  const HloInstruction& instr2,
-                                  const se::DeviceDescription& device_info,
-                                  bool is_consumer_producer_fusion,
-                                  FusionInfoCache* cache /*=nullptr*/) {
+FusionDecision FusionFitsInBudget(
+    const HloInstruction& instr1, const HloInstruction& instr2,
+    const se::DeviceDescription& device_info, bool is_consumer_producer_fusion,
+    FusionInfoCache* cache /*=nullptr*/,
+    absl::FunctionRef<bool(const HloInstruction*)> is_inlined_operand) {
   if (SharedMemoryUsage(instr1, cache, device_info) +
           SharedMemoryUsage(instr2, cache, device_info) >
       device_info.shared_memory_per_block()) {
@@ -912,8 +921,8 @@ FusionDecision FusionFitsInBudget(const HloInstruction& instr1,
            << kMaxUnnestedReductionOutputsPerFusion
            << " unnested reductions in fusion";
   }
-  return FusionFitsInParameterLimit(instr1, instr2,
-                                    is_consumer_producer_fusion);
+  return FusionFitsInParameterLimit(instr1, instr2, is_consumer_producer_fusion,
+                                    is_inlined_operand);
 }
 
 bool IsFusibleAsMultiOutputFusionRoot(
