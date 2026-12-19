@@ -20,6 +20,7 @@ limitations under the License.
 
 #include "mlir/IR/AffineExpr.h"
 #include "mlir/IR/AffineMap.h"
+#include "mlir/IR/BuiltinAttributeInterfaces.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/ValueRange.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
@@ -78,6 +79,11 @@ llvm::SmallVector<int64_t> EvalAffineMap(AffineMap map, ArrayRef<int64_t> dims,
                                          ArrayRef<int64_t> symbols);
 llvm::SmallVector<int64_t> EvalAffineMap(AffineMap map,
                                          ArrayRef<int64_t> operands);
+
+// Converts `attr` to a tensor/vector InterpreterValue, narrowing MLIR's 64-bit
+// `index` storage when `state` is configured for 32-bit `index`.
+InterpreterValue ElementsAttrToTensor(const InterpreterState& state,
+                                      ElementsAttr attr);
 
 }  // namespace interpreter
 }  // namespace mlir
