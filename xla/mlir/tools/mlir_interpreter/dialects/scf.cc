@@ -59,7 +59,7 @@ llvm::SmallVector<InterpreterValue> For(InterpreterState& state, scf::ForOp op,
   auto& region = op->getRegion(0);
   for (; lb < ub; lb += step) {
     SmallVector<InterpreterValue> inputs;
-    DispatchScalarType(op.getLowerBound().getType(), [&](auto dummy) {
+    state.DispatchScalarType(op.getLowerBound().getType(), [&](auto dummy) {
       inputs.push_back(InterpreterValue{static_cast<decltype(dummy)>(lb)});
     });
     llvm::copy(results, std::back_inserter(inputs));
@@ -90,6 +90,16 @@ llvm::SmallVector<InterpreterValue> ForAll(
   auto lbs = ReplaceDynamicVals(op.getStaticLowerBound(), dynamic_lower_bounds);
   auto ubs = ReplaceDynamicVals(op.getStaticUpperBound(), dynamic_upper_bounds);
   auto steps = ReplaceDynamicVals(op.getStaticStep(), dynamic_steps);
+  if (state.GetOptions().index_bitwidth == IndexBitWidth::k32) {
+    auto narrow = [](SmallVector<int64_t>& vals) {
+      for (int64_t& val : vals) {
+        val = static_cast<int32_t>(val);
+      }
+    };
+    narrow(lbs);
+    narrow(ubs);
+    narrow(steps);
+  }
 
   SmallVector<int64_t> iter_sizes;
   for (auto [lb, ub, step] : llvm::zip(lbs, ubs, steps)) {
@@ -105,7 +115,7 @@ llvm::SmallVector<InterpreterValue> ForAll(
   for (const auto& indices : view.Indices()) {
     SmallVector<InterpreterValue> args;
     for (auto [i, lb, step] : llvm::zip(indices, lbs, steps)) {
-      args.push_back(InterpreterValue{i * step + lb});
+      args.push_back(state.MakeIndex(i * step + lb));
     }
     llvm::copy(outs, std::back_inserter(args));
 
@@ -159,7 +169,7 @@ llvm::SmallVector<InterpreterValue> Parallel(InterpreterState& state,
   for (const auto& indices : iter.Indices()) {
     SmallVector<InterpreterValue> iter_args;
     for (auto [i, lb, step] : llvm::zip(indices, lbs, steps)) {
-      iter_args.push_back(InterpreterValue{i * step + lb});
+      iter_args.push_back(state.MakeIndex(i * step + lb));
     }
 
     // Execute the region. It has no results.

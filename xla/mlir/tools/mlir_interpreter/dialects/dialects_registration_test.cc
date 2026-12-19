@@ -17,9 +17,12 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <limits>
 #include <utility>
 
+#include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
 #include "llvm/ADT/StringRef.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -29,6 +32,7 @@ limitations under the License.
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Parser/Parser.h"
+#include "mlir/Support/LLVM.h"
 #include "xla/mlir/tools/mlir_interpreter/dialects/arith.h"
 #include "xla/mlir/tools/mlir_interpreter/dialects/math.h"
 #include "xla/mlir/tools/mlir_interpreter/dialects/scf.h"
@@ -77,8 +81,9 @@ TEST(DialectsRegistrationTest, RegistersOnlySelectedDialectIntoLocalRegistry) {
   EXPECT_TRUE(detail::GlobalOpRegistry().empty());
 }
 
-TEST(DialectsRegistrationTest,
-     ExecutesArithAndScfWithoutUmbrellaDialectsTarget) {
+absl::StatusOr<SmallVector<InterpreterValue>> RunArithAndScfMain(
+    llvm::StringRef mlir_source,
+    IndexBitWidth index_bitwidth = IndexBitWidth::k64) {
   OpRegistry registry;
   registry.Register("func.return", NoOpTerminator);
   RegisterArithOps(registry);
@@ -87,6 +92,27 @@ TEST(DialectsRegistrationTest,
   MLIRContext context(MLIRContext::Threading::DISABLED);
   context
       .loadDialect<arith::ArithDialect, func::FuncDialect, scf::SCFDialect>();
+  OwningOpRef<ModuleOp> module =
+      parseSourceString<ModuleOp>(mlir_source, &context);
+  if (!module) {
+    return absl::InternalError("failed to parse test MLIR");
+  }
+  auto entry = module->lookupSymbol<func::FuncOp>("main");
+  if (!entry) {
+    return absl::InternalError("missing @main");
+  }
+
+  SymbolTable symbols(*module);
+  InterpreterOptions options;
+  options.index_bitwidth = index_bitwidth;
+  options.op_lookup = [&registry](llvm::StringRef name) {
+    return registry.GetFunction(name);
+  };
+  return RunInterpreter(symbols, entry, {}, std::move(options));
+}
+
+TEST(DialectsRegistrationTest,
+     ExecutesArithAndScfWithoutUmbrellaDialectsTarget) {
   constexpr llvm::StringRef kMlir = R"mlir(
     func.func @main() -> i32 {
       %c0 = arith.constant 0 : index
@@ -101,20 +127,28 @@ TEST(DialectsRegistrationTest,
       func.return %sum : i32
     }
   )mlir";
-  OwningOpRef<ModuleOp> module = parseSourceString<ModuleOp>(kMlir, &context);
-  ASSERT_TRUE(module);
-
-  SymbolTable symbols(*module);
-  auto entry = module->lookupSymbol<func::FuncOp>("main");
-  ASSERT_TRUE(entry);
-
-  InterpreterOptions options;
-  options.op_lookup = [&registry](llvm::StringRef name) {
-    return registry.GetFunction(name);
-  };
-
-  EXPECT_THAT(RunInterpreter(symbols, entry, {}, std::move(options)),
+  EXPECT_THAT(RunArithAndScfMain(kMlir),
               IsOkAndHolds(ElementsAre(Eq(InterpreterValue{int32_t{12}}))));
+}
+
+TEST(DialectsRegistrationTest, ExecutesIndexOpsWith32BitIndexWidth) {
+  constexpr llvm::StringRef kMlir = R"mlir(
+    func.func @main() -> index {
+      %c0 = arith.constant 0 : index
+      %c2 = arith.constant 2 : index
+      %c1 = arith.constant 1 : index
+      %init = arith.constant 2147483647 : index
+      %sum = scf.for %i = %c0 to %c2 step %c1 iter_args(%acc = %init) -> (index) {
+        %next = arith.addi %acc, %i : index
+        scf.yield %next : index
+      }
+      func.return %sum : index
+    }
+  )mlir";
+  // 2147483647 + 0 + 1 wraps to INT32_MIN (-2147483648) under 32-bit index.
+  EXPECT_THAT(RunArithAndScfMain(kMlir, IndexBitWidth::k32),
+              IsOkAndHolds(ElementsAre(
+                  Eq(InterpreterValue{std::numeric_limits<int32_t>::min()}))));
 }
 
 }  // namespace

@@ -26,23 +26,28 @@ limitations under the License.
 #include "xla/mlir/tools/mlir_interpreter/dialects/util.h"
 #include "xla/mlir/tools/mlir_interpreter/framework/interpreter.h"
 #include "xla/mlir/tools/mlir_interpreter/framework/interpreter_value.h"
-#include "xla/mlir/tools/mlir_interpreter/framework/interpreter_value_util.h"
 #include "xla/mlir/tools/mlir_interpreter/framework/registration.h"
 
 namespace mlir {
 namespace interpreter {
 namespace {
 
-int64_t Dim(InterpreterState& state, tensor::DimOp,
-            const InterpreterValue& tensor, int64_t dim) {
-  return DimImpl(tensor, dim, state);
+SmallVector<InterpreterValue> PackIndexValues(const InterpreterState& state,
+                                              ArrayRef<int64_t> values) {
+  return llvm::to_vector(llvm::map_range(
+      values, [&](int64_t value) { return state.MakeIndex(value); }));
 }
 
-InterpreterValue Empty(InterpreterState&, tensor::EmptyOp op,
+InterpreterValue Dim(InterpreterState& state, tensor::DimOp,
+                     const InterpreterValue& tensor, int64_t dim) {
+  return state.MakeIndex(DimImpl(tensor, dim, state));
+}
+
+InterpreterValue Empty(InterpreterState& state, tensor::EmptyOp op,
                        ArrayRef<int64_t> dynamic_sizes) {
   auto ty = mlir::cast<mlir::ShapedType>(op->getResultTypes().front());
   auto shape = ReplaceDynamicVals(ty.getShape(), dynamic_sizes);
-  return InterpreterValue::MakeTensor(ty.getElementType(), shape);
+  return state.MakeTensor(ty.getElementType(), shape);
 }
 
 InterpreterValue Extract(InterpreterState& state, tensor::ExtractOp,
@@ -54,11 +59,12 @@ InterpreterValue Extract(InterpreterState& state, tensor::ExtractOp,
   return tensor.ExtractElement(indices);
 }
 
-InterpreterValue FromElements(InterpreterState&, tensor::FromElementsOp op,
+InterpreterValue FromElements(InterpreterState& state,
+                              tensor::FromElementsOp op,
                               MutableArrayRef<InterpreterValue> elements) {
   auto ty = mlir::cast<mlir::ShapedType>(op->getResultTypes().front());
-  auto result = InterpreterValue::MakeTensor(ty.getElementType(),
-                                             llvm::to_vector(ty.getShape()));
+  auto result =
+      state.MakeTensor(ty.getElementType(), llvm::to_vector(ty.getShape()));
   for (auto [index, element] : llvm::zip(result.View().Indices(), elements)) {
     result.InsertElement(index, element);
   }
@@ -189,10 +195,10 @@ InterpreterValue Generate(InterpreterState& state, tensor::GenerateOp generate,
   auto ty = mlir::cast<ShapedType>(generate->getResultTypes().front());
   auto sizes = ReplaceDynamicVals(ty.getShape(), dynamic_sizes);
 
-  auto result = InterpreterValue::MakeTensor(ty.getElementType(), sizes);
+  auto result = state.MakeTensor(ty.getElementType(), sizes);
   result.Fill([&](ArrayRef<int64_t> indices) -> InterpreterValue {
-    auto values = Interpret(state, generate.getRegion(),
-                            PackInterpreterValues<int64_t>(indices));
+    auto values =
+        Interpret(state, generate.getRegion(), PackIndexValues(state, indices));
     if (state.HasFailure()) {
       return {result.ExtractElement(indices)};
     }
@@ -235,7 +241,7 @@ InterpreterValue Pad(InterpreterState& state, tensor::PadOp pad,
     if (view.InBounds(in_index)) {
       return tensor.ExtractElement(in_index);
     }
-    return Interpret(state, pad.getRegion(), PackInterpreterValues(out_index))
+    return Interpret(state, pad.getRegion(), PackIndexValues(state, out_index))
         .front();
   });
   return result;

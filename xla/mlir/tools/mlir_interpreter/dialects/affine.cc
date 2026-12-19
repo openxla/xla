@@ -16,32 +16,37 @@ limitations under the License.
 #include <algorithm>
 #include <cstdint>
 
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Support/LLVM.h"
 #include "xla/mlir/tools/mlir_interpreter/dialects/util.h"
 #include "xla/mlir/tools/mlir_interpreter/framework/interpreter.h"
+#include "xla/mlir/tools/mlir_interpreter/framework/interpreter_value.h"
 #include "xla/mlir/tools/mlir_interpreter/framework/registration.h"
 
 namespace mlir {
 namespace interpreter {
 namespace {
 
-llvm::SmallVector<int64_t> Apply(InterpreterState&, affine::AffineApplyOp op,
-                                 ArrayRef<int64_t> operands) {
-  return EvalAffineMap(op.getAffineMap(), operands);
+llvm::SmallVector<InterpreterValue> Apply(InterpreterState& state,
+                                          affine::AffineApplyOp op,
+                                          ArrayRef<int64_t> operands) {
+  auto results = EvalAffineMap(op.getAffineMap(), operands);
+  return llvm::to_vector(llvm::map_range(
+      results, [&](int64_t value) { return state.MakeIndex(value); }));
 }
 
-int64_t Min(InterpreterState&, affine::AffineMinOp op,
-            ArrayRef<int64_t> operands) {
+InterpreterValue Min(InterpreterState& state, affine::AffineMinOp op,
+                     ArrayRef<int64_t> operands) {
   auto results = EvalAffineMap(op.getAffineMap(), operands);
-  return *std::min_element(results.begin(), results.end());
+  return state.MakeIndex(*std::min_element(results.begin(), results.end()));
 }
 
-int64_t Max(InterpreterState&, affine::AffineMaxOp op,
-            ArrayRef<int64_t> operands) {
+InterpreterValue Max(InterpreterState& state, affine::AffineMaxOp op,
+                     ArrayRef<int64_t> operands) {
   auto results = EvalAffineMap(op.getAffineMap(), operands);
-  return *std::max_element(results.begin(), results.end());
+  return state.MakeIndex(*std::max_element(results.begin(), results.end()));
 }
 
 REGISTER_MLIR_INTERPRETER_OP(Apply);
