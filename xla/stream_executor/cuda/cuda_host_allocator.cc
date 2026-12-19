@@ -15,24 +15,55 @@ limitations under the License.
 
 #include "xla/stream_executor/cuda/cuda_host_allocator.h"
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
 
+#include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
 #include "third_party/gpus/cuda/include/cuda.h"
-#include "tsl/platform/numa.h"
-#include "tsl/platform/numbers.h"
 #include "xla/stream_executor/activate_context.h"
 #include "xla/stream_executor/cuda/cuda_status.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/memory_allocation.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/util.h"
+#include "tsl/platform/numa.h"
+#include "tsl/platform/numbers.h"
 
 namespace stream_executor::gpu {
+namespace {
+
+// Excludes the whole pages in [ptr, ptr + size) from the address space of
+// child processes created by fork(), or with `dont_fork == false` undoes that.
+// Only whole pages are marked because NUMAMalloc can fall back to heap memory.
+// This prevents those pages from being marked copy-on-write in the parent and
+// improves performance of [allocate, fork-a-child, device-to-host-copy] by
+// avoiding faults in the device-to-host copy. This sequence of operations can
+// occur if, for example, custom calls do JIT compilation with subprocesses.
+void SetDontFork(void* ptr, uint64_t size, bool dont_fork) {
+#if defined(__linux__)
+  static const size_t page_size = sysconf(_SC_PAGESIZE);
+  // Moves `ptr` to the first whole page, and reduces `space` to match.
+  size_t space = size;
+  if (std::align(page_size, page_size, ptr, space) != nullptr &&
+      madvise(ptr, space - space % page_size,
+              dont_fork ? MADV_DONTFORK : MADV_DOFORK) != 0) {
+    LOG(WARNING) << absl::ErrnoToStatus(errno, "madvise");
+  }
+#endif
+}
+
+}  // namespace
 
 // Allocates pinned host memory. For NUMA-aware allocation, uses NUMAMalloc
 // and registers the memory with CUDA. Otherwise uses cuMemHostAlloc.
@@ -57,10 +88,13 @@ static absl::StatusOr<void*> HostAllocate(StreamExecutor* executor,
           tsl::strings::HumanReadableNumBytes(size), size, numa_node));
     }
 
+    // Flag pages don't-fork before they are populated during registration.
+    SetDontFork(buffer, size, /*dont_fork=*/true);
     std::unique_ptr<ActivateContext> activate = executor->Activate();
     absl::Status status = cuda::ToStatus(
         cuMemHostRegister(buffer, size, CU_MEMHOSTREGISTER_PORTABLE));
     if (!status.ok()) {
+      SetDontFork(buffer, size, /*dont_fork=*/false);
       tsl::port::NUMAFree(buffer, size);
       return absl::InternalError(absl::StrFormat(
           "%sFailed to register %s (%llu bytes) of host memory: %s",
@@ -107,6 +141,7 @@ static void HostDeallocate(StreamExecutor* executor, int32_t numa_node,
             << "Failed to unregister host memory at " << ptr << ": " << status;
       }
     }
+    SetDontFork(ptr, size, /*dont_fork=*/false);
     tsl::port::NUMAFree(ptr, size);
   } else {
     std::unique_ptr<ActivateContext> activate = executor->Activate();
