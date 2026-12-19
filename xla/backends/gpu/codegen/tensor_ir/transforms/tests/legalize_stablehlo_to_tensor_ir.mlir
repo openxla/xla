@@ -412,6 +412,56 @@ func.func @xor_bitwise(%arg0: tensor<4xi32>, %arg1: tensor<4xi32>) -> tensor<4xi
 
 // -----
 
+// CHECK-LABEL: nv_tensor_ir.graph @shift_right_arithmetic_unsigned
+// CHECK-SAME: (%[[LHS:.*]]: tensor<4xui32>, %[[RHS:.*]]: tensor<4xui32>) -> tensor<4xui32>
+// CHECK-NEXT: %[[CVT_LHS:.*]] = convert %[[LHS]] : tensor<4xui32> -> tensor<4xsi32>
+// CHECK-NEXT: %[[CVT_RHS:.*]] = convert %[[RHS]] : tensor<4xui32> -> tensor<4xsi32>
+// CHECK-NEXT: %[[SHIFT:.*]] = shift_right %[[CVT_LHS]], %[[CVT_RHS]] : tensor<4xsi32>
+// CHECK-NEXT: %[[RES:.*]] = convert %[[SHIFT]] : tensor<4xsi32> -> tensor<4xui32>
+// CHECK-NEXT: results %[[RES]] : tensor<4xui32>
+func.func @shift_right_arithmetic_unsigned(%arg0: tensor<4xui32>, %arg1: tensor<4xui32>) -> tensor<4xui32> {
+  %0 = stablehlo.shift_right_arithmetic %arg0, %arg1 : tensor<4xui32>
+  return %0 : tensor<4xui32>
+}
+
+// -----
+
+// CHECK-LABEL: nv_tensor_ir.graph @shift_right_arithmetic_signed
+// CHECK-SAME: (%[[LHS:.*]]: tensor<4xsi32>, %[[RHS:.*]]: tensor<4xsi32>) -> tensor<4xsi32>
+// CHECK-NEXT: %[[RES:.*]] = shift_right %[[LHS]], %[[RHS]] : tensor<4xsi32>
+// CHECK-NEXT: results %[[RES]] : tensor<4xsi32>
+func.func @shift_right_arithmetic_signed(%arg0: tensor<4xi32>, %arg1: tensor<4xi32>) -> tensor<4xi32> {
+  %0 = stablehlo.shift_right_arithmetic %arg0, %arg1 : tensor<4xi32>
+  return %0 : tensor<4xi32>
+}
+
+// -----
+
+// CHECK-LABEL: nv_tensor_ir.graph @shift_right_logical_unsigned
+// CHECK-SAME: (%[[LHS:.*]]: tensor<4xui32>, %[[RHS:.*]]: tensor<4xui32>) -> tensor<4xui32>
+// CHECK-NEXT: %[[RES:.*]] = shift_right %[[LHS]], %[[RHS]] : tensor<4xui32>
+// CHECK-NEXT: results %[[RES]] : tensor<4xui32>
+func.func @shift_right_logical_unsigned(%arg0: tensor<4xui32>, %arg1: tensor<4xui32>) -> tensor<4xui32> {
+  %0 = stablehlo.shift_right_logical %arg0, %arg1 : tensor<4xui32>
+  return %0 : tensor<4xui32>
+}
+
+// -----
+
+// CHECK-LABEL: nv_tensor_ir.graph @shift_right_logical_signed
+// CHECK-SAME: (%[[LHS:.*]]: tensor<4xsi32>, %[[RHS:.*]]: tensor<4xsi32>) -> tensor<4xsi32>
+// CHECK-NEXT: %[[CVT_LHS:.*]] = convert %[[LHS]] : tensor<4xsi32> -> tensor<4xui32>
+// CHECK-NEXT: %[[CVT_RHS:.*]] = convert %[[RHS]] : tensor<4xsi32> -> tensor<4xui32>
+// CHECK-NEXT: %[[SHIFT:.*]] = shift_right %[[CVT_LHS]], %[[CVT_RHS]] : tensor<4xui32>
+// CHECK-NEXT: %[[RES:.*]] = convert %[[SHIFT]] : tensor<4xui32> -> tensor<4xsi32>
+// CHECK-NEXT: results %[[RES]] : tensor<4xsi32>
+func.func @shift_right_logical_signed(%arg0: tensor<4xi32>, %arg1: tensor<4xi32>) -> tensor<4xi32> {
+  %0 = stablehlo.shift_right_logical %arg0, %arg1 : tensor<4xi32>
+  return %0 : tensor<4xi32>
+}
+
+// -----
+
 // CHECK-LABEL: nv_tensor_ir.graph @select
 // CHECK-SAME: (%[[PRED:.*]]: tensor<4xi1>, %[[ON_TRUE:.*]]: tensor<4xf32>, %[[ON_FALSE:.*]]: tensor<4xf32>) -> tensor<4xf32>
 // CHECK-NEXT: %[[RES:.*]] = binary_select %[[PRED]], %[[ON_TRUE]], %[[ON_FALSE]] : tensor<4xf32>
