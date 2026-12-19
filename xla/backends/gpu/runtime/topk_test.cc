@@ -342,9 +342,6 @@ TEST_P(TopKKernelLargeOffsetTest, LargeBatchOffsetDoesNotOverflowUint32) {
   std::vector<bfloat16> last_row_vals(kK);
   std::vector<uint32_t> last_row_idxs(kK);
 
-  std::vector<bfloat16> got_vals(kBatchSize * kK);
-  std::vector<uint32_t> got_idxs(kBatchSize * kK);
-
   se::DeviceAddress<bfloat16> input_buffer =
       executor->AllocateArray<bfloat16>(kTotalInputElements, 0);
   se::DeviceAddress<bfloat16> output_values =
@@ -555,8 +552,8 @@ TEST_P(TopKKernelBf16Uint16Test, SpecialValuesAndTies) {
       auto custom_kernel,
       GetTopKKernel("topk", PrimitiveType::BF16, kN, kK, kBatchSize,
                     platform->Name(), desc->threads_per_warp(), order));
-  ASSERT_OK_AND_ASSIGN(auto kernel,
-                       executor->LoadKernel(custom_kernel.kernel_spec()));
+  ASSERT_OK_AND_ASSIGN(
+      auto kernel, executor->LoadKernel(custom_kernel.kernel_loader_spec()));
 
   stream_executor::KernelArgsDeviceAddressArray arr(
       std::vector<se::DeviceAddressBase>(
