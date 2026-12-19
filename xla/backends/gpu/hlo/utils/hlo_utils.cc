@@ -15,11 +15,21 @@ limitations under the License.
 
 #include "xla/backends/gpu/hlo/utils/hlo_utils.h"
 
+#include "absl/algorithm/container.h"
+#include "absl/types/span.h"
+#include "xla/backends/gpu/libraries/cublas/cublas_support_utils.h"
+#include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 #include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/codegen/ir_emission_utils.h"
+#include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/utils/hlo_traversal.h"
+#include "xla/layout_util.h"
 #include "xla/service/collective_ops_utils.h"
+#include "xla/shape.h"
+#include "xla/shape_util.h"
 
 namespace xla::gpu {
 
@@ -51,6 +61,35 @@ bool EmitsNoThunks(const HloInstruction& hlo) {
     default:
       return false;
   }
+}
+
+bool IsMemcpyFusion(absl::Span<const HloInstructionAdaptor> roots) {
+  return absl::c_all_of(roots, [](const HloInstructionAdaptor& root_adaptor) {
+    const HloInstruction& root = root_adaptor.instruction();
+    return root.opcode() == HloOpcode::kCopy &&
+           root.operand(0)->opcode() == HloOpcode::kParameter &&
+           LayoutUtil::Equal(root.operand(0)->shape().layout(),
+                             root.shape().layout());
+  });
+}
+
+bool LaunchesWorkOnStream(const HloInstruction& hlo) {
+  // Sorts that EmitBitonicSort emits no kernel for: empty keys, or a sort
+  // dimension of size 1 (then only a copy, if the buffers differ). Other
+  // operations without elements are replaced with constants by
+  // ZeroSizedHloElimination, which skips sorts with values: they are tuples.
+  if (const auto* sort = DynCast<HloSortInstruction>(&hlo)) {
+    const Shape& keys = sort->operand(0)->shape();
+    return !ShapeUtil::IsZeroElementArray(keys) &&
+           keys.dimensions(sort->sort_dimension()) > 1;
+  }
+  // Memcpy fusions do nothing if the source and destination buffers are the
+  // same, which is not known here.
+  if (hlo.opcode() == HloOpcode::kFusion) {
+    return !IsMemcpyFusion(HloFusionAdaptor::ForInstruction(&hlo)->GetRoots());
+  }
+  return hlo.opcode() == HloOpcode::kCopy || IsCublasGemm(hlo) ||
+         IsCustomCallToDnnConvolution(hlo);
 }
 
 }  // namespace xla::gpu

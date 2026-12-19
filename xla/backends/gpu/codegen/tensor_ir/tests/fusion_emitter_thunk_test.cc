@@ -317,6 +317,10 @@ ENTRY main {
   module->mutable_config()
       .mutable_debug_options()
       .set_xla_gpu_force_compilation_parallelism(2);
+  // PDL would make only the first fusion treat the parameters as possibly
+  // written, so the identical fusions would no longer share a kernel.
+  module->mutable_config().mutable_debug_options().set_xla_gpu_enable_pdl(
+      false);
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<Executable> executable,
                        CompileToExecutable(std::move(module),
                                            /*run_optimization_passes=*/false));

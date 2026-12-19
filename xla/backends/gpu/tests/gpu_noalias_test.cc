@@ -51,6 +51,9 @@ TEST_F(GpuNoAliasTest, Concat) {
 
   auto hlo_module = CreateNewVerifiedModule();
   hlo_module->AddEntryComputation(std::move(computation));
+  // PDL would make the kernel treat the parameters as possibly written.
+  hlo_module->mutable_config().mutable_debug_options().set_xla_gpu_enable_pdl(
+      false);
 
   // - After optimizations we have "concatenate(x, y, x)".
   // - We only pass the same parameters once, so the kernel will have these

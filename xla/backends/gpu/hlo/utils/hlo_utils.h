@@ -16,7 +16,9 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_HLO_UTILS_HLO_UTILS_H_
 #define XLA_BACKENDS_GPU_HLO_UTILS_HLO_UTILS_H_
 
+#include "absl/types/span.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/utils/hlo_traversal.h"
 
 namespace xla::gpu {
 
@@ -30,6 +32,17 @@ bool IsCustomCallToTopK(const HloInstruction& hlo);
 // no-op, which also covers instructions whose work is negligible (e.g.
 // partition-id, a memset of 4 bytes).
 bool EmitsNoThunks(const HloInstruction& hlo);
+
+// Returns true if a fusion with these roots is emitted as a memcpy: every root
+// is a copy of a fusion parameter with the same layout.
+bool IsMemcpyFusion(absl::Span<const HloInstructionAdaptor> roots);
+
+// Returns true if `hlo` is known to launch work on the stream it runs on. This
+// is conservative: it is false for operations that may launch nothing, such as
+// empty sorts, sorts over a single element, memcpy fusions, and custom calls
+// other than cuBLAS gemms and cuDNN convolutions, which may run only on the
+// host.
+bool LaunchesWorkOnStream(const HloInstruction& hlo);
 
 }  // namespace xla::gpu
 

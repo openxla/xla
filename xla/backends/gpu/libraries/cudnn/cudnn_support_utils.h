@@ -246,6 +246,11 @@ inline constexpr absl::string_view kCudnnBlockScaledDotCallTarget =
 
 bool IsCustomCallToBlockScaledDot(const HloInstruction& hlo);
 
+// Whether `hlo` is a custom call that CuDnnCustomCallCompiler compiles into a
+// cuDNN graph. The thunk finds the compiled graph by the fingerprint of the
+// instruction, so the instruction must not change after that compilation.
+bool IsCustomCallToCudnnGraph(const HloInstruction& hlo);
+
 }  // namespace gpu
 }  // namespace xla
 

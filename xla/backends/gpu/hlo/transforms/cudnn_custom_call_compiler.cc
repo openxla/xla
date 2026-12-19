@@ -574,8 +574,7 @@ class CuDnnCustomCallVisitor : public DfsHloRewriteVisitor {
   }
 
   absl::Status HandleCustomCall(HloInstruction* hlo) override {
-    if (!IsCustomCallTofMHA(*hlo) && !IsCustomCallTofMHAF8(*hlo) &&
-        !IsCustomCallToBlockScaledDot(*hlo)) {
+    if (!IsCustomCallToCudnnGraph(*hlo)) {
       return absl::OkStatus();
     }
 

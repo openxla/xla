@@ -21,7 +21,6 @@ limitations under the License.
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "llvm/ADT/STLExtras.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
@@ -35,30 +34,6 @@ namespace xla {
 namespace gpu {
 
 namespace {
-
-bool OriginatesFrom(const HloInstruction& operand,
-                    const HloInstruction& producer) {
-  const HloInstruction* current = &operand;
-  while (current != &producer) {
-    switch (current->opcode()) {
-      case HloOpcode::kBitcast:
-        current = current->operand(0);
-        break;
-      case HloOpcode::kGetTupleElement: {
-        const HloInstruction* src = current->operand(0);
-        if (src->opcode() == HloOpcode::kTuple) {
-          current = src->operand(current->tuple_index());
-        } else {
-          current = src;
-        }
-        break;
-      }
-      default:
-        return false;
-    }
-  }
-  return true;
-}
 
 std::optional<HloInstruction*> GetSuccessorFusion(
     const std::vector<HloInstruction*>& instructions, int from_index) {
@@ -96,32 +71,13 @@ absl::StatusOr<bool> PdlLaunchAnnotationPass::RunImpl(
         continue;
       }
 
-      std::optional<HloInstruction*> maybe_successor =
-          GetSuccessorFusion(instructions, i);
-      if (!maybe_successor.has_value()) {
+      if (!GetSuccessorFusion(instructions, i).has_value()) {
         continue;
       }
-      HloInstruction& successor = **maybe_successor;
-
+      // PdlNonInvariantOperandsPass keeps the successor from reading this
+      // fusion's outputs with non-coherent loads.
       hlo->set_frontend_attribute(frontend::kXlaPdlLaunch, "true");
       changed = true;
-
-      const absl::flat_hash_set<int> existing_no_invariant_operands =
-          frontend::NonInvariantOperands(successor);
-      std::vector<int> new_no_invariant_operands;
-      for (int op_idx = 0; op_idx < successor.operand_count(); ++op_idx) {
-        if (existing_no_invariant_operands.contains(op_idx) ||
-            OriginatesFrom(*successor.operand(op_idx), *hlo)) {
-          new_no_invariant_operands.push_back(op_idx);
-        }
-      }
-      if (new_no_invariant_operands.size() >
-          existing_no_invariant_operands.size()) {
-        successor.set_frontend_attribute(
-            frontend::kXlaNoInvariantOperands,
-            absl::StrJoin(new_no_invariant_operands, ","));
-        changed = true;
-      }
     }
   }
 
