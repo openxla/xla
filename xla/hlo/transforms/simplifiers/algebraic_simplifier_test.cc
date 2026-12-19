@@ -1765,6 +1765,67 @@ TEST_F(AlgebraicSimplifierTest, ReduceOfNegate) {
       GmockMatch(m::Negate(m::Reduce(m::Parameter(0), m::ConstantScalar(0)))));
 }
 
+TEST_F(AlgebraicSimplifierTest, ReduceOfNegateDerivesShardingFromReduce) {
+  struct TestCase {
+    absl::string_view name;
+    absl::string_view param_sharding;
+    absl::string_view negate_sharding;
+    absl::string_view reduce_sharding;
+    bool wrap_in_abs;
+  };
+  constexpr TestCase kCases[] = {
+      {"tiled_root", "", "", "{devices=[2,1]<=[2]}", false},
+      {"replicated_root_with_sharded_param", "{devices=[2,1,1]<=[2]}", "",
+       "{replicated}", false},
+      {"sharded_negate_root_reduce", "", "{devices=[2,1,1]<=[2]}", "", false},
+      {"sharded_negate_non_root_reduce", "", "{devices=[2,1,1]<=[2]}", "",
+       true},
+  };
+  constexpr absl::string_view kModuleTemplate = R"(
+    HloModule m
+    add_f32 {
+      p0 = f32[] parameter(0)
+      p1 = f32[] parameter(1)
+      ROOT r = f32[] add(p0, p1)
+    }
+    ENTRY test {
+      p = f32[4,8,6] parameter(0)$PARAM_SHARDING
+      n = negate(p)$NEGATE_SHARDING
+      ${ROOT}reduce = f32[4,8] reduce(n, f32[] constant(0)), dimensions={2}, to_apply=add_f32$REDUCE_SHARDING
+      $ABS_ROOT
+    }
+  )";
+  auto sharding_attr = [](absl::string_view s) {
+    return s.empty() ? std::string() : absl::StrCat(", sharding=", s);
+  };
+  for (const TestCase& tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    const std::string hlo = absl::StrReplaceAll(
+        kModuleTemplate,
+        {{"$PARAM_SHARDING", sharding_attr(tc.param_sharding)},
+         {"$NEGATE_SHARDING", sharding_attr(tc.negate_sharding)},
+         {"$REDUCE_SHARDING", sharding_attr(tc.reduce_sharding)},
+         {"${ROOT}", tc.wrap_in_abs ? "" : "ROOT "},
+         {"$ABS_ROOT", tc.wrap_in_abs ? "ROOT out = abs(reduce)" : ""}});
+    ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(hlo));
+    ASSERT_THAT(AlgebraicSimplifier(default_options_).Run(m.get()),
+                ::absl_testing::IsOkAndHolds(true));
+    const HloInstruction* root = m->entry_computation()->root_instruction();
+    const HloInstruction* negated = nullptr;
+    auto negated_reduce =
+        m::Negate(&negated, m::Reduce(m::Parameter(0), m::ConstantScalar(0)));
+    if (tc.wrap_in_abs) {
+      ASSERT_THAT(root, GmockMatch(m::Abs(negated_reduce)));
+    } else {
+      ASSERT_THAT(root, GmockMatch(std::move(negated_reduce)));
+    }
+    EXPECT_THAT(negated, tc.reduce_sharding.empty()
+                             ? op::NoSharding()
+                             : op::Sharding(tc.reduce_sharding));
+    EXPECT_THAT(verifier().Run(m.get()), ::absl_testing::IsOk());
+  }
+}
+
 TEST_F(AlgebraicSimplifierTest, ReduceBroadcastOfScalar) {
   // Test Reduce(Broadcast(x), a, Max)
   constexpr absl::string_view kModuleStrForMax = R"(
