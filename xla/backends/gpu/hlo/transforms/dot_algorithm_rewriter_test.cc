@@ -46,6 +46,7 @@ limitations under the License.
 #include "xla/status_macros.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/tests/literal_test_util.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
@@ -77,8 +78,8 @@ TEST_F(DotAlgorithmRewriterTest, DefaultToBF16) {
                        ParseAndReturnVerifiedModule(hlo_text, config));
   ASSERT_OK_AND_ASSIGN(
       auto pass_result,
-      RunHloPass(DotAlgorithmRewriter(
-                     stream_executor::CudaComputeCapability::Hopper()),
+      RunHloPass(DotAlgorithmRewriter(stream_executor::GpuComputeCapability(
+                     stream_executor::CudaComputeCapability::Hopper())),
                  module.get()));
   EXPECT_TRUE(pass_result);
 
@@ -118,8 +119,8 @@ TEST_F(DotAlgorithmRewriterTest, NoDefaultToBF16) {
 
   ASSERT_OK_AND_ASSIGN(
       bool pass_result,
-      RunHloPass(DotAlgorithmRewriter(
-                     stream_executor::CudaComputeCapability::Hopper()),
+      RunHloPass(DotAlgorithmRewriter(stream_executor::GpuComputeCapability(
+                     stream_executor::CudaComputeCapability::Hopper())),
                  module.get()));
   EXPECT_FALSE(pass_result);
 }
@@ -146,8 +147,8 @@ TEST_F(DotAlgorithmRewriterTest, DefaultToBF16_NonF32Result) {
                        ParseAndReturnVerifiedModule(hlo_text, config));
   ASSERT_OK_AND_ASSIGN(
       auto pass_result,
-      RunHloPass(DotAlgorithmRewriter(
-                     stream_executor::CudaComputeCapability::Hopper()),
+      RunHloPass(DotAlgorithmRewriter(stream_executor::GpuComputeCapability(
+                     stream_executor::CudaComputeCapability::Hopper())),
                  module.get()));
   EXPECT_FALSE(pass_result);
 }
@@ -174,8 +175,8 @@ TEST_F(DotAlgorithmRewriterTest, DefaultToBF16_NonF32Operands) {
                        ParseAndReturnVerifiedModule(hlo_text, config));
   ASSERT_OK_AND_ASSIGN(
       auto pass_result,
-      RunHloPass(DotAlgorithmRewriter(
-                     stream_executor::CudaComputeCapability::Hopper()),
+      RunHloPass(DotAlgorithmRewriter(stream_executor::GpuComputeCapability(
+                     stream_executor::CudaComputeCapability::Hopper())),
                  module.get()));
   EXPECT_FALSE(pass_result);
 }
@@ -203,8 +204,8 @@ TEST_F(DotAlgorithmRewriterTest, DefaultToBF16_HighestPrecision) {
                        ParseAndReturnVerifiedModule(hlo_text, config));
   ASSERT_OK_AND_ASSIGN(
       auto pass_result,
-      RunHloPass(DotAlgorithmRewriter(
-                     stream_executor::CudaComputeCapability::Hopper()),
+      RunHloPass(DotAlgorithmRewriter(stream_executor::GpuComputeCapability(
+                     stream_executor::CudaComputeCapability::Hopper())),
                  module.get()));
   EXPECT_FALSE(pass_result);
 }
@@ -231,8 +232,8 @@ TEST_F(DotAlgorithmRewriterTest, SkipOnP100) {
                        ParseAndReturnVerifiedModule(hlo_text, config));
   ASSERT_OK_AND_ASSIGN(
       auto pass_result,
-      RunHloPass(DotAlgorithmRewriter(
-                     stream_executor::CudaComputeCapability::Pascal()),
+      RunHloPass(DotAlgorithmRewriter(stream_executor::GpuComputeCapability(
+                     stream_executor::CudaComputeCapability::Pascal())),
                  module.get()));
   EXPECT_FALSE(pass_result);
 }
@@ -259,9 +260,9 @@ TEST_F(DotAlgorithmRewriterTest, SkipOnV100) {
                        ParseAndReturnVerifiedModule(hlo_text, config));
   ASSERT_OK_AND_ASSIGN(
       auto pass_result,
-      RunHloPass(
-          DotAlgorithmRewriter(stream_executor::CudaComputeCapability::Volta()),
-          module.get()));
+      RunHloPass(DotAlgorithmRewriter(stream_executor::GpuComputeCapability(
+                     stream_executor::CudaComputeCapability::Volta())),
+                 module.get()));
   EXPECT_FALSE(pass_result);
 }
 
@@ -287,9 +288,9 @@ TEST_F(DotAlgorithmRewriterTest, SkipOnTuring) {
                        ParseAndReturnVerifiedModule(hlo_text, config));
   ASSERT_OK_AND_ASSIGN(
       auto pass_result,
-      RunHloPass(
-          DotAlgorithmRewriter(stream_executor::CudaComputeCapability{7, 5}),
-          module.get()));
+      RunHloPass(DotAlgorithmRewriter(stream_executor::GpuComputeCapability(
+                     stream_executor::CudaComputeCapability{7, 5})),
+                 module.get()));
   EXPECT_FALSE(pass_result);
 }
 
@@ -315,8 +316,8 @@ TEST_F(DotAlgorithmRewriterTest, RunOnA100) {
                        ParseAndReturnVerifiedModule(hlo_text, config));
   ASSERT_OK_AND_ASSIGN(
       auto pass_result,
-      RunHloPass(DotAlgorithmRewriter(
-                     stream_executor::CudaComputeCapability::Ampere()),
+      RunHloPass(DotAlgorithmRewriter(stream_executor::GpuComputeCapability(
+                     stream_executor::CudaComputeCapability::Ampere())),
                  module.get()));
   EXPECT_TRUE(pass_result);
 }
@@ -334,11 +335,13 @@ TEST_F(DotAlgorithmRewriterTest, Fp8xNOnlyRewritesOnlyFp8xNDots) {
       ROOT add = f32[16,16] add(bf16_dot, fp8_dot)
     })";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
-  EXPECT_THAT(RunHloPass(DotAlgorithmRewriter(
-                             stream_executor::CudaComputeCapability::Hopper(),
-                             /*fp8xn_only=*/true),
-                         module.get()),
-              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(
+      RunHloPass(DotAlgorithmRewriter(
+                     stream_executor::GpuComputeCapability(
+                         stream_executor::CudaComputeCapability::Hopper()),
+                     /*fp8xn_only=*/true),
+                 module.get()),
+      absl_testing::IsOkAndHolds(true));
   int f32_dots = 0;
   int f8_dots = 0;
   for (const HloInstruction* inst :
@@ -400,10 +403,11 @@ TEST_P(Fp8xNRewriteTest, DecomposesIntoF8DotsAndMatchesF32Reference) {
                        kHlo, "bf16", ", algorithm=" + AlgorithmToString(alg))));
   ASSERT_OK_AND_ASSIGN(auto ref, ParseAndReturnVerifiedModule(
                                      absl::Substitute(kHlo, "f32", "")));
-  EXPECT_THAT(RunHloPass(DotAlgorithmRewriter(
-                             stream_executor::CudaComputeCapability::Hopper()),
-                         module.get()),
-              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(
+      RunHloPass(DotAlgorithmRewriter(stream_executor::GpuComputeCapability(
+                     stream_executor::CudaComputeCapability::Hopper())),
+                 module.get()),
+      absl_testing::IsOkAndHolds(true));
   int f8_dots = 0;
   for (const HloInstruction* inst :
        module->entry_computation()->instructions()) {
@@ -452,10 +456,11 @@ TEST_P(Fp8xNRewriteTest, DecomposesIntoF8DotsAndMatchesF32Reference) {
   ASSERT_OK_AND_ASSIGN(auto bf16_module,
                        ParseAndReturnVerifiedModule(
                            absl::Substitute(kBf16Hlo, AlgorithmToString(alg))));
-  EXPECT_THAT(RunHloPass(DotAlgorithmRewriter(
-                             stream_executor::CudaComputeCapability::Hopper()),
-                         bf16_module.get()),
-              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(
+      RunHloPass(DotAlgorithmRewriter(stream_executor::GpuComputeCapability(
+                     stream_executor::CudaComputeCapability::Hopper())),
+                 bf16_module.get()),
+      absl_testing::IsOkAndHolds(true));
   const HloInstruction* root =
       bf16_module->entry_computation()->root_instruction();
   EXPECT_EQ(root->opcode(), HloOpcode::kConvert);
@@ -510,8 +515,8 @@ TEST_F(DotAlgorithmRewriterTest, Fp8xNAccuracyAgainstF64Reference) {
                                 kM, kK, kN, AlgorithmToString(alg))));
       ABSL_ASSIGN_OR_RETURN(
           bool changed,
-          RunHloPass(DotAlgorithmRewriter(
-                         stream_executor::CudaComputeCapability::Hopper()),
+          RunHloPass(DotAlgorithmRewriter(stream_executor::GpuComputeCapability(
+                         stream_executor::CudaComputeCapability::Hopper())),
                      module.get()));
       TF_RET_CHECK(changed);
       return HloEvaluator().Evaluate(*module, {&x, &y});
@@ -588,8 +593,8 @@ TEST_P(DotAlgorithmRewriterKeepsFrontendAttributesTest,
                                             AlgorithmToString(GetParam()))));
   ASSERT_OK_AND_ASSIGN(
       bool changed,
-      RunHloPass(DotAlgorithmRewriter(
-                     stream_executor::CudaComputeCapability::Hopper()),
+      RunHloPass(DotAlgorithmRewriter(stream_executor::GpuComputeCapability(
+                     stream_executor::CudaComputeCapability::Hopper())),
                  module.get()));
   SCOPED_TRACE(changed ? "rewritten" : "unchanged");
   for (const HloInstruction* instr :

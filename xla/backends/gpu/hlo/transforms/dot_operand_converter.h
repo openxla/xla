@@ -24,6 +24,7 @@ limitations under the License.
 #include "xla/hlo/transforms/expanders/op_expander_pass.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/util.h"
 
 namespace xla::gpu {
@@ -33,14 +34,16 @@ namespace xla::gpu {
 // <=8-bit integer operand by an F32 operand with default precision).
 class DotOperandConverter : public OpExpanderPass {
  public:
-  explicit DotOperandConverter(const se::GpuComputeCapability& gpu_version =
-                                   se::CudaComputeCapability::Ampere(),
-                               HloPredicate extra_filter = nullptr)
+  explicit DotOperandConverter(
+      const se::GpuComputeCapability& gpu_version =
+          se::GpuComputeCapability(se::CudaComputeCapability::Ampere()),
+      HloPredicate extra_filter = nullptr)
       : OpExpanderPass(std::move(extra_filter)), gpu_version_(gpu_version) {}
 
   explicit DotOperandConverter(HloPredicate extra_filter)
-      : DotOperandConverter(se::CudaComputeCapability::Ampere(),
-                            std::move(extra_filter)) {}
+      : DotOperandConverter(
+            se::GpuComputeCapability(se::CudaComputeCapability::Ampere()),
+            std::move(extra_filter)) {}
 
   static bool SupportsBf16Dot(const se::GpuComputeCapability& gpu_version);
 

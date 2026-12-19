@@ -49,6 +49,7 @@ limitations under the License.
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/cuda/cuda_dnn.h"
 #include "xla/stream_executor/device_description.pb.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/tsl/protobuf/dnn.pb.h"
@@ -930,7 +931,7 @@ TEST_F(CudnnBackendTest, IsSupportedForFusionWithMultipleConcatsIsFalse) {
   target_config.device_description.set_dnn_version(
       stream_executor::SemanticVersion(9, 26, 0));
   target_config.device_description.set_gpu_compute_capability(
-      se::CudaComputeCapability::Blackwell());
+      se::GpuComputeCapability(se::CudaComputeCapability::Blackwell()));
   CudnnBackend backend(stream_executor_, &debug_options, &compiler_,
                        &target_config);
   EXPECT_FALSE(backend.IsSupported(

@@ -34,6 +34,7 @@ limitations under the License.
 #include "xla/service/pattern_matcher.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/tests/literal_test_util.h"
 #include "xla/xla_data.pb.h"
 
@@ -72,10 +73,11 @@ TEST_F(GpuAlgebraicSimplifierTest, SinkBroadcastOperandsOfChainedAdds) {
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   AlgebraicSimplifierOptions options;
   options.set_enable_sink_broadcast(true);
-  ASSERT_TRUE(
-      GpuAlgebraicSimplifier(options, se::CudaComputeCapability::Ampere())
-          .Run(module.get())
-          .value());
+  ASSERT_TRUE(GpuAlgebraicSimplifier(
+                  options,
+                  se::GpuComputeCapability(se::CudaComputeCapability::Ampere()))
+                  .Run(module.get())
+                  .value());
   EXPECT_THAT(module->entry_computation()->root_instruction(),
               GmockMatch(m::AddAnyOrder(
                   m::Broadcast(m::Add(m::Constant(), m::Constant())),
@@ -104,7 +106,8 @@ TEST_F(GpuAlgebraicSimplifierTest,
   AlgebraicSimplifierOptions options;
   options.set_enable_sink_broadcast(false);
   EXPECT_FALSE(
-      GpuAlgebraicSimplifier(options, se::CudaComputeCapability::Ampere())
+      GpuAlgebraicSimplifier(options, se::GpuComputeCapability(
+                                          se::CudaComputeCapability::Ampere()))
           .Run(module.get())
           .value());
 }
@@ -127,7 +130,8 @@ TEST_F(GpuAlgebraicSimplifierTest,
   AlgebraicSimplifierOptions options;
   options.set_enable_sink_broadcast(true);
   EXPECT_FALSE(
-      GpuAlgebraicSimplifier(options, se::CudaComputeCapability::Ampere())
+      GpuAlgebraicSimplifier(options, se::GpuComputeCapability(
+                                          se::CudaComputeCapability::Ampere()))
           .Run(module.get())
           .value());
 }
@@ -155,7 +159,8 @@ TEST_F(
   AlgebraicSimplifierOptions options;
   options.set_enable_sink_broadcast(true);
   EXPECT_FALSE(
-      GpuAlgebraicSimplifier(options, se::CudaComputeCapability::Ampere())
+      GpuAlgebraicSimplifier(options, se::GpuComputeCapability(
+                                          se::CudaComputeCapability::Ampere()))
           .Run(module.get())
           .value());
 }
@@ -177,7 +182,10 @@ TEST_F(GpuAlgebraicSimplifierTest,
   )";
   ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kModuleStr));
   AlgebraicSimplifierOptions options;
-  ASSERT_TRUE(GpuAlgebraicSimplifier(options, Ampere()).Run(m.get()).value());
+  ASSERT_TRUE(
+      GpuAlgebraicSimplifier(options, se::GpuComputeCapability(Ampere()))
+          .Run(m.get())
+          .value());
 }
 
 TEST_F(GpuAlgebraicSimplifierTest,
@@ -197,7 +205,10 @@ TEST_F(GpuAlgebraicSimplifierTest,
   )";
   ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kModuleStr));
   AlgebraicSimplifierOptions options;
-  ASSERT_TRUE(GpuAlgebraicSimplifier(options, Ampere()).Run(m.get()).value());
+  ASSERT_TRUE(
+      GpuAlgebraicSimplifier(options, se::GpuComputeCapability(Ampere()))
+          .Run(m.get())
+          .value());
 }
 
 TEST_F(GpuAlgebraicSimplifierTest,
@@ -217,7 +228,10 @@ TEST_F(GpuAlgebraicSimplifierTest,
   )";
   ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kModuleStr));
   AlgebraicSimplifierOptions options;
-  ASSERT_TRUE(GpuAlgebraicSimplifier(options, Ampere()).Run(m.get()).value());
+  ASSERT_TRUE(
+      GpuAlgebraicSimplifier(options, se::GpuComputeCapability(Ampere()))
+          .Run(m.get())
+          .value());
 }
 
 TEST_F(
@@ -234,7 +248,10 @@ TEST_F(
   )";
   ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kModuleStr));
   AlgebraicSimplifierOptions options;
-  ASSERT_TRUE(GpuAlgebraicSimplifier(options, Ampere()).Run(m.get()).value());
+  ASSERT_TRUE(
+      GpuAlgebraicSimplifier(options, se::GpuComputeCapability(Ampere()))
+          .Run(m.get())
+          .value());
   constexpr absl::string_view kPattern = R"(
     CHECK-COUNT-6: %[[partial_result:.*]] = bf16[] multiply
   )";
@@ -268,8 +285,10 @@ TEST_F(GpuAlgebraicSimplifierTest, SimplifyOneHotReduceSumToGather) {
   )";
   ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kModuleStr));
   AlgebraicSimplifierOptions options;
-  ASSERT_THAT(GpuAlgebraicSimplifier(options, Hopper()).Run(m.get()),
-              absl_testing::IsOkAndHolds(true));
+  ASSERT_THAT(
+      GpuAlgebraicSimplifier(options, se::GpuComputeCapability(Hopper()))
+          .Run(m.get()),
+      absl_testing::IsOkAndHolds(true));
   EXPECT_THAT(
       m->entry_computation()->root_instruction(),
       GmockMatch(m::Select(
@@ -307,8 +326,10 @@ TEST_F(GpuAlgebraicSimplifierTest,
   )";
   ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kModuleStr));
   AlgebraicSimplifierOptions options;
-  ASSERT_THAT(GpuAlgebraicSimplifier(options, Hopper()).Run(m.get()),
-              absl_testing::IsOkAndHolds(true));
+  ASSERT_THAT(
+      GpuAlgebraicSimplifier(options, se::GpuComputeCapability(Hopper()))
+          .Run(m.get()),
+      absl_testing::IsOkAndHolds(true));
   EXPECT_THAT(
       m->entry_computation()->root_instruction(),
       GmockMatch(m::Select(
@@ -360,8 +381,10 @@ TEST_F(GpuAlgebraicSimplifierTest,
                        evaluator.Evaluate(*m_before, {&idx_lit, &weights_lit}));
 
   AlgebraicSimplifierOptions options;
-  ASSERT_THAT(GpuAlgebraicSimplifier(options, Hopper()).Run(m_after.get()),
-              absl_testing::IsOkAndHolds(true));
+  ASSERT_THAT(
+      GpuAlgebraicSimplifier(options, se::GpuComputeCapability(Hopper()))
+          .Run(m_after.get()),
+      absl_testing::IsOkAndHolds(true));
   ASSERT_OK_AND_ASSIGN(Literal actual,
                        evaluator.Evaluate(*m_after, {&idx_lit, &weights_lit}));
   EXPECT_TRUE(LiteralTestUtil::Equal(expected, actual));
@@ -409,8 +432,10 @@ TEST_F(GpuAlgebraicSimplifierTest,
       HloEvaluator().Evaluate(*m_before, {&idx_lit, &weights_lit}));
 
   AlgebraicSimplifierOptions options;
-  ASSERT_THAT(GpuAlgebraicSimplifier(options, Hopper()).Run(m_after.get()),
-              absl_testing::IsOkAndHolds(true));
+  ASSERT_THAT(
+      GpuAlgebraicSimplifier(options, se::GpuComputeCapability(Hopper()))
+          .Run(m_after.get()),
+      absl_testing::IsOkAndHolds(true));
   EXPECT_THAT(
       m_after->entry_computation()->root_instruction(),
       GmockMatch(m::Select(
@@ -444,8 +469,10 @@ TEST_F(GpuAlgebraicSimplifierTest, SinkReduceThroughSlice) {
   ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kModuleStr));
   AlgebraicSimplifierOptions options;
   options.set_is_layout_sensitive(true);
-  ASSERT_OK_AND_ASSIGN(bool changed,
-                       GpuAlgebraicSimplifier(options, Ampere()).Run(m.get()));
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      GpuAlgebraicSimplifier(options, se::GpuComputeCapability(Ampere()))
+          .Run(m.get()));
   ASSERT_TRUE(changed);
   EXPECT_THAT(m->entry_computation()->root_instruction(),
               GmockMatch(m::Reduce(m::Slice(m::Parameter(0)), m::Constant())
@@ -474,8 +501,10 @@ TEST_F(GpuAlgebraicSimplifierTest,
   ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kModuleStr));
   AlgebraicSimplifierOptions options;
   options.set_is_layout_sensitive(true);
-  ASSERT_OK_AND_ASSIGN(bool changed,
-                       GpuAlgebraicSimplifier(options, Ampere()).Run(m.get()));
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      GpuAlgebraicSimplifier(options, se::GpuComputeCapability(Ampere()))
+          .Run(m.get()));
   ASSERT_TRUE(changed);
   EXPECT_THAT(
       m->entry_computation()->root_instruction(),
@@ -508,8 +537,10 @@ TEST_F(GpuAlgebraicSimplifierTest,
   ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kModuleStr));
   AlgebraicSimplifierOptions options;
   options.set_is_layout_sensitive(true);
-  ASSERT_OK_AND_ASSIGN(bool changed,
-                       GpuAlgebraicSimplifier(options, Ampere()).Run(m.get()));
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      GpuAlgebraicSimplifier(options, se::GpuComputeCapability(Ampere()))
+          .Run(m.get()));
   EXPECT_FALSE(changed);
 }
 
@@ -552,7 +583,8 @@ TEST_F(GpuAlgebraicSimplifierTest,
   options.set_is_layout_sensitive(true);
   ASSERT_OK_AND_ASSIGN(
       bool changed,
-      GpuAlgebraicSimplifier(options, Ampere()).Run(m_after.get()));
+      GpuAlgebraicSimplifier(options, se::GpuComputeCapability(Ampere()))
+          .Run(m_after.get()));
   ASSERT_TRUE(changed);
   EXPECT_THAT(
       m_after->entry_computation()->root_instruction(),
@@ -593,8 +625,10 @@ TEST_F(GpuAlgebraicSimplifierTest,
   ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kModuleStr));
   AlgebraicSimplifierOptions options;
   options.set_is_layout_sensitive(true);
-  ASSERT_OK_AND_ASSIGN(bool changed,
-                       GpuAlgebraicSimplifier(options, Ampere()).Run(m.get()));
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      GpuAlgebraicSimplifier(options, se::GpuComputeCapability(Ampere()))
+          .Run(m.get()));
   EXPECT_FALSE(changed);
 }
 
@@ -619,8 +653,10 @@ TEST_F(GpuAlgebraicSimplifierTest, SinkReduceThroughReshapeLayoutInsensitive) {
   ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kModuleStr));
   AlgebraicSimplifierOptions options;
   options.set_is_layout_sensitive(false);
-  ASSERT_OK_AND_ASSIGN(bool changed,
-                       GpuAlgebraicSimplifier(options, Ampere()).Run(m.get()));
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      GpuAlgebraicSimplifier(options, se::GpuComputeCapability(Ampere()))
+          .Run(m.get()));
   ASSERT_TRUE(changed);
   EXPECT_THAT(m->entry_computation()->root_instruction(),
               GmockMatch(m::Tuple(
@@ -649,8 +685,10 @@ TEST_F(GpuAlgebraicSimplifierTest, DoNotSinkReduceWithDeadPassthroughUser) {
   ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kModuleStr));
   AlgebraicSimplifierOptions options;
   options.set_is_layout_sensitive(true);
-  ASSERT_OK_AND_ASSIGN(bool changed,
-                       GpuAlgebraicSimplifier(options, Ampere()).Run(m.get()));
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      GpuAlgebraicSimplifier(options, se::GpuComputeCapability(Ampere()))
+          .Run(m.get()));
   EXPECT_FALSE(changed);
 }
 
@@ -695,8 +733,10 @@ TEST_F(GpuAlgebraicSimplifierTest, DoNotSinkReduceExceedingMaxLeafSlices) {
   ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kModuleStr));
   AlgebraicSimplifierOptions options;
   options.set_is_layout_sensitive(true);
-  ASSERT_OK_AND_ASSIGN(bool changed,
-                       GpuAlgebraicSimplifier(options, Ampere()).Run(m.get()));
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      GpuAlgebraicSimplifier(options, se::GpuComputeCapability(Ampere()))
+          .Run(m.get()));
   EXPECT_FALSE(changed);
 }
 

@@ -42,6 +42,7 @@ limitations under the License.
 #include "xla/service/pattern_matcher.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/semantic_version.h"
 #include "xla/tests/hlo_pjrt_interpreter_reference_mixin.h"
 #include "xla/xla.pb.h"
@@ -433,7 +434,7 @@ TEST_F(GemmRewriteTest, DotWithBias) {
   RunAndFilecheckHloRewrite(
       hlo,
       GemmRewriter(
-          se::CudaComputeCapability{},
+          se::GpuComputeCapability(se::CudaComputeCapability{}),
           /*toolkit_version=*/stream_executor::SemanticVersion{0, 0, 0},
           GemmRewriterOptions{GemmRewriterOptions::DType::kNonFp8Only}),
       expected);
@@ -470,7 +471,7 @@ TEST_F(GemmRewriteTest, DotWithoutBias) {
   RunAndFilecheckHloRewrite(
       hlo,
       GemmRewriter(
-          se::CudaComputeCapability{},
+          se::GpuComputeCapability(se::CudaComputeCapability{}),
           /*toolkit_version=*/stream_executor::SemanticVersion{0, 0, 0},
           GemmRewriterOptions{GemmRewriterOptions::DType::kNonFp8Only,
                               GemmRewriterOptions::BiasMode::kNoBias}),
@@ -3854,7 +3855,7 @@ ENTRY main {
   auto module_status = ParseAndReturnVerifiedModule(hlo_text);
   ASSERT_TRUE(module_status.ok());
   auto module = std::move(module_status.value());
-  GemmRewriter pass(se::CudaComputeCapability{},
+  GemmRewriter pass(se::GpuComputeCapability(se::CudaComputeCapability{}),
                     stream_executor::SemanticVersion{0, 0, 0});
   auto changed_status = pass.Run(module.get());
   ASSERT_TRUE(changed_status.ok());
@@ -3890,7 +3891,7 @@ ENTRY main {
   // Expect no change.
   RunAndFilecheckHloRewrite(
       hlo_text,
-      GemmRewriter(se::CudaComputeCapability{},
+      GemmRewriter(se::GpuComputeCapability(se::CudaComputeCapability{}),
                    stream_executor::SemanticVersion{0, 0, 0}),
       std::nullopt);
 }
@@ -3912,7 +3913,7 @@ ENTRY main {
   ASSERT_TRUE(module_status.ok());
   auto module = std::move(module_status.value());
 
-  GemmRewriter pass(se::CudaComputeCapability{},
+  GemmRewriter pass(se::GpuComputeCapability(se::CudaComputeCapability{}),
                     stream_executor::SemanticVersion{0, 0, 0});
   auto changed_status = pass.Run(module.get());
   ASSERT_TRUE(changed_status.ok());
@@ -3929,8 +3930,9 @@ class NormalizeBatchDimensionsTest : public GemmRewriteTest {
   void RunAndCheck(absl::string_view hlo, absl::string_view pattern) {
     RunAndFilecheckHloRewrite(
         hlo,
-        GemmRewriter(se::CudaComputeCapability::Hopper(),
-                     stream_executor::SemanticVersion{12, 4, 0}),
+        GemmRewriter(
+            se::GpuComputeCapability(se::CudaComputeCapability::Hopper()),
+            stream_executor::SemanticVersion{12, 4, 0}),
         pattern);
   }
 };

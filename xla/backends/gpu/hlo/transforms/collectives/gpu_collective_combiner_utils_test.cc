@@ -37,6 +37,7 @@ limitations under the License.
 #include "xla/service/hlo_module_config.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/util.h"
 
@@ -474,7 +475,8 @@ bool EnableHeuristicCollectiveCombining(
   config.set_num_partitions(num_partitions);
   config.set_replica_count(replica_count);
   se::DeviceDescription device_description =
-      TestGpuDeviceInfo::RTXA6000DeviceInfo(compute_capability);
+      TestGpuDeviceInfo::RTXA6000DeviceInfo(
+          se::GpuComputeCapability(compute_capability));
   return xla::gpu::EnableHeuristicCollectiveCombining(
       config, device_description, nvlink_slice_size);
 }
@@ -588,7 +590,7 @@ TEST(EnableHeuristicCollectiveCombiningTest, DisabledByFlag) {
   config.set_replica_count(1);
   se::DeviceDescription device_description =
       TestGpuDeviceInfo::RTXA6000DeviceInfo(
-          se::CudaComputeCapability::Blackwell());
+          se::GpuComputeCapability(se::CudaComputeCapability::Blackwell()));
   EXPECT_FALSE(xla::gpu::EnableHeuristicCollectiveCombining(
       config, device_description, /*nvlink_slice_size=*/8));
 }

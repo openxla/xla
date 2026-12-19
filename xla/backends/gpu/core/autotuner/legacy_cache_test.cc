@@ -35,6 +35,7 @@ limitations under the License.
 #include "xla/literal_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/protobuf/dnn.pb.h"
 #include "xla/xla.pb.h"
@@ -55,7 +56,8 @@ se::DeviceDescription CreateDummyDeviceDescription(
   desc.set_name(name);
   desc.set_device_vendor("NVIDIA");
   desc.set_platform_version("CUDA 12.0");
-  desc.set_gpu_compute_capability(se::CudaComputeCapability(8, 0));
+  desc.set_gpu_compute_capability(
+      se::GpuComputeCapability(se::CudaComputeCapability(8, 0)));
   desc.set_core_count(108);
   desc.set_clock_rate_ghz(name == "test_device" ? 1.98 : 2.00);
   desc.set_memory_bandwidth(1000e9);

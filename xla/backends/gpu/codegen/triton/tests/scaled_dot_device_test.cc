@@ -70,6 +70,7 @@ limitations under the License.
 #include "xla/primitive_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/tests/hlo_interpreter_reference_mixin.h"
 #include "xla/tests/test_utils.h"
@@ -1235,7 +1236,8 @@ ENTRY e {
         CreateTritonModule("triton_fn",
                            *Cast<HloFusionInstruction>(
                                scaled_dot_computation->FusionInstruction()),
-                           TestGpuDeviceInfo::RTXA6000DeviceInfo(*cc),
+                           TestGpuDeviceInfo::RTXA6000DeviceInfo(
+                               stream_executor::GpuComputeCapability(*cc)),
                            block_level_parameters, mlir_context);
     if (triton_source_or.ok()) {
       std::string mlir_str;

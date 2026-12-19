@@ -28,6 +28,7 @@ limitations under the License.
 #include "mlir/Pass/PassManager.h"
 #include "xla/service/platform_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/sycl/oneapi_compute_capability.h"
 
 namespace xla {
@@ -51,7 +52,9 @@ TEST(CompilationPipelineTest, ContainsUnswitchLoopsCompositePass) {
   mlir::MLIRContext ctx;
   mlir::PassManager pm(&ctx);
 
-  CreateTritonXlaPipeline(&pm, stream_executor::CudaComputeCapability(),
+  CreateTritonXlaPipeline(&pm,
+                          stream_executor::GpuComputeCapability(
+                              stream_executor::CudaComputeCapability()),
                           /*rewrite_int4=*/false, /*allow_tma=*/true,
                           /*num_stages=*/1,
                           /*warp_specialization_allowed=*/true,
