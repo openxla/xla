@@ -98,22 +98,27 @@ ENTRY %main.3 (Arg_0.1: f64[]) -> f64[] {
 // CHECK-LABEL: HloModule asinh_complex64, entry_computation_layout={(c64[])->c64[]}
 
 // CHECK:       %[[$xla_builder_math_Asinh_1:[^ ]+]]
-// CHECK-NEXT:  %[[constant_3:[^ ]+]] = c64[] constant((1, 0))
+// CHECK-NEXT:  %[[constant_4:[^ ]+]] = c64[] constant((1, 0))
 // CHECK-NEXT:  %[[arg0_1:[^ ]+]] = c64[] parameter(0)
 // CHECK-NEXT:  %[[real_2:[^ ]+]] = f32[] real(%[[arg0_1]])
-// CHECK-NEXT:  %[[constant_4:[^ ]+]] = f32[] constant(0)
-// CHECK-NEXT:  %[[compare_2:[^ ]+]] = pred[] compare(%[[real_2]], %[[constant_4]]), direction=EQ
+// CHECK-NEXT:  %[[bitcast_convert_1:[^ ]+]] = s32[] bitcast-convert(%[[real_2]])
+// CHECK-NEXT:  %[[constant_5:[^ ]+]] = s32[] constant(0)
+// CHECK-NEXT:  %[[compare_3:[^ ]+]] = pred[] compare(%[[bitcast_convert_1]], %[[constant_5]]), direction=EQ
+// CHECK-NEXT:  %[[constant_6:[^ ]+]] = f32[] constant(0)
+// CHECK-NEXT:  %[[compare_4:[^ ]+]] = pred[] compare(%[[real_2]], %[[constant_6]]), direction=EQ
 // CHECK-NEXT:  %[[imag_2:[^ ]+]] = f32[] imag(%[[arg0_1]])
-// CHECK-NEXT:  %[[abs_1:[^ ]+]] = f32[] abs(%[[imag_2]])
-// CHECK-NEXT:  %[[constant_5:[^ ]+]] = f32[] constant(1)
-// CHECK-NEXT:  %[[compare_3:[^ ]+]] = pred[] compare(%[[abs_1]], %[[constant_5]]), direction=GT
-// CHECK-NEXT:  %[[and_1:[^ ]+]] = pred[] and(%[[compare_2]], %[[compare_3]])
+// CHECK-NEXT:  %[[abs_2:[^ ]+]] = f32[] abs(%[[imag_2]])
+// CHECK-NEXT:  %[[constant_7:[^ ]+]] = f32[] constant(1)
+// CHECK-NEXT:  %[[compare_5:[^ ]+]] = pred[] compare(%[[abs_2]], %[[constant_7]]), direction=GT
+// CHECK-NEXT:  %[[and_1:[^ ]+]] = pred[] and(%[[compare_4]], %[[compare_5]])
+// CHECK-NEXT:  %[[or_1:[^ ]+]] = pred[] or(%[[compare_3]], %[[and_1]])
 // CHECK-NEXT:  %[[negate_2:[^ ]+]] = f32[] negate(%[[real_2]])
 // CHECK-NEXT:  %[[complex_2:[^ ]+]] = c64[] complex(%[[imag_2]], %[[negate_2]])
 // CHECK-NEXT:  %[[asin_1:[^ ]+]] = c64[] asin(%[[complex_2]])
 // CHECK-NEXT:  %[[imag_3:[^ ]+]] = f32[] imag(%[[asin_1]])
+// CHECK-NEXT:  %[[abs_3:[^ ]+]] = f32[] abs(%[[imag_3]])
 // CHECK-NEXT:  %[[negate_3:[^ ]+]] = f32[] negate(%[[imag_3]])
-// CHECK-NEXT:  %[[select_1:[^ ]+]] = f32[] select(%[[and_1]], %[[imag_3]], %[[negate_3]])
+// CHECK-NEXT:  %[[select_1:[^ ]+]] = f32[] select(%[[or_1]], %[[abs_3]], %[[negate_3]])
 // CHECK-NEXT:  %[[real_3:[^ ]+]] = f32[] real(%[[asin_1]])
 // CHECK-NEXT:  ROOT %[[complex_3:[^ ]+]] = c64[] complex(%[[select_1]], %[[real_3]])
 
@@ -134,22 +139,27 @@ ENTRY %main.3 (Arg_0.1: c64[]) -> c64[] {
 // CHECK-LABEL: HloModule asinh_complex128, entry_computation_layout={(c128[])->c128[]}
 
 // CHECK:       %[[$xla_builder_math_Asinh_1:[^ ]+]]
-// CHECK-NEXT:  %[[constant_3:[^ ]+]] = c128[] constant((1, 0))
+// CHECK-NEXT:  %[[constant_4:[^ ]+]] = c128[] constant((1, 0))
 // CHECK-NEXT:  %[[arg0_1:[^ ]+]] = c128[] parameter(0)
 // CHECK-NEXT:  %[[real_2:[^ ]+]] = f64[] real(%[[arg0_1]])
-// CHECK-NEXT:  %[[constant_4:[^ ]+]] = f64[] constant(0)
-// CHECK-NEXT:  %[[compare_2:[^ ]+]] = pred[] compare(%[[real_2]], %[[constant_4]]), direction=EQ
+// CHECK-NEXT:  %[[bitcast_convert_1:[^ ]+]] = s64[] bitcast-convert(%[[real_2]])
+// CHECK-NEXT:  %[[constant_5:[^ ]+]] = s64[] constant(0)
+// CHECK-NEXT:  %[[compare_3:[^ ]+]] = pred[] compare(%[[bitcast_convert_1]], %[[constant_5]]), direction=EQ
+// CHECK-NEXT:  %[[constant_6:[^ ]+]] = f64[] constant(0)
+// CHECK-NEXT:  %[[compare_4:[^ ]+]] = pred[] compare(%[[real_2]], %[[constant_6]]), direction=EQ
 // CHECK-NEXT:  %[[imag_2:[^ ]+]] = f64[] imag(%[[arg0_1]])
-// CHECK-NEXT:  %[[abs_1:[^ ]+]] = f64[] abs(%[[imag_2]])
-// CHECK-NEXT:  %[[constant_5:[^ ]+]] = f64[] constant(1)
-// CHECK-NEXT:  %[[compare_3:[^ ]+]] = pred[] compare(%[[abs_1]], %[[constant_5]]), direction=GT
-// CHECK-NEXT:  %[[and_1:[^ ]+]] = pred[] and(%[[compare_2]], %[[compare_3]])
+// CHECK-NEXT:  %[[abs_2:[^ ]+]] = f64[] abs(%[[imag_2]])
+// CHECK-NEXT:  %[[constant_7:[^ ]+]] = f64[] constant(1)
+// CHECK-NEXT:  %[[compare_5:[^ ]+]] = pred[] compare(%[[abs_2]], %[[constant_7]]), direction=GT
+// CHECK-NEXT:  %[[and_1:[^ ]+]] = pred[] and(%[[compare_4]], %[[compare_5]])
+// CHECK-NEXT:  %[[or_1:[^ ]+]] = pred[] or(%[[compare_3]], %[[and_1]])
 // CHECK-NEXT:  %[[negate_2:[^ ]+]] = f64[] negate(%[[real_2]])
 // CHECK-NEXT:  %[[complex_2:[^ ]+]] = c128[] complex(%[[imag_2]], %[[negate_2]])
 // CHECK-NEXT:  %[[asin_1:[^ ]+]] = c128[] asin(%[[complex_2]])
 // CHECK-NEXT:  %[[imag_3:[^ ]+]] = f64[] imag(%[[asin_1]])
+// CHECK-NEXT:  %[[abs_3:[^ ]+]] = f64[] abs(%[[imag_3]])
 // CHECK-NEXT:  %[[negate_3:[^ ]+]] = f64[] negate(%[[imag_3]])
-// CHECK-NEXT:  %[[select_1:[^ ]+]] = f64[] select(%[[and_1]], %[[imag_3]], %[[negate_3]])
+// CHECK-NEXT:  %[[select_1:[^ ]+]] = f64[] select(%[[or_1]], %[[abs_3]], %[[negate_3]])
 // CHECK-NEXT:  %[[real_3:[^ ]+]] = f64[] real(%[[asin_1]])
 // CHECK-NEXT:  ROOT %[[complex_3:[^ ]+]] = c128[] complex(%[[select_1]], %[[real_3]])
 
