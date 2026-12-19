@@ -15,6 +15,7 @@ limitations under the License.
 
 #include <cassert>
 #include <memory>  // IWYU pragma: keep
+#include <type_traits>
 #include <utility>
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -80,6 +81,136 @@ mlir::Value EmitBF16ToF32(mlir::Type dst_ty, mlir::Value in,
   mlir::Value i32_shl = mlir::arith::ShLIOp::create(b, i32, shift_const);
   return ma::BitcastOp::create(b, dst_ty, i32_shl);
 }
+
+mlir::Type GetSameShapeType(mlir::Type ref_ty, mlir::Type elem_ty) {
+  if (auto vector_type = mlir::dyn_cast<mlir::VectorType>(ref_ty)) {
+    return vector_type.clone(elem_ty);
+  }
+  return elem_ty;
+}
+
+mlir::Value EmitF64ToF32RoundToOdd(mlir::ImplicitLocOpBuilder& b,
+                                    mlir::Value f64_val, mlir::Type f64_ty,
+                                    mlir::Type f32_ty, mlir::Type i32_ty) {
+  mlir::Value f32_val = ma::TruncFOp::create(b, f32_ty, f64_val);
+  mlir::Value f64_back = ma::ExtFOp::create(b, f64_ty, f32_val);
+  mlir::Value abs_x = mlir::math::AbsFOp::create(b, f64_val);
+  mlir::Value abs_back = mlir::math::AbsFOp::create(b, f64_back);
+  mlir::Value rounded_down =
+      ma::CmpFOp::create(b, ma::CmpFPredicate::OLT, abs_back, abs_x);
+  mlir::Value rounded_up =
+      ma::CmpFOp::create(b, ma::CmpFPredicate::OGT, abs_back, abs_x);
+
+  mlir::Value f32_bits = ma::BitcastOp::create(b, i32_ty, f32_val);
+  mlir::Value zero = GetConst(b, i32_ty, b.getI32IntegerAttr(0));
+  mlir::Value one = GetConst(b, i32_ty, b.getI32IntegerAttr(1));
+  mlir::Value neg_one = GetConst(b, i32_ty, b.getI32IntegerAttr(-1));
+  mlir::Value lsb = ma::AndIOp::create(b, f32_bits, one);
+  mlir::Value is_even = ma::CmpIOp::create(b, ma::CmpIPredicate::eq, lsb, zero);
+  mlir::Value delta = ma::SelectOp::create(
+      b, rounded_down, one,
+      ma::SelectOp::create(b, rounded_up, neg_one, zero));
+  mlir::Value adj_bits = ma::SelectOp::create(
+      b, is_even, ma::AddIOp::create(b, f32_bits, delta), f32_bits);
+  return ma::BitcastOp::create(b, f32_ty, adj_bits);
+}
+
+mlir::Value EmitInt64ToF64RoundToOdd(mlir::ImplicitLocOpBuilder& b,
+                                     mlir::Value int_val, mlir::Value f64_val,
+                                     mlir::Type f64_ty, mlir::Type i64_ty,
+                                     bool is_unsigned) {
+  mlir::Value f64_zero = GetConst(b, f64_ty, b.getF64FloatAttr(0.0));
+  mlir::Value zero = GetConst(b, i64_ty, b.getI64IntegerAttr(0));
+  mlir::Value one = GetConst(b, i64_ty, b.getI64IntegerAttr(1));
+  mlir::Value neg_one = GetConst(b, i64_ty, b.getI64IntegerAttr(-1));
+
+  mlir::Value rounded_down_mag;
+  mlir::Value rounded_up_mag;
+  if (is_unsigned) {
+    mlir::Value limit =
+        GetConst(b, f64_ty, b.getF64FloatAttr(18446744073709551616.0));
+    mlir::Value in_range =
+        ma::CmpFOp::create(b, ma::CmpFPredicate::OLT, f64_val, limit);
+    mlir::Value safe_f64 =
+        ma::SelectOp::create(b, in_range, f64_val, f64_zero);
+    mlir::Value x_back = ma::FPToUIOp::create(b, i64_ty, safe_f64);
+    mlir::Value lt =
+        ma::CmpIOp::create(b, ma::CmpIPredicate::ult, x_back, int_val);
+    mlir::Value gt =
+        ma::CmpIOp::create(b, ma::CmpIPredicate::ugt, x_back, int_val);
+    rounded_down_mag = ma::AndIOp::create(b, in_range, lt);
+    rounded_up_mag = ma::AndIOp::create(b, in_range, gt);
+  } else {
+    mlir::Value min_limit =
+        GetConst(b, f64_ty, b.getF64FloatAttr(-9223372036854775808.0));
+    mlir::Value max_limit =
+        GetConst(b, f64_ty, b.getF64FloatAttr(9223372036854775808.0));
+    mlir::Value ge_min =
+        ma::CmpFOp::create(b, ma::CmpFPredicate::OGE, f64_val, min_limit);
+    mlir::Value lt_max =
+        ma::CmpFOp::create(b, ma::CmpFPredicate::OLT, f64_val, max_limit);
+    mlir::Value in_range = ma::AndIOp::create(b, ge_min, lt_max);
+    mlir::Value safe_f64 =
+        ma::SelectOp::create(b, in_range, f64_val, f64_zero);
+    mlir::Value x_back = ma::FPToSIOp::create(b, i64_ty, safe_f64);
+    mlir::Value is_neg =
+        ma::CmpIOp::create(b, ma::CmpIPredicate::slt, int_val, zero);
+    mlir::Value lt =
+        ma::CmpIOp::create(b, ma::CmpIPredicate::slt, x_back, int_val);
+    mlir::Value gt =
+        ma::CmpIOp::create(b, ma::CmpIPredicate::sgt, x_back, int_val);
+    rounded_down_mag = ma::AndIOp::create(
+        b, in_range, ma::SelectOp::create(b, is_neg, gt, lt));
+    rounded_up_mag = ma::AndIOp::create(
+        b, in_range, ma::SelectOp::create(b, is_neg, lt, gt));
+  }
+
+  mlir::Value f64_bits = ma::BitcastOp::create(b, i64_ty, f64_val);
+  mlir::Value lsb = ma::AndIOp::create(b, f64_bits, one);
+  mlir::Value is_even = ma::CmpIOp::create(b, ma::CmpIPredicate::eq, lsb, zero);
+  mlir::Value delta = ma::SelectOp::create(
+      b, rounded_down_mag, one,
+      ma::SelectOp::create(b, rounded_up_mag, neg_one, zero));
+  mlir::Value adj_bits = ma::SelectOp::create(
+      b, is_even, ma::AddIOp::create(b, f64_bits, delta), f64_bits);
+  return ma::BitcastOp::create(b, f64_ty, adj_bits);
+}
+
+template <typename CastOp>
+struct RewriteWideIntToBF16Pattern : public mlir::OpRewritePattern<CastOp> {
+  using mlir::OpRewritePattern<CastOp>::OpRewritePattern;
+
+  mlir::LogicalResult matchAndRewrite(
+      CastOp op, mlir::PatternRewriter& rewriter) const override {
+    mlir::Value src = op.getOperand();
+    mlir::Type dst_ty = op.getType();
+    if (!mlir::isa<mlir::BFloat16Type>(mlir::getElementTypeOrSelf(dst_ty))) {
+      return rewriter.notifyMatchFailure(op, "not converting to bf16");
+    }
+    auto src_int_ty =
+        mlir::dyn_cast<mlir::IntegerType>(mlir::getElementTypeOrSelf(src.getType()));
+    if (!src_int_ty || src_int_ty.getWidth() <= 24) {
+      return rewriter.notifyMatchFailure(op, "not a wide integer (> 24 bits)");
+    }
+
+    mlir::ImplicitLocOpBuilder b(op.getLoc(), rewriter);
+    mlir::Type f64_ty = GetSameShapeType(dst_ty, b.getF64Type());
+    mlir::Type f32_ty = GetSameShapeType(dst_ty, b.getF32Type());
+    mlir::Type i32_ty = GetSameShapeType(dst_ty, b.getI32Type());
+
+    mlir::Value f64_val = CastOp::create(b, f64_ty, src);
+    if (src_int_ty.getWidth() > 53) {
+      constexpr bool kIsUnsigned = std::is_same_v<CastOp, ma::UIToFPOp>;
+      mlir::Type i64_ty = GetSameShapeType(dst_ty, b.getI64Type());
+      f64_val = EmitInt64ToF64RoundToOdd(b, src, f64_val, f64_ty, i64_ty,
+                                         kIsUnsigned);
+    }
+    mlir::Value rto_f32 =
+        EmitF64ToF32RoundToOdd(b, f64_val, f64_ty, f32_ty, i32_ty);
+    rewriter.replaceOpWithNewOp<ma::TruncFOp>(op, dst_ty, rto_f32);
+    return mlir::success();
+  }
+};
 
 struct RewriteExtFPattern : public mlir::OpRewritePattern<ma::ExtFOp> {
   using OpRewritePattern::OpRewritePattern;
@@ -160,7 +291,8 @@ class ExpandFloatOpsPass
 
   void runOnOperation() override {
     mlir::RewritePatternSet patterns(&getContext());
-    patterns.add<RewriteExtFPattern>(&getContext());
+    patterns.add<RewriteExtFPattern, RewriteWideIntToBF16Pattern<ma::SIToFPOp>,
+                 RewriteWideIntToBF16Pattern<ma::UIToFPOp>>(&getContext());
     if (!xla::codegen::AreYnnpackUnaryIntrinsicsAvailable()) {
       patterns.add<RewriteExpm1Pattern>(&getContext());
     }
