@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_BACKENDS_CPU_TRANSFORMS_YNN_MATCHER_H_
 #define XLA_BACKENDS_CPU_TRANSFORMS_YNN_MATCHER_H_
 
+#include <cstdint>
 #include <string>
 
 #include "absl/base/no_destructor.h"
@@ -27,10 +28,13 @@ limitations under the License.
 #include "xla/backends/cpu/custom_fusion_configs.h"
 #include "xla/backends/cpu/transforms/library_matcher.h"
 #include "xla/backends/cpu/ynn_support.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/index_util.h"
 #include "xla/shape.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla::cpu {
 
@@ -126,8 +130,21 @@ class YnnMatcher : public LibraryMatcher {
     if (fuse_conv_ && instr->opcode() == HloOpcode::kConvolution) {
       return true;
     }
-    if (fuse_reduce_ && (instr->opcode() == HloOpcode::kReduce ||
-                         instr->opcode() == HloOpcode::kReduceWindow)) {
+    if (fuse_reduce_ && instr->opcode() == HloOpcode::kReduce) {
+      // Loop fusion is faster for sums with only a few contiguous lanes.
+      // Still let these sums join a fusion started by another reduction.
+      const Shape& input = instr->operand(0)->shape();
+      if (input.has_layout() && input.element_type() == F32 &&
+          instr->dimensions().size() == 1 &&
+          instr->to_apply()->root_instruction()->opcode() == HloOpcode::kAdd) {
+        constexpr int64_t kMaxNarrowStride = 4;
+        const int64_t stride =
+            IndexUtil::GetDimensionStride(input, instr->dimensions(0));
+        return stride <= 1 || stride > kMaxNarrowStride;
+      }
+      return true;
+    }
+    if (fuse_reduce_ && instr->opcode() == HloOpcode::kReduceWindow) {
       return true;
     }
     return fuse_eltwise_ && instr->IsElementwise();
