@@ -22,7 +22,9 @@ limitations under the License.
 #include <string>
 #include <utility>
 
+#include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "llvm/Support/raw_ostream.h"
@@ -68,6 +70,23 @@ class ThreadBlockSpecializedFusionTest
     const auto* cuda_cc =
         device_description().gpu_compute_capability().cuda_compute_capability();
     return cuda_cc != nullptr && cuda_cc->IsAtLeastAmpere();
+  }
+
+  // Phases that each fit in a single thread block need no cluster at all, so
+  // such fusions also run on GPUs without thread-block clusters. Pre-Hopper
+  // NVIDIA GPUs and wave32 AMD GPUs still cannot run them: the emitter picks a
+  // narrower block there, so even small phases spill into a 2-block cluster.
+  bool HasSingleBlockPhasedFusionSupport() const {
+    const se::GpuComputeCapability& cc =
+        device_description().gpu_compute_capability();
+    return (cc.IsRocm() && device_description().threads_per_warp() >= 64) ||
+           HasHopperClusterSupport();
+  }
+
+  // Triton is supported on AMD GPUs and on Ampere and newer NVIDIA GPUs.
+  bool HasTritonSupport() const {
+    return device_description().gpu_compute_capability().IsRocm() ||
+           IsAtLeastAmpere();
   }
 
   absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> EmitMlirModule(
@@ -1081,8 +1100,9 @@ ENTRY main {
 
 TEST_F(ThreadBlockSpecializedFusionTest,
        DoesNotOverwriteSharedOuterOperandAcrossPhases) {
-  if (!HasHopperClusterSupport()) {
-    GTEST_SKIP() << "Requires Hopper (SM90+) thread-block clusters.";
+  if (!HasSingleBlockPhasedFusionSupport()) {
+    GTEST_SKIP() << "Requires single-block phases or Hopper (SM90+) "
+                    "thread-block clusters.";
   }
   constexpr absl::string_view kHlo = R"hlo(
 phase_0 { ROOT neg = f32[256] negate(f32[256] parameter(0)) }
@@ -1635,9 +1655,8 @@ ENTRY main {
 }
 
 TEST_F(ThreadBlockSpecializedFusionTest, TritonPlusLoop) {
-  if (!IsAtLeastAmpere()) {
-    GTEST_SKIP() << "Triton is not supported on non-NVIDIA and "
-                    "pre-Ampere NVIDIA GPUs.";
+  if (!HasTritonSupport()) {
+    GTEST_SKIP() << "Triton is not supported on pre-Ampere NVIDIA GPUs.";
   }
 
   absl::string_view kHlo = R"hlo(
@@ -1724,9 +1743,8 @@ ENTRY main {
 
 TEST_F(ThreadBlockSpecializedFusionTest,
        TritonDotPlusTransposeSharedMemoryAndThreadGuard) {
-  if (!IsAtLeastAmpere()) {
-    GTEST_SKIP() << "Triton is not supported on non-NVIDIA and "
-                    "pre-Ampere NVIDIA GPUs.";
+  if (!HasTritonSupport()) {
+    GTEST_SKIP() << "Triton is not supported on pre-Ampere NVIDIA GPUs.";
   }
 
   constexpr absl::string_view kHlo = R"hlo(
@@ -2586,6 +2604,138 @@ ENTRY main {
   EXPECT_TRUE(llvm_check) << llvm_str;
 
   EXPECT_TRUE(RunAndCompareNoHloPasses(kHlo, ErrorSpec{1e-2, 1e-2}));
+}
+
+TEST_F(ThreadBlockSpecializedFusionTest,
+       RejectsNarrowBarrierNonFinalPhaseInPhasedFusionOnRocm) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule repro
+
+add {
+  x = f32[] parameter(0)
+  y = f32[] parameter(1)
+  ROOT s = f32[] add(x, y)
+}
+
+phase_0 {
+  p0 = f32[2048]{0} parameter(0)
+  c = f32[] constant(0)
+  ROOT r = f32[] reduce(p0, c), dimensions={0}, to_apply=add
+}
+
+phase_1 {
+  p0 = f32[2,2048]{1,0} parameter(0)
+  p1 = f32[] parameter(1)
+  c = f32[] constant(0)
+  bc = f32[2,2048]{1,0} broadcast(p1), dimensions={}
+  shifted = f32[2,2048]{1,0} add(p0, bc)
+  ROOT r = f32[2]{0} reduce(shifted, c), dimensions={1}, to_apply=add
+}
+
+phased_comp {
+  p0 = f32[2048]{0} parameter(0)
+  p1 = f32[2,2048]{1,0} parameter(1)
+  f0 = f32[] fusion(p0), kind=kInput, calls=phase_0
+  f1 = f32[2]{0} fusion(p1, f0), kind=kInput, calls=phase_1
+  ROOT t = (f32[], f32[2]{0}) tuple(f0, f1)
+}
+
+ENTRY main {
+  p0 = f32[2048]{0} parameter(0)
+  p1 = f32[2,2048]{1,0} parameter(1)
+  ROOT fusion = (f32[], f32[2]{0}) fusion(p0, p1), kind=kCustom,
+    calls=phased_comp,
+    backend_config={"fusion_backend_config":{"kind":"__phased_block_cluster"}}
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  const auto* fusion = Cast<HloFusionInstruction>(
+      module->entry_computation()->root_instruction());
+  se::DeviceDescription mi300 = TestGpuDeviceInfo::AMDMI300DeviceInfo();
+  ThreadBlockSpecializedFusion rocm_emitter(
+      HloFusionAnalysis::Create(*fusion, mi300));
+  EXPECT_EQ(rocm_emitter.launch_dimensions().num_blocks(), 1);
+  EXPECT_EQ(rocm_emitter.launch_dimensions().num_threads_per_block(), 256);
+  EXPECT_THAT(
+      rocm_emitter.CreateAndLowerMLIRModule(*mlir_context_, *fusion, "fusion",
+                                            /*buffer_assignment=*/nullptr),
+      absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+
+  if (HasHopperClusterSupport()) {
+    EXPECT_TRUE(RunAndCompareNoHloPasses(kHlo, ErrorSpec{1e-4, 1e-4}));
+  }
+}
+
+TEST_F(ThreadBlockSpecializedFusionTest,
+       RocmTritonDotPlusTransposeNormalizesGlobalSmem) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+
+nested_triton_dot {
+  lhs = f32[16,16]{1,0} parameter(0)
+  rhs = f32[16,16]{1,0} parameter(1)
+  ROOT dot = f32[16,16]{1,0} dot(lhs, rhs),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}
+}
+
+nested_tr {
+  p0 = f32[64,64]{1,0} parameter(0)
+  ROOT tr = f32[64,64]{1,0} transpose(p0), dimensions={1,0}
+}
+
+horizontal_comp {
+  p0 = f32[16,16]{1,0} parameter(0)
+  p1 = f32[16,16]{1,0} parameter(1)
+  p2 = f32[64,64]{1,0} parameter(2)
+  f0 = f32[16,16]{1,0} fusion(p0, p1), kind=kCustom, calls=nested_triton_dot,
+    backend_config={"fusion_backend_config":{
+      "kind":"__triton_nested_gemm_fusion",
+      "block_level_fusion_config":{"output_tiles":[{"sizes":["16","16"]}],
+                                   "num_warps":"1",
+                                   "num_ctas":"1",
+                                   "num_stages":"1"}}}
+  f1 = f32[64,64]{1,0} fusion(p2), kind=kInput, calls=nested_tr
+  ROOT t = (f32[16,16]{1,0}, f32[64,64]{1,0}) tuple(f0, f1)
+}
+
+ENTRY main {
+  p0 = f32[16,16]{1,0} parameter(0)
+  p1 = f32[16,16]{1,0} parameter(1)
+  p2 = f32[64,64]{1,0} parameter(2)
+  ROOT fusion = (f32[16,16]{1,0}, f32[64,64]{1,0}) fusion(p0, p1, p2),
+    kind=kCustom, calls=horizontal_comp,
+    backend_config={"fusion_backend_config":{"kind":"__thread_block_specialized"}}
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  const auto* fusion = Cast<HloFusionInstruction>(
+      module->entry_computation()->root_instruction());
+  se::DeviceDescription mi300 = TestGpuDeviceInfo::AMDMI300DeviceInfo();
+  ThreadBlockSpecializedFusion rocm_emitter(
+      HloFusionAnalysis::Create(*fusion, mi300));
+  ASSERT_OK_AND_ASSIGN(
+      ThreadBlockSpecializedFusion::LlvmKernelSourceWrapper llvm_source_wrapper,
+      rocm_emitter.CreateLLVMModule(mi300, *fusion, "fusion",
+                                    /*buffer_assignment=*/nullptr,
+                                    *mlir_context_));
+  EXPECT_GE(llvm_source_wrapper.max_shmem_bytes, 4224);
+
+  std::string llvm_str;
+  llvm::raw_string_ostream llvm_os(llvm_str);
+  llvm_os << *llvm_source_wrapper.source.module();
+  ASSERT_OK_AND_ASSIGN(bool llvm_check, RunFileCheck(llvm_str, R"(
+    // CHECK: @global_smem = external addrspace(3) global [0 x i8], align 16
+    // CHECK-NOT: addrspace(3) global [
+  )"));
+  EXPECT_TRUE(llvm_check) << llvm_str;
+
+  if (HasTritonSupport()) {
+    EXPECT_TRUE(RunAndCompareNoHloPasses(kHlo, ErrorSpec{1e-2, 1e-2}));
+  }
 }
 
 TEST_F(ThreadBlockSpecializedFusionTest,
