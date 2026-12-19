@@ -12,8 +12,8 @@ exports_files(
 )
 
 py_binary(
-    name = "gen_gpu_kernel_list",
-    srcs = ["gen_gpu_kernel_list.py"],
+    name = "gen_ocl_kernel_sources",
+    srcs = ["gen_ocl_kernel_sources.py"],
     type_checking = False,
     visibility = [
         "@onednn_async//:__subpackages__",
