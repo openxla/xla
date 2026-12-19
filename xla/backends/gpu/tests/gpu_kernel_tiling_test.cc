@@ -13,13 +13,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
-
 #include <memory>
 #include <string>
 #include <utility>
 
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
 #include "absl/status/status.h"
 #include "xla/backends/gpu/tests/gpu_pjrt_codegen_test.h"
 #include "xla/core/autotuner/backends.pb.h"
@@ -28,6 +27,7 @@ limitations under the License.
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/platform_util.h"
 #include "xla/stream_executor/platform_manager.h"
+#include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/tests/hlo_pjrt_interpreter_reference_mixin.h"
 #include "xla/xla.pb.h"
 
@@ -87,10 +87,20 @@ TEST_F(GpuKernelTilingTest, UnnestedTransposeWithProperDimensionsTiled) {
   auto hlo_module =
       ParseAndReturnVerifiedModule(kHloString, ConfigWithLayoutAssignment())
           .value();
-
-  auto expected_ir = R"(
+  const auto* rcc =
+      device_description().gpu_compute_capability().rocm_compute_capability();
+  std::string expected_ir;
+  if (rcc != nullptr && rcc->gfx12()) {
+    // The arrive and wait calls must refer to the same barrier.
+    expected_ir = R"(
+; CHECK: call BARRIER_ARRIVE([[BARRIER_ID:-?[0-9]+]])
+; CHECK: call BARRIER_WAIT([[BARRIER_ID]])
+)";
+  } else {
+    expected_ir = R"(
 ; CHECK: call BARRIER()
 )";
+  }
   ASSERT_OK(CompileAndVerifyIr(std::move(hlo_module),
                                MakePlatformSpecificLlvm(expected_ir),
                                /*match_optimized_ir=*/true));
@@ -142,9 +152,19 @@ TEST_F(GpuKernelTilingTest, UnnestedTransposeWithSmallDimensionsNotTiled) {
   auto hlo_module =
       ParseAndReturnVerifiedModule(kHloString, ConfigWithLayoutAssignment())
           .value();
-  auto expected_ir = R"(
+  const auto* rcc =
+      device_description().gpu_compute_capability().rocm_compute_capability();
+  std::string expected_ir;
+  if (rcc != nullptr && rcc->gfx12()) {
+    expected_ir = R"(
+; CHECK-NOT: call BARRIER_ARRIVE({{-?[0-9]+}})
+; CHECK-NOT: call BARRIER_WAIT({{-?[0-9]+}})
+)";
+  } else {
+    expected_ir = R"(
 ; CHECK-NOT: call BARRIER()
 )";
+  }
   EXPECT_OK(CompileAndVerifyIr(std::move(hlo_module),
                                MakePlatformSpecificLlvm(expected_ir),
                                /*match_optimized_ir=*/true));
@@ -162,9 +182,20 @@ TEST_F(GpuKernelTilingTest, UnnestedTransposeC128TypeRun) {
   auto hlo_module =
       ParseAndReturnVerifiedModule(kHloString, ConfigWithLayoutAssignment())
           .value();
-  auto expected_ir = R"(
+  const auto* rcc =
+      device_description().gpu_compute_capability().rocm_compute_capability();
+  std::string expected_ir;
+  if (rcc != nullptr && rcc->gfx12()) {
+    // The arrive and wait calls must refer to the same barrier.
+    expected_ir = R"(
+; CHECK: call BARRIER_ARRIVE([[BARRIER_ID:-?[0-9]+]])
+; CHECK: call BARRIER_WAIT([[BARRIER_ID]])
+)";
+  } else {
+    expected_ir = R"(
 ; CHECK: call BARRIER()
 )";
+  }
   ASSERT_OK(CompileAndVerifyIr(std::move(hlo_module),
                                MakePlatformSpecificLlvm(expected_ir),
                                /*match_optimized_ir=*/true));
@@ -192,11 +223,24 @@ TEST_F(GpuKernelTilingTest, SimpleFusionWithTransposeTiled) {
           .value();
 
   // Check that a call to llvm.nvvm.barrier0 is generated.
-  auto expected_ir = R"(
+  const auto* rcc =
+      device_description().gpu_compute_capability().rocm_compute_capability();
+  std::string expected_ir;
+  if (rcc != nullptr && rcc->gfx12()) {
+    // The arrive and wait calls must refer to the same barrier.
+    expected_ir = R"(
+; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
+; CHECK: call BARRIER_ARRIVE([[BARRIER_ID:-?[0-9]+]])
+; CHECK: call BARRIER_WAIT([[BARRIER_ID]])
+; CHECK: }
+)";
+  } else {
+    expected_ir = R"(
 ; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
 ; CHECK: call BARRIER()
 ; CHECK: }
 )";
+  }
   ASSERT_OK(CompileAndVerifyIr(std::move(hlo_module),
                                MakePlatformSpecificLlvm(expected_ir),
                                /*match_optimized_ir=*/true));
@@ -232,11 +276,24 @@ TEST_F(GpuKernelTilingTest, MultipleOutputFusionWithOnePossibleTransposeTiled) {
       autotuner::Backend::NATIVE_EMITTER);
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
                        ParseAndReturnVerifiedModule(kHloString, config));
-  auto expected_ir = R"(
+  const auto* rcc =
+      device_description().gpu_compute_capability().rocm_compute_capability();
+  std::string expected_ir;
+  if (rcc != nullptr && rcc->gfx12()) {
+    // The arrive and wait calls must refer to the same barrier.
+    expected_ir = R"(
+; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
+; CHECK: call BARRIER_ARRIVE([[BARRIER_ID:-?[0-9]+]])
+; CHECK: call BARRIER_WAIT([[BARRIER_ID]])
+; CHECK: }
+)";
+  } else {
+    expected_ir = R"(
 ; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
 ; CHECK: call BARRIER()
 ; CHECK: }
 )";
+  }
   ASSERT_OK(CompileAndVerifyIr(std::move(hlo_module),
                                MakePlatformSpecificLlvm(expected_ir),
                                /*match_optimized_ir=*/true));
@@ -264,11 +321,23 @@ TEST_F(GpuKernelTilingTest, TransposedInputWithUserReverseNotTiled) {
   auto hlo_module =
       ParseAndReturnVerifiedModule(kHloString, ConfigWithoutLayoutAssignment())
           .value();
-  auto expected_ir = R"(
+  const auto* rcc =
+      device_description().gpu_compute_capability().rocm_compute_capability();
+  std::string expected_ir;
+  if (rcc != nullptr && rcc->gfx12()) {
+    expected_ir = R"(
+; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
+; CHECK-NOT: call BARRIER_ARRIVE({{-?[0-9]+}})
+; CHECK-NOT: call BARRIER_WAIT({{-?[0-9]+}})
+; CHECK: }
+)";
+  } else {
+    expected_ir = R"(
 ; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
 ; CHECK-NOT: call BARRIER()
 ; CHECK: }
 )";
+  }
   EXPECT_OK(CompileAndVerifyIr(std::move(hlo_module),
                                MakePlatformSpecificLlvm(expected_ir),
                                /*match_optimized_ir=*/true));
@@ -293,11 +362,23 @@ TEST_F(GpuKernelTilingTest, TransposedInputWithUserBitcastNotTiled) {
   auto hlo_module =
       ParseAndReturnVerifiedModule(kHloString, ConfigWithoutLayoutAssignment())
           .value();
-  auto expected_ir = R"(
+  const auto* rcc =
+      device_description().gpu_compute_capability().rocm_compute_capability();
+  std::string expected_ir;
+  if (rcc != nullptr && rcc->gfx12()) {
+    expected_ir = R"(
+; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
+; CHECK-NOT: call BARRIER_ARRIVE({{-?[0-9]+}})
+; CHECK-NOT: call BARRIER_WAIT({{-?[0-9]+}})
+; CHECK: }
+)";
+  } else {
+    expected_ir = R"(
 ; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
 ; CHECK-NOT: call BARRIER()
 ; CHECK: }
 )";
+  }
   ASSERT_OK(CompileAndVerifyIr(std::move(hlo_module),
                                MakePlatformSpecificLlvm(expected_ir),
                                /*match_optimized_ir=*/true));
@@ -334,11 +415,24 @@ TEST_F(GpuKernelTilingTest, TransposedInputWithoutUnsafeUseTiled) {
       autotuner::Backend::NATIVE_EMITTER);
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
                        ParseAndReturnVerifiedModule(kHloString, config));
-  auto expected_ir = R"(
+  const auto* rcc =
+      device_description().gpu_compute_capability().rocm_compute_capability();
+  std::string expected_ir;
+  if (rcc != nullptr && rcc->gfx12()) {
+    // The arrive and wait calls must refer to the same barrier.
+    expected_ir = R"(
+; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
+; CHECK: call BARRIER_ARRIVE([[BARRIER_ID:-?[0-9]+]])
+; CHECK: call BARRIER_WAIT([[BARRIER_ID]])
+; CHECK: }
+)";
+  } else {
+    expected_ir = R"(
 ; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
 ; CHECK: call BARRIER()
 ; CHECK: }
 )";
+  }
   ASSERT_OK(CompileAndVerifyIr(std::move(hlo_module),
                                MakePlatformSpecificLlvm(expected_ir),
                                /*match_optimized_ir=*/true));
