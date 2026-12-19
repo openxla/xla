@@ -554,7 +554,8 @@ HloModule Module
 ENTRY entry {
   p0 = (f32[2,3]{1,0}, f32[2,3]{1,0}) parameter(0), origin={({"a"}, {"b"})}
   relayout = f32[2,3]{0,1} parameter(1), origin={{"relayout"}}
-  ROOT reshape = f32[3,2]{1,0} parameter(2), origin={{"reshape"}}
+  reshape = f32[3,2]{1,0} parameter(2), origin={{"reshape"}}
+  ROOT memspace = f32[2,3]{1,0:S(1)} parameter(3), origin={{"memspace"}}
 }
 )";
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
@@ -562,17 +563,27 @@ ENTRY entry {
   HloInstruction* p0 = FindInstruction(module.get(), "p0");
   HloInstruction* relayout = FindInstruction(module.get(), "relayout");
   HloInstruction* reshape = FindInstruction(module.get(), "reshape");
+  HloInstruction* memspace = FindInstruction(module.get(), "memspace");
 
-  // A bitcast that only changes the layout holds the same value as its
-  // operand, so it takes the operand's original value.
+  // A bitcast that only changes memory space preserves the logical value, so it
+  // takes the operand's original value.
+  ASSERT_OK_AND_ASSIGN(HloInstruction * with_memspace,
+                       TupleUtil::ReplaceTupleWith(memspace, p0, {1}));
+  EXPECT_THAT(with_memspace->operand(1), op::Bitcast(memspace));
+  ASSERT_NE(with_memspace->original_value(), nullptr);
+  EXPECT_EQ(with_memspace->original_value()->ToString(),
+            R"(({"a"}, {"memspace"}))");
+
+  // A bitcast that changes the layout reinterprets physical bytes without
+  // reordering them and therefore does not hold the operand's logical value.
   ASSERT_OK_AND_ASSIGN(HloInstruction * with_relayout,
                        TupleUtil::ReplaceTupleWith(relayout, p0, {1}));
   EXPECT_THAT(with_relayout->operand(1), op::Bitcast(relayout));
+  EXPECT_EQ(with_relayout->operand(1)->original_value(), nullptr);
   ASSERT_NE(with_relayout->original_value(), nullptr);
-  EXPECT_EQ(with_relayout->original_value()->ToString(),
-            R"(({"a"}, {"relayout"}))");
+  EXPECT_EQ(with_relayout->original_value()->ToString(), R"(({"a"}, {}))");
 
-  // A bitcast that changes the dimensions doesn't.
+  // A bitcast that changes the dimensions doesn't either.
   ASSERT_OK_AND_ASSIGN(HloInstruction * with_reshape,
                        TupleUtil::ReplaceTupleWith(reshape, p0, {1}));
   EXPECT_THAT(with_reshape->operand(1), op::Bitcast(reshape));
@@ -615,9 +626,10 @@ ENTRY entry {
       TupleUtil::ReplaceTupleWith(relayout, p0, {1, 1},
                                   /*insert_bitcast_if_different_shape=*/true));
   EXPECT_THAT(with_bitcast->operand(1)->operand(1), op::Bitcast(relayout));
+  EXPECT_EQ(with_bitcast->operand(1)->operand(1)->original_value(), nullptr);
   ASSERT_NE(with_bitcast->original_value(), nullptr);
   EXPECT_EQ(with_bitcast->original_value()->ToString(),
-            R"(({"a"}, ({"b"}, {"relayout"})))");
+            R"(({"a"}, ({"b"}, {})))");
 }
 
 TEST_F(TupleUtilTest, AddGetTupleElementsThroughReusedGetTupleElement) {
