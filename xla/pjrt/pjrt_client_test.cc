@@ -1143,6 +1143,25 @@ TEST(PjRtClientTest, ChunkedLinearizeAndDelinearizeRoundTrip) {
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> chunked_d2h_lit,
                          unchunked_h2d_buf->ToLiteral().Await());
     EXPECT_TRUE(LiteralTestUtil::Equal(mix_src, *chunked_d2h_lit));
+
+    // (c) Chunked round trips with 1 (fully serial), 2, and 8 in-flight
+    // chunks per transfer, covering fewer and more staging slots than chunks.
+    const int prev_inflight =
+        common_client->chunked_transfer_max_inflight_chunks();
+    absl::Cleanup restore_inflight = [&] {
+      common_client->set_chunked_transfer_max_inflight_chunks(prev_inflight);
+    };
+    for (int inflight : {1, 2, 8}) {
+      SCOPED_TRACE(::testing::Message() << "max_inflight_chunks=" << inflight);
+      common_client->set_chunked_transfer_max_inflight_chunks(inflight);
+      ASSERT_OK_AND_ASSIGN(
+          std::shared_ptr<Literal> inflight_lit,
+          RoundTripHostBuffer(
+              client.get(), memory_space, mix_src.untyped_data(), mix_shape,
+              /*byte_strides=*/std::nullopt,
+              PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall));
+      EXPECT_TRUE(LiteralTestUtil::Equal(mix_src, *inflight_lit));
+    }
   }
 
   // 2. Custom host byte strides: column-major and row-padded host buffers

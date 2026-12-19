@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_PJRT_COMMON_PJRT_CLIENT_H_
 #define XLA_PJRT_COMMON_PJRT_CLIENT_H_
 
+#include <algorithm>
 #include <array>
 #include <concepts>
 #include <cstddef>
@@ -203,6 +204,16 @@ class CommonPjRtClient : public PjRtClient {
   // struct.
   void set_chunked_transfer_target_bytes(int64_t bytes) {
     chunked_transfer_target_bytes_ = bytes;
+  }
+
+  // Maximum number of chunks of one chunked host<->device transfer that are
+  // in flight at once (each owns one staging slot). Bounds the per-transfer
+  // overlap of host (de)linearization with DMA.
+  int chunked_transfer_max_inflight_chunks() const {
+    return chunked_transfer_max_inflight_chunks_;
+  }
+  void set_chunked_transfer_max_inflight_chunks(int chunks) {
+    chunked_transfer_max_inflight_chunks_ = std::max(1, chunks);
   }
 
   // Some clients do not support recursion eg: calling to_literal in host
@@ -1005,6 +1016,7 @@ class CommonPjRtClient : public PjRtClient {
   bool enable_async_compilation_ = false;
   bool include_raw_buffer_in_ready_event_ = false;
   int64_t chunked_transfer_target_bytes_ = 0;
+  int chunked_transfer_max_inflight_chunks_ = 4;
 
   std::vector<std::shared_ptr<void>> stats_reporters_;
 };
