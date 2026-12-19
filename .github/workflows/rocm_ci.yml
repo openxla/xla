@@ -45,8 +45,6 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'main' }}
 
 env:
-  ROCM_DISTRO_URL: https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-multiarch-10.2.0.tar.gz
-  ROCM_DISTRO_HASH: 6ac0b54de1a410b9727c37607c4c2cb6b4795c3db0a9b01393bccc8d8d01e87b
   ROCM_AMD_GPU_TARGETS: gfx950
   ROCM_SINGLE_GPU_RBE_POOL: linux_x64_gpu
 
@@ -141,6 +139,7 @@ jobs:
             --//jax:build_jaxlib=wheel \
             --//jax:build_jax=true \
             --local_test_jobs=1 \
+            --test_env=HSA_CO_DMACOPY_SIZE=-1 \
             --repository_cache=/bazel-repo-cache/repo \
             --action_env=JAX_ENABLE_X64=0 \
             --repo_env=HERMETIC_PYTHON_VERSION=3.14 \
@@ -148,8 +147,6 @@ jobs:
             --repo_env=TF_ROCM_RBE_SINGLE_GPU_POOL="${ROCM_SINGLE_GPU_RBE_POOL}" \
             --jobs=20 \
             --repo_env=ROCM_PATH="" \
-            --repo_env=ROCM_DISTRO_URL="${ROCM_DISTRO_URL}" \
-            --repo_env=ROCM_DISTRO_HASH="${ROCM_DISTRO_HASH}" \
             --repo_env=TF_ROCM_AMDGPU_TARGETS="${ROCM_AMD_GPU_TARGETS}" \
             --cxxopt=-std=c++20 \
             --host_cxxopt=-std=c++20 \
@@ -194,8 +191,6 @@ jobs:
         --config=ci_repo_cache
         --repo_env=TF_ROCM_RBE_DOCKER_IMAGE="${DOCKER_IMAGE}"
         --repo_env=ROCM_PATH=""
-        --repo_env=ROCM_DISTRO_URL="${ROCM_DISTRO_URL}"
-        --repo_env=ROCM_DISTRO_HASH="${ROCM_DISTRO_HASH}"
         --repo_env=TF_ROCM_AMDGPU_TARGETS="${ROCM_AMD_GPU_TARGETS}"
         --repo_env=TF_ROCM_RBE_SINGLE_GPU_POOL="${ROCM_SINGLE_GPU_RBE_POOL}"
     defaults:
