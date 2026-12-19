@@ -80,6 +80,8 @@ namespace {
 
 namespace se = stream_executor;
 
+using ::testing::AnyOf;
+using ::testing::Contains;
 using ::testing::ElementsAre;
 using ::testing::Ge;
 using ::testing::IsEmpty;
@@ -1295,6 +1297,52 @@ TEST_F(AutotunerFlagsTest, GetEnabledBackendsTreatsEmptyListLikeDefaultList) {
   EXPECT_THAT(backends, testing::ElementsAreArray(default_backends));
   EXPECT_THAT(backends,
               testing::Not(testing::Contains(autotuner::Backend::TENSOR_IR)));
+}
+
+TEST_F(AutotunerFlagsTest, GetEnabledBackendsRespectsDisableBinaryLibraries) {
+  GpuCompiler::GpuTargetConfig target_config(stream_executor_);
+  const se::GpuComputeCapability gpu_version =
+      target_config.device_description.gpu_compute_capability();
+  GpuAliasInfo alias_info(stream_executor_->GetDeviceDescription());
+  mlir::MLIRContext mlir_context;
+  RegisterSymbolicExprStorage(&mlir_context);
+  MlirContextPool mlir_context_pool(CreateMlirContext);
+
+  DebugOptions debug_options = GetDebugOptionsForTest();
+  debug_options.set_xla_gpu_experimental_disable_binary_libraries(false);
+  EXPECT_THAT(GetEnabledBackendTypes(debug_options, gpu_version),
+              Contains(autotuner::Backend::CUBLASLT_FISSION));
+
+  debug_options.set_xla_gpu_experimental_disable_binary_libraries(true);
+  std::vector<autotuner::Backend> enabled_types =
+      GetEnabledBackendTypes(debug_options, gpu_version);
+  EXPECT_THAT(
+      enabled_types,
+      Not(Contains(AnyOf(
+          autotuner::Backend::CUBLASLT, autotuner::Backend::CUBLASLT_FISSION,
+          autotuner::Backend::CUDNN, autotuner::Backend::CUDNN_FISSION,
+          autotuner::Backend::HIPBLASLT, autotuner::Backend::HIPBLASLT_FISSION,
+          autotuner::Backend::MIOPEN))));
+  EXPECT_THAT(enabled_types,
+              IsSupersetOf({autotuner::Backend::TRITON,
+                            autotuner::Backend::NATIVE_EMITTER,
+                            autotuner::Backend::BLOCK_LEVEL_EMITTER}));
+
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<std::unique_ptr<CodegenBackend>> backends,
+      ConfigAssignerPass::CreateBackends(
+          enabled_types, stream_executor_, allocator_.get(), &target_config,
+          &alias_info, debug_options, &mlir_context,
+          /*shape_size_fn=*/[](const Shape&) { return 0; }, &compiler_,
+          stream_executor_->GetPlatform()->id(),
+          /*thread_pool=*/nullptr, &mlir_context_pool));
+  for (const auto& backend : backends) {
+    EXPECT_THAT(
+        backend->backend(),
+        Not(AnyOf(
+            autotuner::Backend::CUBLASLT, autotuner::Backend::CUBLASLT_FISSION,
+            autotuner::Backend::CUDNN, autotuner::Backend::CUDNN_FISSION)));
+  }
 }
 
 TEST_F(ConfigAssignerPassTest, CublasLtSelectFirstConfig) {
