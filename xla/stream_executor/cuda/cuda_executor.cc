@@ -272,11 +272,20 @@ absl::StatusOr<CUmodule> LoadPtx(Context* context, const char* ptx_contents) {
 absl::StatusOr<CUmodule> LoadCubin(Context* context, const char* cubin_bytes) {
   ScopedActivateContext activation(context);
   CUmodule module;
+  CUresult result = cuModuleLoadData(&module, cubin_bytes);
+  if (result == CUDA_ERROR_JIT_COMPILER_NOT_FOUND) {
+    // Log in addition to returning the error, because the autotuner discards a
+    // candidate that fails to load without reporting it. Once is enough: this
+    // is a property of the installation, not of the module.
+    LOG_FIRST_N(ERROR, 1)
+        << "The CUDA driver did not find a library it needs to load a module "
+           "(CUDA_ERROR_JIT_COMPILER_NOT_FOUND). For Tile IR, which is what "
+           "TensorIR generates, that library is libnvidia-gpucomp.so.";
+  }
   ABSL_RETURN_IF_ERROR(cuda::ToStatus(
-      cuModuleLoadData(&module, cubin_bytes),
-      absl::StrCat(xla::XlaFormatDevice(context->device_ordinal()),
-                   "Failed to load in-memory CUBIN "
-                   "(compiled for a different GPU?).")));
+      result, absl::StrCat(xla::XlaFormatDevice(context->device_ordinal()),
+                           "Failed to load in-memory CUBIN "
+                           "(compiled for a different GPU?).")));
   return module;
 }
 
