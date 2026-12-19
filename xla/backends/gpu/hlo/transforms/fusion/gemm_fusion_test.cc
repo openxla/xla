@@ -1828,6 +1828,83 @@ TEST_F(GemmFusionTest, ScaledDotIsFused) {
   MatchHloModule(*module, kExpectedHloText);
 }
 
+TEST_F(GemmFusionTest, ScaledDotRhsScaleTransposeIsFused) {
+  constexpr absl::string_view kHloText = R"(
+    HloModule ScaledDotRhsScaleTransposeIsFused
+
+    ENTRY entry {
+      lhs = bf16[64,256] parameter(0)
+      rhs = bf16[128,256] parameter(1)
+      lhs_scale = bf16[64,8] parameter(2)
+      rhs_scale_raw = bf16[8,128] parameter(3)
+      rhs_scale = bf16[128,8] transpose(rhs_scale_raw), dimensions={1,0}
+      ROOT dot = bf16[64,128] scaled-dot(lhs, rhs, lhs_scale, rhs_scale),
+          lhs_contracting_dims={1},
+          rhs_contracting_dims={1}
+    }
+  )";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloText));
+  ASSERT_OK_AND_ASSIGN(auto result, GemmFusion(device_info_).Run(module.get()));
+  EXPECT_TRUE(result);
+
+  constexpr absl::string_view kExpectedHloText = R"(
+    CHECK: %[[FUSION_DOT:.*]] (
+    CHECK-DAG: %[[LHS:.*]] = bf16[64,256]{1,0} parameter(
+    CHECK-DAG: %[[RHS:.*]] = bf16[128,256]{1,0} parameter(
+    CHECK-DAG: %[[LHS_SCALE:.*]] = bf16[64,8]{1,0} parameter(
+    CHECK-DAG: %[[RHS_SCALE_RAW:.*]] = bf16[8,128]{1,0} parameter(
+    CHECK:     %[[RHS_SCALE:.*]] = bf16[128,8]{1,0} transpose(%[[RHS_SCALE_RAW]]), dimensions={1,0}
+    CHECK:     ROOT %[[DOT:.*]] = bf16[64,128]{1,0} scaled-dot(
+    CHECK:       %[[LHS]], %[[RHS]], %[[LHS_SCALE]], %[[RHS_SCALE]]),
+    CHECK:       lhs_contracting_dims={1},
+    CHECK:       rhs_contracting_dims={1}
+    CHECK: }
+    CHECK: ENTRY
+    CHECK:   ROOT %[[FUSION:.*]] = bf16[64,128]{1,0} fusion(
+    CHECK:     kind=kCustom,
+    CHECK:     calls=%[[FUSION_DOT]]
+    CHECK:     {"kind":"__triton_gemm"}
+  )";
+  MatchHloModule(*module, kExpectedHloText);
+}
+
+TEST_F(GemmFusionTest, ScaledDotScaleConcatenateIsNotFused) {
+  constexpr absl::string_view kHloText = R"(
+    HloModule ScaledDotScaleConcatenateIsNotFused
+
+    ENTRY entry {
+      lhs = bf16[64,256] parameter(0)
+      rhs = bf16[128,256] parameter(1)
+      lhs_scale = bf16[64,8] parameter(2)
+      rhs_scale_0 = bf16[64,8] parameter(3)
+      rhs_scale_1 = bf16[64,8] parameter(4)
+      rhs_scale = bf16[128,8] concatenate(rhs_scale_0, rhs_scale_1), dimensions={0}
+      ROOT dot = bf16[64,128] scaled-dot(lhs, rhs, lhs_scale, rhs_scale),
+          lhs_contracting_dims={1},
+          rhs_contracting_dims={1}
+    }
+  )";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloText));
+  ASSERT_OK_AND_ASSIGN(auto result, GemmFusion(device_info_).Run(module.get()));
+  EXPECT_TRUE(result);
+
+  constexpr absl::string_view kExpectedHloText = R"(
+    CHECK: %[[FUSION_DOT:.*]] (
+    CHECK-NOT: concatenate
+    CHECK:   ROOT %[[DOT:.*]] = bf16[64,128]{1,0} scaled-dot(
+    CHECK: }
+    CHECK: ENTRY
+    CHECK:   %[[CONCAT:.*]] = bf16[128,8]{1,0} concatenate(
+    CHECK:   ROOT %[[FUSION:.*]] = bf16[64,128]{1,0} fusion(
+    CHECK:     kind=kCustom,
+    CHECK:     calls=%[[FUSION_DOT]]
+    CHECK:     {"kind":"__triton_gemm"}
+  )";
+  MatchHloModule(*module, kExpectedHloText);
+}
+
 // The autotuner picks the backend: with Triton disabled for scaled dots, the
 // fusion still competes in CUDNN_FISSION and CUBLASLT_FISSION.
 TEST_F(GemmFusionTest, ScaledDotIsFusedWhenScaledDotWithTritonDisabled) {
