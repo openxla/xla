@@ -23,6 +23,7 @@ limitations under the License.
 #include "xla/stream_executor/device_description.pb.h"
 #include "xla/stream_executor/gpu/gpu_init.h"
 #include "xla/stream_executor/stream_executor.h"
+#include "xla/stream_executor/target_gpu_compute_capability.h"
 #include "xla/tests/xla_test_backend_predicates.h"
 
 namespace xla {
@@ -48,8 +49,9 @@ TEST(TargetConfigTest, ExecutorConstructorFillsAllFields) {
   EXPECT_NE(target.device_description_str(), "") << target.DebugString();
   EXPECT_NE(target.platform_name(), "") << target.DebugString();
   EXPECT_EQ(target.autotune_results().version(), 0);
+  EXPECT_NE(config.target_compute_capability.ToString(), "");
 
-  EXPECT_EQ(5,
+  EXPECT_EQ(6,
             stream_executor::GpuTargetConfigProto::descriptor()->field_count())
       << "Make sure all the fields in GpuTargetConfigProto are set and "
          "validated!";
@@ -62,6 +64,9 @@ TEST(TargetConfigTest, ProtoConstructorFillsAllFields) {
   config_proto.mutable_runtime_version()->set_major(12);
   config_proto.mutable_gpu_device_info()->set_threads_per_block_limit(5);
   config_proto.set_device_description_str("foo");
+  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
+      R"pb(rocm_compute_capability { gcn_arch_name: "gfx90a" })pb",
+      config_proto.mutable_target_compute_capability()));
 
   ASSERT_OK_AND_ASSIGN(auto config,
                        Compiler::GpuTargetConfig::FromProto(config_proto));
@@ -78,8 +83,9 @@ TEST(TargetConfigTest, ProtoConstructorFillsAllFields) {
   EXPECT_EQ(target.device_description_str(), "foo") << target.DebugString();
   EXPECT_EQ(target.platform_name(), "platform") << target.DebugString();
   EXPECT_EQ(target.autotune_results().version(), 0);
+  EXPECT_TRUE(config.target_compute_capability.IsRocm());
 
-  EXPECT_EQ(5,
+  EXPECT_EQ(6,
             stream_executor::GpuTargetConfigProto::descriptor()->field_count())
       << "Make sure all the fields in GpuTargetConfigProto are set and "
          "validated!";
