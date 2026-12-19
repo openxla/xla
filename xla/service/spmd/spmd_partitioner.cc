@@ -1501,18 +1501,40 @@ PartitionedHlo::ReshardAsWindowedInput(const Window& window,
         padding_config_dim->set_edge_padding_high(0);
         pad_hlo_shape.set_dimensions(i, hlo_->shape().dimensions(i));
       } else {
+        // Ensure padded_hlo is large enough so DynamicSlice never clamps the
+        // last shard's offset when max_shard_size exceeds the last shard's
+        // needed base elements (e.g., with base_dilation > 1).
+        if (!can_leave_dimension_partitioned[i] &&
+            trimmed_target_sharding_tile_shape[i] > 1) {
+          pad_hlo_shape.set_dimensions(
+              i, std::max(padded_shape.dimensions(i),
+                          start_on_padded_calculations[i].Calculate(
+                              trimmed_target_sharding_tile_shape[i] - 1) +
+                              shard_shape.dimensions(i)));
+        }
         padding_config_dim->set_edge_padding_low(explicit_left_padding[i]);
-        padding_config_dim->set_edge_padding_high(padded_shape.dimensions(i) -
+        padding_config_dim->set_edge_padding_high(pad_hlo_shape.dimensions(i) -
                                                   explicit_left_padding[i] -
                                                   base_shape_.dimensions(i));
-        // Clear padding in shard_window for this dimension as it is handled
-        // here.
-        cleared_shard_window.mutable_dimensions(i)->set_padding_low(0);
-        cleared_shard_window.mutable_dimensions(i)->set_padding_high(0);
+        // Clear padding in shard_window for this dimension only when it is
+        // completely handled here. For base_dilation != 1, padded_hlo is not
+        // dilated yet, so shard_window's sub-dilation padding_low/padding_high
+        // must be preserved for the downstream op.
+        if (window.dimensions(i).base_dilation() == 1 &&
+            trimmed_target_sharding_tile_shape[i] > 1) {
+          cleared_shard_window.mutable_dimensions(i)->set_padding_low(0);
+          cleared_shard_window.mutable_dimensions(i)->set_padding_high(0);
+        }
       }
     }
+    const bool has_padding = absl::c_any_of(
+        padding_config.dimensions(),
+        [](const PaddingConfig::PaddingConfigDimension& dim) {
+          return dim.edge_padding_low() != 0 || dim.edge_padding_high() != 0 ||
+                 dim.interior_padding() != 0;
+        });
     auto padded_hlo =
-        ShapeUtil::Compatible(pad_hlo_shape, base_shape_)
+        ShapeUtil::Compatible(pad_hlo_shape, base_shape_) && !has_padding
             ? hlo_
             : state_.b->AddInstruction(HloInstruction::CreatePad(
                   pad_hlo_shape, hlo_, pad_value, padding_config));
