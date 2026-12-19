@@ -409,6 +409,28 @@ const FusionDusCase kFusionDusCases[] = {
 )",
         R"(  fout = bf16[8,4] fusion(acc, update, it), kind=kLoop, calls=%fused_layout_dus
   dus = bf16[4,8] bitcast(fout))"),
+
+    // Passthrough identity fusion returns parameter(0) directly as ROOT
+    // (user_count() == 0, IsRoot() == true) -- must not eliminate zero init.
+    FusionDusCase("PassthroughFusionRootSkipped", false, 0,
+                  R"(
+%fused_id (p0: bf16[4,8]) -> bf16[4,8] {
+  ROOT %p0 = bf16[4,8] parameter(0)
+}
+)",
+                  "  dus = bf16[4,8] fusion(acc), kind=kLoop, calls=%fused_id"),
+
+    // Passthrough bitcast fusion returns bitcast(parameter(0)) as ROOT -- must
+    // not eliminate zero init.
+    FusionDusCase("PassthroughBitcastFusionRootSkipped", false, 0,
+                  R"(
+%fused_bc (p0: bf16[4,8]) -> bf16[8,4] {
+  %p0 = bf16[4,8] parameter(0)
+  ROOT %bc = bf16[8,4] bitcast(%p0)
+}
+)",
+                  R"(  fout = bf16[8,4] fusion(acc), kind=kLoop, calls=%fused_bc
+  dus = bf16[4,8] bitcast(fout))"),
 };
 
 class DusFusionDusParam : public DusAccumulatorZeroInitEliminationTest,
@@ -655,6 +677,452 @@ ENTRY e {
                       "known_init_step":{"init":"0","step":"1"},
                       "known_induction_variable":{"tuple_index":"0"}}
   ROOT r = bf16[8,8] get-tuple-element(w), index=1
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  EnableFlag(module.get());
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       DusAccumulatorZeroInitElimination().Run(module.get()));
+  EXPECT_FALSE(changed);
+  EXPECT_EQ(CountAllocateBuffers(module.get()), 0);
+}
+
+// HloCSE can merge identical broadcast(0) inits across two identical-trip-count
+// while loops (e.g. split scan loops). Both dead edges should still be
+// replaced by independent AllocateBuffer custom calls.
+TEST_F(DusAccumulatorZeroInitEliminationTest,
+       SharedBroadcastInitAcrossTwoLoopsEliminatesBoth) {
+  constexpr absl::string_view kHlo = R"(
+HloModule m
+
+body0 {
+  p = (s32[], bf16[4,8]) parameter(0)
+  it = s32[] get-tuple-element(p), index=0
+  acc = bf16[4,8] get-tuple-element(p), index=1
+  update = bf16[1,8] constant({ {1,1,1,1,1,1,1,1} })
+  z = s32[] constant(0)
+  dus = bf16[4,8] dynamic-update-slice(acc, update, it, z)
+  one = s32[] constant(1)
+  next = s32[] add(it, one)
+  ROOT out = (s32[], bf16[4,8]) tuple(next, dus)
+}
+
+body1 {
+  p = (s32[], bf16[4,8]) parameter(0)
+  it = s32[] get-tuple-element(p), index=0
+  acc = bf16[4,8] get-tuple-element(p), index=1
+  update = bf16[1,8] constant({ {2,2,2,2,2,2,2,2} })
+  z = s32[] constant(0)
+  dus = bf16[4,8] dynamic-update-slice(acc, update, it, z)
+  one = s32[] constant(1)
+  next = s32[] add(it, one)
+  ROOT out = (s32[], bf16[4,8]) tuple(next, dus)
+}
+
+cond {
+  p = (s32[], bf16[4,8]) parameter(0)
+  it = s32[] get-tuple-element(p), index=0
+  limit = s32[] constant(4)
+  ROOT lt = pred[] compare(it, limit), direction=LT
+}
+
+ENTRY e {
+  z = s32[] constant(0)
+  c0 = bf16[] constant(0)
+  zero_init = bf16[4,8] broadcast(c0), dimensions={}
+  init0 = (s32[], bf16[4,8]) tuple(z, zero_init)
+  w0 = (s32[], bf16[4,8]) while(init0), condition=cond, body=body0,
+      backend_config={"known_trip_count":{"n":"4"},
+                      "known_init_step":{"init":"0","step":"1"},
+                      "known_induction_variable":{"tuple_index":"0"}}
+  init1 = (s32[], bf16[4,8]) tuple(z, zero_init)
+  w1 = (s32[], bf16[4,8]) while(init1), condition=cond, body=body1,
+      backend_config={"known_trip_count":{"n":"4"},
+                      "known_init_step":{"init":"0","step":"1"},
+                      "known_induction_variable":{"tuple_index":"0"}}
+  g0 = bf16[4,8] get-tuple-element(w0), index=1
+  g1 = bf16[4,8] get-tuple-element(w1), index=1
+  ROOT r = (bf16[4,8], bf16[4,8]) tuple(g0, g1)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  EnableFlag(module.get());
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       DusAccumulatorZeroInitElimination().Run(module.get()));
+  EXPECT_TRUE(changed);
+  EXPECT_EQ(CountAllocateBuffers(module.get()), 2);
+  const HloInstruction* zero_init = FindInstruction(module.get(), "zero_init");
+  ASSERT_NE(zero_init, nullptr);
+  EXPECT_EQ(zero_init->user_count(), 0);
+}
+
+// When one user of a shared broadcast(0) is a live reader (not a dead DUS
+// slot), only the while slot edge is replaced; the live reader keeps its zero
+// broadcast untouched.
+TEST_F(DusAccumulatorZeroInitEliminationTest,
+       SharedBroadcastInitWithLiveUserPreservesLiveEdge) {
+  constexpr absl::string_view kHlo = R"(
+HloModule m
+
+body {
+  p = (s32[], bf16[4,8]) parameter(0)
+  it = s32[] get-tuple-element(p), index=0
+  acc = bf16[4,8] get-tuple-element(p), index=1
+  update = bf16[1,8] constant({ {1,1,1,1,1,1,1,1} })
+  z = s32[] constant(0)
+  dus = bf16[4,8] dynamic-update-slice(acc, update, it, z)
+  one = s32[] constant(1)
+  next = s32[] add(it, one)
+  ROOT out = (s32[], bf16[4,8]) tuple(next, dus)
+}
+
+cond {
+  p = (s32[], bf16[4,8]) parameter(0)
+  it = s32[] get-tuple-element(p), index=0
+  limit = s32[] constant(4)
+  ROOT lt = pred[] compare(it, limit), direction=LT
+}
+
+ENTRY e {
+  z = s32[] constant(0)
+  c0 = bf16[] constant(0)
+  zero_init = bf16[4,8] broadcast(c0), dimensions={}
+  init = (s32[], bf16[4,8]) tuple(z, zero_init)
+  w = (s32[], bf16[4,8]) while(init), condition=cond, body=body,
+      backend_config={"known_trip_count":{"n":"4"},
+                      "known_init_step":{"init":"0","step":"1"},
+                      "known_induction_variable":{"tuple_index":"0"}}
+  g = bf16[4,8] get-tuple-element(w), index=1
+  ROOT r = bf16[4,8] add(g, zero_init)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  EnableFlag(module.get());
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       DusAccumulatorZeroInitElimination().Run(module.get()));
+  EXPECT_TRUE(changed);
+  EXPECT_EQ(CountAllocateBuffers(module.get()), 1);
+  const HloInstruction* zero_init = FindInstruction(module.get(), "zero_init");
+  ASSERT_NE(zero_init, nullptr);
+  EXPECT_EQ(zero_init->user_count(), 1);
+  EXPECT_EQ(module->entry_computation()->root_instruction()->operand(1),
+            zero_init);
+}
+
+// Multi-output tuple broadcast fusion shared between two while loops.
+TEST_F(DusAccumulatorZeroInitEliminationTest,
+       SharedTupleBroadcastFusionInitAcrossTwoLoops) {
+  constexpr absl::string_view kHlo = R"(
+HloModule m
+
+%fused_broadcast_tuple () -> (bf16[4,8], bf16[4,8]) {
+  %c0 = bf16[] constant(0)
+  %b0 = bf16[4,8] broadcast(%c0), dimensions={}
+  %b1 = bf16[4,8] broadcast(%c0), dimensions={}
+  ROOT %t = (bf16[4,8], bf16[4,8]) tuple(%b0, %b1)
+}
+
+body {
+  p = (s32[], bf16[4,8]) parameter(0)
+  it = s32[] get-tuple-element(p), index=0
+  acc = bf16[4,8] get-tuple-element(p), index=1
+  update = bf16[1,8] constant({ {1,1,1,1,1,1,1,1} })
+  z = s32[] constant(0)
+  dus = bf16[4,8] dynamic-update-slice(acc, update, it, z)
+  one = s32[] constant(1)
+  next = s32[] add(it, one)
+  ROOT out = (s32[], bf16[4,8]) tuple(next, dus)
+}
+
+cond {
+  p = (s32[], bf16[4,8]) parameter(0)
+  it = s32[] get-tuple-element(p), index=0
+  limit = s32[] constant(4)
+  ROOT lt = pred[] compare(it, limit), direction=LT
+}
+
+ENTRY e {
+  z = s32[] constant(0)
+  tup = (bf16[4,8], bf16[4,8]) fusion(), kind=kLoop, calls=%fused_broadcast_tuple
+  gte0 = bf16[4,8] get-tuple-element(tup), index=0
+  bc0 = bf16[4,8] bitcast(gte0)
+  init0 = (s32[], bf16[4,8]) tuple(z, bc0)
+  w0 = (s32[], bf16[4,8]) while(init0), condition=cond, body=body,
+      backend_config={"known_trip_count":{"n":"4"},
+                      "known_init_step":{"init":"0","step":"1"},
+                      "known_induction_variable":{"tuple_index":"0"}}
+  init1 = (s32[], bf16[4,8]) tuple(z, bc0)
+  w1 = (s32[], bf16[4,8]) while(init1), condition=cond, body=body,
+      backend_config={"known_trip_count":{"n":"4"},
+                      "known_init_step":{"init":"0","step":"1"},
+                      "known_induction_variable":{"tuple_index":"0"}}
+  g0 = bf16[4,8] get-tuple-element(w0), index=1
+  g1 = bf16[4,8] get-tuple-element(w1), index=1
+  ROOT r = (bf16[4,8], bf16[4,8]) tuple(g0, g1)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  EnableFlag(module.get());
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       DusAccumulatorZeroInitElimination().Run(module.get()));
+  EXPECT_TRUE(changed);
+  EXPECT_EQ(CountAllocateBuffers(module.get()), 2);
+  const HloInstruction* bc0 = FindInstruction(module.get(), "bc0");
+  ASSERT_NE(bc0, nullptr);
+  EXPECT_EQ(bc0->user_count(), 0);
+}
+
+// Shared init tuple across a while loop and another reader must not be mutated.
+TEST_F(DusAccumulatorZeroInitEliminationTest, SharedInitTupleSkipped) {
+  constexpr absl::string_view kHlo = R"(
+HloModule m
+
+body {
+  p = (s32[], bf16[4,8]) parameter(0)
+  it = s32[] get-tuple-element(p), index=0
+  acc = bf16[4,8] get-tuple-element(p), index=1
+  update = bf16[1,8] constant({ {1,1,1,1,1,1,1,1} })
+  z = s32[] constant(0)
+  dus = bf16[4,8] dynamic-update-slice(acc, update, it, z)
+  one = s32[] constant(1)
+  next = s32[] add(it, one)
+  ROOT out = (s32[], bf16[4,8]) tuple(next, dus)
+}
+
+cond {
+  p = (s32[], bf16[4,8]) parameter(0)
+  it = s32[] get-tuple-element(p), index=0
+  limit = s32[] constant(4)
+  ROOT lt = pred[] compare(it, limit), direction=LT
+}
+
+ENTRY e {
+  z = s32[] constant(0)
+  c0 = bf16[] constant(0)
+  zero_init = bf16[4,8] broadcast(c0), dimensions={}
+  init = (s32[], bf16[4,8]) tuple(z, zero_init)
+  w = (s32[], bf16[4,8]) while(init), condition=cond, body=body,
+      backend_config={"known_trip_count":{"n":"4"},
+                      "known_init_step":{"init":"0","step":"1"},
+                      "known_induction_variable":{"tuple_index":"0"}}
+  live = bf16[4,8] get-tuple-element(init), index=1
+  g = bf16[4,8] get-tuple-element(w), index=1
+  ROOT r = bf16[4,8] add(g, live)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  EnableFlag(module.get());
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       DusAccumulatorZeroInitElimination().Run(module.get()));
+  EXPECT_FALSE(changed);
+  EXPECT_EQ(CountAllocateBuffers(module.get()), 0);
+}
+
+// A sharded zero-operand multi-output fusion consumed through an unsharded
+// get-tuple-element must not be eliminated.
+TEST_F(DusAccumulatorZeroInitEliminationTest,
+       ShardedZeroOperandTupleFusionSkipped) {
+  constexpr absl::string_view kHlo = R"(
+HloModule m
+
+%fused_broadcast_tuple () -> (bf16[4,8], bf16[4,8]) {
+  %c0 = bf16[] constant(0)
+  %b0 = bf16[4,8] broadcast(%c0), dimensions={}
+  %b1 = bf16[4,8] broadcast(%c0), dimensions={}
+  ROOT %t = (bf16[4,8], bf16[4,8]) tuple(%b0, %b1)
+}
+
+body {
+  p = (s32[], bf16[4,8]) parameter(0)
+  it = s32[] get-tuple-element(p), index=0
+  acc = bf16[4,8] get-tuple-element(p), index=1
+  update = bf16[1,8] constant({ {1,1,1,1,1,1,1,1} })
+  z = s32[] constant(0)
+  dus = bf16[4,8] dynamic-update-slice(acc, update, it, z)
+  one = s32[] constant(1)
+  next = s32[] add(it, one)
+  ROOT out = (s32[], bf16[4,8]) tuple(next, dus)
+}
+
+cond {
+  p = (s32[], bf16[4,8]) parameter(0)
+  it = s32[] get-tuple-element(p), index=0
+  limit = s32[] constant(4)
+  ROOT lt = pred[] compare(it, limit), direction=LT
+}
+
+ENTRY e {
+  z = s32[] constant(0)
+  tup = (bf16[4,8], bf16[4,8]) fusion(), kind=kLoop,
+      calls=%fused_broadcast_tuple, sharding={{replicated}, {replicated}}
+  gte0 = bf16[4,8] get-tuple-element(tup), index=0
+  init = (s32[], bf16[4,8]) tuple(z, gte0)
+  w = (s32[], bf16[4,8]) while(init), condition=cond, body=body,
+      backend_config={"known_trip_count":{"n":"4"},
+                      "known_init_step":{"init":"0","step":"1"},
+                      "known_induction_variable":{"tuple_index":"0"}}
+  ROOT g = bf16[4,8] get-tuple-element(w), index=1
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  EnableFlag(module.get());
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       DusAccumulatorZeroInitElimination().Run(module.get()));
+  EXPECT_FALSE(changed);
+  EXPECT_EQ(CountAllocateBuffers(module.get()), 0);
+}
+
+// If `init_tuple` feeds `while` (`user_count() == 1`) AND is also the
+// computation root instruction, mutating it in place would expose uninitialized
+// `AllocateBuffer` data through the returned tuple.
+TEST_F(DusAccumulatorZeroInitEliminationTest, RootInitTupleSkipped) {
+  constexpr absl::string_view kHlo = R"(
+HloModule m
+
+body {
+  p = (s32[], bf16[4,8]) parameter(0)
+  it = s32[] get-tuple-element(p), index=0
+  acc = bf16[4,8] get-tuple-element(p), index=1
+  update = bf16[1,8] constant({ {1,1,1,1,1,1,1,1} })
+  z = s32[] constant(0)
+  dus = bf16[4,8] dynamic-update-slice(acc, update, it, z)
+  one = s32[] constant(1)
+  next = s32[] add(it, one)
+  ROOT out = (s32[], bf16[4,8]) tuple(next, dus)
+}
+
+cond {
+  p = (s32[], bf16[4,8]) parameter(0)
+  it = s32[] get-tuple-element(p), index=0
+  limit = s32[] constant(4)
+  ROOT lt = pred[] compare(it, limit), direction=LT
+}
+
+ENTRY e {
+  z = s32[] constant(0)
+  c0 = bf16[] constant(0)
+  zero = bf16[4,8] broadcast(c0), dimensions={}
+  ROOT init = (s32[], bf16[4,8]) tuple(z, zero)
+  w = (s32[], bf16[4,8]) while(init), condition=cond, body=body,
+      backend_config={"known_trip_count":{"n":"4"},
+                      "known_init_step":{"init":"0","step":"1"},
+                      "known_induction_variable":{"tuple_index":"0"}}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  EnableFlag(module.get());
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       DusAccumulatorZeroInitElimination().Run(module.get()));
+  EXPECT_FALSE(changed);
+  EXPECT_EQ(CountAllocateBuffers(module.get()), 0);
+}
+
+// A kConditional branch that returns parameter(0) directly as ROOT exposes the
+// accumulator's initial value and must not allow zero-init elimination.
+TEST_F(DusAccumulatorZeroInitEliminationTest,
+       PassthroughConditionalBranchRootSkipped) {
+  constexpr absl::string_view kHlo = R"(
+HloModule m
+
+branch_overwrite {
+  p = bf16[4,8] parameter(0)
+  c1 = bf16[] constant(1)
+  ROOT ones = bf16[4,8] broadcast(c1), dimensions={}
+}
+
+branch_passthrough {
+  ROOT p = bf16[4,8] parameter(0)
+}
+
+body {
+  p = (s32[], bf16[4,8]) parameter(0)
+  it = s32[] get-tuple-element(p), index=0
+  acc = bf16[4,8] get-tuple-element(p), index=1
+  z = s32[] constant(0)
+  cmp = pred[] compare(it, z), direction=GT
+  next_acc = bf16[4,8] conditional(cmp, acc, acc),
+      true_computation=branch_overwrite, false_computation=branch_passthrough
+  one = s32[] constant(1)
+  next = s32[] add(it, one)
+  ROOT out = (s32[], bf16[4,8]) tuple(next, next_acc)
+}
+
+cond {
+  p = (s32[], bf16[4,8]) parameter(0)
+  it = s32[] get-tuple-element(p), index=0
+  limit = s32[] constant(4)
+  ROOT lt = pred[] compare(it, limit), direction=LT
+}
+
+ENTRY e {
+  z = s32[] constant(0)
+  c0 = bf16[] constant(0)
+  zero = bf16[4,8] broadcast(c0), dimensions={}
+  init = (s32[], bf16[4,8]) tuple(z, zero)
+  w = (s32[], bf16[4,8]) while(init), condition=cond, body=body,
+      backend_config={"known_trip_count":{"n":"4"},
+                      "known_init_step":{"init":"0","step":"1"},
+                      "known_induction_variable":{"tuple_index":"0"}}
+  ROOT r = bf16[4,8] get-tuple-element(w), index=1
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  EnableFlag(module.get());
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       DusAccumulatorZeroInitElimination().Run(module.get()));
+  EXPECT_FALSE(changed);
+  EXPECT_EQ(CountAllocateBuffers(module.get()), 0);
+}
+
+// A kConditional branch that returns bitcast(parameter(0)) as ROOT must also
+// skip zero-init elimination.
+TEST_F(DusAccumulatorZeroInitEliminationTest,
+       PassthroughConditionalBitcastBranchRootSkipped) {
+  constexpr absl::string_view kHlo = R"(
+HloModule m
+
+branch_overwrite {
+  p = bf16[4,8] parameter(0)
+  c1 = bf16[] constant(1)
+  ROOT ones = bf16[8,4] broadcast(c1), dimensions={}
+}
+
+branch_passthrough {
+  p = bf16[4,8] parameter(0)
+  ROOT bc = bf16[8,4] bitcast(p)
+}
+
+body {
+  p = (s32[], bf16[4,8]) parameter(0)
+  it = s32[] get-tuple-element(p), index=0
+  acc = bf16[4,8] get-tuple-element(p), index=1
+  z = s32[] constant(0)
+  cmp = pred[] compare(it, z), direction=GT
+  cond_out = bf16[8,4] conditional(cmp, acc, acc),
+      true_computation=branch_overwrite, false_computation=branch_passthrough
+  next_acc = bf16[4,8] bitcast(cond_out)
+  one = s32[] constant(1)
+  next = s32[] add(it, one)
+  ROOT out = (s32[], bf16[4,8]) tuple(next, next_acc)
+}
+
+cond {
+  p = (s32[], bf16[4,8]) parameter(0)
+  it = s32[] get-tuple-element(p), index=0
+  limit = s32[] constant(4)
+  ROOT lt = pred[] compare(it, limit), direction=LT
+}
+
+ENTRY e {
+  z = s32[] constant(0)
+  c0 = bf16[] constant(0)
+  zero = bf16[4,8] broadcast(c0), dimensions={}
+  init = (s32[], bf16[4,8]) tuple(z, zero)
+  w = (s32[], bf16[4,8]) while(init), condition=cond, body=body,
+      backend_config={"known_trip_count":{"n":"4"},
+                      "known_init_step":{"init":"0","step":"1"},
+                      "known_induction_variable":{"tuple_index":"0"}}
+  ROOT r = bf16[4,8] get-tuple-element(w), index=1
 }
 )";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
