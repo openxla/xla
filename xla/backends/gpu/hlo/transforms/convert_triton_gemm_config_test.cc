@@ -359,5 +359,35 @@ ENTRY entry {
 )"));
 }
 
+TEST_F(ConvertTritonGemmConfigTest, MultipleNonContractingDims) {
+  absl::string_view hlo = R"(
+dot {
+  lhs = f32[64,32,2112] parameter(0)
+  rhs = f32[1,2112,1024] parameter(1)
+  ROOT dot = f32[64,32,1,1024] dot(lhs, rhs),
+    lhs_contracting_dims={2}, rhs_contracting_dims={1}
+}
+
+ENTRY entry {
+  p0 = f32[64,32,2112] parameter(0)
+  p1 = f32[1,2112,1024] parameter(1)
+  ROOT fusion = f32[64,32,1,1024] fusion(p0, p1),
+    kind=kCustom, calls=dot, backend_config={
+      "fusion_backend_config": {
+        "kind":"__triton_gemm", "triton_gemm_config": {
+          "block_m":"128", "block_n":"64", "block_k":"128",
+          "num_stages":"1", "num_warps":"4", "num_ctas":"1"
+        }
+      }
+    }
+})";
+
+  std::unique_ptr<VerifiedHloModule> module = RunConvertTritonGemmConfig(hlo);
+  EXPECT_THAT(RunFileCheck(module->ToString(), R"(
+    CHECK: "output_tiles":[{"sizes":["1","128","1","64"]}]
+  )"),
+              IsOkAndHolds(true));
+}
+
 }  // namespace
 }  // namespace xla::gpu
