@@ -640,8 +640,10 @@ TEST_P(YnnFusionReduceWindowTest, ConvertReduce) {
   RunTest(kModuleStr);
 }
 
-// Converting through an integer type must not be elided, even when excess
-// precision is allowed.
+// Converting through an 8-bit integer type must not be elided and must apply
+// XLA's truncate-toward-zero, saturating, and NaN-to-zero semantics (running
+// the float->s8/u8 cast outside YNNPACK while offloading the widening cast and
+// reduction to YNNPACK).
 TEST_P(YnnFusionReduceWindowTest, IntegerRoundTripReduce) {
   constexpr absl::string_view kModuleStr = R"(
     HloModule integer_round_trip_reduce
@@ -652,23 +654,42 @@ TEST_P(YnnFusionReduceWindowTest, IntegerRoundTripReduce) {
       ROOT %add = $dtype[] add(%lhs, %rhs)
     }
 
-    ynn_fusion {
-      %input = $dtype[64, 2] parameter(0)
-      %zero = $dtype[] constant(0)
-      %quantized = $int_dtype[64, 2] convert(%input)
-      %dequantized = $dtype[64, 2] convert(%quantized)
-      ROOT %reduce = $dtype[64] reduce(%dequantized, %zero), dimensions={1}, to_apply=%add
-    }
-
     ENTRY entry {
-      %p0 = $dtype[64, 2] parameter(0)
-      ROOT %fusion = $dtype[64] fusion(%p0), kind=kCustom, calls=ynn_fusion,
-        backend_config={"fusion_config": {kind: "__ynn_fusion"}}
+      %p0 = $dtype[64, 64] parameter(0)
+      %zero = $dtype[] constant(0)
+      %quantized = $int_dtype[64, 64] convert(%p0)
+      %dequantized = $dtype[64, 64] convert(%quantized)
+      ROOT %reduce = $dtype[64] reduce(%dequantized, %zero), dimensions={1}, to_apply=%add
     })";
+
+  const YnnFusionTestParams params = GetParam();
+  const double kNan = std::numeric_limits<double>::quiet_NaN();
+  // Exact sums per row: s8 -> 127, u8 -> 640 (both exact in bf16/f32/f64;
+  // round-to-nearest-even would yield 130 and 643 and UB on f64 NaN).
+  const double kSamples[10] = {3.75,   0.75,  -1.75,  -0.75, 127.5,
+                               -128.5, 300.0, -300.0, 255.5, kNan};
+  std::vector<double> flat(64 * 64, 0.0);
+  for (size_t i = 0; i < 64; ++i) {
+    for (size_t j = 0; j < 10; ++j) {
+      flat[i * 64 + j] = kSamples[j];
+    }
+  }
+  ASSERT_OK_AND_ASSIGN(Literal f64_input,
+                       LiteralUtil::CreateR1<double>(flat).Reshape({64, 64}));
+  const PrimitiveType in_type =
+      params.in_dtype == "f64" ? F64 : (params.in_dtype == "f32" ? F32 : BF16);
+  ASSERT_OK_AND_ASSIGN(Literal input, f64_input.Convert(in_type));
 
   for (absl::string_view int_dtype : {"s8", "u8"}) {
     SCOPED_TRACE(int_dtype);
-    RunTest(absl::StrReplaceAll(kModuleStr, {{"$int_dtype", int_dtype}}));
+    std::string hlo_text = absl::StrReplaceAll(
+        kModuleStr, {{"$dtype", params.in_dtype}, {"$int_dtype", int_dtype}});
+    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_text));
+    module->mutable_config()
+        .mutable_debug_options()
+        .add_xla_cpu_experimental_ynn_fusion_type(
+            DebugOptions::LIBRARY_FUSION_TYPE_REDUCE);
+    EXPECT_TRUE(RunAndCompare(std::move(module), {&input}, ErrorSpec{0, 0}));
   }
 }
 
