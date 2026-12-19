@@ -148,6 +148,7 @@ xla_cc_test(
     srcs = ["gpu_clique_key_test.cc"],
     deps = [
         ":gpu_clique_key",
+        "//third_party/gloop/util/gtl:c_memcmp",
         "//xla:xla_data_proto_cc",
         "//xla/core/collectives:clique_id",
         "//xla/runtime:device_id",
