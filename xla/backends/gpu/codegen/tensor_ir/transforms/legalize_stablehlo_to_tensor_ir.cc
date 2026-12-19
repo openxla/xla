@@ -51,6 +51,7 @@ limitations under the License.
 #include "stablehlo/dialect/StablehloOps.h"
 #include "tensor_ir/Dialect/TensorIR.h"
 #include "tensor_ir/Dialect/TensorIRAttrs.h"
+#include "tsl/platform/tensor_float_32_utils.h"
 #include "xla/backends/gpu/codegen/tensor_ir/transforms/type_conversion.h"
 #include "xla/mlir_hlo/mhlo/IR/hlo_ops.h"
 
@@ -1232,29 +1233,57 @@ mlir::Value MaybeReshape(mlir::ConversionPatternRewriter& rewriter,
       /*dynamic_sizes=*/mlir::ValueRange{});
 }
 
-// Returns failure if `precision_config` requests anything other than DEFAULT.
+// Returns the operand precisions from the `precision_config` of a dot op.
 //
-// nv_tensor_ir.matmul carries neither a precision nor an algorithm attribute,
-// so precision_config and algorithm have nowhere to go. Rather than silently
-// dropping a request that changes the numerics, reject it. An all-DEFAULT
-// precision_config asks for nothing in particular and is accepted (and
-// dropped), which is what almost every dot carries.
-mlir::LogicalResult CheckDefaultPrecision(
-    mlir::Operation* op, std::optional<mlir::ArrayAttr> precision_config,
-    mlir::ConversionPatternRewriter& rewriter) {
+// The result always has two entries. Entry 0 is the lhs precision. Entry 1 is
+// the rhs precision. When `precision_config` has no value, both entries are
+// DEFAULT.
+//
+// Verified StableHLO IR guarantees that `precision_config` holds only
+// `stablehlo::PrecisionAttr` entries and has at most two entries, so this
+// function does not check these conditions.
+llvm::SmallVector<mlir::stablehlo::Precision, 2> ExtractPrecisionsFromDotOp(
+    std::optional<mlir::ArrayAttr> precision_config) {
+  llvm::SmallVector<mlir::stablehlo::Precision, 2> precisions(
+      2, mlir::stablehlo::Precision::DEFAULT);
   if (!precision_config.has_value()) {
-    return mlir::success();
+    return precisions;
   }
-  for (mlir::Attribute precision : *precision_config) {
-    auto precision_attr =
-        mlir::dyn_cast<mlir::stablehlo::PrecisionAttr>(precision);
-    if (!precision_attr ||
-        precision_attr.getValue() != mlir::stablehlo::Precision::DEFAULT) {
-      return rewriter.notifyMatchFailure(
-          op, "nv_tensor_ir.matmul cannot express a non-default precision");
-    }
+  for (auto [idx, precision] : llvm::enumerate(*precision_config)) {
+    precisions[idx] =
+        mlir::cast<mlir::stablehlo::PrecisionAttr>(precision).getValue();
   }
-  return mlir::success();
+  return precisions;
+}
+
+// Returns the input precision attribute for nv_tensor_ir.matmul.
+//
+// `lhs_type`, `rhs_type` and `result_type` are element types. `precisions`
+// holds the operand precisions from `ExtractPrecisionsFromDotOp`.
+//
+// Returns TF32 when all of these conditions are true:
+//   - `lhs_type`, `rhs_type` and `result_type` are f32.
+//   - Every entry in `precisions` is DEFAULT or HIGH.
+//   - TF32 execution is enabled.
+//
+// Otherwise, returns a null attribute.
+mlir::nv_tensor_ir::InputPrecisionAttr GetTensorMatmulPrecisionAttr(
+    mlir::MLIRContext* ctx, mlir::Type lhs_type, mlir::Type rhs_type,
+    mlir::Type result_type,
+    llvm::ArrayRef<mlir::stablehlo::Precision> precisions) {
+  if (!lhs_type.isF32() || rhs_type != lhs_type || !result_type.isF32() ||
+      !tsl::tensor_float_32_execution_enabled()) {
+    return nullptr;
+  }
+  bool all_below_highest =
+      llvm::all_of(precisions, [](mlir::stablehlo::Precision p) {
+        return p <= mlir::stablehlo::Precision::HIGH;
+      });
+  if (!all_below_highest) {
+    return nullptr;
+  }
+  return mlir::nv_tensor_ir::InputPrecisionAttr::get(
+      ctx, mlir::nv_tensor_ir::InputPrecision::TF32);
 }
 
 // Lowers a dot onto nv_tensor_ir.matmul by reducing it to a canonical rank-3
@@ -1275,6 +1304,7 @@ mlir::LogicalResult LowerDotToMatmul(
     mlir::Operation* op, mlir::Value lhs_value, mlir::Value rhs_value,
     llvm::ArrayRef<int64_t> lhs_batch, llvm::ArrayRef<int64_t> rhs_batch,
     llvm::ArrayRef<int64_t> lhs_contract, llvm::ArrayRef<int64_t> rhs_contract,
+    llvm::ArrayRef<mlir::stablehlo::Precision> precisions,
     mlir::RankedTensorType result_type,
     mlir::ConversionPatternRewriter& rewriter) {
   auto lhs_type = mlir::dyn_cast<mlir::RankedTensorType>(lhs_value.getType());
@@ -1368,8 +1398,15 @@ mlir::LogicalResult LowerDotToMatmul(
   }
   matmul_shape.push_back(lhs_free_size);
   matmul_shape.push_back(rhs_free_size);
+
+  auto precision_attr = GetTensorMatmulPrecisionAttr(
+      op->getContext(), lhs_type.getElementType(), rhs_type.getElementType(),
+      result_type.getElementType(), precisions);
+
   mlir::Value matmul = mlir::nv_tensor_ir::MatmulOp::create(
-      rewriter, loc, result_type.clone(matmul_shape), lhs, rhs);
+      rewriter, loc, result_type.clone(matmul_shape), lhs, rhs,
+      /*acc=*/nullptr, /*left_triangle=*/nullptr, /*right_triangle=*/nullptr,
+      precision_attr);
 
   rewriter.replaceOp(
       op, MaybeReshape(rewriter, loc, matmul, result_type.getShape()));
@@ -1393,10 +1430,12 @@ struct DotGeneralOpConversion
       return rewriter.notifyMatchFailure(
           op, "nv_tensor_ir.matmul cannot express a dot algorithm");
     }
-    if (mlir::failed(
-            CheckDefaultPrecision(op, op.getPrecisionConfig(), rewriter))) {
-      return mlir::failure();
-    }
+
+    // Note that if the algorithm fields are set, precision_config must be
+    // `DEFAULT`. However, we currently reject DotGeneralOps with the algorithm
+    // being set
+    llvm::SmallVector<mlir::stablehlo::Precision, 2> precisions =
+        ExtractPrecisionsFromDotOp(op.getPrecisionConfig());
 
     mlir::stablehlo::DotDimensionNumbersAttr dimension_numbers =
         op.getDotDimensionNumbers();
@@ -1405,7 +1444,7 @@ struct DotGeneralOpConversion
                             dimension_numbers.getRhsBatchingDimensions(),
                             dimension_numbers.getLhsContractingDimensions(),
                             dimension_numbers.getRhsContractingDimensions(),
-                            result_type, rewriter);
+                            precisions, result_type, rewriter);
   }
 };
 
@@ -1425,10 +1464,9 @@ struct DotOpConversion
     if (!result_type) {
       return rewriter.notifyMatchFailure(op, "failed to convert result type");
     }
-    if (mlir::failed(
-            CheckDefaultPrecision(op, op.getPrecisionConfig(), rewriter))) {
-      return mlir::failure();
-    }
+
+    llvm::SmallVector<mlir::stablehlo::Precision, 2> precisions =
+        ExtractPrecisionsFromDotOp(op.getPrecisionConfig());
     auto lhs_type =
         mlir::dyn_cast<mlir::RankedTensorType>(adaptor.getLhs().getType());
     if (!lhs_type || lhs_type.getRank() == 0) {
@@ -1440,8 +1478,8 @@ struct DotOpConversion
     return LowerDotToMatmul(op, adaptor.getLhs(), adaptor.getRhs(),
                             /*lhs_batch=*/{}, /*rhs_batch=*/{},
                             llvm::ArrayRef<int64_t>(lhs_contract),
-                            llvm::ArrayRef<int64_t>(rhs_contract), result_type,
-                            rewriter);
+                            llvm::ArrayRef<int64_t>(rhs_contract), precisions,
+                            result_type, rewriter);
   }
 };
 
