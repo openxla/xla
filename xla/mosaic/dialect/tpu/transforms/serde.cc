@@ -1049,6 +1049,16 @@ LogicalResult alloca_union_downgrade(Operation* op, int version) {
   return success();
 }
 
+LogicalResult memref_reshape_downgrade(Operation* op, int version) {
+  if (version < 23) {
+    if (op->getNumOperands() > 1) {
+      return op->emitOpError(
+          "Can only downgrade below version 23 when dynamic_sizes is empty");
+    }
+  }
+  return success();
+}
+
 const llvm::StringMap<UpgradeRuleType>& upgrade_rules() {
   static auto rules = new llvm::StringMap<UpgradeRuleType>{
       {EnqueueDMAOp::getOperationName(), enqueue_dma_upgrade},
@@ -1090,6 +1100,7 @@ const llvm::StringMap<DowngradeRuleType>& downgrade_rules() {
        vector_multi_dim_reduce_downgrade},
       {arith::ConstantOp::getOperationName(), arith_constant_downgrade},
       {ReinterpretCastOp::getOperationName(), reinterpret_cast_downgrade},
+      {MemRefReshapeOp::getOperationName(), memref_reshape_downgrade},
       {MatmulOp::getOperationName(), matmul_downgrade},
   };
   return *rules;
