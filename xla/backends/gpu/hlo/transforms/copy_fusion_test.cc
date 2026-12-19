@@ -721,5 +721,138 @@ TEST_F(CopyFusionTest, CopyFusionBitcastConvertDifferentBitwidthIsNotFused) {
   EXPECT_FALSE(changed);
 }
 
+TEST_F(CopyFusionTest, FusesCopiesWithRedundantControlSuccessors) {
+  ASSERT_OK_AND_ASSIGN(
+      auto module, ParseAndReturnVerifiedModule(absl::StrCat(kModulePrefix, R"(
+    fused_computation {
+      zero = f32[] constant(0.0)
+      ROOT broadcast = f32[32,32]{1,0} broadcast(zero), dimensions={}
+    }
+
+    ENTRY main {
+      update = f32[1,32]{1,0} parameter(0)
+      c0 = s32[] constant(0)
+      c1 = s32[] constant(1)
+      c2 = s32[] constant(2)
+      fusion = f32[32,32]{1,0} fusion(), kind=kLoop, calls=fused_computation
+      copy.1 = f32[32,32]{1,0} copy(fusion)
+      copy.2 = f32[32,32]{1,0} copy(fusion)
+      dus.0 = f32[32,32]{1,0} dynamic-update-slice(copy.1, update, c0, c0)
+      dus.1 = f32[32,32]{1,0} dynamic-update-slice(copy.2, update, c1, c0)
+      dus.2 = f32[32,32]{1,0} dynamic-update-slice(fusion, update, c2, c0),
+          control-predecessors={copy.1, copy.2}
+      ROOT t = (f32[32,32]{1,0}, f32[32,32]{1,0}, f32[32,32]{1,0})
+          tuple(dus.0, dus.1, dus.2)
+    })")));
+  ASSERT_OK_AND_ASSIGN(bool changed, cf_.Run(module.get()));
+  EXPECT_TRUE(changed);
+  const HloInstruction* dus2 =
+      module->entry_computation()->GetInstructionWithName("dus.2");
+  ASSERT_NE(dus2, nullptr);
+  EXPECT_TRUE(dus2->control_predecessors().empty());
+  for (const HloInstruction* instr :
+       module->entry_computation()->instructions()) {
+    EXPECT_NE(instr->opcode(), HloOpcode::kCopy) << module->ToString();
+  }
+}
+
+TEST_F(CopyFusionTest,
+       FusesCopyWithRedundantControlSuccessorThroughGteAndBitcast) {
+  ASSERT_OK_AND_ASSIGN(
+      auto module, ParseAndReturnVerifiedModule(absl::StrCat(kModulePrefix, R"(
+    fused_computation {
+      p0 = f32[16,32]{1,0} parameter(0)
+      neg.1 = f32[16,32]{1,0} negate(p0)
+      neg.2 = f32[16,32]{1,0} negate(neg.1)
+      ROOT tuple = (f32[16,32]{1,0}, f32[16,32]{1,0}) tuple(neg.1, neg.2)
+    }
+
+    ENTRY main {
+      p0 = f32[16,32]{1,0} parameter(0)
+      update = f32[32]{0} parameter(1)
+      c0 = s32[] constant(0)
+      fusion = (f32[16,32]{1,0}, f32[16,32]{1,0}) fusion(p0), kind=kLoop,
+          calls=fused_computation
+      gte.0.copy = f32[16,32]{1,0} get-tuple-element(fusion), index=0
+      gte.0.dus = f32[16,32]{1,0} get-tuple-element(fusion), index=0
+      gte.1 = f32[16,32]{1,0} get-tuple-element(fusion), index=1
+      copy.0 = f32[16,32]{1,0} copy(gte.0.copy)
+      bc = f32[512]{0} bitcast(gte.0.dus)
+      dus = f32[512]{0} dynamic-update-slice(bc, update, c0),
+          control-predecessors={copy.0}
+      ROOT t = (f32[16,32]{1,0}, f32[512]{0}, f32[16,32]{1,0})
+          tuple(copy.0, dus, gte.1)
+    })")));
+  ASSERT_OK_AND_ASSIGN(bool changed, cf_.Run(module.get()));
+  EXPECT_TRUE(changed);
+  const HloInstruction* dus =
+      module->entry_computation()->GetInstructionWithName("dus");
+  ASSERT_NE(dus, nullptr);
+  EXPECT_TRUE(dus->control_predecessors().empty());
+  for (const HloInstruction* instr :
+       module->entry_computation()->instructions()) {
+    EXPECT_NE(instr->opcode(), HloOpcode::kCopy) << module->ToString();
+  }
+}
+
+TEST_F(CopyFusionTest, SkipsCopyWithControlPredecessor) {
+  ASSERT_OK_AND_ASSIGN(
+      auto module, ParseAndReturnVerifiedModule(absl::StrCat(kModulePrefix, R"(
+    fused_computation {
+      p0 = f32[16,32]{1,0} parameter(0)
+      ROOT neg = f32[16,32]{1,0} negate(p0)
+    }
+
+    ENTRY main {
+      p0 = f32[16,32]{1,0} parameter(0)
+      other = f32[16,32]{1,0} negate(p0)
+      fusion = f32[16,32]{1,0} fusion(p0), kind=kLoop, calls=fused_computation
+      copy = f32[16,32]{1,0} copy(fusion), control-predecessors={other}
+      ROOT t = (f32[16,32]{1,0}, f32[16,32]{1,0}) tuple(fusion, copy)
+    })")));
+  ASSERT_OK_AND_ASSIGN(bool changed, cf_.Run(module.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(CopyFusionTest, SkipsCopyWithUnrelatedControlSuccessor) {
+  ASSERT_OK_AND_ASSIGN(
+      auto module, ParseAndReturnVerifiedModule(absl::StrCat(kModulePrefix, R"(
+    fused_computation {
+      p0 = f32[16,32]{1,0} parameter(0)
+      ROOT neg = f32[16,32]{1,0} negate(p0)
+    }
+
+    ENTRY main {
+      p0 = f32[16,32]{1,0} parameter(0)
+      fusion = f32[16,32]{1,0} fusion(p0), kind=kLoop, calls=fused_computation
+      copy = f32[16,32]{1,0} copy(fusion)
+      unrelated = f32[16,32]{1,0} negate(p0), control-predecessors={copy}
+      ROOT t = (f32[16,32]{1,0}, f32[16,32]{1,0}, f32[16,32]{1,0})
+          tuple(fusion, copy, unrelated)
+    })")));
+  ASSERT_OK_AND_ASSIGN(bool changed, cf_.Run(module.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(CopyFusionTest, SkipsDeadOrderingOnlyCopyWithControlSuccessor) {
+  ASSERT_OK_AND_ASSIGN(
+      auto module, ParseAndReturnVerifiedModule(absl::StrCat(kModulePrefix, R"(
+    fused_computation {
+      zero = f32[] constant(0.0)
+      ROOT broadcast = f32[32,32]{1,0} broadcast(zero), dimensions={}
+    }
+
+    ENTRY main {
+      update = f32[1,32]{1,0} parameter(0)
+      c0 = s32[] constant(0)
+      fusion = f32[32,32]{1,0} fusion(), kind=kLoop, calls=fused_computation
+      copy = f32[32,32]{1,0} copy(fusion)
+      ROOT dus = f32[32,32]{1,0} dynamic-update-slice(fusion, update, c0, c0),
+          control-predecessors={copy}
+    })")));
+  ASSERT_OK_AND_ASSIGN(bool changed, cf_.Run(module.get()));
+  EXPECT_FALSE(changed);
+}
+
 }  // namespace gpu
 }  // namespace xla
