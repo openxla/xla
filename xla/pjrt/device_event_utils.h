@@ -16,9 +16,13 @@ limitations under the License.
 #ifndef XLA_PJRT_DEVICE_EVENT_UTILS_H_
 #define XLA_PJRT_DEVICE_EVENT_UTILS_H_
 
+#include <concepts>
+#include <utility>
+
 #include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/types/span.h"
+#include "tsl/platform/context.h"
 #include "xla/pjrt/device_event.h"
 #include "xla/tsl/concurrency/executor.h"
 
@@ -51,29 +55,47 @@ class ScopedLauncher {
   tsl::Executor* executor_ = nullptr;
 };
 
-// Executes `task` on `executor` when all `events` are ready.
+// Executes `task` on `executor` when all `events` are ready. The task runs
+// under the caller's context, even if `executor` runs it on a thread that does
+// not carry that context.
+template <typename F>
+  requires std::invocable<F>
 inline void ExecuteWhenReady(absl::Span<const PjRtDeviceEventRef> events,
-                             tsl::Executor* executor,
-                             tsl::Executor::Task task) {
-  ScopedLauncher launcher_(std::move(task), executor);
+                             tsl::Executor* executor, F&& task) {
+  // Without an executor, the task runs inline under the caller's context, which
+  // `AsyncValue` restores if the task has to wait for `events`.
+  tsl::Executor::Task wrapped =
+      executor != nullptr
+          ? tsl::Executor::Task(tsl::WithCurrentContext(std::forward<F>(task)))
+          : tsl::Executor::Task(std::forward<F>(task));
+  ScopedLauncher launcher_(std::move(wrapped), executor);
   launcher_.AddDependency(events);
 }
 
+template <typename F>
+  requires std::invocable<F>
 inline void ExecuteWhenReady(PjRtDeviceEventSpan events,
-                             tsl::Executor* executor,
-                             tsl::Executor::Task task) {
-  ScopedLauncher launcher_(std::move(task), executor);
+                             tsl::Executor* executor, F&& task) {
+  // Without an executor, the task runs inline under the caller's context, which
+  // `AsyncValue` restores if the task has to wait for `events`.
+  tsl::Executor::Task wrapped =
+      executor != nullptr
+          ? tsl::Executor::Task(tsl::WithCurrentContext(std::forward<F>(task)))
+          : tsl::Executor::Task(std::forward<F>(task));
+  ScopedLauncher launcher_(std::move(wrapped), executor);
   launcher_.AddDependency(events);
 }
 
 // Runs `callback` when all `events` are ready.
 inline void RunWhenReady(absl::Span<const PjRtDeviceEventRef> events,
                          tsl::Executor::Task task) {
-  ExecuteWhenReady(events, nullptr, std::move(task));
+  ScopedLauncher launcher_(std::move(task), nullptr);
+  launcher_.AddDependency(events);
 }
 
 inline void RunWhenReady(PjRtDeviceEventSpan events, tsl::Executor::Task task) {
-  ExecuteWhenReady(events, nullptr, std::move(task));
+  ScopedLauncher launcher_(std::move(task), nullptr);
+  launcher_.AddDependency(events);
 }
 
 // Returns an error if any of the `events` have an error.
