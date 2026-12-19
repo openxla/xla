@@ -2224,9 +2224,10 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
       return in_out_alias_config.ParameterHasAlias(bias->parameter_number(),
                                                    /*param_index=*/{});
     }();
-    bool want_to_fuse_bias =
-        IsCublasLtMatmulF8(*gemm) || IsCublasLtMatmul(*gemm) ||
-        IsCublasLtGroupedMatmul(*gemm) || can_overwrite_bias;
+    const bool is_cublas_lt = IsCublasLtMatmulF8(*gemm) ||
+                              IsCublasLtMatmul(*gemm) ||
+                              IsCublasLtGroupedMatmul(*gemm);
+    bool want_to_fuse_bias = is_cublas_lt || can_overwrite_bias;
 
     auto gpu_config = gemm->backend_config<GpuBackendConfig>().value();
     GemmBackendConfig& config = GetMutableGemmBackendConfig(gpu_config);
@@ -2286,23 +2287,12 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
     fused_op->mutable_shape()->set_element_type(bias->shape().element_type());
     ABSL_RETURN_IF_ERROR(fused_op->set_backend_config(gpu_config));
 
-    // Choose whether the bias must alias the output. Legacy cublas GEMMs must
-    // operate in place and alias the bias with the output, whereas with
-    // cublasLt we can choose.
-    //
-    // Operating in place is always safe; copy-insertion will insert copies if
-    // necessary.  But (we assume) copying is slower than operating
-    // out-of-place, so for cublasLt (where we have the choice), we try to
-    // operate in place if we think it a copy won't be necessary.
-    //
-    // We assume that parameters are always read-only and therefore we'd need to
-    // copy if we were going to operate in place. (This is not quite true; the
-    // param could have input/output aliasing.)  We also assume that if there
-    // are other uses of the bias, we might need to copy.  (Again, not quite
-    // true if those uses all come before this operation.  But copy-insertion
-    // runs before scheduling, so it can't know and has to conservatively insert
-    // copies.)
-    if (can_overwrite_bias) {
+    // Legacy cublas GEMMs and ROCm hipBLASLt fallbacks rely on
+    // output_to_operand_aliasing to run in place. On CUDA, cublasLt natively
+    // accepts distinct C and D pointers and NVPTXAliasInfo::MayAlias lets
+    // CopyInsertion and BufferAssigner reuse the bias buffer in place whenever
+    // it is dead or donated without forcing copies when it is live.
+    if (can_overwrite_bias && !(gpu_version_.IsCuda() && is_cublas_lt)) {
       xla::Cast<HloCustomCallInstruction>(fused_op.get())
           ->set_output_to_operand_aliasing({{{}, {bias_operand_index, {}}}});
     }

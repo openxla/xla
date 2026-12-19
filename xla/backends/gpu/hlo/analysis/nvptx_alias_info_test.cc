@@ -120,6 +120,94 @@ ENTRY main {
   ExpectOptionalFalse(MayAlias(matmul, matmul->operand(2), {0}));
 }
 
+TEST_F(NVPTXAliasInfoTest, BufferCannotBeSharedWhenBetaIsZero) {
+  const char* const kModuleString = R"(
+HloModule m
+
+ENTRY main {
+  lhs = f32[20,20]{1,0} parameter(0)
+  rhs = f32[20,30]{1,0} parameter(1)
+  ROOT cublas-lt-matmul = (f32[20,30]{1,0}, s8[33554432]{0}) custom-call(lhs, rhs), custom_call_target="__cublas$lt$matmul", backend_config={"gemm_backend_config":{"selected_algorithm":"0","alpha_real":1,"beta":0,"dot_dimension_numbers":{"lhs_contracting_dimensions":["1"],"rhs_contracting_dimensions":["0"],"lhs_batch_dimensions":[],"rhs_batch_dimensions":[]},"alpha_imag":0,"precision_config":{"operand_precision":["HIGHEST","HIGHEST"],"algorithm":"ALG_UNSET"},"epilogue":"DEFAULT","lhs_stride":"400","rhs_stride":"600","grad_x":false,"grad_y":false,"damax_output":false}}
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::HloModule> module,
+                       ParseAndReturnVerifiedModule(kModuleString));
+  HloInstruction* matmul = module->entry_computation()->root_instruction();
+  ExpectOptionalFalse(MayAlias(matmul, matmul->operand(0), {0}));
+  ExpectOptionalFalse(MayAlias(matmul, matmul->operand(1), {0}));
+}
+
+TEST_F(NVPTXAliasInfoTest, BufferCanBeSharedForFp8BiasMatmul) {
+  const char* const kModuleString = R"(
+HloModule m
+
+ENTRY main {
+  lhs = f8e4m3fn[16,32]{1,0} parameter(0)
+  rhs = f8e4m3fn[16,32]{1,0} parameter(1)
+  bias = f32[16,16]{1,0} parameter(2)
+  a_scale = f32[] parameter(3)
+  b_scale = f32[] parameter(4)
+  ROOT cublas-lt-matmul = (f32[16,16]{1,0}, s8[33554432]{0}) custom-call(lhs, rhs, bias, a_scale, b_scale), custom_call_target="__cublas$lt$matmul$f8", backend_config={"gemm_backend_config":{"selected_algorithm":"0","alpha_real":1,"beta":1,"dot_dimension_numbers":{"lhs_contracting_dimensions":["1"],"rhs_contracting_dimensions":["1"],"lhs_batch_dimensions":[],"rhs_batch_dimensions":[]},"alpha_imag":0,"precision_config":{"operand_precision":["DEFAULT","DEFAULT"],"algorithm":"ALG_UNSET"},"epilogue":"DEFAULT","lhs_stride":"512","rhs_stride":"512","grad_x":false,"grad_y":false,"damax_output":false}}
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::HloModule> module,
+                       ParseAndReturnVerifiedModule(kModuleString));
+  HloInstruction* matmul = module->entry_computation()->root_instruction();
+  ExpectOptionalFalse(MayAlias(matmul, matmul->operand(0), {0}));
+  ExpectOptionalFalse(MayAlias(matmul, matmul->operand(1), {0}));
+  ExpectOptionalTrue(MayAlias(matmul, matmul->operand(2), {0}));
+  ExpectOptionalFalse(MayAlias(matmul, matmul->operand(2), {1}));
+  ExpectOptionalFalse(MayAlias(matmul, matmul->operand(3), {0}));
+  ExpectOptionalFalse(MayAlias(matmul, matmul->operand(4), {0}));
+}
+
+TEST_F(NVPTXAliasInfoTest,
+       MismatchedElementTypeCannotBeSharedForFp8BiasMatmul) {
+  const char* const kModuleString = R"(
+HloModule m
+
+ENTRY main {
+  lhs = f8e4m3fn[16,32]{1,0} parameter(0)
+  rhs = f8e4m3fn[16,32]{1,0} parameter(1)
+  bias = bf16[16,16]{1,0} parameter(2)
+  a_scale = f32[] parameter(3)
+  b_scale = f32[] parameter(4)
+  d_scale = f32[] parameter(5)
+  ROOT cublas-lt-matmul = (f8e4m3fn[16,16]{1,0}, s8[33554432]{0}) custom-call(lhs, rhs, bias, a_scale, b_scale, d_scale), custom_call_target="__cublas$lt$matmul$f8", backend_config={"gemm_backend_config":{"selected_algorithm":"0","alpha_real":1,"beta":1,"dot_dimension_numbers":{"lhs_contracting_dimensions":["1"],"rhs_contracting_dimensions":["1"],"lhs_batch_dimensions":[],"rhs_batch_dimensions":[]},"alpha_imag":0,"precision_config":{"operand_precision":["DEFAULT","DEFAULT"],"algorithm":"ALG_UNSET"},"epilogue":"DEFAULT","lhs_stride":"512","rhs_stride":"512","grad_x":false,"grad_y":false,"damax_output":false}}
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::HloModule> module,
+                       ParseAndReturnVerifiedModule(kModuleString));
+  HloInstruction* matmul = module->entry_computation()->root_instruction();
+  ExpectOptionalFalse(MayAlias(matmul, matmul->operand(2), {0}));
+}
+
+TEST_F(NVPTXAliasInfoTest, BufferCanBeSharedForGroupedBiasMatmul) {
+  const char* const kModuleString = R"(
+HloModule m
+
+ENTRY main {
+  lhs = f32[20,20]{1,0} parameter(0)
+  rhs = f32[2,20,30]{2,1,0} parameter(1)
+  group_sizes = s32[2]{0} parameter(2)
+  bias = f32[20,30]{1,0} parameter(3)
+  ROOT cublas-lt-grouped-matmul = (f32[20,30]{1,0}, s8[33554432]{0}) custom-call(lhs, rhs, group_sizes, bias), custom_call_target="__cublas$lt$groupedMatmul", backend_config={"grouped_gemm_backend_config":{"gemm_backend_config":{"selected_algorithm":"0","alpha_real":1,"beta":1,"dot_dimension_numbers":{"lhs_contracting_dimensions":["1"],"rhs_contracting_dimensions":["1"],"lhs_batch_dimensions":[],"rhs_batch_dimensions":[]},"alpha_imag":0,"precision_config":{"operand_precision":["DEFAULT","DEFAULT"],"algorithm":"ALG_UNSET"},"epilogue":"DEFAULT","grad_x":false,"grad_y":false,"damax_output":false},"ragged_dot_dimension_numbers":{"dot_dimension_numbers":{"lhs_contracting_dimensions":["1"],"rhs_contracting_dimensions":["1"],"lhs_batch_dimensions":[],"rhs_batch_dimensions":[]},"lhs_ragged_dimensions":["0"],"rhs_group_dimensions":["0"]}}}
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::HloModule> module,
+                       ParseAndReturnVerifiedModule(kModuleString));
+  HloInstruction* matmul = module->entry_computation()->root_instruction();
+  ExpectOptionalFalse(MayAlias(matmul, matmul->operand(0), {0}));
+  ExpectOptionalFalse(MayAlias(matmul, matmul->operand(1), {0}));
+  ExpectOptionalFalse(MayAlias(matmul, matmul->operand(2), {0}));
+  ExpectOptionalTrue(MayAlias(matmul, matmul->operand(3), {0}));
+  ExpectOptionalFalse(MayAlias(matmul, matmul->operand(3), {1}));
+}
+
 TEST_F(NVPTXAliasInfoTest, VariadicAllReduceSharesOnlyUniqueMatchingOperands) {
   const char* const kDistinctModuleString = R"(
 HloModule m
