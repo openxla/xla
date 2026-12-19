@@ -128,6 +128,7 @@ xla_cc_test(
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
@@ -246,15 +247,12 @@ cc_library(
 xla_cc_test(
     name = "key_value_store_test",
     srcs = ["key_value_store_test.cc"],
-    tags = if_oss([
-        "manual",
-        "no_oss",
-    ]),  # no status matchers in OSS.
     deps = [
         ":coordination_service_proto_cc",
         ":key_value_store",
         "//xla/tsl/platform:test",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
