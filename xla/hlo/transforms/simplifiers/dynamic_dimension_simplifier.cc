@@ -22,84 +22,182 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/ir/hlo_schedule.h"
+#include "xla/layout.h"
 #include "xla/shape.h"
 #include "xla/status_macros.h"
 
 namespace xla {
 namespace {
 
-// Concat(Concat(A, B), C) => Concat(A, B, C)
-absl::StatusOr<bool> ConcatForwarding(HloInstruction* concat) {
-  if (concat->opcode() != HloOpcode::kConcatenate) {
+bool HasCompatibleForwardingLayout(const Shape& from, const Shape& to) {
+  if (!from.IsArray() || !to.IsArray()) {
     return false;
   }
-  bool changed = false;
+  const int64_t from_memory_space = from.has_layout()
+                                        ? from.layout().memory_space()
+                                        : Layout::kDefaultMemorySpace;
+  const int64_t to_memory_space = to.has_layout() ? to.layout().memory_space()
+                                                  : Layout::kDefaultMemorySpace;
+  const int64_t from_element_bits =
+      from.has_layout() ? from.layout().element_size_in_bits() : 0;
+  const int64_t to_element_bits =
+      to.has_layout() ? to.layout().element_size_in_bits() : 0;
+  return from_memory_space == to_memory_space &&
+         from_element_bits == to_element_bits;
+}
 
-  auto parent = concat->parent();
-  std::vector<HloInstruction*> new_operands;
-  for (HloInstruction* operand : concat->operands()) {
-    if (operand->opcode() != HloOpcode::kConcatenate ||
-        operand->concatenate_dimension() != concat->concatenate_dimension()) {
-      new_operands.push_back(operand);
-    } else {
-      changed = true;
-      for (HloInstruction* operand_operand : operand->operands()) {
-        new_operands.push_back(operand_operand);
-      }
+HloInstructionSequence* MaybeScheduledSequence(HloComputation* comp) {
+  HloModule* module = comp->parent();
+  if (module != nullptr && module->has_schedule() &&
+      module->schedule().is_computation_scheduled(comp)) {
+    return &module->schedule().GetOrCreateSequence(comp);
+  }
+  return nullptr;
+}
+
+absl::StatusOr<bool> ForwardAndRemove(HloInstruction* inst,
+                                      HloInstruction* replacement) {
+  if (inst == replacement || inst->IsDead() || inst->HasControlDependencies() ||
+      !HasCompatibleForwardingLayout(inst->shape(), replacement->shape())) {
+    return false;
+  }
+  HloComputation* parent = inst->parent();
+  ABSL_RETURN_IF_ERROR(inst->ReplaceAllUsesWith(replacement));
+  if (HloInstructionSequence* seq = MaybeScheduledSequence(parent);
+      seq != nullptr) {
+    seq->remove_instruction(inst);
+  }
+  ABSL_RETURN_IF_ERROR(parent->RemoveInstruction(inst));
+  return true;
+}
+
+bool CanInlineConcatOperand(const HloInstruction* concat,
+                            const HloInstruction* operand) {
+  if (operand == concat || operand->opcode() != HloOpcode::kConcatenate ||
+      operand->concatenate_dimension() != concat->concatenate_dimension() ||
+      operand->operand_count() == 0 || operand->HasControlDependencies() ||
+      operand->shape().element_type() != concat->shape().element_type() ||
+      !HasCompatibleForwardingLayout(concat->shape(), operand->shape())) {
+    return false;
+  }
+  for (const HloInstruction* nested : operand->operands()) {
+    if (nested->shape().element_type() != concat->shape().element_type() ||
+        !HasCompatibleForwardingLayout(concat->shape(), nested->shape())) {
+      return false;
     }
   }
-  if (changed) {
-    auto new_concat = parent->AddInstruction(HloInstruction::CreateConcatenate(
-        concat->shape(), new_operands, concat->concatenate_dimension()));
-    ABSL_RETURN_IF_ERROR(parent->ReplaceInstruction(concat, new_concat));
+  return true;
+}
+
+// Concat(Concat(A, B), C) => Concat(A, B, C)
+absl::StatusOr<bool> ConcatForwarding(HloInstruction* concat) {
+  if (concat->opcode() != HloOpcode::kConcatenate || concat->IsDead() ||
+      !concat->shape().IsArray()) {
+    return false;
   }
-  return changed;
+  std::vector<HloInstruction*> new_operands;
+  new_operands.reserve(concat->operand_count());
+  std::vector<HloInstruction*> inlined_operands;
+  absl::flat_hash_set<HloInstruction*> seen_inlined;
+  for (HloInstruction* operand : concat->operands()) {
+    if (!CanInlineConcatOperand(concat, operand)) {
+      new_operands.push_back(operand);
+      continue;
+    }
+    if (seen_inlined.insert(operand).second) {
+      inlined_operands.push_back(operand);
+    }
+    new_operands.insert(new_operands.end(), operand->operands().begin(),
+                        operand->operands().end());
+  }
+  if (inlined_operands.empty()) {
+    return false;
+  }
+
+  HloComputation* parent = concat->parent();
+  HloInstruction* new_concat =
+      parent->AddInstruction(HloInstruction::CreateConcatenate(
+          concat->shape(), new_operands, concat->concatenate_dimension()));
+  new_concat->set_metadata(concat->metadata());
+  if (concat->has_backend_config()) {
+    new_concat->CopyBackendConfigFrom(concat);
+  }
+  new_concat->set_statistics_viz(concat->statistics_viz());
+
+  HloInstructionSequence* seq = MaybeScheduledSequence(parent);
+  if (seq != nullptr && seq->contains(concat)) {
+    seq->replace_instruction(concat, new_concat);
+  }
+  ABSL_ASSIGN_OR_RETURN(bool replaced, parent->ReplaceInstruction(
+                                           concat, new_concat,
+                                           /*preserve_sharding=*/false,
+                                           /*relay_control_dependency=*/true,
+                                           /*remove_unused_operands=*/false));
+  TF_RET_CHECK(replaced);
+  for (HloInstruction* inner : inlined_operands) {
+    if (inner->parent() == parent && inner->IsDead()) {
+      if (seq != nullptr) {
+        seq->remove_instruction(inner);
+      }
+      ABSL_RETURN_IF_ERROR(parent->RemoveInstruction(inner));
+    }
+  }
+  return true;
 }
 
 // Slice(Concat(A1, A2, ..., An, ...), [n:n+1]) => An
 absl::StatusOr<bool> SliceConcatForwarding(HloInstruction* slice) {
-  if (slice->opcode() != HloOpcode::kSlice) {
+  if (slice->opcode() != HloOpcode::kSlice || slice->IsDead() ||
+      slice->HasControlDependencies()) {
     return false;
   }
-  auto concat = slice->mutable_operand(0);
-  if (concat->opcode() != HloOpcode::kConcatenate) {
+  HloInstruction* concat = slice->mutable_operand(0);
+  if (concat->opcode() != HloOpcode::kConcatenate ||
+      !concat->control_predecessors().empty()) {
+    return false;
+  }
+  const Shape& slice_shape = slice->shape();
+  if (!slice_shape.IsArray() || slice_shape.dimensions().size() != 1 ||
+      !concat->shape().IsArray() || concat->shape().dimensions().size() != 1 ||
+      concat->shape().element_type() != slice_shape.element_type() ||
+      concat->concatenate_dimension() != 0 ||
+      slice->slice_starts().size() != 1 || slice->slice_limits().size() != 1 ||
+      slice->slice_strides().size() != 1 || slice->slice_strides(0) != 1 ||
+      slice_shape.is_dynamic_dimension(0)) {
     return false;
   }
 
-  if (slice->shape().dimensions().size() != 1) {
-    // Slice concat forwarding only work for size 1 tensor.
+  const int64_t slice_size = slice_shape.dimensions(0);
+  const int64_t slice_start = slice->slice_starts(0);
+  const int64_t slice_limit = slice->slice_limits(0);
+  if (slice_size < 0 || slice_start < 0 || slice_limit < slice_start ||
+      slice_limit - slice_start != slice_size) {
     return false;
   }
-
-  int64_t concat_dim = concat->concatenate_dimension();
-
-  std::vector<HloInstruction*> new_operands;
   int64_t size_so_far = 0;
-  int64_t slice_size = slice->shape().dimensions(concat_dim);
-  if (slice_size != slice->slice_limits(0) - slice->slice_starts(0)) {
-    return false;
-  }
-  if (slice->slice_strides(0) != 1) {
-    return false;
-  }
-  if (slice->shape().is_dynamic_dimension(concat_dim)) {
-    return false;
-  }
   for (HloInstruction* operand : concat->operands()) {
-    if (operand->shape().is_dynamic_dimension(concat_dim)) {
+    const Shape& op_shape = operand->shape();
+    if (!op_shape.IsArray() || op_shape.dimensions().size() != 1 ||
+        op_shape.element_type() != slice_shape.element_type() ||
+        op_shape.is_dynamic_dimension(0)) {
       return false;
     }
-    if (size_so_far == slice->slice_starts(0) &&
-        operand->shape().dimensions(0) == slice_size) {
-      // Found an operand that can be forwarded.
-      ABSL_RETURN_IF_ERROR(slice->ReplaceAllUsesWith(operand));
-      return true;
+    const int64_t op_size = op_shape.dimensions(0);
+    if (op_size < 0) {
+      return false;
     }
-    size_so_far += operand->shape().dimensions(concat_dim);
+    if (size_so_far == slice_start && op_size == slice_size) {
+      return ForwardAndRemove(slice, operand);
+    }
+    if (op_size > slice_start - size_so_far) {
+      return false;
+    }
+    size_so_far += op_size;
   }
-
   return false;
 }
 
@@ -108,27 +206,24 @@ absl::StatusOr<bool> ReshapeBroadcastForwarding(HloInstruction* reshape) {
   if (reshape->opcode() != HloOpcode::kReshape) {
     return false;
   }
-  auto broadcast = reshape->mutable_operand(0);
-  if (broadcast->opcode() != HloOpcode::kBroadcast) {
+  HloInstruction* broadcast = reshape->mutable_operand(0);
+  if (broadcast->opcode() != HloOpcode::kBroadcast ||
+      !broadcast->control_predecessors().empty()) {
     return false;
   }
-
-  if (reshape->shape().dimensions().size() != 0) {
+  if (!reshape->shape().IsArray() || !reshape->shape().dimensions().empty() ||
+      !broadcast->shape().IsArray() ||
+      broadcast->shape().dimensions().size() != 1 ||
+      broadcast->shape().dimensions(0) != 1 ||
+      broadcast->shape().is_dynamic()) {
     return false;
   }
-
-  if (broadcast->shape().dimensions().size() != 1) {
+  HloInstruction* operand = broadcast->mutable_operand(0);
+  if (!operand->shape().IsArray() || !operand->shape().dimensions().empty() ||
+      operand->shape().element_type() != reshape->shape().element_type()) {
     return false;
   }
-
-  if (broadcast->mutable_operand(0)->shape().dimensions().size() != 0) {
-    return false;
-  }
-
-  ABSL_RETURN_IF_ERROR(
-      reshape->ReplaceAllUsesWith(broadcast->mutable_operand(0)));
-
-  return true;
+  return ForwardAndRemove(reshape, operand);
 }
 
 // Reshape(Reshape(A, []->[1]), [1]->[]) ==> A
@@ -136,19 +231,21 @@ absl::StatusOr<bool> ReshapeReshapeForwarding(HloInstruction* reshape) {
   if (reshape->opcode() != HloOpcode::kReshape) {
     return false;
   }
-  auto reshape_2 = reshape->mutable_operand(0);
-  if (reshape_2->opcode() != HloOpcode::kReshape) {
+  HloInstruction* reshape_2 = reshape->mutable_operand(0);
+  if (reshape_2->opcode() != HloOpcode::kReshape ||
+      !reshape_2->control_predecessors().empty()) {
     return false;
   }
-
-  if (!Shape::Equal().IgnoreLayout()(reshape->shape(),
-                                     reshape_2->operand(0)->shape())) {
+  const Shape& out_shape = reshape->shape();
+  const Shape& mid_shape = reshape_2->shape();
+  if (!Shape::Equal().IgnoreLayout()(out_shape,
+                                     reshape_2->operand(0)->shape()) ||
+      out_shape.is_static() != mid_shape.is_static() ||
+      (out_shape.dimensions() == mid_shape.dimensions() &&
+       out_shape.dynamic_dimensions() != mid_shape.dynamic_dimensions())) {
     return false;
   }
-  ABSL_RETURN_IF_ERROR(
-      reshape->ReplaceAllUsesWith(reshape_2->mutable_operand(0)));
-
-  return true;
+  return ForwardAndRemove(reshape, reshape_2->mutable_operand(0));
 }
 
 // Convert(A, T->T) ==> A
@@ -156,12 +253,11 @@ absl::StatusOr<bool> IdentityConvertRemoving(HloInstruction* convert) {
   if (convert->opcode() != HloOpcode::kConvert) {
     return false;
   }
-  auto operand = convert->mutable_operand(0);
-  if (Shape::Equal().IgnoreLayout()(convert->shape(), operand->shape())) {
-    ABSL_RETURN_IF_ERROR(convert->ReplaceAllUsesWith(operand));
-    return true;
+  HloInstruction* operand = convert->mutable_operand(0);
+  if (!Shape::Equal().IgnoreLayout()(convert->shape(), operand->shape())) {
+    return false;
   }
-  return false;
+  return ForwardAndRemove(convert, operand);
 }
 
 // Reshape(A, S->S) ==> A
@@ -169,10 +265,35 @@ absl::StatusOr<bool> IdentityReshapeRemoving(HloInstruction* reshape) {
   if (reshape->opcode() != HloOpcode::kReshape) {
     return false;
   }
-  auto operand = reshape->mutable_operand(0);
-  if (Shape::Equal().IgnoreLayout()(reshape->shape(), operand->shape())) {
-    ABSL_RETURN_IF_ERROR(reshape->ReplaceAllUsesWith(operand));
-    return true;
+  HloInstruction* operand = reshape->mutable_operand(0);
+  if (!Shape::Equal().IgnoreLayout()(reshape->shape(), operand->shape())) {
+    return false;
+  }
+  return ForwardAndRemove(reshape, operand);
+}
+
+bool HasSimplifiableOpcode(const HloComputation* comp) {
+  int64_t concat_count = 0;
+  bool has_slice = false;
+  for (HloInstructionInfo info : comp->instructions_with_info()) {
+    switch (info.opcode()) {
+      case HloOpcode::kReshape:
+      case HloOpcode::kConvert:
+        return true;
+      case HloOpcode::kConcatenate:
+        if (++concat_count >= 2 || has_slice) {
+          return true;
+        }
+        break;
+      case HloOpcode::kSlice:
+        has_slice = true;
+        if (concat_count >= 1) {
+          return true;
+        }
+        break;
+      default:
+        break;
+    }
   }
   return false;
 }
@@ -186,42 +307,41 @@ absl::StatusOr<bool> DynamicDimensionSimplifier::RunImpl(
                         module->ToString());
   bool changed = false;
 
-  for (auto* comp : module->MakeNonfusionComputations(execution_threads)) {
-    for (auto* inst : comp->MakeInstructionPostOrder()) {
-      ABSL_ASSIGN_OR_RETURN(bool local_changed, ConcatForwarding(inst));
-      changed |= local_changed;
+  for (HloComputation* comp :
+       module->MakeNonfusionComputations(execution_threads)) {
+    if (!HasSimplifiableOpcode(comp)) {
+      continue;
     }
-  }
-
-  for (auto* comp : module->MakeNonfusionComputations(execution_threads)) {
-    for (auto* inst : comp->MakeInstructionPostOrder()) {
-      ABSL_ASSIGN_OR_RETURN(bool local_changed, SliceConcatForwarding(inst));
-      changed |= local_changed;
-    }
-  }
-
-  for (auto* comp : module->MakeNonfusionComputations(execution_threads)) {
-    for (auto* inst : comp->MakeInstructionPostOrder()) {
-      ABSL_ASSIGN_OR_RETURN(bool local_changed,
-                            ReshapeBroadcastForwarding(inst));
-      changed |= local_changed;
-    }
-  }
-  for (auto* comp : module->MakeNonfusionComputations(execution_threads)) {
-    for (auto* inst : comp->MakeInstructionPostOrder()) {
-      ABSL_ASSIGN_OR_RETURN(bool local_changed, ReshapeReshapeForwarding(inst));
-      changed |= local_changed;
-    }
-  }
-  for (auto* comp : module->MakeNonfusionComputations(execution_threads)) {
-    for (auto* inst : comp->MakeInstructionPostOrder()) {
-      ABSL_ASSIGN_OR_RETURN(bool local_changed, IdentityConvertRemoving(inst));
-      changed |= local_changed;
-    }
-  }
-  for (auto* comp : module->MakeNonfusionComputations(execution_threads)) {
-    for (auto* inst : comp->MakeInstructionPostOrder()) {
-      ABSL_ASSIGN_OR_RETURN(bool local_changed, IdentityReshapeRemoving(inst));
+    for (HloInstruction* inst : comp->MakeInstructionPostOrder()) {
+      bool local_changed = false;
+      switch (inst->opcode()) {
+        case HloOpcode::kConcatenate: {
+          ABSL_ASSIGN_OR_RETURN(local_changed, ConcatForwarding(inst));
+          break;
+        }
+        case HloOpcode::kSlice: {
+          ABSL_ASSIGN_OR_RETURN(local_changed, SliceConcatForwarding(inst));
+          break;
+        }
+        case HloOpcode::kConvert: {
+          ABSL_ASSIGN_OR_RETURN(local_changed, IdentityConvertRemoving(inst));
+          break;
+        }
+        case HloOpcode::kReshape: {
+          ABSL_ASSIGN_OR_RETURN(local_changed, IdentityReshapeRemoving(inst));
+          if (!local_changed) {
+            ABSL_ASSIGN_OR_RETURN(local_changed,
+                                  ReshapeBroadcastForwarding(inst));
+          }
+          if (!local_changed) {
+            ABSL_ASSIGN_OR_RETURN(local_changed,
+                                  ReshapeReshapeForwarding(inst));
+          }
+          break;
+        }
+        default:
+          break;
+      }
       changed |= local_changed;
     }
   }
