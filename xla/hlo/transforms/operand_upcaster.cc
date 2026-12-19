@@ -25,6 +25,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/primitive_util.h"
 #include "xla/service/hlo_creation_utils.h"
 #include "xla/service/shape_inference.h"
 #include "xla/shape.h"
@@ -75,18 +76,49 @@ bool OperandUpcaster::InstructionMatchesPattern(HloInstruction* instruction) {
 absl::StatusOr<HloInstruction*> OperandUpcaster::ExpandInstruction(
     HloInstruction* instruction) {
   auto type = instruction->shape().element_type();
+  // When the output float type cannot losslessly represent the operands,
+  // accumulate in f32 and convert the result back to the output type.
+  if ((!primitive_util::CastPreservesValues(
+           instruction->operand(0)->shape().element_type(), type) ||
+       !primitive_util::CastPreservesValues(
+           instruction->operand(1)->shape().element_type(), type)) &&
+      instruction->precision_config().algorithm() ==
+          PrecisionConfig::ALG_UNSET &&
+      primitive_util::IsFloatingPointType(type) &&
+      primitive_util::CastPreservesValues(type, F32)) {
+    type = F32;
+  }
 
   for (int i : {0, 1}) {
     auto* operand = instruction->mutable_operand(i);
     if (operand->shape().element_type() == type) {
       continue;
     }
-    auto upcast_shape = operand->shape();
-    upcast_shape.set_element_type(type);
+    Shape upcast_shape = ShapeUtil::ChangeElementType(operand->shape(), type);
+    if (upcast_shape.has_layout() &&
+        upcast_shape.layout().element_size_in_bits() != 0) {
+      ShapeUtil::UpdateElementSizeInBits(&upcast_shape,
+                                         /*pack_subbyte_types=*/true);
+    }
     auto* convert_inst = instruction->AddInstruction(
         HloInstruction::CreateConvert(upcast_shape, operand));
     ABSL_RETURN_IF_ERROR(
         instruction->ReplaceOperandWithDifferentShape(i, convert_inst));
+  }
+  if (type != instruction->shape().element_type()) {
+    HloInstruction* convert = instruction->AddInstruction(
+        HloInstruction::CreateConvert(instruction->shape(), instruction));
+    convert->CopyOriginalValue(instruction);
+    instruction->set_original_value(nullptr);
+    *instruction->mutable_shape() =
+        ShapeUtil::ChangeElementType(instruction->shape(), type);
+    ABSL_RETURN_IF_ERROR(
+        instruction->ReplaceAllUsesWithDifferentShape(convert));
+    while (!instruction->control_successors().empty()) {
+      HloInstruction* successor = instruction->control_successors().front();
+      ABSL_RETURN_IF_ERROR(convert->AddControlDependencyTo(successor));
+      ABSL_RETURN_IF_ERROR(instruction->RemoveControlDependencyTo(successor));
+    }
   }
   return nullptr;
 }
