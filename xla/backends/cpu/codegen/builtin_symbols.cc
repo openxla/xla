@@ -61,8 +61,6 @@ using BF16ABIType = uint16_t;
 #endif
 // Converts an F32 value to a BF16.
 BF16ABIType __truncsfbf2(float);
-// Converts an F64 value to a BF16.
-BF16ABIType __truncdfbf2(double);
 
 #if defined(__APPLE__) || defined(__s390x__)
 // Converts an F32 value to a F16.
@@ -72,6 +70,8 @@ float __extendhfsf2(uint16_t a);
 #endif  // defined(__APPLE__) || defined(__s390x__)
 
 }  // extern "C"
+
+BF16ABIType BuiltinTruncDfBf2(double);
 
 namespace {
 
@@ -123,7 +123,7 @@ Registry CreateRegistry() {
   registry["__gnu_h2f_ieee"] = SymbolAddress(__gnu_h2f_ieee);
 
   registry["__truncdfhf2"] = SymbolAddress(__truncdfhf2);
-  registry["__truncdfbf2"] = SymbolAddress(__truncdfbf2);
+  registry["__truncdfbf2"] = SymbolAddress(BuiltinTruncDfBf2);
   registry["__truncsfbf2"] = SymbolAddress(__truncsfbf2);
 
   registry["__powisf2"] = SymbolAddress(__powisf2);

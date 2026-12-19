@@ -766,6 +766,89 @@ TEST_F(ConvertTest, ConvertF32BF16) {
   }
 }
 
+TEST_F(ConvertTest, CpuF64ToBF16RoundsOnce) {
+  if (!test_runner().HasProperty(HloRunnerPropertyTag::kCpu)) {
+    GTEST_SKIP() << "Checks the CPU BF16 conversion path.";
+  }
+
+  const double normal_midpoint = 0x1.01p0;     // 1 + 2^-8 (even bf16 neighbor)
+  const double odd_midpoint = 0x1.03p0;        // 1 + 3*2^-8 (odd bf16 neighbor)
+  const double subnormal_midpoint = 0x1p-134;  // halfway between 0 and 2^-133
+  const double overflow_midpoint = 0x1.ffp127;
+  const double inf = std::numeric_limits<double>::infinity();
+  std::vector<double> inputs;
+  for (double midpoint :
+       {normal_midpoint, odd_midpoint, subnormal_midpoint, overflow_midpoint}) {
+    inputs.insert(inputs.end(), {std::nextafter(midpoint, 0.0), midpoint,
+                                 std::nextafter(midpoint, inf)});
+  }
+  const std::vector<uint16_t> positive_bits = {
+      0x3f80, 0x3f80, 0x3f81,  // normal even midpoint
+      0x3f81, 0x3f82, 0x3f82,  // normal odd midpoint
+      0x0000, 0x0000, 0x0001,  // subnormal midpoint
+      0x7f7f, 0x7f80, 0x7f80,  // overflow midpoint
+  };
+  std::vector<uint16_t> expected_bits = positive_bits;
+  const int pos_count = static_cast<int>(positive_bits.size());
+  for (int i = 0; i < pos_count; ++i) {
+    inputs.push_back(-inputs[i]);
+    expected_bits.push_back(positive_bits[i] | 0x8000);
+  }
+  // Odd-f32 value just above a bf16 midpoint (catches missing is_even guard).
+  inputs.push_back(1.0 + 0x1p-8 + 0x1p-24 + 0x1p-40);
+  expected_bits.push_back(0x3f81);
+
+  // Pass the values as inputs to exercise the backend, not constant folding.
+  Literal input = LiteralUtil::CreateR1<double>(inputs);
+  XlaBuilder builder(TestName());
+  auto param = Parameter(&builder, 0, input.shape(), "param");
+  BitcastConvertType(ConvertElementType(param, BF16), U16);
+  ComputeAndCompareR1<uint16_t>(&builder, expected_bits, {&input});
+}
+
+TEST_F(ConvertTest, CpuWideIntToBF16RoundsOnce) {
+  if (!test_runner().HasProperty(HloRunnerPropertyTag::kCpu)) {
+    GTEST_SKIP() << "Checks the CPU wide-int to BF16 conversion path.";
+  }
+
+  // 16842753 = 2^24 + 2^16 + 1, just above the bf16 midpoint 2^24 + 2^16.
+  // Going through f32 rounds it down to 16777216 (0x4b80) instead of 0x4b81.
+  {
+    Literal input_s32 = LiteralUtil::CreateR1<int32_t>(
+        {16842752, 16842753, -16842752, -16842753});
+    XlaBuilder builder(TestName());
+    auto param = Parameter(&builder, 0, input_s32.shape(), "param");
+    BitcastConvertType(ConvertElementType(param, BF16), U16);
+    ComputeAndCompareR1<uint16_t>(
+        &builder, {0x4b80, 0x4b81, 0xcb80, 0xcb81}, {&input_s32});
+  }
+  {
+    Literal input_u32 = LiteralUtil::CreateR1<uint32_t>({16842752u, 16842753u});
+    XlaBuilder builder(TestName());
+    auto param = Parameter(&builder, 0, input_u32.shape(), "param");
+    BitcastConvertType(ConvertElementType(param, BF16), U16);
+    ComputeAndCompareR1<uint16_t>(&builder, {0x4b80, 0x4b81}, {&input_u32});
+  }
+  {
+    const int64_t mid = (int64_t{1} << 55) + (int64_t{1} << 47);
+    Literal input_s64 =
+        LiteralUtil::CreateR1<int64_t>({mid, mid + 1, -mid, -(mid + 1)});
+    XlaBuilder builder(TestName());
+    auto param = Parameter(&builder, 0, input_s64.shape(), "param");
+    BitcastConvertType(ConvertElementType(param, BF16), U16);
+    ComputeAndCompareR1<uint16_t>(
+        &builder, {0x5b00, 0x5b01, 0xdb00, 0xdb01}, {&input_s64});
+  }
+  {
+    const uint64_t mid = (uint64_t{1} << 55) + (uint64_t{1} << 47);
+    Literal input_u64 = LiteralUtil::CreateR1<uint64_t>({mid, mid + 1});
+    XlaBuilder builder(TestName());
+    auto param = Parameter(&builder, 0, input_u64.shape(), "param");
+    BitcastConvertType(ConvertElementType(param, BF16), U16);
+    ComputeAndCompareR1<uint16_t>(&builder, {0x5b00, 0x5b01}, {&input_u64});
+  }
+}
+
 TYPED_TEST(ConvertTestT, ConvertFPToPred) {
   XlaBuilder builder(this->TestName());
   using FP = TypeParam;
