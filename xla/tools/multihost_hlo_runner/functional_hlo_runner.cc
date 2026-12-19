@@ -51,6 +51,8 @@ limitations under the License.
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
+#include "tsl/profiler/lib/traceme.h"
+#include "tsl/profiler/lib/traceme_encode.h"
 #include "xla/client/executable_build_options.h"
 #include "xla/debug_options_flags.h"
 #include "xla/future.h"
@@ -733,6 +735,12 @@ absl::StatusOr<PerDeviceLiteralVecType> RunInternal(
           ABSL_RETURN_IF_ERROR(execute_once());
         }
       } else {
+        // Group each repeat's host and device events as a profiled step
+        // (no-op when inactive; also works with externally attached profilers).
+        tsl::profiler::TraceMe trace_me([repeat] {
+          return tsl::profiler::TraceMeEncode(
+              "TraceContext", {{"step_num", repeat}, {"_r", 1}});
+        });
         ABSL_RETURN_IF_ERROR(execute_once());
       }
       // Close any active profiler session before recreating argument buffers on
