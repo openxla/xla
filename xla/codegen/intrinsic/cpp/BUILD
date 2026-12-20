@@ -55,6 +55,9 @@ cc_binary(
     srcs = ["embed_bitcode.cc"],
     defines = if_llvm_aarch32_available(["TF_LLVM_AARCH32_AVAILABLE=1"]) + [
         "TF_LLVM_AARCH64_AVAILABLE=1",
+        # copybara:uncomment_begin(google-only)
+        # "TF_LLVM_RISCV_AVAILABLE=1",
+        # copybara:uncomment_end
     ] + if_llvm_hexagon_available([
         "TF_LLVM_HEXAGON_AVAILABLE=1",
     ]) + if_llvm_powerpc_available([
@@ -65,16 +68,20 @@ cc_binary(
         "TF_LLVM_X86_AVAILABLE=1",
     ]),
     deps = [
-        "//xla/util:embedded_constant_buffers",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
         "@llvm-project//llvm:AArch64CodeGen",  # build_cleaner: keep
         "@llvm-project//llvm:BitWriter",
         "@llvm-project//llvm:Core",
         "@llvm-project//llvm:IRReader",
         "@llvm-project//llvm:Object",
+        # copybara:uncomment_begin(google-only)
+        # "@llvm-project//llvm:RISCVCodeGen",  # build_cleaner: keep
+        # copybara:uncomment_end
         "@llvm-project//llvm:Support",
         "@llvm-project//llvm:TargetParser",
+        "//xla/util:embedded_constant_buffers",
     ] + if_llvm_aarch32_available([
         "@llvm-project//llvm:ARMCodeGen",
     ]) + if_llvm_hexagon_available([

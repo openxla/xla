@@ -114,14 +114,21 @@ cc_library(
 xla_cc_test(
     name = "embedded_constant_buffers_test",
     srcs = ["embedded_constant_buffers_test.cc"],
+    # copybara:uncomment_begin(google-only)
+    # local_defines = ["TF_LLVM_RISCV_AVAILABLE=1"],
+    # copybara:uncomment_end
     deps = [
         ":embedded_constant_buffers",
-        "//xla/service/cpu:test_header_helper",
-        "//xla/tsl/platform:statusor",
+        "@com_google_googletest//:gtest_main",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
-        "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:BinaryFormat",
+        # copybara:uncomment_begin(google-only)
+        # "@llvm-project//llvm:RISCVCodeGen",  # build_cleaner: keep
+        # copybara:uncomment_end
         "@llvm-project//llvm:Support",
+        "//xla/service/cpu:test_header_helper",
+        "//xla/tsl/platform:statusor",
     ] + if_llvm_aarch64_available([
         "@llvm-project//llvm:AArch64AsmParser",
         "@llvm-project//llvm:AArch64CodeGen",
