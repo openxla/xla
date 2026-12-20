@@ -121,15 +121,10 @@ Interval ComputeExpressionRange(
     range_vars.push_back(IndexingMap::Variable{tile_size, tile_size});
   }
   SmallVector<TilingSpace::RTVarInfo, 4> rt_var_infos = tiling_space.rt_vars();
-  SmallVector<TilingSpace::MultiTileVarInfo, 4> mt_var_infos =
-      tiling_space.multi_tile_vars();
   std::vector<IndexingMap::Variable> rt_vars;
-  rt_vars.reserve(rt_var_infos.size() + mt_var_infos.size());
+  rt_vars.reserve(rt_var_infos.size());
   for (const TilingSpace::RTVarInfo& rt_var : rt_var_infos) {
     rt_vars.push_back(IndexingMap::Variable{rt_var.bounds});
-  }
-  for (const TilingSpace::MultiTileVarInfo& mt_var : mt_var_infos) {
-    rt_vars.push_back(IndexingMap::Variable{mt_var.bounds});
   }
   SymbolicMap map = SymbolicMap::Get(tiling_space.mlir_context(), dims.size(),
                                      dims.size() + rt_vars.size(), {expr});
@@ -1432,19 +1427,12 @@ absl::StatusOr<DimTile> PropagateDimTileToInputForReduceWindow(
       (result_dim_tile.offset * window_dim.stride() - window_dim.padding_low())
           .Canonicalize();
   if (window_dim.size() > 1) {
-    std::optional<const TilingSpace::MultiTileVarInfo*> mt_var =
-        tiling_space.GetMultiTileVarInfo(reduce_window, dim);
-    if (!mt_var.has_value()) {
-      return absl::InternalError(
-          absl::StrCat("Multi-tile variable not found for reduce-window ",
-                       reduce_window.ToString()));
-    }
-    const int64_t mt_sym_idx = tiling_space.num_dimensions() +
-                               tiling_space.num_rt_vars() + (*mt_var)->id;
-    SymbolicExpr mt_expr =
-        CreateSymbolExpr(mt_sym_idx, tiling_space.num_dimensions(), ctx);
+    const int64_t output_rank = reduce_window.shape().dimensions().size();
+    const TilingSpace::DimensionInfo& window_dim_info =
+        tiling_space.GetDimensionInfo(reduce_window, output_rank + dim);
+    SymbolicExpr window_expr = CreateDimExpr(window_dim_info.id.value(), ctx);
     in_offset =
-        (in_offset + mt_expr * window_dim.window_dilation()).Canonicalize();
+        (in_offset + window_expr * window_dim.window_dilation()).Canonicalize();
   }
 
   return DimTile{
@@ -1462,7 +1450,7 @@ absl::StatusOr<Tiles> PropagateTileToInputForReduceWindowOp(
     const TilingSpace& tiling_space,
     const HloReduceWindowInstruction& reduce_window,
     const OpTile& output_tile) {
-  if (output_tile.is_multi_tile()) {
+  if (output_tile.HasWindowDims() || output_tile.HasIndexTensorRTVars()) {
     return absl::UnimplementedError(absl::StrCat(
         "Nested multi-tile propagation is not supported for reduce-window in ",
         reduce_window.ToString()));
