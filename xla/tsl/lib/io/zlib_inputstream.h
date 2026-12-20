@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_TSL_LIB_IO_ZLIB_INPUTSTREAM_H_
 #define XLA_TSL_LIB_IO_ZLIB_INPUTSTREAM_H_
 
+#include <cstddef>
 #include <string>
 
 #include "xla/tsl/lib/io/inputstream_interface.h"
@@ -83,7 +84,7 @@ class ZlibInputStream : public InputStreamInterface {
   InputStreamInterface* input_stream_;
   size_t input_buffer_capacity_;   // Size of z_stream_input_
   size_t output_buffer_capacity_;  // Size of z_stream_output_
-  char* next_unread_byte_;         // Next unread byte in z_stream_output_
+  size_t output_bytes_read_;       // Bytes consumed from the output buffer.
   bool init_error_ = false;        // Whether we encountered an error in init.
 
   ZlibCompressionOptions const zlib_options_;
@@ -108,25 +109,9 @@ class ZlibInputStream : public InputStreamInterface {
   // Calls `inflate()` and returns DataLoss Status if it failed.
   absl::Status Inflate();
 
-  // Starts reading bytes at `next_unread_byte_` till either `bytes_to_read`
-  // bytes have been read or `z_stream_->next_out` is reached.
-  // Returns the number of bytes read and advances the `next_unread_byte_`
-  // pointer to the next location to read from.
+  // Appends up to `bytes_to_read` cached bytes and returns the count.
   size_t ReadBytesFromCache(size_t bytes_to_read, tstring* result);
 
-  // The number of unread bytes in z_stream_output_.
-  //
-  // z_stream_output_  -->
-  //
-  // [RRRRRRRRRRRRRRRRRRUUUUUUUUUUUUUU000000000000000000]
-  //                    ^             ^
-  //           next_unread_byte_    z_stream_->next_out
-  //
-  // R: Read bytes
-  // U: Unread bytes
-  // 0: garbage bytes where new output will be written
-  //
-  // Returns the size of [next_unread_byte_, z_stream_->next_out)
   size_t NumUnreadBytes() const;
 
   // Number of *uncompressed* bytes that have been read from this stream.
