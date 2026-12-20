@@ -1793,6 +1793,180 @@ ENTRY main {
   }
 }
 
+// Selects `algorithm` for the heap simulation, and its counterpart for the
+// buffers that are assigned before the heap simulation.
+BufferAssigner::Options OptionsForAlgorithm(
+    buffer_assignment::BufferAssignmentAlgorithmProto::Value algorithm) {
+  using NonSequentialAlgorithm =
+      buffer_assignment::AssignmentAlgorithmForComputationsWithoutOrderingProto;
+  BufferAssigner::Options opts;
+  opts.allocate_buffers_for_constants = true;
+  opts.buffer_assignment_algorithm = algorithm;
+  opts.assignment_algorithm_for_computations_without_ordering =
+      algorithm == buffer_assignment::BufferAssignmentAlgorithmProto::FAST_MERGE
+          ? NonSequentialAlgorithm::FAST_MERGE
+          : NonSequentialAlgorithm::SPATIAL;
+  return opts;
+}
+
+TEST_F(BufferAssignmentTest, AliasedParamReusedForUnrelatedTemp) {
+  // `temp` does not consume `p0`, so it cannot reach the allocation that `p0`
+  // shares with `out` through operand reuse. Its live range falls between the
+  // last use of `p0` and the definition of `out`, so it fits in that
+  // allocation.
+  const char* const hlo_text = R"(
+HloModule test, is_scheduled=true, input_output_alias={ {}: (0, {}, must-alias) }
+
+ENTRY main {
+  p0 = f32[100]{0} parameter(0)
+  p1 = f32[100]{0} parameter(1)
+  head = f32[50]{0} slice(p0), slice={[0:50]}
+  temp = f32[100]{0} negate(p1)
+  tail = f32[50]{0} slice(temp), slice={[50:100]}
+  ROOT out = f32[100]{0} concatenate(head, tail), dimensions={0}
+}
+)";
+
+  for (auto algorithm :
+       {buffer_assignment::BufferAssignmentAlgorithmProto::DEFAULT,
+        buffer_assignment::BufferAssignmentAlgorithmProto::FAST_MERGE}) {
+    SCOPED_TRACE(buffer_assignment::BufferAssignmentAlgorithmProto::Value_Name(
+        algorithm));
+    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_text));
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<BufferAssignment> buffers,
+        BufferAssigner::Run(
+            module.get(),
+            std::make_unique<SequentialHloOrdering>(module->schedule()),
+            &BufferSizeBytes, &alias_info_,
+            [](LogicalBuffer::Color) { return 1; },
+            OptionsForAlgorithm(algorithm)));
+
+    auto allocation_index = [&](absl::string_view name) {
+      return GetAllocation(*buffers, FindInstruction(module.get(), name), {})
+          .index();
+    };
+    EXPECT_EQ(allocation_index("out"), allocation_index("p0"));
+    EXPECT_EQ(allocation_index("temp"), allocation_index("p0"));
+    // `head` and `tail` are live when `out` is written.
+    EXPECT_NE(allocation_index("head"), allocation_index("p0"));
+    EXPECT_NE(allocation_index("tail"), allocation_index("p0"));
+  }
+}
+
+TEST_F(BufferAssignmentTest, AliasedParamReusedForLoopStateOfOtherParam) {
+  // Each loop state is a slice of a parameter, and each output is a pad of a
+  // loop state that goes back into the allocation of that parameter. `state1`
+  // is defined after the last use of `p0` and dies at `out1`, before `out0` is
+  // written, so it can live in the allocation of `p0` while the loop runs.
+  // `state0` cannot use either parameter allocation: it is read by the slice
+  // that defines it and by the pad that overwrites it in the allocation of
+  // `p0`, and `p1` is still live when it is defined.
+  const char* const hlo_text = R"(
+HloModule test, is_scheduled=true, input_output_alias={ {0}: (0, {}, must-alias), {1}: (1, {}, must-alias) }
+
+cond {
+  cond_param = (s32[], f32[96], f32[96]) parameter(0)
+  cond_i = s32[] get-tuple-element(cond_param), index=0
+  trip_count = s32[] constant(5)
+  ROOT lt = pred[] compare(cond_i, trip_count), direction=LT
+}
+
+body {
+  body_param = (s32[], f32[96], f32[96]) parameter(0)
+  i = s32[] get-tuple-element(body_param), index=0
+  x0 = f32[96] get-tuple-element(body_param), index=1
+  x1 = f32[96] get-tuple-element(body_param), index=2
+  one = s32[] constant(1)
+  next_i = s32[] add(i, one)
+  next_x0 = f32[96] add(x0, x1)
+  next_x1 = f32[96] negate(x1)
+  ROOT next = (s32[], f32[96], f32[96]) tuple(next_i, next_x0, next_x1)
+}
+
+ENTRY main {
+  p0 = f32[100]{0} parameter(0)
+  p1 = f32[100]{0} parameter(1)
+  zero = s32[] constant(0)
+  state0 = f32[96]{0} slice(p0), slice={[2:98]}
+  state1 = f32[96]{0} slice(p1), slice={[2:98]}
+  init = (s32[], f32[96], f32[96]) tuple(zero, state0, state1)
+  loop = (s32[], f32[96], f32[96]) while(init), condition=cond, body=body
+  result0 = f32[96]{0} get-tuple-element(loop), index=1
+  result1 = f32[96]{0} get-tuple-element(loop), index=2
+  pad_value = f32[] constant(0)
+  out1 = f32[100]{0} pad(result1, pad_value), padding=2_2
+  out0 = f32[100]{0} pad(result0, pad_value), padding=2_2
+  ROOT out = (f32[100]{0}, f32[100]{0}) tuple(out0, out1)
+}
+)";
+
+  for (auto algorithm :
+       {buffer_assignment::BufferAssignmentAlgorithmProto::DEFAULT,
+        buffer_assignment::BufferAssignmentAlgorithmProto::FAST_MERGE}) {
+    SCOPED_TRACE(buffer_assignment::BufferAssignmentAlgorithmProto::Value_Name(
+        algorithm));
+    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_text));
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<BufferAssignment> buffers,
+        BufferAssigner::Run(
+            module.get(),
+            std::make_unique<SequentialHloOrdering>(module->schedule()),
+            &BufferSizeBytes, &alias_info_,
+            [](LogicalBuffer::Color) { return 1; },
+            OptionsForAlgorithm(algorithm)));
+
+    auto allocation_index = [&](absl::string_view name) {
+      return GetAllocation(*buffers, FindInstruction(module.get(), name), {})
+          .index();
+    };
+    EXPECT_EQ(allocation_index("out0"), allocation_index("p0"));
+    EXPECT_EQ(allocation_index("out1"), allocation_index("p1"));
+    for (absl::string_view position : {"state1", "next_x1", "result1"}) {
+      EXPECT_EQ(allocation_index(position), allocation_index("p0")) << position;
+    }
+    for (absl::string_view position : {"state0", "next_x0", "result0"}) {
+      EXPECT_NE(allocation_index(position), allocation_index("p0")) << position;
+      EXPECT_NE(allocation_index(position), allocation_index("p1")) << position;
+    }
+  }
+}
+
+TEST_F(BufferAssignmentTest, FastMergeKeepsSmallTempOutOfAliasedParam) {
+  // The live range of `small` fits between the last use of `p0` and the
+  // definition of `out`, but it would leave more than half of that allocation
+  // unused.
+  const char* const hlo_text = R"(
+HloModule test, is_scheduled=true, input_output_alias={ {}: (0, {}, must-alias) }
+
+ENTRY main {
+  p0 = f32[100]{0} parameter(0)
+  p1 = f32[40]{0} parameter(1)
+  head = f32[80]{0} slice(p0), slice={[0:80]}
+  small = f32[40]{0} negate(p1)
+  tail = f32[20]{0} slice(small), slice={[0:20]}
+  ROOT out = f32[100]{0} concatenate(head, tail), dimensions={0}
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_text));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<BufferAssignment> buffers,
+      BufferAssigner::Run(
+          module.get(),
+          std::make_unique<SequentialHloOrdering>(module->schedule()),
+          &BufferSizeBytes, &alias_info_,
+          [](LogicalBuffer::Color) { return 1; },
+          OptionsForAlgorithm(
+              buffer_assignment::BufferAssignmentAlgorithmProto::FAST_MERGE)));
+
+  HloInstruction* p0 = FindInstruction(module.get(), "p0");
+  HloInstruction* small = FindInstruction(module.get(), "small");
+  EXPECT_NE(GetAllocation(*buffers, small, {}).index(),
+            GetAssignedInputAllocation(*buffers, p0).index());
+  EXPECT_TRUE(GetAllocation(*buffers, small, {}).IsPreallocatedTempBuffer());
+}
+
 TEST_F(BufferAssignmentTest,
        IntermediateValueWithMultiplePositionsCanBeReused) {
   // Verifies that an intermediate value with multiple positions (e.g. passed

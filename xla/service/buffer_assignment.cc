@@ -202,6 +202,11 @@ class DefaultBufferAllocationsManagerForComputationsWithoutOrdering
 //    size using balanced trees (absl::btree_set of std::pair). Finding the
 //    smallest fitting reusable allocation takes O(log M) time via
 //    `lower_bound`, avoiding linear scans over all existing allocations.
+// 4. An aliased entry parameter allocation is idle from the last use of the
+//    parameter to the definition of the output aliased with it. For that
+//    window it sits in a second free pool (`aliased_parameter_free_pool_`),
+//    which is only offered to buffers that fill more than half of the
+//    allocation.
 class FastMergeBufferAllocationsManagerForComputationsWithoutOrdering
     : public BufferAllocationsManagerForComputationsWithoutOrdering {
  public:
@@ -217,6 +222,33 @@ class FastMergeBufferAllocationsManagerForComputationsWithoutOrdering
   void RegisterAliasedEntryParameterAllocation(
       BufferAllocation::Index index) override {
     allocation_indices_.push_back(index);
+    if (!assignment_->hlo_live_range().total_order_scheduled()) {
+      return;
+    }
+    std::vector<BufferAssignment::ValueLiveRange> live_ranges =
+        assignment_->values(assignment_->GetAllocation(index))
+            .assigned_live_ranges;
+    absl::c_sort(live_ranges, [](const BufferAssignment::ValueLiveRange& a,
+                                 const BufferAssignment::ValueLiveRange& b) {
+      return a.start < b.start;
+    });
+    if (live_ranges.empty() || live_ranges.front().start < 0) {
+      return;
+    }
+    // The idle window starts where the values that overlap the parameter end,
+    // and ends where the next value starts.
+    int64_t idle_start = live_ranges.front().end;
+    int64_t idle_end = std::numeric_limits<int64_t>::max();
+    for (const BufferAssignment::ValueLiveRange& live_range : live_ranges) {
+      if (live_range.start > idle_start) {
+        idle_end = live_range.start;
+        break;
+      }
+      idle_start = std::max(idle_start, live_range.end);
+    }
+    aliased_parameter_idle_end_[index] = idle_end;
+    allocation_max_end_time_[index] = idle_start;
+    active_allocations_.emplace(ActiveAllocation({idle_start, index}));
   }
 
   // Attempts to assign the given buffer to an existing active allocation.
@@ -253,6 +285,36 @@ class FastMergeBufferAllocationsManagerForComputationsWithoutOrdering
                    "for: "
                 << *hlo_buffer;
         return true;
+      }
+      ++it;
+    }
+
+    // Only buffers that fill more than half of an aliased parameter allocation
+    // may take it. The heap simulator packs smaller buffers tightly, and they
+    // would keep the allocation from a buffer that needs it.
+    auto& aliased_parameter_pool = aliased_parameter_free_pool_[buffer_color];
+    it = aliased_parameter_pool.lower_bound(
+        {required_size, std::numeric_limits<BufferAllocation::Index>::min()});
+    while (it != aliased_parameter_pool.end() &&
+           it->first / 2 < required_size) {
+      BufferAllocation::Index index = it->second;
+      const int64_t idle_end = aliased_parameter_idle_end_.at(index);
+      if (live_range.min_start >= idle_end) {
+        // The output is live from here on.
+        it = aliased_parameter_pool.erase(it);
+        continue;
+      }
+      if (live_range.max_end <= idle_end) {
+        BufferAllocation* allocation = assignment_->GetMutableAllocation(index);
+        ABSL_ASSIGN_OR_RETURN(
+            bool success,
+            assigner_->MaybeAssignBuffer(allocation, *hlo_buffer, assignment_));
+        if (success) {
+          RecordAllocationUse(allocation, live_range.max_end);
+          VLOG(3) << "Reusing aliased entry parameter allocation #"
+                  << allocation->index() << " for: " << *hlo_buffer;
+          return true;
+        }
       }
       ++it;
     }
@@ -313,10 +375,11 @@ class FastMergeBufferAllocationsManagerForComputationsWithoutOrdering
   }
 
  private:
+  using FreePool = absl::btree_set<std::pair<int64_t, BufferAllocation::Index>>;
+
   void RecordAllocationUse(BufferAllocation* allocation, int64_t max_end_time) {
     BufferAllocation::Index index = allocation->index();
-    size_t erased =
-        free_pool_[allocation->color()].erase({allocation->size(), index});
+    size_t erased = FreePoolFor(*allocation).erase({allocation->size(), index});
     int64_t& current_max_end = allocation_max_end_time_[index];
     if (erased > 0 || max_end_time > current_max_end) {
       current_max_end = std::max(current_max_end, max_end_time);
@@ -343,8 +406,15 @@ class FastMergeBufferAllocationsManagerForComputationsWithoutOrdering
         continue;
       }
       BufferAllocation* alloc = assignment_->GetMutableAllocation(top.index);
-      free_pool_[alloc->color()].emplace(alloc->size(), top.index);
+      FreePoolFor(*alloc).emplace(alloc->size(), top.index);
     }
+  }
+
+  // Returns the pool that holds `allocation` while no buffer is live in it.
+  FreePool& FreePoolFor(const BufferAllocation& allocation) {
+    return aliased_parameter_idle_end_.contains(allocation.index())
+               ? aliased_parameter_free_pool_[allocation.color()]
+               : free_pool_[allocation.color()];
   }
 
   // Represents a currently in-use buffer allocation and its expiration time
@@ -368,10 +438,12 @@ class FastMergeBufferAllocationsManagerForComputationsWithoutOrdering
       active_allocations_;
   absl::flat_hash_map<BufferAllocation::Index, int64_t>
       allocation_max_end_time_;
-  absl::flat_hash_map<
-      LogicalBuffer::Color,
-      absl::btree_set<std::pair<int64_t, BufferAllocation::Index>>>
-      free_pool_;
+  absl::flat_hash_map<LogicalBuffer::Color, FreePool> free_pool_;
+  absl::flat_hash_map<LogicalBuffer::Color, FreePool>
+      aliased_parameter_free_pool_;
+  // The time from which the output aliased with the parameter is live.
+  absl::flat_hash_map<BufferAllocation::Index, int64_t>
+      aliased_parameter_idle_end_;
   std::vector<BufferAllocation::Index> allocation_indices_;
 };
 
