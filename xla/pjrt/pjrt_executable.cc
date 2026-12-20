@@ -38,6 +38,7 @@ limitations under the License.
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "google/protobuf/descriptor.h"
+#include "google/protobuf/message.h"
 #include "xla/client/executable_build_options.h"
 #include "xla/debug_options_flags.h"
 #include "xla/hlo/ir/hlo_sharding.h"
@@ -867,6 +868,24 @@ absl::Status ApplyOptionFromSingleString(
       value, field->type_name());
 }
 
+// Adds `value`, a comma-separated list of `key=value` or `key` items, to the
+// map<string, string> `field`. XLA_FLAGS uses the same syntax for such fields.
+static void ApplyStringMapOption(const tsl::protobuf::FieldDescriptor* field,
+                                 absl::string_view value,
+                                 xla::DebugOptions& debug_options) {
+  for (absl::string_view item : absl::StrSplit(value, ',')) {
+    std::pair<std::string, std::string> key_value =
+        absl::StrSplit(item, absl::MaxSplits('=', 1));
+    tsl::protobuf::Message* entry =
+        debug_options.GetReflection()->AddMessage(&debug_options, field);
+    const tsl::protobuf::Reflection* reflection = entry->GetReflection();
+    reflection->SetString(entry, field->message_type()->map_key(),
+                          key_value.first);
+    reflection->SetString(entry, field->message_type()->map_value(),
+                          key_value.second);
+  }
+}
+
 absl::Status CompileOptions::ApplyOptionFromString(
     const tsl::protobuf::FieldDescriptor* field, const std::string& value) {
   if (!field->is_repeated()) {
@@ -874,6 +893,15 @@ absl::Status CompileOptions::ApplyOptionFromString(
         field, value, *executable_build_options.mutable_debug_options());
   }
   if (value.empty()) {
+    return absl::OkStatus();
+  }
+  if (field->is_map() &&
+      field->message_type()->map_key()->type() ==
+          tsl::protobuf::FieldDescriptor::TYPE_STRING &&
+      field->message_type()->map_value()->type() ==
+          tsl::protobuf::FieldDescriptor::TYPE_STRING) {
+    ApplyStringMapOption(field, value,
+                         *executable_build_options.mutable_debug_options());
     return absl::OkStatus();
   }
   for (const auto& v : absl::StrSplit(value, ',')) {

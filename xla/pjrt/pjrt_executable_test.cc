@@ -294,6 +294,26 @@ TEST(ExecuteOptionsTest, ApplyOptionsCanParseStringsAndEnums) {
   EXPECT_TRUE(debug_options.xla_gpu_enable_command_buffer().empty());
 }
 
+TEST(ExecuteOptionsTest, ApplyOptionsCanParseMaps) {
+  CompileOptions src;
+  DebugOptions& debug_options =
+      *src.executable_build_options.mutable_debug_options();
+  (*debug_options.mutable_xla_backend_extra_options())["old"] = "1";
+
+  src.env_option_overrides = {
+      {"xla_backend_extra_options", std::string("flag,key=value,expr=a=b,e=")}};
+  EXPECT_OK(src.ApplyAllOptionOverrides());
+  // Like for other repeated fields, the new value replaces the old one.
+  EXPECT_THAT(debug_options.xla_backend_extra_options(),
+              testing::UnorderedElementsAre(
+                  testing::Pair("flag", ""), testing::Pair("key", "value"),
+                  testing::Pair("expr", "a=b"), testing::Pair("e", "")));
+
+  src.env_option_overrides = {{"xla_backend_extra_options", std::string("")}};
+  EXPECT_OK(src.ApplyAllOptionOverrides());
+  EXPECT_TRUE(debug_options.xla_backend_extra_options().empty());
+}
+
 TEST(CompiledMemoryStatsTest, Serialization) {
   CompiledMemoryStats stats;
   stats.generated_code_size_in_bytes = 2;
