@@ -51,8 +51,10 @@ limitations under the License.
 #include "xla/hlo/ir/replica_group.h"
 #include "xla/hlo/transforms/sharding_propagation.h"
 #include "xla/hlo/utils/hlo_sharding_util.h"
+#include "xla/literal.h"
 #include "xla/literal_util.h"
 #include "xla/service/call_graph.h"
+#include "xla/service/collective_ops_utils.h"
 #include "xla/service/dot_as_convolution_util.h"
 #include "xla/service/shape_inference.h"
 #include "xla/service/spmd/convolution_handler.h"
@@ -4851,6 +4853,7 @@ absl::Status MoveUsersIntoWindowedDotGeneralLoopOnNonContractingDimensions(
   std::vector<HloInstruction*> new_operands;
   absl::flat_hash_set<const HloInstruction*> new_operands_set;
   std::vector<HloInstruction*> reduce_outputs;
+  std::vector<Literal> reduce_identities;
   std::vector<HloInstruction*> worklist;
   Shape padded_shape = user_gte->shape();
   Shape unpadded_shape = user_gte->shape();
@@ -4877,6 +4880,15 @@ absl::Status MoveUsersIntoWindowedDotGeneralLoopOnNonContractingDimensions(
         inst->to_apply()->instruction_count() == 3 &&
         inst->to_apply()->num_parameters() == 2 &&
         inst->to_apply()->root_instruction()->IsElementwise()) {
+      auto reduction_kind = MatchReductionComputation(inst->to_apply());
+      std::optional<Literal> identity_literal =
+          reduction_kind ? GetReductionIdentity(*reduction_kind,
+                                                inst->shape().element_type())
+                         : std::nullopt;
+      if (!identity_literal) {
+        return absl::OkStatus();
+      }
+      reduce_identities.push_back(std::move(*identity_literal));
       to_move.insert(inst);
       auto* other_operand = inst->mutable_operand(1);
       auto res = new_operands_set.emplace(other_operand);
@@ -5158,6 +5170,7 @@ absl::Status MoveUsersIntoWindowedDotGeneralLoopOnNonContractingDimensions(
     int64_t index_in_operand = new_operands.size() - reduce_outputs.size() + i;
     auto* last_iter_result =
         base_motion_cluster.outside_to_inside[new_operands[index_in_operand]];
+    HloInstruction* identity = nullptr;
 
     auto create_inside_reduce =
         [&](absl::flat_hash_map<const HloInstruction*, HloInstruction*>&
@@ -5192,6 +5205,17 @@ absl::Status MoveUsersIntoWindowedDotGeneralLoopOnNonContractingDimensions(
           continue;
         }
         reduce_dus_offsets.push_back(slice_offsets[i]);
+      }
+      if (needs_accumulate) {
+        if (identity == nullptr) {
+          identity = reduce_outside->operand(1)->IsConstant() &&
+                             reduce_outside->operand(1)->literal() ==
+                                 reduce_identities[i]
+                         ? operand1
+                         : body->AddInstruction(HloInstruction::CreateConstant(
+                               std::move(reduce_identities[i])));
+        }
+        operand1 = identity;
       }
       // Mask off invalid data in collapsed dimensions.
       for (int64_t dim : dims_to_mask) {

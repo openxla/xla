@@ -1657,16 +1657,6 @@ TEST_P(DotHandlerTest,
     }
     return nullptr;
   };
-  // TODO(samginzburg):
-  // MoveUsersIntoWindowedDotGeneralLoopOnNonContractingDimensions currently
-  // reuses the outer non identity reduction init for every inner kReduce and
-  // uneven padding kSelect mask, and sinks non associative reductions such as
-  // subtract into the while loop. If these characterization expectations fail,
-  // that bug may now be fixed.
-  constexpr absl::string_view kTodoMsg =
-      "TODO(samginzburg): characterization test pinning pre fix behavior; "
-      "inner kReduce and kSelect should use the algebraic reduction identity "
-      "and non associative subtract should remain outside the loop.";
 
   {
     SCOPED_TRACE("add_non_identity_init_bidirectional_4dev");
@@ -1707,8 +1697,9 @@ ENTRY entry {
          while_inst->while_body()->instructions()) {
       if (inst->opcode() == HloOpcode::kReduce) {
         ++reduce_count;
-        EXPECT_THAT(inst->operand(1), op::GetTupleElement(op::Parameter(0)))
-            << kTodoMsg;
+        ASSERT_EQ(inst->operand(1)->opcode(), HloOpcode::kConstant);
+        EXPECT_EQ(inst->operand(1)->literal(),
+                  LiteralUtil::CreateR0<float>(0.0f));
       }
     }
     EXPECT_GT(reduce_count, 0);
@@ -1750,14 +1741,16 @@ ENTRY entry {
          while_inst->while_body()->instructions()) {
       if (inst->opcode() == HloOpcode::kReduce) {
         ++reduce_count;
-        EXPECT_THAT(inst->operand(1), op::GetTupleElement(op::Parameter(0)))
-            << kTodoMsg;
+        ASSERT_EQ(inst->operand(1)->opcode(), HloOpcode::kConstant);
+        EXPECT_EQ(inst->operand(1)->literal(),
+                  LiteralUtil::CreateR0<float>(1.0f));
       }
       if (inst->opcode() == HloOpcode::kSelect) {
         ++select_count;
-        EXPECT_THAT(inst->operand(2),
-                    op::Broadcast(op::GetTupleElement(op::Parameter(0))))
-            << kTodoMsg;
+        ASSERT_EQ(inst->operand(2)->opcode(), HloOpcode::kBroadcast);
+        ASSERT_EQ(inst->operand(2)->operand(0)->opcode(), HloOpcode::kConstant);
+        EXPECT_EQ(inst->operand(2)->operand(0)->literal(),
+                  LiteralUtil::CreateR0<float>(1.0f));
       }
     }
     EXPECT_GT(reduce_count, 0);
@@ -1798,8 +1791,9 @@ ENTRY entry {
          while_inst->while_body()->instructions()) {
       if (inst->opcode() == HloOpcode::kReduce) {
         ++reduce_count;
-        EXPECT_THAT(inst->operand(1), op::GetTupleElement(op::Parameter(0)))
-            << kTodoMsg;
+        ASSERT_EQ(inst->operand(1)->opcode(), HloOpcode::kConstant);
+        EXPECT_EQ(inst->operand(1)->literal(),
+                  LiteralUtil::CreateR0<float>(0.0f));
       }
     }
     EXPECT_GT(reduce_count, 0);
@@ -1829,8 +1823,7 @@ ENTRY entry {
                              /*max_windowed_einsum_iteration=*/32,
                              /*threshold_for_windowed_einsum_mib=*/0));
     EXPECT_THAT(module->entry_computation()->root_instruction(),
-                op::GetTupleElement(op::While()))
-        << kTodoMsg;
+                op::Reduce(op::GetTupleElement(op::While()), op::Constant()));
   }
 
   {
