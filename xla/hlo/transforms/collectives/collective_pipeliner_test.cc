@@ -7910,6 +7910,65 @@ TEST_F(CollectivePipelinerTest,
                                          /*expect_changed=*/false);
 }
 
+// The broadcast of one read-modify-write read also feeds a second pipelined
+// op, which accumulates into another buffer. Deferring the first move would
+// leave the second op's use of the shared read in the loop, so only the second
+// op is pipelined, and the result is unchanged.
+TEST_F(CollectivePipelinerTest,
+       ForwardPipelinesOnlyOneOfTwoOpsSharingABroadcastedReadModifyWriteRead) {
+  constexpr absl::string_view kHlo = R"(
+HloModule module
+
+while_cond {
+  param = (s32[], f32[4,8,128], f32[4,8,128], f32[4,8,128]) parameter(0)
+  gte = s32[] get-tuple-element(param), index=0
+  c4 = s32[] constant(4)
+  ROOT cmp = pred[] compare(gte, c4), direction=LT
+}
+
+while_body {
+  param = (s32[], f32[4,8,128], f32[4,8,128], f32[4,8,128]) parameter(0)
+  i = s32[] get-tuple-element(param), index=0
+  acc = f32[4,8,128] get-tuple-element(param), index=1
+  acc2 = f32[4,8,128] get-tuple-element(param), index=2
+  x = f32[4,8,128] get-tuple-element(param), index=3
+  c0 = s32[] constant(0)
+  c1 = s32[] constant(1)
+  next_i = s32[] add(i, c1)
+  xs = f32[1,8,128] dynamic-slice(x, i, c0, c0), dynamic_slice_sizes={1,8,128}
+  g = f32[1,8,128] multiply(xs, xs)
+  ar = f32[1,8,128] negate(g)
+  old = f32[1,8,128] dynamic-slice(acc, i, c0, c0), dynamic_slice_sizes={1,8,128}
+  ob = f32[1,8,128] broadcast(old), dimensions={0,1,2}
+  sum = f32[1,8,128] add(ob, ar)
+  dus = f32[4,8,128] dynamic-update-slice(acc, sum, i, c0, c0)
+  ar2 = f32[1,8,128] negate(ob)
+  old2 = f32[1,8,128] dynamic-slice(acc2, i, c0, c0), dynamic_slice_sizes={1,8,128}
+  sum2 = f32[1,8,128] add(old2, ar2)
+  dus2 = f32[4,8,128] dynamic-update-slice(acc2, sum2, i, c0, c0)
+  ROOT tuple = (s32[], f32[4,8,128], f32[4,8,128], f32[4,8,128]) tuple(next_i, dus, dus2, x)
+}
+
+ENTRY entry {
+  c0 = s32[] constant(0)
+  p0 = f32[4,8,128] parameter(0)
+  p1 = f32[4,8,128] parameter(1)
+  p2 = f32[4,8,128] parameter(2)
+  tuple = (s32[], f32[4,8,128], f32[4,8,128], f32[4,8,128]) tuple(c0, p0, p1, p2)
+  while = (s32[], f32[4,8,128], f32[4,8,128], f32[4,8,128]) while(tuple), condition=while_cond, body=while_body
+  gte1 = f32[4,8,128] get-tuple-element(while), index=1
+  gte2 = f32[4,8,128] get-tuple-element(while), index=2
+  ROOT t = (f32[4,8,128], f32[4,8,128]) tuple(gte1, gte2)
+}
+)";
+  std::vector<Literal> args;
+  args.push_back(MakeF32R3(4, 8, 128, 0.25f));
+  args.push_back(MakeF32R3(4, 8, 128, 0.5f));
+  args.push_back(MakeF32R3(4, 8, 128, 1.0f));
+  ExpectForwardPipeliningPreservesResult(kHlo, HloPredicateFalse, args,
+                                         /*expect_changed=*/true);
+}
+
 // Consecutive iterations update the same (clamped) slab. This is exact because
 // the slab is re-read at the deferred point, right before it is written.
 TEST_F(CollectivePipelinerTest, ReadModifyWriteClampedIndexMatchesReference) {
