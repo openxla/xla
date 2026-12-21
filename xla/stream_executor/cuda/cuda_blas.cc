@@ -423,29 +423,31 @@ absl::Status CUDABlas::DoBlasInternalImpl(FuncT cublas_func, Stream* stream,
 
 bool CUDABlas::DoBlasScal(Stream* stream, uint64_t elem_count, float alpha,
                           DeviceAddress<float>* x, int incx) {
-  return DoBlasInternal(AS_LAMBDA(cublasSscal), stream,
-                        true /* = pointer_mode_host */, elem_count, &alpha,
-                        GpuMemoryMutable(x), incx);
+  return DoBlasInternal(
+      AS_LAMBDA(cublasSscal_64), stream, true /* = pointer_mode_host */,
+      static_cast<int64_t>(elem_count), &alpha, GpuMemoryMutable(x), incx);
 }
 
 bool CUDABlas::DoBlasScal(Stream* stream, uint64_t elem_count, double alpha,
                           DeviceAddress<double>* x, int incx) {
-  return DoBlasInternal(AS_LAMBDA(cublasDscal), stream,
-                        true /* = pointer_mode_host */, elem_count, &alpha,
-                        GpuMemoryMutable(x), incx);
+  return DoBlasInternal(
+      AS_LAMBDA(cublasDscal_64), stream, true /* = pointer_mode_host */,
+      static_cast<int64_t>(elem_count), &alpha, GpuMemoryMutable(x), incx);
 }
 
 bool CUDABlas::DoBlasScal(Stream* stream, uint64_t elem_count, float alpha,
                           DeviceAddress<std::complex<float>>* x, int incx) {
-  return DoBlasInternal(AS_LAMBDA(cublasCsscal), stream,
-                        true /* = pointer_mode_host */, elem_count, &alpha,
+  return DoBlasInternal(AS_LAMBDA(cublasCsscal_64), stream,
+                        true /* = pointer_mode_host */,
+                        static_cast<int64_t>(elem_count), &alpha,
                         CUDAComplex(GpuMemoryMutable(x)), incx);
 }
 
 bool CUDABlas::DoBlasScal(Stream* stream, uint64_t elem_count, double alpha,
                           DeviceAddress<std::complex<double>>* x, int incx) {
-  return DoBlasInternal(AS_LAMBDA(cublasZdscal), stream,
-                        true /* = pointer_mode_host */, elem_count, &alpha,
+  return DoBlasInternal(AS_LAMBDA(cublasZdscal_64), stream,
+                        true /* = pointer_mode_host */,
+                        static_cast<int64_t>(elem_count), &alpha,
                         CUDAComplex(GpuMemoryMutable(x)), incx);
 }
 
@@ -453,20 +455,20 @@ bool CUDABlas::DoBlasScal(Stream* stream, uint64_t elem_count,
                           std::complex<float> alpha,
                           DeviceAddress<std::complex<float>>* x, int incx) {
   auto cb_alpha = CUDAComplexValue(alpha);
-  return DoBlasInternal(AS_LAMBDA(cublasCscal), stream,
-                        true /* = pointer_mode_host */, elem_count,
-                        CUDAComplex(&cb_alpha),
-                        CUDAComplex(GpuMemoryMutable(x)), incx);
+  return DoBlasInternal(
+      AS_LAMBDA(cublasCscal_64), stream, true /* = pointer_mode_host */,
+      static_cast<int64_t>(elem_count), CUDAComplex(&cb_alpha),
+      CUDAComplex(GpuMemoryMutable(x)), incx);
 }
 
 bool CUDABlas::DoBlasScal(Stream* stream, uint64_t elem_count,
                           std::complex<double> alpha,
                           DeviceAddress<std::complex<double>>* x, int incx) {
   auto cb_alpha = CUDAComplexValue(alpha);
-  return DoBlasInternal(AS_LAMBDA(cublasZscal), stream,
-                        true /* = pointer_mode_host */, elem_count,
-                        CUDAComplex(&cb_alpha),
-                        CUDAComplex(GpuMemoryMutable(x)), incx);
+  return DoBlasInternal(
+      AS_LAMBDA(cublasZscal_64), stream, true /* = pointer_mode_host */,
+      static_cast<int64_t>(elem_count), CUDAComplex(&cb_alpha),
+      CUDAComplex(GpuMemoryMutable(x)), incx);
 }
 
 bool CUDABlas::DoBlasGemv(Stream* stream, blas::Transpose trans, uint64_t m,
