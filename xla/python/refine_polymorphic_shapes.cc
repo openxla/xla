@@ -185,6 +185,9 @@ struct CheckShapeAssertionsPass
     if (!op->hasAttr(errorMessageAttrName))
       return op.emitError() << "expects an error_message attribute";
 
+    if (!op->getAttrOfType<mlir::StringAttr>(errorMessageAttrName))
+      return op.emitError() << "expects error_message to be a string";
+
     // error_message contains valid format specifiers.
     llvm::StringRef errorMessage = getErrorMessage(op);
 
