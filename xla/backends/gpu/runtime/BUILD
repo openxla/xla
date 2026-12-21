@@ -4944,6 +4944,7 @@ xla_cc_test(
         ":all_gather",
         ":collective_params",
         "//xla:shape_util",
+        "//xla:util",
         "//xla:xla_data_proto_cc",
         "//xla/backends/gpu/core:launch_dimensions",
         "//xla/backends/gpu/target_config",

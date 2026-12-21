@@ -675,17 +675,26 @@ absl::StatusOr<llvm::SmallVector<int64_t>> GetCollectiveOutputTile(
       << collective_dim;
   const int64_t per_rank_size =
       output_shape.dimensions(collective_dim) / num_devices;
-  Shape per_rank_shape = output_shape;
-  per_rank_shape.set_dimensions(collective_dim, per_rank_size);
-  if (!LayoutUtil::HasLayout(per_rank_shape)) {
-    LayoutUtil::SetToDefaultLayout(&per_rank_shape);
+  TF_RET_CHECK(per_rank_size > 0)
+      << "Collective output " << output_shape.ToString()
+      << " must have positive per-rank size along dimension " << collective_dim;
+  // The tile size along `collective_dim` must be a power of 2 dividing
+  // `per_rank_size` (one peer per tile). Its largest possible value is the
+  // largest power-of-2 divisor of `per_rank_size`, which fixes a minimum odd
+  // factor of tiles along `collective_dim`. Reserve those tiles up front so
+  // `GreedyPowerOfTwoTiles` stays within `blocks_per_rank` across all dims.
+  const uint64_t u_per_rank_size = static_cast<uint64_t>(per_rank_size);
+  const int64_t max_collective_tile =
+      static_cast<int64_t>(uint64_t{1} << llvm::countr_zero(u_per_rank_size));
+  const int64_t min_collective_tiles = per_rank_size / max_collective_tile;
+  const int32_t remaining_blocks = static_cast<int32_t>(std::max<int64_t>(
+      1, static_cast<int64_t>(blocks_per_rank) / min_collective_tiles));
+  Shape tile_shape = output_shape;
+  tile_shape.set_dimensions(collective_dim, max_collective_tile);
+  if (!LayoutUtil::HasLayout(tile_shape)) {
+    LayoutUtil::SetToDefaultLayout(&tile_shape);
   }
-  llvm::SmallVector<int64_t> tile_sizes =
-      GreedyPowerOfTwoTiles(per_rank_shape, blocks_per_rank);
-  tile_sizes[collective_dim] = std::min(
-      tile_sizes[collective_dim], static_cast<int64_t>(llvm::bit_floor(
-                                      static_cast<uint64_t>(per_rank_size))));
-  return tile_sizes;
+  return GreedyPowerOfTwoTiles(tile_shape, remaining_blocks);
 }
 
 absl::StatusOr<std::vector<llvm::SmallVector<int64_t>>>

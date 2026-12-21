@@ -241,10 +241,16 @@ INSTANTIATE_TEST_SUITE_P(
         {"MediumAllGatherIsAnnotatedTwoShot", "f32[2097152]", "f32[16777216]",
          "0,1,2,3,4,5,6,7", 8,
          CollectiveBackendConfig::KERNEL_STRATEGY_TRITON_TWO_SHOT},
-        // 3 F32 elements per replica: per-rank gather dim size 3 is not a power
-        // of 2 → ineligible → KERNEL_STRATEGY_DEFAULT (falls back to NCCL).
-        {"IneligibleAllGatherKeepsDefaultStrategy", "f32[3]", "f32[24]",
+        // 3 F32 elements per replica with 8 replicas: non-power-of-2 per-rank
+        // gather dim tiles with tile_size=1 (8 * 3 = 24 blocks <= 256) →
+        // KERNEL_STRATEGY_TRITON_ONE_SHOT.
+        {"NonPowerOfTwoGatherDimIsAnnotatedOneShot", "f32[3]", "f32[24]",
          "0,1,2,3,4,5,6,7", 8,
+         CollectiveBackendConfig::KERNEL_STRATEGY_TRITON_ONE_SHOT},
+        // 100001 F32 elements per replica (odd) with 8 replicas requires
+        // 800,008 blocks > 256 → ineligible → KERNEL_STRATEGY_DEFAULT.
+        {"ExcessiveBlocksAllGatherKeepsDefaultStrategy", "f32[100001]",
+         "f32[800008]", "0,1,2,3,4,5,6,7", 8,
          CollectiveBackendConfig::KERNEL_STRATEGY_DEFAULT},
         // 8 * 1024 * 1024 F32 elements per replica * 8 replicas = 256 MB > 128
         // MB limit → ineligible → KERNEL_STRATEGY_DEFAULT (falls back to NCCL).
