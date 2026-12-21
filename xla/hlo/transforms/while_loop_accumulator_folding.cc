@@ -96,6 +96,30 @@ std::optional<std::vector<HloInstruction*>> TupleIndexUsers(
   return gtes;
 }
 
+// Whether `start` or one of its transitive operands or control predecessors has
+// a side effect.
+bool HasSideEffectInOperands(const HloInstruction* start) {
+  std::vector<const HloInstruction*> stack = {start};
+  absl::flat_hash_set<const HloInstruction*> visited;
+  while (!stack.empty()) {
+    const HloInstruction* instr = stack.back();
+    stack.pop_back();
+    if (!visited.insert(instr).second) {
+      continue;
+    }
+    if (instr->HasSideEffect()) {
+      return true;
+    }
+    for (const HloInstruction* operand : instr->operands()) {
+      stack.push_back(operand);
+    }
+    for (const HloInstruction* pred : instr->control_predecessors()) {
+      stack.push_back(pred);
+    }
+  }
+  return false;
+}
+
 std::optional<SlotWrite> MatchCoveringSlotWrite(HloInstruction* while_instr,
                                                 int64_t k) {
   HloComputation* body = while_instr->while_body();
@@ -144,6 +168,10 @@ std::optional<SlotWrite> MatchCoveringSlotWrite(HloInstruction* while_instr,
   // all other dimensions.
   const Shape& buffer_shape = dus->shape();
   const Shape& update_shape = dus->operand(1)->shape();
+  if (buffer_shape.is_dynamic() || update_shape.is_dynamic()) {
+    VLOG(3) << "Slot has dynamic dimensions: " << dus->ToString();
+    return std::nullopt;
+  }
   // Shape inference also accepts a single rank-1 vector of indices: require
   // one scalar index per dimension.
   if (dus->operand_count() != 2 + buffer_shape.dimensions().size()) {
@@ -164,6 +192,11 @@ std::optional<SlotWrite> MatchCoveringSlotWrite(HloInstruction* while_instr,
     }
     if (dim != -1) {
       VLOG(3) << "Multiple dynamic offsets: " << dus->ToString();
+      return std::nullopt;
+    }
+    // The offsets are evaluated at compile time: they must be deterministic.
+    if (HasSideEffectInOperands(offset)) {
+      VLOG(3) << "Offset has side effects: " << dus->ToString();
       return std::nullopt;
     }
     dim = d;
@@ -299,26 +332,6 @@ bool MapThrough(const HloInstruction* op, SlabMap& map) {
 // outside of its users.
 bool IsComputationRoot(const HloInstruction* instr) {
   return instr->parent()->root_instruction() == instr;
-}
-
-// Whether `start` or one of its transitive operands has a side effect.
-bool HasSideEffectInOperands(const HloInstruction* start) {
-  std::vector<const HloInstruction*> stack = {start};
-  absl::flat_hash_set<const HloInstruction*> visited;
-  while (!stack.empty()) {
-    const HloInstruction* instr = stack.back();
-    stack.pop_back();
-    if (!visited.insert(instr).second) {
-      continue;
-    }
-    if (instr->HasSideEffect()) {
-      return true;
-    }
-    for (const HloInstruction* operand : instr->operands()) {
-      stack.push_back(operand);
-    }
-  }
-  return false;
 }
 
 // Returns true if `target` is `start` or one of its transitive operands.
@@ -522,8 +535,14 @@ absl::StatusOr<bool> TryFold(HloInstruction* add, int64_t operand_index) {
     }
     slabs.push_back({map.dim, map.slice});
   }
-  // Compatible() also requires the element types to match.
+  // Compatible() ignores dynamic dimensions, which the rewrite does not track.
   const Shape& acc_shape = add->shape();
+  if (acc_shape.is_dynamic() || acc->shape().is_dynamic() ||
+      map.shape.is_dynamic() || out_gte->shape().is_dynamic()) {
+    VLOG(3) << "Dynamic shapes: " << add->ToString();
+    return false;
+  }
+  // Compatible() also requires the element types to match.
   if (!ShapeUtil::Compatible(map.shape, acc_shape) ||
       !ShapeUtil::Compatible(acc->shape(), acc_shape)) {
     return false;
@@ -533,6 +552,18 @@ absl::StatusOr<bool> TryFold(HloInstruction* add, int64_t operand_index) {
   if (!HoldsOffsets(buffer_offset->shape().element_type(),
                     acc_shape.dimensions(map.dim))) {
     VLOG(3) << "Offset type cannot index the accumulator: " << add->ToString();
+    return false;
+  }
+  // The offset scaling below emits `write->slice` and `map.slice` as constants
+  // of the offset type: they must fit, which the offsets alone do not ensure
+  // when the loop runs once.
+  if (map.slice != write->slice &&
+      ((write->slice != 1 &&
+        !HoldsOffsets(buffer_offset->shape().element_type(),
+                      write->slice + 1)) ||
+       (map.slice != 1 &&
+        !HoldsOffsets(buffer_offset->shape().element_type(), map.slice + 1)))) {
+    VLOG(3) << "Offset type cannot hold the slice sizes: " << add->ToString();
     return false;
   }
   VLOG(2) << "Folding " << add->name() << " into " << while_instr->name()

@@ -967,5 +967,88 @@ TEST_F(WhileLoopAccumulatorFoldingTest, KeepsUpdateWithIndexVector) {
   EXPECT_THAT(RunAndCheck(hlo), IsOkAndHolds(false));
 }
 
+// Control predecessors of the init slot's producers can carry side effects.
+TEST_F(WhileLoopAccumulatorFoldingTest,
+       KeepsInitSlotWithSideEffectingControlPredecessor) {
+  std::string hlo = absl::StrReplaceAll(
+      kBasic, {{"b = f32[4,3] broadcast(zero), dimensions={}",
+                "sc = f32[] custom-call(), custom_call_target=\"Init\", "
+                "custom_call_has_side_effect=true\n"
+                "  b = f32[4,3] broadcast(zero), dimensions={}, "
+                "control-predecessors={sc}"}});
+  ASSERT_NE(hlo, kBasic);
+  EXPECT_THAT(RunAndCheck(hlo), IsOkAndHolds(false));
+}
+
+// The pass tracks neither bounded nor unbounded dynamic dimensions.
+TEST_F(WhileLoopAccumulatorFoldingTest, KeepsDynamicAccumulator) {
+  std::string hlo = absl::StrReplaceAll(
+      kBasic, {{"acc = f32[4,3] parameter(0)", "acc = f32[4,<=3] parameter(0)"},
+               {"ROOT r = f32[4,3] add(acc, out)",
+                "ROOT r = f32[4,<=3] add(acc, out)"}});
+  ASSERT_NE(hlo, kBasic);
+  EXPECT_THAT(RunAndCheck(hlo), IsOkAndHolds(false));
+}
+
+// The offsets are evaluated at compile time, so they must be deterministic.
+TEST_F(WhileLoopAccumulatorFoldingTest, KeepsRandomOffsets) {
+  std::string hlo = absl::StrReplaceAll(
+      kBasic, {{"idx = s32[] subtract(c3, i)",
+                "c0r = s32[] constant(0)\n"
+                "  c4r = s32[] constant(4)\n"
+                "  r = s32[] rng(c0r, c4r), distribution=rng_uniform\n"
+                "  j = s32[] add(i, r)\n"
+                "  idx = s32[] remainder(j, c4r)"}});
+  ASSERT_NE(hlo, kBasic);
+  EXPECT_THAT(RunAndCheck(hlo), IsOkAndHolds(false));
+}
+
+// With one iteration the only offset is 0 and fits any type, but the slice
+// sizes the offset scaling emits as constants may not.
+constexpr absl::string_view kSingleIteration = R"hlo(
+HloModule m
+
+body {
+  p = (s8[], f32[256,2], f32[256,2]) parameter(0)
+  i = s8[] get-tuple-element(p), index=0
+  buf = f32[256,2] get-tuple-element(p), index=1
+  xs = f32[256,2] get-tuple-element(p), index=2
+  z = s8[] constant(0)
+  g = f32[256,2] multiply(xs, xs)
+  buf2 = f32[256,2] dynamic-update-slice(buf, g, i, z)
+  one = s8[] constant(1)
+  i2 = s8[] add(i, one)
+  ROOT t = (s8[], f32[256,2], f32[256,2]) tuple(i2, buf2, xs)
+}
+
+cond {
+  p = (s8[], f32[256,2], f32[256,2]) parameter(0)
+  i = s8[] get-tuple-element(p), index=0
+  n = s8[] constant(1)
+  ROOT lt = pred[] compare(i, n), direction=LT
+}
+
+ENTRY e {
+  acc = f32[64,8] parameter(0)
+  xs = f32[256,2] parameter(1)
+  zero = f32[] constant(0)
+  b = f32[256,2] broadcast(zero), dimensions={}
+  c0 = s8[] constant(0)
+  init = (s8[], f32[256,2], f32[256,2]) tuple(c0, b, xs)
+  w = (s8[], f32[256,2], f32[256,2]) while(init), condition=cond, body=body
+  out = f32[256,2] get-tuple-element(w), index=1
+  rs = f32[64,8] reshape(out)
+  ROOT r = f32[64,8] add(acc, rs)
+}
+)hlo";
+
+TEST_F(WhileLoopAccumulatorFoldingTest, KeepsSliceSizesThatOverflowOffsetType) {
+  EXPECT_THAT(RunAndCheck(kSingleIteration), IsOkAndHolds(false));
+  // The same loop folds with s32 offsets.
+  EXPECT_THAT(
+      RunAndCheck(absl::StrReplaceAll(kSingleIteration, {{"s8[]", "s32[]"}})),
+      IsOkAndHolds(true));
+}
+
 }  // namespace
 }  // namespace xla
