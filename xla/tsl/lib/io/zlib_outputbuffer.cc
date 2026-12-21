@@ -93,6 +93,24 @@ int32_t ZlibOutputBuffer::AvailableInputSpace() const {
 void ZlibOutputBuffer::AddToInputBuffer(absl::string_view data) {
   CHECK_LE(data.size(), AvailableInputSpace());
 
+  // Input stream ->
+  // [....................input_buffer_capacity_...............]
+  // [<...read_bytes...><...avail_in...>......empty space......]
+  //  ^                 ^
+  //  |                 |
+  //  z_stream_input_   next_in
+  //
+  // Data in the input stream is sharded as show above. z_stream_->next_in could
+  // be pointing to some byte in the buffer with avail_in number of bytes
+  // available to be read.
+  //
+  // In order to avoid shifting the avail_in bytes at next_in to the head of
+  // the buffer we try to fit `data` in the empty space at the tail of the
+  // input stream.
+  // TODO(srbs): This could be avoided if we had a circular buffer.
+  // If it doesn't fit we free the space at the head of the stream and then
+  // append `data` at the end of existing data.
+
   const absl::Span<Bytef> buffer =
       absl::MakeSpan(z_stream_input_.get(), input_buffer_capacity_);
   const absl::Span<Bytef> remaining =

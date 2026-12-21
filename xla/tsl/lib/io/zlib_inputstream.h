@@ -109,9 +109,27 @@ class ZlibInputStream : public InputStreamInterface {
   // Calls `inflate()` and returns DataLoss Status if it failed.
   absl::Status Inflate();
 
-  // Appends up to `bytes_to_read` cached bytes and returns the count.
+  // Starts reading bytes at offset `output_bytes_read_` in z_stream_output_
+  // till either `bytes_to_read` bytes have been read or `z_stream_->next_out`
+  // is reached.
+  // Returns the number of bytes read and advances `output_bytes_read_` to the
+  // next offset to read from.
   size_t ReadBytesFromCache(size_t bytes_to_read, tstring* result);
 
+  // The number of unread bytes in z_stream_output_.
+  //
+  // z_stream_output_  -->
+  //
+  // [RRRRRRRRRRRRRRRRRRUUUUUUUUUUUUUU000000000000000000]
+  //                    ^             ^
+  //           output_bytes_read_   z_stream_->next_out
+  //
+  // R: Read bytes
+  // U: Unread bytes
+  // 0: garbage bytes where new output will be written
+  //
+  // Returns the size of [output_bytes_read_, z_stream_->next_out), counted from
+  // the start of z_stream_output_.
   size_t NumUnreadBytes() const;
 
   // Number of *uncompressed* bytes that have been read from this stream.

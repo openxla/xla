@@ -132,21 +132,29 @@ absl::Status ZlibInputStream::ReadFromStream() {
   z_stream& stream = *z_stream_def_->stream;
   const absl::Span<Bytef> buffer =
       absl::MakeSpan(z_stream_def_->input.get(), input_buffer_capacity_);
+  // If there are unread bytes in the input stream we move them to the head
+  // of the stream to maximize the space available to read new data into.
   if (stream.avail_in != 0 && stream.next_in != buffer.data()) {
     const absl::Span<const Bytef> unread =
-        buffer.subspan(stream.next_in - buffer.data(), stream.avail_in);
+        buffer.subspan(stream.next_in - buffer.data()).first(stream.avail_in);
+    // Move unread bytes to the head of the input stream.
     memmove(buffer.data(), unread.data(), unread.size());
   }
   const absl::Span<Bytef> writable = buffer.subspan(stream.avail_in);
   tstring data;
+  // Try to read enough data to fill up z_stream_def_->input.
   // TODO(rohanj): Add a char* version of ReadNBytes to InputStreamInterface
   // and use that instead to make this more efficient.
-  const int bytes_to_read = writable.size();
-  absl::Status s = input_stream_->ReadNBytes(bytes_to_read, &data);
+  absl::Status s = input_stream_->ReadNBytes(writable.size(), &data);
   const absl::string_view incoming = data;
   const absl::Span<Bytef> filled = writable.first(incoming.size());
   memcpy(filled.data(), incoming.data(), filled.size());
+
+  // Since we moved unread data to the head of the input stream we can point
+  // next_in to the head of the input stream.
   stream.next_in = buffer.data();
+
+  // Note: data.size() could be different from the requested byte count.
   stream.avail_in += filled.size();
 
   if (!s.ok() && !absl::IsOutOfRange(s)) {
