@@ -34,7 +34,10 @@ limitations under the License.
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_device_dimensions.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_topology.h"
+#include "xla/pjrt/plugin/xla_cpu/cpu_topology.pb.h"
+#include "xla/pjrt/proto/topology_description.pb.h"
 #include "xla/shape_util.h"
+#include "xla/tsl/lib/strings/proto_serialization.h"
 #include "xla/tsl/platform/statusor.h"
 
 namespace xla {
@@ -269,6 +272,28 @@ TEST(CpuTopologyDescriptionTest, FingerprintIgnoresProcessId) {
       xla::CpuId(), "cpu", "1.0",
       CpuTopology({{0, 0}, {0, 1}}, avx512_options));
   EXPECT_THAT(avx512_topology.Fingerprint(), IsOkAndHolds(Ne(fp_p0)));
+}
+
+TEST(CpuTopologyDescriptionTest, ToProtoPacksTopologyDeterministically) {
+  std::vector<CpuTopology::CpuDevice> cpu_devices = {{0, 0}, {0, 1}};
+  xla::cpu::TargetMachineOptions target_machine_options(
+      /*triple=*/"triple", /*cpu=*/"cpu", /*features=*/"+avx2");
+  CpuTopologyDescription topology(
+      xla::CpuId(), "cpu", "1.0",
+      CpuTopology(cpu_devices, target_machine_options));
+
+  ASSERT_OK_AND_ASSIGN(PjRtTopologyDescriptionProto proto, topology.ToProto());
+  ASSERT_TRUE(proto.platform_specific_topology().Is<CpuTopologyProto>());
+  CpuTopologyProto unpacked_topology;
+  ASSERT_TRUE(proto.platform_specific_topology().UnpackTo(&unpacked_topology));
+  std::string expected_bytes;
+  ASSERT_TRUE(
+      tsl::SerializeToStringDeterministic(unpacked_topology, &expected_bytes));
+  EXPECT_EQ(proto.platform_specific_topology().value(), expected_bytes);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CpuTopologyDescription> restored,
+                       CpuTopologyDescription::FromProto(proto));
+  EXPECT_EQ(*restored, topology);
 }
 
 }  // namespace

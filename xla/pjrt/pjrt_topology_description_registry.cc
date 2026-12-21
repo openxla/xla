@@ -25,9 +25,12 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
+#include "google/protobuf/any.pb.h"
+#include "google/protobuf/message.h"
 #include "xla/pjrt/pjrt_common.h"
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/proto/topology_description.pb.h"
+#include "xla/tsl/lib/strings/proto_serialization.h"
 
 namespace xla {
 
@@ -88,6 +91,34 @@ PjRtTopologyDescriptionRegistry::Deserialize(
   return absl::NotFoundError(absl::StrCat(
       "No PjRtTopologyDescriptionDeserializer registered for platform_name '",
       proto.platform_name(), "' or platform_id '", proto.platform_id(), "'."));
+}
+
+absl::StatusOr<PjRtTopologyDescriptionProto> MakePjRtTopologyDescriptionProto(
+    const PjRtTopologyDescription& topology_description,
+    const google::protobuf::Message& platform_specific_topology) {
+  PjRtTopologyDescriptionProto proto;
+  proto.set_platform_id(topology_description.platform_id());
+  proto.set_platform_name(topology_description.platform_name());
+  proto.set_platform_version(topology_description.platform_version());
+  proto.set_is_subslice_topology(topology_description.is_subslice_topology());
+
+  std::string serialized_topology;
+  if (!tsl::SerializeToStringDeterministic(platform_specific_topology,
+                                           &serialized_topology)) {
+    return absl::InternalError(absl::StrCat(
+        "Failed to serialize ", platform_specific_topology.GetTypeName(), "."));
+  }
+
+  // `Any::PackFrom` uses non-deterministic serialization, which randomizes
+  // map-field order. Populate `type_url` with protobuf's standard default
+  // prefix and store deterministic bytes in `value`.
+  constexpr absl::string_view kTypeUrlPrefix = "type.googleapis.com/";
+  google::protobuf::Any* packed_topology =
+      proto.mutable_platform_specific_topology();
+  packed_topology->set_type_url(
+      absl::StrCat(kTypeUrlPrefix, platform_specific_topology.GetTypeName()));
+  packed_topology->set_value(std::move(serialized_topology));
+  return proto;
 }
 
 absl::StatusOr<PjRtTopologyDescriptionProto> PjRtTopologyDescriptionToProto(

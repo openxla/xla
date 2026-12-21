@@ -187,15 +187,7 @@ CpuTopologyDescription::DeviceDescriptions() const {
 
 absl::StatusOr<xla::PjRtTopologyDescriptionProto>
 CpuTopologyDescription::ToProto() const {
-  PjRtTopologyDescriptionProto proto;
-  proto.set_platform_id(platform_id());
-  proto.set_platform_name(platform_name());
-  proto.set_platform_version(platform_version());
-  proto.set_is_subslice_topology(is_subslice_topology());
-
-  CpuTopologyProto cpu_topology_proto = cpu_topology_.ToProto();
-  proto.mutable_platform_specific_topology()->PackFrom(cpu_topology_proto);
-  return proto;
+  return MakePjRtTopologyDescriptionProto(*this, cpu_topology_.ToProto());
 }
 
 absl::StatusOr<DeviceAssignment>
