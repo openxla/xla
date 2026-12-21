@@ -32,6 +32,9 @@ Vec2d xla_log_v2f64(Vec2d x) asm("xla.log.v2f64");
 Vec4f xla_log1p_v4f32(Vec4f x) asm("xla.log1p.v4f32");
 Vec2d xla_log1p_v2f64(Vec2d x) asm("xla.log1p.v2f64");
 
+Vec4f xla_tanh_v4f32(Vec4f x) asm("xla.tanh.v4f32");
+Vec2d xla_tanh_v2f64(Vec2d x) asm("xla.tanh.v2f64");
+
 }  // namespace xla::codegen
 
 #endif  // defined(__has_attribute) && __has_attribute(ext_vector_type) &&

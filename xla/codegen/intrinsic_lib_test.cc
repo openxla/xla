@@ -330,6 +330,19 @@ void ExpectWideDefinitionMatchesScalar(absl::string_view op,
 
 // Runs the definitions of `op` at every width, also the ones that the
 // vectorizer does not pick on the machine that runs the tests.
+template <size_t Size32, size_t Size64>
+void ExpectWideDefinitionsMatchScalar(absl::string_view op,
+                                      const std::array<float, Size32>& x32,
+                                      const std::array<double, Size64>& x64) {
+  ExpectWideDefinitionMatchesScalar<2>(op, x32);
+  ExpectWideDefinitionMatchesScalar<4>(op, x32);
+  ExpectWideDefinitionMatchesScalar<8>(op, x32);
+  ExpectWideDefinitionMatchesScalar<16>(op, x32);
+  ExpectWideDefinitionMatchesScalar<2>(op, x64);
+  ExpectWideDefinitionMatchesScalar<4>(op, x64);
+  ExpectWideDefinitionMatchesScalar<8>(op, x64);
+}
+
 void ExpectWideDefinitionsMatchScalar(absl::string_view op) {
   constexpr float kInfF = std::numeric_limits<float>::infinity();
   constexpr double kInfD = std::numeric_limits<double>::infinity();
@@ -342,13 +355,7 @@ void ExpectWideDefinitionsMatchScalar(absl::string_view op) {
   const std::array<double, 8> x64 = {
       0.0,   -0.0,   kInfD, -kInfD, std::numeric_limits<double>::quiet_NaN(),
       710.0, -746.0, 0.35};
-  ExpectWideDefinitionMatchesScalar<2>(op, x32);
-  ExpectWideDefinitionMatchesScalar<4>(op, x32);
-  ExpectWideDefinitionMatchesScalar<8>(op, x32);
-  ExpectWideDefinitionMatchesScalar<16>(op, x32);
-  ExpectWideDefinitionMatchesScalar<2>(op, x64);
-  ExpectWideDefinitionMatchesScalar<4>(op, x64);
-  ExpectWideDefinitionMatchesScalar<8>(op, x64);
+  ExpectWideDefinitionsMatchScalar(op, x32, x64);
 }
 
 TEST(IntrinsicLibTest, WideExpDefinitionsMatchScalar) {
@@ -356,6 +363,26 @@ TEST(IntrinsicLibTest, WideExpDefinitionsMatchScalar) {
     GTEST_SKIP();
   }
   ExpectWideDefinitionsMatchScalar("exp");
+}
+
+TEST(IntrinsicLibTest, WideTanhDefinitionsMatchScalar) {
+  if (!AreCppGenIntrinsicsAvailable()) {
+    GTEST_SKIP();
+  }
+  ExpectWideDefinitionsMatchScalar("tanh");
+  // Both sides of the input from which tanh is 1, and values below it.
+  const std::array<float, 16> x32 = {
+      0x1.205966p+3f, 0x1.205968p+3f, 8.9f,  -8.9f,  8.5f, -9.5f, 2.5f, -3.3f,
+      1e-3f,          -1e-4f,         0.01f, -0.05f, 1.5f, -7.7f, 4.4f, 0.9f};
+  const std::array<double, 8> x64 = {0x1.30fc1931f09c9p+4,
+                                     0x1.30fc1931f09cap+4,
+                                     18.9,
+                                     -18.9,
+                                     8.9,
+                                     -0.4,
+                                     1e-9,
+                                     -2.5};
+  ExpectWideDefinitionsMatchScalar("tanh", x32, x64);
 }
 
 TEST(IntrinsicLibTest, SinAndCosVectorizations) {
@@ -644,11 +671,11 @@ TEST(IntrinsicLibTest, DefineIntrinsicFunctionsLinksCppGenOnDemand) {
       }
     }
   }
-  EXPECT_THAT(
-      tested,
-      IsSupersetOf({"xla.atan.f32", "xla.exp.f32", "xla.exp2.f32",
-                    "xla.expm1.f32", "xla.sin.f32", "xla.sinh.f32",
-                    "xla.log.f32", "xla.pow.f32.f32", "xla.pow.f64.f64"}));
+  EXPECT_THAT(tested,
+              IsSupersetOf({"xla.atan.f32", "xla.exp.f32", "xla.exp2.f32",
+                            "xla.expm1.f32", "xla.sin.f32", "xla.sinh.f32",
+                            "xla.log.f32", "xla.pow.f32.f32", "xla.pow.f64.f64",
+                            "xla.tanh.f32", "xla.tanh.f64"}));
 }
 
 TEST(IntrinsicLibTest, FpTruncAndFpExtVectorizationsRespectMaxBitWidth) {

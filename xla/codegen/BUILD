@@ -213,7 +213,6 @@ cc_library(
         "//xla/codegen/intrinsic:intrinsic_list",
         "//xla/codegen/intrinsic:rsqrt",
         "//xla/codegen/intrinsic:string_interner",
-        "//xla/codegen/intrinsic:tanh",
         "//xla/codegen/intrinsic:type",
         "//xla/codegen/intrinsic:vec_name_mangler",
         "//xla/codegen/intrinsic/cpp:_cpp_gen_intrinsics",

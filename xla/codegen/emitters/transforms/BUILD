@@ -204,7 +204,6 @@ cc_library(
         "//xla/codegen/intrinsic:fptrunc",
         "//xla/codegen/intrinsic:intrinsic_list",
         "//xla/codegen/intrinsic:rsqrt",
-        "//xla/codegen/intrinsic:tanh",
         "//xla/codegen/intrinsic:type",
         "//xla/codegen/intrinsic/cpp:_intrinsic_declarations",
         "//xla/hlo/analysis:indexing_analysis",

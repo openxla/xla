@@ -51,7 +51,6 @@ limitations under the License.
 #include "xla/codegen/intrinsic/intrinsic.h"
 #include "xla/codegen/intrinsic/rsqrt.h"
 #include "xla/codegen/intrinsic/string_interner.h"
-#include "xla/codegen/intrinsic/tanh.h"
 #include "xla/codegen/intrinsic/type.h"
 #include "xla/codegen/intrinsic/vec_name_mangler.h"
 #include "xla/codegen/intrinsic_function.h"
