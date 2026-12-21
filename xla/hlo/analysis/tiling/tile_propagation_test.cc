@@ -3671,12 +3671,12 @@ TEST_F(TilePropagationTest,
   EXPECT_THAT(PropagateTileToInput(*symbolic_space, *root,
                                    symbolic_space->tiled_roots()[0], 0),
               IsOkAndHolds(MatchToString(R"(
-    0) (tid_0, tid_1){mt_0, mt_1}
-         -> offsets [tid_0 * ts_0 * 2 + mt_0 * 2 - 1, tid_1 * ts_1 + mt_1]
+    0) (tid_0, tid_1, tid_2, tid_3)
+         -> offsets [tid_0 * ts_0 * 2 + tid_2 * 2 - 1, tid_1 * ts_1 + tid_3]
             sizes [ts_0, ts_1]
             strides [2, 1]
             upper bounds [15, 11]
-    1) (tid_0, tid_1){mt_0, mt_1}
+    1) (tid_0, tid_1, tid_2, tid_3)
          -> offsets []
             sizes []
             strides []
@@ -3689,12 +3689,12 @@ TEST_F(TilePropagationTest,
   EXPECT_THAT(PropagateTileToInput(*concrete_space, *root,
                                    concrete_space->tiled_roots()[0], 0),
               IsOkAndHolds(MatchToString(R"(
-    0) (tid_0, tid_1){mt_0, mt_1}
-         -> offsets [tid_0 * 8 + mt_0 * 2 - 1, tid_1 * 8 + mt_1]
+    0) (tid_0, tid_1, tid_2, tid_3)
+         -> offsets [tid_0 * 8 + tid_2 * 2 - 1, tid_1 * 8 + tid_3]
             sizes [4, 8]
             strides [2, 1]
             upper bounds [15, 11]
-    1) (tid_0, tid_1){mt_0, mt_1}
+    1) (tid_0, tid_1, tid_2, tid_3)
          -> offsets []
             sizes []
             strides []
@@ -3725,12 +3725,12 @@ TEST_F(TilePropagationTest,
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root,
                                    tiling_space->tiled_roots()[0], 0),
               IsOkAndHolds(MatchToString(R"(
-    0) (tid_0, tid_1){mt_0}
-         -> offsets [tid_0 * 4 + mt_0 + 1, tid_1 * 8]
+    0) (tid_0, tid_1, tid_2)
+         -> offsets [tid_0 * 4 + tid_2 + 1, tid_1 * 8]
             sizes [4, 8]
             strides [1, 1]
             upper bounds [14, 10]
-    1) (tid_0, tid_1){mt_0}
+    1) (tid_0, tid_1, tid_2)
          -> offsets []
             sizes []
             strides []
@@ -3784,8 +3784,8 @@ TEST_F(TilePropagationTest,
       Tiles gather_operands,
       PropagateTileToInput(*tiling_space, *gather, reshape_operands[0], 0));
   ASSERT_EQ(gather_operands.size(), 2);
-  EXPECT_TRUE(gather_operands[0].is_multi_tile());
-  EXPECT_FALSE(gather_operands[1].is_multi_tile());
+  EXPECT_TRUE(gather_operands[0].HasWindowDims());
+  EXPECT_FALSE(gather_operands[1].HasWindowDims());
 }
 
 TEST_F(TilePropagationTest,
@@ -3832,13 +3832,13 @@ TEST_F(TilePropagationTest,
   ASSERT_OK_AND_ASSIGN(
       Tiles tr_operands,
       PropagateTileToInput(*tiling_space, *tr, add_operands[0], 0));
-  EXPECT_TRUE(tr_operands[0].is_multi_tile());
+  EXPECT_TRUE(tr_operands[0].HasWindowDims());
 
-  // `bias` broadcasts along dim 1 (window size 1), so mt_0 is dropped!
+  // `bias` broadcasts along dim 1 (window size 1), so tid_2 is dropped!
   ASSERT_OK_AND_ASSIGN(
       Tiles bcast_operands,
       PropagateTileToInput(*tiling_space, *bcast, add_operands[1], 0));
-  EXPECT_FALSE(bcast_operands[0].is_multi_tile());
+  EXPECT_FALSE(bcast_operands[0].HasWindowDims());
 }
 
 TEST_F(TilePropagationTest,
@@ -3864,12 +3864,12 @@ TEST_F(TilePropagationTest,
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root,
                                    tiling_space->tiled_roots()[0], 0),
               IsOkAndHolds(MatchToString(R"(
-    0) (tid_0){mt_0}
-         -> offsets [mt_0 * 2 + tid_0]
+    0) (tid_0, tid_1)
+         -> offsets [tid_1 * 2 + tid_0]
             sizes [1]
             strides [1]
             upper bounds [16]
-    1) (tid_0){mt_0}
+    1) (tid_0, tid_1)
          -> offsets []
             sizes []
             strides []
@@ -3903,12 +3903,12 @@ TEST_F(TilePropagationTest,
                   *tiling_space, *root,
                   output_tile.CloneWithNewDims(std::move(dim_tiles)), 0),
               IsOkAndHolds(MatchToString(R"(
-    0) (tid_0){mt_0}
-         -> offsets [tid_0 * ts_0 * 2 + mt_0 * 2 - 1]
+    0) (tid_0, tid_1)
+         -> offsets [tid_0 * ts_0 * 2 + tid_1 * 2 - 1]
             sizes [ts_0]
             strides [tid_0 * 2 + 2]
             upper bounds [15]
-    1) (tid_0){mt_0}
+    1) (tid_0, tid_1)
          -> offsets []
             sizes []
             strides []

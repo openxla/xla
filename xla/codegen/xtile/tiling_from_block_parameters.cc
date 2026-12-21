@@ -138,6 +138,7 @@ absl::StatusOr<llvm::SmallVector<int64_t>> GetTilingSpaceConcreteSizes(
         parallel_dim_count++;
         break;
       case DimensionSemantics::kReplica:
+      case DimensionSemantics::kWindow:
         break;
       case DimensionSemantics::kSequential: {
         if (!sequential_tile_sizes.empty()) {
