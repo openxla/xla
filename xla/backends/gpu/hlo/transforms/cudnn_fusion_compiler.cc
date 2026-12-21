@@ -561,6 +561,31 @@ class ConvDimensionAdapter {
     return std::max<int64_t>(2, dums_.input_spatial_dimensions_size()) + 2;
   }
 
+  std::vector<int64_t> ComputePackedStrides(
+      const std::vector<int64_t>& sizes) const {
+    const int64_t cudnn_rank = static_cast<int64_t>(sizes.size());
+    std::vector<int64_t> strides(cudnn_rank, 1);
+    int64_t stride = 1;
+    const int64_t dummy_spatial_dims =
+        std::max<int64_t>(0, 2 - dums_.output_spatial_dimensions_size());
+    for (int64_t hlo_dim : conv_.shape().layout().minor_to_major()) {
+      int64_t cudnn_dim = HloDimToCudnnDim(hlo_dim);
+      if (cudnn_dim == 0) {
+        // Assign strides to prepended dummy spatial dims (for 0D/1D convs)
+        // right before batch dim N so stride order stays monotonic.
+        for (int64_t d = 2 + dummy_spatial_dims - 1; d >= 2; --d) {
+          strides[d] = stride;
+          stride *= sizes[d];
+        }
+      }
+      if (cudnn_dim >= 0 && cudnn_dim < cudnn_rank) {
+        strides[cudnn_dim] = stride;
+        stride *= sizes[cudnn_dim];
+      }
+    }
+    return strides;
+  }
+
   std::optional<CudnnTensorLayout> DimensionsAndStrides(
       const HloInstruction& hlo) {
     int64_t cudnn_rank = CudnnRank();
@@ -576,7 +601,6 @@ class ConvDimensionAdapter {
     if (hlo.shape().dimensions().size() < conv_hlo_rank) {
       CudnnTensorLayout result;
       result.sizes = std::vector<int64_t>(cudnn_rank, 1);
-      result.strides = std::vector<int64_t>(cudnn_rank, 0);
 
       // If the parameter is consumed by a broadcast, map its dimensions to the
       // corresponding cuDNN canonical axes (N, C, spatial...).
@@ -586,9 +610,9 @@ class ConvDimensionAdapter {
           int64_t cudnn_dim = HloDimToCudnnDim(bcast_dims[i]);
           if (cudnn_dim >= 0 && cudnn_dim < cudnn_rank) {
             result.sizes[cudnn_dim] = hlo.shape().dimensions(i);
-            result.strides[cudnn_dim] = 1;
           }
         }
+        result.strides = ComputePackedStrides(result.sizes);
         return result;
       }
 
@@ -596,7 +620,7 @@ class ConvDimensionAdapter {
       // 1, 1].
       if (hlo.shape().dimensions().size() == 1) {
         result.sizes[1] = hlo.shape().dimensions(0);
-        result.strides[1] = 1;
+        result.strides = ComputePackedStrides(result.sizes);
         return result;
       }
 

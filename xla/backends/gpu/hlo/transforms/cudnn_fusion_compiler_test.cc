@@ -724,6 +724,48 @@ TEST_F(CudnnFusionCompilerConstTest,
   EXPECT_GT(plan_ids.size(), 1);
 }
 
+TEST_F(CudnnFusionCompilerConstTest, F16ConvBiasReluUsesPackedBiasStrides) {
+  constexpr absl::string_view kHlo = R"(
+  fusion_conv_bias_relu {
+    p0 = f16[4,48,48,64] parameter(0)
+    p1 = f16[32,3,3,64] parameter(1)
+    bias = f16[32] parameter(2)
+    conv = f16[4,48,48,32] convolution(p0, p1),
+      window={size=3x3 pad=1_1x1_1},
+      dim_labels=b01f_o01i->b01f,
+      convolution_kind=fprop
+    bias_b = f16[4,48,48,32] broadcast(bias), dimensions={3}
+    biased = f16[4,48,48,32] add(conv, bias_b)
+    zero = f16[] constant(0)
+    zeros = f16[4,48,48,32] broadcast(zero), dimensions={}
+    ROOT relu = f16[4,48,48,32] maximum(biased, zeros)
+  }
+
+  ENTRY e {
+    p0 = f16[4,48,48,64] parameter(0)
+    p1 = f16[32,3,3,64] parameter(1)
+    p2 = f16[32] parameter(2)
+    ROOT _ = f16[4,48,48,32] fusion(p0, p1, p2),
+      kind=kCustom, calls=fusion_conv_bias_relu,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(nlohmann::json graph,
+                       CompileAndGetCudnnGraph(stream_executor(), *hlo_module));
+  bool found_bias = false;
+  for (const auto& tensor : graph["tensors"]) {
+    if (tensor.value("name", "") == "bias_b") {
+      found_bias = true;
+      EXPECT_THAT(tensor.at("dim").get<std::vector<int64_t>>(),
+                  ElementsAre(1, 32, 1, 1));
+      EXPECT_THAT(tensor.at("stride").get<std::vector<int64_t>>(),
+                  ElementsAre(32, 1, 32, 32));
+    }
+  }
+  EXPECT_TRUE(found_bias);
+}
+
 TEST_F(CudnnFusionCompilerConstTest,
        PredToFloatConvertLowersToCmpNeqAndIdentity) {
   constexpr absl::string_view kHlo = R"(
