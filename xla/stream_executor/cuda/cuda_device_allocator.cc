@@ -18,6 +18,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
@@ -34,6 +35,8 @@ limitations under the License.
 #include "absl/base/thread_annotations.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/log/check.h"
+#include "absl/log/log.h"
 #include "absl/memory/memory.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -43,6 +46,8 @@ limitations under the License.
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "third_party/gpus/cuda/include/cuda.h"
 #include "third_party/gpus/cuda/include/cuda_runtime_api.h"
 #include "xla/stream_executor/activate_context.h"
@@ -51,6 +56,7 @@ limitations under the License.
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/memory_allocation.h"
 #include "xla/stream_executor/stream_executor.h"
+#include "xla/tsl/platform/env.h"
 #include "xla/util.h"
 
 namespace stream_executor::gpu {
@@ -458,26 +464,26 @@ struct PendingVmmDeallocation {
   CUmemGenericAllocationHandle handle;
 };
 
-struct ExecutorVmmState {
-  absl::Mutex mu;
-  int active_stream_captures ABSL_GUARDED_BY(mu) = 0;
-  bool deallocating ABSL_GUARDED_BY(mu) = false;
-  std::vector<PendingVmmDeallocation> pending_deallocations ABSL_GUARDED_BY(mu);
-};
+// Bounded priority window per synchronizer wait episode. While at least one
+// synchronizer is waiting, outermost kStreamCapture EnterStreamCapture() calls
+// and pre-lock YieldForPendingSync() calls yield until the earliest of: active
+// captures draining, the synchronizer timing out, or this shared deadline
+// expiring. Bounding by a single episode deadline (rather than per-entry)
+// prevents both: (a) a linear N * window tax across repeated entries during a
+// long capture/cuDNN hold, and (b) starvation of synchronizers by overlapping
+// registrations shorter than this window. It also breaks arbitrary-lock cycles
+// (e.g. an entrant holding a mutex needed by an active capture).
+constexpr absl::Duration kDefaultCaptureYieldTimeout = absl::Milliseconds(10);
 
-ExecutorVmmState* GetExecutorVmmState(StreamExecutor* executor) {
-  static absl::NoDestructor<absl::Mutex> states_mu;
-  static absl::NoDestructor<
-      absl::flat_hash_map<StreamExecutor*, std::unique_ptr<ExecutorVmmState>>>
-      states ABSL_GUARDED_BY(*states_mu);
+// Default bound on how long SynchronizeAllActivity() waits for concurrent
+// captures on other threads before returning false. Callers may hold locks
+// (e.g. BFCAllocator::mutex_) needed by an active capture, so an unbounded wait
+// could deadlock.
+constexpr absl::Duration kDefaultCaptureWaitTimeout = absl::Seconds(10);
 
-  absl::MutexLock lock(*states_mu);
-  auto& state = (*states)[executor];
-  if (state == nullptr) {
-    state = std::make_unique<ExecutorVmmState>();
-  }
-  return state.get();
-}
+// Minimum yield duration counted in `long_yield_count` and logged at VLOG(1),
+// excluding sub-millisecond wakeup jitter from noisy diagnostic logging.
+constexpr absl::Duration kLongYieldLogThreshold = absl::Milliseconds(1);
 
 void DoUnmapAndRelease(StreamExecutor* executor, void* ptr,
                        uint64_t padded_size,
@@ -502,28 +508,174 @@ void DoUnmapAndRelease(StreamExecutor* executor, void* ptr,
   }
 }
 
-void DrainPendingVmmDeallocations(StreamExecutor* executor,
-                                  ExecutorVmmState* state) {
-  std::unique_ptr<ActivateContext> activation = executor->Activate();
+}  // namespace
+
+namespace internal {
+
+struct ExecutorVmmState {
+  // Lock order and wait policy (see also cuda_device_allocator.h):
+  // - `mu` is a leaf lock: never acquire another lock and never call into CUDA
+  //   while holding it.
+  // - Callers of EnterStreamCapture(), ExitStreamCapture() and
+  //   ScopedSyncGuard::AcquireWithTimeout() may hold arbitrary locks (the cuDNN
+  //   handle mutex, cmd_buffer->mutex, BFCAllocator::mutex_, ...), and a thread
+  //   with an active capture may need such a lock before it can exit.
+  //   Therefore no wait on `mu` may depend on another host thread's progress
+  //   without a deadline:
+  //   * an outermost kStreamCapture (or pre-lock YieldForPendingSync) yields
+  //     to waiting synchronizers within a single bounded priority window per
+  //     wait episode (kDefaultCaptureYieldTimeout), then waits only for an
+  //     in-progress cuCtxSynchronize() (active_syncs) or VMM drain
+  //     (deallocating). Those waits are device-bound plus any queued CUDA host
+  //     callbacks (cuLaunchHostFunc / graph host nodes), so no host callback
+  //     may acquire a lock held across EnterStreamCapture();
+  //   * kCudnnHandle EnterStreamCapture() calls do not yield (their callers
+  //     already hold the cuDNN mutex); instead CudnnAccess calls
+  //     YieldForPendingSync() before acquiring the cuDNN mutex;
+  //   * a synchronizer waits for active captures for at most its timeout.
+  absl::Mutex mu;
+  struct ThreadDepth {
+    int stream_captures = 0;
+    int cudnn_handles = 0;
+  };
+  struct ActiveCapture {
+    uint64_t id;
+    int64_t owner_thread;
+    CudaDeviceAllocator::CaptureKind kind;
+  };
+  // Registration depth per thread, so that nested captures and
+  // SynchronizeAllActivity() on a capturing thread never wait for themselves.
+  absl::flat_hash_map<int64_t, ThreadDepth> depth_by_thread ABSL_GUARDED_BY(mu);
+  // Active registrations (both kinds) in insertion order so
+  // ExitStreamCapture(token) always clears the originating thread's depth.
+  std::vector<ActiveCapture> active_captures ABSL_GUARDED_BY(mu);
+  uint64_t next_capture_id ABSL_GUARDED_BY(mu) = 1;
+  uint64_t unmatched_exits ABSL_GUARDED_BY(mu) = 0;
+  uint64_t sync_timeouts ABSL_GUARDED_BY(mu) = 0;
+  uint64_t long_yield_count ABSL_GUARDED_BY(mu) = 0;
+  absl::Duration capture_wait_timeout ABSL_GUARDED_BY(mu) =
+      kDefaultCaptureWaitTimeout;
+  absl::Duration capture_yield_timeout ABSL_GUARDED_BY(mu) =
+      kDefaultCaptureYieldTimeout;
+  int waiting_syncs ABSL_GUARDED_BY(mu) = 0;
+  int waiting_captures ABSL_GUARDED_BY(mu) = 0;
+  absl::Time sync_yield_deadline ABSL_GUARDED_BY(mu) = absl::InfinitePast();
+  int active_syncs ABSL_GUARDED_BY(mu) = 0;
+  bool deallocating ABSL_GUARDED_BY(mu) = false;
+  std::vector<PendingVmmDeallocation> pending_deallocations ABSL_GUARDED_BY(mu);
+
+  bool CanEnterOutermostCapture() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu) {
+    return !deallocating && active_syncs == 0;
+  }
+
+  bool CanEnterOutermostCaptureWithoutOvertaking() const
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu) {
+    return CanEnterOutermostCapture() && waiting_syncs == 0;
+  }
+
+  bool HasWaitingSync() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu) {
+    return waiting_syncs > 0;
+  }
+
+  bool HasWaitingCapture() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu) {
+    return waiting_captures > 0;
+  }
+
+  void WaitForSyncGuard(int device_ordinal, bool yield_to_waiting_sync)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu) {
+    if (yield_to_waiting_sync && waiting_syncs > 0) {
+      const absl::Time yield_start = absl::Now();
+      if (yield_start < sync_yield_deadline) {
+        // Bounded writer preference: give waiting synchronizers at most one
+        // shared priority window per wait episode to drain active captures,
+        // without extending the deadline on every arriving caller.
+        ++waiting_captures;
+        mu.AwaitWithDeadline(
+            absl::Condition(
+                this,
+                &ExecutorVmmState::CanEnterOutermostCaptureWithoutOvertaking),
+            sync_yield_deadline);
+        --waiting_captures;
+        const absl::Duration yielded = absl::Now() - yield_start;
+        if (yielded > kLongYieldLogThreshold) {
+          ++long_yield_count;
+          VLOG(1) << xla::XlaFormatDevice(device_ordinal)
+                  << "Stream-capture guard yielded for " << yielded
+                  << " to waiting synchronizer (long_yield_count="
+                  << long_yield_count << ").";
+        }
+      }
+    }
+    // Waits only for an in-progress cuCtxSynchronize() or VMM drain.
+    mu.Await(
+        absl::Condition(this, &ExecutorVmmState::CanEnterOutermostCapture));
+  }
+
+  ThreadDepth DepthOf(int64_t tid) const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu) {
+    auto it = depth_by_thread.find(tid);
+    return it == depth_by_thread.end() ? ThreadDepth{} : it->second;
+  }
+
+  void DecrementThreadDepth(int64_t tid, CudaDeviceAllocator::CaptureKind kind)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu) {
+    auto it = depth_by_thread.find(tid);
+    DCHECK(it != depth_by_thread.end());
+    if (it == depth_by_thread.end()) {
+      return;
+    }
+    int& count = kind == CudaDeviceAllocator::CaptureKind::kStreamCapture
+                     ? it->second.stream_captures
+                     : it->second.cudnn_handles;
+    DCHECK_GT(count, 0);
+    if (count > 0) {
+      --count;
+    }
+    if (it->second.stream_captures == 0 && it->second.cudnn_handles == 0) {
+      depth_by_thread.erase(it);
+    }
+  }
+};
+
+}  // namespace internal
+
+internal::ExecutorVmmState* CudaDeviceAllocator::GetExecutorVmmState(
+    StreamExecutor* executor) {
+  static absl::NoDestructor<absl::Mutex> states_mu;
+  static absl::NoDestructor<absl::flat_hash_map<
+      StreamExecutor*, std::unique_ptr<internal::ExecutorVmmState>>>
+      states ABSL_GUARDED_BY(*states_mu);
+
+  absl::MutexLock lock(*states_mu);
+  std::unique_ptr<internal::ExecutorVmmState>& state = (*states)[executor];
+  if (state == nullptr) {
+    state = std::make_unique<internal::ExecutorVmmState>();
+  }
+  return state.get();
+}
+
+void CudaDeviceAllocator::DrainPendingVmmDeallocations(
+    StreamExecutor* executor, internal::ExecutorVmmState* state) {
   std::vector<PendingVmmDeallocation> to_free;
   {
     absl::MutexLock lock(state->mu);
-    if (state->active_stream_captures > 0 || state->deallocating ||
-        state->pending_deallocations.empty()) {
+    if (!state->active_captures.empty() || state->active_syncs > 0 ||
+        state->deallocating || state->pending_deallocations.empty()) {
       return;
     }
     state->deallocating = true;
     to_free.swap(state->pending_deallocations);
   }
 
+  std::unique_ptr<ActivateContext> activation = executor->Activate();
   while (!to_free.empty()) {
     // Unlike cuMemFree which defers until in-flight kernels complete,
     // cuMemUnmap immediately invalidates the virtual address mapping.
     // Synchronize to ensure no kernels are still accessing this memory.
-    // Because active_stream_captures == 0 is enforced before setting
-    // deallocating = true (and ScopedStreamCapture waits while deallocating is
-    // true), cuCtxSynchronize() is guaranteed never to run concurrently with an
-    // active CUDA graph capture on this executor.
+    // Because active_captures.empty() and active_syncs == 0 are enforced
+    // before setting deallocating = true (and outermost EnterStreamCapture
+    // waits while deallocating is true), cuCtxSynchronize() is guaranteed
+    // never to run concurrently with an active CUDA graph capture on this
+    // executor.
     absl::Status status = cuda::ToStatus(cuCtxSynchronize());
     if (!status.ok()) {
       XLA_LOG_DEVICE(ERROR, executor->device_ordinal())
@@ -531,13 +683,13 @@ void DrainPendingVmmDeallocations(StreamExecutor* executor,
           << status;
     }
 
-    for (const auto& item : to_free) {
+    for (const PendingVmmDeallocation& item : to_free) {
       DoUnmapAndRelease(executor, item.ptr, item.padded_size, item.handle);
     }
     to_free.clear();
 
     absl::MutexLock lock(state->mu);
-    if (state->active_stream_captures > 0 ||
+    if (!state->active_captures.empty() || state->active_syncs > 0 ||
         state->pending_deallocations.empty()) {
       state->deallocating = false;
       break;
@@ -546,9 +698,9 @@ void DrainPendingVmmDeallocations(StreamExecutor* executor,
   }
 }
 
-void DeallocateDeviceMemory(StreamExecutor* executor, void* ptr,
-                            uint64_t padded_size,
-                            CUmemGenericAllocationHandle handle) {
+void CudaDeviceAllocator::DeallocateVmmMemory(
+    StreamExecutor* executor, void* ptr, uint64_t padded_size,
+    CUmemGenericAllocationHandle handle) {
   XLA_VLOG_DEVICE(3, executor->device_ordinal())
       << "Deallocating " << ptr << " padded size: " << padded_size;
   if (handle == 0) {
@@ -562,7 +714,7 @@ void DeallocateDeviceMemory(StreamExecutor* executor, void* ptr,
     return;
   }
 
-  ExecutorVmmState* state = GetExecutorVmmState(executor);
+  internal::ExecutorVmmState* state = GetExecutorVmmState(executor);
   {
     absl::MutexLock lock(state->mu);
     state->pending_deallocations.push_back({ptr, padded_size, handle});
@@ -570,28 +722,338 @@ void DeallocateDeviceMemory(StreamExecutor* executor, void* ptr,
   DrainPendingVmmDeallocations(executor, state);
 }
 
-}  // namespace
+CudaDeviceAllocator::CaptureToken::~CaptureToken() {
+  DCHECK(!is_valid())
+      << "Destroying an active CaptureToken leaks its registration.";
+}
 
-void CudaDeviceAllocator::EnterStreamCapture(StreamExecutor* executor) {
-  if (executor != nullptr) {
-    ExecutorVmmState* state = GetExecutorVmmState(executor);
-    absl::MutexLock lock(state->mu);
-    state->mu.Await(absl::Condition(
-        +[](bool* deallocating) { return !*deallocating; },
-        &state->deallocating));
-    ++state->active_stream_captures;
+CudaDeviceAllocator::CaptureToken& CudaDeviceAllocator::CaptureToken::operator=(
+    CaptureToken&& other) noexcept {
+  if (this != &other) {
+    DCHECK(!is_valid())
+        << "Overwriting an active CaptureToken leaks its registration.";
+    id_ = std::exchange(other.id_, 0);
+  }
+  return *this;
+}
+
+void CudaDeviceAllocator::YieldForPendingSync(StreamExecutor* executor) {
+  if (executor == nullptr) {
+    return;
+  }
+  const int64_t tid = tsl::Env::Default()->GetCurrentThreadId();
+  internal::ExecutorVmmState* state = GetExecutorVmmState(executor);
+  absl::MutexLock lock(state->mu);
+  const internal::ExecutorVmmState::ThreadDepth depth = state->DepthOf(tid);
+  if (depth.stream_captures == 0 && depth.cudnn_handles == 0) {
+    state->WaitForSyncGuard(executor->device_ordinal(),
+                            /*yield_to_waiting_sync=*/true);
   }
 }
 
-void CudaDeviceAllocator::ExitStreamCapture(StreamExecutor* executor) {
-  if (executor != nullptr) {
-    ExecutorVmmState* state = GetExecutorVmmState(executor);
-    {
-      absl::MutexLock lock(state->mu);
-      --state->active_stream_captures;
+CudaDeviceAllocator::CaptureToken CudaDeviceAllocator::EnterStreamCapture(
+    StreamExecutor* executor, CaptureKind kind) {
+  if (executor == nullptr) {
+    return CaptureToken{};
+  }
+  const int64_t tid = tsl::Env::Default()->GetCurrentThreadId();
+  internal::ExecutorVmmState* state = GetExecutorVmmState(executor);
+  absl::MutexLock lock(state->mu);
+  const internal::ExecutorVmmState::ThreadDepth depth = state->DepthOf(tid);
+  if (depth.stream_captures == 0 && depth.cudnn_handles == 0) {
+    // kCudnnHandle entries skip yielding here because callers hold the cuDNN
+    // mutex (CudnnAccess calls YieldForPendingSync() beforehand).
+    state->WaitForSyncGuard(
+        executor->device_ordinal(),
+        /*yield_to_waiting_sync=*/kind == CaptureKind::kStreamCapture);
+  }
+  const uint64_t id = state->next_capture_id++;
+  state->active_captures.push_back({id, tid, kind});
+  internal::ExecutorVmmState::ThreadDepth& entry = state->depth_by_thread[tid];
+  if (kind == CaptureKind::kStreamCapture) {
+    ++entry.stream_captures;
+  } else {
+    ++entry.cudnn_handles;
+  }
+  return CaptureToken{id};
+}
+
+void CudaDeviceAllocator::ExitStreamCapture(StreamExecutor* executor,
+                                            CaptureToken token) {
+  const uint64_t id = std::exchange(token.id_, 0);
+  if (executor == nullptr || id == 0) {
+    return;
+  }
+  internal::ExecutorVmmState* state = GetExecutorVmmState(executor);
+  {
+    absl::MutexLock lock(state->mu);
+    auto it = std::find_if(
+        state->active_captures.rbegin(), state->active_captures.rend(),
+        [&](const internal::ExecutorVmmState::ActiveCapture& entry) {
+          return entry.id == id;
+        });
+    if (it == state->active_captures.rend()) {
+      ++state->unmatched_exits;
+      LOG_EVERY_N_SEC(ERROR, 5)
+          << xla::XlaFormatDevice(executor->device_ordinal())
+          << "ExitStreamCapture() called with an unknown or already-exited "
+             "CaptureToken (total unmatched="
+          << state->unmatched_exits << ").";
+    } else {
+      const int64_t owner_tid = it->owner_thread;
+      const CaptureKind kind = it->kind;
+      state->active_captures.erase(std::next(it).base());
+      state->DecrementThreadDepth(owner_tid, kind);
+      DCHECK(!state->active_captures.empty() || state->depth_by_thread.empty());
     }
+  }
+  DrainPendingVmmDeallocations(executor, state);
+}
+
+bool CudaDeviceAllocator::IsStreamCaptureActiveOnCurrentThread(
+    StreamExecutor* executor) {
+  if (executor == nullptr) {
+    return false;
+  }
+  internal::ExecutorVmmState* state = GetExecutorVmmState(executor);
+  absl::MutexLock lock(state->mu);
+  return state->DepthOf(tsl::Env::Default()->GetCurrentThreadId())
+             .stream_captures > 0;
+}
+
+CudaDeviceAllocator::ScopedSyncGuard::ScopedSyncGuard(
+    StreamExecutor* executor, internal::ExecutorVmmState* state)
+    : executor_(executor), state_(state) {}
+
+CudaDeviceAllocator::ScopedSyncGuard::ScopedSyncGuard(
+    ScopedSyncGuard&& other) noexcept
+    : executor_(std::exchange(other.executor_, nullptr)),
+      state_(std::exchange(other.state_, nullptr)) {}
+
+CudaDeviceAllocator::ScopedSyncGuard&
+CudaDeviceAllocator::ScopedSyncGuard::operator=(
+    ScopedSyncGuard&& other) noexcept {
+  if (this != &other) {
+    Release();
+    executor_ = std::exchange(other.executor_, nullptr);
+    state_ = std::exchange(other.state_, nullptr);
+  }
+  return *this;
+}
+
+CudaDeviceAllocator::ScopedSyncGuard::~ScopedSyncGuard() { Release(); }
+
+void CudaDeviceAllocator::ScopedSyncGuard::Release() {
+  StreamExecutor* executor = std::exchange(executor_, nullptr);
+  internal::ExecutorVmmState* state = std::exchange(state_, nullptr);
+  if (state == nullptr) {
+    return;
+  }
+  bool should_drain = false;
+  {
+    absl::MutexLock lock(state->mu);
+    DCHECK_GT(state->active_syncs, 0);
+    --state->active_syncs;
+    should_drain = state->active_syncs == 0 && state->active_captures.empty() &&
+                   !state->deallocating &&
+                   !state->pending_deallocations.empty();
+  }
+  if (should_drain) {
     DrainPendingVmmDeallocations(executor, state);
   }
+}
+
+absl::StatusOr<CudaDeviceAllocator::ScopedSyncGuard>
+CudaDeviceAllocator::ScopedSyncGuard::TryAcquire(StreamExecutor* executor) {
+  if (executor == nullptr) {
+    return ScopedSyncGuard(nullptr, nullptr);
+  }
+  internal::ExecutorVmmState* state = GetExecutorVmmState(executor);
+  absl::MutexLock lock(state->mu);
+  const internal::ExecutorVmmState::ThreadDepth depth =
+      state->DepthOf(tsl::Env::Default()->GetCurrentThreadId());
+  if (depth.stream_captures > 0) {
+    return absl::FailedPreconditionError(
+        "Stream capture is active on the calling thread");
+  }
+  if (state->active_captures.size() >
+      static_cast<size_t>(depth.cudnn_handles)) {
+    return absl::UnavailableError(
+        "Concurrent CUDA stream capture is active on another thread");
+  }
+  ++state->active_syncs;
+  return ScopedSyncGuard(executor, state);
+}
+
+absl::StatusOr<CudaDeviceAllocator::ScopedSyncGuard>
+CudaDeviceAllocator::ScopedSyncGuard::AcquireImpl(
+    StreamExecutor* executor, std::optional<absl::Duration> explicit_timeout) {
+  if (executor == nullptr) {
+    return ScopedSyncGuard(nullptr, nullptr);
+  }
+  const int64_t tid = tsl::Env::Default()->GetCurrentThreadId();
+  internal::ExecutorVmmState* state = GetExecutorVmmState(executor);
+  absl::MutexLock lock(state->mu);
+  const internal::ExecutorVmmState::ThreadDepth depth = state->DepthOf(tid);
+  if (depth.stream_captures > 0) {
+    return absl::FailedPreconditionError(
+        "Stream capture is active on the calling thread");
+  }
+  // Only captures held by other threads matter: this thread's own cuDNN
+  // handle registrations cannot exit while it waits here. Recompute
+  // DepthOf(tid) dynamically inside Eval() in case a kCudnnHandle token
+  // originated on this thread exits from another thread while waiting.
+  struct NoOtherCaptures {
+    bool Eval() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(state->mu) {
+      return state->active_captures.size() ==
+             static_cast<size_t>(state->DepthOf(tid).cudnn_handles);
+    }
+    internal::ExecutorVmmState* state;
+    int64_t tid;
+  } no_other_captures{state, tid};
+  if (!no_other_captures.Eval()) {
+    if (state->waiting_syncs == 0) {
+      state->sync_yield_deadline = absl::Now() + state->capture_yield_timeout;
+    }
+    ++state->waiting_syncs;
+    const absl::Duration timeout =
+        explicit_timeout.value_or(state->capture_wait_timeout);
+    const bool ready = state->mu.AwaitWithTimeout(
+        absl::Condition(&no_other_captures, &NoOtherCaptures::Eval), timeout);
+    --state->waiting_syncs;
+    if (state->waiting_syncs == 0) {
+      state->sync_yield_deadline = absl::InfinitePast();
+    }
+    if (!ready) {
+      ++state->sync_timeouts;
+      return absl::DeadlineExceededError(
+          "Timed out waiting for concurrent CUDA stream captures to complete");
+    }
+  }
+  ++state->active_syncs;
+  return ScopedSyncGuard(executor, state);
+}
+
+absl::StatusOr<CudaDeviceAllocator::ScopedSyncGuard>
+CudaDeviceAllocator::ScopedSyncGuard::AcquireWithTimeout(
+    StreamExecutor* executor, absl::Duration timeout) {
+  return AcquireImpl(executor, timeout);
+}
+
+absl::StatusOr<CudaDeviceAllocator::ScopedSyncGuard>
+CudaDeviceAllocator::ScopedSyncGuard::AcquireWithDefaultTimeout(
+    StreamExecutor* executor) {
+  return AcquireImpl(executor, /*explicit_timeout=*/std::nullopt);
+}
+
+void CudaDeviceAllocator::SetCaptureWaitTimeoutForTesting(
+    StreamExecutor* executor, absl::Duration timeout) {
+  if (executor == nullptr) {
+    return;
+  }
+  internal::ExecutorVmmState* state = GetExecutorVmmState(executor);
+  absl::MutexLock lock(state->mu);
+  state->capture_wait_timeout = timeout;
+}
+
+void CudaDeviceAllocator::ResetCaptureWaitTimeoutForTesting(
+    StreamExecutor* executor) {
+  SetCaptureWaitTimeoutForTesting(executor, kDefaultCaptureWaitTimeout);
+}
+
+void CudaDeviceAllocator::SetCaptureYieldTimeoutForTesting(
+    StreamExecutor* executor, absl::Duration timeout) {
+  if (executor == nullptr) {
+    return;
+  }
+  internal::ExecutorVmmState* state = GetExecutorVmmState(executor);
+  absl::MutexLock lock(state->mu);
+  state->capture_yield_timeout = timeout;
+}
+
+void CudaDeviceAllocator::ResetCaptureYieldTimeoutForTesting(
+    StreamExecutor* executor) {
+  SetCaptureYieldTimeoutForTesting(executor, kDefaultCaptureYieldTimeout);
+}
+
+uint64_t CudaDeviceAllocator::UnmatchedExitCountForTesting(
+    StreamExecutor* executor) {
+  if (executor == nullptr) {
+    return 0;
+  }
+  internal::ExecutorVmmState* state = GetExecutorVmmState(executor);
+  absl::MutexLock lock(state->mu);
+  return state->unmatched_exits;
+}
+
+size_t CudaDeviceAllocator::ActiveCaptureCountForTesting(
+    StreamExecutor* executor) {
+  if (executor == nullptr) {
+    return 0;
+  }
+  internal::ExecutorVmmState* state = GetExecutorVmmState(executor);
+  absl::MutexLock lock(state->mu);
+  return state->active_captures.size();
+}
+
+CudaDeviceAllocator::CaptureToken
+CudaDeviceAllocator::DuplicateCaptureTokenForTesting(
+    const CaptureToken& token) {
+  return CaptureToken{token.id_};
+}
+
+uint64_t CudaDeviceAllocator::SyncTimeoutCountForTesting(
+    StreamExecutor* executor) {
+  if (executor == nullptr) {
+    return 0;
+  }
+  internal::ExecutorVmmState* state = GetExecutorVmmState(executor);
+  absl::MutexLock lock(state->mu);
+  return state->sync_timeouts;
+}
+
+uint64_t CudaDeviceAllocator::LongYieldCountForTesting(
+    StreamExecutor* executor) {
+  if (executor == nullptr) {
+    return 0;
+  }
+  internal::ExecutorVmmState* state = GetExecutorVmmState(executor);
+  absl::MutexLock lock(state->mu);
+  return state->long_yield_count;
+}
+
+size_t CudaDeviceAllocator::PendingVmmDeallocationCountForTesting(
+    StreamExecutor* executor) {
+  if (executor == nullptr) {
+    return 0;
+  }
+  internal::ExecutorVmmState* state = GetExecutorVmmState(executor);
+  absl::MutexLock lock(state->mu);
+  return state->pending_deallocations.size();
+}
+
+bool CudaDeviceAllocator::WaitForWaitingSyncForTesting(StreamExecutor* executor,
+                                                       absl::Duration timeout) {
+  if (executor == nullptr) {
+    return false;
+  }
+  internal::ExecutorVmmState* state = GetExecutorVmmState(executor);
+  absl::MutexLock lock(state->mu);
+  return state->mu.AwaitWithTimeout(
+      absl::Condition(state, &internal::ExecutorVmmState::HasWaitingSync),
+      timeout);
+}
+
+bool CudaDeviceAllocator::WaitForYieldingCaptureForTesting(
+    StreamExecutor* executor, absl::Duration timeout) {
+  if (executor == nullptr) {
+    return false;
+  }
+  internal::ExecutorVmmState* state = GetExecutorVmmState(executor);
+  absl::MutexLock lock(state->mu);
+  return state->mu.AwaitWithTimeout(
+      absl::Condition(state, &internal::ExecutorVmmState::HasWaitingCapture),
+      timeout);
 }
 
 CudaDeviceMemoryAllocation::CudaDeviceMemoryAllocation(
@@ -605,7 +1067,8 @@ CudaDeviceMemoryAllocation::CudaDeviceMemoryAllocation(
 
 CudaDeviceMemoryAllocation::~CudaDeviceMemoryAllocation() {
   if (ptr_ != nullptr) {
-    DeallocateDeviceMemory(executor_, ptr_, padded_size_, handle_);
+    CudaDeviceAllocator::DeallocateVmmMemory(executor_, ptr_, padded_size_,
+                                             handle_);
   }
 }
 
