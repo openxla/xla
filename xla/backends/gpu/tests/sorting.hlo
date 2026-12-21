@@ -1,4 +1,4 @@
-// RUN: hlo-opt %s --platform=gpu --stage=llvm-before-optimizations --xla_gpu_target_config_filename=%S/../target_config/specs/%{GPU}.txtpb --split-input-file | FileCheck --check-prefixes=CHECK,CHECK-%{PTX},CHECK-%{GPU} --allow-unused-prefixes %s
+// RUN: hlo-opt %s --platform=gpu --xla_gpu_enable_pdl=false --stage=llvm-before-optimizations --xla_gpu_target_config_filename=%S/../target_config/specs/%{GPU}.txtpb --split-input-file | FileCheck --check-prefixes=CHECK,CHECK-%{PTX},CHECK-%{GPU} --allow-unused-prefixes %s
 
 HloModule TestModule, is_scheduled=true
 

@@ -75,5 +75,70 @@ ENTRY entry {
   EXPECT_FALSE(emits_no_thunks("other0"));
 }
 
+TEST_F(HloUtilsTest, LaunchesWorkOnStream) {
+  const char* hlo = R"hlo(
+HloModule module
+
+neg {
+  x = f32[4] parameter(0)
+  ROOT r = f32[4] negate(x)
+}
+
+cp {
+  y = f32[4] parameter(0)
+  ROOT c = f32[4] copy(y)
+}
+
+tr {
+  z = f32[4,4]{1,0} parameter(0)
+  ROOT t = f32[4,4]{0,1} copy(z)
+}
+
+lt {
+  a = s32[] parameter(0)
+  b = s32[] parameter(1)
+  ROOT c = pred[] compare(a, b), direction=LT
+}
+
+ENTRY entry {
+  p0 = f32[4] parameter(0)
+  k4 = s32[4] parameter(1)
+  k1 = s32[1] parameter(2)
+  k0 = s32[0,4] parameter(3)
+  m = f32[4,4]{1,0} parameter(4)
+  fusion0 = f32[4] fusion(p0), kind=kLoop, calls=neg
+  copy0 = f32[4] copy(p0)
+  copyfusion0 = f32[4] fusion(fusion0), kind=kLoop, calls=cp
+  transpose0 = f32[4,4]{0,1} fusion(m), kind=kLoop, calls=tr
+  sort4 = s32[4] sort(k4), dimensions={0}, to_apply=lt
+  sort1 = s32[1] sort(k1), dimensions={0}, to_apply=lt
+  sort0 = s32[0,4] sort(k0), dimensions={1}, to_apply=lt
+  token0 = token[] after-all()
+  infeed0 = (f32[4], token[]) infeed(token0)
+  other0 = f32[4] custom-call(p0), custom_call_target="other"
+  ROOT root0 = (f32[4], f32[4], s32[4], s32[1], s32[0,4],
+      (f32[4], token[]), f32[4], f32[4], f32[4,4]{0,1}) tuple(fusion0, copy0,
+      sort4, sort1, sort0, infeed0, other0, copyfusion0, transpose0)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo));
+
+  auto launches_work = [&](absl::string_view name) {
+    return LaunchesWorkOnStream(
+        *module->entry_computation()->GetInstructionWithName(name));
+  };
+  EXPECT_TRUE(launches_work("fusion0"));
+  EXPECT_TRUE(launches_work("copy0"));
+  EXPECT_TRUE(launches_work("sort4"));
+  EXPECT_TRUE(launches_work("transpose0"));
+  EXPECT_FALSE(launches_work("sort1"));
+  EXPECT_FALSE(launches_work("sort0"));
+  EXPECT_FALSE(launches_work("copyfusion0"));
+  EXPECT_FALSE(launches_work("infeed0"));
+  EXPECT_FALSE(launches_work("other0"));
+  EXPECT_FALSE(launches_work("p0"));
+}
+
 }  // namespace
 }  // namespace xla::gpu

@@ -4439,9 +4439,43 @@ cc_library(
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@llvm-project//llvm:Support",
+    ],
+)
+
+cc_library(
+    name = "pdl_non_invariant_operands",
+    srcs = ["pdl_non_invariant_operands.cc"],
+    hdrs = ["pdl_non_invariant_operands.h"],
+    deps = [
+        "//xla:frontend_attributes",
+        "//xla:status_macros",
+        "//xla:xla_proto_cc",
+        "//xla/backends/gpu/hlo/utils:hlo_utils",
+        "//xla/backends/gpu/libraries/cublas:cublas_support_utils",
+        "//xla/backends/gpu/libraries/cudnn:cudnn_support_utils",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/pass:hlo_pass",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+xla_cc_test(
+    name = "pdl_non_invariant_operands_test",
+    srcs = ["pdl_non_invariant_operands_test.cc"],
+    deps = [
+        ":pdl_non_invariant_operands",
+        "//xla:xla_proto_cc",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/service:hlo_module_config",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 
