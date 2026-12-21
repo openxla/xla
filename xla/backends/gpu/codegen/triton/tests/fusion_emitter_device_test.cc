@@ -3544,6 +3544,561 @@ ENTRY entry {
       kHloText, ErrorSpec{/*aabs=*/1e-3, /*arel=*/1e-3}));
 }
 
+TEST_F(TritonEmitterTest, Conv1DIsEmittedCorrectly) {
+  const std::string kHloText = R"(
+HloModule m
+
+triton_computation {
+  input = f32[1,8,4] parameter(0)
+  kernel = f32[3,4,2] parameter(1)
+  ROOT conv = f32[1,6,2] convolution(input, kernel),
+    window={size=3}, dim_labels=b0f_0io->b0f,
+    operand_precision={highest,highest},
+    backend_config={"sizes":["1","4"]}
+}
+
+ENTRY entry {
+  p0 = f32[1,8,4] parameter(0)
+  p1 = f32[3,4,2] parameter(1)
+  ROOT fusion = f32[1,6,2] fusion(p0, p1), kind=kCustom,
+    calls=triton_computation, backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["1","6","2"]}],
+          "num_warps":"1",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+})";
+
+  EXPECT_TRUE(RunAndCompareNoHloPasses(
+      kHloText, ErrorSpec{/*aabs=*/1e-4, /*arel=*/1e-6}));
+}
+
+TEST_F(TritonEmitterTest, Conv2DFullTilingIsEmittedCorrectly) {
+  const std::string kHloText = R"(
+HloModule m
+
+triton_computation {
+  input = f32[2,3,5,5] parameter(0)
+  kernel = f32[3,3,3,4] parameter(1)
+  ROOT conv = f32[2,4,3,3] convolution(input, kernel),
+    window={size=3x3}, dim_labels=bf01_01io->bf01,
+    operand_precision={highest,highest},
+    backend_config={"sizes":["1","1","3"]}
+}
+
+ENTRY entry {
+  p0 = f32[2,3,5,5] parameter(0)
+  p1 = f32[3,3,3,4] parameter(1)
+  ROOT fusion = f32[2,4,3,3] fusion(p0, p1), kind=kCustom,
+    calls=triton_computation, backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["2","4","3","3"]}],
+          "num_warps":"1",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+})";
+
+  EXPECT_TRUE(RunAndCompareNoHloPasses(
+      kHloText, ErrorSpec{/*aabs=*/1e-4, /*arel=*/1e-6}));
+}
+
+struct ConvLayoutTestCase {
+  absl::string_view name;
+  absl::string_view dim_labels;
+  absl::string_view input_shape;
+  absl::string_view kernel_shape;
+  absl::string_view output_shape;
+  absl::string_view output_tile;
+};
+
+std::vector<ConvLayoutTestCase> GetConvLayoutTestCases() {
+  return {
+      {"bf01_01io", "bf01_01io->bf01", "f32[20,120,32,32]", "f32[5,5,120,64]",
+       "f32[20,64,28,28]", R"("1","16","16","16")"},
+      {"b01f_01io", "b01f_01io->b01f", "f32[20,32,32,120]", "f32[5,5,120,64]",
+       "f32[20,28,28,64]", R"("1","16","16","16")"},
+      {"b01f_io01", "b01f_io01->b01f", "f32[20,32,32,120]", "f32[120,64,5,5]",
+       "f32[20,28,28,64]", R"("1","16","16","16")"},
+  };
+}
+
+class ConvLayoutAndTileCInTest
+    : public TritonEmitterTest,
+      public ::testing::WithParamInterface<
+          std::tuple<ConvLayoutTestCase, /*tile_c_in=*/int64_t>> {};
+
+std::string ConvLayoutAndTileCInTestParamToString(
+    const ::testing::TestParamInfo<std::tuple<ConvLayoutTestCase, int64_t>>&
+        info) {
+  const auto& [layout, tile_c_in] = info.param;
+  return absl::StrCat(layout.name, "_tile_c_in_", tile_c_in);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ConvLayoutAndTileCInTestSuite, ConvLayoutAndTileCInTest,
+    ::testing::Combine(::testing::ValuesIn(GetConvLayoutTestCases()),
+                       ::testing::Values(32, 16, 1)),
+    ConvLayoutAndTileCInTestParamToString);
+
+TEST_P(ConvLayoutAndTileCInTest, Conv2DIsEmittedCorrectly) {
+  constexpr absl::string_view kHloTextTemplate = R"(
+HloModule m
+
+triton_computation {
+  input = $0 parameter(0)
+  kernel = $1 parameter(1)
+  ROOT conv = $2 convolution(input, kernel),
+    window={size=5x5}, dim_labels=$3,
+    operand_precision={highest,highest},
+    backend_config={"sizes":["1","1","$4"]}
+}
+
+ENTRY entry {
+  p0 = $0 parameter(0)
+  p1 = $1 parameter(1)
+  ROOT fusion = $2 fusion(p0, p1), kind=kCustom,
+    calls=triton_computation, backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":[$5]}],
+          "num_warps":"1",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+})";
+
+  const auto& [layout, tile_c_in] = GetParam();
+  const std::string hlo_text = absl::Substitute(
+      kHloTextTemplate, layout.input_shape, layout.kernel_shape,
+      layout.output_shape, layout.dim_labels, tile_c_in, layout.output_tile);
+  EXPECT_TRUE(RunAndCompareNoHloPasses(
+      hlo_text, ErrorSpec{/*aabs=*/1e-4, /*arel=*/1e-6}));
+}
+
+TEST_F(TritonEmitterTest, Conv3DIsEmittedCorrectly) {
+  const std::string kHloText = R"(
+HloModule m
+
+triton_computation {
+  input = f32[1,2,4,4,4] parameter(0)
+  kernel = f32[2,2,2,2,2] parameter(1)
+  ROOT conv = f32[1,2,3,3,3] convolution(input, kernel),
+    window={size=2x2x2}, dim_labels=bf012_012io->bf012,
+    operand_precision={highest,highest},
+    backend_config={"sizes":["1","1","1","2"]}
+}
+
+ENTRY entry {
+  p0 = f32[1,2,4,4,4] parameter(0)
+  p1 = f32[2,2,2,2,2] parameter(1)
+  ROOT fusion = f32[1,2,3,3,3] fusion(p0, p1), kind=kCustom,
+    calls=triton_computation, backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["1","2","3","3","3"]}],
+          "num_warps":"1",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+})";
+
+  EXPECT_TRUE(RunAndCompareNoHloPasses(
+      kHloText, ErrorSpec{/*aabs=*/1e-4, /*arel=*/1e-6}));
+}
+
+TEST_F(TritonEmitterTest, IntegerConv2DIsEmittedCorrectly) {
+  const std::string kHloText = R"(
+HloModule m
+
+triton_computation {
+  input = s8[2,6,6,6] parameter(0)
+  kernel = s8[3,3,6,16] parameter(1)
+  ROOT conv = s32[2,4,4,16] convolution(input, kernel),
+    window={size=3x3}, dim_labels=b01f_01io->b01f,
+    backend_config={"sizes":["1","1","4"]}
+}
+
+ENTRY entry {
+  p0 = s8[2,6,6,6] parameter(0)
+  p1 = s8[3,3,6,16] parameter(1)
+  ROOT fusion = s32[2,4,4,16] fusion(p0, p1), kind=kCustom,
+    calls=triton_computation, backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["2","4","4","16"]}],
+          "num_warps":"1",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+})";
+
+  EXPECT_TRUE(RunAndCompareNoHloPasses(kHloText, kExactMatch));
+}
+
+TEST_F(TritonEmitterTest, Conv2DWindowDilationIsEmittedCorrectly) {
+  const std::string kHloText = R"(
+HloModule m
+
+triton_computation {
+  input = f32[20,32,32,120] parameter(0)
+  kernel = f32[5,5,120,64] parameter(1)
+  ROOT conv = f32[20,24,24,64] convolution(input, kernel),
+    window={size=5x5 rhs_dilate=2x2}, dim_labels=b01f_01io->b01f,
+    operand_precision={highest,highest},
+    backend_config={"sizes":["1","1","32"]}
+}
+
+ENTRY entry {
+  p0 = f32[20,32,32,120] parameter(0)
+  p1 = f32[5,5,120,64] parameter(1)
+  ROOT fusion = f32[20,24,24,64] fusion(p0, p1), kind=kCustom,
+    calls=triton_computation, backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["1","16","16","16"]}],
+          "num_warps":"1",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+})";
+
+  EXPECT_TRUE(RunAndCompareNoHloPasses(
+      kHloText, ErrorSpec{/*aabs=*/1e-4, /*arel=*/1e-6}));
+}
+
+TEST_F(TritonEmitterTest, Conv2DStride2IsEmittedCorrectly) {
+  const std::string kHloText = R"(
+HloModule m
+
+triton_computation {
+  input = f32[20,32,32,120] parameter(0)
+  kernel = f32[5,5,120,64] parameter(1)
+  ROOT conv = f32[20,14,14,64] convolution(input, kernel),
+    window={size=5x5 stride=2x2}, dim_labels=b01f_01io->b01f,
+    operand_precision={highest,highest},
+    backend_config={"sizes":["1","1","32"]}
+}
+
+ENTRY entry {
+  p0 = f32[20,32,32,120] parameter(0)
+  p1 = f32[5,5,120,64] parameter(1)
+  ROOT fusion = f32[20,14,14,64] fusion(p0, p1), kind=kCustom,
+    calls=triton_computation, backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["1","8","8","16"]}],
+          "num_warps":"1",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+})";
+
+  EXPECT_TRUE(RunAndCompareNoHloPasses(
+      kHloText, ErrorSpec{/*aabs=*/1e-4, /*arel=*/1e-6}));
+}
+
+TEST_F(TritonEmitterTest, Conv2DSamePaddingIsEmittedCorrectly) {
+  const std::string kHloText = R"(
+HloModule m
+
+triton_computation {
+  input = f32[32,56,56,64] parameter(0)
+  kernel = f32[3,3,64,128] parameter(1)
+  ROOT conv = f32[32,56,56,128] convolution(input, kernel),
+    window={size=3x3 pad=1_1x1_1}, dim_labels=b01f_01io->b01f,
+    operand_precision={highest,highest},
+    backend_config={"sizes":["1","1","16"]}
+}
+
+ENTRY entry {
+  p0 = f32[32,56,56,64] parameter(0)
+  p1 = f32[3,3,64,128] parameter(1)
+  ROOT fusion = f32[32,56,56,128] fusion(p0, p1), kind=kCustom,
+    calls=triton_computation, backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["1","8","8","16"]}],
+          "num_warps":"1",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+})";
+
+  EXPECT_TRUE(RunAndCompareNoHloPasses(
+      kHloText, ErrorSpec{/*aabs=*/1e-4, /*arel=*/1e-6}));
+}
+
+TEST_F(TritonEmitterTest, Conv2DAsymmetricPaddingIsEmittedCorrectly) {
+  const std::string kHloText = R"(
+HloModule m
+
+triton_computation {
+  input = f32[32,56,56,64] parameter(0)
+  kernel = f32[3,3,64,128] parameter(1)
+  ROOT conv = f32[32,56,56,128] convolution(input, kernel),
+    window={size=3x3 pad=2_0x0_2}, dim_labels=b01f_01io->b01f,
+    operand_precision={highest,highest},
+    backend_config={"sizes":["1","1","16"]}
+}
+
+ENTRY entry {
+  p0 = f32[32,56,56,64] parameter(0)
+  p1 = f32[3,3,64,128] parameter(1)
+  ROOT fusion = f32[32,56,56,128] fusion(p0, p1), kind=kCustom,
+    calls=triton_computation, backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["1","8","8","16"]}],
+          "num_warps":"1",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+})";
+
+  EXPECT_TRUE(RunAndCompareNoHloPasses(
+      kHloText, ErrorSpec{/*aabs=*/1e-4, /*arel=*/1e-6}));
+}
+
+TEST_F(TritonEmitterTest, Conv2DValidPaddingIsEmittedCorrectly) {
+  const std::string kHloText = R"(
+HloModule m
+
+triton_computation {
+  input = f32[32,56,56,64] parameter(0)
+  kernel = f32[3,3,64,128] parameter(1)
+  ROOT conv = f32[32,54,54,128] convolution(input, kernel),
+    window={size=3x3 pad=0_0x0_0}, dim_labels=b01f_01io->b01f,
+    operand_precision={highest,highest},
+    backend_config={"sizes":["1","1","16"]}
+}
+
+ENTRY entry {
+  p0 = f32[32,56,56,64] parameter(0)
+  p1 = f32[3,3,64,128] parameter(1)
+  ROOT fusion = f32[32,54,54,128] fusion(p0, p1), kind=kCustom,
+    calls=triton_computation, backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["1","8","8","16"]}],
+          "num_warps":"1",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+})";
+
+  EXPECT_TRUE(RunAndCompareNoHloPasses(
+      kHloText, ErrorSpec{/*aabs=*/1e-4, /*arel=*/1e-6}));
+}
+
+TEST_F(TritonEmitterTest, TritonConvFusionIsAutotunedAndExecutesCorrectly) {
+  constexpr absl::string_view kHlo = R"(
+conv_computation {
+  input = f32[1,16,16,32] parameter(0)
+  kernel = f32[3,3,32,16] parameter(1)
+  ROOT conv = f32[1,14,14,16] convolution(input, kernel),
+    window={size=3x3}, dim_labels=b01f_01io->b01f
+}
+
+ENTRY entry {
+  p0 = f32[1,16,16,32] parameter(0)
+  p1 = f32[3,3,32,16] parameter(1)
+  ROOT fusion = f32[1,14,14,16] fusion(p0, p1), kind=kCustom,
+    calls=conv_computation, backend_config={
+      "fusion_backend_config": {"kind":"__triton_conv"}
+    }
+})";
+
+  ASSERT_OK_AND_ASSIGN(auto optimized_module, GetOptimizedModule(kHlo));
+  const HloInstruction* root =
+      optimized_module->entry_computation()->root_instruction();
+  ASSERT_OK_AND_ASSIGN(GpuBackendConfig gpu_config,
+                       root->backend_config<GpuBackendConfig>());
+  const FusionBackendConfig& fusion_backend_config =
+      gpu_config.fusion_backend_config();
+  EXPECT_EQ(fusion_backend_config.kind(), "__triton");
+  EXPECT_TRUE(fusion_backend_config.has_block_level_fusion_config());
+
+  EXPECT_TRUE(RunAndCompareNoHloPasses(
+      std::move(optimized_module), ErrorSpec{/*aabs=*/1e-4, /*arel=*/1e-6}));
+}
+
+class RoutedConvTritonEmitterTest : public TritonEmitterTest {
+ public:
+  DebugOptions GetDebugOptionsForTest() const override {
+    DebugOptions debug_options = TritonEmitterTest::GetDebugOptionsForTest();
+    debug_options.set_xla_gpu_experimental_enable_triton_conv_fusion(true);
+    return debug_options;
+  }
+
+ protected:
+  // Returns the only custom fusion in the entry computation that contains a
+  // convolution. Layout assignment may surround it with transposes, so it is
+  // not necessarily the root of the entry computation.
+  absl::StatusOr<const HloInstruction*> GetOnlyConvFusion(
+      const HloModule& module) {
+    const HloInstruction* conv_fusion = nullptr;
+    for (const HloInstruction* instr :
+         module.entry_computation()->instructions()) {
+      if (instr->opcode() != HloOpcode::kFusion ||
+          instr->fusion_kind() != HloInstruction::FusionKind::kCustom ||
+          !hlo_query::ContainsInstrWithOpcode(
+              instr->fused_instructions_computation(),
+              {HloOpcode::kConvolution})) {
+        continue;
+      }
+      if (conv_fusion != nullptr) {
+        return absl::InternalError("Found more than one convolution fusion.");
+      }
+      conv_fusion = instr;
+    }
+    if (conv_fusion == nullptr) {
+      return absl::NotFoundError("Found no convolution fusion.");
+    }
+    return conv_fusion;
+  }
+};
+
+// Same as RoutedConvTritonEmitterTest but with the binary libraries enabled, so
+// ConvRewriter, ConvPaddingLegalization and CudnnFusedConvRewriter all run
+// after TritonConvEligibility has claimed the convolution. A claimed
+// convolution must survive all three and still reach the Triton fusion.
+class RoutedConvWithBinaryLibrariesTest : public RoutedConvTritonEmitterTest {
+ public:
+  DebugOptions GetDebugOptionsForTest() const override {
+    DebugOptions debug_options =
+        RoutedConvTritonEmitterTest::GetDebugOptionsForTest();
+    debug_options.set_xla_gpu_experimental_disable_binary_libraries(false);
+    return debug_options;
+  }
+};
+
+TEST_F(RoutedConvWithBinaryLibrariesTest,
+       AsymmetricallyPaddedConvolutionStillRoutesToTriton) {
+  if (GpuComputeCapability().IsCuda()) {
+    GTEST_SKIP() << "Triton conv routing is ROCm-only";
+  }
+  constexpr absl::string_view kHlo = R"(
+ENTRY entry {
+  p0 = f32[1,16,16,32] parameter(0)
+  p1 = f32[3,3,32,16] parameter(1)
+  ROOT conv = f32[1,16,16,16] convolution(p0, p1),
+    window={size=3x3 pad=1_1x0_2}, dim_labels=b01f_01io->b01f,
+    operand_precision={highest,highest}
+})";
+
+  ASSERT_OK_AND_ASSIGN(auto optimized_module, GetOptimizedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(const HloInstruction* conv_fusion,
+                       GetOnlyConvFusion(*optimized_module));
+  ASSERT_EQ(conv_fusion->fused_expression_root()->opcode(),
+            HloOpcode::kConvolution);
+  ASSERT_OK_AND_ASSIGN(GpuBackendConfig gpu_config,
+                       conv_fusion->backend_config<GpuBackendConfig>());
+  const FusionBackendConfig& fusion_backend_config =
+      gpu_config.fusion_backend_config();
+  ASSERT_EQ(fusion_backend_config.kind(), "__triton");
+  ASSERT_TRUE(fusion_backend_config.has_block_level_fusion_config());
+
+  EXPECT_TRUE(RunAndCompareNoHloPasses(
+      std::move(optimized_module), ErrorSpec{/*aabs=*/1e-4, /*arel=*/1e-6}));
+}
+
+TEST_F(RoutedConvTritonEmitterTest, RoutedConvolutionIsEmittedByTriton) {
+  if (GpuComputeCapability().IsCuda()) {
+    GTEST_SKIP() << "Triton conv routing is ROCm-only";
+  }
+  constexpr absl::string_view kHlo = R"(
+ENTRY entry {
+  p0 = f32[1,16,16,32] parameter(0)
+  p1 = f32[3,3,32,16] parameter(1)
+  ROOT conv = f32[1,14,14,16] convolution(p0, p1),
+    window={size=3x3}, dim_labels=b01f_01io->b01f,
+    operand_precision={highest,highest}
+})";
+
+  ASSERT_OK_AND_ASSIGN(auto optimized_module, GetOptimizedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(const HloInstruction* conv_fusion,
+                       GetOnlyConvFusion(*optimized_module));
+  ASSERT_EQ(conv_fusion->fused_expression_root()->opcode(),
+            HloOpcode::kConvolution);
+  ASSERT_OK_AND_ASSIGN(GpuBackendConfig gpu_config,
+                       conv_fusion->backend_config<GpuBackendConfig>());
+  const FusionBackendConfig& fusion_backend_config =
+      gpu_config.fusion_backend_config();
+  ASSERT_EQ(fusion_backend_config.kind(), "__triton");
+  ASSERT_TRUE(fusion_backend_config.has_block_level_fusion_config());
+
+  EXPECT_TRUE(RunAndCompareNoHloPasses(
+      std::move(optimized_module), ErrorSpec{/*aabs=*/1e-4, /*arel=*/1e-6}));
+}
+
+TEST_F(RoutedConvTritonEmitterTest,
+       OnlyTheEligibleConvolutionIsRoutedToTriton) {
+  if (GpuComputeCapability().IsCuda()) {
+    GTEST_SKIP() << "Triton conv routing is ROCm-only";
+  }
+  constexpr absl::string_view kHlo = R"(
+ENTRY entry {
+  p0 = f32[1,16,16,32] parameter(0)
+  p1 = f32[3,3,32,16] parameter(1)
+  p2 = f32[3,3,16,16] parameter(2)
+  good = f32[1,14,14,16] convolution(p0, p1),
+    window={size=3x3}, dim_labels=b01f_01io->b01f,
+    operand_precision={highest,highest}
+  bad = f32[1,14,14,16] convolution(p0, p2),
+    window={size=3x3}, dim_labels=b01f_01io->b01f, feature_group_count=2,
+    operand_precision={highest,highest}
+  ROOT sum = f32[1,14,14,16] add(good, bad)
+})";
+
+  ASSERT_OK_AND_ASSIGN(auto optimized_module, GetOptimizedModule(kHlo));
+  const HloInstruction* root =
+      optimized_module->entry_computation()->root_instruction();
+  ASSERT_EQ(root->opcode(), HloOpcode::kFusion);
+  ASSERT_EQ(root->operand_count(), 2);
+
+  const HloInstruction* triton_fusion = nullptr;
+  const HloInstruction* loop_fusion = nullptr;
+  for (const HloInstruction* operand : root->operands()) {
+    ASSERT_EQ(operand->opcode(), HloOpcode::kFusion);
+    if (operand->fusion_kind() == HloInstruction::FusionKind::kCustom) {
+      triton_fusion = operand;
+    } else {
+      loop_fusion = operand;
+    }
+  }
+  ASSERT_NE(triton_fusion, nullptr);
+  ASSERT_NE(loop_fusion, nullptr);
+  ASSERT_EQ(loop_fusion->fusion_kind(), HloInstruction::FusionKind::kLoop);
+
+  const HloInstruction* bad_conv = loop_fusion->fused_expression_root();
+  ASSERT_EQ(bad_conv->opcode(), HloOpcode::kConvolution);
+  ASSERT_EQ(bad_conv->feature_group_count(), 2);
+  ASSERT_EQ(Cast<HloConvolutionInstruction>(bad_conv)->convolution_kind(),
+            CONVOLUTION_KIND_UNSET);
+  ASSERT_OK_AND_ASSIGN(GpuBackendConfig loop_config,
+                       loop_fusion->backend_config<GpuBackendConfig>());
+  ASSERT_TRUE(loop_config.has_native_emitter_backend_config());
+  ASSERT_FALSE(loop_config.has_fusion_backend_config());
+
+  const HloInstruction* good_conv = triton_fusion->fused_expression_root();
+  ASSERT_EQ(good_conv->opcode(), HloOpcode::kConvolution);
+  ASSERT_EQ(good_conv->feature_group_count(), 1);
+  ASSERT_EQ(Cast<HloConvolutionInstruction>(good_conv)->convolution_kind(),
+            CONVOLUTION_KIND_FPROP);
+  ASSERT_OK_AND_ASSIGN(GpuBackendConfig triton_config,
+                       triton_fusion->backend_config<GpuBackendConfig>());
+  ASSERT_EQ(triton_config.fusion_backend_config().kind(), "__triton");
+  ASSERT_TRUE(
+      triton_config.fusion_backend_config().has_block_level_fusion_config());
+
+  EXPECT_TRUE(RunAndCompareNoHloPasses(
+      std::move(optimized_module), ErrorSpec{/*aabs=*/1e-4, /*arel=*/1e-6}));
+}
+
 }  // namespace
 }  // namespace gpu
 }  // namespace xla

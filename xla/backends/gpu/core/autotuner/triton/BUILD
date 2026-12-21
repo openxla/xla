@@ -152,6 +152,41 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "conv_search_space",
+    srcs = ["conv_search_space.cc"],
+    hdrs = ["conv_search_space.h"],
+    deps = [
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
+        "//xla/backends/gpu/hlo/utils:conv_utils",
+        "//xla/hlo/ir:hlo",
+        "//xla/stream_executor:device_description",
+        "@com_google_absl//absl/strings",
+        "@llvm-project//llvm:Support",
+    ],
+)
+
+xla_cc_test(
+    name = "conv_search_space_test",
+    srcs = ["conv_search_space_test.cc"],
+    deps = [
+        ":conv_search_space",
+        "//xla/backends/gpu/hlo/utils:conv_utils",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/hlo/testlib:verified_hlo_module",
+        "//xla/hlo/utils:hlo_query",
+        "//xla/stream_executor:device_description",
+        "//xla/stream_executor:gpu_device_info_for_tests",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 xla_cc_test(
     name = "cost_model_config_optimization_test",
     srcs = ["cost_model_config_optimization_test.cc"],
