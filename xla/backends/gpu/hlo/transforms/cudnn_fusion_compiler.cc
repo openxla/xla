@@ -291,6 +291,20 @@ inline std::optional<fe::DataType_t> GetComputeDataType(
   return compute_dtype;
 }
 
+// Returns the cuDNN data type for a virtual tensor produced by `hlo`.
+// When `promote_low_precision_floats` is true, F16/BF16 virtual intermediates
+// stay in FLOAT (unless an explicit kConvert was requested) so precompiled
+// XMMA engines match and accumulate in FP32 until the final output store.
+inline std::optional<fe::DataType_t> ToVirtualDataType(
+    const HloInstruction& hlo, bool promote_low_precision_floats) {
+  const PrimitiveType type = hlo.shape().element_type();
+  if (promote_low_precision_floats && hlo.opcode() != HloOpcode::kConvert &&
+      (type == F16 || type == BF16)) {
+    return fe::DataType_t::FLOAT;
+  }
+  return ToCudnnDataType(type);
+}
+
 class RaggedDotDimensionAdapter {
   explicit RaggedDotDimensionAdapter(const HloInstruction& ragged_dot,
                                      RaggedDotDimensionNumbers dnums)
@@ -515,23 +529,6 @@ class ConvDimensionAdapter {
     return adapter;
   }
 
-  int64_t HloDimToCudnnDim(int64_t hlo_dim) const {
-    if (hlo_dim == dums_.output_batch_dimension()) {
-      return 0;  // Batch (N)
-    }
-    if (hlo_dim == dums_.output_feature_dimension()) {
-      return 1;  // Feature / Channel (C)
-    }
-    int64_t dummy_spatial_dims =
-        std::max<int64_t>(0, 2 - dums_.output_spatial_dimensions_size());
-    for (int i = 0; i < dums_.output_spatial_dimensions_size(); ++i) {
-      if (hlo_dim == dums_.output_spatial_dimensions(i)) {
-        return 2 + dummy_spatial_dims + i;  // Spatial dimensions (H, W, ...)
-      }
-    }
-    return -1;
-  }
-
   const HloInstruction* get_broadcast_user(const HloInstruction* hlo) {
     // Trace through single-user chains that preserve the 1D dimensions
     // (e.g. hlo -> elementwise -> ... -> broadcast).
@@ -564,74 +561,48 @@ class ConvDimensionAdapter {
 
   std::optional<CudnnTensorLayout> DimensionsAndStrides(
       const HloInstruction& hlo) {
-    int64_t cudnn_rank = CudnnRank();
+    const int64_t cudnn_rank = CudnnRank();
+    CudnnTensorLayout result;
+    result.sizes.assign(cudnn_rank, 1);
 
     if (ShapeUtil::IsScalar(hlo.shape())) {
-      CudnnTensorLayout result;
-      result.sizes = std::vector<int64_t>(cudnn_rank, 1);
-      result.strides = std::vector<int64_t>(cudnn_rank, 1);
+      result.strides.assign(cudnn_rank, 1);
       return result;
     }
 
-    int64_t conv_hlo_rank = dums_.input_spatial_dimensions_size() + 2;
-    if (hlo.shape().dimensions().size() < conv_hlo_rank) {
-      CudnnTensorLayout result;
-      result.sizes = std::vector<int64_t>(cudnn_rank, 1);
-      result.strides = std::vector<int64_t>(cudnn_rank, 0);
-
-      // If the parameter is consumed by a broadcast, map its dimensions to the
-      // corresponding cuDNN canonical axes (N, C, spatial...).
+    const int64_t conv_hlo_rank = dums_.input_spatial_dimensions_size() + 2;
+    if (hlo.shape().dimensions().size() == 1 && conv_hlo_rank > 1) {
+      // Map a broadcast 1D parameter to its target cuDNN canonical axis;
+      // fall back to channel bias [1, C, 1, 1] for un-broadcasted 1D params.
+      const DimNumbers out_dnums = OutputDimNumbers();
+      int64_t cudnn_dim = 1;
       if (const HloInstruction* broadcast = get_broadcast_user(&hlo)) {
-        const auto& bcast_dims = broadcast->dimensions();
-        for (int i = 0; i < bcast_dims.size(); ++i) {
-          int64_t cudnn_dim = HloDimToCudnnDim(bcast_dims[i]);
-          if (cudnn_dim >= 0 && cudnn_dim < cudnn_rank) {
-            result.sizes[cudnn_dim] = hlo.shape().dimensions(i);
-            result.strides[cudnn_dim] = 1;
-          }
+        cudnn_dim = HloDimToCudnnDim(broadcast->dimensions(0), out_dnums);
+        if (cudnn_dim < 0) {
+          return std::nullopt;
         }
-        return result;
       }
+      result.sizes[cudnn_dim] = hlo.shape().dimensions(0);
+      result.strides =
+          ComputePackedStrides(result.sizes, conv_.shape().layout(), out_dnums);
+      return result;
+    }
 
-      // Fallback for un-broadcasted 1D parameters: assume channel bias [1, C,
-      // 1, 1].
-      if (hlo.shape().dimensions().size() == 1) {
-        result.sizes[1] = hlo.shape().dimensions(0);
-        result.strides[1] = 1;
-        return result;
-      }
-
+    if (hlo.shape().dimensions().size() != conv_hlo_rank) {
       return std::nullopt;
     }
 
+    // Full-rank tensor (input, filter, side input, or output): map each HLO
+    // dimension to cuDNN's canonical (N, C, [dummy spatial...], spatial...)
+    // axis and compute packed strides from its own layout.
     const DimNumbers dnums = DimNumbersOf(hlo);
-
-    // Placeholder FP32 data type here, it is not used.
-    auto desc = se::dnn::TensorDescriptor::For(
-        se::dnn::DataType::kFloat, hlo.shape().dimensions(),
-        hlo.shape().layout().minor_to_major());
-    std::vector<int64_t> logical_dims = desc.dimensions();
-    std::vector<int64_t> logical_strides = desc.GetLogicalStrides();
-    CudnnTensorLayout result;
-    result.sizes.push_back(logical_dims[dnums.batch]);
-    result.sizes.push_back(logical_dims[dnums.feature]);
-    result.strides.push_back(logical_strides[dnums.batch]);
-    result.strides.push_back(logical_strides[dnums.feature]);
-    // cuDNN frontend expects tensor rank to be at least 4 (2 spatial dims).
-    // Prepend dummy spatial dimensions (e.g. H=1 for 1D convs) so 1D convs
-    // are represented as (N, C, 1, W).
-    while (result.sizes.size() + dnums.spatial.size() < 4) {
-      result.sizes.push_back(1);
-      int64_t dummy_stride = 1;
-      if (!dnums.spatial.empty()) {
-        dummy_stride = logical_strides[dnums.spatial[0]];
-      }
-      result.strides.push_back(dummy_stride);
+    for (int64_t hlo_dim = 0; hlo_dim < conv_hlo_rank; ++hlo_dim) {
+      const int64_t cudnn_dim = HloDimToCudnnDim(hlo_dim, dnums);
+      CHECK_GE(cudnn_dim, 0);
+      result.sizes[cudnn_dim] = hlo.shape().dimensions(hlo_dim);
     }
-    for (int64_t spatial_dim : dnums.spatial) {
-      result.sizes.push_back(logical_dims[spatial_dim]);
-      result.strides.push_back(logical_strides[spatial_dim]);
-    }
+    result.strides =
+        ComputePackedStrides(result.sizes, hlo.shape().layout(), dnums);
     return result;
   }
 
@@ -643,6 +614,54 @@ class ConvDimensionAdapter {
     absl::Span<const int64_t> spatial;
     bool operator==(const DimNumbers&) const = default;
   };
+
+  static int64_t HloDimToCudnnDim(int64_t hlo_dim, const DimNumbers& dnums) {
+    if (hlo_dim == dnums.batch) {
+      return 0;  // Batch (N)
+    }
+    if (hlo_dim == dnums.feature) {
+      return 1;  // Feature / Channel (C)
+    }
+    const int64_t dummy_spatial_dims =
+        std::max<int64_t>(0, 2 - static_cast<int64_t>(dnums.spatial.size()));
+    for (int i = 0; i < dnums.spatial.size(); ++i) {
+      if (hlo_dim == dnums.spatial[i]) {
+        return 2 + dummy_spatial_dims + i;  // Spatial dimensions (H, W, ...)
+      }
+    }
+    return -1;
+  }
+
+  static std::vector<int64_t> ComputePackedStrides(
+      const std::vector<int64_t>& sizes, const Layout& layout,
+      const DimNumbers& dnums) {
+    std::vector<int64_t> strides(sizes.size(), 1);
+    int64_t stride = 1;
+    const int64_t num_spatial_dims = static_cast<int64_t>(dnums.spatial.size());
+    const int64_t dummy_spatial_dims =
+        std::max<int64_t>(0, 2 - num_spatial_dims);
+    for (int64_t hlo_dim : layout.minor_to_major()) {
+      const int64_t cudnn_dim = HloDimToCudnnDim(hlo_dim, dnums);
+      CHECK_GE(cudnn_dim, 0);
+      if (num_spatial_dims == 0 && cudnn_dim == 0) {
+        // For 0D convs, assign dummy spatial dims right before batch dim N.
+        for (int64_t d = 2 + dummy_spatial_dims - 1; d >= 2; --d) {
+          strides[d] = stride;
+          stride *= sizes[d];
+        }
+      }
+      strides[cudnn_dim] = stride;
+      stride *= sizes[cudnn_dim];
+      if (num_spatial_dims == 1 && hlo_dim == dnums.spatial[0]) {
+        // For 1D convs, pair the prepended dummy spatial dim H immediately
+        // major to the real spatial dim W so stride order stays monotonic
+        // across all layouts (including non-NHWC such as NCHW).
+        strides[2] = stride;
+        stride *= sizes[2];
+      }
+    }
+    return strides;
+  }
 
   DimNumbers OperandDimNumbers(int i) const {
     if (i == 0) {
@@ -1587,7 +1606,9 @@ absl::StatusOr<se::gpu::CudnnGraph> HloFusionToCuDnnGraph(
           "Creation of the operation failed for: ", hlo->ToString()));
     }
     const std::optional<fe::DataType_t> data_type =
-        ToCudnnDataType(hlo->shape().element_type());
+        hlo_to_cudnn[hlo]->get_is_virtual()
+            ? ToVirtualDataType(*hlo, conv_adapter.has_value())
+            : ToCudnnDataType(hlo->shape().element_type());
     if (!data_type.has_value()) {
       return absl::UnimplementedError(
           absl::StrCat("Unimplemented data type: ",
@@ -1595,7 +1616,7 @@ absl::StatusOr<se::gpu::CudnnGraph> HloFusionToCuDnnGraph(
                        " in instruction: ", hlo->ToString()));
     }
     hlo_to_cudnn[hlo]
-        ->set_data_type(data_type.value())
+        ->set_data_type(*data_type)
         .set_name(std::string(hlo->name()));
     if (!is_gemm_or_conv) {
       const CudnnTensorLayout dims = DimensionsAndStrides(hlo->shape());
@@ -1635,6 +1656,7 @@ absl::StatusOr<se::gpu::CudnnGraph> HloFusionToCuDnnGraph(
     }
     hlo_to_cudnn[output]
         ->set_output(true)
+        .set_data_type(ToCudnnDataType(output->shape().element_type()).value())
         .set_dim(dims->sizes)
         .set_stride(dims->strides)
         .set_uid(se::gpu::CuDnnTensorUID(fusion.operand_count() + i));
