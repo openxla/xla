@@ -45,7 +45,9 @@ limitations under the License.
 #include "xla/hlo/utils/hlo_sharding_util.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
+#include "xla/primitive_util.h"
 #include "xla/service/collective_ops_utils.h"
+#include "xla/service/spmd/shardy/constants.h"
 #include "xla/service/spmd/spmd_partitioner.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -132,6 +134,25 @@ HloInstruction* CreateZero(const Shape& shape, T* b) {
     return LiteralUtil::Zero(primitive_type);
   };
   return CreateConstantBase(shape, /*unused*/ Literal(), b, zero);
+}
+
+// Unsigned or zeroless floating point types (such as F8E8M0FNU) cannot
+// represent zero or negative local partial sums without turning into NaN
+// before cross partition reduction. Accumulate sharded contractions in F32.
+inline Shape AccumShape(const HloInstruction* hlo, Shape shape, bool reduce) {
+  bool f32 = reduce && !hlo->has_frontend_attribute(sdy::kHasUnreducedAxes) &&
+             ShapeUtil::ElementIsFloating(shape) &&
+             (!primitive_util::HasPositiveZero(shape.element_type()) ||
+              !primitive_util::IsSigned(shape.element_type()));
+  return f32 ? ShapeUtil::ChangeElementType(shape, F32) : shape;
+}
+
+inline HloInstruction* CastBack(HloInstruction* hlo, PrimitiveType type,
+                                SpmdBuilder* b) {
+  return hlo->shape().element_type() == type
+             ? hlo
+             : b->AddInstruction(HloInstruction::CreateConvert(
+                   ShapeUtil::ChangeElementType(hlo->shape(), type), hlo));
 }
 
 // Creates one value instructions of the given shape.

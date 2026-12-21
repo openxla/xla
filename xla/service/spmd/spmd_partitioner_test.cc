@@ -31629,6 +31629,261 @@ ENTRY e {
   }
 }
 
+TEST_P(SpmdPartitioningTest, ZerolessFloatContractionsAccumulateInF32) {
+  // 1. Contracting dim sharded kDot (HandleDot / PartitionDot).
+  constexpr absl::string_view kDotHlo = R"hlo(
+HloModule dot_e8m0
+ENTRY entry {
+  %lhs = f8e8m0fnu[4,8] parameter(0), sharding={devices=[1,4]<=[4]}
+  %rhs = f8e8m0fnu[8,4] parameter(1), sharding={devices=[4,1]<=[4]}
+  ROOT %dot = f8e8m0fnu[4,4] dot(%lhs, %rhs),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}, sharding={replicated}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> dot_mod,
+                       PartitionComputation(kDotHlo, 4));
+  EXPECT_THAT(dot_mod->entry_computation()->root_instruction(),
+              AllOf(op::Shape("f8e8m0fnu[4,4]"),
+                    op::Convert(AllOf(
+                        op::Shape("f32[4,4]"),
+                        op::AllReduce(AllOf(
+                            op::Shape("f32[4,4]"),
+                            op::Dot(op::Parameter(0), op::Parameter(1))))))));
+
+  // 2. Contracting dim sharded kDot in conflict free mode
+  // (HandleDotWithoutConflicts).
+  SpmdPartitionerOptions no_conflicts_opts;
+  no_conflicts_opts.allow_module_signature_change = true;
+  no_conflicts_opts.need_resolve_conflicts = false;
+  no_conflicts_opts.enable_windowed_einsum_for_all_gather = false;
+  no_conflicts_opts.enable_windowed_einsum_for_reduce_scatter = false;
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> dot_nc_mod,
+      PartitionComputation(kDotHlo, /*num_devices=*/4, no_conflicts_opts));
+  EXPECT_THAT(dot_nc_mod->entry_computation()->root_instruction(),
+              AllOf(op::Shape("f8e8m0fnu[4,4]"),
+                    op::Convert(AllOf(
+                        op::Shape("f32[4,4]"),
+                        op::AllReduce(AllOf(
+                            op::Shape("f32[4,4]"),
+                            op::Dot(op::Parameter(0), op::Parameter(1))))))));
+
+  // 3. Contracting dim sharded kDot with RS windowed einsum.
+  constexpr absl::string_view kWindowedDotHlo = R"hlo(
+HloModule dot_windowed_e8m0
+ENTRY entry {
+  %lhs = f8e8m0fnu[16,16] parameter(0), sharding={devices=[1,4]<=[4]}
+  %rhs = f8e8m0fnu[16,16] parameter(1), sharding={devices=[4,1]<=[4]}
+  ROOT %dot = f8e8m0fnu[16,16] dot(%lhs, %rhs),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0},
+    sharding={devices=[4,1]<=[4]}
+})hlo";
+  SpmdPartitionerOptions windowed_opts;
+  windowed_opts.allow_module_signature_change = true;
+  windowed_opts.threshold_for_windowed_einsum_mib = 0;
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> windowed_mod,
+      PartitionComputation(kWindowedDotHlo, /*num_devices=*/4, windowed_opts));
+  EXPECT_THAT(
+      windowed_mod->entry_computation()->root_instruction(),
+      AllOf(op::Shape("f8e8m0fnu[4,16]"), op::Convert(op::Shape("f32[4,16]"))));
+  HloInstruction* while_loop =
+      FindInstruction(windowed_mod.get(), HloOpcode::kWhile);
+  ASSERT_NE(while_loop, nullptr);
+  bool found_f32_dot = false;
+  bool found_f32_add = false;
+  for (const HloInstruction* inst : while_loop->while_body()->instructions()) {
+    if (inst->opcode() == HloOpcode::kDot) {
+      EXPECT_EQ(inst->shape().element_type(), F32);
+      found_f32_dot = true;
+    }
+    if (inst->opcode() == HloOpcode::kAdd &&
+        ShapeUtil::ElementIsFloating(inst->shape())) {
+      EXPECT_EQ(inst->shape().element_type(), F32);
+      found_f32_add = true;
+    }
+  }
+  EXPECT_TRUE(found_f32_dot);
+  EXPECT_TRUE(found_f32_add);
+
+  // 4. Contracting input feature sharded kConvolution.
+  constexpr absl::string_view kConvHlo = R"hlo(
+HloModule conv_e8m0
+ENTRY entry {
+  %lhs = f8e8m0fnu[2,4,4,8] parameter(0), sharding={devices=[1,1,1,4]<=[4]}
+  %rhs = f8e8m0fnu[1,1,8,4] parameter(1), sharding={devices=[1,1,4,1]<=[4]}
+  ROOT %conv = f8e8m0fnu[2,4,4,4] convolution(%lhs, %rhs),
+    window={size=1x1}, dim_labels=b01f_01io->b01f, sharding={replicated}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> conv_mod,
+                       PartitionComputation(kConvHlo, 4));
+  EXPECT_THAT(
+      conv_mod->entry_computation()->root_instruction(),
+      AllOf(op::Shape("f8e8m0fnu[2,4,4,4]"),
+            op::Convert(AllOf(
+                op::Shape("f32[2,4,4,4]"),
+                op::AllReduce(AllOf(
+                    op::Shape("f32[2,4,4,4]"),
+                    op::Convolution(op::Parameter(0), op::Parameter(1))))))));
+
+  // 5. Contracting dim sharded kRaggedDot (Shardy mode).
+  constexpr absl::string_view kRaggedDotHlo = R"hlo(
+HloModule ragged_dot_e8m0
+ENTRY entry {
+  %lhs = f32[8,8] parameter(0), sharding={devices=[1,4]<=[4]}
+  %rhs = f32[2,8,4] parameter(1), sharding={devices=[1,4,1]<=[4]}
+  %gs = s32[2] parameter(2), sharding={replicated}
+  ROOT %rd = f8e8m0fnu[8,4] ragged-dot(%lhs, %rhs, %gs),
+    lhs_contracting_dims={1}, rhs_contracting_dims={1},
+    lhs_ragged_dims={0}, rhs_group_dims={0}, sharding={replicated}
+})hlo";
+  HloModuleConfig rd_config = GetModuleConfigForTest();
+  rd_config.set_use_spmd_partitioning(true);
+  rd_config.set_use_shardy_partitioner(true);
+  rd_config.set_num_partitions(4);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> rd_mod,
+                       ParseAndReturnVerifiedModule(kRaggedDotHlo, rd_config));
+  SpmdPartitionerOptions rd_opts;
+  rd_opts.allow_module_signature_change = true;
+  EXPECT_OK(SpmdPartitioner(4, 1, rd_opts, GetDefaultCollectiveOpsCreator(4, 1))
+                .Run(rd_mod.get()));
+  EXPECT_THAT(rd_mod->entry_computation()->root_instruction(),
+              AllOf(op::Shape("f8e8m0fnu[8,4]"),
+                    op::Convert(AllOf(op::Shape("f32[8,4]"),
+                                      op::AllReduce(op::Shape("f32[8,4]"))))));
+
+  // 6. Control: signed float with zero (f8e4m3fn) stays in f8e4m3fn without
+  // extra f32 promotion.
+  constexpr absl::string_view kControlHlo = R"hlo(
+HloModule dot_e4m3
+ENTRY entry {
+  %lhs = f8e4m3fn[4,8] parameter(0), sharding={devices=[1,4]<=[4]}
+  %rhs = f8e4m3fn[8,4] parameter(1), sharding={devices=[4,1]<=[4]}
+  ROOT %dot = f8e4m3fn[4,4] dot(%lhs, %rhs),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}, sharding={replicated}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> ctrl_mod,
+                       PartitionComputation(kControlHlo, 4));
+  EXPECT_THAT(
+      ctrl_mod->entry_computation()->root_instruction(),
+      AllOf(op::Shape("f8e4m3fn[4,4]"),
+            op::AllReduce(AllOf(op::Shape("f8e4m3fn[4,4]"),
+                                op::Dot(op::Parameter(0), op::Parameter(1))))));
+
+  // 7. Control: unreduced axes attribute prevents promotion.
+  constexpr absl::string_view kUnreducedHlo = R"hlo(
+HloModule dot_e8m0_unreduced
+ENTRY entry {
+  %lhs = f8e8m0fnu[4,8] parameter(0), sharding={devices=[1,4]<=[4]}
+  %rhs = f8e8m0fnu[8,4] parameter(1), sharding={devices=[4,1]<=[4]}
+  ROOT %dot = f8e8m0fnu[4,4] dot(%lhs, %rhs),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}, sharding={replicated},
+    frontend_attributes={xla.sdy.has_unreduced_axes="true"}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> unred_mod,
+                       PartitionComputation(kUnreducedHlo, /*num_devices=*/4,
+                                            no_conflicts_opts));
+  EXPECT_THAT(unred_mod->entry_computation()->root_instruction(),
+              AllOf(op::Shape("f8e8m0fnu[4,4]"),
+                    op::Dot(op::Parameter(0), op::Parameter(1))));
+
+  // 8. Unsigned float with zero (f8e5m3fnu) also promotes to f32 (!IsSigned).
+  constexpr absl::string_view kUnsignedFloatHlo = R"hlo(
+HloModule dot_e5m3fnu
+ENTRY entry {
+  %lhs = f8e5m3fnu[4,8] parameter(0), sharding={devices=[1,4]<=[4]}
+  %rhs = f8e5m3fnu[8,4] parameter(1), sharding={devices=[4,1]<=[4]}
+  ROOT %dot = f8e5m3fnu[4,4] dot(%lhs, %rhs),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}, sharding={replicated}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> ufloat_mod,
+                       PartitionComputation(kUnsignedFloatHlo, 4));
+  EXPECT_THAT(ufloat_mod->entry_computation()->root_instruction(),
+              AllOf(op::Shape("f8e5m3fnu[4,4]"),
+                    op::Convert(AllOf(
+                        op::Shape("f32[4,4]"),
+                        op::AllReduce(AllOf(
+                            op::Shape("f32[4,4]"),
+                            op::Dot(op::Parameter(0), op::Parameter(1))))))));
+
+  // 9. Control: non contracting sharded kDot skips f32 promotion.
+  constexpr absl::string_view kNonContractingHlo = R"hlo(
+HloModule dot_e8m0_nc
+ENTRY entry {
+  %lhs = f8e8m0fnu[16,8] parameter(0), sharding={devices=[4,1]<=[4]}
+  %rhs = f8e8m0fnu[8,4] parameter(1), sharding={replicated}
+  ROOT %dot = f8e8m0fnu[16,4] dot(%lhs, %rhs),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0},
+    sharding={devices=[4,1]<=[4]}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> nc_mod,
+                       PartitionComputation(kNonContractingHlo, 4));
+  EXPECT_THAT(nc_mod->entry_computation()->root_instruction(),
+              AllOf(op::Shape("f8e8m0fnu[4,4]"),
+                    op::Dot(op::Parameter(0), op::Parameter(1))));
+
+  // 10. Control: spatial sharded output convolution with f32 lhs and f8e8m0fnu
+  // output keeps IsZerolessFloat(original_hlo->shape()) guard active and skips
+  // f32 promotion.
+  constexpr absl::string_view kSpatialOutConvHlo = R"hlo(
+HloModule conv_spatial_out_e8m0
+ENTRY entry {
+  %lhs = f32[2,8,8,4] parameter(0), sharding={devices=[1,4,1,1]<=[4]}
+  %rhs = f32[3,3,4,4] parameter(1), sharding={replicated}
+  ROOT %conv = f8e8m0fnu[2,8,8,4] convolution(%lhs, %rhs),
+    window={size=3x3 pad=1_1x1_1}, dim_labels=b01f_01io->b01f,
+    sharding={devices=[1,4,1,1]<=[4]}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> spatial_conv_mod,
+                       PartitionComputation(kSpatialOutConvHlo, 4));
+  EXPECT_EQ(NumOfInstructions(spatial_conv_mod.get(), HloOpcode::kConvert), 0);
+  EXPECT_EQ(
+      NumOfInstructions(spatial_conv_mod.get(), HloOpcode::kCollectivePermute),
+      0);
+
+  // 11. Spatial halo exchange reduction on a size 1 spatial dimension that
+  // ParseConvolutionDimsInfo classifies outside conv_spatial_dims.
+  constexpr absl::string_view kSpatialHaloSizeOneConvHlo = R"hlo(
+HloModule conv_spatial_halo_size1_e8m0
+ENTRY entry {
+  %lhs = f32[2,8,8,4] parameter(0), sharding={devices=[1,1,2,1]<=[2]}
+  %rhs = f32[3,1,4,4] parameter(1), sharding={devices=[1,2,1,1]<=[2]}
+  ROOT %conv = f8e8m0fnu[2,8,8,4] convolution(%lhs, %rhs),
+    window={size=3x1 pad=1_1x0_0}, dim_labels=b01f_01io->b01f,
+    sharding={devices=[1,2,1,1]<=[2]}
+})hlo";
+  SpmdPartitionerOptions lhs_halo_opts;
+  lhs_halo_opts.allow_module_signature_change = true;
+  lhs_halo_opts.conv_halo_exchange_always_on_lhs = true;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> lhs_halo_mod,
+                       PartitionComputation(kSpatialHaloSizeOneConvHlo,
+                                            /*num_devices=*/2, lhs_halo_opts));
+  EXPECT_THAT(lhs_halo_mod->entry_computation()->root_instruction(),
+              AllOf(op::Shape("f8e8m0fnu[2,4,8,4]"),
+                    op::Convert(op::Shape("f32[2,4,8,4]"))));
+  HloInstruction* halo_ar =
+      FindInstruction(lhs_halo_mod.get(), HloOpcode::kAllReduce);
+  ASSERT_NE(halo_ar, nullptr);
+  EXPECT_EQ(halo_ar->shape().element_type(), F32);
+
+  // 12. Tiled lhs and rhs fallback from Case 2 to Case 3
+  // PartitionConvolutionTiledOutput with output_base_shape promoted to f32
+  // still triggers IsZerolessFloat(original_hlo->shape()).
+  constexpr absl::string_view kSpatialFallbackConvHlo = R"hlo(
+HloModule conv_spatial_fallback_e8m0
+ENTRY entry {
+  %lhs = f32[1,8,8,4] parameter(0), sharding={devices=[1,4,1,1]<=[4]}
+  %rhs = f32[3,3,4,64] parameter(1), sharding={devices=[1,1,1,4]<=[4]}
+  ROOT %conv = f8e8m0fnu[1,8,8,64] convolution(%lhs, %rhs),
+    window={size=3x3 pad=1_1x1_1}, dim_labels=b01f_01io->b01f,
+    sharding={devices=[1,4,1,1]<=[4]}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> fallback_conv_mod,
+                       PartitionComputation(kSpatialFallbackConvHlo, 4));
+  EXPECT_EQ(
+      NumOfInstructions(fallback_conv_mod.get(), HloOpcode::kCollectivePermute),
+      0);
+}
+
 }  // namespace
 }  // namespace spmd
 }  // namespace xla

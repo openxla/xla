@@ -60,6 +60,12 @@ class CreateShardedFunctorBase {
     return sliced_output_dims_;
   }
 
+  void SetOutputType(PrimitiveType type) { output_type_ = type; }
+
+  PrimitiveType OutputType(PrimitiveType fallback) const {
+    return output_type_ != PRIMITIVE_TYPE_INVALID ? output_type_ : fallback;
+  }
+
   absl::StatusOr<HloInstruction*> operator()(
       const PartitionedHloMaybeMX& ll, const PartitionedHloMaybeMX& rr,
       SpmdBuilder* builder, const Window& conv_window,
@@ -78,6 +84,7 @@ class CreateShardedFunctorBase {
                                                 SpmdBuilder*, const Window&)>
       custom_create_sharded_;
   std::vector<int64_t> sliced_output_dims_;
+  PrimitiveType output_type_ = PRIMITIVE_TYPE_INVALID;
 };
 
 }  // namespace spmd

@@ -157,7 +157,8 @@ class CreateShardedDotFunctor final
         auto sharded_dot_shape,
         ShapeInference::InferDotOpShape(
             l->shape(), r->shape(), dot_->dot_dimension_numbers(),
-            /*preferred_element_type=*/dot_->shape().element_type()));
+            /*preferred_element_type=*/
+            OutputType(dot_->shape().element_type())));
     HloInstruction* sharded_dot = b->AddInstruction(HloInstruction::CreateDot(
         sharded_dot_shape, l, r, dot_->dot_dimension_numbers(),
         dot_->precision_config()));
@@ -224,6 +225,7 @@ absl::Status SpmdPartitioningVisitor::HandleDotWithoutConflicts(
   }
 
   Shape pshape = MakePartitionedShape(hlo->shape(), hlo->sharding());
+  pshape = AccumShape(hlo, pshape, !sharded_lhs_contracting_dims.empty());
   HloInstruction* phlo = b_.AddInstruction(HloInstruction::CreateDot(
       pshape, lhs.hlo(), rhs.hlo(), dot_dnums, hlo->precision_config()));
   if (hlo->has_frontend_attribute(sdy::kHasUnreducedAxes)) {
@@ -236,6 +238,7 @@ absl::Status SpmdPartitioningVisitor::HandleDotWithoutConflicts(
         sharded_lhs_contracting_dims, lhs.state().collective_ops_creator,
         MakeBinaryAdd(phlo->shape().element_type(), lhs.state().module));
   }
+  phlo = CastBack(phlo, hlo->shape().element_type(), &b_);
 
   SetPartitionedHlo(hlo, phlo);
   return absl::OkStatus();
@@ -1342,7 +1345,7 @@ absl::StatusOr<HloInstruction*> EmitWindowedDotGeneral(
       new_dims.push_back(1);
     }
     new_dot_shape =
-        ShapeUtil::MakeShape(original_hlo->shape().element_type(), new_dims);
+        ShapeUtil::MakeShape(new_dot_shape.element_type(), new_dims);
 
     HloInstruction* dot;
     if (original_hlo->opcode() == HloOpcode::kDot) {
@@ -4469,6 +4472,27 @@ absl::Status SpmdPartitioningVisitor::HandleDotHelper(
 
   HloInstruction* partitioned_dot;
   Window conv_window;
+  auto prepare_out_shape = [&](const HloSharding& lhs_s,
+                               const HloSharding& rhs_s) {
+    bool reduce = GetPartitionsForDims(lhs_s, dims_mapping.contracting_dims,
+                                       DotComponent::LHS) > 1 ||
+                  GetPartitionsForDims(rhs_s, dims_mapping.contracting_dims,
+                                       DotComponent::RHS) > 1;
+    if (!reduce && hlo->opcode() == HloOpcode::kConvolution &&
+        !lhs_s.IsReplicatedOrSingleDevice() &&
+        !rhs_s.IsReplicatedOrSingleDevice()) {
+      const auto& dnums = hlo->convolution_dimension_numbers();
+      reduce = absl::c_any_of(
+                   dnums.input_spatial_dimensions(),
+                   [&](int64_t d) { return ShardCountAtDim(lhs_s, d) > 1; }) ||
+               absl::c_any_of(
+                   dnums.kernel_spatial_dimensions(),
+                   [&](int64_t d) { return ShardCountAtDim(rhs_s, d) > 1; });
+    }
+    Shape out_shape = AccumShape(hlo, hlo->shape(), reduce);
+    create_sharded_dot.SetOutputType(out_shape.element_type());
+    return out_shape;
+  };
   if constexpr (std::is_same_v<CreateShardedFunctor,
                                CreateShardedScaledDotFunctor>) {
     HloCustomCallInstruction* block_scaled_dot =
@@ -4533,9 +4557,10 @@ absl::Status SpmdPartitioningVisitor::HandleDotHelper(
     PartitionedHloMX lhs_mx(lhs, lhs_scale.Reshard(lhs.sharding()));
     PartitionedHloMX rhs_mx(rhs, rhs_scale.Reshard(rhs.sharding()));
 
+    Shape out_shape = prepare_out_shape(lhs.sharding(), rhs.sharding());
     ABSL_ASSIGN_OR_RETURN(
         partitioned_dot,
-        PartitionDot(lhs_mx, rhs_mx, hlo->shape(), v2_output_sharding,
+        PartitionDot(lhs_mx, rhs_mx, out_shape, v2_output_sharding,
                      dims_mapping, num_partitions_, create_sharded_dot,
                      conv_window, module_, hlo, options_, &b_,
                      &windowed_dot_general_loops_, this));
@@ -4563,12 +4588,14 @@ absl::Status SpmdPartitioningVisitor::HandleDotHelper(
           HloSharding::V3ToV2Sharding(v2_output_sharding.named_sharding());
     }
 
+    Shape out_shape = prepare_out_shape(lhs.sharding(), rhs.sharding());
     ABSL_ASSIGN_OR_RETURN(
         partitioned_dot,
-        PartitionDot(lhs, rhs, hlo->shape(), v2_output_sharding, dims_mapping,
+        PartitionDot(lhs, rhs, out_shape, v2_output_sharding, dims_mapping,
                      num_partitions_, create_sharded_dot, conv_window, module_,
                      hlo, options_, &b_, &windowed_dot_general_loops_, this));
   }
+  partitioned_dot = CastBack(partitioned_dot, hlo->shape().element_type(), &b_);
   SetPartitionedHlo(hlo, partitioned_dot);
   return absl::OkStatus();
 }

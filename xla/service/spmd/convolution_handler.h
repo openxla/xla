@@ -48,7 +48,8 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> CreateShardedConvolution(
     const HloInstruction& conv,
     const dot_as_convolution_util::DotConvolutionDimsInfo& dot_dnums,
     HloInstruction* sharded_lhs_hlo, HloInstruction* sharded_rhs_hlo,
-    const Window& conv_window);
+    const Window& conv_window,
+    PrimitiveType output_type = PRIMITIVE_TYPE_INVALID);
 
 // Functor class for creating sharded convolutions with operands of type
 // PartitionedHlo.
@@ -66,18 +67,19 @@ class CreateShardedConvolutionFunctor final
       const Window& conv_window) const override {
     HloInstruction* l = ll.hlo();
     HloInstruction* r = rr.hlo();
+    PrimitiveType out_type = OutputType(conv_->shape().element_type());
     HloInstruction* sharded_conv;
     if (dims_info_.conv_spatial_dims.empty() &&
         conv_->feature_group_count() == 1 && conv_->batch_group_count() == 1) {
       ABSL_ASSIGN_OR_RETURN(
           auto sharded_conv_ptr,
           dot_as_convolution_util::CreateShardedConvForDotGeneralConvolution(
-              *conv_, dims_info_, l, r));
+              *conv_, dims_info_, l, r, out_type));
       sharded_conv = b->AddInstruction(std::move(sharded_conv_ptr));
     } else {
-      ABSL_ASSIGN_OR_RETURN(
-          auto sharded_conv_ptr,
-          CreateShardedConvolution(*conv_, dims_info_, l, r, conv_window));
+      ABSL_ASSIGN_OR_RETURN(auto sharded_conv_ptr,
+                            CreateShardedConvolution(*conv_, dims_info_, l, r,
+                                                     conv_window, out_type));
       sharded_conv = b->AddInstruction(std::move(sharded_conv_ptr));
     }
     if (conv_->has_frontend_attribute(sdy::kHasUnreducedAxes)) {

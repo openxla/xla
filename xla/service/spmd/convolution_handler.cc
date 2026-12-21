@@ -532,7 +532,7 @@ PartitionConvolutionWithSpatialDimensionHaloExchangeOnRHS(
     result = lhs.state().partitioner->AllReduceAlongShardingDims(
         b, conv, rhs.sharding(), lhs.state().next_channel_id, all_reduce_dims,
         collective_ops_creator,
-        MakeBinaryAdd(original_hlo->shape().element_type(), module));
+        MakeBinaryAdd(output_base_shape.element_type(), module));
   }
   // Set sharding on the result as it is created without a sharding.
   result->set_sharding(HloSharding::Replicate());
@@ -825,7 +825,7 @@ absl::StatusOr<HloInstruction*> PartitionConvolutionTiledOutput(
     // Spatial halo exchange materializes explicit zero padding, which zeroless
     // floats like F8E8M0FNU cannot represent.
     if ((IsZerolessFloat(lhs.base_shape()) ||
-         IsZerolessFloat(output_base_shape)) &&
+         IsZerolessFloat(original_hlo->shape())) &&
         !window_util::IsTrivialWindowDimension(conv_window.dimensions(i)) &&
         ShardCountAtDim(output_sharding, dnums.output_spatial_dimensions(i)) >
             1) {
@@ -976,7 +976,7 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> CreateShardedConvolution(
     const HloInstruction& conv,
     const dot_as_convolution_util::DotConvolutionDimsInfo& dot_dnums,
     HloInstruction* sharded_lhs_hlo, HloInstruction* sharded_rhs_hlo,
-    const Window& conv_window) {
+    const Window& conv_window, PrimitiveType output_type) {
   CHECK_EQ(conv.opcode(), HloOpcode::kConvolution);
   const auto& conv_dnums = conv.convolution_dimension_numbers();
   auto window = conv.window();
@@ -1065,7 +1065,9 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> CreateShardedConvolution(
           sharded_lhs_hlo->shape(), sharded_rhs_hlo->shape(),
           feature_group_count, batch_group_count, window, conv_dnums,
           conv.sparsity_config(),
-          /*preferred_element_type=*/conv.shape().element_type()));
+          /*preferred_element_type=*/output_type != PRIMITIVE_TYPE_INVALID
+              ? output_type
+              : conv.shape().element_type()));
   *sharded_conv_shape.mutable_layout() = conv.shape().layout();
   CHECK(!conv.sparsity_config().has_lhs() && !conv.sparsity_config().has_rhs());
   CHECK(!conv.block_scaling_config().has_lhs() &&

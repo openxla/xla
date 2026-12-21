@@ -9387,6 +9387,7 @@ absl::Status SpmdPartitioningVisitor::HandleRaggedDot(HloInstruction* hlo) {
 
   HloInstruction* phlo;
   Shape pshape = MakePartitionedShape(hlo->shape(), hlo->sharding());
+  pshape = AccumShape(hlo, pshape, !sharded_lhs_contracting_dims.empty());
   if (absl::c_linear_search(dot_dnums.lhs_batch_dimensions(), lhs_ragged_dim)) {
     phlo = b_.AddInstruction(HloInstruction::CreateDot(
         pshape, lhs.hlo(), rhs.hlo(), dot_dnums, hlo->precision_config()));
@@ -9404,6 +9405,7 @@ absl::Status SpmdPartitioningVisitor::HandleRaggedDot(HloInstruction* hlo) {
         sharded_lhs_contracting_dims, lhs.state().collective_ops_creator,
         MakeBinaryAdd(phlo->shape().element_type(), lhs.state().module));
   }
+  phlo = CastBack(phlo, hlo->shape().element_type(), &b_);
 
   SetPartitionedHlo(hlo, phlo);
   return absl::OkStatus();
