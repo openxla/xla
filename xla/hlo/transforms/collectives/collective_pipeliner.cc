@@ -42,8 +42,6 @@ limitations under the License.
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "tsl/platform/errors.h"
-#include "tsl/platform/statusor.h"
 #include "xla/comparison_util.h"
 #include "xla/hlo/analysis/hlo_dataflow_analysis.h"
 #include "xla/hlo/evaluator/hlo_evaluator.h"
@@ -73,6 +71,8 @@ limitations under the License.
 #include "xla/tsl/platform/statusor.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
+#include "tsl/platform/errors.h"
+#include "tsl/platform/statusor.h"
 
 namespace xla {
 
@@ -1277,23 +1277,45 @@ WhileLoopAnalysis::IsSupportedDynamicUpdateSlice(
       // extract_and_process_slice), so the read, the formatting ops and the
       // write of a slab still run back to back, in the original order. This
       // is exact for any index, provided nothing that stays in the current
-      // iteration consumes the read, so every user of every read-modify-write
-      // read must be one of the formatting ops that get deferred.
+      // iteration consumes the read, so every transitive user of every
+      // read-modify-write read must be one of the formatting ops that get
+      // deferred (or the update itself). Ops such as broadcasts are pulled
+      // into the formatting ops through their operands, without a check of
+      // their own users, so the users are followed through them.
       absl::flat_hash_set<const HloInstruction*> formatting_set(
           formatting_ops.begin(), formatting_ops.end());
+      absl::flat_hash_set<const HloInstruction*> visited;
+      std::vector<const HloInstruction*> worklist;
       for (const HloInstruction* user : to_insert_into->users()) {
         if (user == dyn_update) {
           continue;
         }
-        for (const HloInstruction* rmw_user : user->users()) {
-          if (!formatting_set.contains(rmw_user)) {
-            VLOG(5) << "Skipping " << instr->name()
-                    << " because read-modify-write read " << user->name()
-                    << " has a user outside the formatting ops: "
-                    << rmw_user->name();
-            return std::nullopt;
+        worklist.push_back(user);
+        visited.insert(user);
+      }
+      bool is_read = true;
+      while (!worklist.empty()) {
+        std::vector<const HloInstruction*> next;
+        for (const HloInstruction* node : worklist) {
+          for (const HloInstruction* user : node->users()) {
+            // The update consumes the deferred value, but not a bare read.
+            if (user == dyn_update && !is_read) {
+              continue;
+            }
+            if (!formatting_set.contains(user)) {
+              VLOG(5) << "Skipping " << instr->name()
+                      << " because the read-modify-write value " << node->name()
+                      << " has a user outside the formatting ops: "
+                      << user->name();
+              return std::nullopt;
+            }
+            if (visited.insert(user).second) {
+              next.push_back(user);
+            }
           }
         }
+        worklist = std::move(next);
+        is_read = false;
       }
     }
     if (!AllIndicesConstantsExceptOne(

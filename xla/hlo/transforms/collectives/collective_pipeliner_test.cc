@@ -7889,6 +7889,27 @@ TEST_F(CollectivePipelinerTest,
   }
 }
 
+// The read reaches the running sum through a broadcast that the pipeliner pulls
+// in as a formatting op: the broadcast is deferred with the update, but its
+// other user stays in the loop and would read the slab too early.
+TEST_F(CollectivePipelinerTest,
+       NoForwardPipeliningOfReadModifyWriteReadWithBroadcastOtherUsers) {
+  std::string hlo(kReadModifyWriteWithOtherUserHlo);
+  absl::StrReplaceAll(
+      {{"  sum = f32[1,8,128] add(old, cvt)",
+        "  ob = f32[1,8,128] broadcast(old), dimensions={0,1,2}\n"
+        "  sum = f32[1,8,128] add(ob, cvt)"},
+       {"run2 = f32[1,8,128] add(run, old)",
+        "run2 = f32[1,8,128] add(run, ob)"}},
+      &hlo);
+  std::vector<Literal> args;
+  args.push_back(MakeF32R3(2, 8, 128, 0.25f));
+  args.push_back(MakeF32R3(4, 8, 128, 1.0f));
+  args.push_back(MakeF32R3(1, 8, 128, 0.5f));
+  ExpectForwardPipeliningPreservesResult(hlo, HloPredicateFalse, args,
+                                         /*expect_changed=*/false);
+}
+
 // Consecutive iterations update the same (clamped) slab. This is exact because
 // the slab is re-read at the deferred point, right before it is written.
 TEST_F(CollectivePipelinerTest, ReadModifyWriteClampedIndexMatchesReference) {
