@@ -215,7 +215,8 @@ class MoriCommunicator : public GpuCommunicator {
   // Should all pending collectives cancel?
   std::shared_ptr<CancellationToken> cancel_;
   bool aborted_ = false;  // Has Abort() been called?
-  // If a collective launch is split into async start/done pairs (yet unwired).
+  // If a collective launch is split into async start/done pairs. The facade
+  // runs a launch synchronously while another async start awaits AsyncDone.
   bool is_async_ = false;
 };
 

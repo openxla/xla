@@ -24,8 +24,6 @@ limitations under the License.
 #include <utility>
 #include <variant>
 
-#include "absl/algorithm/container.h"
-#include "absl/container/inlined_vector.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -55,18 +53,19 @@ limitations under the License.
 namespace xla::gpu {
 namespace {
 
-// Marks all collectives nested in `thunks` as async and registers them with
-// `async_execution`, so that the async-done can resolve their communicators.
+// Marks the collective as async and registers it with `async_execution`, so
+// that the async-done can resolve its communicator. Only a scope that wraps a
+// single collective qualifies, since the async-done completes one async start;
+// collective groups and multi-thunk scopes launch synchronously.
 void RegisterNestedCollective(ThunkSequence& thunks,
                               AsyncExecution& async_execution) {
-  for (std::unique_ptr<Thunk>& thunk : thunks) {
-    thunk->Walk([&](Thunk* nested) {
-      if (auto* collective = dynamic_cast<CollectiveThunk*>(nested)) {
-        collective->set_async(async_execution.requires_async_done());
-        async_execution.SetCollective(
-            {collective->collective_config(), collective->communication_id()});
-      }
-    });
+  if (thunks.size() != 1) {
+    return;
+  }
+  if (auto* coll = dynamic_cast<CollectiveThunk*>(thunks.front().get())) {
+    coll->set_async(async_execution.async_done_flag());
+    async_execution.SetCollective(
+        {coll->collective_config(), coll->communication_id()});
   }
 }
 
@@ -379,8 +378,7 @@ absl::Status AsyncDoneThunk::ExecuteOnStream(const ExecuteParams& params) {
   ABSL_RETURN_IF_ERROR(
       async_execution_->Done(params.execution_scoped_state, params.stream));
 
-  if (!async_execution_->requires_async_done()->load(
-          std::memory_order_relaxed) ||
+  if (!async_execution_->async_done_flag()->load(std::memory_order_relaxed) ||
       params.collective_params == nullptr ||
       params.collective_cliques == nullptr) {
     return absl::OkStatus();

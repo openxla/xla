@@ -137,10 +137,10 @@ class CollectiveThunk : public Command {
 
   // Marks this collective as launched inside an async start/done scope. The
   // flag is set once its communicator needs the async-done to call AsyncDone.
-  void set_async(std::shared_ptr<std::atomic<bool>> requires_async_done) {
-    requires_async_done_ = std::move(requires_async_done);
+  void set_async(std::shared_ptr<std::atomic<bool>> async_done_flag) {
+    async_done_flag_ = std::move(async_done_flag);
   }
-  bool is_async() const { return requires_async_done_ != nullptr; }
+  bool is_async() const { return async_done_flag_ != nullptr; }
 
   // Returns the clique key used by this collective thunk at run time.
   absl::StatusOr<GpuCliqueKey> GetCliqueKey(const ExecuteParams& params) const;
@@ -239,7 +239,7 @@ class CollectiveThunk : public Command {
 
   CommunicationId communication_id_;
   CollectivesMode collectives_mode_;
-  std::shared_ptr<std::atomic<bool>> requires_async_done_;
+  std::shared_ptr<std::atomic<bool>> async_done_flag_;
 
   // Device assignment is owned by PjRtExecutable and never changes between
   // thunk executions, and replica groups are baked into the thunk at compile

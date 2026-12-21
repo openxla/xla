@@ -145,10 +145,10 @@ class AsyncExecution {
     return collective_;
   }
 
-  // Set by a collective launched in this scope whose communicator needs the
-  // async-done to call AsyncDone; never reset.
-  const std::shared_ptr<std::atomic<bool>>& requires_async_done() const {
-    return requires_async_done_;
+  // Flag shared with the collective of this scope, which sets it once its
+  // communicator needs the async-done to call AsyncDone; never reset.
+  const std::shared_ptr<std::atomic<bool>>& async_done_flag() const {
+    return async_done_flag_;
   }
 
  private:
@@ -161,7 +161,7 @@ class AsyncExecution {
 
   mutable absl::Mutex mutex_;
   std::optional<CollectiveCommKey> collective_ ABSL_GUARDED_BY(mutex_);
-  std::shared_ptr<std::atomic<bool>> requires_async_done_ =
+  std::shared_ptr<std::atomic<bool>> async_done_flag_ =
       std::make_shared<std::atomic<bool>>(false);
 };
 

@@ -526,8 +526,6 @@ cc_library(
         "//xla/stream_executor:command_buffer",
         "//xla/stream_executor:platform",
         "//xla/stream_executor:stream",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/container:inlined_vector",
         "//xla/stream_executor:trace_command_buffer_factory",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
