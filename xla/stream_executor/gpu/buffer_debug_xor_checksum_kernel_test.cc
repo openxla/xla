@@ -267,5 +267,93 @@ TEST_F(ChecksumKernelTest, DiscardsOverflowingChecksums) {
   EXPECT_EQ(host_log[1].value, 0x04560456);
 }
 
+TEST_F(ChecksumKernelTest, ComputesCorrectChecksumAcrossAllBlockSizes) {
+  constexpr std::array<se::ThreadDim, 11> kBlockDims = {
+      se::ThreadDim(1, 1, 1),   se::ThreadDim(2, 1, 1),
+      se::ThreadDim(4, 1, 1),   se::ThreadDim(2, 2, 2),
+      se::ThreadDim(16, 1, 1),  se::ThreadDim(4, 2, 4),
+      se::ThreadDim(64, 1, 1),  se::ThreadDim(128, 1, 1),
+      se::ThreadDim(256, 1, 1), se::ThreadDim(512, 1, 1),
+      se::ThreadDim(128, 4, 2),
+  };
+
+  // Use a non-uniform input whose length is not a multiple of 1024 so every
+  // active lane contributes distinct bits to the reduction.
+  std::vector<uint32_t> input(4099);
+  uint32_t expected_checksum = 0;
+  for (uint32_t i = 0; i < input.size(); ++i) {
+    input[i] = (i * i * i) ^ (i << 16);
+    expected_checksum ^= input[i];
+  }
+
+  se::DeviceAddress<uint8_t> mem = executor_->AllocateArray<uint8_t>(1024);
+  ASSERT_FALSE(mem.is_null());
+  auto cleanup_mem = absl::MakeCleanup([&]() { executor_->Deallocate(&mem); });
+
+  for (const se::ThreadDim& dim : kBlockDims) {
+    SCOPED_TRACE(absl::StrFormat("ThreadDim(%u, %u, %u)", dim.x, dim.y, dim.z));
+    ASSERT_OK_AND_ASSIGN(
+        auto device_log,
+        se::gpu::BufferDebugLog<BufferDebugLogEntry>::CreateOnDevice(*stream_,
+                                                                     mem));
+    ASSERT_OK(AppendChecksumOnDevice(BufferDebugLogEntryId{0}, input,
+                                     device_log, dim));
+    ASSERT_OK_AND_ASSIGN(auto host_log, device_log.ReadFromDevice(*stream_));
+    ASSERT_EQ(host_log.size(), 1);
+    EXPECT_EQ(host_log[0].value, expected_checksum);
+  }
+}
+
+TEST_F(ChecksumKernelTest, ComputesCorrectChecksumForBufferLargerThan16GiB) {
+  // 16 GiB + 64 bytes has (2^32 + 16) uint32_t elements, exceeding UINT32_MAX.
+  constexpr uint64_t kLargeInputBytes = (uint64_t{1} << 34) + 64;
+  constexpr int64_t kMinFreeBytes = int64_t{20} << 30;
+  int64_t free_bytes = 0;
+  int64_t total_bytes = 0;
+  if (!executor_->DeviceMemoryUsage(&free_bytes, &total_bytes) ||
+      free_bytes < kMinFreeBytes) {
+    GTEST_SKIP() << "Requires >= 20 GiB free device memory (available: "
+                 << free_bytes << " bytes).";
+  }
+
+  se::DeviceAddress<uint8_t> mem = executor_->AllocateArray<uint8_t>(1024);
+  ASSERT_FALSE(mem.is_null());
+  auto cleanup_mem = absl::MakeCleanup([&]() { executor_->Deallocate(&mem); });
+
+  se::DeviceAddress<uint8_t> device_input =
+      executor_->AllocateArray<uint8_t>(kLargeInputBytes);
+  ASSERT_FALSE(device_input.is_null());
+  auto cleanup_input =
+      absl::MakeCleanup([&]() { executor_->Deallocate(&device_input); });
+
+  ASSERT_OK(stream_->MemZero(&device_input, kLargeInputBytes));
+  constexpr uint32_t kHeadWord = 0x12345678u;
+  constexpr uint32_t kTailWord = 0x0f0f0f0fu;
+  se::DeviceAddress<uint8_t> head_slice =
+      device_input.GetSlice(0, sizeof(uint32_t));
+  se::DeviceAddress<uint8_t> tail_slice =
+      device_input.GetSlice((uint64_t{1} << 34) + 16, sizeof(uint32_t));
+  ASSERT_OK(stream_->Memcpy(&head_slice, &kHeadWord, sizeof(uint32_t)));
+  ASSERT_OK(stream_->Memcpy(&tail_slice, &kTailWord, sizeof(uint32_t)));
+
+  ASSERT_OK_AND_ASSIGN(
+      auto device_log,
+      se::gpu::BufferDebugLog<BufferDebugLogEntry>::CreateOnDevice(*stream_,
+                                                                   mem));
+  gpu::GpuKernelRegistry registry = gpu::GpuKernelRegistry::GetGlobalRegistry();
+  ASSERT_OK_AND_ASSIGN(
+      auto kernel,
+      registry.LoadKernel<gpu::BufferDebugXorChecksumKernel>(executor_));
+  ASSERT_OK(kernel.Launch(
+      se::ThreadDim(1024, 1, 1), se::BlockDim(1, 1, 1), stream_.get(),
+      BufferDebugLogEntryId{0}, device_input, device_input.ElementCount(),
+      device_log.GetDeviceHeader(), device_log.GetDeviceEntries()));
+  ASSERT_OK(stream_->BlockHostUntilDone());
+
+  ASSERT_OK_AND_ASSIGN(auto host_log, device_log.ReadFromDevice(*stream_));
+  ASSERT_EQ(host_log.size(), 1);
+  EXPECT_EQ(host_log[0].value, kHeadWord ^ kTailWord);
+}
+
 }  // namespace
 }  // namespace stream_executor
