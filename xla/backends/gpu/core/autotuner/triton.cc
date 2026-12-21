@@ -41,14 +41,17 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/triton/triton_build_config.h"
 #include "xla/backends/gpu/codegen/triton/triton_gemm_config.h"
 #include "xla/backends/gpu/codegen/triton/triton_version.h"
+#include "xla/backends/gpu/core/autotuner/triton/conv_search_space.h"
 #include "xla/backends/gpu/core/autotuner/triton/cost_model_config_optimization.h"
 #include "xla/backends/gpu/core/autotuner/triton/dot_search_space.h"
 #include "xla/backends/gpu/core/autotuner/triton/triton_configs.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
+#include "xla/backends/gpu/hlo/transforms/convert_triton_conv_config.h"
 #include "xla/backends/gpu/hlo/transforms/convert_triton_gemm_config.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/fusion_wrapper.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/priority_fusion.h"
+#include "xla/backends/gpu/hlo/utils/conv_utils.h"
 #include "xla/backends/gpu/hlo/utils/gpu_float_support.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/core/autotuner/codegen_backend.h"
@@ -376,6 +379,17 @@ absl::Status ApplyConfigToRaggedDot(const AutotuneResult::TritonGemmKey& config,
   return ragged_dot.set_backend_config(inner_tile);
 }
 
+bool IsConvFusionKind(const HloInstruction& instr) {
+  if (instr.opcode() != HloOpcode::kFusion) {
+    return false;
+  }
+  auto gpu_config = instr.backend_config<GpuBackendConfig>();
+  if (!gpu_config.ok()) {
+    return false;
+  }
+  return gpu_config->fusion_backend_config().kind() == kTritonConvFusionKind;
+}
+
 }  // namespace
 
 absl::StatusOr<std::vector<std::optional<absl::Duration>>>
@@ -430,9 +444,25 @@ TritonBackend::EstimateConfigs(
 
 absl::StatusOr<std::vector<std::unique_ptr<BackendConfig>>>
 TritonBackend::GetSupportedConfigs(const HloInstruction& instr) {
+  std::vector<std::unique_ptr<BackendConfig>> configs;
+  if (!IsSupported(instr)) {
+    return configs;
+  }
+
+  if (IsConvFusionKind(instr)) {
+    ABSL_ASSIGN_OR_RETURN(std::vector<TritonConvConfig> conv_configs,
+                          GetSupportedConfigsForConv(instr));
+    configs.reserve(conv_configs.size());
+    for (const auto& conv_config : conv_configs) {
+      auto config = std::make_unique<BackendConfig>();
+      *config->mutable_triton_conv() = conv_config.ToProto();
+      configs.push_back(std::move(config));
+    }
+    return configs;
+  }
+
   ABSL_ASSIGN_OR_RETURN(std::vector<TritonGemmConfig> gemm_configs,
                         GetSupportedGemmConfigs(instr));
-  std::vector<std::unique_ptr<BackendConfig>> configs;
   configs.reserve(gemm_configs.size());
   for (const auto& gemm_config : gemm_configs) {
     auto config = std::make_unique<BackendConfig>();
@@ -442,11 +472,24 @@ TritonBackend::GetSupportedConfigs(const HloInstruction& instr) {
   return configs;
 }
 
+absl::StatusOr<std::vector<TritonConvConfig>>
+TritonBackend::GetSupportedConfigsForConv(const HloInstruction& instr) {
+  const HloInstruction* conv = hlo_query::GetFirstInstructionWithOpcode(
+      *instr.fused_instructions_computation(), HloOpcode::kConvolution);
+  if (conv == nullptr) {
+    return absl::InternalError(
+        absl::StrCat("Fusion tagged ", kTritonConvFusionKind,
+                     " contains no convolution instruction."));
+  }
+  TritonConvFusionSearchSpace search_space(
+      target_config().device_description,
+      Cast<HloConvolutionInstruction>(conv));
+  VLOG(1) << "Convolution search space: " << search_space.ToString();
+  return search_space.GenerateConfigs();
+}
+
 absl::StatusOr<std::vector<TritonGemmConfig>>
 TritonBackend::GetSupportedGemmConfigs(const HloInstruction& instr) {
-  if (!IsSupported(instr)) {
-    return std::vector<TritonGemmConfig>();
-  }
   ABSL_ASSIGN_OR_RETURN(std::vector<TritonGemmConfig> overridden_configs,
                         GetOverriddenConfigs(&instr));
   if (!overridden_configs.empty()) {
@@ -623,9 +666,22 @@ absl::Status TritonBackend::ApplyConfig(HloInstruction& instr,
     return absl::InvalidArgumentError(
         "TritonBackend does not support this instruction.");
   }
+  if (config.has_triton_conv()) {
+    ABSL_RETURN_IF_ERROR(
+        TritonConvConfig::FromProto(config.triton_conv()).status());
+
+    ABSL_ASSIGN_OR_RETURN(GpuBackendConfig gpu_config,
+                          instr.backend_config<GpuBackendConfig>());
+    FusionBackendConfig& backend_config =
+        *gpu_config.mutable_fusion_backend_config();
+    backend_config.set_kind(kTritonConvFusionKind);
+    *backend_config.mutable_triton_conv_config() = config.triton_conv();
+    return instr.set_backend_config(gpu_config);
+  }
+
   if (!config.has_triton()) {
     return absl::InvalidArgumentError(
-        "Expected TritonGemmKey config for TritonBackend.");
+        "Expected a TritonGemmKey or TritonConvKey config for TritonBackend.");
   }
   const AutotuneResult::TritonGemmKey& triton_config_proto = config.triton();
 
@@ -724,6 +780,9 @@ absl::StatusOr<std::unique_ptr<HloModule>> TritonBackend::RunHloPasses(
                                                      mlir_context->get());
   ABSL_RETURN_IF_ERROR(
       convert_triton_gemm_config.Run(hlo_module.get()).status());
+  ConvertTritonConvConfig convert_triton_conv_config;
+  ABSL_RETURN_IF_ERROR(
+      convert_triton_conv_config.Run(hlo_module.get()).status());
   return hlo_module;
 }
 
@@ -749,6 +808,7 @@ bool TritonBackend::IsSupported(const HloInstruction& instr) {
   }
 
   if (backend_config.kind() != kTritonGemmFusionKind &&
+      backend_config.kind() != kTritonConvFusionKind &&
       backend_config.kind() != kCuDnnFusionKind &&
       backend_config.kind() != kCustomFusionKind) {
     return false;
@@ -775,7 +835,8 @@ bool TritonBackend::IsSupported(const HloInstruction& instr) {
 
   // TODO: b/487920266 - sometimes we create fusions that can't be tiled.
   // Bail out here if that's the case.
-  if (backend_config.kind() == kTritonGemmFusionKind) {
+  if (backend_config.kind() == kTritonGemmFusionKind ||
+      backend_config.kind() == kTritonConvFusionKind) {
     auto fusion = Cast<HloFusionInstruction>(&instr);
     std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
         HloFusionAdaptor::ForInstruction(fusion);

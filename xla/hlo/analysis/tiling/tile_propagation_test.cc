@@ -4990,5 +4990,187 @@ INSTANTIATE_TEST_SUITE_P(
       return info.param.name;
     });
 
+TEST_F(TilePropagationTest, CanPropagateToInputOfConvOpNHWC) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+    HloModule m
+    ENTRY e {
+      input  = f32[1,5,5,4] parameter(0)
+      kernel = f32[3,3,4,8] parameter(1)
+      ROOT conv = f32[1,3,3,8] convolution(input, kernel),
+        window={size=3x3}, dim_labels=b01f_01io->b01f
+    }
+  )");
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                          &mlir_context_));
+
+  EXPECT_EQ(tiling_space->num_dimensions(), 7);
+  EXPECT_EQ(tiling_space->num_parallel_dimensions(), 4);
+
+  const OpTile& root_tile = tiling_space->tiled_roots()[0];
+  ASSERT_OK_AND_ASSIGN(Tiles tiled_operands,
+                       PropagateTileToInput(*tiling_space, *root, root_tile,
+                                            /*output_index=*/0));
+  ASSERT_EQ(tiled_operands.size(), 2);
+
+  EXPECT_THAT(tiled_operands, MatchToString(R"(
+    0) (tid_0, tid_1, tid_2, tid_3, tid_4, tid_5, tid_6)
+         -> offsets [tid_0 * ts_0, tid_1 * ts_1 + tid_4 * ts_4,
+                     tid_2 * ts_2 + tid_5 * ts_5, tid_6 * ts_6]
+            sizes [ts_0, ts_1, ts_2, ts_6]
+            strides [1, 1, 1, 1]
+            upper bounds [1, 5, 5, 4]
+    1) (tid_0, tid_1, tid_2, tid_3, tid_4, tid_5, tid_6)
+         -> offsets [tid_4 * ts_4, tid_5 * ts_5, tid_6 * ts_6, tid_3 * ts_3]
+            sizes [ts_4, ts_5, ts_6, ts_3]
+            strides [1, 1, 1, 1]
+            upper bounds [3, 3, 4, 8]
+  )"));
+}
+
+TEST_F(TilePropagationTest, CanPropagateToInputOfStridedConvOpNHWC) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+    HloModule m
+    ENTRY e {
+      input  = f32[1,5,5,4] parameter(0)
+      kernel = f32[3,3,4,8] parameter(1)
+      ROOT conv = f32[1,2,2,8] convolution(input, kernel),
+        window={size=3x3 stride=2x2}, dim_labels=b01f_01io->b01f
+    }
+  )");
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                          &mlir_context_));
+  const OpTile& root_tile = tiling_space->tiled_roots()[0];
+  ASSERT_OK_AND_ASSIGN(Tiles tiled_operands,
+                       PropagateTileToInput(*tiling_space, *root, root_tile,
+                                            /*output_index=*/0));
+  ASSERT_EQ(tiled_operands.size(), 2);
+
+  EXPECT_THAT(tiled_operands, MatchToString(R"(
+    0) (tid_0, tid_1, tid_2, tid_3, tid_4, tid_5, tid_6)
+         -> offsets [tid_0 * ts_0, tid_1 * ts_1 * 2 + tid_4 * ts_4,
+                     tid_2 * ts_2 * 2 + tid_5 * ts_5, tid_6 * ts_6]
+            sizes [ts_0, ts_1, ts_2, ts_6]
+            strides [1, 2, 2, 1]
+            upper bounds [1, 5, 5, 4]
+    1) (tid_0, tid_1, tid_2, tid_3, tid_4, tid_5, tid_6)
+         -> offsets [tid_4 * ts_4, tid_5 * ts_5, tid_6 * ts_6, tid_3 * ts_3]
+            sizes [ts_4, ts_5, ts_6, ts_3]
+            strides [1, 1, 1, 1]
+            upper bounds [3, 3, 4, 8]
+  )"));
+}
+
+TEST_F(TilePropagationTest, CanPropagateToInputOfDilatedConvOpNHWC) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+    HloModule m
+    ENTRY e {
+      input  = f32[1,5,5,4] parameter(0)
+      kernel = f32[3,3,4,8] parameter(1)
+      ROOT conv = f32[1,1,1,8] convolution(input, kernel),
+        window={size=3x3 rhs_dilate=2x2}, dim_labels=b01f_01io->b01f
+    }
+  )");
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                          &mlir_context_));
+  const OpTile& root_tile = tiling_space->tiled_roots()[0];
+  ASSERT_OK_AND_ASSIGN(Tiles tiled_operands,
+                       PropagateTileToInput(*tiling_space, *root, root_tile,
+                                            /*output_index=*/0));
+
+  EXPECT_THAT(tiled_operands, MatchToString(R"(
+    0) (tid_0, tid_1, tid_2, tid_3, tid_4, tid_5, tid_6)
+         -> offsets [tid_0 * ts_0, tid_1 * ts_1 + tid_4 * ts_4 * 2,
+                     tid_2 * ts_2 + tid_5 * ts_5 * 2, tid_6 * ts_6]
+            sizes [ts_0, ts_1, ts_2, ts_6]
+            strides [1, 1, 1, 1]
+            upper bounds [1, 5, 5, 4]
+    1) (tid_0, tid_1, tid_2, tid_3, tid_4, tid_5, tid_6)
+         -> offsets [tid_4 * ts_4, tid_5 * ts_5, tid_6 * ts_6, tid_3 * ts_3]
+            sizes [ts_4, ts_5, ts_6, ts_3]
+            strides [1, 1, 1, 1]
+            upper bounds [3, 3, 4, 8]
+  )"));
+}
+
+TEST_F(TilePropagationTest, CanPropagateToInputOfStridedDilatedPaddedConvOp) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+    HloModule m
+    ENTRY e {
+      input  = f32[1,5,5,4] parameter(0)
+      kernel = f32[3,3,4,8] parameter(1)
+      ROOT conv = f32[1,2,2,8] convolution(input, kernel),
+        window={size=3x3 stride=2x2 pad=1_1x1_1 rhs_dilate=2x2},
+        dim_labels=b01f_01io->b01f
+    }
+  )");
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                          &mlir_context_));
+  const OpTile& root_tile = tiling_space->tiled_roots()[0];
+  ASSERT_OK_AND_ASSIGN(Tiles tiled_operands,
+                       PropagateTileToInput(*tiling_space, *root, root_tile,
+                                            /*output_index=*/0));
+
+  EXPECT_THAT(tiled_operands, MatchToString(R"(
+    0) (tid_0, tid_1, tid_2, tid_3, tid_4, tid_5, tid_6)
+         -> offsets [tid_0 * ts_0, tid_1 * ts_1 * 2 + tid_4 * ts_4 * 2 - 1,
+                     tid_2 * ts_2 * 2 + tid_5 * ts_5 * 2 - 1, tid_6 * ts_6]
+            sizes [ts_0, ts_1, ts_2, ts_6]
+            strides [1, 2, 2, 1]
+            upper bounds [1, 5, 5, 4]
+    1) (tid_0, tid_1, tid_2, tid_3, tid_4, tid_5, tid_6)
+         -> offsets [tid_4 * ts_4, tid_5 * ts_5, tid_6 * ts_6, tid_3 * ts_3]
+            sizes [ts_4, ts_5, ts_6, ts_3]
+            strides [1, 1, 1, 1]
+            upper bounds [3, 3, 4, 8]
+  )"));
+}
+
+TEST_F(TilePropagationTest, CanPropagateToInputOfConvOpNCHW) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+    HloModule m
+    ENTRY e {
+      input  = f32[1,4,5,5] parameter(0)
+      kernel = f32[8,4,3,3] parameter(1)
+      ROOT conv = f32[1,8,3,3] convolution(input, kernel),
+        window={size=3x3}, dim_labels=bf01_oi01->bf01
+    }
+  )");
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                          &mlir_context_));
+
+  EXPECT_EQ(tiling_space->num_dimensions(), 7);
+  EXPECT_EQ(tiling_space->num_parallel_dimensions(), 4);
+
+  const OpTile& root_tile = tiling_space->tiled_roots()[0];
+  ASSERT_OK_AND_ASSIGN(Tiles tiled_operands,
+                       PropagateTileToInput(*tiling_space, *root, root_tile,
+                                            /*output_index=*/0));
+  ASSERT_EQ(tiled_operands.size(), 2);
+
+  EXPECT_THAT(tiled_operands, MatchToString(R"(
+    0) (tid_0, tid_1, tid_2, tid_3, tid_4, tid_5, tid_6)
+         -> offsets [tid_0 * ts_0, tid_6 * ts_6,
+                     tid_2 * ts_2 + tid_4 * ts_4, tid_3 * ts_3 + tid_5 * ts_5]
+            sizes [ts_0, ts_6, ts_2, ts_3]
+            strides [1, 1, 1, 1]
+            upper bounds [1, 4, 5, 5]
+    1) (tid_0, tid_1, tid_2, tid_3, tid_4, tid_5, tid_6)
+         -> offsets [tid_1 * ts_1, tid_6 * ts_6, tid_4 * ts_4, tid_5 * ts_5]
+            sizes [ts_1, ts_6, ts_4, ts_5]
+            strides [1, 1, 1, 1]
+            upper bounds [8, 4, 3, 3]
+  )"));
+}
+
 }  // namespace
 }  // namespace xla

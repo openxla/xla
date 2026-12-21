@@ -339,6 +339,7 @@ class TilingSpace {
       absl::Span<const HloInstructionAdaptor> roots);
 
   void ProcessDotLike(const HloInstruction& hlo);
+  void ProcessConvolution(const HloInstruction& hlo);
   void ProcessReduce(const HloInstruction& hlo);
   void ProcessReduceWindow(const HloInstruction& hlo);
   // Registers a `kReplica` dimension per output and links it to `peer_dim`.
