@@ -1806,7 +1806,10 @@ BENCHMARK(BM_MultiOutputFusionCycleCheckDeepChain)
     ->Arg(256)
     ->Arg(512)
     ->Arg(1024)
-    ->Arg(2048);
+    ->Arg(2048)
+    ->Arg(4096)
+    ->Arg(8192)
+    ->Arg(16384);
 
 }  // namespace
 
