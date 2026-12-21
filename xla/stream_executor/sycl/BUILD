@@ -823,7 +823,10 @@ xla_test(
         "oneapi-only",
     ],
     deps = [
+        ":sycl_matmul_utils",
         "//xla:error_spec",
+        "//xla:xla_data_proto_cc",
+        "//xla/backends/gpu/libraries/cublas:gemm_config",
         "//xla/stream_executor:blas",
         "//xla/stream_executor:device_address",
         "//xla/stream_executor:platform",

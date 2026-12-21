@@ -15,6 +15,9 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <memory>
+#include <optional>
 #include <tuple>
 #include <vector>
 
@@ -24,6 +27,7 @@ limitations under the License.
 #include "absl/status/status_matchers.h"
 #include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
+#include "xla/backends/gpu/libraries/cublas/gemm_config.h"
 #include "xla/error_spec.h"
 #include "xla/stream_executor/blas.h"
 #include "xla/stream_executor/device_address.h"
@@ -32,8 +36,10 @@ limitations under the License.
 #include "xla/stream_executor/platform_manager.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
+#include "xla/stream_executor/sycl/sycl_matmul_utils.h"
 #include "xla/tests/hlo_pjrt_interpreter_reference_mixin.h"
 #include "xla/tests/hlo_test_base.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla::gpu {
 
@@ -57,6 +63,7 @@ class GemmSyclTest : public HloInterpreterReferenceMixin<HloTestBase> {
       absl::flat_hash_map<absl::string_view, absl::string_view> replacements;
       replacements["<<ABType>>"] = std::get<0>(type_combination);
       replacements["<<DType>>"] = std::get<1>(type_combination);
+      replacements["<<Precision>>"] = "highest,highest";
       const auto hlo_text = absl::StrReplaceAll(hlo_template, replacements);
       double tol;
       if (std::get<0>(type_combination) == "f32" ||
@@ -69,6 +76,13 @@ class GemmSyclTest : public HloInterpreterReferenceMixin<HloTestBase> {
         tol = 1e-2;
       }
       EXPECT_TRUE(RunAndCompare(hlo_text, ErrorSpec{tol, tol}));
+      // At DEFAULT precision f32 GEMMs run in TF32 (10-bit mantissa).
+      if (std::get<0>(type_combination) == "f32") {
+        replacements["<<Precision>>"] = "default,default";
+        EXPECT_TRUE(
+            RunAndCompare(absl::StrReplaceAll(hlo_template, replacements),
+                          ErrorSpec{1e-3, 1e-3}));
+      }
     }
   }
 };
@@ -80,7 +94,7 @@ TEST_F(GemmSyclTest, MatmulNoFusion) {
   ENTRY module {
     %parameter.1 = <<ABType>>[256,128]{1,0} parameter(0)
     %parameter.2 = <<ABType>>[128,8]{1,0} parameter(1)
-    ROOT %dot = <<DType>>[256,8] dot(%parameter.1, %parameter.2), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    ROOT %dot = <<DType>>[256,8] dot(%parameter.1, %parameter.2), lhs_contracting_dims={1}, rhs_contracting_dims={0}, operand_precision={<<Precision>>}
   }
     )";
   TestGemmWithTypeVariations(hlo_module, /*include_complex=*/true);
@@ -94,7 +108,7 @@ TEST_F(GemmSyclTest, MatmulWithBias) {
     arg0.1 = <<ABType>>[32,32,40,30] parameter(0), parameter_replication={false}
     arg0.2 = <<ABType>>[32,32,30,40] parameter(1), parameter_replication={false}
     arg0.3 = <<ABType>>[40]{0} parameter(2), parameter_replication={false}
-    dot.7 = <<DType>>[32,32,40,40] dot(arg0.1, arg0.2), lhs_batch_dims={0,1}, lhs_contracting_dims={3}, rhs_batch_dims={0,1}, rhs_contracting_dims={2}
+    dot.7 = <<DType>>[32,32,40,40] dot(arg0.1, arg0.2), lhs_batch_dims={0,1}, lhs_contracting_dims={3}, rhs_batch_dims={0,1}, rhs_contracting_dims={2}, operand_precision={<<Precision>>}
     broad.1 = <<DType>>[32,32,40,40] broadcast(arg0.3), dimensions={3}
     add.10 = <<DType>>[32,32,40,40] add(dot.7, broad.1)
     reshape.11 = <<DType>>[32,32,40,40] reshape(add.10)
@@ -111,7 +125,7 @@ TEST_F(GemmSyclTest, MatmulWithRELU) {
   ENTRY module {
     %parameter.1 = <<ABType>>[256,128]{1,0} parameter(0)
     %parameter.2 = <<ABType>>[128,8]{1,0} parameter(1)
-    %dot = <<DType>>[256,8] dot(%parameter.1, %parameter.2), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    %dot = <<DType>>[256,8] dot(%parameter.1, %parameter.2), lhs_contracting_dims={1}, rhs_contracting_dims={0}, operand_precision={<<Precision>>}
     c = <<DType>>[] constant(0)
     c_bcast = <<DType>>[256,8] broadcast(c), dimensions={}
     ROOT out = <<DType>>[256,8] maximum(dot, c_bcast)
@@ -126,7 +140,7 @@ TEST_F(GemmSyclTest, MatmulWithApproxGELU) {
   ENTRY module {
     %parameter.1 = <<ABType>>[256,128]{1,0} parameter(0)
     %parameter.2 = <<ABType>>[128,8]{1,0} parameter(1)
-    %dot = <<DType>>[256,8] dot(%parameter.1, %parameter.2), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    %dot = <<DType>>[256,8] dot(%parameter.1, %parameter.2), lhs_contracting_dims={1}, rhs_contracting_dims={0}, operand_precision={<<Precision>>}
     mul.0 = <<DType>>[256,8] multiply(dot, dot)
     mul.1 = <<DType>>[256,8] multiply(dot, mul.0)
     const.0 = <<DType>>[] constant(0.044715)
@@ -158,7 +172,7 @@ TEST_F(GemmSyclTest, MatmulWithBiasAndRELU) {
     %parameter.1 = <<ABType>>[256,128]{1,0} parameter(0)
     %parameter.2 = <<ABType>>[128,8]{1,0} parameter(1)
     %parameter.3 = <<DType>>[8]{0} parameter(2)
-    %dot = <<DType>>[256,8] dot(%parameter.1, %parameter.2), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    %dot = <<DType>>[256,8] dot(%parameter.1, %parameter.2), lhs_contracting_dims={1}, rhs_contracting_dims={0}, operand_precision={<<Precision>>}
     bias_bcast = <<DType>>[256,8] broadcast(%parameter.3), dimensions={1}
     biased = <<DType>>[256,8] add(%dot, bias_bcast)
     c = <<DType>>[] constant(0)
@@ -176,7 +190,7 @@ TEST_F(GemmSyclTest, MatmulWithBiasAndApproxGELU) {
     %parameter.1 = <<ABType>>[256,128]{1,0} parameter(0)
     %parameter.2 = <<ABType>>[128,8]{1,0} parameter(1)
     %parameter.3 = <<DType>>[8]{0} parameter(2)
-    %dot = <<DType>>[256,8] dot(%parameter.1, %parameter.2), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    %dot = <<DType>>[256,8] dot(%parameter.1, %parameter.2), lhs_contracting_dims={1}, rhs_contracting_dims={0}, operand_precision={<<Precision>>}
     bias_bcast = <<DType>>[256,8] broadcast(%parameter.3), dimensions={1}
     biased = <<DType>>[256,8] add(%dot, bias_bcast)
     mul.0 = <<DType>>[256,8] multiply(biased, biased)
@@ -294,6 +308,56 @@ class SyclBlasLtTest : public ::testing::Test {
 TEST_F(SyclBlasLtTest, ComplexTypeMismatch) {
   TestComplexTypeMismatch<std::complex<double>, std::complex<float>,
                           std::complex<float>>();
+}
+
+// f32 GEMMs pick oneDNN's TF32 math from the precision: DEFAULT and HIGH allow
+// TF32, HIGHEST does not, and a dot algorithm overrides the precision level.
+TEST(SyclMatMulFpmathTest, FollowsPrecisionConfig) {
+  struct TestCase {
+    int64_t compute_precision;
+    PrecisionConfig::Algorithm algorithm;
+    dnnl::fpmath_mode expected;
+  };
+  const TestCase kTestCases[] = {
+      {PrecisionConfig::DEFAULT, PrecisionConfig::ALG_UNSET,
+       dnnl::fpmath_mode::tf32},
+      {PrecisionConfig::HIGH, PrecisionConfig::ALG_UNSET,
+       dnnl::fpmath_mode::tf32},
+      {PrecisionConfig::HIGHEST, PrecisionConfig::ALG_UNSET,
+       dnnl::fpmath_mode::strict},
+      {PrecisionConfig::HIGHEST, PrecisionConfig::ALG_DOT_TF32_TF32_F32,
+       dnnl::fpmath_mode::tf32},
+      {PrecisionConfig::DEFAULT, PrecisionConfig::ALG_DOT_F32_F32_F32,
+       dnnl::fpmath_mode::strict},
+  };
+  const stream_executor::gpu::MatrixLayout layout(
+      F32, 32, 32, stream_executor::gpu::MatrixLayout::Order::kColumnMajor);
+  for (const TestCase& test_case : kTestCases) {
+    const GemmConfig config(stream_executor::gpu::GemmConfig{
+        layout,                                  // lhs_layout
+        layout,                                  // rhs_layout
+        layout,                                  // c_layout
+        layout,                                  // output_layout
+        {1.0, 0.0},                              // alpha
+        0.0,                                     // beta
+        test_case.compute_precision,             // compute_precision
+        test_case.algorithm,                     // precision_algorithm
+        std::nullopt,                            // algorithm
+        false,                                   // grad_x
+        false,                                   // grad_y
+        stream_executor::gpu::ScaleMode::kNone,  // scale_mode
+    });
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<dnnl::matmul::primitive_desc> prim_desc,
+        stream_executor::sycl::CreateMatMulPrimDescFromGemmConfig(
+            config,
+            stream_executor::sycl::sycl_gemm::GemmBackendEpilogue::DEFAULT,
+            /*device_ordinal=*/0));
+    EXPECT_EQ(prim_desc->get_primitive_attr().get_fpmath_mode(),
+              test_case.expected)
+        << "compute_precision=" << test_case.compute_precision << " algorithm="
+        << PrecisionConfig::Algorithm_Name(test_case.algorithm);
+  }
 }
 
 }  // namespace

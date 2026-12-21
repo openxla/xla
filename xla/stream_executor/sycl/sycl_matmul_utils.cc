@@ -287,6 +287,7 @@ struct OneDnnMatMulParams {
   float alpha;
   float beta;
   sycl_gemm::GemmBackendEpilogue epilogue;
+  bool allow_tf32;  // f32 only; see CreateMatMulParams.
   // Device buffers. Null at HLO-pass time; non-null during execution.
   // bias_data is also null when the epilogue has no bias.
   void* lhs_data;
@@ -325,6 +326,14 @@ absl::StatusOr<OneDnnMatMulParams> CreateMatMulParams(
   ABSL_ASSIGN_OR_RETURN(dnnl::memory::desc lhs_md, ToOneDnnMemDesc(lhs));
   ABSL_ASSIGN_OR_RETURN(dnnl::memory::desc rhs_md, ToOneDnnMemDesc(rhs));
   ABSL_ASSIGN_OR_RETURN(dnnl::memory::desc output_md, ToOneDnnMemDesc(output));
+  // IsTf32Allowed's rule (xla/backends/gpu/runtime/gemm_thunk.cc);
+  // TF32_TF32_F32_X3 is already split into TF32_TF32_F32 dots by
+  // DotAlgorithmRewriter.
+  const bool allow_tf32 =
+      config.precision_algorithm == xla::PrecisionConfig::ALG_UNSET
+          ? config.compute_precision <= xla::PrecisionConfig::HIGH
+          : config.precision_algorithm ==
+                xla::PrecisionConfig::ALG_DOT_TF32_TF32_F32;
   return OneDnnMatMulParams{
       .lhs_md = lhs_md,
       .rhs_md = rhs_md,
@@ -333,6 +342,7 @@ absl::StatusOr<OneDnnMatMulParams> CreateMatMulParams(
       .alpha = static_cast<float>(config.alpha.real()),
       .beta = static_cast<float>(config.beta),
       .epilogue = epilogue,
+      .allow_tf32 = allow_tf32,
       .lhs_data = lhs.data.opaque(),
       .rhs_data = rhs.data.opaque(),
       .output_data = output.data.opaque(),
@@ -352,7 +362,8 @@ CreateOneDnnMatMulPrimDesc(const dnnl::engine& dnnl_engine,
 
     // fpmath mode is only meaningful when the accumulator input is f32.
     if (params.lhs_md.get_data_type() == dnnl::memory::data_type::f32) {
-      attr.set_fpmath_mode(GetFP32MathMode());
+      attr.set_fpmath_mode(params.allow_tf32 ? dnnl::fpmath_mode::tf32
+                                             : GetFP32MathMode());
     }
 
     // Post-ops compute activation(alpha * (lhs @ rhs + bias) + beta * output),

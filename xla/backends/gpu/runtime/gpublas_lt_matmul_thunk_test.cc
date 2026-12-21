@@ -285,9 +285,9 @@ ENTRY test {
   y = f32[407,400] parameter(3)
   z = f32[407,400] parameter(4)
   w = f32[407,400] parameter(5)
-  dot_a = f32[101,400] dot(x1, y), lhs_contracting_dims={1}, rhs_contracting_dims={0}
-  dot_b = f32[101,400] dot(x2, z), lhs_contracting_dims={1}, rhs_contracting_dims={0}
-  dot_c = f32[101,400] dot(x3, w), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  dot_a = f32[101,400] dot(x1, y), lhs_contracting_dims={1}, rhs_contracting_dims={0}, operand_precision={highest,highest}
+  dot_b = f32[101,400] dot(x2, z), lhs_contracting_dims={1}, rhs_contracting_dims={0}, operand_precision={highest,highest}
+  dot_c = f32[101,400] dot(x3, w), lhs_contracting_dims={1}, rhs_contracting_dims={0}, operand_precision={highest,highest}
   mul_ab = f32[101,400] multiply(dot_a, dot_b)
   ROOT abc = f32[101,400] subtract(mul_ab, dot_c)
 })";
@@ -306,10 +306,10 @@ ENTRY test {
   w = f32[407,400] parameter(5)
   c = f32[] constant(0)
   c_bcast = f32[101,400] broadcast(c), dimensions={}
-  dot_a = f32[101,400] dot(x1, y), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  dot_a = f32[101,400] dot(x1, y), lhs_contracting_dims={1}, rhs_contracting_dims={0}, operand_precision={highest,highest}
   out_a = f32[101,400] maximum(dot_a, c_bcast)
-  dot_b = f32[101,400] dot(x2, z), lhs_contracting_dims={1}, rhs_contracting_dims={0}
-  dot_c = f32[101,400] dot(x3, w), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  dot_b = f32[101,400] dot(x2, z), lhs_contracting_dims={1}, rhs_contracting_dims={0}, operand_precision={highest,highest}
+  dot_c = f32[101,400] dot(x3, w), lhs_contracting_dims={1}, rhs_contracting_dims={0}, operand_precision={highest,highest}
   mul_ab = f32[101,400] multiply(out_a, dot_b)
   ROOT abc = f32[101,400] subtract(mul_ab, dot_c)
 })";

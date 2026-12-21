@@ -198,6 +198,13 @@ TEST_P(DotAlgorithmSupportTest, AlgorithmIsSupportedFromCudaCapability) {
     if (!rcc->has_nanoo_fp8_support() && uses_fnuz) {
       GTEST_SKIP() << "FNUZ types only supported on MI300 series.";
     }
+  } else if (gpu_cc.IsOneAPI()) {
+    // Same as algorithm_util::IsSupportedDotAlgorithmOnGpu for SYCL: every
+    // algorithm here except the FP8 ones.
+    is_algorithm_supported =
+        params.algorithm != PrecisionConfig::ALG_DOT_ANY_F8_ANY_F8_F32 &&
+        params.algorithm !=
+            PrecisionConfig::ALG_DOT_ANY_F8_ANY_F8_F32_FAST_ACCUM;
   }
 
   if (is_algorithm_supported) {
