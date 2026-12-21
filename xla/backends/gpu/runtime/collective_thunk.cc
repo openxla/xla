@@ -393,6 +393,7 @@ absl::Status CollectiveThunk::ExecuteOnStream(const ExecuteParams& params) {
 
   return RunWithCommAndRendezvous(
       params, [&](const GpuCliqueKey& clique_key, Communicator& comm) {
+        absl::down_cast<GpuCommunicator*>(&comm)->SetAsync(is_async_);
         return RunCollective(params, clique_key, *params.stream, comm);
       });
 }

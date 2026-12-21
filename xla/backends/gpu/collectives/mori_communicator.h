@@ -94,6 +94,9 @@ class MoriCommunicator : public GpuCommunicator {
 
   absl::Status Barrier(const Executor& executor) final;
 
+  void SetAsync(bool is_async) final;
+  absl::Status AsyncDone(const Executor& executor) final;
+
   Future<> GroupExecute(absl::AnyInvocable<absl::Status() &&> group) final;
 
   Future<> AllReduce(se::DeviceAddressBase send_buffer,
