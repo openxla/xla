@@ -28,6 +28,8 @@ cc_library(
     name = "mori_cco",
     srcs = [
         "cco_init.cpp",
+        "cco_lsa_grouping.hpp",
+        "cco_proxy_engine.hpp",
         "cco_proxy_engine_stub.cpp",
     ],
     copts = ["-std=c++17"],
