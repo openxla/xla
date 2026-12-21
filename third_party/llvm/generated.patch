@@ -2,7 +2,30 @@ Auto generated patch. Do not edit or delete it, even if empty.
 diff -ruN --strip-trailing-cr a/clang/include/clang/AST/AbstractBasicReader.h b/clang/include/clang/AST/AbstractBasicReader.h
 --- a/clang/include/clang/AST/AbstractBasicReader.h
 +++ b/clang/include/clang/AST/AbstractBasicReader.h
-@@ -279,9 +279,9 @@
+@@ -10,8 +10,6 @@
+ #define LLVM_CLANG_AST_ABSTRACTBASICREADER_H
+ 
+ #include "clang/AST/DeclTemplate.h"
+-#include "llvm/ADT/Twine.h"
+-#include "llvm/Support/ErrorHandling.h"
+ #include <optional>
+ 
+ namespace clang {
+@@ -130,13 +128,6 @@
+ public:
+   using BasicReaderBase<Impl>::getASTContext;
+ 
+-  /// Report that the serialized data being read is malformed or corrupted,
+-  /// with \p Msg describing the problem, and stop.
+-  [[noreturn]] void reportFatalError(StringRef Msg) {
+-    llvm::reportFatalUsageError(
+-        llvm::Twine("malformed or corrupted serialized AST data: ") + Msg);
+-  }
+-
+   /// Implement property-find by ignoring it.  We rely on properties being
+   /// serialized and deserialized in a reliable order instead.
+   Impl &find(const char *propertyName) {
+@@ -288,9 +279,9 @@
          cur = NestedNameSpecifier(asImpl().readCXXRecordDeclRef());
          continue;
        case NestedNameSpecifier::Kind::Null:
@@ -81,7 +104,7 @@ diff -ruN --strip-trailing-cr a/clang/unittests/Serialization/CMakeLists.txt b/c
 diff -ruN --strip-trailing-cr a/clang/unittests/Serialization/SerializedKindErrorTest.cpp b/clang/unittests/Serialization/SerializedKindErrorTest.cpp
 --- a/clang/unittests/Serialization/SerializedKindErrorTest.cpp
 +++ b/clang/unittests/Serialization/SerializedKindErrorTest.cpp
-@@ -1,213 +0,0 @@
+@@ -1,285 +0,0 @@
 -//===- unittests/Serialization/SerializedKindErrorTest.cpp ----------------===//
 -//
 -// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -106,18 +129,25 @@ diff -ruN --strip-trailing-cr a/clang/unittests/Serialization/SerializedKindErro
 -//   * NestedNameSpecifier    - the shared readNestedNameSpecifier().
 -//   * NestedNameSpecifierLoc - readNestedNameSpecifierLoc().
 -//
+-// They also cover a reader built directly on DataStreamBasicReader that does
+-// not provide its own reportFatalError, as readers outside clang are, which
+-// relies on the default one.
+-//
 -//===----------------------------------------------------------------------===//
 -
+-#include "clang/AST/AbstractBasicReader.h"
 -#include "clang/AST/NestedNameSpecifier.h"
 -#include "clang/Basic/Diagnostic.h"
 -#include "clang/Basic/DiagnosticOptions.h"
 -#include "clang/Driver/CreateInvocationFromArgs.h"
+-#include "clang/Frontend/ASTUnit.h"
 -#include "clang/Frontend/CompilerInstance.h"
 -#include "clang/Frontend/CompilerInvocation.h"
 -#include "clang/Frontend/FrontendActions.h"
 -#include "clang/Serialization/ASTReader.h"
 -#include "clang/Serialization/ASTRecordReader.h"
 -#include "clang/Serialization/ModuleManager.h"
+-#include "clang/Tooling/Tooling.h"
 -#include "llvm/ADT/ArrayRef.h"
 -#include "llvm/ADT/ScopeExit.h"
 -#include "llvm/ADT/SmallVector.h"
@@ -292,6 +322,71 @@ diff -ruN --strip-trailing-cr a/clang/unittests/Serialization/SerializedKindErro
 -      {SingleLevelDepth, NullNestedNameSpecifierKind},
 -      [](ASTRecordReader &R) { (void)R.readNestedNameSpecifierLoc(); },
 -      "invalid serialized NestedNameSpecifier::Kind");
+-}
+-
+-// A reader built directly on DataStreamBasicReader that, unlike
+-// ASTRecordReader, does not provide its own reportFatalError, so an invalid
+-// kind reaches the default one. It reads its values from a list of integers.
+-class MinimalStreamReader
+-    : public serialization::DataStreamBasicReader<MinimalStreamReader> {
+-public:
+-  MinimalStreamReader(ASTContext &Ctx, ArrayRef<uint64_t> Values)
+-      : DataStreamBasicReader(Ctx), Values(Values) {}
+-
+-  uint64_t readUInt64() {
+-    uint64_t Value = Values.front();
+-    Values = Values.drop_front();
+-    return Value;
+-  }
+-  uint32_t readUInt32() { return uint32_t(readUInt64()); }
+-  bool readBool() { return readUInt64() != 0; }
+-
+-  // The tests stop at the invalid kind, before any of these are read.
+-  IdentifierInfo *readIdentifier() { return nullptr; }
+-  Selector readSelector() { return Selector(); }
+-  SourceLocation readSourceLocation() { return SourceLocation(); }
+-  QualType readQualType() { return QualType(); }
+-  Stmt *readStmtRef() { return nullptr; }
+-  Decl *readDeclRef() { return nullptr; }
+-
+-private:
+-  ArrayRef<uint64_t> Values;
+-};
+-
+-// Hands Read a MinimalStreamReader that reads Values, and requires it to stop
+-// with ExpectedMessage.
+-template <typename ReadFn>
+-void expectRejectedByDefault(ArrayRef<uint64_t> Values, ReadFn Read,
+-                             StringRef ExpectedMessage) {
+-  // The reader needs an ASTContext; an empty translation unit provides one.
+-  std::unique_ptr<ASTUnit> AST = tooling::buildASTFromCode("");
+-  ASSERT_TRUE(AST);
+-  MinimalStreamReader Reader(AST->getASTContext(), Values);
+-
+-#if GTEST_HAS_DEATH_TEST
+-  EXPECT_EXIT(Read(Reader), ::testing::ExitedWithCode(1),
+-              ::testing::HasSubstr(ExpectedMessage.str()));
+-#else
+-  GTEST_SKIP() << "death tests are not supported on this platform";
+-#endif
+-}
+-
+-// The kind is read by a TableGen-generated reader.
+-TEST(DefaultReportFatalErrorTest, OutOfRangeDeclarationNameKindIsRejected) {
+-  expectRejectedByDefault(
+-      {OutOfRangeKind},
+-      [](MinimalStreamReader &R) { (void)R.readDeclarationName(); },
+-      "malformed or corrupted serialized AST data: invalid serialized "
+-      "DeclarationName::NameKind");
+-}
+-
+-// The kind is read by the shared readNestedNameSpecifier().
+-TEST(DefaultReportFatalErrorTest, OutOfRangeNestedNameSpecifierKindIsRejected) {
+-  expectRejectedByDefault(
+-      {SingleLevelDepth, OutOfRangeKind},
+-      [](MinimalStreamReader &R) { (void)R.readNestedNameSpecifier(); },
+-      "malformed or corrupted serialized AST data: invalid serialized "
+-      "NestedNameSpecifier::Kind");
 -}
 -
 -} // namespace
