@@ -731,10 +731,17 @@ GpuTopology MakeGpuTopology(int32_t num_partitions,
                             int32_t num_hosts_per_partition,
                             int32_t num_devices_per_host,
                             int32_t num_devices_per_process,
-                            bool is_cuda = true) {
+                            bool is_cuda = true,
+                            std::optional<int> active_links = std::nullopt) {
   se::DeviceDescription device_info =
       is_cuda ? TestGpuDeviceInfo::H100SXMDeviceInfo()
               : TestGpuDeviceInfo::AMDMI210DeviceInfo();
+  if (active_links.has_value()) {
+    se::DeviceInterconnectInfo interconnect_info =
+        device_info.device_interconnect_info();
+    interconnect_info.active_links = *active_links;
+    device_info.set_device_interconnect_info(interconnect_info);
+  }
   stream_executor::GpuTargetConfigProto target_config_proto;
   *target_config_proto.mutable_gpu_device_info() = device_info.ToProto();
   target_config_proto.set_platform_name(is_cuda ? "CUDA" : "ROCM");
@@ -1035,6 +1042,50 @@ TEST(GetCollectiveKernelDomainSizeTest, IsProcessForAsymmetricTopology) {
   EXPECT_EQ(GetCollectiveKernelDomainSize(topology, debug_options,
                                           DebugOptions::ALLREDUCE),
             topology.num_devices_per_process());
+}
+
+TEST(IsLsaPossibleTest, TrueForCudaWithActiveLinks) {
+  GpuTopology topology = MakeGpuTopology(
+      /*num_partitions=*/1,
+      /*num_hosts_per_partition=*/2,
+      /*num_devices_per_host=*/4,
+      /*num_devices_per_process=*/4);
+
+  EXPECT_TRUE(IsLsaPossible(topology));
+}
+
+TEST(IsLsaPossibleTest, FalseWithoutActiveLinks) {
+  // A CUDA target that would otherwise qualify, but has no fast interconnect.
+  GpuTopology topology = MakeGpuTopology(
+      /*num_partitions=*/1,
+      /*num_hosts_per_partition=*/2,
+      /*num_devices_per_host=*/4,
+      /*num_devices_per_process=*/4,
+      /*is_cuda=*/true,
+      /*active_links=*/0);
+
+  EXPECT_FALSE(IsLsaPossible(topology));
+}
+
+TEST(IsLsaPossibleTest, FalseForRocmBelowRequiredRuntimeVersion) {
+  // Active links are present, so only the ROCm runtime version rejects this.
+  GpuTopology topology = MakeGpuTopology(
+      /*num_partitions=*/1,
+      /*num_hosts_per_partition=*/2,
+      /*num_devices_per_host=*/4,
+      /*num_devices_per_process=*/4,
+      /*is_cuda=*/false,
+      /*active_links=*/8);
+
+  EXPECT_FALSE(IsLsaPossible(topology));
+}
+
+TEST(IsLsaPossibleTest, FalseWithoutTargetConfig) {
+  GpuTopology topology(/*platform_version=*/"", /*num_partitions=*/1,
+                       /*num_hosts_per_partition=*/2,
+                       /*num_devices_per_host=*/4);
+
+  EXPECT_FALSE(IsLsaPossible(topology));
 }
 
 TEST(OpcodesForTritonCollectivesTest,
