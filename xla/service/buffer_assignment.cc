@@ -2568,8 +2568,49 @@ absl::StatusOr<bool> BufferAssigner::AssignViewOrConstantBuffer(
   return false;
 }
 
+namespace {
+
+// Returns true if `hlo_buffer` is a single-value, top-level, single-position
+// kCopyStart or kFusion tuple table buffer that is not a computation root and
+// whose uses are strictly direct static destructuring operations
+// (kCopyDone / kGetTupleElement). Such buffers can safely be packed in the
+// sequential heap simulator when opted in by the backend.
+bool CanPackNonEscapingTupleBuffer(const HloBuffer& hlo_buffer) {
+  if (hlo_buffer.values().size() != 1) {
+    return false;
+  }
+  const HloValue* value = hlo_buffer.values()[0];
+  if (!value->IsTopLevel() || value->positions().size() != 1) {
+    return false;
+  }
+  const HloInstruction* instruction = value->instruction();
+  if (instruction == instruction->parent()->root_instruction()) {
+    return false;
+  }
+  const HloOpcode opcode = instruction->opcode();
+  if (opcode != HloOpcode::kCopyStart && opcode != HloOpcode::kFusion) {
+    return false;
+  }
+  return absl::c_all_of(value->GetUses(), [opcode](const HloUse& use) {
+    if (use.operand_number != 0 || !use.operand_index.empty()) {
+      return false;
+    }
+    const HloOpcode user_opcode = use.instruction->opcode();
+    if (opcode == HloOpcode::kCopyStart) {
+      return user_opcode == HloOpcode::kCopyDone ||
+             user_opcode == HloOpcode::kGetTupleElement;
+    }
+    return user_opcode == HloOpcode::kGetTupleElement;
+  });
+}
+
+}  // namespace
+
 absl::StatusOr<bool> BufferAssigner::AssignSpecialHloBuffer(
     const HloBuffer* hlo_buffer,
+    absl::flat_hash_map<const HloComputation*,
+                        absl::flat_hash_set<const HloValue*>>*
+        buffers_to_assign_sequentially,
     BufferAllocationsManagerForComputationsWithoutOrdering* allocation_manager,
     BufferAssignment* assignment) {
   ABSL_ASSIGN_OR_RETURN(bool handled,
@@ -2612,6 +2653,12 @@ absl::StatusOr<bool> BufferAssigner::AssignSpecialHloBuffer(
 
   for (const HloValue* value : hlo_buffer->values()) {
     if (value->shape().IsTuple()) {
+      if (opts_.pack_non_escaping_tuple_tables &&
+          CanPackNonEscapingTupleBuffer(*hlo_buffer) &&
+          DelayTemporaryBufferAssignment(
+              hlo_buffer, buffers_to_assign_sequentially, assignment)) {
+        return true;
+      }
       ABSL_ASSIGN_OR_RETURN(
           BufferAllocation * allocation,
           assignment->NewAllocation(*hlo_buffer,
@@ -2674,8 +2721,8 @@ bool BufferAssigner::DelayTemporaryBufferAssignment(
       // decide to create a new allocation, to ensure we've exhausted all
       // the buffer re-use cases above.
       //
-      // Special buffers (entry parameters, constants, tuples) were already
-      // handled earlier in this loop iteration.  See
+      // Special buffers (entry parameters, constants, and non-packable tuples)
+      // were already handled earlier in this loop iteration.  See
       // BufferAllocation::IsPreallocatedTempBuffer for the definition of
       // temp buffers.
       (*buffers_to_assign_sequentially)[computation].insert(hlo_value);
@@ -2955,7 +3002,8 @@ absl::Status BufferAssigner::AssignBuffersForGlobalComputations(
 
     ABSL_ASSIGN_OR_RETURN(
         bool special,
-        AssignSpecialHloBuffer(buffer, allocation_manager, assignment));
+        AssignSpecialHloBuffer(buffer, buffers_to_assign_sequentially,
+                               allocation_manager, assignment));
     if (!special) {
       ABSL_RETURN_IF_ERROR(
           AssignSingleHloBuffer(buffer, buffers_to_assign_sequentially,

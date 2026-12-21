@@ -893,6 +893,14 @@ class BufferAssigner {
     // allocations to be used for temporary HloBuffers, before the final output
     // is written.
     bool allow_reusing_aliased_entry_params_for_temp = true;
+
+    // If true, allows non-escaping, single-value, single-position, top-level
+    // kCopyStart and kFusion tuple table buffers whose uses are strictly static
+    // destructuring operations (kCopyDone / kGetTupleElement) to be delayed to
+    // sequential heap simulation instead of receiving dedicated non-reusable
+    // allocations. Disabled by default to preserve backend assumptions about
+    // tuple allocation liveness.
+    bool pack_non_escaping_tuple_tables = false;
   };
 
   static std::unique_ptr<BufferAllocationsManagerForComputationsWithoutOrdering>
@@ -1053,9 +1061,15 @@ class BufferAssigner {
                                                   BufferAssignment* assignment);
 
   // Assigns HloBuffers that require dedicated allocations upfront (views,
-  // constants, entry parameters, tuples).
+  // constants, entry parameters, tuples). When
+  // `opts_.pack_non_escaping_tuple_tables` is enabled, qualifying temporary
+  // tuple table buffers may instead be delayed into
+  // `buffers_to_assign_sequentially` for heap packing.
   absl::StatusOr<bool> AssignSpecialHloBuffer(
       const HloBuffer* hlo_buffer,
+      absl::flat_hash_map<const HloComputation*,
+                          absl::flat_hash_set<const HloValue*>>*
+          buffers_to_assign_sequentially,
       BufferAllocationsManagerForComputationsWithoutOrdering*
           allocation_manager,
       BufferAssignment* assignment);
