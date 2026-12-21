@@ -1642,6 +1642,138 @@ TEST_F(TilePropagationTest, CanNotPropagateToInputsOfPadOpWithInteriorPadding) {
               StatusIs(absl::StatusCode::kUnimplemented));
 }
 
+TEST_F(TilePropagationTest,
+       CanPropagateToInputsOfPadOpWithNegativeEdgePadding) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+    HloModule m
+    ENTRY e {
+      p0 = f32[10,10] parameter(0)
+      p1 = f32[] parameter(1)
+      ROOT pad = f32[8,7] pad(p0, p1), padding=-2_0x1_-4
+    }
+  )");
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                          &mlir_context_));
+  EXPECT_THAT(PropagateTileToInput(
+                  *tiling_space, *root,
+                  GetTestTile(*tiling_space, root->shape().dimensions()),
+                  /*output_index=*/0),
+              IsOkAndHolds(MatchToString(R"(
+    0) (tid_0, tid_1)
+      -> offsets [tid_0 * ts_0 + 2, tid_1 * ts_1 - 1]
+         sizes [ts_0, ts_1]
+         strides [1, 2]
+         upper bounds [10, 6]
+    1) (tid_0, tid_1)
+      -> offsets [] sizes [] strides [] upper bounds []
+  )")));
+}
+
+TEST_F(TilePropagationTest,
+       PadOpWithNegativeHighPaddingClampsSymbolicUpperBound) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+    HloModule m
+    ENTRY e {
+      p0 = f32[10] parameter(0)
+      p1 = f32[] parameter(1)
+      ROOT pad = f32[7] pad(p0, p1), padding=1_-4
+    }
+  )");
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                          &mlir_context_));
+  OpTile output_tile = GetTestTile(*tiling_space, root->shape().dimensions());
+  SmallVector<DimTile> dim_tiles(output_tile.dim_tiles().begin(),
+                                 output_tile.dim_tiles().end());
+  dim_tiles[0].upper_bound = CreateDimExpr(0, &mlir_context_) * 10;
+  OpTile symbolic_ub_tile = output_tile.CloneWithNewDims(std::move(dim_tiles));
+
+  EXPECT_THAT(PropagateTileToInput(*tiling_space, *root, symbolic_ub_tile,
+                                   /*output_index=*/0),
+              IsOkAndHolds(MatchToString(R"(
+    0) (tid_0)
+      -> offsets [tid_0 * ts_0 - 1]
+         sizes [ts_0]
+         strides [1]
+         upper bounds [max(min(tid_0 * 10 - 1, 6), 0)]
+    1) (tid_0)
+      -> offsets [] sizes [] strides [] upper bounds []
+  )")));
+}
+
+TEST_F(TilePropagationTest, PadOpPreservesTighterConsumerUpperBound) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+    HloModule m
+    ENTRY e {
+      p0 = f32[10,10] parameter(0)
+      p1 = f32[] parameter(1)
+      ROOT pad = f32[16,14] pad(p0, p1), padding=4_2x4_0
+    }
+  )");
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                          &mlir_context_));
+  OpTile output_tile = GetTestTile(*tiling_space, root->shape().dimensions());
+  SmallVector<DimTile> dim_tiles(output_tile.dim_tiles().begin(),
+                                 output_tile.dim_tiles().end());
+  // Dim 0: upper bound 8 - low_pad 4 = 4 (< operand_dim 10).
+  dim_tiles[0].upper_bound = CreateSymbolicConstant(8, &mlir_context_);
+  // Dim 1: upper bound 2 - low_pad 4 = -2 -> clamped to 0.
+  dim_tiles[1].upper_bound = CreateSymbolicConstant(2, &mlir_context_);
+  OpTile tighter_tile = output_tile.CloneWithNewDims(std::move(dim_tiles));
+
+  EXPECT_THAT(PropagateTileToInput(*tiling_space, *root, tighter_tile,
+                                   /*output_index=*/0),
+              IsOkAndHolds(MatchToString(R"(
+    0) (tid_0, tid_1)
+      -> offsets [tid_0 * ts_0 - 4, tid_1 * ts_1 - 4]
+         sizes [ts_0, ts_1]
+         strides [1, 2]
+         upper bounds [4, 0]
+    1) (tid_0, tid_1)
+      -> offsets [] sizes [] strides [] upper bounds []
+  )")));
+}
+
+TEST_F(TilePropagationTest, PadOpCanonicalizesChainedOffsets) {
+  HloInstruction* fusion = ParseAndGetRoot(R"(
+    HloModule m
+    f {
+      p0 = f32[8] parameter(0)
+      c0 = f32[] constant(0)
+      pad1 = f32[10] pad(p0, c0), padding=2_0
+      ROOT pad2 = f32[13] pad(pad1, c0), padding=3_0
+    }
+    ENTRY e {
+      p0 = f32[8] parameter(0)
+      ROOT fusion = f32[13] fusion(p0), kind=kCustom, calls=f
+    }
+  )");
+  const HloComputation* fused = fusion->fused_instructions_computation();
+  const HloInstruction* pad2 = fused->root_instruction();
+  const HloInstruction* pad1 = pad2->operand(0);
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(Tiles pad2_operands,
+                       PropagateTileToInput(*tiling_space, *pad2,
+                                            tiling_space->tiled_roots()[0], 0));
+  EXPECT_THAT(PropagateTileToInput(*tiling_space, *pad1, pad2_operands[0], 0),
+              IsOkAndHolds(MatchToString(R"(
+    0) (tid_0)
+      -> offsets [tid_0 * ts_0 - 5]
+         sizes [ts_0]
+         strides [1]
+         upper bounds [8]
+    1) (tid_0)
+      -> offsets [] sizes [] strides [] upper bounds []
+  )")));
+}
+
 TEST_F(TilePropagationTest, CanPropagateToInputsOfTransposeOp) {
   HloInstruction* root = ParseAndGetRoot(R"(
     HloModule m
@@ -3348,7 +3480,7 @@ TEST_F(TilePropagationTest, CanPropagateTileThroughGatherOp) {
   )")));
 }
 
-TEST_F(TilePropagationTest, GatherBatchDimTileSizeGreaterThanOneIsRejected) {
+TEST_F(TilePropagationTest, GatherBatchVarTileSizeGreaterThanOneProducesBatch) {
   HloInstruction* root = ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -3363,12 +3495,21 @@ TEST_F(TilePropagationTest, GatherBatchDimTileSizeGreaterThanOneIsRejected) {
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
                           &mlir_context_));
-  ASSERT_OK(tiling_space->AssignTileSizes({2, 4, 256}));
-  EXPECT_THAT(
-      PropagateTileToInput(*tiling_space, *root, tiling_space->tiled_roots()[0],
-                           0),
-      StatusIs(absl::StatusCode::kUnimplemented,
-               HasSubstr("Gather batch dimension 0 must have tile size 1")));
+  ASSERT_OK(tiling_space->AssignTileSizes({4, 4, 256}));
+  EXPECT_THAT(PropagateTileToInput(*tiling_space, *root,
+                                   tiling_space->tiled_roots()[0], 0),
+              IsOkAndHolds(MatchToString(R"(
+    0) (tid_0, tid_1, tid_2){rt_0}
+         -> offsets [rt_0 + tid_1 * 4, tid_2 * 256]
+            sizes [4, 256]
+            strides [1, 1]
+            upper bounds [rt_0 + 8, 1024]
+    1) (tid_0, tid_1, tid_2){rt_0}
+         -> offsets [tid_0 * 4, 0]
+            sizes [4, 1]
+            strides [1, 1]
+            upper bounds [128, 1]
+  )")));
 }
 
 TEST_F(TilePropagationTest, GatherUnsignedIndicesIsRejected) {
@@ -3599,6 +3740,320 @@ TEST_F(TilePropagationTest,
   )")));
 }
 
+TEST_F(TilePropagationTest, GatherBatchedProducersTransposeCwiseBroadcast) {
+  HloInstruction* fusion = ParseAndGetRoot(R"(
+    HloModule m
+    f {
+      p0 = f32[64,200] parameter(0)
+      bias = f32[64] parameter(1)
+      indices = s32[16,8,1] parameter(2)
+      tr = f32[200,64] transpose(p0), dimensions={1,0}
+      bcast = f32[200,64] broadcast(bias), dimensions={1}
+      add = f32[200,64] add(tr, bcast)
+      ROOT gather = f32[16,8,64] gather(add, indices),
+        offset_dims={2}, collapsed_slice_dims={0}, start_index_map={0},
+        index_vector_dim=2, slice_sizes={1,64}
+    }
+    ENTRY e {
+      p0 = f32[64,200] parameter(0)
+      bias = f32[64] parameter(1)
+      indices = s32[16,8,1] parameter(2)
+      ROOT fusion = f32[16,8,64] fusion(p0, bias, indices),
+        kind=kCustom, calls=f
+    }
+  )");
+  const HloComputation* fused = fusion->fused_instructions_computation();
+  const HloInstruction* gather = fused->root_instruction();
+  const HloInstruction* add = gather->operand(0);
+  const HloInstruction* tr = add->operand(0);
+  const HloInstruction* bcast = add->operand(1);
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({4, 2, 32}));
+
+  ASSERT_OK_AND_ASSIGN(Tiles gather_operands,
+                       PropagateTileToInput(*tiling_space, *gather,
+                                            tiling_space->tiled_roots()[0], 0));
+  EXPECT_TRUE(gather_operands[0].HasIndexTensorRTVars());
+  EXPECT_FALSE(gather_operands[1].HasIndexTensorRTVars());
+
+  // Elementwise preserves batch_dims.
+  ASSERT_OK_AND_ASSIGN(
+      Tiles add_operands,
+      PropagateTileToInput(*tiling_space, *add, gather_operands[0], 0));
+  EXPECT_EQ(add_operands[0], gather_operands[0]);
+  EXPECT_EQ(add_operands[1], gather_operands[0]);
+
+  // Transpose permutes spatial dim_tiles and preserves batch_dims.
+  ASSERT_OK_AND_ASSIGN(
+      Tiles tr_operands,
+      PropagateTileToInput(*tiling_space, *tr, add_operands[0], 0));
+  EXPECT_THAT(tr_operands, MatchToString(R"(
+    0) (tid_0, tid_1, tid_2){rt_0}
+         -> offsets [tid_2 * 32, rt_0]
+            sizes [32, 1]
+            strides [1, 1]
+            upper bounds [64, rt_0 + 1]
+  )"));
+
+  // Broadcast along dim 1 drops dim 0 (the rt_0-indexed dim), so batch_dims
+  // are dropped on `bias`!
+  ASSERT_OK_AND_ASSIGN(
+      Tiles bcast_operands,
+      PropagateTileToInput(*tiling_space, *bcast, add_operands[1], 0));
+  EXPECT_FALSE(bcast_operands[0].HasIndexTensorRTVars());
+  EXPECT_THAT(bcast_operands, MatchToString(R"(
+    0) (tid_0, tid_1, tid_2){rt_0}
+         -> offsets [tid_2 * 32]
+            sizes [32]
+            strides [1]
+            upper bounds [64]
+  )"));
+}
+
+TEST_F(TilePropagationTest,
+       MultiTilePropagatesThroughMergeReshapeOnIndexedDim) {
+  HloInstruction* fusion = ParseAndGetRoot(R"(
+    HloModule m
+    f {
+      p0 = f32[20,10,64] parameter(0)
+      indices = s32[16,1] parameter(1)
+      reshape = f32[200,64] reshape(p0)
+      ROOT gather = f32[16,64] gather(reshape, indices),
+        offset_dims={1}, collapsed_slice_dims={0}, start_index_map={0},
+        index_vector_dim=1, slice_sizes={1,64}
+    }
+    ENTRY e {
+      p0 = f32[20,10,64] parameter(0)
+      indices = s32[16,1] parameter(1)
+      ROOT fusion = f32[16,64] fusion(p0, indices), kind=kCustom, calls=f
+    }
+  )");
+  const HloComputation* fused = fusion->fused_instructions_computation();
+  const HloInstruction* gather = fused->root_instruction();
+  const HloInstruction* reshape = gather->operand(0);
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({4, 32}));
+  ASSERT_OK_AND_ASSIGN(Tiles gather_operands,
+                       PropagateTileToInput(*tiling_space, *gather,
+                                            tiling_space->tiled_roots()[0], 0));
+  ASSERT_OK_AND_ASSIGN(
+      Tiles reshape_operands,
+      PropagateTileToInput(*tiling_space, *reshape, gather_operands[0], 0));
+  ASSERT_EQ(reshape_operands.size(), 1);
+  EXPECT_TRUE(reshape_operands[0].HasIndexTensorRTVars());
+  EXPECT_THAT(reshape_operands, MatchToString(R"(
+    0) (tid_0, tid_1){rt_0}
+         -> offsets [rt_0 / 10, rt_0 mod 10, tid_1 * 32]
+            sizes [1, 1, 32]
+            strides [1, 1, 1]
+            upper bounds [rt_0 / 10 + 1, rt_0 mod 10 + 1, 64]
+  )"));
+}
+
+TEST_F(TilePropagationTest,
+       MultiTilePropagatesThroughSplitReshapeOnIndexedDim) {
+  HloInstruction* fusion = ParseAndGetRoot(R"(
+    HloModule m
+    f {
+      p0 = f32[200,64] parameter(0)
+      indices = s32[16,1] parameter(1)
+      reshape = f32[20,10,64] reshape(p0)
+      ROOT gather = f32[16,10,64] gather(reshape, indices),
+        offset_dims={1,2}, collapsed_slice_dims={0}, start_index_map={0},
+        index_vector_dim=1, slice_sizes={1,10,64}
+    }
+    ENTRY e {
+      p0 = f32[200,64] parameter(0)
+      indices = s32[16,1] parameter(1)
+      ROOT fusion = f32[16,10,64] fusion(p0, indices), kind=kCustom, calls=f
+    }
+  )");
+  const HloComputation* fused = fusion->fused_instructions_computation();
+  const HloInstruction* gather = fused->root_instruction();
+  const HloInstruction* reshape = gather->operand(0);
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({4, 10, 32}));
+  ASSERT_OK_AND_ASSIGN(Tiles gather_operands,
+                       PropagateTileToInput(*tiling_space, *gather,
+                                            tiling_space->tiled_roots()[0], 0));
+  ASSERT_OK_AND_ASSIGN(
+      Tiles reshape_operands,
+      PropagateTileToInput(*tiling_space, *reshape, gather_operands[0], 0));
+  ASSERT_EQ(reshape_operands.size(), 1);
+  EXPECT_TRUE(reshape_operands[0].HasIndexTensorRTVars());
+  EXPECT_THAT(reshape_operands, MatchToString(R"(
+    0) (tid_0, tid_1, tid_2){rt_0}
+         -> offsets [rt_0 * 10, tid_2 * 32]
+            sizes [10, 32]
+            strides [1, 1]
+            upper bounds [rt_0 * 10 + 10, 64]
+  )"));
+}
+
+TEST_F(TilePropagationTest, MultiTilePropagatesThroughMergeReshapeOnOffsetDim) {
+  HloInstruction* fusion = ParseAndGetRoot(R"(
+    HloModule m
+    f {
+      p0 = f32[200,8,8] parameter(0)
+      indices = s32[16,1] parameter(1)
+      reshape = f32[200,64] reshape(p0)
+      ROOT gather = f32[16,64] gather(reshape, indices),
+        offset_dims={1}, collapsed_slice_dims={0}, start_index_map={0},
+        index_vector_dim=1, slice_sizes={1,64}
+    }
+    ENTRY e {
+      p0 = f32[200,8,8] parameter(0)
+      indices = s32[16,1] parameter(1)
+      ROOT fusion = f32[16,64] fusion(p0, indices), kind=kCustom, calls=f
+    }
+  )");
+  const HloComputation* fused = fusion->fused_instructions_computation();
+  const HloInstruction* gather = fused->root_instruction();
+  const HloInstruction* reshape = gather->operand(0);
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({4, 32}));
+  ASSERT_OK_AND_ASSIGN(Tiles gather_operands,
+                       PropagateTileToInput(*tiling_space, *gather,
+                                            tiling_space->tiled_roots()[0], 0));
+  ASSERT_OK_AND_ASSIGN(
+      Tiles reshape_operands,
+      PropagateTileToInput(*tiling_space, *reshape, gather_operands[0], 0));
+  ASSERT_EQ(reshape_operands.size(), 1);
+  EXPECT_TRUE(reshape_operands[0].HasIndexTensorRTVars());
+  EXPECT_THAT(reshape_operands, MatchToString(R"(
+    0) (tid_0, tid_1){rt_0}
+         -> offsets [rt_0, tid_1 * 4, 0]
+            sizes [1, 4, 8]
+            strides [1, 1, 1]
+            upper bounds [rt_0 + 1, tid_1 * 4 + 4, 8]
+  )"));
+}
+
+TEST_F(TilePropagationTest,
+       MultiTilePropagatesThroughDegenerateUnitDimReshape) {
+  HloInstruction* fusion = ParseAndGetRoot(R"(
+    HloModule m
+    f {
+      p0 = f32[1,200,1,64] parameter(0)
+      indices = s32[16,1] parameter(1)
+      reshape = f32[200,64] reshape(p0)
+      ROOT gather = f32[16,64] gather(reshape, indices),
+        offset_dims={1}, collapsed_slice_dims={0}, start_index_map={0},
+        index_vector_dim=1, slice_sizes={1,64}
+    }
+    ENTRY e {
+      p0 = f32[1,200,1,64] parameter(0)
+      indices = s32[16,1] parameter(1)
+      ROOT fusion = f32[16,64] fusion(p0, indices), kind=kCustom, calls=f
+    }
+  )");
+  const HloComputation* fused = fusion->fused_instructions_computation();
+  const HloInstruction* gather = fused->root_instruction();
+  const HloInstruction* reshape = gather->operand(0);
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({4, 32}));
+  ASSERT_OK_AND_ASSIGN(Tiles gather_operands,
+                       PropagateTileToInput(*tiling_space, *gather,
+                                            tiling_space->tiled_roots()[0], 0));
+  ASSERT_OK_AND_ASSIGN(
+      Tiles reshape_operands,
+      PropagateTileToInput(*tiling_space, *reshape, gather_operands[0], 0));
+  ASSERT_EQ(reshape_operands.size(), 1);
+  EXPECT_TRUE(reshape_operands[0].HasIndexTensorRTVars());
+  EXPECT_THAT(reshape_operands, MatchToString(R"(
+    0) (tid_0, tid_1){rt_0}
+         -> offsets [0, rt_0, 0, tid_1 * 32]
+            sizes [1, 1, 1, 32]
+            strides [1, 1, 1, 1]
+            upper bounds [1, rt_0 + 1, 1, 64]
+  )"));
+}
+
+TEST_F(TilePropagationTest,
+       MultiTilePropagatesThroughReshapeOnIndicesProducer) {
+  HloInstruction* fusion = ParseAndGetRoot(R"(
+    HloModule m
+    f {
+      p0 = f32[200,64] parameter(0)
+      idx_raw = s32[4,4] parameter(1)
+      indices = s32[16,1] reshape(idx_raw)
+      ROOT gather = f32[16,64] gather(p0, indices),
+        offset_dims={1}, collapsed_slice_dims={0}, start_index_map={0},
+        index_vector_dim=1, slice_sizes={1,64}
+    }
+    ENTRY e {
+      p0 = f32[200,64] parameter(0)
+      idx_raw = s32[4,4] parameter(1)
+      ROOT fusion = f32[16,64] fusion(p0, idx_raw), kind=kCustom, calls=f
+    }
+  )");
+  const HloComputation* fused = fusion->fused_instructions_computation();
+  const HloInstruction* gather = fused->root_instruction();
+  const HloInstruction* indices_reshape = gather->operand(1);
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({4, 32}));
+  ASSERT_OK_AND_ASSIGN(Tiles gather_operands,
+                       PropagateTileToInput(*tiling_space, *gather,
+                                            tiling_space->tiled_roots()[0], 0));
+  ASSERT_OK_AND_ASSIGN(Tiles idx_operands,
+                       PropagateTileToInput(*tiling_space, *indices_reshape,
+                                            gather_operands[1], 0));
+  ASSERT_EQ(idx_operands.size(), 1);
+  EXPECT_FALSE(idx_operands[0].HasIndexTensorRTVars());
+  EXPECT_THAT(idx_operands, MatchToString(R"(
+    0) (tid_0, tid_1){rt_0}
+         -> offsets [tid_0, 0]
+            sizes [1, 4]
+            strides [1, 1]
+            upper bounds [tid_0 + 1, 4]
+  )"));
+}
+
+TEST_F(TilePropagationTest,
+       MultiTileNonUnitSliceThroughMergeReshapeOnIndexedDim) {
+  HloInstruction* fusion = ParseAndGetRoot(R"(
+    HloModule m
+    f {
+      p0 = f32[20,10,64] parameter(0)
+      indices = s32[16,1] parameter(1)
+      reshape = f32[200,64] reshape(p0)
+      ROOT gather = f32[16,4,64] gather(reshape, indices),
+        offset_dims={1,2}, collapsed_slice_dims={}, start_index_map={0},
+        index_vector_dim=1, slice_sizes={4,64}
+    }
+    ENTRY e {
+      p0 = f32[20,10,64] parameter(0)
+      indices = s32[16,1] parameter(1)
+      ROOT fusion = f32[16,4,64] fusion(p0, indices), kind=kCustom, calls=f
+    }
+  )");
+  const HloComputation* fused = fusion->fused_instructions_computation();
+  const HloInstruction* gather = fused->root_instruction();
+  const HloInstruction* reshape = gather->operand(0);
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({4, 4, 32}));
+  ASSERT_OK_AND_ASSIGN(Tiles gather_operands,
+                       PropagateTileToInput(*tiling_space, *gather,
+                                            tiling_space->tiled_roots()[0], 0));
+  EXPECT_FALSE(
+      PropagateTileToInput(*tiling_space, *reshape, gather_operands[0], 0)
+          .ok());
+}
+
 TEST_F(TilePropagationTest,
        CanPropagateSymbolicTileThroughGatherWithSizeOneStridedBatchDim) {
   HloInstruction* fusion = ParseAndGetRoot(R"(
@@ -3671,12 +4126,12 @@ TEST_F(TilePropagationTest,
   EXPECT_THAT(PropagateTileToInput(*symbolic_space, *root,
                                    symbolic_space->tiled_roots()[0], 0),
               IsOkAndHolds(MatchToString(R"(
-    0) (tid_0, tid_1)
-         -> offsets [tid_0 * ts_0 * 2 - 1, tid_1 * ts_1]
-            sizes [ts_0 + 2, ts_1 + 1]
+    0) (tid_0, tid_1, tid_2, tid_3)
+         -> offsets [tid_0 * ts_0 * 2 + tid_2 * 2 - 1, tid_1 * ts_1 + tid_3]
+            sizes [ts_0, ts_1]
             strides [2, 1]
             upper bounds [15, 11]
-    1) (tid_0, tid_1)
+    1) (tid_0, tid_1, tid_2, tid_3)
          -> offsets []
             sizes []
             strides []
@@ -3689,12 +4144,12 @@ TEST_F(TilePropagationTest,
   EXPECT_THAT(PropagateTileToInput(*concrete_space, *root,
                                    concrete_space->tiled_roots()[0], 0),
               IsOkAndHolds(MatchToString(R"(
-    0) (tid_0, tid_1)
-         -> offsets [tid_0 * 8 - 1, tid_1 * 8]
-            sizes [8, 16]
+    0) (tid_0, tid_1, tid_2, tid_3)
+         -> offsets [tid_0 * 8 + tid_2 * 2 - 1, tid_1 * 8 + tid_3]
+            sizes [4, 8]
             strides [2, 1]
             upper bounds [15, 11]
-    1) (tid_0, tid_1)
+    1) (tid_0, tid_1, tid_2, tid_3)
          -> offsets []
             sizes []
             strides []
@@ -3725,12 +4180,12 @@ TEST_F(TilePropagationTest,
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root,
                                    tiling_space->tiled_roots()[0], 0),
               IsOkAndHolds(MatchToString(R"(
-    0) (tid_0, tid_1)
-         -> offsets [tid_0 * 4 + 1, tid_1 * 8]
-            sizes [8, 8]
+    0) (tid_0, tid_1, tid_2)
+         -> offsets [tid_0 * 4 + tid_2 + 1, tid_1 * 8]
+            sizes [4, 8]
             strides [1, 1]
             upper bounds [14, 10]
-    1) (tid_0, tid_1)
+    1) (tid_0, tid_1, tid_2)
          -> offsets []
             sizes []
             strides []
@@ -3780,20 +4235,65 @@ TEST_F(TilePropagationTest,
   ASSERT_OK_AND_ASSIGN(
       Tiles reshape_operands,
       PropagateTileToInput(*tiling_space, *reshape, rw_operands[0], 0));
-  EXPECT_THAT(
-      PropagateTileToInput(*tiling_space, *gather, reshape_operands[0], 0),
-      IsOkAndHolds(MatchToString(R"(
-    0) (tid_0, tid_1, tid_2, tid_3){rt_0}
-         -> offsets [rt_0, tid_2 * 1024]
-            sizes [8, 1024]
-            strides [1, 1]
-            upper bounds [rt_0 + 8, tid_2 * 1024 + 1024]
-    1) (tid_0, tid_1, tid_2, tid_3){rt_0}
-         -> offsets [0, 0]
-            sizes [1, 1]
-            strides [1, 1]
-            upper bounds [1, 1]
-  )")));
+  ASSERT_OK_AND_ASSIGN(
+      Tiles gather_operands,
+      PropagateTileToInput(*tiling_space, *gather, reshape_operands[0], 0));
+  ASSERT_EQ(gather_operands.size(), 2);
+  EXPECT_TRUE(gather_operands[0].HasWindowDims());
+  EXPECT_FALSE(gather_operands[1].HasWindowDims());
+}
+
+TEST_F(TilePropagationTest,
+       ReduceWindowBatchedProducersTransposeCwiseBroadcast) {
+  HloInstruction* fusion = ParseAndGetRoot(R"hlo(
+    HloModule m
+    add_fn {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT sum = f32[] add(lhs, rhs)
+    }
+    f {
+      p0 = f32[10,16] parameter(0)
+      bias = f32[10] parameter(1)
+      tr = f32[16,10] transpose(p0), dimensions={1,0}
+      bcast = f32[16,10] broadcast(bias), dimensions={1}
+      add = f32[16,10] add(tr, bcast)
+      init = f32[] constant(0)
+      ROOT rw = f32[14,10] reduce-window(add, init),
+        window={size=3x1 stride=1x1}, to_apply=add_fn
+    }
+    ENTRY e {
+      p0 = f32[10,16] parameter(0)
+      bias = f32[10] parameter(1)
+      ROOT fusion = f32[14,10] fusion(p0, bias), kind=kCustom, calls=f
+    }
+  )hlo");
+  const HloComputation* fused = fusion->fused_instructions_computation();
+  const HloInstruction* rw = fused->root_instruction();
+  const HloInstruction* add = rw->operand(0);
+  const HloInstruction* tr = add->operand(0);
+  const HloInstruction* bcast = add->operand(1);
+
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({4, 8}));
+  ASSERT_OK_AND_ASSIGN(Tiles rw_operands,
+                       PropagateTileToInput(*tiling_space, *rw,
+                                            tiling_space->tiled_roots()[0], 0));
+  ASSERT_OK_AND_ASSIGN(
+      Tiles add_operands,
+      PropagateTileToInput(*tiling_space, *add, rw_operands[0], 0));
+  ASSERT_OK_AND_ASSIGN(
+      Tiles tr_operands,
+      PropagateTileToInput(*tiling_space, *tr, add_operands[0], 0));
+  EXPECT_TRUE(tr_operands[0].HasWindowDims());
+
+  // `bias` broadcasts along dim 1 (window size 1), so tid_2 is dropped!
+  ASSERT_OK_AND_ASSIGN(
+      Tiles bcast_operands,
+      PropagateTileToInput(*tiling_space, *bcast, add_operands[1], 0));
+  EXPECT_FALSE(bcast_operands[0].HasWindowDims());
 }
 
 TEST_F(TilePropagationTest,
@@ -3819,12 +4319,12 @@ TEST_F(TilePropagationTest,
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root,
                                    tiling_space->tiled_roots()[0], 0),
               IsOkAndHolds(MatchToString(R"(
-    0) (tid_0)
-         -> offsets [tid_0]
-            sizes [4]
-            strides [2]
+    0) (tid_0, tid_1)
+         -> offsets [tid_1 * 2 + tid_0]
+            sizes [1]
+            strides [1]
             upper bounds [16]
-    1) (tid_0)
+    1) (tid_0, tid_1)
          -> offsets []
             sizes []
             strides []
@@ -3858,12 +4358,102 @@ TEST_F(TilePropagationTest,
                   *tiling_space, *root,
                   output_tile.CloneWithNewDims(std::move(dim_tiles)), 0),
               IsOkAndHolds(MatchToString(R"(
-    0) (tid_0)
-         -> offsets [tid_0 * ts_0 * 2 - 1]
-            sizes [tid_0 * ts_0 * 2 - tid_0 * 2 + ts_0 * 2 + 3]
-            strides [1]
+    0) (tid_0, tid_1)
+         -> offsets [tid_0 * ts_0 * 2 + tid_1 * 2 - 1]
+            sizes [ts_0]
+            strides [tid_0 * 2 + 2]
             upper bounds [15]
-    1) (tid_0)
+    1) (tid_0, tid_1)
+         -> offsets []
+            sizes []
+            strides []
+            upper bounds []
+  )")));
+}
+
+TEST_F(TilePropagationTest, ReduceWindowNestedWindowDimsPropagates) {
+  HloInstruction* fusion = ParseAndGetRoot(R"hlo(
+    HloModule m
+    add {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT sum = f32[] add(lhs, rhs)
+    }
+    f {
+      operand = f32[16] parameter(0)
+      init = f32[] constant(0)
+      rw0 = f32[14] reduce-window(operand, init), window={size=3}, to_apply=add
+      ROOT rw1 = f32[12] reduce-window(rw0, init), window={size=3}, to_apply=add
+    }
+    ENTRY e {
+      operand = f32[16] parameter(0)
+      ROOT fusion = f32[12] fusion(operand), kind=kCustom, calls=f
+    }
+  )hlo");
+  const HloComputation* fused = fusion->fused_instructions_computation();
+  const HloInstruction* rw1 = fused->root_instruction();
+  const HloInstruction* rw0 = rw1->operand(0);
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(Tiles rw1_operands,
+                       PropagateTileToInput(*tiling_space, *rw1,
+                                            tiling_space->tiled_roots()[0], 0));
+  EXPECT_THAT(PropagateTileToInput(*tiling_space, *rw0, rw1_operands[0], 0),
+              IsOkAndHolds(MatchToString(R"(
+    0) (tid_0, tid_1, tid_2)
+         -> offsets [tid_0 * ts_0 + tid_1 + tid_2]
+            sizes [ts_0]
+            strides [1]
+            upper bounds [16]
+    1) (tid_0, tid_1, tid_2)
+         -> offsets []
+            sizes []
+            strides []
+            upper bounds []
+  )")));
+}
+
+TEST_F(TilePropagationTest, ReduceWindowWithIndexTensorRTVarPropagates) {
+  HloInstruction* root = ParseAndGetRoot(R"hlo(
+    HloModule m
+    add {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT sum = f32[] add(lhs, rhs)
+    }
+    ENTRY e {
+      operand = f32[16] parameter(0)
+      indices = s32[4,1] parameter(1)
+      init = f32[] constant(0)
+      ROOT rw = f32[14] reduce-window(operand, init), window={size=3},
+        to_apply=add
+    }
+  )hlo");
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_EQ(tiling_space->num_dimensions(), 2);
+  const HloInstruction* indices =
+      module_->entry_computation()->GetInstructionWithName("indices");
+  tiling_space->AppendRTVar(
+      nullptr, /*operand_id=*/0, indices, /*upper_bound=*/10,
+      TilingSpace::RTVarInfo::IndexVectorSlice{/*dim=*/1, /*index=*/0});
+  OpTile output_tile = tiling_space->tiled_roots()[0];
+  SmallVector<DimTile> dim_tiles(output_tile.dim_tiles());
+  // D = 2 (tid_0 parallel, tid_1 window), so rt_0 is symbol index 2.
+  dim_tiles[0].offset =
+      CreateSymbolExpr(/*symbol_id=*/2, /*num_dims=*/2, &mlir_context_);
+  EXPECT_THAT(PropagateTileToInput(
+                  *tiling_space, *root,
+                  output_tile.CloneWithNewDims(std::move(dim_tiles)), 0),
+              IsOkAndHolds(MatchToString(R"(
+    0) (tid_0, tid_1){rt_0}
+         -> offsets [tid_1 + rt_0]
+            sizes [ts_0]
+            strides [1]
+            upper bounds [16]
+    1) (tid_0, tid_1){rt_0}
          -> offsets []
             sizes []
             strides []
@@ -4335,6 +4925,70 @@ TEST_F(TilePropagationTest,
       PropagateTileToInput(*tiling_space, *rev, cat_operands[0], 0));
   EXPECT_OK(PropagateTileToInput(*tiling_space, *reshape, rev_operands[0], 0));
 }
+
+struct CollectiveNegativeOffsetCase {
+  std::string name;
+  absl::string_view hlo;
+};
+
+class CollectivesRejectNegativeOffsetTest
+    : public TilePropagationTest,
+      public ::testing::WithParamInterface<CollectiveNegativeOffsetCase> {};
+
+TEST_P(CollectivesRejectNegativeOffsetTest, RejectsNegativeOffset) {
+  HloInstruction* root = ParseAndGetRoot(GetParam().hlo);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                          &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({4}));
+  OpTile output_tile = tiling_space->tiled_roots()[0];
+  SmallVector<DimTile> dim_tiles(output_tile.dim_tiles().begin(),
+                                 output_tile.dim_tiles().end());
+  dim_tiles[0].offset = (dim_tiles[0].offset - 4).Canonicalize();
+  OpTile negative_tile = output_tile.CloneWithNewDims(std::move(dim_tiles));
+  EXPECT_THAT(PropagateTileToInput(*tiling_space, *root, negative_tile, 0),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("Negative output tile offset")));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Collectives, CollectivesRejectNegativeOffsetTest,
+    ::testing::Values(CollectiveNegativeOffsetCase{"AllGather",
+                                                   R"(
+              HloModule m
+              ENTRY e {
+                p0 = f32[8] parameter(0)
+                ROOT ag = f32[16] all-gather(p0), dimensions={0},
+                    replica_groups={{0,1}}
+              }
+            )"},
+                      CollectiveNegativeOffsetCase{"AllToAll",
+                                                   R"(
+              HloModule m
+              ENTRY e {
+                p0 = f32[16] parameter(0)
+                ROOT a2a = f32[16] all-to-all(p0), dimensions={0},
+                    replica_groups={{0,1}}
+              }
+            )"},
+                      CollectiveNegativeOffsetCase{"ReduceScatter",
+                                                   R"(
+              HloModule m
+              add {
+                a = f32[] parameter(0)
+                b = f32[] parameter(1)
+                ROOT sum = f32[] add(a, b)
+              }
+              ENTRY e {
+                p0 = f32[16] parameter(0)
+                ROOT rs = f32[8] reduce-scatter(p0), dimensions={0},
+                    replica_groups={{0,1}}, to_apply=add
+              }
+            )"}),
+    [](const ::testing::TestParamInfo<CollectiveNegativeOffsetCase>& info) {
+      return info.param.name;
+    });
 
 }  // namespace
 }  // namespace xla

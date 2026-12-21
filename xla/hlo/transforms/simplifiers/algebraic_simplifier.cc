@@ -62,6 +62,7 @@ limitations under the License.
 #include "xla/hlo/transforms/expanders/scatter_simplifier.h"
 #include "xla/hlo/transforms/simplifiers/conv_operand_swapper.h"
 #include "xla/hlo/utils/hlo_invariants.h"
+#include "xla/hlo/utils/hlo_query.h"
 #include "xla/hlo/utils/hlo_sharding_util.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
@@ -2661,7 +2662,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleDivide(HloInstruction* divide) {
 
   // A/pow(B,C) => A*pow(B,-C), never for integers: there pow(B,-C) is 0 for
   // |B| > 1 (or a wrapped exponent), not a reciprocal.
-  if (!ShapeUtil::ElementIsIntegral(divide->shape()) &&
+  if (ShouldRewriteDivideByPower() &&
+      !ShapeUtil::ElementIsIntegral(divide->shape()) &&
       Match(divide, m::Divide(m::Op(&a), m::Power(m::Op(&b), m::Op(&c))))) {
     VLOG(10) << "transform [A/pow(B,C) => A*pow(B,-C)]: " << divide->ToString();
     // The output shape of the created negate operator should be the same as the
@@ -5217,6 +5219,9 @@ absl::Status AlgebraicSimplifierVisitor::TryToReorderConvAddMultiply(
                      .WithOneUser()))) {
     return absl::OkStatus();
   }
+  if (hlo_query::IsScaledConvolution(*convolution)) {
+    return absl::OkStatus();
+  }
   const ConvolutionDimensionNumbers& dnums =
       convolution->convolution_dimension_numbers();
   if (broadcast->dimensions().size() != 1 ||
@@ -5999,18 +6004,24 @@ absl::Status AlgebraicSimplifierVisitor::HandleCompare(
     }
   }
 
-  if (compare->comparison_direction() == ComparisonDirection::kLt &&
-      IsNonNegative(lhs, options_) && IsAll(rhs, 0)) {
-    return ReplaceInstruction(compare, MakeScalarLike(compare, false));
-  } else if (compare->comparison_direction() == ComparisonDirection::kGt &&
-             IsAll(lhs, 0) && IsNonNegative(rhs, options_)) {
-    return ReplaceInstruction(compare, MakeScalarLike(compare, false));
-  } else if (compare->comparison_direction() == ComparisonDirection::kGe &&
-             IsNonNegative(lhs, options_) && IsAll(rhs, 0)) {
-    return ReplaceInstruction(compare, MakeScalarLike(compare, true));
-  } else if (compare->comparison_direction() == ComparisonDirection::kLe &&
-             IsAll(lhs, 0) && IsNonNegative(rhs, options_)) {
-    return ReplaceInstruction(compare, MakeScalarLike(compare, true));
+  // IsNonNegative does not rule out NaNs for floating-point operands.
+  if (primitive_util::IsIntegralType(lhs->shape().element_type())) {
+    if (compare->comparison_direction() == ComparisonDirection::kLt &&
+        IsNonNegative(lhs, options_) && IsAll(rhs, 0)) {
+      return ReplaceInstruction(compare, MakeScalarLike(compare, false));
+    }
+    if (compare->comparison_direction() == ComparisonDirection::kGt &&
+        IsAll(lhs, 0) && IsNonNegative(rhs, options_)) {
+      return ReplaceInstruction(compare, MakeScalarLike(compare, false));
+    }
+    if (compare->comparison_direction() == ComparisonDirection::kGe &&
+        IsNonNegative(lhs, options_) && IsAll(rhs, 0)) {
+      return ReplaceInstruction(compare, MakeScalarLike(compare, true));
+    }
+    if (compare->comparison_direction() == ComparisonDirection::kLe &&
+        IsAll(lhs, 0) && IsNonNegative(rhs, options_)) {
+      return ReplaceInstruction(compare, MakeScalarLike(compare, true));
+    }
   }
   if (lhs == rhs &&
       primitive_util::IsIntegralType(lhs->shape().element_type())) {
@@ -11321,14 +11332,21 @@ absl::StatusOr<bool> AlgebraicSimplifierVisitor::SimplifyConvToMultiply(
 
 absl::Status AlgebraicSimplifierVisitor::HandleConvolution(
     HloInstruction* convolution) {
-  if (options_.enable_scalar_multiply_reduction()) {
-    ABSL_RETURN_IF_ERROR(ScalarMultiplyReduction(convolution));
-  }
-
   // Zero-sized input or filter.
   if (ShapeUtil::IsZeroElementArray(convolution->operand(0)->shape()) ||
       ShapeUtil::IsZeroElementArray(convolution->operand(1)->shape())) {
     return ReplaceInstruction(convolution, MakeScalarLike(convolution, 0));
+  }
+
+  // Do not hoist scalar multipliers, fold pads, or rewrite block scaled
+  // convolutions into dot or multiply, as those transforms do not preserve
+  // block_scaling_config or scale_fn semantics.
+  if (hlo_query::IsScaledConvolution(*convolution)) {
+    return absl::OkStatus();
+  }
+
+  if (options_.enable_scalar_multiply_reduction()) {
+    ABSL_RETURN_IF_ERROR(ScalarMultiplyReduction(convolution));
   }
 
   // Try to merge padding/dilation of the input with the convolution's window.

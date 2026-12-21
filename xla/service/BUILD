@@ -1051,8 +1051,8 @@ cc_library(
     compatible_with = [],
     deps = [
         ":service",
+        "//xla/backends/cpu/runtime/transfer_manager:cpu_transfer_manager",
         "//xla/service/cpu:cpu_compiler",
-        "//xla/service/cpu:cpu_transfer_manager",
         "//xla/stream_executor/host:host_platform",
     ],
 )
@@ -1288,6 +1288,7 @@ cc_library(
         "//xla/backends/gpu:__pkg__",
         "//xla/backends/gpu/ffi:__pkg__",
         "//xla:native_custom_call_handler_allowlist",
+        "//xla/backends/cpu/runtime:__subpackages__",
         "//xla/backends/gpu/runtime:__subpackages__",
         "//xla/backends/gpu/tests:__pkg__",
         "//xla/backends/gpu/hlo/transforms:__subpackages__",
@@ -1390,7 +1391,9 @@ xla_test(
         "//xla:autotune_results_proto_cc",
         "//xla/stream_executor:device_description_proto_cc",
         "//xla/stream_executor:stream_executor_h",
+        "//xla/stream_executor:target_gpu_compute_capability",
         "//xla/stream_executor/gpu:gpu_init",
+        "//xla/stream_executor/rocm:rocm_compute_capability_proto_cc",
         "//xla/tests:xla_internal_test_main",  # fixdeps: keep
         "//xla/tests:xla_test_backend_predicates",
         "@com_google_googletest//:gtest",

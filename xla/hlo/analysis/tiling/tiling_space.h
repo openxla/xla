@@ -70,7 +70,12 @@ class TilingSpace {
   TilingSpace(const TilingSpace&) = delete;
   TilingSpace& operator=(const TilingSpace&) = delete;
 
-  enum class DimensionSemantics { kParallel, kSequential, kReplica };
+  enum class DimensionSemantics {
+    kParallel,
+    kSequential,
+    kReplica,
+    kWindowIndex,
+  };
   enum class PeerIndexing {
     // Each peer owns a contiguous shard of the root dimension; the root tile
     // offset strides across shards (`tid * ts * R + rid * ts`), e.g.
@@ -88,7 +93,7 @@ class TilingSpace {
     // Unique ID for the dimension within the tiling space.
     TiledDimId id;
 
-    // Size of the dimension.
+    // Size of the dimension (non-negative, >= 0).
     int64_t dimension_size;
 
     // Type of the dimension.
@@ -108,7 +113,8 @@ class TilingSpace {
     // The ordered list of dimensions is [a,b,c,d,e].
     int64_t dim_position;
 
-    // Tile size for the dimension.
+    // Tile size for the dimension. Strictly positive (> 0) once set by
+    // `AssignTileSizes`, even when `dimension_size` is 0.
     std::optional<int64_t> tile_size;
 
     // If this dimension is partitioned across peers, the associated `kReplica`
@@ -144,6 +150,24 @@ class TilingSpace {
     Interval bounds;
     // HLO instruction that defines the runtime variable.
     const HloInstruction* hlo;
+    struct IndexVectorSlice {
+      // Dimension of the indices tensor that holds the coordinate vector.
+      int64_t dim;
+      // Coordinate along `dim` that this runtime variable extracts
+      // (e.g. 0 for `indices[:, 0]`, 1 for `indices[:, 1]`).
+      int64_t index;
+    };
+
+    // For multi-tile index RTVars (gather `start_indices` or scatter
+    // `scatter_indices`), identifies the slice along `index_vector_dim` of the
+    // indices tensor. `std::nullopt` for scalar or non-multi-tile RTVars
+    // (e.g. dynamic-slice, ragged-dot).
+    std::optional<IndexVectorSlice> index_vector_slice;
+
+    // Returns true if this RTVar represents a non-degenerate tensor of indices
+    // (i.e. has an `index_vector_slice` and at least one non-index-vector
+    // dimension).
+    bool is_index_tensor() const;
   };
 
   static absl::StatusOr<std::unique_ptr<TilingSpace>> Create(
@@ -187,20 +211,27 @@ class TilingSpace {
 
   // Assigns tile sizes to the dimensions and checks if the constraints derived
   // from the operations are satisfied. That does NOT include backend-specific
-  // constraints.
+  // constraints. Rejects non-positive tile sizes (`<= 0`), so on success every
+  // dimension has `tile_size > 0` (even when `dimension_size` is 0).
   absl::Status AssignTileSizes(absl::Span<const int64_t> tile_sizes);
 
-  // Expands `tile_sizes` (which omits `kReplica` dimensions, matching
-  // `GetCandidateTilings` and `AssignTileSizes`) into a vector indexed by
-  // `DimensionInfo::id` (`0 .. num_dimensions() - 1`), with `1` for
-  // `kReplica` dimensions.
+  // Expands `tile_sizes` (which omits `kReplica` and `kWindowIndex` dimensions,
+  // matching `GetCandidateTilings` and `AssignTileSizes`) into a vector indexed
+  // by `DimensionInfo::id` (`0 .. num_dimensions() - 1`), with `1` for
+  // `kReplica` and `kWindowIndex` dimensions.
   llvm::SmallVector<int64_t, 4> ExpandTileSizes(
       absl::Span<const int64_t> tile_sizes) const;
 
-  // Returns the runtime variable info for `hlo` that uses it and its
-  // `operand_id`.
-  std::optional<const RTVarInfo*> GetRTVarInfo(const HloInstruction& hlo,
-                                               int64_t operand_id) const;
+  // Returns the runtime variable info for `hlo` that uses it, its `operand_id`,
+  // and `index_vector_coord` (0 for scalar or single-index RTVars).
+  std::optional<const RTVarInfo*> GetRTVarInfo(
+      const HloInstruction& hlo, int64_t operand_id,
+      int64_t index_vector_coord = 0) const;
+
+  // Returns all runtime variable infos associated with `(hlo, operand_id)`
+  // in registration order (multiple entries for multi-indexed gather/scatter).
+  absl::Span<const RTVarInfo* const> GetRTVarInfos(const HloInstruction& hlo,
+                                                   int64_t operand_id) const;
 
   // Returns the list of dimension info for the tiling space in the order they
   // were appended - in increasing order of dimension IDs.
@@ -227,8 +258,8 @@ class TilingSpace {
   }
 
   // Returns true if assigning `tile_sizes` (in the same order as
-  // `AssignTileSizes`, excluding `kReplica` dimensions) satisfies all
-  // `constraints_`.
+  // `AssignTileSizes`, excluding `kReplica` and `kWindowIndex` dimensions)
+  // satisfies all `constraints_`.
   bool IsSatisfiedBy(absl::Span<const int64_t> tile_sizes) const;
 
   mlir::MLIRContext* mlir_context() const { return mlir_context_; }
@@ -247,7 +278,9 @@ class TilingSpace {
   // `rt_var` is the HLO instruction whose value is the runtime variable.
   // `upper_bound` is a compile-time upper bound on the variable's value.
   void AppendRTVar(const HloInstruction* hlo, int64_t operand_id,
-                   const HloInstruction* rt_var, int64_t upper_bound);
+                   const HloInstruction* rt_var, int64_t upper_bound,
+                   std::optional<RTVarInfo::IndexVectorSlice>
+                       index_vector_slice = std::nullopt);
 
   bool IsSymbolic() const { return is_symbolic_; }
 
@@ -307,6 +340,7 @@ class TilingSpace {
 
   void ProcessDotLike(const HloInstruction& hlo);
   void ProcessReduce(const HloInstruction& hlo);
+  void ProcessReduceWindow(const HloInstruction& hlo);
   // Registers a `kReplica` dimension per output and links it to `peer_dim`.
   absl::Status AddReplicaDimensions(const HloInstruction& hlo, int64_t peer_dim,
                                     PeerIndexing mode);
@@ -350,9 +384,10 @@ class TilingSpace {
   // The deque is used to guarantee the pointer stability.
   std::deque<DimensionInfo> dimensions_;
 
-  // Maps from (hlo, operand_id) to the runtime variable info.
+  // Maps from (hlo, operand_id) to the runtime variable infos (multiple for
+  // multi-indexed gather/scatter operands).
   absl::flat_hash_map<std::pair<const HloInstruction*, int64_t>,
-                      const RTVarInfo*>
+                      llvm::SmallVector<const RTVarInfo*, 1>>
       hlo_to_rt_var_;
   // The deque is used to guarantee the pointer stability.
   std::deque<RTVarInfo> rt_vars_;

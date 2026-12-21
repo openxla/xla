@@ -207,40 +207,41 @@ PjRtStreamExecutorRawBuffer::CopyRawHostToDeviceAndReturnEvent(
     }
     std::shared_ptr<void> staging_buffer;
     auto status = [&]() -> absl::Status {
+      if (transfer_size > 0 &&
+          client->ShouldStageHostToDeviceTransfers(src, transfer_size)) {
+        if (client->GetHostMemoryAllocator() == nullptr) {
+          return absl::InvalidArgumentError(
+              "host_memory_allocator should be initialized for "
+              "staging buffer transfer.");
+        }
+        HostMemoryAllocator::AllocateOptions alloc_opts;
+        alloc_opts.numa_node = local_device->executor()->numa_node();
+        alloc_opts.local_device_id = local_device->local_device_id();
+        staging_buffer = client->GetHostMemoryAllocator()->Allocate(
+            transfer_size, alloc_opts);
+        if (staging_buffer == nullptr) {
+          return ResourceExhausted(
+              "Failed to allocate a %d-byte pinned host staging buffer for "
+              "a host-to-device transfer. The pinned host pool may be "
+              "exhausted or fragmented (see "
+              "XLA_PJRT_GPU_HOST_MEMORY_LIMIT_GB), or the underlying pinned "
+              "allocation failed; check earlier allocator warnings for the "
+              "root cause.",
+              transfer_size);
+        }
+        // Both `src` and `staging_buffer` are host memory and `dependencies`
+        // are already ready, so copy on the transfer thread before touching the
+        // H2D stream.
+        {
+          tsl::profiler::TraceMe trace("H2D Copy To Staging Buffer");
+          std::memcpy(staging_buffer.get(), src, transfer_size);
+        }
+      }
       ABSL_RETURN_IF_ERROR(client->WaitForAllocation(stream, *buf));
       if (transfer_size > 0) {
-        if (client->ShouldStageHostToDeviceTransfers(src, transfer_size)) {
-          if (client->GetHostMemoryAllocator() == nullptr) {
-            return absl::InvalidArgumentError(
-                "host_memory_allocator should be initialized for "
-                "staging buffer transfer.");
-          }
-          HostMemoryAllocator::AllocateOptions alloc_opts;
-          alloc_opts.numa_node = stream->parent()->numa_node();
-          alloc_opts.local_device_id = local_device->local_device_id();
-          staging_buffer = client->GetHostMemoryAllocator()->Allocate(
-              transfer_size, alloc_opts);
-          if (staging_buffer == nullptr) {
-            return ResourceExhausted(
-                "Failed to allocate a %d-byte pinned host staging buffer for "
-                "a host-to-device transfer. The pinned host pool may be "
-                "exhausted or fragmented (see "
-                "XLA_PJRT_GPU_HOST_MEMORY_LIMIT_GB), or the underlying pinned "
-                "allocation failed; check earlier allocator warnings for the "
-                "root cause.",
-                transfer_size);
-          }
-          auto copy_to_staging_buffer = [src, transfer_size,
-                                         staging_buffer]() mutable {
-            tsl::profiler::TraceMe trace("H2D Copy To Staging Buffer");
-            std::memcpy(staging_buffer.get(), src, transfer_size);
-          };
-          ABSL_RETURN_IF_ERROR(stream->DoHostCallback(copy_to_staging_buffer));
-          ABSL_RETURN_IF_ERROR(
-              stream->Memcpy(&sub_buffer, staging_buffer.get(), transfer_size));
-        } else {
-          ABSL_RETURN_IF_ERROR(stream->Memcpy(&sub_buffer, src, transfer_size));
-        }
+        const void* copy_src = staging_buffer ? staging_buffer.get() : src;
+        ABSL_RETURN_IF_ERROR(
+            stream->Memcpy(&sub_buffer, copy_src, transfer_size));
       }
       return absl::OkStatus();
     }();
@@ -466,20 +467,36 @@ absl::StatusOr<PjRtDeviceEventRef> CopyStreamExecutorChunksAndReturnEvent(
     client->SetEventAsError(device_event, status);
   };
 
-  // `run_transfer` may be deferred until `dependencies` are ready, so record
-  // the allocation event now.
-  client->MaterializeAllocationEvent(*self);
   if (device_buffer.IsAvailable()) {
+    // `run_transfer` may be deferred until `dependencies` are ready, so record
+    // the allocation event now.
+    client->MaterializeAllocationEvent(*self);
     ExecuteWhenReady(PjRtDeviceEventSpan(dependencies),
                      client->async_work_runner(), std::move(run_transfer));
   } else {
-    device_buffer.AndThen([client, buf = tsl::FormRef(self),
-                           dependencies = std::move(dependencies),
-                           run_transfer = std::move(run_transfer)]() mutable {
-      client->MaterializeAllocationEvent(*buf);
-      ExecuteWhenReady(PjRtDeviceEventSpan(dependencies),
-                       client->async_work_runner(), std::move(run_transfer));
-    });
+    // Wait on `dependencies` before `device_buffer`: a failed execution leaves
+    // delayed output memory unconstructed and reports the error only through
+    // its definition event, so waiting on `device_buffer` first would hang.
+    ExecuteWhenReady(
+        PjRtDeviceEventSpan(dependencies), client->async_work_runner(),
+        [client, device_event, buf = tsl::FormRef(self),
+         dependencies = dependencies,
+         run_transfer = std::move(run_transfer)]() mutable {
+          if (absl::Status dep_status = GetErrors(dependencies);
+              !dep_status.ok()) {
+            client->SetEventAsError(device_event, dep_status);
+            return;
+          }
+          if (buf->device_buffer().IsAvailable()) {
+            run_transfer();
+            return;
+          }
+          buf->device_buffer().AndThen(
+              [client, buf, run_transfer = std::move(run_transfer)]() mutable {
+                client->MaterializeAllocationEvent(*buf);
+                client->async_work_runner()->Execute(std::move(run_transfer));
+              });
+        });
   }
   return PjRtDeviceEventRef(std::move(device_event));
 }

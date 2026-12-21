@@ -52,6 +52,7 @@ cc_library(
         "@com_google_absl//absl/strings:string_view",
         "@triton//:triton_version",
     ],
+    alwayslink = True,
 )
 
 cc_library(
@@ -64,6 +65,7 @@ cc_library(
     deps = [
         "@com_google_absl//absl/strings:string_view",
     ],
+    alwayslink = True,
 )
 
 cc_library(
@@ -107,8 +109,6 @@ cc_library(
         ":xtile_compiler",
         "//xla:frontend_attributes",
         "//xla:future",
-        "//xla:shape_util",
-        "//xla:status_macros",
         "//xla:util",
         "//xla/backends/gpu/codegen:fusion_emitter",
         "//xla/backends/gpu/codegen:gpu_kernel_spec",
@@ -130,11 +130,18 @@ cc_library(
         "//xla/codegen/emitters:computation_fingerprint",
         "//xla/codegen/emitters:kernel_arguments",
         "//xla/codegen/xtile:block_level_parameters",
+        "//xla/codegen/xtile:tiling_from_block_parameters",
+        "//xla/hlo/analysis/tiling:scheduling",
+        "//xla/hlo/analysis/tiling:tile",
+        "//xla/hlo/analysis/tiling:tiled_hlo",
+        "//xla/hlo/analysis/tiling:tiling_util",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/utils:hlo_traversal",
+        "//xla/service:buffer_assignment",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor:launch_dim",
         "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/functional:any_invocable",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
@@ -144,7 +151,6 @@ cc_library(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
-        "@com_google_absl//absl/types:span",
         "@llvm-project//llvm:Core",
         "@llvm-project//llvm:Support",
         "@llvm-project//llvm:TargetParser",
@@ -152,6 +158,7 @@ cc_library(
         "@llvm-project//mlir:Support",
         "@tsl//tsl/platform:protobuf",
     ],
+    alwayslink = True,
 )
 
 cc_library(
@@ -175,12 +182,14 @@ cc_library(
         "//xla/hlo/ir:hlo",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor:launch_dim",
+        "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/functional:any_invocable",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
         "@llvm-project//llvm:TargetParser",
     ],
+    alwayslink = True,
 )
 
 cc_library(
@@ -204,6 +213,7 @@ cc_library(
         "//xla/hlo/ir:hlo",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor:launch_dim",
+        "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/functional:any_invocable",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
@@ -490,6 +500,7 @@ cc_library(
         "@tsl//tsl/platform",
         "@tsl//tsl/platform:path",
     ],
+    alwayslink = True,
 )
 
 cc_library(
@@ -518,6 +529,7 @@ cc_library(
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Pass",
     ],
+    alwayslink = True,
 )
 
 cc_library(
@@ -791,9 +803,11 @@ cc_library(
         ":triton_build_config",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
+        "//xla:xla_proto_cc",
         "//xla/backends/gpu/core:backend_configs_proto_cc",
         "//xla/backends/gpu/hlo/analysis:hlo_fusion_analysis",
         "//xla/codegen/xtile/codegen:emitter_helpers",
+        "//xla/hlo/analysis/tiling:tiling_util",
         "//xla/hlo/ir:hlo",
         "//xla/service:algorithm_util",
         "//xla/service:decision",
@@ -930,6 +944,7 @@ cc_library(
         "//xla/backends/gpu/runtime:all_gather",
         "//xla/backends/gpu/runtime:all_reduce",
         "//xla/backends/gpu/runtime:all_to_all",
+        "//xla/backends/gpu/runtime:collective_config",
         "//xla/backends/gpu/runtime:collective_params",
         "//xla/backends/gpu/runtime:gpu_constants",
         "//xla/backends/gpu/runtime:reduce_scatter",
@@ -943,6 +958,7 @@ cc_library(
         "//xla/hlo/ir:hlo",
         "//xla/hlo/transforms/simplifiers:tuple_simplifier",
         "//xla/hlo/translate/mhlo_to_hlo:attribute_exporter",
+        "//xla/hlo/utils:hlo_traversal",
         "//xla/mlir/utils:type_util",
         "//xla/service:buffer_assignment",
         "//xla/service:device_assignment",
@@ -1029,7 +1045,7 @@ xla_cc_test(
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "//xla/hlo/utils:hlo_query",
         "//xla/runtime:object_pool",
-        "//xla/service:buffer_assignment",
+        "//xla/service:buffer_allocation",
         "//xla/service:gpu_topology",
         "//xla/service:hlo_creation_utils",
         "//xla/service:hlo_verifier",

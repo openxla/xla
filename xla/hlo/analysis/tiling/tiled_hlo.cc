@@ -101,15 +101,20 @@ std::string TiledHloInstruction::ToString(
 
 llvm::SmallVector<const TiledHloInstruction*, 2>
 TiledHloInstruction::runtime_variables() const {
+  // `operands_` might be empty and inconsistent with `hlo_->operand_count()`
+  // if the instruction lies outside the fusion boundary (we skip populating
+  // its operands during traversal).
+  if (operands_.empty()) {
+    return {};
+  }
   llvm::SmallVector<const TiledHloInstruction*, 2> runtime_variables;
   if (auto dyn_index = DynCast<HloDynamicIndexInstruction>(hlo_)) {
-    // `operands_` might be empty and inconsistent with `hlo_->operand_count()`
-    // if the instruction lies outside the fusion boundary (we skip populating
-    // its operands during traversal).
     for (int i = dyn_index->first_index_operand_number(); i < operands_.size();
          ++i) {
       runtime_variables.push_back(operands_[i]);
     }
+  } else if (hlo_->opcode() == HloOpcode::kGather) {
+    runtime_variables.push_back(operands_[1]);
   }
   return runtime_variables;
 }
@@ -372,21 +377,36 @@ bool IsScanLoopRequired(const TiledHloInstruction& tiled_hlo) {
          *dim_info.tile_size < dim_info.dimension_size;
 }
 
-// Returns the variable IDs of the sequential dimensions of `tiled_hlo` whose
-// tile does not cover the whole dimension, i.e. those iterated by a loop in the
-// emitted code.
+// Returns the variable IDs of the sequential or window dimensions of
+// `tiled_hlo` whose tile does not cover the whole dimension, i.e. those
+// iterated by a loop or window region in the emitted code.
 llvm::SmallVector<VariableID, 2> GetLoopDimIds(
     const TiledHloInstruction& tiled_hlo) {
   const TilingSpace& tiling_space = tiled_hlo.tile().tiling_space();
   llvm::SmallVector<VariableID, 2> loop_dim_ids;
   for (const TilingSpace::DimensionInfo& dim : tiling_space.dimensions()) {
-    if (dim.type == TilingSpace::DimensionSemantics::kSequential &&
+    if ((dim.type == TilingSpace::DimensionSemantics::kSequential ||
+         dim.type == TilingSpace::DimensionSemantics::kWindowIndex) &&
         dim.hlo == tiled_hlo.hlo() &&
         (!dim.tile_size.has_value() || *dim.tile_size < dim.dimension_size)) {
       loop_dim_ids.push_back(dim.id.value());
     }
   }
   return loop_dim_ids;
+}
+
+llvm::SmallVector<VariableID, 2> GetGatherIndexTensorVarIds(
+    const TiledHloInstruction& tiled_hlo) {
+  const TilingSpace& tiling_space = tiled_hlo.tile().tiling_space();
+  const int64_t num_dims = tiling_space.num_dimensions();
+  llvm::SmallVector<VariableID, 2> rt_var_ids;
+  for (const TilingSpace::RTVarInfo* rt_var_info :
+       tiling_space.GetRTVarInfos(*tiled_hlo.hlo(), /*operand_id=*/1)) {
+    if (rt_var_info->is_index_tensor()) {
+      rt_var_ids.push_back(2 * num_dims + rt_var_info->id);
+    }
+  }
+  return rt_var_ids;
 }
 
 // Defines how the operands of a TiledHloInstruction are partitioned during
@@ -456,12 +476,32 @@ RegionSchema GetRegionSchema(const TiledHloInstruction& tiled_hlo) {
                           /*operand_ids=*/{},
                           /*loop_dim_ids=*/{}};
     }
+    case HloOpcode::kGather: {
+      llvm::SmallVector<VariableID, 2> rt_var_ids =
+          GetGatherIndexTensorVarIds(tiled_hlo);
+      if (!rt_var_ids.empty()) {
+        return RegionSchema{/*region_roots=*/{{0}},
+                            /*operand_ids=*/{1},
+                            /*loop_dim_ids=*/std::move(rt_var_ids)};
+      }
+      break;
+    }
     case HloOpcode::kReduce: {
       if (IsReductionLoopRequired(tiled_hlo)) {
         int64_t num_inputs = num_operands / 2;
         return RegionSchema{/*region_roots=*/{iota(0, num_inputs)},
                             /*operand_ids=*/{iota(num_inputs, num_operands)},
                             /*loop_dim_ids=*/GetLoopDimIds(tiled_hlo)};
+      }
+      break;
+    }
+    case HloOpcode::kReduceWindow: {
+      llvm::SmallVector<VariableID, 2> loop_dim_ids = GetLoopDimIds(tiled_hlo);
+      if (!loop_dim_ids.empty()) {
+        int64_t num_inputs = num_operands / 2;
+        return RegionSchema{/*region_roots=*/{iota(0, num_inputs)},
+                            /*operand_ids=*/{iota(num_inputs, num_operands)},
+                            /*loop_dim_ids=*/std::move(loop_dim_ids)};
       }
       break;
     }
@@ -661,13 +701,15 @@ absl::StatusOr<TiledHloRegion> CreateHloRegion(
     }
 
     for (int64_t id : spec.operand_ids) {
-      std::optional<const TilingSpace::RTVarInfo*> rt_var_info =
-          tiling_space.GetRTVarInfo(*hlo, id);
+      absl::Span<const TilingSpace::RTVarInfo* const> rt_var_infos =
+          tiling_space.GetRTVarInfos(*hlo, id);
       // Hoists and deduplicates loop-invariant instructions. Runtime variables
       // are tile-independent scalars that map to a single tiled instruction,
       // so they are placed in the root region to dominate all their uses.
+      bool is_scalar_rt_var =
+          !rt_var_infos.empty() && !rt_var_infos.front()->is_index_tensor();
       RegionContext* target_region =
-          rt_var_info.has_value()
+          is_scalar_rt_var
               ? GetRootRegion(&current_context)
               : FindTargetRegion(&current_context, operands_tiles[id]);
       ABSL_ASSIGN_OR_RETURN(
@@ -679,10 +721,12 @@ absl::StatusOr<TiledHloRegion> CreateHloRegion(
         target_region->worklist->push_back(operand_tiled_hlo);
       }
 
-      if (rt_var_info.has_value()) {
-        rt_symbol_to_tiled_hlo.insert(std::make_pair(
-            rt_var_info.value()->id + tiling_space.num_dimensions(),
-            std::make_pair(operand_tiled_hlo, rt_var_info.value()->bounds)));
+      if (is_scalar_rt_var) {
+        for (const TilingSpace::RTVarInfo* rt_var_info : rt_var_infos) {
+          rt_symbol_to_tiled_hlo.insert(std::make_pair(
+              rt_var_info->id + tiling_space.num_dimensions(),
+              std::make_pair(operand_tiled_hlo, rt_var_info->bounds)));
+        }
       }
     }
 

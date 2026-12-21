@@ -25,6 +25,7 @@ limitations under the License.
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
@@ -46,6 +47,20 @@ limitations under the License.
 namespace xla::gpu {
 
 namespace {
+
+// Returns the first operand index of `operand` in `instr`, avoiding
+// `IsUserOf()` which scans `operand->users()` (potentially much larger than
+// `instr->operands()`).
+std::optional<int64_t> FindOperandIndex(const HloInstruction* instr,
+                                        const HloInstruction* operand) {
+  const auto& operands = instr->operands();
+  for (int64_t i = 0; i < operands.size(); ++i) {
+    if (operands[i] == operand) {
+      return i;
+    }
+  }
+  return std::nullopt;
+}
 
 // Returns whether a fusion uses the parameter at the given index elementwise
 // from its root. Also works if 'fusion' is a multi-output fusion.
@@ -165,9 +180,13 @@ LaunchDimensions GpuPerformanceModelBase::EstimateFusionLaunchDimensions(
   // launch dimensions only for SoftMax fusions.
   if (const auto* triton_emitter =
           dynamic_cast<const TritonFusion*>(emitter.get())) {
-    if (std::optional<TritonFusion::LaunchConfig> launch_config =
-            TritonFusion::GetLaunchConfig(&fusion_analysis)) {
-      return launch_config->launch_dimensions;
+    absl::StatusOr<std::optional<TritonFusion::LaunchConfig>> launch_config =
+        TritonFusion::GetLaunchConfig(&fusion_analysis);
+    if (!launch_config.ok()) {
+      VLOG(2) << "Failed to compute launch config for Triton fusion: "
+              << launch_config.status();
+    } else if (launch_config->has_value()) {
+      return (*launch_config)->launch_dimensions;
     }
   }
 
@@ -194,12 +213,12 @@ int64_t GpuPerformanceModelBase::GetOperandBytesAccessed(
   // When called for a producer-consumer fusion, the operand can be from a
   // different instruction. GpuHloCostAnalysis can't fail gracefully in this
   // case, so we need an explicit check.
-  if (!instr->IsUserOf(operand)) {
+  std::optional<int64_t> idx = FindOperandIndex(instr, operand);
+  if (!idx.has_value()) {
     return 0;
   }
 
-  return cost_analysis->operand_bytes_accessed(*instr,
-                                               instr->operand_index(operand));
+  return cost_analysis->operand_bytes_accessed(*instr, *idx);
 }
 
 /*static*/
@@ -221,12 +240,12 @@ float GpuPerformanceModelBase::GetOperandUtilization(
   // When called for a producer-consumer fusion, the operand can be from a
   // different instruction. GpuHloCostAnalysis can't fail gracefully in this
   // case, so we need an explicit check.
-  if (!instr->IsUserOf(operand)) {
+  std::optional<int64_t> idx = FindOperandIndex(instr, operand);
+  if (!idx.has_value()) {
     return 0.f;
   }
 
-  return cost_analysis->operand_utilization(*instr,
-                                            instr->operand_index(operand));
+  return cost_analysis->operand_utilization(*instr, *idx);
 }
 
 /*static*/
@@ -235,7 +254,12 @@ float GpuPerformanceModelBase::GetCommonUtilization(
     int64_t producer_idx_of_operand, const HloInstruction* consumer) {
   const auto* operand = producer->operand(producer_idx_of_operand);
 
-  if (!consumer || !consumer->IsUserOf(operand)) {
+  if (!consumer) {
+    return 0.f;
+  }
+  std::optional<int64_t> consumer_idx_of_common_operand =
+      FindOperandIndex(consumer, operand);
+  if (!consumer_idx_of_common_operand.has_value()) {
     return 0.f;
   }
 
@@ -244,24 +268,20 @@ float GpuPerformanceModelBase::GetCommonUtilization(
        FusionUsesParameterElementwiseFromRoot(producer, producer_idx_of_operand,
                                               cost_analysis))) {
     if (consumer->opcode() == HloOpcode::kFusion) {
-      int64_t consumer_idx_of_common_operand = consumer->operand_index(operand);
       float res = 0.f;
-      std::vector<int64_t> consumer_indices_of_producer;
       if (producer->IsMultiOutputFusion()) {
         for (int64_t i = 0; i < consumer->operand_count(); ++i) {
           if (consumer->operand(i)->opcode() == HloOpcode::kGetTupleElement &&
               consumer->operand(i)->operand(0) == producer) {
-            consumer_indices_of_producer.push_back(i);
+            res += cost_analysis->CommonElementwiseUtilization(
+                consumer->fused_parameter(*consumer_idx_of_common_operand),
+                consumer->fused_parameter(i));
           }
         }
       } else {
-        consumer_indices_of_producer.push_back(
-            consumer->operand_index(producer));
-      }
-      for (int64_t consumer_idx_of_producer : consumer_indices_of_producer) {
         res += cost_analysis->CommonElementwiseUtilization(
-            consumer->fused_parameter(consumer_idx_of_common_operand),
-            consumer->fused_parameter(consumer_idx_of_producer));
+            consumer->fused_parameter(*consumer_idx_of_common_operand),
+            consumer->fused_parameter(consumer->operand_index(producer)));
       }
       return res;
     }
@@ -276,22 +296,35 @@ float GpuPerformanceModelBase::GetCommonUtilization(
 int64_t GpuPerformanceModelBase::GetSharedOperandBytesAccessed(
     const GpuHloCostAnalysis* cost_analysis, const HloInstruction* producer,
     const HloInstruction* consumer, const HloInstruction* operand) {
-  float producer_utilization_by_consumer =
-      GetOperandUtilization(cost_analysis, consumer, producer);
+  return GetSharedOperandBytesAccessed(
+      cost_analysis, producer, consumer, operand,
+      GetOperandUtilization(cost_analysis, consumer, producer),
+      cost_analysis->GetShapeSize(operand->shape()));
+}
 
+/*static*/
+int64_t GpuPerformanceModelBase::GetSharedOperandBytesAccessed(
+    const GpuHloCostAnalysis* cost_analysis, const HloInstruction* producer,
+    const HloInstruction* consumer, const HloInstruction* operand,
+    float producer_utilization_by_consumer, int64_t operand_size) {
+  std::optional<int64_t> producer_idx = FindOperandIndex(producer, operand);
   int64_t bytes_accessed_by_producer =
-      GetOperandBytesAccessed(cost_analysis, producer, operand);
+      producer_idx.has_value()
+          ? cost_analysis->operand_bytes_accessed(*producer, *producer_idx)
+          : 0;
 
+  std::optional<int64_t> consumer_idx = FindOperandIndex(consumer, operand);
   int64_t bytes_accessed_by_consumer =
-      GetOperandBytesAccessed(cost_analysis, consumer, operand);
+      consumer_idx.has_value()
+          ? cost_analysis->operand_bytes_accessed(*consumer, *consumer_idx)
+          : 0;
 
   float common_utilization =
-      producer->IsUserOf(operand)
-          ? GetCommonUtilization(cost_analysis, producer,
-                                 producer->operand_index(operand), consumer)
+      (producer_idx.has_value() && consumer_idx.has_value())
+          ? GetCommonUtilization(cost_analysis, producer, *producer_idx,
+                                 consumer)
           : 0.f;
 
-  int64_t operand_size = cost_analysis->GetShapeSize(operand->shape());
   int64_t common_bytes_accessed =
       std::llround(operand_size * common_utilization);
 

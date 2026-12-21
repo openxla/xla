@@ -100,6 +100,7 @@ limitations under the License.
 #include "xla/tsl/framework/mlir/status_scoped_diagnostic_handler.h"
 #include "xla/tsl/platform/logging.h"
 #include "xla/util.h"
+#include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla::xtile {
@@ -953,7 +954,7 @@ mlir::Value ResolveBufferArgument(EmitterContext& emitter_ctx,
     hlo = fusion.operand(hlo->parameter_number());
   }
   int64_t arg_idx = fusion.operand_index(hlo);
-  return emitter_ctx.entry_func().getArgument(arg_idx);
+  return emitter_ctx.GetBuffer(BufferKind::kInput, arg_idx);
 }
 
 // Applies a 1-D boolean row-mask (over `mask_dim`) to `operand`, zeroing out
@@ -2003,9 +2004,12 @@ absl::StatusOr<TensorValue> EmitPad(EmitterContext& emitter_ctx,
 
   // Compute tile offsets and strides.
   ABSL_ASSIGN_OR_RETURN(TileInfo tile_info,
-                        TileInfo::Construct(emitter_ctx, tiled_pad));
+                        TileInfo::Construct(emitter_ctx, *tiled_operand));
   SmallVector<Value, 3> tile_offsets = tile_info.offsets();
   ArrayRef<int64_t> tile_strides = tile_info.tile_strides();
+
+  bool allow_low_padding = IsExperimentalTilingOptionEnabled(
+      *tiled_pad.hlo(), DebugOptions::EXPERIMENTAL_TILING_OPTION_LOW_PADDING);
 
   // Compute mask.
   Value mask;
@@ -2014,7 +2018,7 @@ absl::StatusOr<TensorValue> EmitPad(EmitterContext& emitter_ctx,
                      tiled_pad.hlo()->padding_config().dimensions()))) {
     auto [pad_input_dim_size, tile_size, tile_offset, tile_stride, dim_config] =
         sizes;
-    if (dim_config.edge_padding_low() != 0) {
+    if (!allow_low_padding && dim_config.edge_padding_low() != 0) {
       return absl::InvalidArgumentError(absl::StrCat(
           "Low padding is not supported but got edge_padding_low: ",
           dim_config.edge_padding_low()));
@@ -2025,14 +2029,16 @@ absl::StatusOr<TensorValue> EmitPad(EmitterContext& emitter_ctx,
           dim_config.interior_padding()));
     }
 
-    if (dim_config.edge_padding_high() == 0) {
+    bool check_low = dim_config.edge_padding_low() > 0;
+    bool check_high = dim_config.edge_padding_high() > 0;
+    if (!check_low && !check_high) {
       // Skip unpadded dimensions.
       continue;
     }
 
-    TensorValue cmp_1d = EmitDimBoundsMask(
-        b, pad_input_dim_size, tile_size, tile_stride, tile_offset,
-        /*check_low=*/false, /*check_high=*/true);
+    TensorValue cmp_1d =
+        EmitDimBoundsMask(b, pad_input_dim_size, tile_size, tile_stride,
+                          tile_offset, check_low, check_high);
     TensorValue cmp = xtile::BroadcastInDims(b, cmp_1d, tile_sizes,
                                              {static_cast<int64_t>(dim_index)});
     mask = mask ? stablehlo::AndOp::create(b, mask, cmp) : cmp;
@@ -2748,11 +2754,10 @@ EmitTiledHloInstructionImpl(EmitterContext& emitter_ctx,
   if (fusion.IsUserOf(hlo)) {
     ABSL_ASSIGN_OR_RETURN(TileInfo tile_info,
                           TileInfo::Construct(emitter_ctx, tiled_hlo));
-    ABSL_ASSIGN_OR_RETURN(
-        TensorValue parameter,
-        EmitParameterExtract(
-            b, tile_info,
-            emitter_ctx.entry_func().getArgument(fusion.operand_index(hlo))));
+    Value param_arg =
+        emitter_ctx.GetBuffer(BufferKind::kInput, fusion.operand_index(hlo));
+    ABSL_ASSIGN_OR_RETURN(TensorValue parameter,
+                          EmitParameterExtract(b, tile_info, param_arg));
 
     Type loaded_element_type = getElementTypeOrSelf(parameter.getType());
     ABSL_ASSIGN_OR_RETURN(
@@ -2791,6 +2796,10 @@ EmitTiledHloInstructionImpl(EmitterContext& emitter_ctx,
   if (hlo->opcode() == HloOpcode::kGetTupleElement) {
     return emitter_ctx.TiledHloToTensorValue(*tiled_hlo.operand(0),
                                              hlo->tuple_index());
+  }
+  if (!tiled_hlo.hlo_regions().empty()) {
+    return absl::UnimplementedError(absl::StrCat(
+        "Unsupported operation with nested regions ", hlo->ToString()));
   }
   std::vector<Value> operands;
   operands.reserve(hlo->operands().size());
@@ -2958,14 +2967,12 @@ absl::Status EmitTiledScans(EmitterContext& emitter_ctx) {
 
 // Emits the tiles of one program id: computes the tile offsets from
 // `schedule`, emits the fused computation and inserts the root tiles into
-// `output_buffers`.
-absl::Status EmitTilesForProgramId(ImplicitLocOpBuilder& b,
-                                   const HloFusionInstruction& fusion,
-                                   const TiledHloComputation& tiled_computation,
-                                   const Schedule& schedule,
-                                   xtile::EntryFuncOp fn,
-                                   ValueRange output_buffers, Value program_id,
-                                   MLIRContext* mlir_context, bool is_cpu) {
+// `buffers`.
+absl::Status EmitTilesForProgramId(
+    ImplicitLocOpBuilder& b, const HloFusionInstruction& fusion,
+    const TiledHloComputation& tiled_computation, const Schedule& schedule,
+    xtile::EntryFuncOp fn, const KernelBuffers& buffers, Value program_id,
+    MLIRContext* mlir_context, bool is_cpu) {
   const int64_t num_tiles_per_pid = schedule.GetNumTilesPerPid();
   SymbolicExpr count_expr =
       num_tiles_per_pid > 1
@@ -2978,27 +2985,28 @@ absl::Status EmitTilesForProgramId(ImplicitLocOpBuilder& b,
       static_cast<int32_t>(num_tiles_per_pid),
       [&](Value tile_id) -> absl::Status {
         EmitterContext emitter_ctx{
-            b,        &fusion, program_id,        tile_id,
-            schedule, fn,      tiled_computation, is_cpu};
+            b,  &fusion,           program_id, tile_id, schedule,
+            fn, tiled_computation, buffers,    is_cpu};
         int64_t num_stored = 0;
         ABSL_RETURN_IF_ERROR(EmitTile(
             emitter_ctx,
             [&](const TiledHloInstruction& root, int64_t output_index,
                 int64_t result_index, TensorValue value,
                 const TileInfo& tile_info) -> absl::Status {
-              TF_RET_CHECK(result_index < output_buffers.size());
+              TF_RET_CHECK(result_index < buffers.num_outputs());
+              Value output_buffer =
+                  emitter_ctx.GetBuffer(BufferKind::kOutput, result_index);
               ABSL_ASSIGN_OR_RETURN(
                   RootInsertTarget target,
                   EmitRootInsertTarget(emitter_ctx, *root.hlo(), output_index,
-                                       tile_info,
-                                       output_buffers[result_index]));
+                                       tile_info, output_buffer));
               xtile::InsertTileOp::create(
                   b, value, target.buffer, target.offsets,
                   tile_info.padded_tile_sizes(), tile_info.tile_strides());
               ++num_stored;
               return absl::OkStatus();
             }));
-        TF_RET_CHECK(num_stored == static_cast<int64_t>(output_buffers.size()));
+        TF_RET_CHECK(num_stored == buffers.num_outputs());
         return absl::OkStatus();
       });
 }
@@ -3026,10 +3034,10 @@ absl::Status EmitGeneric(ImplicitLocOpBuilder& b,
                                                 schedule, program_id);
 
   const HloComputation* computation = fusion.fused_instructions_computation();
-  ABSL_RETURN_IF_ERROR(EmitTilesForProgramId(
-      b, fusion, tiled_computation, schedule, fn,
-      fn.getInputOutputBuffers().drop_front(computation->num_parameters()),
-      program_id, mlir_context, is_cpu));
+  KernelBuffers buffers(fn, computation->num_parameters());
+  ABSL_RETURN_IF_ERROR(EmitTilesForProgramId(b, fusion, tiled_computation,
+                                             schedule, fn, buffers, program_id,
+                                             mlir_context, is_cpu));
   b.setInsertionPointToEnd(&fn.front());
   b.create<xtile::EntryFuncReturnOp>();
   return absl::OkStatus();

@@ -43,6 +43,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "xla/pjrt/lru_cache.h"
 #include "xla/pjrt/transpose_kernels.h"
+#include "xla/tsl/concurrency/future.h"
 
 namespace xla {
 
@@ -167,6 +168,14 @@ class TransposePlan {
     // on the contiguous side with plane `p` packed at offset `p * size`;
     // full-buffer `Execute()` is not supported.
     bool chunk_leading_dim_as_planes = false;
+
+    // Required byte alignment (1 to 32 KiB, inclusive) for chunk boundaries on
+    // the contiguous side. Requires `chunk_contiguity != kNone`, and no
+    // `input_striding` when `chunk_contiguity == kInput`. When `> 1`, every
+    // chunk's start offset (and every non-final chunk's byte size) is
+    // guaranteed to be a multiple of `chunk_alignment_bytes`; the final chunk's
+    // byte size is also a multiple whenever the total contiguous plane size is.
+    int64_t chunk_alignment_bytes = 1;
 
     // If set, fills every padding byte in the tiled output buffer with this
     // value. When `dest_bits_per_element` is set, the low
@@ -313,6 +322,7 @@ struct TransposePlanCacheKey {
   int num_threads;
   TransposePlan::ChunkContiguity chunk_contiguity;
   bool chunk_leading_dim_as_planes;
+  int64_t chunk_alignment_bytes;
   std::optional<uint8_t> tile_padding;
 
   bool operator==(const TransposePlanCacheKey& other) const = default;
@@ -383,9 +393,8 @@ class ThreadSafeTransposePlanCache {
       return a.hash() == b.hash() && a.key() == b.key();
     }
   };
-  using Cache =
-      LRUCache<HashedKey, absl::StatusOr<std::shared_ptr<TransposePlan>>,
-               PassThroughHash, HashedKeyEq>;
+  using Cache = LRUCache<HashedKey, tsl::Future<std::shared_ptr<TransposePlan>>,
+                         PassThroughHash, HashedKeyEq>;
 
   struct alignas(64) Shard {
     explicit Shard(int capacity) : lru_list(capacity), cache(&lru_list) {}

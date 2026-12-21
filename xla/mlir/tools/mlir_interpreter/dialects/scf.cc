@@ -18,14 +18,20 @@ limitations under the License.
 #include <cassert>   // NOLINT
 #include <cstdint>   // NOLINT
 #include <iterator>  // NOLINT
-#include <memory>    // NOLINT
-#include <utility>   // NOLINT
+#include <limits>
+#include <memory>   // NOLINT
+#include <utility>  // NOLINT
 
+#include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
+#include "llvm/ADT/APInt.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Types.h"
+#include "mlir/Support/DebugStringHelper.h"
 #include "mlir/Support/LLVM.h"
 #include "xla/mlir/tools/mlir_interpreter/dialects/util.h"
 #include "xla/mlir/tools/mlir_interpreter/framework/interpreter.h"
@@ -48,24 +54,78 @@ class ParallelSideChannel : public InterpreterSideChannel {
   SmallVector<InterpreterValue>& results_;
 };
 
+// Takes bounds as raw InterpreterValues (supporting both `index` and signless
+// integer IVs per SCF spec) to validate `iv_type` before reading operands and
+// avoid premature `int64_t` conversion.
 llvm::SmallVector<InterpreterValue> For(InterpreterState& state, scf::ForOp op,
-                                        int64_t lb, int64_t ub, int64_t step,
+                                        const InterpreterValue& lb_val,
+                                        const InterpreterValue& ub_val,
+                                        const InterpreterValue& step_val,
                                         ArrayRef<InterpreterValue> inits) {
+  mlir::Type iv_type = op.getLowerBound().getType();
+  unsigned bitwidth = 0;
+  if (iv_type.isIndex()) {
+    bitwidth = static_cast<unsigned>(state.GetOptions().index_bitwidth);
+  } else if (unsigned width = mlir::cast<IntegerType>(iv_type).getWidth();
+             width == 1 || width == 8 || width == 16 || width == 32 ||
+             width == 64) {
+    bitwidth = width;
+  }
+  if (bitwidth == 0) {
+    state.AddFailure(absl::UnimplementedError(
+        absl::StrCat("unsupported scf.for induction variable type: ",
+                     mlir::debugString(iv_type))));
+    return {};
+  }
+
+  const bool is_unsigned = op.getUnsignedCmp();
+  const llvm::APInt lb(bitwidth, lb_val.AsUInt());
+  const llvm::APInt ub(bitwidth, ub_val.AsUInt());
+  const llvm::APInt step(bitwidth, step_val.AsUInt());
+
+  if (is_unsigned ? step.isZero() : step.isNonPositive()) {
+    state.AddFailure(absl::FailedPreconditionError(
+        "scf.for step must be strictly positive"));
+    return {};
+  }
+
+  auto is_less = [is_unsigned](const llvm::APInt& lhs, const llvm::APInt& rhs) {
+    return is_unsigned ? lhs.ult(rhs) : lhs.slt(rhs);
+  };
+  if (is_less(lb, ub)) {
+    // Per MLIR scf.for semantics, the exit value `lb + n * step` must be
+    // representable in the IV type. Because `lb < ub <= max_val` and
+    // `step > 0`, `(ub - lb - 1)` and `(max_val - lb)` are exact unsigned
+    // distances in two's complement, and the exit value overflows iff
+    // `floor((ub - lb - 1) / step) >= floor((max_val - lb) / step)`.
+    const llvm::APInt max_val = is_unsigned
+                                    ? llvm::APInt::getMaxValue(bitwidth)
+                                    : llvm::APInt::getSignedMaxValue(bitwidth);
+    if ((ub - lb - 1).udiv(step).uge((max_val - lb).udiv(step))) {
+      state.AddFailure(absl::FailedPreconditionError(
+          "scf.for induction variable overflows"));
+      return {};
+    }
+  }
+
   llvm::SmallVector<InterpreterValue> results;
+  results.reserve(inits.size());
   for (int64_t i = 0; i < inits.size(); ++i) {
     results.push_back(GetInitOperand(op.getInitArgs(), i, inits));
   }
 
   auto& region = op->getRegion(0);
-  for (; lb < ub; lb += step) {
+  for (llvm::APInt iv = lb; is_less(iv, ub); iv += step) {
     SmallVector<InterpreterValue> inputs;
-    DispatchScalarType(op.getLowerBound().getType(), [&](auto dummy) {
-      inputs.push_back(InterpreterValue{static_cast<decltype(dummy)>(lb)});
+    inputs.reserve(1 + results.size());
+    state.DispatchScalarType(iv_type, [&](auto dummy) {
+      inputs.push_back(
+          InterpreterValue{static_cast<decltype(dummy)>(iv.getZExtValue())});
     });
     llvm::copy(results, std::back_inserter(inputs));
     results = Interpret(state, region, inputs);
     if (state.HasFailure()) {
-      break;
+      return {};
     }
   }
   return results;
@@ -90,14 +150,38 @@ llvm::SmallVector<InterpreterValue> ForAll(
   auto lbs = ReplaceDynamicVals(op.getStaticLowerBound(), dynamic_lower_bounds);
   auto ubs = ReplaceDynamicVals(op.getStaticUpperBound(), dynamic_upper_bounds);
   auto steps = ReplaceDynamicVals(op.getStaticStep(), dynamic_steps);
+  // Static bounds/steps come from 64-bit MLIR attributes and must be narrowed
+  // to 32-bit index semantics before computing `iter_sizes`.
+  if (state.GetOptions().index_bitwidth == IndexBitWidth::k32) {
+    auto narrow = [](SmallVector<int64_t>& vals) {
+      for (int64_t& val : vals) {
+        val = static_cast<int32_t>(val);
+      }
+    };
+    narrow(lbs);
+    narrow(ubs);
+    narrow(steps);
+  }
 
   SmallVector<int64_t> iter_sizes;
   for (auto [lb, ub, step] : llvm::zip(lbs, ubs, steps)) {
-    if (step == 0) {
+    if (step <= 0) {
       state.AddFailure("invalid step");
       return {};
     }
-    iter_sizes.push_back((ub - lb + (step - 1)) / step);
+    if (ub <= lb) {
+      iter_sizes.push_back(0);
+      continue;
+    }
+    const uint64_t count =
+        (static_cast<uint64_t>(ub) - static_cast<uint64_t>(lb) - 1) /
+            static_cast<uint64_t>(step) +
+        1;
+    if (count > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+      state.AddFailure("scf.forall trip count overflows int64_t");
+      return {};
+    }
+    iter_sizes.push_back(static_cast<int64_t>(count));
   }
 
   // Make a fake buffer view to abuse its index iterator.
@@ -105,7 +189,10 @@ llvm::SmallVector<InterpreterValue> ForAll(
   for (const auto& indices : view.Indices()) {
     SmallVector<InterpreterValue> args;
     for (auto [i, lb, step] : llvm::zip(indices, lbs, steps)) {
-      args.push_back(InterpreterValue{i * step + lb});
+      const int64_t iv = static_cast<int64_t>(static_cast<uint64_t>(lb) +
+                                              static_cast<uint64_t>(i) *
+                                                  static_cast<uint64_t>(step));
+      args.push_back(state.MakeIndex(iv));
     }
     llvm::copy(outs, std::back_inserter(args));
 
@@ -159,7 +246,7 @@ llvm::SmallVector<InterpreterValue> Parallel(InterpreterState& state,
   for (const auto& indices : iter.Indices()) {
     SmallVector<InterpreterValue> iter_args;
     for (auto [i, lb, step] : llvm::zip(indices, lbs, steps)) {
-      iter_args.push_back(InterpreterValue{i * step + lb});
+      iter_args.push_back(state.MakeIndex(i * step + lb));
     }
 
     // Execute the region. It has no results.

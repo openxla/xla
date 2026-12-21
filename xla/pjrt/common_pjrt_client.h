@@ -84,20 +84,24 @@ TransferIncarnations(
     int src_process_index, int dst_process_index,
     const absl::flat_hash_map<TaskId, IncarnationId>& incarnations);
 
+struct CommonPjRtClientArgs {
+  PjRtPlatformId platform_id;
+  std::string platform_name;
+  std::string platform_version;
+  int process_index;
+  std::shared_ptr<const xla::PjRtTopologyDescription> topology;
+  PjRtRawClientRef absl_nonnull raw_client;
+  std::shared_ptr<KeyValueStoreInterface> kv_store;
+  std::optional<PjRtPluginAttributes> plugin_attributes = std::nullopt;
+  std::optional<LinearizeThrottler::Options> throttler_options = std::nullopt;
+  std::optional<TiledLinearizer::ParallelismOptions> tiled_linearizer_options =
+      std::nullopt;
+};
+
 // A common base class for Pjrt clients based on raw buffers.
 class CommonPjRtClient : public PjRtClient {
  public:
-  CommonPjRtClient(
-      PjRtPlatformId platform_id, std::string platform_name,
-      std::string platform_version, int process_index,
-      std::shared_ptr<const xla::PjRtTopologyDescription> topology,
-      PjRtRawClientRef absl_nonnull raw_client,
-      std::shared_ptr<KeyValueStoreInterface> kv_store,
-      std::optional<PjRtPluginAttributes> plugin_attributes = std::nullopt,
-      std::optional<LinearizeThrottler::Options> throttler_options =
-          std::nullopt,
-      std::optional<TiledLinearizer::ParallelismOptions>
-          tiled_linearizer_options = std::nullopt);
+  explicit CommonPjRtClient(CommonPjRtClientArgs args);
 
   ~CommonPjRtClient() override;
 
@@ -1406,6 +1410,11 @@ class CommonPjRtRawBufferImpl : public PjRtRawBuffer {
       PjRtDeviceEventRefVector dependencies) {
     return std::nullopt;
   }
+
+  // Records any lazily created allocation event for this buffer on the calling
+  // thread before deferring a transfer, so the deferred transfer does not pick
+  // up a false dependency on work enqueued in the meantime.
+  virtual void MaterializeAllocationEvent() {}
 
   void ScheduleCopyTo(
       PjRtDeviceEventRefVector transfer_dependency_events,

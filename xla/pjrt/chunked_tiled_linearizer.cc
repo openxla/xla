@@ -51,22 +51,31 @@ TiledLinearizer::CreateChunkedTransposePlan(
     int64_t offset_alignment, int64_t size_alignment,
     bool split_wide_elements_into_32bit_planes) {
   if (target_chunk_bytes <= 0 || !device_shape.IsArray() ||
-      !device_shape.is_static() || !device_shape.has_layout() ||
-      !host_shape.IsArray() || !host_shape.is_static() ||
+      !device_shape.has_layout() || !host_shape.IsArray() ||
+      !host_shape.is_static() ||
       host_shape.element_type() != device_shape.element_type() ||
       host_shape.dimensions() != device_shape.dimensions()) {
     return nullptr;
   }
   const Layout& device_layout = device_shape.layout();
-  if (device_layout.tail_padding_alignment_in_elements() != 1 ||
-      !device_layout.split_configs().empty() ||
-      device_layout.dynamic_shape_metadata_prefix_bytes() != 0 ||
+  if (!device_layout.split_configs().empty() ||
       device_layout.has_physical_shape()) {
     return nullptr;
   }
   absl::Span<int64_t const> dims = device_shape.dimensions();
   absl::Span<int64_t const> minor_to_major = device_layout.minor_to_major();
   if (dims.empty() || minor_to_major.size() != dims.size()) {
+    return nullptr;
+  }
+  offset_alignment = std::max<int64_t>(1, offset_alignment);
+  size_alignment = std::max(offset_alignment, size_alignment);
+  // On H2D, `prefix_bytes` is prepended to chunk 0's first-plane DMA and shifts
+  // all subsequent chunk/plane offsets.
+  const int64_t prefix_bytes =
+      device_layout.dynamic_shape_metadata_prefix_bytes();
+  CHECK_GE(prefix_bytes, 0);
+  if (is_h2d && (prefix_bytes % offset_alignment != 0 ||
+                 prefix_bytes % size_alignment != 0)) {
     return nullptr;
   }
   const int64_t total_device_bytes = ShapeUtil::ArraySize(device_shape);
@@ -108,6 +117,7 @@ TiledLinearizer::CreateChunkedTransposePlan(
   TransposePlan::Options options;
   options.elem_size_in_bytes = elem_byte_width;
   options.chunk_leading_dim_as_planes = has_planes;
+  options.chunk_alignment_bytes = size_alignment;
   if (has_planes && (element_type == F64 || element_type == C128)) {
     options.transformation = is_h2d ? TransposePlan::Transformation::kF64ToEf57
                                     : TransposePlan::Transformation::kEf57ToF64;
@@ -194,23 +204,19 @@ TiledLinearizer::CreateChunkedTransposePlan(
     return nullptr;
   }
   std::shared_ptr<TransposePlan> plan = *std::move(cached);
-  offset_alignment = std::max<int64_t>(1, offset_alignment);
-  size_alignment =
-      std::max(offset_alignment, std::max<int64_t>(1, size_alignment));
-  if (offset_alignment > 1 || size_alignment > 1) {
-    for (int i = 0; i < plan->Parallelism(); ++i) {
-      const int64_t offset = is_h2d ? plan->OutputChunkOffsetBytes(i)
-                                    : plan->InputChunkOffsetBytes(i);
-      const int64_t size =
-          is_h2d ? plan->OutputChunkSizeBytes(i) : plan->InputChunkSizeBytes(i);
-      if (offset % offset_alignment != 0 || size % size_alignment != 0) {
-        return nullptr;
-      }
-    }
+  const int last_chunk = plan->Parallelism() - 1;
+  const int64_t tiled_bytes =
+      plan->NumChunkPlanes() *
+      ((is_h2d ? plan->OutputChunkOffsetBytes(last_chunk)
+               : plan->InputChunkOffsetBytes(last_chunk)) +
+       (is_h2d ? plan->OutputChunkSizeBytes(last_chunk)
+               : plan->InputChunkSizeBytes(last_chunk)));
+  const int64_t tail_pad_bytes = total_device_bytes - tiled_bytes;
+  CHECK_GE(tail_pad_bytes, 0);
+  // Multi-plane layouts pack planes back-to-back without inter-plane padding.
+  if (has_planes && tail_pad_bytes > 0) {
+    return nullptr;
   }
-  DCHECK(!has_planes ||
-         plan->NumChunkPlanes() * plan->ChunkPlaneStrideBytes() ==
-             total_device_bytes);
   return plan;
 }
 

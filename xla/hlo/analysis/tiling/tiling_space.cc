@@ -98,6 +98,18 @@ bool HasIndexWiseVariadic(const HloFusionAdaptor& fusion) {
                         });
 }
 
+bool IsTiledDimension(TilingSpace::DimensionSemantics type) {
+  switch (type) {
+    case TilingSpace::DimensionSemantics::kParallel:
+    case TilingSpace::DimensionSemantics::kSequential:
+      return true;
+    case TilingSpace::DimensionSemantics::kReplica:
+    case TilingSpace::DimensionSemantics::kWindowIndex:
+      return false;
+  }
+  LOG(FATAL) << "Unexpected DimensionSemantics: " << static_cast<int>(type);
+}
+
 // Returns true if a valid tiling has to cover the full size of `dim` with one
 // tile.
 bool RequiresFullDimensionTile(const TilingSpace::DimensionInfo& dim) {
@@ -191,6 +203,8 @@ std::string TilingSpace::DimensionInfo::ToString() const {
     type_str = "parallel";
   } else if (type == DimensionSemantics::kReplica) {
     type_str = "replica";
+  } else if (type == DimensionSemantics::kWindowIndex) {
+    type_str = "window";
   }
   ss << id << " type: " << type_str << " size: " << dimension_size;
   if (tile_size.has_value()) {
@@ -198,6 +212,15 @@ std::string TilingSpace::DimensionInfo::ToString() const {
   }
   ss << " dim ID:" << dim_position << " hlo: " << HloPtrToString(hlo);
   return ss.str();
+}
+
+bool TilingSpace::RTVarInfo::is_index_tensor() const {
+  if (!index_vector_slice.has_value() || hlo == nullptr) {
+    return false;
+  }
+  int64_t rank = hlo->shape().dimensions().size();
+  int64_t num_index_dims = rank - (index_vector_slice->dim < rank ? 1 : 0);
+  return num_index_dims > 0;
 }
 
 void TilingSpace::AppendDimension(const HloInstruction* hlo,
@@ -208,15 +231,17 @@ void TilingSpace::AppendDimension(const HloInstruction* hlo,
   hlo_to_dimension_[std::make_pair(hlo, dim_position)] = &dimensions_.back();
 }
 
-void TilingSpace::AppendRTVar(const HloInstruction* hlo, int64_t operand_id,
-                              const HloInstruction* rt_var,
-                              int64_t upper_bound) {
+void TilingSpace::AppendRTVar(
+    const HloInstruction* hlo, int64_t operand_id, const HloInstruction* rt_var,
+    int64_t upper_bound,
+    std::optional<RTVarInfo::IndexVectorSlice> index_vector_slice) {
   rt_vars_.push_back(RTVarInfo{
       static_cast<int64_t>(rt_vars_.size()),
       Interval{0, upper_bound},
       rt_var,
+      index_vector_slice,
   });
-  hlo_to_rt_var_[std::make_pair(hlo, operand_id)] = &rt_vars_.back();
+  hlo_to_rt_var_[std::make_pair(hlo, operand_id)].push_back(&rt_vars_.back());
 }
 
 absl::Status TilingSpace::ProcessInstruction(const HloInstruction& hlo) {
@@ -227,6 +252,9 @@ absl::Status TilingSpace::ProcessInstruction(const HloInstruction& hlo) {
       break;
     case HloOpcode::kReduce:
       ProcessReduce(hlo);
+      break;
+    case HloOpcode::kReduceWindow:
+      ProcessReduceWindow(hlo);
       break;
     case HloOpcode::kAllGather:
       // TODO(b/579307586): Remove collective-specific check once phase-based
@@ -493,6 +521,18 @@ void TilingSpace::ProcessDynamicIndex(const HloInstruction& hlo) {
   }
 }
 
+void TilingSpace::ProcessReduceWindow(const HloInstruction& hlo) {
+  const auto* reduce_window = Cast<HloReduceWindowInstruction>(&hlo);
+  const int64_t output_rank = GetFirstShape(reduce_window).dimensions().size();
+  for (const auto& [dim, window_dim] :
+       llvm::enumerate(reduce_window->window().dimensions())) {
+    if (window_dim.size() > 1) {
+      AppendDimension(&hlo, output_rank + dim, window_dim.size(),
+                      DimensionSemantics::kWindowIndex);
+    }
+  }
+}
+
 absl::Status TilingSpace::ProcessGather(const HloInstruction& hlo) {
   const auto* gather = Cast<HloGatherInstruction>(&hlo);
   const GatherDimensionNumbers& dnums = gather->gather_dimension_numbers();
@@ -510,7 +550,9 @@ absl::Status TilingSpace::ProcessGather(const HloInstruction& hlo) {
   int64_t slice_size = gather->gather_slice_sizes()[indexed_dim];
   const Shape& operand_shape = gather->operand(0)->shape();
   AppendRTVar(&hlo, /*operand_id=*/1, gather->operand(1),
-              operand_shape.dimensions(indexed_dim) - slice_size);
+              operand_shape.dimensions(indexed_dim) - slice_size,
+              RTVarInfo::IndexVectorSlice{/*dim=*/dnums.index_vector_dim(),
+                                          /*index=*/0});
   return absl::OkStatus();
 }
 
@@ -593,10 +635,21 @@ bool TilingSpace::HasPerPeerBuffer(const HloInstruction& hlo,
 }
 
 std::optional<const TilingSpace::RTVarInfo*> TilingSpace::GetRTVarInfo(
+    const HloInstruction& hlo, int64_t operand_id,
+    int64_t index_vector_coord) const {
+  auto it = hlo_to_rt_var_.find(std::make_pair(&hlo, operand_id));
+  if (it == hlo_to_rt_var_.end() || index_vector_coord < 0 ||
+      index_vector_coord >= static_cast<int64_t>(it->second.size())) {
+    return std::nullopt;
+  }
+  return it->second[index_vector_coord];
+}
+
+absl::Span<const TilingSpace::RTVarInfo* const> TilingSpace::GetRTVarInfos(
     const HloInstruction& hlo, int64_t operand_id) const {
   auto it = hlo_to_rt_var_.find(std::make_pair(&hlo, operand_id));
   if (it == hlo_to_rt_var_.end()) {
-    return std::nullopt;
+    return {};
   }
   return it->second;
 }
@@ -617,13 +670,13 @@ llvm::SmallVector<int64_t, 4> TilingSpace::ExpandTileSizes(
   full_tile_sizes.reserve(dimensions_.size());
   size_t tile_size_index = 0;
   for (const DimensionInfo& dim : dimensions_) {
-    if (dim.type == DimensionSemantics::kReplica) {
+    if (!IsTiledDimension(dim.type)) {
       full_tile_sizes.push_back(1);
     } else {
       CHECK_LT(tile_size_index, tile_sizes.size())
           << "Too few tile sizes provided for TilingSpace: got "
           << tile_sizes.size() << " ([" << absl::StrJoin(tile_sizes, ", ")
-          << "]), expected one per non-replica dimension.\n"
+          << "]), expected one per tiled dimension.\n"
           << ToString();
       full_tile_sizes.push_back(tile_sizes[tile_size_index++]);
     }
@@ -631,7 +684,7 @@ llvm::SmallVector<int64_t, 4> TilingSpace::ExpandTileSizes(
   CHECK_EQ(tile_size_index, tile_sizes.size())
       << "Too many tile sizes provided for TilingSpace: got "
       << tile_sizes.size() << " ([" << absl::StrJoin(tile_sizes, ", ")
-      << "]), expected " << tile_size_index << " non-replica dimensions.\n"
+      << "]), expected " << tile_size_index << " tiled dimensions.\n"
       << ToString();
   return full_tile_sizes;
 }
@@ -823,8 +876,6 @@ std::unique_ptr<TilingSpace> TilingSpace::Clone(
 
   cloned->dimensions_ = dimensions_;
   cloned->hlo_to_dimension_.reserve(hlo_to_dimension_.size());
-  // Populating an unordered map from another unordered map is order-independent
-  // since keys are unique and elements are only accessed via direct lookups.
   // NOLINTNEXTLINE
   for (const auto& [key, dim_ptr] : hlo_to_dimension_) {
     cloned->hlo_to_dimension_[key] = &cloned->dimensions_[dim_ptr->id.value()];
@@ -832,11 +883,13 @@ std::unique_ptr<TilingSpace> TilingSpace::Clone(
 
   cloned->rt_vars_ = rt_vars_;
   cloned->hlo_to_rt_var_.reserve(hlo_to_rt_var_.size());
-  // Populating an unordered map from another unordered map is order-independent
-  // since keys are unique and elements are only accessed via direct lookups.
   // NOLINTNEXTLINE
-  for (const auto& [key, rt_var_ptr] : hlo_to_rt_var_) {
-    cloned->hlo_to_rt_var_[key] = &cloned->rt_vars_[rt_var_ptr->id];
+  for (const auto& [key, rt_var_ptrs] : hlo_to_rt_var_) {
+    auto& cloned_vec = cloned->hlo_to_rt_var_[key];
+    cloned_vec.reserve(rt_var_ptrs.size());
+    for (const RTVarInfo* rt_var_ptr : rt_var_ptrs) {
+      cloned_vec.push_back(&cloned->rt_vars_[rt_var_ptr->id]);
+    }
   }
 
   cloned->tiled_roots_.reserve(tiled_roots_.size());
@@ -1069,7 +1122,7 @@ TilingSpace::GetCandidateTilings(
   }
   std::vector<llvm::SmallVector<int64_t, 4>> candidates = {{}};
   for (const DimensionInfo& dim : dimensions_) {
-    if (dim.type == DimensionSemantics::kReplica) {
+    if (!IsTiledDimension(dim.type)) {
       continue;
     }
     ABSL_ASSIGN_OR_RETURN(std::vector<int64_t> possible_tile_sizes,
