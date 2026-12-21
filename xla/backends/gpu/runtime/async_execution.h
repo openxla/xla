@@ -16,8 +16,10 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_RUNTIME_ASYNC_EXECUTION_H_
 #define XLA_BACKENDS_GPU_RUNTIME_ASYNC_EXECUTION_H_
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
@@ -143,6 +145,12 @@ class AsyncExecution {
     return collective_;
   }
 
+  // Set by a collective launched in this scope whose communicator needs the
+  // async-done to call AsyncDone; never reset.
+  const std::shared_ptr<std::atomic<bool>>& requires_async_done() const {
+    return requires_async_done_;
+  }
+
  private:
   struct PoolState {
     EventPool pool{[](se::StreamExecutor* e) { return e->CreateEvent(); }};
@@ -153,6 +161,8 @@ class AsyncExecution {
 
   mutable absl::Mutex mutex_;
   std::optional<CollectiveCommKey> collective_ ABSL_GUARDED_BY(mutex_);
+  std::shared_ptr<std::atomic<bool>> requires_async_done_ =
+      std::make_shared<std::atomic<bool>>(false);
 };
 
 // Map from AsyncExecutionId to shared AsyncExecution, used during

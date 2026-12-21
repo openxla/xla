@@ -197,9 +197,10 @@ absl::Status MoriCommunicator::Barrier(const Executor& executor) {
   return se::gpu::ToStatus(facade_->RunBarrier(AsHipStream(stream)));
 }
 
-void MoriCommunicator::SetAsync(bool is_async) {
+bool MoriCommunicator::SetAsync(bool is_async) {
   VLOG(3) << "SetAsync(" << is_async << "): " << ToString();
   is_async_ = is_async;
+  return is_async_;
 }
 
 absl::Status MoriCommunicator::AsyncDone(const Executor& executor) {

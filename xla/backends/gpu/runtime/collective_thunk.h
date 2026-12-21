@@ -16,7 +16,9 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_RUNTIME_COLLECTIVE_THUNK_H_
 #define XLA_BACKENDS_GPU_RUNTIME_COLLECTIVE_THUNK_H_
 
+#include <atomic>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -133,9 +135,12 @@ class CollectiveThunk : public Command {
   CollectivesMode collectives_mode() const { return collectives_mode_; }
   const CollectiveConfig& collective_config() const { return config(); }
 
-  // Marks this collective as launched inside an async start/done scope.
-  void set_async(bool is_async) { is_async_ = is_async; }
-  bool is_async() const { return is_async_; }
+  // Marks this collective as launched inside an async start/done scope. The
+  // flag is set once its communicator needs the async-done to call AsyncDone.
+  void set_async(std::shared_ptr<std::atomic<bool>> requires_async_done) {
+    requires_async_done_ = std::move(requires_async_done);
+  }
+  bool is_async() const { return requires_async_done_ != nullptr; }
 
   // Returns the clique key used by this collective thunk at run time.
   absl::StatusOr<GpuCliqueKey> GetCliqueKey(const ExecuteParams& params) const;
@@ -234,7 +239,7 @@ class CollectiveThunk : public Command {
 
   CommunicationId communication_id_;
   CollectivesMode collectives_mode_;
-  bool is_async_ = false;
+  std::shared_ptr<std::atomic<bool>> requires_async_done_;
 
   // Device assignment is owned by PjRtExecutable and never changes between
   // thunk executions, and replica groups are baked into the thunk at compile

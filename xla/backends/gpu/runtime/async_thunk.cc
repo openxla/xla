@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/backends/gpu/runtime/async_thunk.h"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <iterator>
@@ -61,7 +62,7 @@ void RegisterNestedCollective(ThunkSequence& thunks,
   for (std::unique_ptr<Thunk>& thunk : thunks) {
     thunk->Walk([&](Thunk* nested) {
       if (auto* collective = dynamic_cast<CollectiveThunk*>(nested)) {
-        collective->set_async(true);
+        collective->set_async(async_execution.requires_async_done());
         async_execution.SetCollective(
             {collective->collective_config(), collective->communication_id()});
       }
@@ -378,21 +379,21 @@ absl::Status AsyncDoneThunk::ExecuteOnStream(const ExecuteParams& params) {
   ABSL_RETURN_IF_ERROR(
       async_execution_->Done(params.execution_scoped_state, params.stream));
 
-  if (params.collective_params == nullptr ||
+  if (!async_execution_->requires_async_done()->load(
+          std::memory_order_relaxed) ||
+      params.collective_params == nullptr ||
       params.collective_cliques == nullptr) {
     return absl::OkStatus();
   }
 
   if (auto nested = async_execution_->collective()) {
-    auto clique_key = GetCollectiveGpuCliqueKey(
-        *params.collective_params, nested->config, nested->communication_id);
-    if (!clique_key.ok()) {
-      return Internal("Failed to get collective GPU clique key");
-    }
     ABSL_ASSIGN_OR_RETURN(
-        auto comm,
-        params.collective_cliques->GetComm(
-            *clique_key, params.collective_params->global_device_id));
+        GpuCliqueKey clique_key,
+        GetCollectiveGpuCliqueKey(*params.collective_params, nested->config,
+                                  nested->communication_id));
+    ABSL_ASSIGN_OR_RETURN(
+        auto comm, params.collective_cliques->GetComm(
+                       clique_key, params.collective_params->global_device_id));
     ABSL_RETURN_IF_ERROR(comm->AsyncDone(GpuCollectives::On(*params.stream)));
   }
   return absl::OkStatus();
