@@ -20,10 +20,6 @@
 # whole-archives into libmori_cco.so). The device wrapper
 # device/cco_device_wrapper.cpp is excluded here — like the shmem device
 # wrapper, it is JIT/prebuilt into bitcode elsewhere, not part of this lib.
-#
-# The ccoProxy host engine (cco_proxy_engine.hip.cpp, CMake BUILD_CCO_PROXY) is
-# not built: cco_proxy_engine_stub.cpp provides its entry points instead, and
-# ccoDevCommCreate then rejects proxy queues.
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 
 package(default_visibility = ["//visibility:public"])
