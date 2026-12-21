@@ -5959,18 +5959,34 @@ absl::Status AlgebraicSimplifierVisitor::HandleBroadcast(
   }
   if (options_.enable_broadcast_degenerate_dimension() &&
       ShapeUtil::HasDegenerateDimensions(operand->shape())) {
-    auto new_operand = operand->AddInstruction(HloInstruction::CreateReshape(
-        ShapeUtil::DropDegenerateDimensions(operand->shape()), operand));
-    std::vector<int64_t> new_dims;
-    new_dims.reserve(new_operand->shape().dimensions().size());
+    // Do not drop size-1 dimensions that carry tiled sharding on either the
+    // operand or the broadcast output; removing them forces SPMD partitioning
+    // to replicate those dimensions before re-sharding at the broadcast.
+    bool has_sharded_degenerate_dim = false;
     for (int64_t i = 0; i < operand->shape().dimensions().size(); ++i) {
-      if (operand->shape().dimensions(i) != 1) {
-        new_dims.push_back(dims[i]);
+      if (operand->shape().dimensions(i) == 1 &&
+          ((operand->has_sharding() && operand->sharding().IsTiled() &&
+            operand->sharding().dimension(i) > 1) ||
+           (broadcast->has_sharding() && broadcast->sharding().IsTiled() &&
+            broadcast->sharding().dimension(dims[i]) > 1))) {
+        has_sharded_degenerate_dim = true;
+        break;
       }
     }
-    return ReplaceWithNewInstruction(
-        broadcast, HloInstruction::CreateBroadcast(broadcast->shape(),
-                                                   new_operand, new_dims));
+    if (!has_sharded_degenerate_dim) {
+      auto new_operand = operand->AddInstruction(HloInstruction::CreateReshape(
+          ShapeUtil::DropDegenerateDimensions(operand->shape()), operand));
+      std::vector<int64_t> new_dims;
+      new_dims.reserve(new_operand->shape().dimensions().size());
+      for (int64_t i = 0; i < operand->shape().dimensions().size(); ++i) {
+        if (operand->shape().dimensions(i) != 1) {
+          new_dims.push_back(dims[i]);
+        }
+      }
+      return ReplaceWithNewInstruction(
+          broadcast, HloInstruction::CreateBroadcast(broadcast->shape(),
+                                                     new_operand, new_dims));
+    }
   }
   return absl::OkStatus();
 }
