@@ -1300,11 +1300,11 @@ TEST_P(TileAnalysisTest, ScanWithLoop) {
   )"));
 }
 
-// Tests for index-wise variadic instructions (currently: multi-operand
+// Tests for instructions with independent outputs (currently: multi-operand
 // all-gather). Such an instruction is consumed through one `get-tuple-element`
 // per output, and is tiled as a single `TiledHloInstruction` holding one tile
 // per output.
-class IndexWiseVariadicTileAnalysisTest : public TileAnalysisTestBase {
+class IndependentOutputsTileAnalysisTest : public TileAnalysisTestBase {
  protected:
   static std::vector<const TiledHloInstruction*> FindAll(
       const TiledHloComputation& tiled_computation, HloOpcode opcode) {
@@ -1326,7 +1326,7 @@ class IndexWiseVariadicTileAnalysisTest : public TileAnalysisTestBase {
   }
 };
 
-TEST_F(IndexWiseVariadicTileAnalysisTest,
+TEST_F(IndependentOutputsTileAnalysisTest,
        VariadicAllGatherIsTiledAsOneNodeWithPerOutputTiles) {
   ASSERT_OK_AND_ASSIGN(const TiledHloComputation tiled_computation,
                        ParseAndTile(R"hlo(
@@ -1407,7 +1407,7 @@ TEST_F(IndexWiseVariadicTileAnalysisTest,
   EXPECT_EQ(tiled_computation.roots()[1]->tile(), ag->tile(1));
 }
 
-TEST_F(IndexWiseVariadicTileAnalysisTest,
+TEST_F(IndependentOutputsTileAnalysisTest,
        VariadicAllGatherConsumedByGetTupleElementAndConvert) {
   ASSERT_OK_AND_ASSIGN(const TiledHloComputation tiled_computation,
                        ParseAndTile(R"hlo(
@@ -1449,7 +1449,7 @@ TEST_F(IndexWiseVariadicTileAnalysisTest,
   }
 }
 
-TEST_F(IndexWiseVariadicTileAnalysisTest,
+TEST_F(IndependentOutputsTileAnalysisTest,
        VariadicAllGatherWithIdenticalOperandShapes) {
   ASSERT_OK_AND_ASSIGN(const TiledHloComputation tiled_computation,
                        ParseAndTile(R"hlo(
@@ -1490,7 +1490,7 @@ TEST_F(IndexWiseVariadicTileAnalysisTest,
   EXPECT_EQ(FindAll(tiled_computation, HloOpcode::kParameter).size(), 3);
 }
 
-TEST_F(IndexWiseVariadicTileAnalysisTest,
+TEST_F(IndependentOutputsTileAnalysisTest,
        VariadicAllGatherWithGeneralOperandExtentAndDotProducers) {
   ASSERT_OK_AND_ASSIGN(const TiledHloComputation tiled_computation,
                        ParseAndTile(R"hlo(
@@ -1526,7 +1526,7 @@ TEST_F(IndexWiseVariadicTileAnalysisTest,
   EXPECT_EQ(FindAll(tiled_computation, HloOpcode::kDot).size(), 2);
 }
 
-TEST_F(IndexWiseVariadicTileAnalysisTest,
+TEST_F(IndependentOutputsTileAnalysisTest,
        VariadicAllGatherWithUnconsumedOutputIsRejected) {
   EXPECT_THAT(
       ParseAndTile(R"hlo(
@@ -1568,14 +1568,14 @@ constexpr absl::string_view kVariadicAllGatherMultiUseHlo = R"hlo(
       ROOT fusion = (f32[4,8], f32[2,4]) fusion(p0, p1), kind=kCustom, calls=f
     })hlo";
 
-TEST_F(IndexWiseVariadicTileAnalysisTest,
+TEST_F(IndependentOutputsTileAnalysisTest,
        VariadicAllGatherWithIncompatibleTilesIsRejected) {
   EXPECT_THAT(ParseAndTile(kVariadicAllGatherMultiUseHlo, {1, 2, 1, 4}),
               StatusIs(absl::StatusCode::kUnimplemented,
                        HasSubstr("multiple incompatible tiles")));
 }
 
-TEST_F(IndexWiseVariadicTileAnalysisTest,
+TEST_F(IndependentOutputsTileAnalysisTest,
        VariadicReduceScatterIsTiledAsOneNodeWithPerOutputTiles) {
   ASSERT_OK_AND_ASSIGN(const TiledHloComputation tiled_computation,
                        ParseAndTile(R"hlo(
@@ -1640,7 +1640,7 @@ TEST_F(IndexWiseVariadicTileAnalysisTest,
   EXPECT_EQ(rs->tile(1), tiled_computation.roots()[1]->tile());
 }
 
-TEST_F(IndexWiseVariadicTileAnalysisTest,
+TEST_F(IndependentOutputsTileAnalysisTest,
        VariadicReduceScatterConsumedByGetTupleElementAndConvert) {
   ASSERT_OK_AND_ASSIGN(const TiledHloComputation tiled_computation,
                        ParseAndTile(R"hlo(
@@ -1686,7 +1686,7 @@ TEST_F(IndexWiseVariadicTileAnalysisTest,
   }
 }
 
-TEST_F(IndexWiseVariadicTileAnalysisTest,
+TEST_F(IndependentOutputsTileAnalysisTest,
        VariadicReduceScatterWithDotProducers) {
   ASSERT_OK_AND_ASSIGN(const TiledHloComputation tiled_computation,
                        ParseAndTile(R"hlo(
@@ -1745,8 +1745,8 @@ TEST_F(IndexWiseVariadicTileAnalysisTest,
 
 TEST_F(SameShapeMultiOutputFusionTileAnalysisTest,
        VariadicReduceIsTiledAsOneNode) {
-  // A variadic reduce is not index-wise: its outputs are computed together.
-  // Its GTE roots must resolve to a single tiled node.
+  // A variadic reduce does not have independent outputs: its outputs are
+  // computed together. Its GTE roots must resolve to a single tiled node.
   ASSERT_OK_AND_ASSIGN(const TiledHloComputation tiled_computation,
                        ParseAndTile(R"hlo(
     add_pair {
