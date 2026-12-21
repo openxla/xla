@@ -1224,6 +1224,19 @@ void PjRtRawClient::ScheduleRemoteSend(
   usage_event_promise.SetError(error);
 }
 
+absl::StatusOr<PjRtDeviceEventRef>
+PjRtRawClient::CreateDeviceEventIgnoringError(LocalDeviceId local_device_id,
+                                              int memory_kind_id,
+                                              PjRtDeviceEventRef event,
+                                              absl::string_view debug_info) {
+  ABSL_ASSIGN_OR_RETURN(
+      (auto [promise, barrier]),
+      CreateLinkedEventPromise(local_device_id, memory_kind_id, debug_info));
+  event.AndThen(
+      [promise = std::move(promise)]() mutable { promise.SetReady(); });
+  return std::move(barrier);
+}
+
 void PjRtRawClientInterface::Quiesce() { vtable->quiesce(this); }
 
 PjRtAsyncWorkRunnerInterface* PjRtRawClientInterface::async_work_runner()
@@ -1344,6 +1357,22 @@ absl::StatusOr<PjRtDeviceEventRef> PjRtRawClientInterface::CreateDeviceEvent(
         }
       });
   return std::move(event);
+}
+
+absl::StatusOr<PjRtDeviceEventRef>
+PjRtRawClientInterface::CreateDeviceEventIgnoringError(
+    LocalDeviceId local_device_id, int memory_kind_id, PjRtDeviceEventRef event,
+    absl::string_view debug_info) {
+  if (auto* cpp = down_cast<PjRtRawClient>()) {
+    return cpp->CreateDeviceEventIgnoringError(local_device_id, memory_kind_id,
+                                               std::move(event), debug_info);
+  }
+  ABSL_ASSIGN_OR_RETURN(
+      (auto [promise, barrier]),
+      CreateLinkedEventPromise(local_device_id, memory_kind_id, debug_info));
+  event.AndThen(
+      [promise = std::move(promise)]() mutable { promise.SetReady(); });
+  return std::move(barrier);
 }
 
 absl::StatusOr<PjRtDeviceEventRef>

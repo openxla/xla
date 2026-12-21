@@ -76,6 +76,8 @@ limitations under the License.
 #include "xla/pjrt/proto/compile_options.pb.h"
 #include "xla/pjrt/raw_buffer.h"
 #include "xla/pjrt/raw_pjrt_client.h"
+#include "xla/pjrt/se/buffer_sequencing_event.h"
+#include "xla/pjrt/se/event_pool.h"
 #include "xla/pjrt/se/local_device_state.h"
 #include "xla/pjrt/se/stream_executor_executable.h"
 #include "xla/pjrt/se/stream_executor_platform_id_mapping.h"
@@ -1685,6 +1687,72 @@ TEST(PjRtStreamExecutorClientTest,
       std::move(fulfill_cb), std::move(backing_raw)));
   EXPECT_OK(read_future.Await());
   EXPECT_THAT(dst, ElementsAre(20, 30));
+}
+
+TEST(PjRtStreamExecutorClientTest,
+     CreateDeviceEventIgnoringErrorForwardsRecordedEventBeforeCompletion) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client, GetClient());
+  PjRtMemorySpace* memory_space = client->memory_spaces()[0];
+  LocalDeviceId device_id = memory_space->devices()[0]->local_device_id();
+  auto* raw_client =
+      client->raw_client()->down_cast<PjRtStreamExecutorRawClient>();
+  ASSERT_NE(raw_client, nullptr);
+  ASSERT_OK_AND_ASSIGN(LocalDeviceState * local_device,
+                       raw_client->GetLocalDeviceState(device_id));
+
+  BufferSequencingEventRef src =
+      BufferSequencingEvent::Create(client->async_work_runner());
+  ASSERT_OK_AND_ASSIGN(PjRtDeviceEventRef barrier,
+                       client->raw_client()->CreateDeviceEventIgnoringError(
+                           device_id, memory_space->kind_id(),
+                           PjRtDeviceEventRef(src.CopyRef()), "test_barrier"));
+  auto barrier_se = barrier.down_cast<BufferSequencingEvent>();
+  ASSERT_TRUE(barrier_se);
+  EXPECT_FALSE(barrier_se->IsDefined());
+  EXPECT_FALSE(barrier_se.IsAvailable());
+
+  se::Stream* stream = local_device->compute_stream();
+  ASSERT_OK_AND_ASSIGN(
+      EventPool::Handle handle,
+      local_device->event_pool().AllocateEvent(stream->parent()));
+  local_device->event_pool().ThenRecordEvent(stream, handle);
+  src->SetSequencingEvent(std::move(handle), stream);
+
+  EXPECT_TRUE(barrier_se->IsDefined());
+  EXPECT_FALSE(barrier_se->IsPredeterminedError());
+  EXPECT_FALSE(barrier_se.IsAvailable());
+  std::unique_ptr<se::Stream> other_stream =
+      local_device->BorrowStreamFromPool();
+  barrier_se->WaitForEventOnStream(other_stream.get());
+  local_device->ReturnStreamToPool(std::move(other_stream));
+
+  src.SetError(absl::InternalError("async failure"));
+  EXPECT_TRUE(barrier_se.IsConcrete());
+  EXPECT_FALSE(barrier_se->IsPredeterminedError());
+}
+
+TEST(PjRtStreamExecutorClientTest,
+     CreateDeviceEventIgnoringErrorResolvesOkOnPredeterminedError) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client, GetClient());
+  PjRtMemorySpace* memory_space = client->memory_spaces()[0];
+  LocalDeviceId device_id = memory_space->devices()[0]->local_device_id();
+  auto* raw_client =
+      client->raw_client()->down_cast<PjRtStreamExecutorRawClient>();
+  ASSERT_NE(raw_client, nullptr);
+
+  BufferSequencingEventRef src =
+      BufferSequencingEvent::Create(client->async_work_runner());
+  ASSERT_OK_AND_ASSIGN(PjRtDeviceEventRef barrier,
+                       client->raw_client()->CreateDeviceEventIgnoringError(
+                           device_id, memory_space->kind_id(),
+                           PjRtDeviceEventRef(src.CopyRef()), "test_barrier"));
+  auto barrier_se = barrier.down_cast<BufferSequencingEvent>();
+  ASSERT_TRUE(barrier_se);
+
+  raw_client->SetEventAsError(src, absl::CancelledError("cancelled"));
+  tsl::BlockUntilReady(barrier_se.GetAsyncValue());
+  EXPECT_TRUE(barrier_se.IsConcrete());
+  EXPECT_FALSE(barrier_se->IsPredeterminedError());
 }
 
 }  // namespace

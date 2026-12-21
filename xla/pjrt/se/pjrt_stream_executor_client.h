@@ -376,6 +376,10 @@ class PjRtStreamExecutorRawClient : public PjRtRawClient {
       LocalDeviceId local_device_id, int memory_kind_id,
       Future<> dependency) override;
 
+  absl::StatusOr<PjRtDeviceEventRef> CreateDeviceEventIgnoringError(
+      LocalDeviceId local_device_id, int memory_kind_id,
+      PjRtDeviceEventRef event, absl::string_view debug_info) override;
+
   PjRtDeviceEventRef CreateErrorDeviceEvent(absl::Status error);
 
   absl::Status DmaMap(void* data, size_t buffer_size) override;

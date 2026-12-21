@@ -25,6 +25,7 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -37,6 +38,8 @@ limitations under the License.
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/barrier.h"
+#include "absl/synchronization/notification.h"
 #include "absl/types/span.h"
 #include "benchmark/benchmark.h"  // IWYU pragma: keep
 #include "tsl/profiler/lib/scoped_memory_debug_annotation.h"
@@ -49,6 +52,7 @@ limitations under the License.
 #include "xla/layout_util.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
+#include "xla/pjrt/abstract_tracked_device_buffer.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_raw_client.h"
 #include "xla/pjrt/c/pjrt_c_api_status_utils.h"
@@ -63,12 +67,14 @@ limitations under the License.
 #include "xla/pjrt/plugin/xla_cpu/xla_cpu_pjrt_client.h"
 #include "xla/pjrt/raw_buffer.h"
 #include "xla/pjrt/raw_pjrt_client.h"
+#include "xla/pjrt/strided_gather.h"
 #include "xla/primitive_util.h"
 #include "xla/runtime/device_id.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/tsl/concurrency/async_value_ref.h"
 #include "xla/tsl/concurrency/ref_count.h"
+#include "xla/tsl/platform/env.h"
 #include "xla/types.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
@@ -77,6 +83,7 @@ namespace xla {
 namespace {
 
 using ::absl_testing::IsOk;
+using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
@@ -1930,6 +1937,1065 @@ TEST(CommonPjRtClientTest,
   EXPECT_EQ(ext_ref->OpaqueDeviceMemoryDataPointer(), nullptr);
   EXPECT_THAT(ext_ref->WaitUntilBufferReadyOnStream(/*stream=*/0),
               StatusIs(absl::StatusCode::kUnimplemented));
+}
+
+class SliceLeaseTest : public ::testing::Test {
+ protected:
+  using SliceAccess = PjRtBuffer::SliceAccess;
+
+  struct PendingWrite {
+    std::unique_ptr<PjRtBuffer> buffer;
+    Future<> writable;
+    Promise<> done;
+  };
+
+  void SetUp() override {
+    ASSERT_OK_AND_ASSIGN(client_, GetXlaPjrtCpuClient(CpuClientOptions{}));
+    device_ = client_->addressable_devices()[0];
+    ASSERT_OK_AND_ASSIGN(memory_space_, device_->default_memory_space());
+  }
+
+  absl::StatusOr<std::unique_ptr<PjRtBuffer>> MakeS32Buffer(
+      absl::Span<const int32_t> values,
+      PjRtMemorySpace* memory_space = nullptr) {
+    // Keep `literal` alive until ready; SwapMemorySpace copies asynchronously.
+    Literal literal = LiteralUtil::CreateR1<int32_t>(values);
+    ABSL_ASSIGN_OR_RETURN(
+        std::unique_ptr<PjRtBuffer> buffer,
+        client_->BufferFromHostLiteral(
+            literal, memory_space != nullptr ? memory_space : memory_space_));
+    ABSL_RETURN_IF_ERROR(buffer->GetReadyFuture().Await());
+    return buffer;
+  }
+
+  absl::StatusOr<std::unique_ptr<PjRtBuffer>> MakeTrackedS32Buffer(
+      absl::Span<int32_t> backing, absl::Notification* deleted) {
+    return client_->CreateViewOfDeviceBuffer(
+        backing.data(),
+        ShapeUtil::MakeShape(S32, {static_cast<int64_t>(backing.size())}),
+        memory_space_, [deleted] { deleted->Notify(); },
+        /*stream=*/std::nullopt, /*is_mutable=*/true);
+  }
+
+  absl::StatusOr<std::vector<int32_t>> ReadS32(PjRtBuffer* buffer) {
+    ABSL_ASSIGN_OR_RETURN(std::shared_ptr<Literal> lit,
+                          buffer->ToLiteral().Await());
+    absl::Span<const int32_t> data = lit->data<int32_t>();
+    return std::vector<int32_t>(data.begin(), data.end());
+  }
+
+  absl::StatusOr<PendingWrite> StartExternalWrite(PjRtBuffer* target) {
+    PendingWrite write;
+    Future<> done_future;
+    std::tie(write.done, done_future) = MakePromise();
+    ABSL_ASSIGN_OR_RETURN(write.buffer,
+                          target->DonateToExternalWrite(
+                              [&write, done_future = std::move(done_future)](
+                                  PjRtRawBufferRef, Future<> writable) mutable {
+                                write.writable = std::move(writable);
+                                return std::move(done_future);
+                              }));
+    return write;
+  }
+
+  absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> CompileHlo(
+      absl::string_view hlo) {
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
+                          ParseAndReturnUnverifiedModule(hlo, {}));
+    return client_->CompileAndLoad(XlaComputation(module->ToProto()),
+                                   CompileOptions{});
+  }
+
+  std::unique_ptr<PjRtClient> client_;
+  PjRtDevice* device_ = nullptr;
+  PjRtMemorySpace* memory_space_ = nullptr;
+};
+
+TEST_F(SliceLeaseTest, ReadLeaseInheritsParentElementTypeAndLayout) {
+  const Layout col_major = LayoutUtil::MakeLayout({0, 1});
+  Literal literal = LiteralUtil::CreateR2<int32_t>({{1, 2, 3}, {4, 5, 6}})
+                        .Relayout(col_major);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> parent,
+      client_->BufferFromHostLiteral(literal, memory_space_, &col_major));
+
+  // Column-major layout stores columns [1, 4], [2, 5], [3, 6] contiguously.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(8, {2, 2}, SliceAccess::kRead));
+
+  EXPECT_FALSE(parent->IsDeleted());
+  EXPECT_EQ(slice->element_type(), S32);
+  EXPECT_EQ(slice->on_device_shape().layout(), col_major);
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> lit,
+                       slice->ToLiteral().Await());
+  EXPECT_EQ(*lit, LiteralUtil::CreateR2<int32_t>({{2, 3}, {5, 6}}));
+}
+
+TEST_F(SliceLeaseTest, DeletingParentInvalidatesIdleAliasAndFreesBacking) {
+  alignas(64) int32_t backing[4] = {10, 20, 30, 40};
+  absl::Notification deleted;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeTrackedS32Buffer(backing, &deleted));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(8, {2}, SliceAccess::kWrite));
+
+  parent->Delete();
+
+  EXPECT_TRUE(deleted.HasBeenNotified());
+  EXPECT_TRUE(slice->IsDeleted());
+  EXPECT_THAT(ReadS32(slice.get()),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(StartExternalWrite(slice.get()),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(slice->GetReadyFuture().Await(),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(slice->Bitcast(U8, {8}, /*device_layout=*/nullptr),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_F(SliceLeaseTest,
+       DeletingParentInvalidatesAliasAfterCompletedInPlaceWrite) {
+  alignas(64) int32_t backing[4] = {1, 2, 3, 4};
+  absl::Notification deleted;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeTrackedS32Buffer(backing, &deleted));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(8, {2}, SliceAccess::kWrite));
+  ASSERT_OK_AND_ASSIGN(PendingWrite write, StartExternalWrite(slice.get()));
+  write.done.Set();
+  ASSERT_OK(write.buffer->GetReadyFuture().Await());
+
+  parent.reset();
+
+  EXPECT_TRUE(deleted.HasBeenNotified());
+  EXPECT_TRUE(write.buffer->IsDeleted());
+}
+
+TEST_F(SliceLeaseTest, DeletingParentKeepsBackingUntilInFlightReadFinishes) {
+  alignas(64) int32_t backing[4] = {10, 20, 30, 40};
+  absl::Notification deleted;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeTrackedS32Buffer(backing, &deleted));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(8, {2}, SliceAccess::kRead));
+  auto [dst_promise, dst_future] = MakePromise<void*>();
+  Future<> read = slice->CopyRawToHostFuture(std::move(dst_future), 0, 8);
+
+  parent->Delete();
+
+  EXPECT_TRUE(slice->IsDeleted());
+  EXPECT_FALSE(deleted.HasBeenNotified());
+  int32_t out[2] = {0, 0};
+  dst_promise.Set(out);
+  ASSERT_OK(read.Await());
+  EXPECT_THAT(out, ElementsAre(30, 40));
+  deleted.WaitForNotification();
+}
+
+TEST_F(SliceLeaseTest,
+       DeletingParentKeepsBackingUntilInFlightExternalWriteFinishes) {
+  alignas(64) int32_t backing[4] = {1, 2, 3, 4};
+  absl::Notification deleted;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeTrackedS32Buffer(backing, &deleted));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(0, {2}, SliceAccess::kWrite));
+  ASSERT_OK_AND_ASSIGN(PendingWrite write, StartExternalWrite(slice.get()));
+
+  parent->Delete();
+
+  EXPECT_TRUE(write.buffer->IsDeleted());
+  EXPECT_FALSE(deleted.HasBeenNotified());
+  write.done.Set();
+  EXPECT_TRUE(deleted.HasBeenNotified());
+}
+
+TEST_F(SliceLeaseTest,
+       DeletingParentKeepsBackingUntilExternalReferenceDropped) {
+  alignas(64) int32_t backing[4] = {1, 2, 3, 4};
+  absl::Notification deleted;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeTrackedS32Buffer(backing, &deleted));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(0, {2}, SliceAccess::kRead));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer::ExternalReference> ext_ref,
+                       slice->AcquireExternalReference());
+
+  parent->Delete();
+
+  EXPECT_TRUE(slice->IsDeleted());
+  EXPECT_FALSE(deleted.HasBeenNotified());
+  ext_ref.reset();
+  EXPECT_TRUE(deleted.HasBeenNotified());
+}
+
+TEST_F(SliceLeaseTest, DeletingParentWaitsForActiveAliasHold) {
+  alignas(64) int32_t backing[4] = {1, 2, 3, 4};
+  absl::Notification deleted;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeTrackedS32Buffer(backing, &deleted));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(0, {2}, SliceAccess::kWrite));
+  auto* common_slice = absl::down_cast<CommonPjRtBuffer*>(slice.get());
+  std::optional<CommonPjRtBuffer::ScopedHold> hold;
+  hold.emplace(
+      common_slice->GetBufferWithHold(CommonPjRtBuffer::ScopedHold::kUsage));
+  ASSERT_TRUE(hold->ok());
+
+  absl::Notification delete_started;
+  absl::Notification delete_done;
+  std::atomic<bool> hold_released = false;
+  std::unique_ptr<tsl::Thread> deleter(tsl::Env::Default()->StartThread(
+      tsl::ThreadOptions{}, "delete_parent", [&] {
+        delete_started.Notify();
+        parent->Delete();
+        EXPECT_TRUE(hold_released.load(std::memory_order_acquire));
+        EXPECT_TRUE(deleted.HasBeenNotified());
+        delete_done.Notify();
+      }));
+
+  delete_started.WaitForNotification();
+  EXPECT_FALSE(delete_done.HasBeenNotified());
+  EXPECT_FALSE(deleted.HasBeenNotified());
+  hold_released.store(true, std::memory_order_release);
+  hold.reset();
+  deleter.reset();
+
+  EXPECT_TRUE(slice->IsDeleted());
+}
+
+TEST_F(SliceLeaseTest, DeletingParentConcurrentlyWithAliasDestruction) {
+  alignas(64) int32_t backing[4] = {1, 2, 3, 4};
+  absl::Notification deleted;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeTrackedS32Buffer(backing, &deleted));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(0, {2}, SliceAccess::kRead));
+  auto* barrier = new absl::Barrier(2);
+  {
+    std::unique_ptr<tsl::Thread> deleter(tsl::Env::Default()->StartThread(
+        tsl::ThreadOptions{}, "delete_parent", [&] {
+          if (barrier->Block()) {
+            delete barrier;
+          }
+          parent->Delete();
+        }));
+    if (barrier->Block()) {
+      delete barrier;
+    }
+    slice.reset();
+  }
+
+  EXPECT_TRUE(deleted.HasBeenNotified());
+}
+
+TEST_F(SliceLeaseTest, DeletingParentDuringAliasBitcastFreesBacking) {
+  alignas(64) int32_t backing[4] = {1, 2, 3, 4};
+  absl::Notification deleted;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeTrackedS32Buffer(backing, &deleted));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(0, {2}, SliceAccess::kRead));
+  auto* barrier = new absl::Barrier(2);
+  absl::StatusOr<std::unique_ptr<PjRtBuffer>> bitcast;
+  {
+    std::unique_ptr<tsl::Thread> deleter(tsl::Env::Default()->StartThread(
+        tsl::ThreadOptions{}, "delete_parent", [&] {
+          if (barrier->Block()) {
+            delete barrier;
+          }
+          parent->Delete();
+          EXPECT_TRUE(deleted.HasBeenNotified());
+        }));
+    if (barrier->Block()) {
+      delete barrier;
+    }
+    bitcast = slice->Bitcast(U32, {2}, /*device_layout=*/nullptr);
+  }
+
+  EXPECT_TRUE(!bitcast.ok() || (*bitcast)->IsDeleted());
+}
+
+TEST_F(SliceLeaseTest, DeletingParentDuringAliasControlDependencyFreesBacking) {
+  alignas(64) int32_t backing[4] = {1, 2, 3, 4};
+  absl::Notification deleted;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeTrackedS32Buffer(backing, &deleted));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(0, {2}, SliceAccess::kWrite));
+  auto* barrier = new absl::Barrier(2);
+  absl::StatusOr<std::unique_ptr<PjRtBuffer>> donated;
+  {
+    std::unique_ptr<tsl::Thread> deleter(tsl::Env::Default()->StartThread(
+        tsl::ThreadOptions{}, "delete_parent", [&] {
+          if (barrier->Block()) {
+            delete barrier;
+          }
+          parent->Delete();
+          EXPECT_TRUE(deleted.HasBeenNotified());
+        }));
+    if (barrier->Block()) {
+      delete barrier;
+    }
+    donated = slice->DonateWithControlDependency(Future<>(absl::OkStatus()));
+  }
+
+  EXPECT_TRUE(!donated.ok() || (*donated)->IsDeleted());
+}
+
+TEST_F(SliceLeaseTest,
+       AliasSurvivesInPlaceParentDonationUntilFinalParentDeleted) {
+  alignas(64) int32_t backing[4] = {1, 2, 3, 4};
+  absl::Notification deleted;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeTrackedS32Buffer(backing, &deleted));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(8, {2}, SliceAccess::kRead));
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> donated,
+      parent->DonateWithControlDependency(Future<>(absl::OkStatus())));
+
+  EXPECT_FALSE(slice->IsDeleted());
+  EXPECT_FALSE(deleted.HasBeenNotified());
+  donated->Delete();
+  EXPECT_TRUE(slice->IsDeleted());
+  EXPECT_TRUE(deleted.HasBeenNotified());
+}
+
+TEST_F(SliceLeaseTest, ReleaseDeviceMemoryOwnershipRejectsActiveParentLease) {
+  alignas(64) int32_t backing[4] = {1, 2, 3, 4};
+  absl::Notification deleted;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeTrackedS32Buffer(backing, &deleted));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(0, {2}, SliceAccess::kRead));
+
+  EXPECT_THAT(parent->ReleaseDeviceMemoryOwnership(
+                  /*wait_for_operations_to_complete=*/false),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(parent->ReleaseDeviceMemoryOwnership(
+                  /*wait_for_operations_to_complete=*/true),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_FALSE(parent->IsDeleted());
+  EXPECT_FALSE(slice->IsDeleted());
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> joined,
+                       parent->JoinLeasedSlice(slice.get()));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer::ExternalReference> ref,
+                       joined->ReleaseDeviceMemoryOwnership(
+                           /*wait_for_operations_to_complete=*/true));
+  EXPECT_FALSE(deleted.HasBeenNotified());
+  ref.reset();
+  EXPECT_TRUE(deleted.HasBeenNotified());
+}
+
+TEST_F(SliceLeaseTest,
+       ReleaseDeviceMemoryOwnershipAndLeaseSliceAreMutuallyExclusive) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeS32Buffer({1, 2, 3, 4}));
+  auto* barrier = new absl::Barrier(2);
+  absl::StatusOr<std::unique_ptr<PjRtBuffer::ExternalReference>> released;
+  absl::StatusOr<std::unique_ptr<PjRtBuffer>> leased;
+  {
+    std::unique_ptr<tsl::Thread> releaser(tsl::Env::Default()->StartThread(
+        tsl::ThreadOptions{}, "release_parent", [&] {
+          if (barrier->Block()) {
+            delete barrier;
+          }
+          released = parent->ReleaseDeviceMemoryOwnership(
+              /*wait_for_operations_to_complete=*/false);
+        }));
+    if (barrier->Block()) {
+      delete barrier;
+    }
+    leased = parent->LeaseSlice(0, {2}, SliceAccess::kRead);
+  }
+
+  EXPECT_NE(released.ok(), leased.ok());
+  if (leased.ok()) {
+    EXPECT_FALSE((*leased)->IsDeleted());
+    EXPECT_THAT(released, StatusIs(absl::StatusCode::kInvalidArgument));
+  } else {
+    EXPECT_THAT(leased, StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+}
+
+TEST_F(SliceLeaseTest, MakeUndonatableOnParentInvalidatesAlias) {
+  alignas(64) int32_t backing[4] = {1, 2, 3, 4};
+  absl::Notification deleted;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeTrackedS32Buffer(backing, &deleted));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(0, {2}, SliceAccess::kRead));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> undonatable,
+                       absl::down_cast<CommonPjRtClient*>(client_.get())
+                           ->MakeUndonatable(std::move(parent)));
+
+  EXPECT_TRUE(slice->IsDeleted());
+  EXPECT_FALSE(deleted.HasBeenNotified());
+  undonatable.reset();
+  EXPECT_TRUE(deleted.HasBeenNotified());
+}
+
+TEST_F(SliceLeaseTest, ExecuteDonationFallbackOnParentInvalidatesAlias) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtLoadedExecutable> executable,
+                       CompileHlo(R"hlo(
+    HloModule fallback, input_output_alias={ {}: (0, {}, may-alias) }
+    ENTRY main {
+      p0 = s32[4]{0} parameter(0)
+      ROOT out = s32[4]{0} add(p0, s32[4]{0} constant({1, 1, 1, 1}))
+    }
+  )hlo"));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeS32Buffer({1, 2, 3, 4}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(0, {2}, SliceAccess::kRead));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer::ExternalReference> ext_ref,
+                       parent->AcquireExternalReference());
+
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<std::unique_ptr<PjRtBuffer>> outs,
+      executable->ExecuteSharded({parent.get()}, device_, ExecuteOptions{}));
+
+  EXPECT_TRUE(parent->IsDeleted());
+  EXPECT_TRUE(slice->IsDeleted());
+  EXPECT_OK(outs[0]->GetReadyFuture().Await());
+}
+
+TEST_F(SliceLeaseTest, ReadLeaseWaitsForParentDefinition) {
+  auto [gate_promise, gate_future] = MakePromise();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> initial,
+                       MakeS32Buffer({1, 2, 3, 4}));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> parent,
+      initial->DonateWithControlDependency(std::move(gate_future)));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(8, {2}, SliceAccess::kRead));
+
+  EXPECT_FALSE(slice->GetReadyFuture().IsReady());
+  gate_promise.Set();
+  EXPECT_THAT(ReadS32(slice.get()), IsOkAndHolds(ElementsAre(3, 4)));
+}
+
+TEST_F(SliceLeaseTest, OverlappingReadLeasesShareRangeUntilEachReleases) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeS32Buffer({1, 2, 3, 4}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> first,
+                       parent->LeaseSlice(0, {2}, SliceAccess::kRead));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> second,
+                       parent->LeaseSlice(4, {2}, SliceAccess::kRead));
+
+  first.reset();
+
+  EXPECT_OK(parent->LeaseSlice(0, {1}, SliceAccess::kWrite));
+  EXPECT_THAT(parent->LeaseSlice(4, {1}, SliceAccess::kWrite),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+}
+
+TEST_F(SliceLeaseTest, WriteLeaseRejectsOverlappingNonEmptyLeases) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeS32Buffer({1, 2, 3, 4}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> write_lease,
+                       parent->LeaseSlice(4, {2}, SliceAccess::kWrite));
+
+  EXPECT_THAT(parent->LeaseSlice(0, {2}, SliceAccess::kRead),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(parent->LeaseSlice(8, {2}, SliceAccess::kWrite),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_OK(parent->LeaseSlice(4, {0}, SliceAccess::kWrite));
+}
+
+TEST_F(SliceLeaseTest, JoinWriteSliceWaitsForPendingWrite) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeS32Buffer({1, 2, 3, 4}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(4, {2}, SliceAccess::kWrite));
+  auto [gate_promise, gate_future] = MakePromise();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> src,
+                       MakeS32Buffer({20, 30}));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> gated_src,
+      src->DonateWithControlDependency(std::move(gate_future)));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> written,
+                       gated_src->CopyToMemorySpace(slice.get()));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> joined,
+                       parent->JoinLeasedSlice(written.get()));
+
+  EXPECT_TRUE(parent->IsDeleted());
+  EXPECT_TRUE(written->IsDeleted());
+  EXPECT_FALSE(joined->GetReadyFuture().IsReady());
+  EXPECT_OK(joined->LeaseSlice(4, {2}, SliceAccess::kWrite));
+  gate_promise.Set();
+  EXPECT_THAT(ReadS32(joined.get()), IsOkAndHolds(ElementsAre(1, 20, 30, 4)));
+}
+
+TEST_F(SliceLeaseTest, JoinWriteSlicePropagatesWriteError) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeS32Buffer({1, 2, 3, 4}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(0, {2}, SliceAccess::kWrite));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> failed,
+                       slice->DonateWithControlDependency(
+                           Future<>(absl::UnavailableError("failed"))));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> joined,
+                       parent->JoinLeasedSlice(failed.get()));
+
+  EXPECT_THAT(joined->GetReadyFuture().Await(),
+              StatusIs(absl::StatusCode::kUnavailable));
+}
+
+TEST_F(SliceLeaseTest, JoinReadSliceOrdersPendingReadBeforeLaterMutation) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeS32Buffer({1, 2, 3, 4}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(0, {2}, SliceAccess::kRead));
+  auto [dst_promise, dst_future] = MakePromise<void*>();
+  Future<> read = slice->CopyRawToHostFuture(std::move(dst_future), 0, 8);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> joined,
+                       parent->JoinLeasedSlice(slice.get()));
+  ASSERT_OK_AND_ASSIGN(PendingWrite write, StartExternalWrite(joined.get()));
+
+  EXPECT_FALSE(write.writable.IsReady());
+  dst_promise.Set(absl::CancelledError("read cancelled"));
+  EXPECT_OK(write.writable.Await());
+  write.done.Set();
+  EXPECT_OK(write.buffer->GetReadyFuture().Await());
+}
+
+TEST_F(SliceLeaseTest, JoinReadSliceDoesNotBlockParentReadiness) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeS32Buffer({1, 2, 3, 4}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(0, {2}, SliceAccess::kRead));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer::RawBufferUsage> reader,
+                       slice->AcquireRawBufferUsage());
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> joined,
+                       parent->JoinLeasedSlice(slice.get()));
+
+  EXPECT_TRUE(joined->GetReadyFuture().IsReady());
+}
+
+TEST_F(SliceLeaseTest, WriteLeaseWaitsForInFlightPriorRead) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeS32Buffer({1, 2, 3, 4}));
+  auto [dst_promise, dst_future] = MakePromise<void*>();
+  Future<> read = parent->CopyRawToHostFuture(std::move(dst_future), 0, 16);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(0, {2}, SliceAccess::kWrite));
+  ASSERT_OK_AND_ASSIGN(PendingWrite write, StartExternalWrite(slice.get()));
+
+  EXPECT_FALSE(write.writable.IsReady());
+  dst_promise.Set(absl::CancelledError("read cancelled"));
+  EXPECT_OK(write.writable.Await());
+  write.done.Set();
+}
+
+TEST_F(SliceLeaseTest, WriteLeaseSucceedsAfterFailedPriorRead) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeS32Buffer({1, 2, 3, 4}));
+  auto [dst_promise, dst_future] = MakePromise<void*>();
+  Future<> read = parent->CopyRawToHostFuture(std::move(dst_future), 0, 16);
+  dst_promise.Set(absl::CancelledError("read cancelled"));
+  ASSERT_THAT(read.Await(), StatusIs(absl::StatusCode::kCancelled));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(8, {2}, SliceAccess::kWrite));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> src,
+                       MakeS32Buffer({30, 40}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> written,
+                       src->CopyToMemorySpace(slice.get()));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> joined,
+                       parent->JoinLeasedSlice(written.get()));
+
+  EXPECT_THAT(ReadS32(joined.get()), IsOkAndHolds(ElementsAre(1, 2, 30, 40)));
+}
+
+TEST_F(SliceLeaseTest, DonatingExecuteWithActiveLeaseReturnsUnimplemented) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtLoadedExecutable> executable,
+                       CompileHlo(R"hlo(
+    HloModule add_one, input_output_alias={ {}: (0, {}, must-alias) }
+    ENTRY main {
+      p0 = s32[4]{0} parameter(0)
+      ROOT out = s32[4]{0} add(p0, s32[4]{0} constant({1, 1, 1, 1}))
+    }
+  )hlo"));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeS32Buffer({1, 2, 3, 4}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(0, {4}, SliceAccess::kWrite));
+
+  EXPECT_THAT(
+      executable->ExecuteSharded({parent.get()}, device_, ExecuteOptions{}),
+      StatusIs(absl::StatusCode::kUnimplemented));
+  EXPECT_FALSE(parent->IsDeleted());
+  EXPECT_FALSE(slice->IsDeleted());
+}
+
+TEST_F(SliceLeaseTest, WriteLeaseSurvivesInPlaceDonations) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeS32Buffer({1, 2, 3, 4}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> s0,
+                       parent->LeaseSlice(4, {2}, SliceAccess::kWrite));
+  const int32_t kHostData[2] = {10, 20};
+  const int64_t kDims[1] = {2};
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> s1,
+      client_->BufferFromHostBuffer(
+          kHostData, S32, kDims, /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableUntilTransferCompletes,
+          /*on_done_with_host_buffer=*/nullptr, s0.get(),
+          /*device_layout=*/nullptr));
+  ASSERT_OK(s1->GetReadyFuture().Await());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> patch, MakeS32Buffer({25}));
+  StridedGather::Spec spec = {
+      .element_size = 4,
+      .counts = {1},
+      .src_byte_offset = 4,
+      .src_byte_size = 8,
+      .src_byte_strides = {4},
+  };
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> s2,
+                       s1->UpdateSlice(StridedGather(spec), patch.get()));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> s3,
+                       s2->CopyToMemorySpace(s2.get()));
+  ASSERT_OK_AND_ASSIGN(PendingWrite write, StartExternalWrite(s3.get()));
+  write.done.Set();
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> joined,
+                       parent->JoinLeasedSlice(write.buffer.get()));
+
+  EXPECT_THAT(ReadS32(joined.get()), IsOkAndHolds(ElementsAre(1, 10, 25, 4)));
+}
+
+TEST_F(SliceLeaseTest, CopyFromPinnedHostReadLeaseToSwapWriteLease) {
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * pinned_space,
+      device_->memory_space_by_kind(PinnedHostMemorySpace::kKind));
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * swap_space,
+                       device_->memory_space_by_kind(SwapMemorySpace::kKind));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> pinned,
+                       MakeS32Buffer({11, 22, 33, 44}, pinned_space));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> swap,
+                       MakeS32Buffer({1, 2, 3, 4}, swap_space));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> pinned_slice,
+                       pinned->LeaseSlice(4, {2}, SliceAccess::kRead));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> swap_slice,
+                       swap->LeaseSlice(8, {2}, SliceAccess::kWrite));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> written,
+                       pinned_slice->CopyToMemorySpace(swap_slice.get()));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> pinned_joined,
+                       pinned->JoinLeasedSlice(pinned_slice.get()));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> swap_joined,
+                       swap->JoinLeasedSlice(written.get()));
+
+  EXPECT_OK(pinned_joined->GetReadyFuture().Await());
+  EXPECT_THAT(ReadS32(swap_joined.get()),
+              IsOkAndHolds(ElementsAre(1, 2, 22, 33)));
+}
+
+TEST_F(SliceLeaseTest, DeletedSliceReleasesRangeOncePendingOperationFinishes) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeS32Buffer({1, 2, 3, 4}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(0, {2}, SliceAccess::kWrite));
+  auto [gate_promise, gate_future] = MakePromise();
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> pending,
+      slice->DonateWithControlDependency(std::move(gate_future)));
+
+  pending.reset();
+
+  EXPECT_THAT(parent->LeaseSlice(0, {2}, SliceAccess::kRead),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  gate_promise.Set(absl::CancelledError("aborted"));
+  EXPECT_OK(parent->LeaseSlice(0, {2}, SliceAccess::kWrite));
+  EXPECT_OK(parent->GetReadyFuture().Await());
+}
+
+TEST_F(SliceLeaseTest, DeletedSliceReleasesRangeOnceExternalReferenceDropped) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeS32Buffer({1, 2, 3, 4}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(0, {2}, SliceAccess::kRead));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer::ExternalReference> ext_ref,
+                       slice->AcquireExternalReference());
+
+  slice->Delete();
+
+  EXPECT_THAT(parent->LeaseSlice(0, {2}, SliceAccess::kWrite),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  ext_ref.reset();
+  EXPECT_OK(parent->LeaseSlice(0, {2}, SliceAccess::kWrite));
+}
+
+TEST_F(SliceLeaseTest, ReadLeaseRejectsDonation) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeS32Buffer({1, 2, 3, 4}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> src, MakeS32Buffer({9, 9}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(0, {2}, SliceAccess::kRead));
+
+  EXPECT_THAT(StartExternalWrite(slice.get()),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(src->CopyToMemorySpace(slice.get()),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(slice->DonateWithControlDependency(Future<>(absl::OkStatus())),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_FALSE(slice->IsDeleted());
+}
+
+TEST_F(SliceLeaseTest, ExecuteRejectsLeasedSlice) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtLoadedExecutable> read_exec,
+                       CompileHlo(R"hlo(
+    HloModule add_one
+    ENTRY main {
+      p0 = s32[2]{0} parameter(0)
+      ROOT out = s32[2]{0} add(p0, s32[2]{0} constant({1, 1}))
+    }
+  )hlo"));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtLoadedExecutable> donate_exec,
+                       CompileHlo(R"hlo(
+    HloModule add_one_alias, input_output_alias={ {}: (0, {}, must-alias) }
+    ENTRY main {
+      p0 = s32[2]{0} parameter(0)
+      ROOT out = s32[2]{0} add(p0, s32[2]{0} constant({1, 1}))
+    }
+  )hlo"));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeS32Buffer({1, 2, 3, 4}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> read_slice,
+                       parent->LeaseSlice(0, {2}, SliceAccess::kRead));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> write_slice,
+                       parent->LeaseSlice(8, {2}, SliceAccess::kWrite));
+
+  EXPECT_THAT(
+      read_exec->ExecuteSharded({read_slice.get()}, device_, ExecuteOptions{}),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(
+      read_exec->ExecuteSharded({write_slice.get()}, device_, ExecuteOptions{}),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(donate_exec->ExecuteSharded({write_slice.get()}, device_,
+                                          ExecuteOptions{}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_FALSE(read_slice->IsDeleted());
+  EXPECT_FALSE(write_slice->IsDeleted());
+}
+
+TEST_F(SliceLeaseTest, ReadLeaseSurvivesBitcast) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeS32Buffer({1, 2, 3, 4}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(0, {2}, SliceAccess::kRead));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> bitcasted,
+                       slice->Bitcast(U8, {8}, /*device_layout=*/nullptr));
+
+  EXPECT_OK(parent->JoinLeasedSlice(bitcasted.get()));
+}
+
+TEST_F(SliceLeaseTest, BitcastRejectsBufferWithExternalReference) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> buffer,
+                       MakeS32Buffer({1, 2, 3, 4}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer::ExternalReference> ext_ref,
+                       buffer->AcquireExternalReference());
+
+  EXPECT_THAT(buffer->Bitcast(U32, {4}, /*device_layout=*/nullptr),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("external reference")));
+  EXPECT_FALSE(buffer->IsDeleted());
+}
+
+TEST_F(SliceLeaseTest, LeaseSliceRejectsOutOfBoundsRange) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeS32Buffer({1, 2, 3, 4}));
+
+  EXPECT_THAT(parent->LeaseSlice(-4, {2}, SliceAccess::kRead),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(parent->LeaseSlice(12, {2}, SliceAccess::kRead),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_F(SliceLeaseTest, LeaseSliceRejectsInvalidDims) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeS32Buffer({1, 2, 3, 4}));
+
+  EXPECT_THAT(parent->LeaseSlice(0, {2, 1}, SliceAccess::kRead),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(parent->LeaseSlice(0, {-1}, SliceAccess::kRead),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(
+      parent->LeaseSlice(0, {Shape::kUnboundedSize}, SliceAccess::kRead),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_F(SliceLeaseTest, LeaseSliceRejectsIneligibleParent) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeS32Buffer({1, 2, 3, 4}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(0, {2}, SliceAccess::kWrite));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> dynamic,
+      client_->CreateUninitializedBuffer(ShapeUtil::MakeShape(S32, {4}, {true}),
+                                         memory_space_));
+  auto* common_client = absl::down_cast<CommonPjRtClient*>(client_.get());
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> unbacked,
+      common_client->DefineBuffer(
+          std::make_shared<const Shape>(ShapeUtil::MakeShape(S32, {4})),
+          memory_space_, /*raw_buffer=*/{}, /*definition_device_events=*/{}));
+
+  EXPECT_THAT(
+      slice->LeaseSlice(0, {1}, SliceAccess::kRead),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("leased slice")));
+  parent->Delete();
+  EXPECT_THAT(dynamic->LeaseSlice(0, {2}, SliceAccess::kRead),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(unbacked->LeaseSlice(0, {2}, SliceAccess::kRead),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(parent->LeaseSlice(0, {2}, SliceAccess::kRead),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_F(SliceLeaseTest, WriteLeaseRejectsImmutableOrExternallyReferencedParent) {
+  alignas(64) int32_t backing[4] = {1, 2, 3, 4};
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> immutable,
+      client_->CreateViewOfDeviceBuffer(backing, ShapeUtil::MakeShape(S32, {4}),
+                                        memory_space_,
+                                        /*on_delete_callback=*/nullptr,
+                                        /*stream=*/std::nullopt,
+                                        /*is_mutable=*/false));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeS32Buffer({1, 2, 3, 4}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer::ExternalReference> ext_ref,
+                       parent->AcquireExternalReference());
+
+  EXPECT_THAT(immutable->LeaseSlice(0, {2}, SliceAccess::kWrite),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(parent->LeaseSlice(0, {2}, SliceAccess::kWrite),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_F(SliceLeaseTest, JoinLeasedSliceRejectsInvalidArgumentsWithoutDeleting) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeS32Buffer({1, 2, 3, 4}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> other,
+                       MakeS32Buffer({5, 6, 7, 8}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(0, {2}, SliceAccess::kWrite));
+
+  EXPECT_THAT(parent->JoinLeasedSlice(nullptr),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(parent->JoinLeasedSlice(parent.get()),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(parent->JoinLeasedSlice(other.get()),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(other->JoinLeasedSlice(slice.get()),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  {
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<PjRtBuffer::ExternalReference> parent_ref,
+        parent->AcquireExternalReference());
+    EXPECT_THAT(parent->JoinLeasedSlice(slice.get()),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+  {
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<PjRtBuffer::ExternalReference> slice_ref,
+        slice->AcquireExternalReference());
+    EXPECT_THAT(parent->JoinLeasedSlice(slice.get()),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+  EXPECT_FALSE(parent->IsDeleted());
+  EXPECT_FALSE(slice->IsDeleted());
+  EXPECT_FALSE(other->IsDeleted());
+}
+
+TEST_F(SliceLeaseTest, LeasedSliceRejectsOwnershipTransfer) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeS32Buffer({1, 2, 3, 4}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(0, {2}, SliceAccess::kWrite));
+
+  EXPECT_THAT(slice->ReleaseDeviceMemoryOwnership(
+                  /*wait_for_operations_to_complete=*/false),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_FALSE(slice->IsDeleted());
+  EXPECT_THAT(absl::down_cast<CommonPjRtClient*>(client_.get())
+                  ->MakeUndonatable(std::move(slice)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_F(SliceLeaseTest, CreateAliasBufferRejectsActiveLeases) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeS32Buffer({1, 2, 3, 4}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(0, {2}, SliceAccess::kWrite));
+  ASSERT_OK_AND_ASSIGN(
+      (auto [slice_alias, fulfill_slice]),
+      client_->CreateAliasBuffer(slice->on_device_shape(), memory_space_));
+  ASSERT_OK_AND_ASSIGN(
+      (auto [parent_alias, fulfill_parent]),
+      client_->CreateAliasBuffer(parent->on_device_shape(), memory_space_));
+
+  EXPECT_THAT(std::move(fulfill_slice)(slice.get()),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(std::move(fulfill_parent)(parent.get()),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_FALSE(slice->IsDeleted());
+  EXPECT_FALSE(parent->IsDeleted());
+}
+
+TEST_F(SliceLeaseTest,
+       CreateAliasBufferRejectionReleasesHoldBeforeNotifyingWaiters) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeS32Buffer({1, 2, 3, 4}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(0, {2}, SliceAccess::kWrite));
+  ASSERT_OK_AND_ASSIGN(
+      (auto [slice_alias, fulfill_slice]),
+      client_->CreateAliasBuffer(slice->on_device_shape(), memory_space_));
+  absl::Notification notified;
+  slice_alias->GetReadyFuture().OnReady([&](absl::Status) {
+    slice->Delete();
+    parent->Delete();
+    notified.Notify();
+  });
+
+  EXPECT_THAT(std::move(fulfill_slice)(slice.get()),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  notified.WaitForNotification();
+  EXPECT_TRUE(slice->IsDeleted());
+  EXPECT_TRUE(parent->IsDeleted());
+}
+
+TEST_F(SliceLeaseTest, CreateAliasBufferAcceptsParentAfterJoin) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeS32Buffer({1, 2, 3, 4}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(0, {2}, SliceAccess::kWrite));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> joined,
+                       parent->JoinLeasedSlice(slice.get()));
+  ASSERT_OK_AND_ASSIGN(
+      (auto [alias, fulfill]),
+      client_->CreateAliasBuffer(joined->on_device_shape(), memory_space_));
+
+  EXPECT_OK(std::move(fulfill)(joined.get()));
+  EXPECT_OK(alias->GetReadyFuture().Await());
+}
+
+TEST_F(SliceLeaseTest, DiscardLeasedSliceWaitsForPendingWriteIgnoringError) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeS32Buffer({1, 2, 3, 4}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(0, {2}, SliceAccess::kWrite));
+  auto [gate_promise, gate_future] = MakePromise();
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> pending,
+      slice->DonateWithControlDependency(std::move(gate_future)));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> recovered,
+                       parent->DiscardLeasedSlice(pending.get()));
+
+  EXPECT_TRUE(parent->IsDeleted());
+  EXPECT_TRUE(pending->IsDeleted());
+  EXPECT_FALSE(recovered->GetReadyFuture().IsReady());
+  EXPECT_OK(recovered->LeaseSlice(0, {2}, SliceAccess::kWrite));
+  gate_promise.Set(absl::CancelledError("cancelled"));
+  EXPECT_OK(recovered->GetReadyFuture().Await());
+}
+
+TEST_F(SliceLeaseTest, DiscardLeasedSlicePreservesParentError) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeS32Buffer({1, 2, 3, 4}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(0, {2}, SliceAccess::kWrite));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> errored_parent,
+                       parent->DonateWithControlDependency(
+                           Future<>(absl::InternalError("parent failed"))));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> failed_slice,
+                       slice->DonateWithControlDependency(
+                           Future<>(absl::CancelledError("slice cancelled"))));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> discarded,
+                       errored_parent->DiscardLeasedSlice(failed_slice.get()));
+
+  EXPECT_THAT(discarded->GetReadyFuture().Await(),
+              StatusIs(absl::StatusCode::kInternal));
+}
+
+TEST_F(SliceLeaseTest, DiscardLeasedSliceRejectsReadLease) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeS32Buffer({1, 2, 3, 4}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       parent->LeaseSlice(0, {2}, SliceAccess::kRead));
+
+  EXPECT_THAT(parent->DiscardLeasedSlice(slice.get()),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_FALSE(parent->IsDeleted());
+  EXPECT_FALSE(slice->IsDeleted());
+}
+
+TEST_F(SliceLeaseTest,
+       DiscardLeasedSliceAfterCancelledCopyWaitsForPriorWriteAndRead) {
+  auto* common_client = absl::down_cast<CommonPjRtClient*>(client_.get());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeS32Buffer({1, 2, 3, 4}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> s0,
+                       parent->LeaseSlice(0, {2}, SliceAccess::kWrite));
+  auto [write_promise, write_future] = MakePromise();
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> s1,
+      s0->DonateWithControlDependency(std::move(write_future)));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer::RawBufferUsage> read_usage,
+                       s1->AcquireRawBufferUsage());
+  ASSERT_OK_AND_ASSIGN((auto [s2, dst]),
+                       common_client->CreateCopyDestination(s1.get()));
+  std::move(dst).SetError(absl::CancelledError("cancelled"));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> recovered,
+                       parent->DiscardLeasedSlice(s2.get()));
+
+  EXPECT_FALSE(recovered->GetReadyFuture().IsReady());
+  write_promise.Set();
+  EXPECT_OK(recovered->GetReadyFuture().Await());
+  ASSERT_OK_AND_ASSIGN(PendingWrite next_write,
+                       StartExternalWrite(recovered.get()));
+  EXPECT_FALSE(next_write.writable.IsReady());
+  read_usage.reset();
+  EXPECT_OK(next_write.writable.Await());
+  next_write.done.Set();
+}
+
+TEST_F(SliceLeaseTest,
+       DeletedSliceAfterCancelledCopyKeepsRangeUntilPriorWriteFinishes) {
+  auto* common_client = absl::down_cast<CommonPjRtClient*>(client_.get());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> parent,
+                       MakeS32Buffer({1, 2, 3, 4}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> s0,
+                       parent->LeaseSlice(0, {2}, SliceAccess::kWrite));
+  auto [write_promise, write_future] = MakePromise();
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> s1,
+      s0->DonateWithControlDependency(std::move(write_future)));
+  ASSERT_OK_AND_ASSIGN((auto [s2, dst]),
+                       common_client->CreateCopyDestination(s1.get()));
+  std::move(dst).SetError(absl::CancelledError("cancelled"));
+  s2.reset();
+
+  EXPECT_THAT(parent->LeaseSlice(0, {2}, SliceAccess::kRead),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  write_promise.Set();
+  EXPECT_OK(parent->LeaseSlice(0, {2}, SliceAccess::kRead));
 }
 
 }  // namespace

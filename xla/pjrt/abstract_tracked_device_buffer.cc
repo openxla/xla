@@ -24,6 +24,7 @@ limitations under the License.
 #include "absl/base/thread_annotations.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -40,6 +41,7 @@ limitations under the License.
 #include "xla/pjrt/device_event_utils.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/raw_buffer.h"
+#include "xla/pjrt/slice_lease.h"
 #include "xla/shape.h"
 #include "xla/tsl/concurrency/async_value.h"
 #include "xla/tsl/concurrency/future.h"
@@ -179,6 +181,8 @@ absl::Status AbstractTrackedDeviceBuffer::WaitUntilBufferReadyOnStream(
   return absl::OkStatus();
 }
 
+AbstractTrackedDeviceBuffer::~AbstractTrackedDeviceBuffer() = default;
+
 AbstractTrackedDeviceBuffer::AbstractTrackedDeviceBuffer(
     PjRtRawBufferRef raw_buffer,
     absl::InlinedVector<PjRtDeviceEventRef, 2> definition_events,
@@ -196,10 +200,17 @@ void AbstractTrackedDeviceBuffer::Delete(PjRtMemorySpace* memory_space) {
   for (const auto& ev : device_buffer->usage_events_) {
     events.push_back(ev);
   }
+  tsl::RCReference<ActiveSliceLease> active_lease;
+  if (IsLeasedSlice(device_buffer->slice_lease_metadata_.get())) {
+    active_lease = device_buffer->slice_lease_metadata_->lease();
+  }
 
   device_buffer->LockUsageEvents();
   auto raw_buffer = device_buffer->raw_buffer();
   device_buffer.reset();
+  if (active_lease != nullptr) {
+    xla::RunWhenReady(events, [lease = std::move(active_lease)]() {});
+  }
   if (raw_buffer) {
     raw_buffer.release()->DecrefAfter(std::move(events));
   }
@@ -209,6 +220,27 @@ void AbstractTrackedDeviceBuffer::UnsafePrependDefinitionEvent(
     PjRtDeviceEventRef extra_definition_event) {
   definition_events_.insert(definition_events_.begin(),
                             std::move(extra_definition_event));
+}
+
+void AbstractTrackedDeviceBuffer::ConfirmDonation() {
+  CHECK(!usage_events_locked_);
+  DCHECK(!IsLeasedSlice(slice_lease_metadata_.get()))
+      << "Active slice lease must be transferred or released before "
+         "ConfirmDonation().";
+  usage_events_locked_ = true;
+  usage_events_.clear();
+  ReleaseDeviceMemory();
+}
+
+tsl::RCReference<SliceLeaseMetadata>
+AbstractTrackedDeviceBuffer::TakeSliceLeaseMetadata() {
+  return std::move(slice_lease_metadata_);
+}
+
+void AbstractTrackedDeviceBuffer::SetSliceLeaseMetadata(
+    tsl::RCReference<SliceLeaseMetadata> metadata) {
+  DCHECK(slice_lease_metadata_ == nullptr);
+  slice_lease_metadata_ = std::move(metadata);
 }
 
 CommonPjRtBuffer::CommonPjRtBuffer(
@@ -252,7 +284,8 @@ CommonPjRtBuffer::GetBufferForUsageOrExternalHoldLocked(ScopedHold::Type type) {
 }
 
 absl::StatusOr<std::unique_ptr<AbstractTrackedDeviceBuffer>>
-CommonPjRtBuffer::GetBufferForDonationHoldLocked() {
+CommonPjRtBuffer::GetBufferForDonationHoldLocked(
+    bool allow_read_only_slice_lease) {
   // All callers should have called WaitForOutstandingDonationHold().
   CHECK_EQ(holds_[ScopedHold::kDonation], 0);
   if (device_buffer_ == nullptr) {
@@ -261,6 +294,11 @@ CommonPjRtBuffer::GetBufferForDonationHoldLocked() {
   if (holds_[ScopedHold::kExternalReference] > 0) {
     return absl::InvalidArgumentError(
         "Donation requested for buffer with external reference");
+  }
+  if (!allow_read_only_slice_lease &&
+      IsReadOnlyLeasedSlice(device_buffer_->slice_lease_metadata())) {
+    return absl::InvalidArgumentError(
+        "Donation requested for read-only leased slice");
   }
   // First add the donation hold.
   ++holds_[ScopedHold::kDonation];
@@ -279,7 +317,8 @@ CommonPjRtBuffer::DonateTrackedBuffer() {
   absl::MutexLock lock(mu_);
   WaitForOutstandingDonationHold();
 
-  auto buffer_or = GetBufferForDonationHoldLocked();
+  auto buffer_or =
+      GetBufferForDonationHoldLocked(/*allow_read_only_slice_lease=*/false);
   if (!buffer_or.ok()) {
     return buffer_or.status();
   }
@@ -292,7 +331,8 @@ CommonPjRtBuffer::DonateTrackedBuffer() {
 
 void CommonPjRtBuffer::AcquireHoldLocked(ScopedHold* hold) {
   if (hold->type() == ScopedHold::kDonation) {
-    hold->AcquireDonation(GetBufferForDonationHoldLocked());
+    hold->AcquireDonation(
+        GetBufferForDonationHoldLocked(/*allow_read_only_slice_lease=*/false));
     return;
   }
 
@@ -405,6 +445,16 @@ void CommonPjRtBuffer::ScopedHold::ConfirmDonation() {
   SetState(kDonated);
 }
 
+void CommonPjRtBuffer::ScopedHold::TransferDonation(
+    absl::FunctionRef<void(std::unique_ptr<AbstractTrackedDeviceBuffer>)>
+        consume) {
+  CHECK(ok());
+  CHECK_EQ(type(), kDonation);
+  SetState(kDonated);
+  consume(buffer_.ReleaseOwning());
+  parent()->ConfirmDonation(nullptr);
+}
+
 CommonPjRtBuffer::DonatedBufferInfo
 CommonPjRtBuffer::ScopedHold::ConfirmDonationReturningBufferInfo() {
   CHECK(ok());
@@ -426,7 +476,9 @@ void CommonPjRtBuffer::ConfirmDonation(
   CHECK_EQ(holds_[ScopedHold::kExternalReference], 0);
   CHECK_EQ(holds_[ScopedHold::kDonation], 1);
   holds_[ScopedHold::kDonation] = 0;
-  device_buffer->ConfirmDonation();
+  if (device_buffer != nullptr) {
+    device_buffer->ConfirmDonation();
+  }
 }
 
 void CommonPjRtBuffer::ScopedHold::ConvertUsageHold(PjRtDeviceEventRef event) {
@@ -463,6 +515,31 @@ std::unique_ptr<AbstractTrackedDeviceBuffer> CommonPjRtBuffer::ReleaseBuffer() {
   tsl::profiler::TraceMe t2("Wait for usage holds");
   WaitForOutstandingUsageHolds();
   return buffer;
+}
+
+absl::StatusOr<std::unique_ptr<AbstractTrackedDeviceBuffer>>
+CommonPjRtBuffer::ReleaseBufferWithoutSliceLeases() {
+  absl::MutexLock lock(mu_);
+  auto no_holds = [this]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    return holds_[ScopedHold::kDonation] == 0 &&
+           holds_[ScopedHold::kUsage] == 0;
+  };
+  mu_.Await(absl::Condition(&no_holds));
+  if (device_buffer_ == nullptr) {
+    return nullptr;
+  }
+  if (SliceLeaseMetadata* meta = device_buffer_->slice_lease_metadata()) {
+    if (IsLeasedSlice(meta)) {
+      return absl::InvalidArgumentError(
+          "Cannot release ownership of a leased slice.");
+    }
+    if (meta->owned_table() != nullptr &&
+        meta->owned_table()->HasActiveLeases()) {
+      return absl::InvalidArgumentError(
+          "Cannot release ownership of a buffer with active slice leases.");
+    }
+  }
+  return std::move(device_buffer_);
 }
 
 bool CommonPjRtBuffer::IsDeleted() const {

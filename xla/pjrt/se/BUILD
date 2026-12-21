@@ -336,6 +336,7 @@ xla_cc_test(
     # PlatformUtil caps Host device_count at this flag (default 1).
     env = {"XLA_FLAGS": "--xla_force_host_platform_device_count=2"},
     deps = [
+        ":event_pool",
         ":local_device_state",
         ":pjrt_stream_executor_client",
         ":stream_executor_executable",
