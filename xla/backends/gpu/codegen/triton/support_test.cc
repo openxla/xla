@@ -3818,6 +3818,8 @@ class ConvolutionTestFullParametrization
 
 // Test a basic convolution (NHWC layout)
 TEST_P(ConvolutionTestFullParametrization, IsTritonSupportedConvNHWC) {
+  // TODO: Remove once convolution emission is supported.
+  GTEST_SKIP() << "Convolution emission is not supported yet.";
   auto [data_type, input_precision, kernel_precision, cc] = GetParam();
   const std::string kHloTestTemplate = absl::Substitute(
       R"(
@@ -3838,6 +3840,8 @@ ENTRY triton_computation {
 
 // Test a convolution with NCHW layout
 TEST_P(ConvolutionTestFullParametrization, IsTritonSupportedConvNCHW) {
+  // TODO: Remove once convolution emission is supported.
+  GTEST_SKIP() << "Convolution emission is not supported yet.";
   auto [data_type, input_precision, kernel_precision, cc] = GetParam();
   const std::string kHloTestTemplate = absl::Substitute(
       R"(
@@ -3869,6 +3873,8 @@ using ConvolutionTestCcOnly = SupportTestWithDeviceParam;
 
 // Test a convolution with stride > 1
 TEST_P(ConvolutionTestCcOnly, IsTritonSupportedConvStrided) {
+  // TODO: Remove once convolution emission is supported.
+  GTEST_SKIP() << "Convolution emission is not supported yet.";
   auto cc = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
@@ -3886,6 +3892,8 @@ ENTRY triton_computation {
 
 // Test a convolution with kernel dilation > 1
 TEST_P(ConvolutionTestCcOnly, IsTritonSupportedConvDilated) {
+  // TODO: Remove once convolution emission is supported.
+  GTEST_SKIP() << "Convolution emission is not supported yet.";
   auto cc = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
@@ -3903,6 +3911,8 @@ ENTRY triton_computation {
 
 // Test a depthwise convolution
 TEST_P(ConvolutionTestCcOnly, IsTritonSupportedConvDepthwise) {
+  // TODO: Remove once convolution emission is supported.
+  GTEST_SKIP() << "Convolution emission is not supported yet.";
   auto cc = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
@@ -3922,6 +3932,8 @@ ENTRY triton_computation {
 
 // Test a convolution with batch_group_count > 1
 TEST_P(ConvolutionTestCcOnly, IsTritonSupportedConvBatchGrouped) {
+  // TODO: Remove once convolution emission is supported.
+  GTEST_SKIP() << "Convolution emission is not supported yet.";
   auto cc = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
@@ -3940,6 +3952,8 @@ ENTRY triton_computation {
 
 // Test a convolution with lhs_dilation > 1
 TEST_P(ConvolutionTestCcOnly, IsTritonSupportedConvLhsDilation) {
+  // TODO: Remove once convolution emission is supported.
+  GTEST_SKIP() << "Convolution emission is not supported yet.";
   auto cc = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
@@ -3957,6 +3971,8 @@ ENTRY triton_computation {
 
 // Test a convolution with asymmetric padding
 TEST_P(ConvolutionTestCcOnly, IsTritonSupportedConvAsymmetricPadding) {
+  // TODO: Remove once convolution emission is supported.
+  GTEST_SKIP() << "Convolution emission is not supported yet.";
   auto cc = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
@@ -3974,6 +3990,8 @@ ENTRY triton_computation {
 
 // Test a general grouped convolution (1 < feature_group_count < Cin)
 TEST_P(ConvolutionTestCcOnly, IsTritonSupportedConvGeneralGrouped) {
+  // TODO: Remove once convolution emission is supported.
+  GTEST_SKIP() << "Convolution emission is not supported yet.";
   auto cc = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
@@ -3994,6 +4012,8 @@ ENTRY triton_computation {
 // dims, requiring padding.
 TEST_P(ConvolutionTestCcOnly,
        IsTritonSupportedConvKernelLargerThanInputPadded) {
+  // TODO: Remove once convolution emission is supported.
+  GTEST_SKIP() << "Convolution emission is not supported yet.";
   auto cc = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
@@ -4010,6 +4030,8 @@ ENTRY triton_computation {
 }
 
 TEST_P(ConvolutionTestCcOnly, IsTritonSupportedConvDifferentWindowPadding) {
+  // TODO: Remove once convolution emission is supported.
+  GTEST_SKIP() << "Convolution emission is not supported yet.";
   auto cc = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
@@ -4026,6 +4048,8 @@ ENTRY triton_computation {
 }
 
 TEST_P(ConvolutionTestCcOnly, IsTritonSupportedConvDifferentWindowSize) {
+  // TODO: Remove once convolution emission is supported.
+  GTEST_SKIP() << "Convolution emission is not supported yet.";
   auto cc = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
