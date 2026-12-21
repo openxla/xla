@@ -86,8 +86,9 @@ def parse_hunks(diff: str) -> list[Hunk]:
       r"\+\+\+ .*\n"
   )
 
-  # capture line number and length from header
-  hunk_header_pattern = r"@@ -\d+,\d+ \+(\d+),(\d+) @@.*\n"
+  # capture line number and optional length from header (git diff omits ',1'
+  # when a hunk range spans a single line, e.g. '@@ -0,0 +1 @@' or '@@ -1 +1 @@')
+  hunk_header_pattern = r"@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@.*\n"
 
   # ignore initial empty match
   raw_per_file_hunks = re.split(diff_pattern, diff)[1:]
@@ -100,7 +101,8 @@ def parse_hunks(diff: str) -> list[Hunk]:
     for start, length, body in batch(hunks, 3):
       lines = body.split("\n")
       lines = lines if lines[-1] else lines[:-1]  # trim empty line
-      parsed_hunks.append(Hunk(file, int(start), int(length), lines))
+      hunk_length = int(length) if length is not None else 1
+      parsed_hunks.append(Hunk(file, int(start), hunk_length, lines))
 
   return parsed_hunks
 
