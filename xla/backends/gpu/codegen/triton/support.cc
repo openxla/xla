@@ -704,12 +704,9 @@ CodegenDecision AreDotAlgorithmInputAndOutputConversionsSupported(
   return CodegenDecision::Allow();
 }
 
-CodegenDecision IsTritonSupportedDot(
-    const HloDotInstruction& dot, const se::GpuComputeCapability& gpu_version) {
-  PrimitiveType result_type = dot.shape().element_type();
-  PrimitiveType lhs_type = dot.operand(0)->shape().element_type();
-  PrimitiveType rhs_type = dot.operand(1)->shape().element_type();
-
+CodegenDecision AreDotLikeTypesSupported(
+    PrimitiveType lhs_type, PrimitiveType rhs_type, PrimitiveType result_type,
+    const se::GpuComputeCapability& gpu_version) {
   auto types_are = [&](PrimitiveType compare1, PrimitiveType compare2) {
     return (lhs_type == compare1 && rhs_type == compare2) ||
            (lhs_type == compare2 && rhs_type == compare1);
@@ -727,14 +724,13 @@ CodegenDecision IsTritonSupportedDot(
     return CodegenDecision::Forbid("4-bit integer is not supported.");
   }
 
-  absl::Status status = CheckSupportedCheckDotDimensions(dot);
-  if (!status.ok()) {
-    return CodegenDecision::Forbid(status.message());
-  }
+  return CodegenDecision::Allow();
+}
 
-  const PrecisionConfig& precision_config = dot.precision_config();
-  const PrecisionConfig::Algorithm algorithm = precision_config.algorithm();
-
+CodegenDecision AreDotLikeAlgorithmRulesSupported(
+    PrimitiveType lhs_type, PrimitiveType rhs_type, PrimitiveType result_type,
+    PrecisionConfig::Algorithm algorithm,
+    const se::GpuComputeCapability& gpu_version) {
   if (!IsSupportedDotAlgorithm(algorithm, gpu_version)) {
     return CodegenDecision::Forbid(
         absl::StrCat("Unsupported dot algorithm: ",
@@ -762,6 +758,30 @@ CodegenDecision IsTritonSupportedDot(
   }
 
   return CodegenDecision::Allow();
+}
+
+CodegenDecision IsTritonSupportedDot(
+    const HloDotInstruction& dot, const se::GpuComputeCapability& gpu_version) {
+  PrimitiveType result_type = dot.shape().element_type();
+  PrimitiveType lhs_type = dot.operand(0)->shape().element_type();
+  PrimitiveType rhs_type = dot.operand(1)->shape().element_type();
+
+  if (CodegenDecision decision = AreDotLikeTypesSupported(
+          lhs_type, rhs_type, result_type, gpu_version);
+      !decision) {
+    return decision;
+  }
+
+  absl::Status status = CheckSupportedCheckDotDimensions(dot);
+  if (!status.ok()) {
+    return CodegenDecision::Forbid(status.message());
+  }
+
+  const PrecisionConfig& precision_config = dot.precision_config();
+  const PrecisionConfig::Algorithm algorithm = precision_config.algorithm();
+
+  return AreDotLikeAlgorithmRulesSupported(lhs_type, rhs_type, result_type,
+                                           algorithm, gpu_version);
 }
 
 bool IsBlock16ScaledOperand(const Shape& operand, const Shape& scale,
@@ -867,6 +887,50 @@ CodegenDecision IsTritonSupportedScaledDot(
     return CheckBlackwellScaledDotSupport(dot);
   }
   return CodegenDecision::Allow();
+}
+
+CodegenDecision IsTritonSupportedConv(
+    const HloConvolutionInstruction& conv,
+    const se::GpuComputeCapability& gpu_version) {
+  if (conv.sparsity_config().has_lhs() || conv.sparsity_config().has_rhs()) {
+    return CodegenDecision::Forbid("Sparse convolution is not supported.");
+  }
+  if (conv.feature_group_count() != 1) {
+    return CodegenDecision::Forbid("Grouped convolution is not supported.");
+  }
+  if (conv.batch_group_count() != 1) {
+    return CodegenDecision::Forbid(
+        "Batch-grouped convolution is not supported.");
+  }
+  for (const auto& dim : conv.window().dimensions()) {
+    if (dim.base_dilation() != 1) {
+      return CodegenDecision::Forbid(
+          "Convolution with base dilation is not supported.");
+    }
+    // The indexing map built by `ComposeIndexingMapsForWindow` does not model
+    // window reversal, so a reversed convolution would silently be emitted as
+    // a plain cross-correlation.
+    if (dim.window_reversal()) {
+      return CodegenDecision::Forbid(
+          "Convolution with window reversal is not supported.");
+    }
+  }
+
+  const PrimitiveType lhs_type = conv.operand(0)->shape().element_type();
+  const PrimitiveType rhs_type = conv.operand(1)->shape().element_type();
+  const PrimitiveType result_type = conv.shape().element_type();
+
+  if (CodegenDecision decision = AreDotLikeTypesSupported(
+          lhs_type, rhs_type, result_type, gpu_version);
+      !decision) {
+    return decision;
+  }
+
+  const PrecisionConfig::Algorithm algorithm =
+      conv.precision_config().algorithm();
+
+  return AreDotLikeAlgorithmRulesSupported(lhs_type, rhs_type, result_type,
+                                           algorithm, gpu_version);
 }
 
 CodegenDecision IsTritonSupportedConcatenate(
@@ -1053,6 +1117,9 @@ CodegenDecision IsTritonSupportedInstructionImpl(
     case HloOpcode::kScaledDot:
       return IsTritonSupportedScaledDot(*Cast<HloScaledDotInstruction>(&instr),
                                         gpu_version);
+    case HloOpcode::kConvolution:
+      return IsTritonSupportedConv(*Cast<HloConvolutionInstruction>(&instr),
+                                   gpu_version);
     case HloOpcode::kFusion:
       return CodegenDecision::Forbid("Nested fusions are not supported.");
     case HloOpcode::kAllReduce:

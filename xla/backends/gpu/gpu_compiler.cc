@@ -116,6 +116,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/collectives/reduce_scatter_combiner.h"
 #include "xla/backends/gpu/hlo/transforms/config_assigner_pass.h"
 #include "xla/backends/gpu/hlo/transforms/constant_fill_copy_rewriter.h"
+#include "xla/backends/gpu/hlo/transforms/convert_triton_conv_config.h"
 #include "xla/backends/gpu/hlo/transforms/convert_triton_gemm_config.h"
 #include "xla/backends/gpu/hlo/transforms/copy_fusion.h"
 #include "xla/backends/gpu/hlo/transforms/cublas_pad_for_gemms.h"
@@ -3551,6 +3552,7 @@ absl::Status GpuCompiler::AddConfigAssignerPass(
   // Post autotuning transformations needed after autotuning happens.
   pipeline->AddPass<ConvertTritonGemmConfig>(target_config->device_description,
                                              mlir_context);
+  pipeline->AddPass<ConvertTritonConvConfig>();
   return absl::OkStatus();
 }
 

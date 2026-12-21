@@ -3814,7 +3814,18 @@ class ConvolutionTestFullParametrization
     : public SupportTest,
       public ::testing::WithParamInterface<
           std::tuple<PrimitiveType, PrecisionConfig::Precision,
-                     PrecisionConfig::Precision, se::GpuComputeCapability>> {};
+                     PrecisionConfig::Precision, se::GpuComputeCapability>> {
+ protected:
+  static ExpectedFailMode GetExpectedFailMode(
+      PrimitiveType data_type, const se::GpuComputeCapability& cc) {
+    if (auto* cuda_cc = cc.cuda_compute_capability();
+        data_type == F8E4M3FN && cuda_cc && !cuda_cc->IsAtLeastHopper()) {
+      // Hits llvm::report_fatal_error during Triton compilation.
+      return ExpectedFailMode::kFailOrCrash;
+    }
+    return ExpectedFailMode::kFail;
+  }
+};
 
 // Test a basic convolution (NHWC layout)
 TEST_P(ConvolutionTestFullParametrization, IsTritonSupportedConvNHWC) {
@@ -3822,18 +3833,20 @@ TEST_P(ConvolutionTestFullParametrization, IsTritonSupportedConvNHWC) {
   const std::string kHloTestTemplate = absl::Substitute(
       R"(
 ENTRY triton_computation {
-  input = $0[1,5,6,2] parameter(0)  // N=1, H=5, W=6, C_in=2
-  kernel = $0[3,3,2,3] parameter(1) // H=3, W=3, C_in=2, C_out=3
-  ROOT conv = $0[1,5,6,3] convolution(input, kernel),
+  input = $0[1,8,8,16] parameter(0)   // N=1, H=8, W=8, C_in=16
+  kernel = $0[3,3,16,16] parameter(1) // H=3, W=3, C_in=16, C_out=16
+  ROOT conv = $0[1,8,8,16] convolution(input, kernel),
     window={size=3x3 pad=1_1x1_1}, dim_labels=b01f_01io->b01f,
-    operand_precision={$1, $2}
+    operand_precision={$1, $2},
+    backend_config={"sizes":["1","1","16"]}
 })",
       primitive_util::LowercasePrimitiveTypeName(data_type),
       PrecisionToString(input_precision), PrecisionToString(kernel_precision));
   ASSERT_OK_AND_ASSIGN(TestedInstruction ti, ParseTemplateAndGetInstruction(
                                                  kHloTestTemplate, data_type,
                                                  HloOpcode::kConvolution));
-  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1, 2, 2, 1}, cc);
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1, 4, 4, 16}, cc,
+                 GetExpectedFailMode(data_type, cc));
 }
 
 // Test a convolution with NCHW layout
@@ -3842,18 +3855,20 @@ TEST_P(ConvolutionTestFullParametrization, IsTritonSupportedConvNCHW) {
   const std::string kHloTestTemplate = absl::Substitute(
       R"(
 ENTRY triton_computation {
-  input = $0[1,2,5,6] parameter(0)  // N=1, C_in=2, H=5, W=6
-  kernel = $0[3,2,3,3] parameter(1) // C_out=3, C_in=2, H=3, W=3
-  ROOT conv = $0[1,3,5,6] convolution(input, kernel),
+  input = $0[1,16,8,8] parameter(0)   // N=1, C_in=16, H=8, W=8
+  kernel = $0[16,16,3,3] parameter(1) // C_out=16, C_in=16, H=3, W=3
+  ROOT conv = $0[1,16,8,8] convolution(input, kernel),
     window={size=3x3 pad=1_1x1_1}, dim_labels=bf01_oi01->bf01,
-    operand_precision={$1, $2}
+    operand_precision={$1, $2},
+    backend_config={"sizes":["1","1","16"]}
   })",
       primitive_util::LowercasePrimitiveTypeName(data_type),
       PrecisionToString(input_precision), PrecisionToString(kernel_precision));
   ASSERT_OK_AND_ASSIGN(TestedInstruction ti, ParseTemplateAndGetInstruction(
                                                  kHloTestTemplate, data_type,
                                                  HloOpcode::kConvolution));
-  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1, 1, 2, 2}, cc);
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1, 16, 4, 4}, cc,
+                 GetExpectedFailMode(data_type, cc));
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -3865,6 +3880,140 @@ INSTANTIATE_TEST_SUITE_P(
         ::testing::ValuesIn(AllDevicesToTest())),
     OperandPrecisionTestName);
 
+class MixedF8ConvTest
+    : public SupportTest,
+      public ::testing::WithParamInterface<
+          std::tuple<PrimitiveType, PrimitiveType, se::GpuComputeCapability>> {
+ public:
+  static std::string ParamToString(
+      const ::testing::TestParamInfo<ParamType>& info) {
+    auto [lhs_type, rhs_type, cc] = info.param;
+    return absl::StrCat(primitive_util::LowercasePrimitiveTypeName(lhs_type),
+                        "_",
+                        primitive_util::LowercasePrimitiveTypeName(rhs_type),
+                        "_", ComputeCapabilityToString(cc));
+  }
+};
+
+TEST_P(MixedF8ConvTest, MixedF8Conv) {
+  auto [lhs_type, rhs_type, cc] = GetParam();
+  if (lhs_type == rhs_type) {
+    GTEST_SKIP() << "Skipping same-type tests, covered by "
+                    "ConvolutionTestFullParametrization";
+  }
+
+  if (auto* cuda_cc = cc.cuda_compute_capability();
+      cuda_cc && !cuda_cc->IsAtLeastHopper()) {
+    GTEST_SKIP() << "F8 requires Hopper+ GPUs";
+  }
+
+  const std::string kHloTestTemplate = R"(
+ENTRY triton_computation {
+  input = $0[1,8,8,16] parameter(0)   // N=1, H=8, W=8, C_in=16
+  kernel = $1[3,3,16,16] parameter(1) // H=3, W=3, C_in=16, C_out=16
+  ROOT conv = f32[1,8,8,16] convolution(input, kernel),
+    window={size=3x3 pad=1_1x1_1}, dim_labels=b01f_01io->b01f,
+    backend_config={"sizes":["1","1","16"]}
+})";
+  std::string hlo_text = absl::Substitute(
+      kHloTestTemplate, primitive_util::LowercasePrimitiveTypeName(lhs_type),
+      primitive_util::LowercasePrimitiveTypeName(rhs_type));
+
+  ASSERT_OK_AND_ASSIGN(
+      TestedInstruction ti,
+      ParseTemplateAndGetInstruction(hlo_text, PRIMITIVE_TYPE_INVALID,
+                                     HloOpcode::kConvolution));
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1, 4, 4, 16}, cc);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    MixedF8ConvTestSuite, MixedF8ConvTest,
+    ::testing::Combine(::testing::Values(F8E5M2, F8E4M3FN),
+                       ::testing::Values(F8E5M2, F8E4M3FN),
+                       ::testing::ValuesIn(AllDevicesToTest())),
+    MixedF8ConvTest::ParamToString);
+
+class ConvPrecisionAlgorithmTest
+    : public SupportTest,
+      public ::testing::WithParamInterface<
+          std::tuple<PrimitiveType, PrecisionConfig::Algorithm,
+                     se::GpuComputeCapability>> {};
+
+TEST_P(ConvPrecisionAlgorithmTest, Algorithm) {
+  auto [data_type, algorithm, cc] = GetParam();
+  const std::string kHloTestTemplate = absl::Substitute(
+      R"(
+ENTRY triton_computation {
+  input = $0[1,8,8,16] parameter(0)   // N=1, H=8, W=8, C_in=16
+  kernel = $0[3,3,16,16] parameter(1) // H=3, W=3, C_in=16, C_out=16
+  ROOT conv = $0[1,8,8,16] convolution(input, kernel),
+    window={size=3x3 pad=1_1x1_1}, dim_labels=b01f_01io->b01f,
+    algorithm=$1,
+    backend_config={"sizes":["1","1","16"]}
+})",
+      primitive_util::LowercasePrimitiveTypeName(data_type),
+      AlgorithmToString(algorithm));
+  // TODO(b/433240828): triton fails on this combinations but only in debug
+  // mode. Also, maybe update the test to fail gracefully in case of crashes.
+  if (algorithm == PrecisionConfig::ALG_DOT_F64_F64_F64 &&
+      primitive_util::BitWidth(data_type) < 32) {
+    GTEST_SKIP()
+        << "b/433240828: Triton fails on this combination in debug mode.";
+  }
+
+  ASSERT_OK_AND_ASSIGN(TestedInstruction ti,
+                       ParseTemplateAndGetInstruction(kHloTestTemplate, F32,
+                                                      HloOpcode::kConvolution));
+  ExpectedFailMode fail_mode = ExpectedFailMode::kFail;
+  if (absl::c_linear_search(
+          std::vector{F8E5M2, F8E4M3FN, F8E4M3, S8, F8E5M2FNUZ, F8E4M3FNUZ},
+          data_type)) {
+    fail_mode = ExpectedFailMode::kFailOrCrash;
+  }
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1, 4, 4, 16}, cc,
+                 fail_mode);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ConvPrecisionTestSuite, ConvPrecisionAlgorithmTest,
+    ::testing::Combine(
+        ::testing::ValuesIn(AllOpSupportedTypes(HloOpcode::kConvolution)),
+        ::testing::ValuesIn(AllPrecisionAlgorithms()),
+        ::testing::ValuesIn(AllDevicesToTest())),
+    DotPrecisionAlgorithmTestName);
+
+using ConvolutionTestSimple = SupportTest;
+
+TEST_F(ConvolutionTestSimple,
+       MixedFnuzF8ConvIsSupportedOnRocmAndRejectedOnCuda) {
+  const std::string kHloTestTemplate = R"(
+ENTRY triton_computation {
+  input = f8e4m3fnuz[1,8,8,16] parameter(0)   // N=1, H=8, W=8, C_in=16
+  kernel = f8e5m2fnuz[3,3,16,16] parameter(1) // H=3, W=3, C_in=16, C_out=16
+  ROOT conv = f32[1,8,8,16] convolution(input, kernel),
+    window={size=3x3 pad=1_1x1_1}, dim_labels=b01f_01io->b01f,
+    backend_config={"sizes":["1","1","16"]}
+})";
+
+  se::GpuComputeCapability rocm_cc(se::RocmComputeCapability("gfx942"));
+  ASSERT_OK_AND_ASSIGN(
+      TestedInstruction ti_rocm,
+      ParseTemplateAndGetInstruction(kHloTestTemplate, PRIMITIVE_TYPE_INVALID,
+                                     HloOpcode::kConvolution));
+  EXPECT_TRUE(IsTritonSupportedInstruction(ti_rocm.Instruction(), rocm_cc));
+  RunSupportTest(std::move(ti_rocm), /*output_tile_sizes=*/{1, 4, 4, 16},
+                 rocm_cc);
+
+  se::GpuComputeCapability cuda_cc(se::CudaComputeCapability::Hopper());
+  ASSERT_OK_AND_ASSIGN(
+      TestedInstruction ti_cuda,
+      ParseTemplateAndGetInstruction(kHloTestTemplate, PRIMITIVE_TYPE_INVALID,
+                                     HloOpcode::kConvolution));
+  EXPECT_FALSE(IsTritonSupportedInstruction(ti_cuda.Instruction(), cuda_cc));
+  RunSupportTest(std::move(ti_cuda), /*output_tile_sizes=*/{1, 4, 4, 16},
+                 cuda_cc);
+}
+
 using ConvolutionTestCcOnly = SupportTestWithDeviceParam;
 
 // Test a convolution with stride > 1
@@ -3875,7 +4024,8 @@ ENTRY triton_computation {
   input = f16[1,5,6,2] parameter(0)  // N=1, H=5, W=6, C_in=2
   kernel = f16[3,3,2,3] parameter(1) // H=3, W=3, C_in=2, C_out=3
   ROOT conv = f16[1,2,2,3] convolution(input, kernel),
-    window={size=3x3 stride=2x2}, dim_labels=b01f_01io->b01f
+    window={size=3x3 stride=2x2}, dim_labels=b01f_01io->b01f,
+    backend_config={"sizes":["1","1","16"]}
 })";
   ASSERT_OK_AND_ASSIGN(
       TestedInstruction ti,
@@ -3892,8 +4042,9 @@ ENTRY triton_computation {
   input = f16[1,5,6,2] parameter(0)  // N=1, H=5, W=6, C_in=2
   kernel = f16[3,3,2,3] parameter(1) // H=3, W=3, C_in=2, C_out=3
   ROOT conv = f16[1,1,2,3] convolution(input, kernel),
-    window={size=3x3 rhs_dilate=2x2}, dim_labels=b01f_01io->b01f
-  })";
+    window={size=3x3 rhs_dilate=2x2}, dim_labels=b01f_01io->b01f,
+    backend_config={"sizes":["1","1","16"]}
+})";
   ASSERT_OK_AND_ASSIGN(
       TestedInstruction ti,
       ParseTemplateAndGetInstruction(kHloTestTemplate, PRIMITIVE_TYPE_INVALID,
@@ -3963,7 +4114,8 @@ ENTRY triton_computation {
   input = f16[1,5,6,2] parameter(0)  // N=1, H=5, W=6, C_in=2
   kernel = f16[3,3,2,3] parameter(1) // H=3, W=3, C_in=2, C_out=3
   ROOT conv = f16[1,5,7,3] convolution(input, kernel),
-    window={size=3x3 pad=1_1x1_2}, dim_labels=b01f_01io->b01f
+    window={size=3x3 pad=1_1x1_2}, dim_labels=b01f_01io->b01f,
+    backend_config={"sizes":["1","1","16"]}
 })";
   ASSERT_OK_AND_ASSIGN(
       TestedInstruction ti,
@@ -4000,7 +4152,8 @@ ENTRY triton_computation {
   input = f16[1,2,2,2] parameter(0)  // N=1, H=2, W=2, C_in=2
   kernel = f16[3,3,2,3] parameter(1) // H=3, W=3, C_in=2, C_out=3
   ROOT conv = f16[1,2,2,3] convolution(input, kernel),
-    window={size=3x3 pad=1_1x1_1}, dim_labels=b01f_01io->b01f
+    window={size=3x3 pad=1_1x1_1}, dim_labels=b01f_01io->b01f,
+    backend_config={"sizes":["1","1","16"]}
 })";
   ASSERT_OK_AND_ASSIGN(
       TestedInstruction ti,
@@ -4016,7 +4169,8 @@ ENTRY triton_computation {
   input = f16[1,5,6,2] parameter(0)  // N=1, H=5, W=6, C_in=2
   kernel = f16[3,3,2,3] parameter(1) // H=3, W=3, C_in=2, C_out=3
   ROOT conv = f16[1,5,6,3] convolution(input, kernel),
-    window={size=3x3 pad=2_0x0_2}, dim_labels=b01f_01io->b01f
+    window={size=3x3 pad=2_0x0_2}, dim_labels=b01f_01io->b01f,
+    backend_config={"sizes":["1","1","16"]}
 })";
   ASSERT_OK_AND_ASSIGN(
       TestedInstruction ti,
@@ -4032,13 +4186,66 @@ ENTRY triton_computation {
   input = f16[1,5,6,2] parameter(0)  // N=1, H=5, W=6, C_in=2
   kernel = f16[2,2,2,3] parameter(1) // H=2, W=2, C_in=2, C_out=3
   ROOT conv = f16[1,5,6,3] convolution(input, kernel),
-    window={size=2x2 pad=1_0x0_1}, dim_labels=b01f_01io->b01f
+    window={size=2x2 pad=1_0x0_1}, dim_labels=b01f_01io->b01f,
+    backend_config={"sizes":["1","1","16"]}
 })";
   ASSERT_OK_AND_ASSIGN(
       TestedInstruction ti,
       ParseTemplateAndGetInstruction(kHloTestTemplate, PRIMITIVE_TYPE_INVALID,
                                      HloOpcode::kConvolution));
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1, 2, 2, 1}, cc);
+}
+
+TEST_P(ConvolutionTestCcOnly, IsTritonSupportedConvWindowReversal) {
+  auto cc = GetParam();
+  const std::string kHloTestTemplate = R"(
+ENTRY triton_computation {
+  input = f16[1,5,6,2] parameter(0)  // N=1, H=5, W=6, C_in=2
+  kernel = f16[3,3,2,3] parameter(1) // H=3, W=3, C_in=2, C_out=3
+  ROOT conv = f16[1,3,4,3] convolution(input, kernel),
+    window={size=3x3 rhs_reversal=1x1}, dim_labels=b01f_01io->b01f
+})";
+  ASSERT_OK_AND_ASSIGN(
+      TestedInstruction ti,
+      ParseTemplateAndGetInstruction(kHloTestTemplate, PRIMITIVE_TYPE_INVALID,
+                                     HloOpcode::kConvolution));
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1, 1, 1, 1}, cc);
+}
+
+TEST_P(ConvolutionTestCcOnly, IsTritonSupportedConvMixedOperandTypes) {
+  auto cc = GetParam();
+  const std::string kHloTestTemplate = R"(
+ENTRY triton_computation {
+  input = f32[1,5,6,2] parameter(0)   // N=1, H=5, W=6, C_in=2
+  kernel = bf16[3,3,2,3] parameter(1) // H=3, W=3, C_in=2, C_out=3
+  ROOT conv = f32[1,3,4,3] convolution(input, kernel),
+    window={size=3x3}, dim_labels=b01f_01io->b01f,
+    backend_config={"sizes":["1","1","2"]}
+})";
+  ASSERT_OK_AND_ASSIGN(
+      TestedInstruction ti,
+      ParseTemplateAndGetInstruction(kHloTestTemplate, PRIMITIVE_TYPE_INVALID,
+                                     HloOpcode::kConvolution));
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1, 2, 2, 1}, cc);
+}
+
+TEST_P(ConvolutionTestCcOnly, IsTritonSupportedConvSparse) {
+  auto cc = GetParam();
+  const std::string kHloTestTemplate = R"(
+ENTRY triton_computation {
+  input = f32[1,4] parameter(0)
+  kernel = f32[1,1] parameter(1)
+  metadata = s32[1,1] parameter(2)
+  ROOT conv = f32[1,1] convolution(input, kernel, metadata),
+    dim_labels=bf_io->bf,
+    sparsity_config={rhs={sparsity=1x4 dimension=0 stride=1 idx=2}}
+})";
+  ASSERT_OK_AND_ASSIGN(
+      TestedInstruction ti,
+      ParseTemplateAndGetInstruction(kHloTestTemplate, PRIMITIVE_TYPE_INVALID,
+                                     HloOpcode::kConvolution));
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1, 1}, cc,
+                 ExpectedFailMode::kFailOrCrash);
 }
 
 INSTANTIATE_TEST_SUITE_P(ConvolutionTestSuiteCcOnly, ConvolutionTestCcOnly,
