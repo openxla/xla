@@ -43,6 +43,11 @@ inline VecType VectorLog1p(VecType x) {
   return ynn::simd::copysign(ynn::simd::log1p(v), v).v_;
 }
 
+template <typename T, size_t N, typename VecType>
+inline VecType VectorTanh(VecType x) {
+  return ynn::simd::tanh(ynn::simd::vec<T, N>(x)).v_;
+}
+
 }  // namespace
 
 Vec4f xla_exp_v4f32(Vec4f x) { return VectorExp<float, 4>(x); }
@@ -53,6 +58,9 @@ Vec2d xla_log_v2f64(Vec2d x) { return VectorLog<double, 2>(x); }
 
 Vec4f xla_log1p_v4f32(Vec4f x) { return VectorLog1p<float, 4>(x); }
 Vec2d xla_log1p_v2f64(Vec2d x) { return VectorLog1p<double, 2>(x); }
+
+Vec4f xla_tanh_v4f32(Vec4f x) { return VectorTanh<float, 4>(x); }
+Vec2d xla_tanh_v2f64(Vec2d x) { return VectorTanh<double, 2>(x); }
 
 }  // namespace xla::codegen
 #endif  // defined(__has_attribute) && __has_attribute(ext_vector_type) &&

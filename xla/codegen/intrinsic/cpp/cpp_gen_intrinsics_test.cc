@@ -867,6 +867,8 @@ TEST(CppGenIntrinsicsTest, ResizedKernelsMatchReferenceInAllMigratedLibraries) {
        [](double x) { return std::log(x); }, 2},
       {::llvm_ir::kYnnpackUnaryLlIr, "log1p", true,
        [](double x) { return std::log1p(x); }, 2},
+      {::llvm_ir::kYnnpackUnaryLlIr, "tanh", true,
+       [](double x) { return std::tanh(x); }, 1},
   };
   for (const Kernel& kernel : kKernels) {
     if (kernel.bitcode.empty()) {

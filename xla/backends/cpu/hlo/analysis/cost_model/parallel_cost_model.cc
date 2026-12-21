@@ -657,7 +657,7 @@ class DefaultCostModel final : public ParallelCostModel {
 
   double TanhCycles(PrimitiveType type) const {
     return IntrinsicCycles("xla.tanh", type,
-                           {/*f32_vec=*/17.0, /*f64_vec=*/26.0,
+                           {/*f32_vec=*/22.0, /*f64_vec=*/26.0,
                             /*f32_libm=*/35.0, /*f64_libm=*/60.0}) +
            SubF32ConvertOverhead(type);
   }
