@@ -33,6 +33,7 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "xla/comparison_util.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -693,9 +694,25 @@ static bool IsReduceWindowSafeInit(const HloScanInstruction* scan,
   const HloInstruction* combiner = root->operand(0);
   const HloInstruction* p0 = to_apply->parameter_instruction(0);
   const HloInstruction* p1 = to_apply->parameter_instruction(1);
+  auto are_parameters = [p0, p1](const HloInstruction* a,
+                                 const HloInstruction* b) {
+    return (a == p0 && b == p1) || (a == p1 && b == p0);
+  };
+  if (combiner->opcode() == HloOpcode::kSelect) {
+    // Ordering two integers and selecting between those same operands is
+    // min or max in either order. Floating-point comparisons can see NaNs.
+    const auto* compare = DynCast<HloCompareInstruction>(combiner->operand(0));
+    if (compare == nullptr ||
+        !are_parameters(compare->operand(0), compare->operand(1)) ||
+        !are_parameters(combiner->operand(1), combiner->operand(2))) {
+      return false;
+    }
+    const Comparison& cmp = compare->comparison();
+    return cmp.IsIntegralPrimitiveType() &&
+           (cmp.IsLt() || cmp.IsLe() || cmp.IsGt() || cmp.IsGe());
+  }
   if (combiner->operand_count() != 2 ||
-      !((combiner->operand(0) == p0 && combiner->operand(1) == p1) ||
-        (combiner->operand(0) == p1 && combiner->operand(1) == p0))) {
+      !are_parameters(combiner->operand(0), combiner->operand(1))) {
     return false;
   }
   switch (combiner->opcode()) {

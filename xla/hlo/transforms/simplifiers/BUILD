@@ -1810,6 +1810,7 @@ cc_library(
     hdrs = ["reduce_window_rewriter.h"],
     deps = [
         ":reduce_window_util",
+        "//xla:comparison_util",
         "//xla:literal_util",
         "//xla:shape_util",
         "//xla:status_macros",
