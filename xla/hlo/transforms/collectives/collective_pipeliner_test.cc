@@ -7692,28 +7692,38 @@ Literal MakeF32R3(int64_t a, int64_t b, int64_t c, float scale) {
 }
 
 // Forward-pipelines `negate` in `hlo` (so that HloEvaluator can run the loop)
-// and checks that the result matches that of the unmodified module.
-void ExpectForwardPipeliningPreservesResult(absl::string_view hlo,
-                                            HloPredicate reuse_output_buffer,
-                                            absl::Span<const Literal> args,
-                                            bool expect_changed = true) {
-  ASSERT_OK_AND_ASSIGN(auto reference, ParseAndReturnUnverifiedModule(hlo));
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(hlo));
-  EXPECT_THAT(RunReadModifyWriteForwardPipeliner(
-                  module.get(), HloPredicateIsOp<HloOpcode::kNegate>,
-                  reuse_output_buffer),
-              absl_testing::IsOkAndHolds(expect_changed));
+// and checks that the result matches that of the unmodified module. Returns an
+// error describing the first mismatch.
+absl::Status ExpectForwardPipeliningPreservesResult(
+    absl::string_view hlo, HloPredicate reuse_output_buffer,
+    absl::Span<const Literal> args, bool expect_changed = true) {
+  ABSL_ASSIGN_OR_RETURN(auto reference, ParseAndReturnUnverifiedModule(hlo));
+  ABSL_ASSIGN_OR_RETURN(auto module, ParseAndReturnUnverifiedModule(hlo));
+  ABSL_ASSIGN_OR_RETURN(bool changed,
+                        RunReadModifyWriteForwardPipeliner(
+                            module.get(), HloPredicateIsOp<HloOpcode::kNegate>,
+                            reuse_output_buffer));
   XLA_VLOG_LINES(1, module->ToString());
+  if (changed != expect_changed) {
+    return absl::InternalError(absl::StrCat(
+        "The pipeliner ", changed ? "changed" : "did not change",
+        " the module, expected ", expect_changed ? "a change" : "no change"));
+  }
   std::vector<const Literal*> arg_ptrs;
   for (const Literal& arg : args) {
     arg_ptrs.push_back(&arg);
   }
   HloEvaluator reference_evaluator;
-  ASSERT_OK_AND_ASSIGN(Literal expected,
-                       reference_evaluator.Evaluate(*reference, arg_ptrs));
+  ABSL_ASSIGN_OR_RETURN(Literal expected,
+                        reference_evaluator.Evaluate(*reference, arg_ptrs));
   HloEvaluator evaluator;
-  ASSERT_OK_AND_ASSIGN(Literal actual, evaluator.Evaluate(*module, arg_ptrs));
-  EXPECT_EQ(expected, actual);
+  ABSL_ASSIGN_OR_RETURN(Literal actual, evaluator.Evaluate(*module, arg_ptrs));
+  if (expected != actual) {
+    return absl::InternalError(absl::StrCat(
+        "The pipelined module computes a different result: ", actual.ToString(),
+        " instead of ", expected.ToString()));
+  }
+  return absl::OkStatus();
 }
 
 std::vector<Literal> SameShapeReadModifyWriteArgs() {
@@ -7800,13 +7810,16 @@ TEST_F(CollectivePipelinerTest, ReadModifyWriteMatchesReference) {
   std::vector<Literal> args;
   args.push_back(MakeF32R3(4, 8, 128, 0.25f));
   args.push_back(LiteralUtil::CreateR3FromArray3D<bfloat16>(x));
-  ExpectForwardPipeliningPreservesResult(hlo, HloPredicateFalse, args);
+  EXPECT_THAT(
+      ExpectForwardPipeliningPreservesResult(hlo, HloPredicateFalse, args),
+      absl_testing::IsOk());
 }
 
 TEST_F(CollectivePipelinerTest, ReadModifyWriteSameShapeMatchesReference) {
-  ExpectForwardPipeliningPreservesResult(kSameShapeReadModifyWriteHlo,
-                                         HloPredicateFalse,
-                                         SameShapeReadModifyWriteArgs());
+  EXPECT_THAT(ExpectForwardPipeliningPreservesResult(
+                  kSameShapeReadModifyWriteHlo, HloPredicateFalse,
+                  SameShapeReadModifyWriteArgs()),
+              absl_testing::IsOk());
 }
 
 // Reusing the output buffer slab to carry the pipelined op's operand would
@@ -7814,9 +7827,10 @@ TEST_F(CollectivePipelinerTest, ReadModifyWriteSameShapeMatchesReference) {
 // ignored.
 TEST_F(CollectivePipelinerTest,
        ReadModifyWriteWithReuseOutputBufferMatchesReference) {
-  ExpectForwardPipeliningPreservesResult(kSameShapeReadModifyWriteHlo,
-                                         HloPredicateTrue,
-                                         SameShapeReadModifyWriteArgs());
+  EXPECT_THAT(ExpectForwardPipeliningPreservesResult(
+                  kSameShapeReadModifyWriteHlo, HloPredicateTrue,
+                  SameShapeReadModifyWriteArgs()),
+              absl_testing::IsOk());
 }
 
 // Forward-pipelines `negate` in `hlo` and returns the number of elements of
@@ -7885,8 +7899,10 @@ TEST_F(CollectivePipelinerTest,
     args.push_back(MakeF32R3(num_slabs, 8, 128, 0.25f));
     args.push_back(MakeF32R3(4, 8, 128, 1.0f));
     args.push_back(MakeF32R3(1, 8, 128, 0.5f));
-    ExpectForwardPipeliningPreservesResult(hlo, HloPredicateFalse, args,
-                                           /*expect_changed=*/false);
+    EXPECT_THAT(
+        ExpectForwardPipeliningPreservesResult(hlo, HloPredicateFalse, args,
+                                               /*expect_changed=*/false),
+        absl_testing::IsOk());
   }
 }
 
@@ -7907,8 +7923,10 @@ TEST_F(CollectivePipelinerTest,
   args.push_back(MakeF32R3(2, 8, 128, 0.25f));
   args.push_back(MakeF32R3(4, 8, 128, 1.0f));
   args.push_back(MakeF32R3(1, 8, 128, 0.5f));
-  ExpectForwardPipeliningPreservesResult(hlo, HloPredicateFalse, args,
-                                         /*expect_changed=*/false);
+  EXPECT_THAT(
+      ExpectForwardPipeliningPreservesResult(hlo, HloPredicateFalse, args,
+                                             /*expect_changed=*/false),
+      absl_testing::IsOk());
 }
 
 // The broadcast of one read-modify-write read also feeds a second pipelined
@@ -7966,8 +7984,29 @@ ENTRY entry {
   args.push_back(MakeF32R3(4, 8, 128, 0.25f));
   args.push_back(MakeF32R3(4, 8, 128, 0.5f));
   args.push_back(MakeF32R3(4, 8, 128, 1.0f));
-  ExpectForwardPipeliningPreservesResult(kHlo, HloPredicateFalse, args,
-                                         /*expect_changed=*/true);
+  EXPECT_THAT(
+      ExpectForwardPipeliningPreservesResult(kHlo, HloPredicateFalse, args,
+                                             /*expect_changed=*/true),
+      absl_testing::IsOk());
+}
+
+// Shape inference accepts a single vector of start indices for a
+// dynamic-update-slice of any rank. Such an update has fewer index operands
+// than the scalar-index read, so the read is not a read-modify-write of its
+// slab (and comparing their indices must not read out of bounds).
+TEST_F(CollectivePipelinerTest,
+       NoForwardPipeliningOfReadModifyWriteWithIndexVector) {
+  std::string hlo(kSameShapeReadModifyWriteHlo);
+  absl::StrReplaceAll(
+      {{"  dus = f32[4,8,128] dynamic-update-slice(acc, sum, i, c0, c0)",
+        "  iv = s32[3] broadcast(i), dimensions={}\n"
+        "  dus = f32[4,8,128] dynamic-update-slice(acc, sum, iv)"}},
+      &hlo);
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(hlo));
+  EXPECT_THAT(RunReadModifyWriteForwardPipeliner(
+                  module.get(), HloPredicateIsOp<HloOpcode::kNegate>,
+                  HloPredicateFalse),
+              absl_testing::IsOkAndHolds(false));
 }
 
 // Consecutive iterations update the same (clamped) slab. This is exact because
@@ -7981,7 +8020,9 @@ TEST_F(CollectivePipelinerTest, ReadModifyWriteClampedIndexMatchesReference) {
   args.push_back(MakeF32R3(2, 8, 128, 0.25f));
   args.push_back(MakeF32R3(4, 8, 128, 1.0f));
   args.push_back(MakeF32R3(1, 8, 128, 0.5f));
-  ExpectForwardPipeliningPreservesResult(hlo, HloPredicateFalse, args);
+  EXPECT_THAT(
+      ExpectForwardPipeliningPreservesResult(hlo, HloPredicateFalse, args),
+      absl_testing::IsOk());
 }
 
 // With a trip count of 2, the index of the rotated loop only takes one value.
@@ -7989,8 +8030,9 @@ TEST_F(CollectivePipelinerTest, ReadModifyWriteTripCountTwoMatchesReference) {
   std::string hlo(kSameShapeReadModifyWriteHlo);
   absl::StrReplaceAll({{"c4 = s32[] constant(4)", "c4 = s32[] constant(2)"}},
                       &hlo);
-  ExpectForwardPipeliningPreservesResult(hlo, HloPredicateFalse,
-                                         SameShapeReadModifyWriteArgs());
+  EXPECT_THAT(ExpectForwardPipeliningPreservesResult(
+                  hlo, HloPredicateFalse, SameShapeReadModifyWriteArgs()),
+              absl_testing::IsOk());
 }
 
 // Two pipelined ops accumulated into the same slab.
@@ -8002,8 +8044,9 @@ TEST_F(CollectivePipelinerTest,
         "ar2 = f32[1,8,128] negate(xs)\n  acc1 = f32[1,8,128] add(old, ar)\n"
         "  sum = f32[1,8,128] add(acc1, ar2)"}},
       &hlo);
-  ExpectForwardPipeliningPreservesResult(hlo, HloPredicateFalse,
-                                         SameShapeReadModifyWriteArgs());
+  EXPECT_THAT(ExpectForwardPipeliningPreservesResult(
+                  hlo, HloPredicateFalse, SameShapeReadModifyWriteArgs()),
+              absl_testing::IsOk());
 }
 
 // Two separate (not CSEd) reads of the slab.
@@ -8015,8 +8058,9 @@ TEST_F(CollectivePipelinerTest, ReadModifyWriteTwoReadsMatchesReference) {
         "dynamic_slice_sizes={1,8,128}\n  acc1 = f32[1,8,128] add(old, ar)\n"
         "  sum = f32[1,8,128] multiply(acc1, old2)"}},
       &hlo);
-  ExpectForwardPipeliningPreservesResult(hlo, HloPredicateFalse,
-                                         SameShapeReadModifyWriteArgs());
+  EXPECT_THAT(ExpectForwardPipeliningPreservesResult(
+                  hlo, HloPredicateFalse, SameShapeReadModifyWriteArgs()),
+              absl_testing::IsOk());
 }
 
 // The index of a reverse scan as JAX emits it: select(r < 0, r + 4, r) with
@@ -8035,8 +8079,9 @@ TEST_F(CollectivePipelinerTest,
        {"dynamic-update-slice(acc, sum, i, c0, c0)",
         "dynamic-update-slice(acc, sum, idx, c0, c0)"}},
       &hlo);
-  ExpectForwardPipeliningPreservesResult(hlo, HloPredicateFalse,
-                                         SameShapeReadModifyWriteArgs());
+  EXPECT_THAT(ExpectForwardPipeliningPreservesResult(
+                  hlo, HloPredicateFalse, SameShapeReadModifyWriteArgs()),
+              absl_testing::IsOk());
 }
 
 // Every iteration accumulates into the same slab (the index is not a constant
@@ -8052,8 +8097,9 @@ TEST_F(CollectivePipelinerTest, ReadModifyWriteInvariantIndexMatchesReference) {
                        {"dynamic-update-slice(acc, sum, i, c0, c0)",
                         "dynamic-update-slice(acc, sum, idx, c0, c0)"}},
                       &hlo);
-  ExpectForwardPipeliningPreservesResult(hlo, HloPredicateFalse,
-                                         SameShapeReadModifyWriteArgs());
+  EXPECT_THAT(ExpectForwardPipeliningPreservesResult(
+                  hlo, HloPredicateFalse, SameShapeReadModifyWriteArgs()),
+              absl_testing::IsOk());
 }
 
 // The read-modify-write result goes to a different loop-state position than
@@ -8106,8 +8152,10 @@ ENTRY entry {
   args.push_back(MakeF32R3(4, 8, 128, 0.25f));
   args.push_back(MakeF32R3(4, 8, 128, 2.0f));
   args.push_back(MakeF32R3(4, 8, 128, 1.0f));
-  ExpectForwardPipeliningPreservesResult(kHlo, HloPredicateFalse, args,
-                                         /*expect_changed=*/false);
+  EXPECT_THAT(
+      ExpectForwardPipeliningPreservesResult(kHlo, HloPredicateFalse, args,
+                                             /*expect_changed=*/false),
+      absl_testing::IsOk());
 }
 
 // Accumulation through an optimization barrier around the accumulator, into
@@ -8128,9 +8176,10 @@ std::string BarrierReadModifyWriteHlo() {
 }
 
 TEST_F(CollectivePipelinerTest, ReadModifyWriteThroughBarrierMatchesReference) {
-  ExpectForwardPipeliningPreservesResult(BarrierReadModifyWriteHlo(),
-                                         HloPredicateFalse,
-                                         SameShapeReadModifyWriteArgs());
+  EXPECT_THAT(ExpectForwardPipeliningPreservesResult(
+                  BarrierReadModifyWriteHlo(), HloPredicateFalse,
+                  SameShapeReadModifyWriteArgs()),
+              absl_testing::IsOk());
 }
 
 // The accumulator behind the barrier is also read directly, and that read
@@ -8144,9 +8193,10 @@ TEST_F(CollectivePipelinerTest,
                         "dynamic_slice_sizes={1,8,128}\n"
                         "  g = f32[1,8,128] multiply(xs, other)"}},
                       &hlo);
-  ExpectForwardPipeliningPreservesResult(hlo, HloPredicateFalse,
-                                         SameShapeReadModifyWriteArgs(),
-                                         /*expect_changed=*/false);
+  EXPECT_THAT(ExpectForwardPipeliningPreservesResult(
+                  hlo, HloPredicateFalse, SameShapeReadModifyWriteArgs(),
+                  /*expect_changed=*/false),
+              absl_testing::IsOk());
 }
 
 // The same without a read-modify-write: a direct read of the buffer behind

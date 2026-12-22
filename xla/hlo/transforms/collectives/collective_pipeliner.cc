@@ -184,7 +184,13 @@ bool IsReadModifyWriteSliceOf(const HloInstruction* instr,
       !ShapeUtil::Compatible(instr->shape(), dus->update()->shape())) {
     return false;
   }
-  // Both read the same buffer, so they have the same number of indices.
+  // Both read the same buffer, so they have the same number of indices, unless
+  // one uses a single vector of indices (which shape inference accepts) and the
+  // other scalar indices.
+  if (instr->operand_count() - 1 !=
+      dus->operand_count() - dus->first_index_operand_number()) {
+    return false;
+  }
   for (int64_t i = 1; i < instr->operand_count(); ++i) {
     const HloInstruction* a = instr->operand(i);
     const HloInstruction* b =
@@ -202,15 +208,15 @@ bool IsReadModifyWriteSliceOf(const HloInstruction* instr,
 // a subslice of it driven by the loop iteration counter. If
 // `allow_read_modify_write` is true, the parameter may additionally be read by
 // dynamic-slices of exactly the slab the dynamic-update-slice writes (see
-// IsReadModifyWriteSliceOf); `*has_read_modify_write` is set if any is found.
+// IsReadModifyWriteSliceOf); `has_read_modify_write` is set if any is found.
 bool CheckParameterUsageIsCompatible(
     const HloInstruction* gte, const HloDynamicUpdateSliceInstruction* dus,
     const HloInstruction* dus_idx, int64_t sliced_index,
-    bool allow_read_modify_write, bool* has_read_modify_write) {
+    bool allow_read_modify_write, bool& has_read_modify_write) {
   for (auto* user : gte->users()) {
     if (allow_read_modify_write && user != dus &&
         IsReadModifyWriteSliceOf(user, dus)) {
-      *has_read_modify_write = true;
+      has_read_modify_write = true;
       continue;
     }
     // Expected all users are dynamic-slices
@@ -735,11 +741,13 @@ struct WhileMoveInfo {
 // Returns the dependencies of `move_info`'s formatting ops that read the slab
 // its dynamic-update-slice writes (see IsReadModifyWriteSliceOf). When the
 // update is deferred, these are re-read at the deferred index instead of being
-// carried in the loop state.
+// carried in the loop state. Empty unless `enabled` (see
+// CollectivePipeliner::Config::pipeline_read_modify_write_dynamic_update_slices):
+// loops that were not validated for it must keep carrying every value.
 std::vector<HloInstruction*> CollectReadModifyWriteReads(
-    const WhileMoveInfo& move_info) {
+    const WhileMoveInfo& move_info, bool enabled) {
   std::vector<HloInstruction*> reads;
-  if (move_info.dynamic_update_slices.empty()) {
+  if (!enabled || move_info.dynamic_update_slices.empty()) {
     return reads;
   }
   for (HloInstruction* dep : CollectDependenciesToPipeline(
@@ -1266,7 +1274,7 @@ WhileLoopAnalysis::IsSupportedDynamicUpdateSlice(
             pipeline_read_modify_write_dynamic_update_slices_ &&
                 direction ==
                     collective_pipeliner_utils::PipeliningDirection::kForward,
-            &has_read_modify_write)) {
+            has_read_modify_write)) {
       VLOG(5) << "Skipping " << instr->name()
               << " because parameter usage doesn't follow the expected pattern";
       return std::nullopt;
@@ -2005,6 +2013,8 @@ absl::StatusOr<HloInstruction*> TransformLoopForward(
     HloPredicate acceptable_formatting, HloPredicate reuse_output_buffer,
     int64_t& next_channel_id, bool update_collective_channel_id,
     CollectivePipeliner::HloPostprocessor post_processing_fn) {
+  const bool read_modify_write_enabled =
+      loop_analysis.PipelineReadModifyWriteDynamicUpdateSlices();
   // Defining some maps/sets to keep track of instructions duplicated.
   InstructionMap while_body_to_peeled;
   absl::flat_hash_set<HloInstruction*> to_skip_set;
@@ -2034,7 +2044,8 @@ absl::StatusOr<HloInstruction*> TransformLoopForward(
     // operand in a separate loop state element, whatever
     // `reuse_output_buffer` says.
     const bool has_read_modify_write =
-        !CollectReadModifyWriteReads(to_move).empty();
+        !CollectReadModifyWriteReads(to_move, read_modify_write_enabled)
+             .empty();
     const bool reuse_requested =
         reuse_output_buffer(to_move.collectives_to_move.front()) &&
         output_shape ==
@@ -2188,7 +2199,7 @@ absl::StatusOr<HloInstruction*> TransformLoopForward(
     // from the buffer with the deferred index instead of being carried to the
     // next iteration (see extract_and_process_slice).
     const std::vector<HloInstruction*> read_modify_write_reads =
-        CollectReadModifyWriteReads(move_info);
+        CollectReadModifyWriteReads(move_info, read_modify_write_enabled);
     for (auto* pipelined : pipelined_instrs) {
       if (absl::c_linear_search(read_modify_write_reads, pipelined)) {
         continue;
@@ -2338,7 +2349,7 @@ absl::StatusOr<HloInstruction*> TransformLoopForward(
     return processed;
   };
   auto extract_and_process_slice =
-      [&process_slice](
+      [&process_slice, read_modify_write_enabled](
           HloInstruction* stacked_data, HloInstruction* data_to_slice,
           const WhileMoveInfo& move_info,
           const InstructionMap& pipelined_values_map, HloInstruction* dus_index,
@@ -2377,7 +2388,8 @@ absl::StatusOr<HloInstruction*> TransformLoopForward(
     // deferred update writes them, instead of carrying the values read in the
     // previous iteration in the loop state.
     InstructionMap values_map = pipelined_values_map;
-    for (HloInstruction* read : CollectReadModifyWriteReads(move_info)) {
+    for (HloInstruction* read :
+         CollectReadModifyWriteReads(move_info, read_modify_write_enabled)) {
       // Clone the read so it keeps its metadata, sharding, frontend attributes
       // and original value.
       std::vector<HloInstruction*> read_operands = {stacked_data};
