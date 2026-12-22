@@ -43,6 +43,7 @@ limitations under the License.
 #include "xla/shape_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/xla_data.pb.h"
 
@@ -1070,27 +1071,27 @@ INSTANTIATE_TEST_SUITE_P(
     ValuesIn<CollectiveInterpolationWithDefaultProfileTestCase>(
         {{
              "H100",
-             se::CudaComputeCapability(9, 0),
+             se::GpuComputeCapability(se::CudaComputeCapability(9, 0)),
              absl::Microseconds(49.312),
          },
          {
              "B200",
-             se::CudaComputeCapability(10, 0),
+             se::GpuComputeCapability(se::CudaComputeCapability(10, 0)),
              absl::Microseconds(45.024),
          },
          {
              "B300",
-             se::CudaComputeCapability(10, 3),
+             se::GpuComputeCapability(se::CudaComputeCapability(10, 3)),
              absl::Microseconds(45.024),
          },
          {
              "GB200",
-             se::CudaComputeCapability(10, 0),
+             se::GpuComputeCapability(se::CudaComputeCapability(10, 0)),
              absl::Microseconds(25.6),
          },
          {
              "GB300",
-             se::CudaComputeCapability(10, 3),
+             se::GpuComputeCapability(se::CudaComputeCapability(10, 3)),
              absl::Microseconds(25.6),
          }}),
     [](const TestParamInfo<

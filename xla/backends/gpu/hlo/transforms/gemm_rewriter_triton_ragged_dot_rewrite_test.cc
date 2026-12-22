@@ -38,6 +38,7 @@ limitations under the License.
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/dnn.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/stream_executor/semantic_version.h"
 #include "xla/xla.pb.h"
@@ -115,7 +116,8 @@ TEST_F(TritonRaggedDotRewriteTest, NonContractingDefaultTiles) {
     )"));
   ASSERT_OK_AND_ASSIGN(
       bool changed,
-      RunGemmRewriter(module.get(), se::CudaComputeCapability::Ampere()));
+      RunGemmRewriter(module.get(), se::GpuComputeCapability(
+                                        se::CudaComputeCapability::Ampere())));
   EXPECT_TRUE(changed);
 
   const HloInstruction* root = module->entry_computation()->root_instruction();
@@ -152,7 +154,8 @@ TEST_F(TritonRaggedDotRewriteTest, ContractingDefaultTiles) {
     )"));
   ASSERT_OK_AND_ASSIGN(
       bool changed,
-      RunGemmRewriter(module.get(), se::CudaComputeCapability::Ampere()));
+      RunGemmRewriter(module.get(), se::GpuComputeCapability(
+                                        se::CudaComputeCapability::Ampere())));
   EXPECT_TRUE(changed);
 
   const HloInstruction* root = module->entry_computation()->root_instruction();
@@ -184,7 +187,8 @@ TEST_F(TritonRaggedDotRewriteTest, BatchDefaultTiles) {
     )"));
   ASSERT_OK_AND_ASSIGN(
       bool changed,
-      RunGemmRewriter(module.get(), se::CudaComputeCapability::Ampere()));
+      RunGemmRewriter(module.get(), se::GpuComputeCapability(
+                                        se::CudaComputeCapability::Ampere())));
   EXPECT_TRUE(changed);
 
   const HloInstruction* root = module->entry_computation()->root_instruction();
@@ -217,7 +221,8 @@ TEST_F(TritonRaggedDotRewriteTest, UnsupportedElementTypeIsNotRewritten) {
     )"));
   ASSERT_OK_AND_ASSIGN(
       bool changed,
-      RunGemmRewriter(module.get(), se::CudaComputeCapability::Ampere()));
+      RunGemmRewriter(module.get(), se::GpuComputeCapability(
+                                        se::CudaComputeCapability::Ampere())));
   EXPECT_FALSE(changed);
   EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
             HloOpcode::kRaggedDot);
@@ -239,7 +244,8 @@ TEST_F(TritonRaggedDotRewriteTest, PreAmpereIsNotRewritten) {
     )"));
   ASSERT_OK_AND_ASSIGN(
       bool changed,
-      RunGemmRewriter(module.get(), se::CudaComputeCapability::Volta()));
+      RunGemmRewriter(module.get(), se::GpuComputeCapability(
+                                        se::CudaComputeCapability::Volta())));
   EXPECT_FALSE(changed);
   EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
             HloOpcode::kRaggedDot);
@@ -264,7 +270,8 @@ TEST_F(TritonRaggedDotRewriteTest, DisabledFlagIsNotRewritten) {
       .set_xla_gpu_experimental_triton_ragged_dot(false);
   ASSERT_OK_AND_ASSIGN(
       bool changed,
-      RunGemmRewriter(module.get(), se::CudaComputeCapability::Ampere()));
+      RunGemmRewriter(module.get(), se::GpuComputeCapability(
+                                        se::CudaComputeCapability::Ampere())));
   EXPECT_FALSE(changed);
   EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
             HloOpcode::kRaggedDot);
@@ -322,7 +329,8 @@ TEST_F(RaggedDotBackendSelectionTest, CuDnnOutranksTritonOnCuda) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseWithAllBackends(Bf16NonContractingHlo()));
   // gpuBLASLt grouped matmul is hipBLASLt-only, so it never appears on CUDA.
-  EXPECT_THAT(Backends(*module, se::CudaComputeCapability::Hopper()),
+  EXPECT_THAT(Backends(*module, se::GpuComputeCapability(
+                                    se::CudaComputeCapability::Hopper())),
               ElementsAre(RaggedDotBackend::kCuDnn, RaggedDotBackend::kTriton));
 }
 
@@ -332,8 +340,11 @@ TEST_F(RaggedDotBackendSelectionTest, CuDnnTooOldFallsThroughToTriton) {
   const se::dnn::VersionInfo too_old(
       kMinCudnnVersionForRaggedDotFusion.major_version(),
       kMinCudnnVersionForRaggedDotFusion.minor_version() - 1);
-  EXPECT_THAT(Backends(*module, se::CudaComputeCapability::Hopper(), too_old),
-              ElementsAre(RaggedDotBackend::kTriton));
+  EXPECT_THAT(
+      Backends(*module,
+               se::GpuComputeCapability(se::CudaComputeCapability::Hopper()),
+               too_old),
+      ElementsAre(RaggedDotBackend::kTriton));
 }
 
 TEST_F(RaggedDotBackendSelectionTest, GpuBlasLtOutranksTritonOnGfx942) {
@@ -374,7 +385,8 @@ TEST_F(RaggedDotBackendSelectionTest, NoBackendClaimsUnsupportedElementType) {
   EXPECT_THAT(Backends(*module, se::GpuComputeCapability(
                                     se::RocmComputeCapability("gfx942"))),
               IsEmpty());
-  EXPECT_THAT(Backends(*module, se::CudaComputeCapability::Hopper()),
+  EXPECT_THAT(Backends(*module, se::GpuComputeCapability(
+                                    se::CudaComputeCapability::Hopper())),
               IsEmpty());
 }
 
@@ -385,8 +397,9 @@ TEST_F(RaggedDotBackendSelectionTest, CuDnnClaimBlocksTritonRewrite) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseWithAllBackends(Bf16NonContractingHlo()));
   GemmRewriter rewriter(
-      se::CudaComputeCapability::Hopper(), se::SemanticVersion{12, 8, 0},
-      GemmRewriterOptions{}, kMinCudnnVersionForRaggedDotFusion,
+      se::GpuComputeCapability(se::CudaComputeCapability::Hopper()),
+      se::SemanticVersion{12, 8, 0}, GemmRewriterOptions{},
+      kMinCudnnVersionForRaggedDotFusion,
       [](const HloInstruction*) { return Decision::Allow(); });
   ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
   EXPECT_FALSE(changed);
@@ -400,8 +413,9 @@ TEST_F(RaggedDotBackendSelectionTest, CuDnnRefusalFallsBackToTriton) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseWithAllBackends(Bf16NonContractingHlo()));
   GemmRewriter rewriter(
-      se::CudaComputeCapability::Hopper(), se::SemanticVersion{12, 8, 0},
-      GemmRewriterOptions{}, kMinCudnnVersionForRaggedDotFusion,
+      se::GpuComputeCapability(se::CudaComputeCapability::Hopper()),
+      se::SemanticVersion{12, 8, 0}, GemmRewriterOptions{},
+      kMinCudnnVersionForRaggedDotFusion,
       [](const HloInstruction*) { return Decision::Forbid("no plan"); });
   ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
   EXPECT_TRUE(changed);

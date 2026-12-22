@@ -65,6 +65,7 @@ limitations under the License.
 #include "xla/shape_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/tsl/concurrency/future.h"
 #include "xla/tsl/platform/env.h"
@@ -2356,7 +2357,7 @@ ENTRY main {
   // On Hopper (wgmma), `CombineComputeAndMemoryAccessTime` overlaps 95% of the
   // SIMT prologue with the asynchronous MMA.
   se::DeviceDescription hopper_info = TestGpuDeviceInfo::RTXA6000DeviceInfo(
-      se::CudaComputeCapability::Hopper());
+      se::GpuComputeCapability(se::CudaComputeCapability::Hopper()));
   ASSERT_OK_AND_ASSIGN(EstimateRunTimeData hopper_plain,
                        estimate(*plain_fusion, hopper_info));
   ASSERT_OK_AND_ASSIGN(EstimateRunTimeData hopper_exp,

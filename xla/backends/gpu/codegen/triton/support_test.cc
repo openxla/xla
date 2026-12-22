@@ -54,6 +54,7 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/xla.pb.h"
@@ -294,7 +295,8 @@ TEST_F(SupportTest, IsTritonSupportedComputationSkipsRootTuple) {
   })";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
   EXPECT_TRUE(IsTritonSupportedComputation(
-      *module->entry_computation(), se::CudaComputeCapability::Hopper()));
+      *module->entry_computation(),
+      se::GpuComputeCapability(se::CudaComputeCapability::Hopper())));
 }
 
 // TODO(b/593322743): Remove this test along with
@@ -313,7 +315,8 @@ TEST_F(SupportTest, IsTritonSupportedInstructionForFusionDisallowsShiftOps) {
     ROOT res = (u32[16], u32[16], u32[16], u32[16]) tuple(shl, srl, sra, add)
   })";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
-  const se::GpuComputeCapability cc = se::CudaComputeCapability::Hopper();
+  const se::GpuComputeCapability cc =
+      se::GpuComputeCapability(se::CudaComputeCapability::Hopper());
   for (absl::string_view name : {"shl", "srl", "sra"}) {
     const HloInstruction* instr = FindInstruction(module.get(), name);
     ASSERT_NE(instr, nullptr);
@@ -337,7 +340,8 @@ TEST_F(SupportTest,
   })";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
   const HloInstruction* dus = module->entry_computation()->root_instruction();
-  const se::GpuComputeCapability cc = se::CudaComputeCapability::Hopper();
+  const se::GpuComputeCapability cc =
+      se::GpuComputeCapability(se::CudaComputeCapability::Hopper());
   EXPECT_TRUE(IsTritonSupportedInstruction(*dus, cc));
   EXPECT_FALSE(IsTritonSupportedInstructionForFusion(*dus, cc));
 }
@@ -365,7 +369,8 @@ TEST_F(SupportTest, IsTritonSupportedComputationAllowsGetTupleElementOfReduce) {
   })";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
   EXPECT_TRUE(IsTritonSupportedComputation(
-      *module->entry_computation(), se::CudaComputeCapability::Hopper()));
+      *module->entry_computation(),
+      se::GpuComputeCapability(se::CudaComputeCapability::Hopper())));
 }
 
 TEST_F(SupportTest,
@@ -378,7 +383,8 @@ TEST_F(SupportTest,
   })";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
   EXPECT_FALSE(IsTritonSupportedComputation(
-      *module->entry_computation(), se::CudaComputeCapability::Hopper()));
+      *module->entry_computation(),
+      se::GpuComputeCapability(se::CudaComputeCapability::Hopper())));
 }
 
 class SupportTestWithTypeAndOpcodeAndDeviceParam
@@ -1304,7 +1310,7 @@ class ScanSupportTest : public SupportTest {
     const HloInstruction* scan =
         root->opcode() == HloOpcode::kScan ? root : root->operand(0);
     CodegenDecision decision = IsTritonSupportedInstruction(
-        *scan, se::CudaComputeCapability::Hopper());
+        *scan, se::GpuComputeCapability(se::CudaComputeCapability::Hopper()));
     EXPECT_FALSE(decision);
     EXPECT_THAT(decision.Explain(), HasSubstr(expected_reason));
   }
@@ -1331,12 +1337,14 @@ class ScanSupportTest : public SupportTest {
     ASSERT_OK_AND_ASSIGN(TestedInstruction ti,
                          ParseScanWithCombiner(combiner_hlo));
     CodegenDecision decision = IsTritonSupportedInstruction(
-        ti.Instruction(), se::CudaComputeCapability::Ampere());
+        ti.Instruction(),
+        se::GpuComputeCapability(se::CudaComputeCapability::Ampere()));
     EXPECT_FALSE(decision);
     EXPECT_THAT(decision.Explain(),
                 HasSubstr("Only additive scans are supported in Triton."));
-    RunSupportTest(std::move(ti), /*output_tile_sizes=*/{},
-                   se::CudaComputeCapability::Ampere());
+    RunSupportTest(
+        std::move(ti), /*output_tile_sizes=*/{},
+        se::GpuComputeCapability(se::CudaComputeCapability::Ampere()));
   }
 };
 
@@ -1370,9 +1378,10 @@ TEST_F(ScanSupportTest, ReverseScanSupported) {
                        ParseTemplateAndGetInstruction(
                            kHloText, PRIMITIVE_TYPE_INVALID, HloOpcode::kScan));
   EXPECT_TRUE(IsTritonSupportedInstruction(
-      ti.Instruction(), se::CudaComputeCapability::Hopper()));
+      ti.Instruction(),
+      se::GpuComputeCapability(se::CudaComputeCapability::Hopper())));
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{},
-                 se::CudaComputeCapability::Hopper());
+                 se::GpuComputeCapability(se::CudaComputeCapability::Hopper()));
 }
 
 TEST_F(ScanSupportTest, MultiInputScanNotSupported) {
@@ -1451,9 +1460,10 @@ TEST_F(ScanSupportTest, ScanOverNonLastDimensionSupported) {
                        ParseTemplateAndGetInstruction(
                            kHloText, PRIMITIVE_TYPE_INVALID, HloOpcode::kScan));
   EXPECT_TRUE(IsTritonSupportedInstruction(
-      ti.Instruction(), se::CudaComputeCapability::Hopper()));
+      ti.Instruction(),
+      se::GpuComputeCapability(se::CudaComputeCapability::Hopper())));
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{8},
-                 se::CudaComputeCapability::Hopper());
+                 se::GpuComputeCapability(se::CudaComputeCapability::Hopper()));
 }
 
 TEST_F(ScanSupportTest, FloatNormalizedAdditiveScanSupported) {
@@ -1469,9 +1479,10 @@ TEST_F(ScanSupportTest, FloatNormalizedAdditiveScanSupported) {
     ROOT t = (bf16[], bf16[]) tuple(out, out)
   })"));
   EXPECT_TRUE(IsTritonSupportedInstruction(
-      ti.Instruction(), se::CudaComputeCapability::Ampere()));
+      ti.Instruction(),
+      se::GpuComputeCapability(se::CudaComputeCapability::Ampere())));
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{},
-                 se::CudaComputeCapability::Ampere());
+                 se::GpuComputeCapability(se::CudaComputeCapability::Ampere()));
 }
 
 TEST_F(ScanSupportTest, NonAdditiveScanNotSupported) {
@@ -2899,7 +2910,7 @@ ENTRY triton_computation {
                        ParseTemplateAndGetInstruction(kHloTestTemplate, type,
                                                       HloOpcode::kScaledDot));
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{16, 16},
-                 se::CudaComputeCapability::Hopper());
+                 se::GpuComputeCapability(se::CudaComputeCapability::Hopper()));
 }
 
 TEST_P(ScaledDotTest, ScaledDotScaleTypes) {
@@ -2922,7 +2933,7 @@ ENTRY triton_computation {
                        ParseTemplateAndGetInstruction(kHloTestTemplate, type,
                                                       HloOpcode::kScaledDot));
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{16, 16},
-                 se::CudaComputeCapability::Hopper());
+                 se::GpuComputeCapability(se::CudaComputeCapability::Hopper()));
 }
 
 std::string ScaledDotTestName(

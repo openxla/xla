@@ -20,6 +20,7 @@ limitations under the License.
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/tsl/platform/statusor.h"
 
@@ -42,10 +43,10 @@ TEST_F(RaggedDotUtilsTest, TritonRaggedDotRequiresAmpereOnCuda) {
   })";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   auto* root = module->entry_computation()->root_instruction();
-  EXPECT_FALSE(
-      IsTritonSupportedRaggedDot(se::CudaComputeCapability::Volta(), *root));
-  EXPECT_TRUE(
-      IsTritonSupportedRaggedDot(se::CudaComputeCapability::Ampere(), *root));
+  EXPECT_FALSE(IsTritonSupportedRaggedDot(
+      se::GpuComputeCapability(se::CudaComputeCapability::Volta()), *root));
+  EXPECT_TRUE(IsTritonSupportedRaggedDot(
+      se::GpuComputeCapability(se::CudaComputeCapability::Ampere()), *root));
   EXPECT_TRUE(IsTritonSupportedRaggedDot(
       se::GpuComputeCapability(se::RocmComputeCapability("gfx942")), *root));
 }
@@ -64,10 +65,10 @@ TEST_F(RaggedDotUtilsTest, TritonRaggedDotFp8RequiresHopperOnCuda) {
   })";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   auto* root = module->entry_computation()->root_instruction();
-  EXPECT_FALSE(
-      IsTritonSupportedRaggedDot(se::CudaComputeCapability::Ampere(), *root));
-  EXPECT_TRUE(
-      IsTritonSupportedRaggedDot(se::CudaComputeCapability::Hopper(), *root));
+  EXPECT_FALSE(IsTritonSupportedRaggedDot(
+      se::GpuComputeCapability(se::CudaComputeCapability::Ampere()), *root));
+  EXPECT_TRUE(IsTritonSupportedRaggedDot(
+      se::GpuComputeCapability(se::CudaComputeCapability::Hopper()), *root));
   // The OCP FP8 formats need gfx950 or later on ROCm.
   EXPECT_FALSE(IsTritonSupportedRaggedDot(
       se::GpuComputeCapability(se::RocmComputeCapability("gfx942")), *root));
@@ -89,8 +90,8 @@ TEST_F(RaggedDotUtilsTest, TritonRaggedDotNanooFp8IsRocmOnly) {
   })";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   auto* root = module->entry_computation()->root_instruction();
-  EXPECT_FALSE(
-      IsTritonSupportedRaggedDot(se::CudaComputeCapability::Hopper(), *root));
+  EXPECT_FALSE(IsTritonSupportedRaggedDot(
+      se::GpuComputeCapability(se::CudaComputeCapability::Hopper()), *root));
   EXPECT_TRUE(IsTritonSupportedRaggedDot(
       se::GpuComputeCapability(se::RocmComputeCapability("gfx942")), *root));
 }
@@ -109,8 +110,8 @@ TEST_F(RaggedDotUtilsTest, TritonRaggedDotRequiresSingleContractingDim) {
   })";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   auto* root = module->entry_computation()->root_instruction();
-  EXPECT_FALSE(
-      IsTritonSupportedRaggedDot(se::CudaComputeCapability::Ampere(), *root));
+  EXPECT_FALSE(IsTritonSupportedRaggedDot(
+      se::GpuComputeCapability(se::CudaComputeCapability::Ampere()), *root));
 }
 
 TEST_F(RaggedDotUtilsTest, TritonRaggedDotRequiresMatchingOperandTypes) {
@@ -127,8 +128,8 @@ TEST_F(RaggedDotUtilsTest, TritonRaggedDotRequiresMatchingOperandTypes) {
   })";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   auto* root = module->entry_computation()->root_instruction();
-  EXPECT_FALSE(
-      IsTritonSupportedRaggedDot(se::CudaComputeCapability::Ampere(), *root));
+  EXPECT_FALSE(IsTritonSupportedRaggedDot(
+      se::GpuComputeCapability(se::CudaComputeCapability::Ampere()), *root));
 }
 
 TEST_F(RaggedDotUtilsTest, TritonRaggedDotAllowsMixedFp8OperandTypes) {
@@ -145,8 +146,8 @@ TEST_F(RaggedDotUtilsTest, TritonRaggedDotAllowsMixedFp8OperandTypes) {
   })";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   auto* root = module->entry_computation()->root_instruction();
-  EXPECT_TRUE(
-      IsTritonSupportedRaggedDot(se::CudaComputeCapability::Hopper(), *root));
+  EXPECT_TRUE(IsTritonSupportedRaggedDot(
+      se::GpuComputeCapability(se::CudaComputeCapability::Hopper()), *root));
 }
 
 TEST_F(RaggedDotUtilsTest, TritonRaggedDotRequiresSignedGroupSizes) {
@@ -163,8 +164,8 @@ TEST_F(RaggedDotUtilsTest, TritonRaggedDotRequiresSignedGroupSizes) {
   })";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   auto* root = module->entry_computation()->root_instruction();
-  EXPECT_FALSE(
-      IsTritonSupportedRaggedDot(se::CudaComputeCapability::Ampere(), *root));
+  EXPECT_FALSE(IsTritonSupportedRaggedDot(
+      se::GpuComputeCapability(se::CudaComputeCapability::Ampere()), *root));
 }
 
 TEST_F(RaggedDotUtilsTest, TritonRaggedDotAllowsSignedGroupSizes) {
@@ -181,8 +182,8 @@ TEST_F(RaggedDotUtilsTest, TritonRaggedDotAllowsSignedGroupSizes) {
   })";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   auto* root = module->entry_computation()->root_instruction();
-  EXPECT_TRUE(
-      IsTritonSupportedRaggedDot(se::CudaComputeCapability::Ampere(), *root));
+  EXPECT_TRUE(IsTritonSupportedRaggedDot(
+      se::GpuComputeCapability(se::CudaComputeCapability::Ampere()), *root));
 }
 
 TEST_F(RaggedDotUtilsTest, TritonRaggedDotFp64IsCudaOnly) {
@@ -199,8 +200,8 @@ TEST_F(RaggedDotUtilsTest, TritonRaggedDotFp64IsCudaOnly) {
   })";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   auto* root = module->entry_computation()->root_instruction();
-  EXPECT_TRUE(
-      IsTritonSupportedRaggedDot(se::CudaComputeCapability::Ampere(), *root));
+  EXPECT_TRUE(IsTritonSupportedRaggedDot(
+      se::GpuComputeCapability(se::CudaComputeCapability::Ampere()), *root));
   EXPECT_FALSE(IsTritonSupportedRaggedDot(
       se::GpuComputeCapability(se::RocmComputeCapability("gfx942")), *root));
   EXPECT_FALSE(IsTritonSupportedRaggedDot(
@@ -221,8 +222,8 @@ TEST_F(RaggedDotUtilsTest, TritonRaggedDotFp64RequiresFp64Result) {
   })";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   auto* root = module->entry_computation()->root_instruction();
-  EXPECT_FALSE(
-      IsTritonSupportedRaggedDot(se::CudaComputeCapability::Ampere(), *root));
+  EXPECT_FALSE(IsTritonSupportedRaggedDot(
+      se::GpuComputeCapability(se::CudaComputeCapability::Ampere()), *root));
 }
 
 }  // namespace

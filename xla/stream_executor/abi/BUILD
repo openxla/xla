@@ -55,6 +55,7 @@ xla_cc_test(
         ":executable_abi_version",
         ":executable_abi_version_proto_cc",
         "//xla/stream_executor:device_description",
+        "//xla/stream_executor:gpu_compute_capability",
         "//xla/stream_executor:semantic_version",
         "//xla/stream_executor/cuda:cuda_compute_capability",
         "//xla/stream_executor/rocm:rocm_compute_capability",

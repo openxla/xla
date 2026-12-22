@@ -38,6 +38,7 @@ limitations under the License.
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/device_description.pb.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/stream_executor/semantic_version.h"
 #include "xla/tsl/platform/statusor.h"
@@ -70,7 +71,7 @@ se::DeviceDescription B200WithCUDA129() {
 se::DeviceDescription DeviceInfoForCc(int major, int minor,
                                       bool with_cuda_129) {
   se::DeviceDescription result = TestGpuDeviceInfo::B200SXMDeviceInfo(
-      se::CudaComputeCapability(major, minor));
+      se::GpuComputeCapability(se::CudaComputeCapability(major, minor)));
   result.set_compile_time_toolkit_version(with_cuda_129
                                               ? se::SemanticVersion(12, 9, 0)
                                               : se::SemanticVersion(12, 8, 0));

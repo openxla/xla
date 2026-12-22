@@ -384,6 +384,7 @@ xla_cc_test(
     deps = [
         ":compilation_pipeline",
         "//xla/service:platform_util",
+        "//xla/stream_executor:gpu_compute_capability",
         "//xla/stream_executor/cuda:cuda_compute_capability",
         "//xla/stream_executor/sycl:oneapi_compute_capability",
         "@com_google_absl//absl/strings",
@@ -848,6 +849,7 @@ xla_cc_test(
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "//xla/hlo/testlib:verified_hlo_module",
         "//xla/stream_executor:device_description",
+        "//xla/stream_executor:gpu_compute_capability",
         "//xla/stream_executor:gpu_device_info_for_tests",
         "//xla/stream_executor/cuda:cuda_compute_capability",
         "//xla/stream_executor/rocm:rocm_compute_capability",

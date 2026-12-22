@@ -30,6 +30,7 @@ limitations under the License.
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/dnn.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/stream_executor/semantic_version.h"
 
@@ -39,7 +40,8 @@ namespace {
 class RaggedDotRewriterTest : public HloHardwareIndependentTestBase {
  protected:
   se::GpuComputeCapability GetCudaComputeCapability() {
-    return se::CudaComputeCapability{se::CudaComputeCapability::kAmpere, 0};
+    return se::GpuComputeCapability(
+        se::CudaComputeCapability{se::CudaComputeCapability::kAmpere, 0});
   }
 
   se::GpuComputeCapability GetRocmComputeCapability() {
@@ -148,13 +150,14 @@ TEST_F(RaggedDotRewriterTest, RewriteIfPreAmpereForRaggedDotFusion) {
   int calls = 0;
   ASSERT_OK_AND_ASSIGN(
       bool changed,
-      RaggedDotRewriter(
-          se::CudaComputeCapability{se::CudaComputeCapability::kVolta, 0},
-          gpu::kMinCudnnVersionForRaggedDotFusion, se::SemanticVersion{0, 0, 0},
-          [&](const HloInstruction*) {
-            ++calls;
-            return Decision::Allow();
-          })
+      RaggedDotRewriter(se::GpuComputeCapability(se::CudaComputeCapability{
+                            se::CudaComputeCapability::kVolta, 0}),
+                        gpu::kMinCudnnVersionForRaggedDotFusion,
+                        se::SemanticVersion{0, 0, 0},
+                        [&](const HloInstruction*) {
+                          ++calls;
+                          return Decision::Allow();
+                        })
           .Run(module.get()));
   EXPECT_EQ(calls, 0);
   EXPECT_TRUE(changed);
@@ -214,26 +217,27 @@ TEST_F(RaggedDotRewriterTest, RaggedDotWgradFusionGate) {
     bool expected_changed;
   };
   const TestCase cases[] = {
-      {se::CudaComputeCapability::Hopper(),
+      {se::GpuComputeCapability(se::CudaComputeCapability::Hopper()),
        gpu::kMinCudnnVersionForRaggedDotWgradFusion,
        gpu::kMinCudaToolkitVersionForRaggedDotWgradFusion, false},
-      {se::CudaComputeCapability::Blackwell(),
+      {se::GpuComputeCapability(se::CudaComputeCapability::Blackwell()),
        se::dnn::VersionInfo{9, 25, 1},
        {13, 3, 0},
        false},
-      {se::CudaComputeCapability::Hopper(),
+      {se::GpuComputeCapability(se::CudaComputeCapability::Hopper()),
        se::dnn::VersionInfo{9, 25, 1},
        {13, 2, 0},
        true},
-      {se::CudaComputeCapability::Hopper(),
+      {se::GpuComputeCapability(se::CudaComputeCapability::Hopper()),
        se::dnn::VersionInfo{9, 23, 0},
        {13, 3, 0},
        true},
-      {se::CudaComputeCapability::Ampere(),
+      {se::GpuComputeCapability(se::CudaComputeCapability::Ampere()),
        se::dnn::VersionInfo{9, 25, 1},
        {13, 3, 0},
        true},
-      {se::CudaComputeCapability{se::CudaComputeCapability::kBlackwell_12, 0},
+      {se::GpuComputeCapability(se::CudaComputeCapability{
+           se::CudaComputeCapability::kBlackwell_12, 0}),
        se::dnn::VersionInfo{9, 25, 1},
        {13, 3, 0},
        true},

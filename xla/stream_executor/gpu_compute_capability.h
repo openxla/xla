@@ -30,7 +30,7 @@ namespace stream_executor {
 class GpuComputeCapability {
  public:
   GpuComputeCapability() = default;
-  GpuComputeCapability(const CudaComputeCapability& compute_capability)
+  explicit GpuComputeCapability(const CudaComputeCapability& compute_capability)
       : compute_capability_(compute_capability) {}
   explicit GpuComputeCapability(const RocmComputeCapability& compute_capability)
       : compute_capability_(compute_capability) {}

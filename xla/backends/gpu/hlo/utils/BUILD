@@ -254,6 +254,7 @@ xla_cc_test(
         ":ragged_dot_utils",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "//xla/stream_executor:device_description",
+        "//xla/stream_executor:gpu_compute_capability",
         "//xla/stream_executor/cuda:cuda_compute_capability",
         "//xla/stream_executor/rocm:rocm_compute_capability",
         "//xla/tsl/platform:statusor",

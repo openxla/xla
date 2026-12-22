@@ -23,6 +23,7 @@ limitations under the License.
 #include "xla/hlo/pass/hlo_pass_interface.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 
 namespace xla::gpu {
 
@@ -40,8 +41,9 @@ namespace xla::gpu {
 //    only if every node on the chain is consumed exclusively by demotable dots.
 class DotBf16Demotion : public HloModulePass {
  public:
-  explicit DotBf16Demotion(const se::GpuComputeCapability& gpu_version =
-                               se::CudaComputeCapability::Ampere())
+  explicit DotBf16Demotion(
+      const se::GpuComputeCapability& gpu_version =
+          se::GpuComputeCapability(se::CudaComputeCapability::Ampere()))
       : gpu_version_(gpu_version) {}
 
   absl::string_view name() const override { return "dot-bf16-demotion"; }

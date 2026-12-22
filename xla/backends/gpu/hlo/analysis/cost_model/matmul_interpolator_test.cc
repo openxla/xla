@@ -40,6 +40,7 @@ limitations under the License.
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/xla_data.pb.h"
 
@@ -326,8 +327,8 @@ class MatmulInterpolatorDefaultTableTest
   }
 
   std::unique_ptr<MatmulInterpolator> GetMatmulInterpolatorH100() {
-    return GetMatmulInterpolator(
-        TestGpuDeviceInfo::RTXA6000DeviceInfo(se::CudaComputeCapability(9, 0)));
+    return GetMatmulInterpolator(TestGpuDeviceInfo::RTXA6000DeviceInfo(
+        se::GpuComputeCapability(se::CudaComputeCapability(9, 0))));
   }
 
   std::unique_ptr<MatmulInterpolator> GetMatmulInterpolatorB200() {
@@ -1322,8 +1323,8 @@ TEST_F(MatmulInterpolatorTest, SupportsDotTritonNestedGemmFusion) {
 }
 
 TEST(DefaultMatmulPerfTableTest, EstimatesRuntimeForLargeDimensions) {
-  se::DeviceDescription device_info =
-      TestGpuDeviceInfo::RTXA6000DeviceInfo(se::CudaComputeCapability(9, 0));
+  se::DeviceDescription device_info = TestGpuDeviceInfo::RTXA6000DeviceInfo(
+      se::GpuComputeCapability(se::CudaComputeCapability(9, 0)));
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<MatmulInterpolator> interpolator,
                        MatmulInterpolator::Create(device_info));
 

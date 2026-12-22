@@ -1678,6 +1678,7 @@ xla_cc_test(
         ":cuda_compute_capability",
         "//xla:xla_data_proto_cc",
         "//xla/stream_executor:device_description",
+        "//xla/stream_executor:gpu_compute_capability",
         "//xla/stream_executor:gpu_device_info_for_tests",
         "//xla/stream_executor/gpu:core_info",
         "@com_google_googletest//:gtest_main",

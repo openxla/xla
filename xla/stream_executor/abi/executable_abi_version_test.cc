@@ -21,6 +21,7 @@ limitations under the License.
 #include "xla/stream_executor/abi/executable_abi_version.pb.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/stream_executor/semantic_version.h"
 #include "xla/stream_executor/sycl/oneapi_compute_capability.h"
@@ -45,7 +46,8 @@ TEST(ExecutableAbiVersionTest, FromProto) {
 
 TEST(ExecutableAbiVersionTest, FromDeviceDescription) {
   DeviceDescription device_description;
-  device_description.set_gpu_compute_capability(CudaComputeCapability::Volta());
+  device_description.set_gpu_compute_capability(
+      GpuComputeCapability(CudaComputeCapability::Volta()));
   device_description.set_runtime_version(SemanticVersion(12, 0, 0));
   device_description.set_dnn_version(SemanticVersion(9, 0, 0));
   device_description.set_cub_version(SemanticVersion(2, 0, 0));

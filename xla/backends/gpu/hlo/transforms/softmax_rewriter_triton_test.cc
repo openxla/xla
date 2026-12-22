@@ -42,6 +42,7 @@ limitations under the License.
 #include "xla/service/pattern_matcher.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/errors.h"
@@ -611,8 +612,8 @@ ENTRY main {
 
   EXPECT_THAT(
       SoftmaxRewriterTriton(
-          TestGpuDeviceInfo::RTXA6000DeviceInfo(
-              se::CudaComputeCapability{se::CudaComputeCapability::kVolta, 0}),
+          TestGpuDeviceInfo::RTXA6000DeviceInfo(se::GpuComputeCapability(
+              se::CudaComputeCapability{se::CudaComputeCapability::kVolta, 0})),
           HloCostAnalysis::DefaultShapeSize, &alias_info_, &mlir_context_,
           /*only_fuse_if_profitable=*/false)
           .Run(module.get()),
