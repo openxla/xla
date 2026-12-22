@@ -1702,8 +1702,10 @@ Future<ThunkSequence> ThunkEmitter::EmitTritonCustomCall(
   BorrowedMlirContext borrowed_context =
       thunk_emitter_context_->BorrowMlirContext();
   LoadMlirDialectsForTriton(**borrowed_context);
-  TritonCall call = TritonCall::Parse(instr->raw_backend_config_string(),
-                                      borrowed_context->get());
+  ABSL_ASSIGN_OR_RETURN(
+      TritonCall call,
+      TritonCall::Parse(instr->raw_backend_config_string(),
+                        borrowed_context->get()));
   auto call_zeroed_outputs = call.zeroed_outputs;
 
   ABSL_ASSIGN_OR_RETURN(emitters::KernelArguments kernel_arguments,

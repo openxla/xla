@@ -20,6 +20,8 @@ limitations under the License.
 
 #include <memory>
 
+#include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/strings/string_view.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/tsl/platform/statusor.h"
@@ -27,6 +29,7 @@ limitations under the License.
 namespace xla::gpu {
 namespace {
 
+using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 
@@ -232,6 +235,141 @@ TEST_F(KernelCallTest, ParseComplexkernel_data) {
   EXPECT_EQ(kernel_call.thread_dim.x, 256);
   EXPECT_EQ(kernel_call.shared_mem, 8192);
   EXPECT_THAT(kernel_call.output_indices, ElementsAre(2, 4, 6, 8));
+}
+
+TEST_F(KernelCallTest, ParseUnsignedByteIntegersWithoutSignExtension) {
+  absl::string_view backend_config = R"({
+    name = "unsigned_kernel",
+    kernel_type = "ptx",
+    kernel_data = ".entry unsigned_kernel() { ret; }",
+    grid_x = 255 : ui8,
+    grid_y = 1,
+    grid_z = 1,
+    block_x = 1,
+    block_y = 1,
+    block_z = 1,
+    shared_mem_bytes = 0,
+    output_indices = [255 : ui8]
+  })";
+
+  ASSERT_OK_AND_ASSIGN(KernelCall kernel_call,
+                       KernelCall::Parse(backend_config, mlir_context_.get()));
+  EXPECT_EQ(kernel_call.block_dim.x, 255);
+  EXPECT_THAT(kernel_call.output_indices, ElementsAre(255));
+}
+
+TEST_F(KernelCallTest, RejectsNullMlirContext) {
+  EXPECT_THAT(KernelCall::Parse("{}", nullptr),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("mlir_context must not be null")));
+}
+
+TEST_F(KernelCallTest, RejectsInvalidAndNonDictionaryBackendConfig) {
+  const absl::string_view kBadConfigs[] = {
+      "",
+      "   ",
+      "AAAAAAAA",
+      "not an attribute",
+      "[1, 2]",
+      "1 : i32",
+      R"("hello")",
+      "true",
+      "dense<1> : tensor<2xi32>",
+  };
+  for (absl::string_view config : kBadConfigs) {
+    EXPECT_THAT(
+        KernelCall::Parse(config, mlir_context_.get()),
+        StatusIs(absl::StatusCode::kInvalidArgument,
+                 HasSubstr(
+                     "Failed to parse backend_config as a dictionary "
+                     "attribute")))
+        << "config: " << config;
+  }
+}
+
+TEST_F(KernelCallTest, RejectsInvalidOutputIndicesAndIntegerOverflow) {
+  struct BadCase {
+    absl::string_view config;
+    absl::string_view expected_error;
+  };
+  const BadCase kBadCases[] = {
+      {R"({name = "k", kernel_type = "ptx", kernel_data = "",
+           grid_x = 1, grid_y = 1, grid_z = 1,
+           block_x = 1, block_y = 1, block_z = 1,
+           shared_mem_bytes = 0, output_indices = "bad"})",
+       "Invalid output_indices: expected an array attribute"},
+      {R"({name = "k", kernel_type = "ptx", kernel_data = "",
+           grid_x = 1, grid_y = 1, grid_z = 1,
+           block_x = 1, block_y = 1, block_z = 1,
+           shared_mem_bytes = 0, output_indices = [0, "bad"]})",
+       "Invalid output_indices: expected an integer attribute"},
+      {R"({name = "k", kernel_type = "ptx", kernel_data = "",
+           grid_x = 1, grid_y = 1, grid_z = 1,
+           block_x = 1, block_y = 1, block_z = 1,
+           shared_mem_bytes = 0, output_indices = [true]})",
+       "Invalid output_indices: expected an integer attribute"},
+      {R"({name = "k", kernel_type = "ptx", kernel_data = "",
+           grid_x = true, grid_y = 1, grid_z = 1,
+           block_x = 1, block_y = 1, block_z = 1,
+           shared_mem_bytes = 0})",
+       "grid_x"},
+      {R"({name = "k", kernel_type = "ptx", kernel_data = "",
+           grid_x = 2147483648 : i64, grid_y = 1, grid_z = 1,
+           block_x = 1, block_y = 1, block_z = 1,
+           shared_mem_bytes = 0})",
+       "out of int32 range"},
+      {R"({name = "k", kernel_type = "ptx", kernel_data = "",
+           grid_x = 2147483648 : ui32, grid_y = 1, grid_z = 1,
+           block_x = 1, block_y = 1, block_z = 1,
+           shared_mem_bytes = 0})",
+       "out of int32 range"},
+      {R"({name = "k", kernel_type = "ptx", kernel_data = "",
+           grid_x = 9223372036854775808 : ui64, grid_y = 1, grid_z = 1,
+           block_x = 1, block_y = 1, block_z = 1,
+           shared_mem_bytes = 0})",
+       "out of int32 range"},
+      {R"({name = "k", kernel_type = "ptx", kernel_data = "",
+           grid_x = 1 : i128, grid_y = 1, grid_z = 1,
+           block_x = 1, block_y = 1, block_z = 1,
+           shared_mem_bytes = 0})",
+       "integer bit width exceeds 64"},
+      {R"({name = "k", kernel_type = "ptx", kernel_data = "",
+           grid_x = 1, grid_y = 1, grid_z = 1,
+           block_x = 1, block_y = 1, block_z = 1,
+           shared_mem_bytes = 0, output_indices = [2147483648 : i64]})",
+       "Invalid output_indices: value out of int32 range"},
+      {R"({name = "k", kernel_type = "ptx", kernel_data = "",
+           grid_x = 1, grid_y = 1, grid_z = 1,
+           block_x = 1, block_y = 1, block_z = 1,
+           shared_mem_bytes = 0, output_indices = [2147483648 : ui32]})",
+       "Invalid output_indices: value out of int32 range"},
+      {R"({name = "k", kernel_type = "ptx", kernel_data = "",
+           grid_x = 1, grid_y = 1, grid_z = 1,
+           block_x = 1, block_y = 1, block_z = 1,
+           shared_mem_bytes = 0, output_indices = [1 : i128]})",
+       "Invalid output_indices: integer bit width exceeds 64"},
+      {R"({name = "k", kernel_type = "ptx", kernel_data = "",
+           grid_x = -2147483649 : i64, grid_y = 1, grid_z = 1,
+           block_x = 1, block_y = 1, block_z = 1,
+           shared_mem_bytes = 0})",
+       "out of int32 range"},
+      {R"({name = "k", kernel_type = "ptx", kernel_data = "",
+           grid_x = "bad", grid_y = 1, grid_z = 1,
+           block_x = 1, block_y = 1, block_z = 1,
+           shared_mem_bytes = 0})",
+       "grid_x"},
+      {R"({name = 123 : i32, kernel_type = "ptx", kernel_data = "",
+           grid_x = 1, grid_y = 1, grid_z = 1,
+           block_x = 1, block_y = 1, block_z = 1,
+           shared_mem_bytes = 0})",
+       "Missing required field 'name'"},
+  };
+  for (const BadCase& tc : kBadCases) {
+    EXPECT_THAT(KernelCall::Parse(tc.config, mlir_context_.get()),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr(tc.expected_error)))
+        << "config: " << tc.config;
+  }
 }
 
 }  // namespace

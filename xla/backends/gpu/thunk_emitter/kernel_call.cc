@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -24,6 +25,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/ascii.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "llvm/Support/raw_ostream.h"
@@ -38,6 +40,37 @@ limitations under the License.
 #include "xla/tsl/platform/statusor.h"
 
 namespace xla::gpu {
+namespace {
+
+absl::StatusOr<int32_t> ExtractInt32(mlir::Attribute raw_attr,
+                                     absl::string_view context_msg) {
+  auto attr = mlir::dyn_cast_or_null<mlir::IntegerAttr>(raw_attr);
+  if (!attr || mlir::isa<mlir::BoolAttr>(attr)) {
+    return absl::InvalidArgumentError(
+        absl::StrCat(context_msg, ": expected an integer attribute"));
+  }
+  if (attr.getValue().getBitWidth() > 64) {
+    return absl::InvalidArgumentError(
+        absl::StrCat(context_msg, ": integer bit width exceeds 64"));
+  }
+  if (attr.getType().isUnsignedInteger()) {
+    uint64_t uvalue = attr.getValue().getZExtValue();
+    if (uvalue > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+      return absl::InvalidArgumentError(
+          absl::StrCat(context_msg, ": value out of int32 range"));
+    }
+    return static_cast<int32_t>(uvalue);
+  }
+  int64_t value = attr.getValue().getSExtValue();
+  if (value < std::numeric_limits<int32_t>::min() ||
+      value > std::numeric_limits<int32_t>::max()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat(context_msg, ": value out of int32 range"));
+  }
+  return static_cast<int32_t>(value);
+}
+
+}  // namespace
 
 // Helper function to parse kernel type string into enum
 absl::StatusOr<KernelCall::KernelType> ParseKernelType(
@@ -55,8 +88,19 @@ absl::StatusOr<KernelCall::KernelType> ParseKernelType(
 
 absl::StatusOr<KernelCall> KernelCall::Parse(absl::string_view backend_config,
                                              mlir::MLIRContext* mlir_context) {
-  auto attrs = mlir::cast<mlir::DictionaryAttr>(
+  if (mlir_context == nullptr) {
+    return absl::InvalidArgumentError("mlir_context must not be null");
+  }
+  if (absl::StripAsciiWhitespace(backend_config).empty()) {
+    return absl::InvalidArgumentError(
+        "Failed to parse backend_config as a dictionary attribute");
+  }
+  auto attrs = mlir::dyn_cast_or_null<mlir::DictionaryAttr>(
       mlir::parseAttribute(backend_config, mlir_context));
+  if (!attrs) {
+    return absl::InvalidArgumentError(
+        "Failed to parse backend_config as a dictionary attribute");
+  }
 
   // Check for required "name" field
   auto name_attr = attrs.getAs<mlir::StringAttr>("name");
@@ -96,12 +140,10 @@ absl::StatusOr<KernelCall> KernelCall::Parse(absl::string_view backend_config,
 
   auto get_int32_attr =
       [&attrs](const char* attr_name) -> absl::StatusOr<int32_t> {
-    auto attr = attrs.getAs<mlir::IntegerAttr>(attr_name);
-    if (!attr) {
-      return absl::InvalidArgumentError(absl::StrCat(
-          "Missing required field '", attr_name, "' in backend_config"));
-    }
-    return static_cast<int32_t>(attr.getValue().getSExtValue());
+    return ExtractInt32(
+        attrs.get(attr_name),
+        absl::StrCat("Missing or invalid required field '", attr_name,
+                     "' in backend_config"));
   };
 
   ABSL_ASSIGN_OR_RETURN(int32_t grid_x, get_int32_attr("grid_x"));
@@ -113,17 +155,17 @@ absl::StatusOr<KernelCall> KernelCall::Parse(absl::string_view backend_config,
   ABSL_ASSIGN_OR_RETURN(int32_t shared_mem, get_int32_attr("shared_mem_bytes"));
 
   // Optional output_indices field
-  mlir::ArrayAttr output_indices =
-      attrs.getAs<mlir::ArrayAttr>("output_indices");
   std::vector<int32_t> output_indices_vec;
-  if (output_indices) {
+  if (mlir::Attribute raw_output_indices = attrs.get("output_indices")) {
+    auto output_indices = mlir::dyn_cast<mlir::ArrayAttr>(raw_output_indices);
+    if (!output_indices) {
+      return absl::InvalidArgumentError(
+          "Invalid output_indices: expected an array attribute");
+    }
     for (const mlir::Attribute& index : output_indices) {
-      auto int_attr = mlir::dyn_cast<mlir::IntegerAttr>(index);
-      if (!int_attr) {
-        return absl::InvalidArgumentError(
-            "Invalid output_indices: all elements must be integers");
-      }
-      output_indices_vec.push_back(int_attr.getValue().getSExtValue());
+      ABSL_ASSIGN_OR_RETURN(int32_t value,
+                            ExtractInt32(index, "Invalid output_indices"));
+      output_indices_vec.push_back(value);
     }
   }
 

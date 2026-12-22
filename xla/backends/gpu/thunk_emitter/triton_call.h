@@ -18,7 +18,9 @@ limitations under the License.
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
+#include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "mlir/IR/MLIRContext.h"
 
@@ -38,8 +40,8 @@ struct TritonCall {
   int64_t waves_per_eu = 0;  // ROCm occupancy knob; 0 = unset.
 
   // Parse the metadata of a __gpu$xla.gpu.triton call.
-  static TritonCall Parse(absl::string_view backend_config,
-                          mlir::MLIRContext* mlir_context);
+  static absl::StatusOr<TritonCall> Parse(absl::string_view backend_config,
+                                          mlir::MLIRContext* mlir_context);
 };
 
 }  // namespace xla::gpu

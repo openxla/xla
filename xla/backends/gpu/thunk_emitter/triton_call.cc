@@ -16,62 +16,168 @@ limitations under the License.
 #include "xla/backends/gpu/thunk_emitter/triton_call.h"
 
 #include <cstdint>
+#include <limits>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/status/status.h"
+#include "absl/status/status_macros.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/ascii.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/JSON.h"
 #include "mlir/AsmParser/AsmParser.h"
+#include "mlir/IR/Attributes.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Parser/Parser.h"
 #include "mlir/Support/LLVM.h"
 
 namespace xla::gpu {
+namespace {
 
-TritonCall TritonCall::Parse(absl::string_view backend_config,
-                             mlir::MLIRContext* mlir_context) {
-  // TODO(slebedev): Plumb through num_ctas and enable_wrap_specialization.
-  auto attrs = mlir::cast<mlir::DictionaryAttr>(
-      mlir::parseAttribute(backend_config, mlir_context));
-  auto name = attrs.getAs<mlir::StringAttr>("name").getValue().str();
-  auto ir = attrs.getAs<mlir::StringAttr>("ir").str();
-  auto grid_x = static_cast<int32_t>(
-      attrs.getAs<mlir::IntegerAttr>("grid_x").getValue().getSExtValue());
-  auto grid_y = static_cast<int32_t>(
-      attrs.getAs<mlir::IntegerAttr>("grid_y").getValue().getSExtValue());
-  auto grid_z = static_cast<int32_t>(
-      attrs.getAs<mlir::IntegerAttr>("grid_z").getValue().getSExtValue());
-  auto num_stages =
-      attrs.getAs<mlir::IntegerAttr>("num_stages").getValue().getSExtValue();
-  auto num_warps =
-      attrs.getAs<mlir::IntegerAttr>("num_warps").getValue().getSExtValue();
-  int64_t global_scratch_memory_size = 0;
-  if (auto attr =
-          attrs.getAs<mlir::IntegerAttr>("global_scratch_memory_size")) {
-    global_scratch_memory_size = attr.getValue().getSExtValue();
+absl::StatusOr<int64_t> ExtractInt64(mlir::Attribute raw_attr,
+                                     absl::string_view context_msg) {
+  auto attr = mlir::dyn_cast_or_null<mlir::IntegerAttr>(raw_attr);
+  if (!attr || mlir::isa<mlir::BoolAttr>(attr)) {
+    return absl::InvalidArgumentError(
+        absl::StrCat(context_msg, ": expected an integer attribute"));
   }
+  if (attr.getValue().getBitWidth() > 64) {
+    return absl::InvalidArgumentError(
+        absl::StrCat(context_msg, ": integer bit width exceeds 64"));
+  }
+  if (attr.getType().isUnsignedInteger()) {
+    uint64_t uvalue = attr.getValue().getZExtValue();
+    if (uvalue > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+      return absl::InvalidArgumentError(
+          absl::StrCat(context_msg, ": value out of int64 range"));
+    }
+    return static_cast<int64_t>(uvalue);
+  }
+  return attr.getValue().getSExtValue();
+}
+
+absl::StatusOr<int32_t> ExtractInt32(mlir::Attribute raw_attr,
+                                     absl::string_view context_msg) {
+  ABSL_ASSIGN_OR_RETURN(int64_t value, ExtractInt64(raw_attr, context_msg));
+  if (value < std::numeric_limits<int32_t>::min() ||
+      value > std::numeric_limits<int32_t>::max()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat(context_msg, ": value out of int32 range"));
+  }
+  return static_cast<int32_t>(value);
+}
+
+}  // namespace
+
+absl::StatusOr<TritonCall> TritonCall::Parse(absl::string_view backend_config,
+                                             mlir::MLIRContext* mlir_context) {
+  // TODO(slebedev): Plumb through num_ctas and enable_wrap_specialization.
+  if (mlir_context == nullptr) {
+    return absl::InvalidArgumentError("mlir_context must not be null");
+  }
+  if (absl::StripAsciiWhitespace(backend_config).empty()) {
+    return absl::InvalidArgumentError(
+        "Failed to parse backend_config as a dictionary attribute");
+  }
+  auto attrs = mlir::dyn_cast_or_null<mlir::DictionaryAttr>(
+      mlir::parseAttribute(backend_config, mlir_context));
+  if (!attrs) {
+    return absl::InvalidArgumentError(
+        "Failed to parse backend_config as a dictionary attribute");
+  }
+
+  auto get_string_attr =
+      [&attrs](const char* attr_name) -> absl::StatusOr<std::string> {
+    auto attr = attrs.getAs<mlir::StringAttr>(attr_name);
+    if (!attr) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Missing or invalid required field '", attr_name,
+                       "' in backend_config: expected a string attribute"));
+    }
+    return attr.getValue().str();
+  };
+
+  auto get_int64_attr =
+      [&attrs](const char* attr_name) -> absl::StatusOr<int64_t> {
+    return ExtractInt64(
+        attrs.get(attr_name),
+        absl::StrCat("Missing or invalid required field '", attr_name,
+                     "' in backend_config"));
+  };
+
+  auto get_int32_attr =
+      [&attrs](const char* attr_name) -> absl::StatusOr<int32_t> {
+    return ExtractInt32(
+        attrs.get(attr_name),
+        absl::StrCat("Missing or invalid required field '", attr_name,
+                     "' in backend_config"));
+  };
+
+  ABSL_ASSIGN_OR_RETURN(std::string name, get_string_attr("name"));
+  ABSL_ASSIGN_OR_RETURN(std::string ir, get_string_attr("ir"));
+  ABSL_ASSIGN_OR_RETURN(int32_t grid_x, get_int32_attr("grid_x"));
+  ABSL_ASSIGN_OR_RETURN(int32_t grid_y, get_int32_attr("grid_y"));
+  ABSL_ASSIGN_OR_RETURN(int32_t grid_z, get_int32_attr("grid_z"));
+  ABSL_ASSIGN_OR_RETURN(int64_t num_stages, get_int64_attr("num_stages"));
+  ABSL_ASSIGN_OR_RETURN(int64_t num_warps, get_int64_attr("num_warps"));
+
+  int64_t global_scratch_memory_size = 0;
+  if (mlir::Attribute raw_attr = attrs.get("global_scratch_memory_size")) {
+    ABSL_ASSIGN_OR_RETURN(
+        global_scratch_memory_size,
+        ExtractInt64(raw_attr,
+                     "Invalid field 'global_scratch_memory_size' in "
+                     "backend_config"));
+  }
+
   bool is_tma_allowed = false;
-  if (auto attr = attrs.getAs<mlir::BoolAttr>("is_tma_allowed")) {
+  if (mlir::Attribute raw_attr = attrs.get("is_tma_allowed")) {
+    auto attr = mlir::dyn_cast<mlir::BoolAttr>(raw_attr);
+    if (!attr) {
+      return absl::InvalidArgumentError(
+          "Invalid field 'is_tma_allowed' in backend_config: "
+          "expected a bool attribute");
+    }
     is_tma_allowed = attr.getValue();
   }
+
   std::vector<int64_t> zeroed_outputs;
-  if (auto attr = attrs.getAs<mlir::ArrayAttr>("zeroed_outputs")) {
-    for (auto val : attr) {
-      zeroed_outputs.push_back(
-          mlir::cast<mlir::IntegerAttr>(val).getValue().getSExtValue());
+  if (mlir::Attribute raw_attr = attrs.get("zeroed_outputs")) {
+    auto attr = mlir::dyn_cast<mlir::ArrayAttr>(raw_attr);
+    if (!attr) {
+      return absl::InvalidArgumentError(
+          "Invalid field 'zeroed_outputs' in backend_config: "
+          "expected an array attribute");
+    }
+    for (mlir::Attribute val : attr) {
+      ABSL_ASSIGN_OR_RETURN(
+          int64_t idx,
+          ExtractInt64(val,
+                       "Invalid field 'zeroed_outputs' in backend_config"));
+      zeroed_outputs.push_back(idx);
     }
   }
+
   // The optional `serialized_metadata` attribute carries a JSON object emitted
   // from JAX's `pl.pallas_call(..., metadata=...)`. It is used to pass the
-  // ROCm `waves_per_eu`. Any parse failure leaves `waves_per_eu`
+  // ROCm `waves_per_eu`. Any JSON parse failure leaves `waves_per_eu`
   // unset (0).
   int64_t waves_per_eu = 0;
-  if (auto attr = attrs.getAs<mlir::StringAttr>("serialized_metadata")) {
+  if (mlir::Attribute raw_attr = attrs.get("serialized_metadata")) {
+    auto attr = mlir::dyn_cast<mlir::StringAttr>(raw_attr);
+    if (!attr) {
+      return absl::InvalidArgumentError(
+          "Invalid field 'serialized_metadata' in backend_config: "
+          "expected a string attribute");
+    }
     llvm::Expected<llvm::json::Value> parsed =
         llvm::json::parse(attr.getValue());
     if (parsed) {
