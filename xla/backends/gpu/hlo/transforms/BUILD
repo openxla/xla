@@ -1512,7 +1512,6 @@ xla_cc_test(
         ":cudnn_custom_call_compiler",
         "//xla:xla_proto_cc",
         "//xla/backends/gpu/core:backend_configs_proto_cc",
-        "//xla/backends/gpu/libraries/cudnn:cudnn_support_utils",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/parser:hlo_parser",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",

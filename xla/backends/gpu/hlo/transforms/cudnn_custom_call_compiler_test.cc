@@ -25,8 +25,6 @@ limitations under the License.
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
-#include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
-#include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
@@ -571,6 +569,87 @@ TEST_F(CuDnnCustomCallCompilerTest,
 }
 
 TEST_F(CuDnnCustomCallCompilerTest,
+       BackwardFmhaScoreModBwdZeroParametersReturnsInvalid) {
+  constexpr char kHlo[] = R"hlo(
+    HloModule m
+    score_mod_fwd {
+      ROOT s = f32[] parameter(0)
+    }
+    score_mod_bwd {
+      ROOT c = f32[] constant(0)
+    }
+    ENTRY main {
+      q = bf16[2,6,16,32]{3,2,1,0} parameter(0)
+      k = bf16[2,6,16,32]{3,2,1,0} parameter(1)
+      v = bf16[2,6,16,32]{3,2,1,0} parameter(2)
+      do = bf16[2,6,16,32]{3,2,1,0} parameter(3)
+      fwd = (bf16[2,6,16,32]{3,2,1,0}, f32[2,6,16]{2,1,0}, u8[0]{0})
+        custom-call(q, k, v),
+        custom_call_target="test_fwd_fmha",
+        called_computations={score_mod_fwd}
+      o = bf16[2,6,16,32]{3,2,1,0} get-tuple-element(fwd), index=0
+      p = f32[2,6,16]{2,1,0} get-tuple-element(fwd), index=1
+      ROOT fmha-bwd = (bf16[2,6,16,32]{3,2,1,0}, bf16[2,6,16,32]{3,2,1,0},
+                       bf16[2,6,16,32]{3,2,1,0}, u8[0]{0})
+        custom-call(q, k, v, p, do, o),
+        custom_call_target="__cudnn$fmhaSoftmaxBackward",
+        called_computations={score_mod_bwd},
+        backend_config={"cudnn_fmha_backend_config":{"mask_type":"NO_MASK"}}
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kHlo));
+  EXPECT_THAT(RunCompiler(module.get()),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("between 1 and 2 parameters, got 0")));
+}
+
+TEST_F(CuDnnCustomCallCompilerTest,
+       BackwardFmhaScoreModBwdTooManyParametersReturnsInvalid) {
+  constexpr char kHlo[] = R"hlo(
+    HloModule m
+    score_mod_fwd {
+      s = f32[] parameter(0)
+      b = f32[] parameter(1)
+      ROOT out = f32[] add(s, b)
+    }
+    score_mod_bwd {
+      p0 = f32[] parameter(0)
+      p1 = f32[] parameter(1)
+      p2 = f32[] parameter(2)
+      p3 = f32[] parameter(3)
+      a0 = f32[] add(p0, p1)
+      a1 = f32[] add(p2, p3)
+      ROOT out = f32[] add(a0, a1)
+    }
+    ENTRY main {
+      q = bf16[2,6,16,32]{3,2,1,0} parameter(0)
+      k = bf16[2,6,16,32]{3,2,1,0} parameter(1)
+      v = bf16[2,6,16,32]{3,2,1,0} parameter(2)
+      do = bf16[2,6,16,32]{3,2,1,0} parameter(3)
+      extra = f32[] parameter(4)
+      fwd = (bf16[2,6,16,32]{3,2,1,0}, f32[2,6,16]{2,1,0}, u8[0]{0})
+        custom-call(q, k, v, extra),
+        custom_call_target="test_fwd_fmha",
+        called_computations={score_mod_fwd}
+      o = bf16[2,6,16,32]{3,2,1,0} get-tuple-element(fwd), index=0
+      p = f32[2,6,16]{2,1,0} get-tuple-element(fwd), index=1
+      ROOT fmha-bwd = (bf16[2,6,16,32]{3,2,1,0}, bf16[2,6,16,32]{3,2,1,0},
+                       bf16[2,6,16,32]{3,2,1,0}, u8[0]{0})
+        custom-call(q, k, v, p, do, o, extra),
+        custom_call_target="__cudnn$fmhaSoftmaxBackward",
+        called_computations={score_mod_bwd},
+        backend_config={"cudnn_fmha_backend_config":{"mask_type":"NO_MASK"}}
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kHlo));
+  EXPECT_THAT(RunCompiler(module.get()),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("between 1 and 3 parameters, got 4")));
+}
+
+TEST_F(CuDnnCustomCallCompilerTest,
        BackwardFmhaMultipleCalledComputationsReturnsInvalid) {
   constexpr char kHlo[] = R"hlo(
     HloModule m
@@ -758,6 +837,50 @@ TEST_F(CuDnnCustomCallCompilerTest, BackwardFmhaValidScoreModPassesValidation) {
     }
     score_mod_bwd {
       ROOT x = f32[] parameter(0)
+    }
+    ENTRY main {
+      q = bf16[2,6,16,32]{3,2,1,0} parameter(0)
+      k = f32[2,6,16,32]{3,2,1,0} parameter(1)
+      v = bf16[2,6,16,32]{3,2,1,0} parameter(2)
+      do = bf16[2,6,16,32]{3,2,1,0} parameter(3)
+      extra = f32[] parameter(4)
+      fwd = (bf16[2,6,16,32]{3,2,1,0}, f32[2,6,16]{2,1,0}, u8[0]{0})
+        custom-call(q, k, v, extra),
+        custom_call_target="test_fwd_fmha",
+        called_computations={score_mod_fwd}
+      o = bf16[2,6,16,32]{3,2,1,0} get-tuple-element(fwd), index=0
+      p = f32[2,6,16]{2,1,0} get-tuple-element(fwd), index=1
+      ROOT fmha-bwd = (bf16[2,6,16,32]{3,2,1,0}, bf16[2,6,16,32]{3,2,1,0},
+                       bf16[2,6,16,32]{3,2,1,0}, u8[0]{0})
+        custom-call(q, k, v, p, do, o, extra),
+        custom_call_target="__cudnn$fmhaSoftmaxBackward",
+        called_computations={score_mod_bwd},
+        backend_config=CONFIG
+    }
+  )hlo";
+  hlo.replace(hlo.find("CONFIG"), 6, kValidBwdConfig);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(hlo));
+  EXPECT_THAT(RunCompiler(module.get()),
+              StatusIs(absl::StatusCode::kInternal,
+                       HasSubstr("Input datatypes do not match.")));
+}
+
+TEST_F(CuDnnCustomCallCompilerTest,
+       BackwardFmhaScoreModBwdMaxParametersPassesValidation) {
+  std::string hlo = R"hlo(
+    HloModule m
+    score_mod_fwd {
+      s = f32[] parameter(0)
+      b = f32[] parameter(1)
+      ROOT out = f32[] add(s, b)
+    }
+    score_mod_bwd {
+      p0 = f32[] parameter(0)
+      p1 = f32[] parameter(1)
+      p2 = f32[] parameter(2)
+      a0 = f32[] add(p0, p1)
+      ROOT out = f32[] add(a0, p2)
     }
     ENTRY main {
       q = bf16[2,6,16,32]{3,2,1,0} parameter(0)

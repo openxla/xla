@@ -343,6 +343,14 @@ absl::StatusOr<se::gpu::CudnnGraph> BuildGraphForCustomCallToBackwardFMHA(
           "parameter, got ",
           score_mod_fwd_comp->num_parameters()));
     }
+    if (score_mod_bwd_comp->num_parameters() < 1 ||
+        score_mod_bwd_comp->num_parameters() >
+            score_mod_fwd_comp->num_parameters() + 1) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Expected score_mod backward computation to have between 1 and ",
+          score_mod_fwd_comp->num_parameters() + 1, " parameters, got ",
+          score_mod_bwd_comp->num_parameters()));
+    }
     score_mod = std::make_unique<stream_executor::gpu::ScoreModFunc>(
         score_mod_fwd_comp, score_mod_bwd_comp);
     expected_operand_count += score_mod_fwd_comp->num_parameters() - 1;
