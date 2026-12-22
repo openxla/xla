@@ -3824,7 +3824,8 @@ absl::Status CommonPjRtClient::PrepareArguments(
         is_error = true;
       }
 
-      // Definition events are never modified after buffer construction.
+      // Definition events cannot be modified while a usage or donation hold is
+      // active (in-place writes acquire an exclusive donation hold).
       accumulate_definition_events(device_buffer->definition_events());
       // If we are trying to donate this buffer, we must wait on its usage
       // events as well as its definition events to ensure that all reads on

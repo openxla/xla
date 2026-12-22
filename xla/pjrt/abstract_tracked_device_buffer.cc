@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <tuple>
 #include <utility>
 
@@ -209,6 +210,14 @@ void AbstractTrackedDeviceBuffer::UnsafePrependDefinitionEvent(
     PjRtDeviceEventRef extra_definition_event) {
   definition_events_.insert(definition_events_.begin(),
                             std::move(extra_definition_event));
+}
+
+void AbstractTrackedDeviceBuffer::UnsafeReplaceDefinitionEvent(
+    PjRtDeviceEventRef definition_event) {
+  CHECK(!usage_events_locked_);
+  CHECK(definition_event);
+  definition_events_.clear();
+  definition_events_.push_back(std::move(definition_event));
 }
 
 CommonPjRtBuffer::CommonPjRtBuffer(
@@ -505,30 +514,32 @@ absl::Status CommonPjRtBuffer::AcquireScopedRawBuffer(
 
 absl::StatusOr<CommonPjRtBuffer::RawBufferForUsage>
 CommonPjRtBuffer::GetRawBufferForUsage(const char* caller_name) {
-  xla::PjRtRawBufferRef raw_buffer;
+  ScopedHold device_buffer = GetBufferWithHold(ScopedHold::kUsage);
+  if (!device_buffer.ok()) {
+    return InvalidArgument("%s called on deleted or donated buffer: %s",
+                           caller_name, device_buffer.status().ToString());
+  }
+
+  // Snapshot the tracked buffer's definition future while still holding
+  // `kUsage`, before `ConvertUsageHold` allows a concurrent
+  // `ScopedInPlaceWrite` to install a write event that depends on `usage_event`
+  // (avoiding a self-wait deadlock).
+  Future<> definition_future =
+      device_buffer.buffer()->GetReadyFuture(memory_space_);
+  xla::PjRtRawBufferRef raw_buffer = device_buffer.buffer()->raw_buffer();
+  auto* client = absl::down_cast<CommonPjRtClient*>(memory_space_->client());
   xla::PjRtDeviceEventPromiseRef usage_done_promise;
-  ABSL_RETURN_IF_ERROR(AcquireScopedRawBuffer(
-      [&](xla::PjRtRawBufferRef raw_buffer_ref,
-          xla::PjRtDeviceEventRefVector definition_events)
-          -> absl::StatusOr<xla::PjRtDeviceEventRef> {
-        // `definition_events` is unused because we return
-        // `GetReadyFuture()` below.
-        raw_buffer = std::move(raw_buffer_ref);
-        xla::PjRtDeviceEventRef usage_event;
-        auto* client =
-            absl::down_cast<CommonPjRtClient*>(memory_space_->client());
-        ABSL_ASSIGN_OR_RETURN(std::tie(usage_done_promise, usage_event),
-                              client->CreateLinkedEventPromise(
-                                  memory_space_, "GetRawBufferForUsage"));
-        return usage_event;
-      },
-      caller_name));
+  xla::PjRtDeviceEventRef usage_event;
+  ABSL_ASSIGN_OR_RETURN(
+      std::tie(usage_done_promise, usage_event),
+      client->CreateLinkedEventPromise(memory_space_, "GetRawBufferForUsage"));
+  device_buffer.ConvertUsageHold(std::move(usage_event));
   return RawBufferForUsage{
       std::move(raw_buffer),
       [usage_done_promise = std::move(usage_done_promise)]() mutable {
         usage_done_promise.SetReady();
       },
-      GetReadyFuture(),
+      std::move(definition_future),
   };
 }
 
@@ -540,6 +551,121 @@ CommonPjRtBuffer::ScopedHold CommonPjRtBuffer::GetBufferWithHold(
   ScopedHold hold(this, type);
   AcquireHoldLocked(&hold);
   return hold;
+}
+
+std::optional<CommonPjRtBuffer::ScopedHold>
+CommonPjRtBuffer::TryGetBufferWithHold(ScopedHold::Type type) {
+  absl::MutexLock lock(mu_);
+  if (holds_[ScopedHold::kDonation] > 0) {
+    return std::nullopt;
+  }
+  if (type == ScopedHold::kDonation && holds_[ScopedHold::kUsage] > 0) {
+    return std::nullopt;
+  }
+  ScopedHold hold(this, type);
+  AcquireHoldLocked(&hold);
+  return hold;
+}
+
+CommonPjRtBuffer::ScopedInPlaceWrite::~ScopedInPlaceWrite() {
+  ReleaseIfActive();
+}
+
+CommonPjRtBuffer::ScopedInPlaceWrite::ScopedInPlaceWrite(
+    ScopedInPlaceWrite&& other) noexcept
+    : parent_(other.parent_),
+      buffer_(other.buffer_),
+      status_(std::move(other.status_)) {
+  other.parent_ = nullptr;
+  other.buffer_ = nullptr;
+}
+
+CommonPjRtBuffer::ScopedInPlaceWrite&
+CommonPjRtBuffer::ScopedInPlaceWrite::operator=(
+    ScopedInPlaceWrite&& other) noexcept {
+  if (this != &other) {
+    ReleaseIfActive();
+    parent_ = other.parent_;
+    buffer_ = other.buffer_;
+    status_ = std::move(other.status_);
+    other.parent_ = nullptr;
+    other.buffer_ = nullptr;
+  }
+  return *this;
+}
+
+void CommonPjRtBuffer::ScopedInPlaceWrite::ReleaseIfActive() {
+  if (buffer_ != nullptr) {
+    absl::MutexLock lock(parent_->mu_);
+    CHECK_EQ(parent_->device_buffer(), buffer_);
+    CHECK_EQ(parent_->holds_[ScopedHold::kDonation], 1);
+    parent_->holds_[ScopedHold::kDonation] = 0;
+    buffer_ = nullptr;
+    parent_ = nullptr;
+  }
+}
+
+void CommonPjRtBuffer::ScopedInPlaceWrite::Commit(
+    PjRtDeviceEventRef definition_event) {
+  CHECK(buffer_ != nullptr);
+  CHECK(definition_event);
+  {
+    absl::MutexLock lock(parent_->mu_);
+    CHECK_EQ(parent_->device_buffer(), buffer_);
+    CHECK_EQ(parent_->holds_[ScopedHold::kDonation], 1);
+    CHECK_EQ(parent_->holds_[ScopedHold::kUsage], 0);
+    buffer_->UnsafeReplaceDefinitionEvent(std::move(definition_event));
+    parent_->definition_future_ = Future<>();
+    parent_->holds_[ScopedHold::kDonation] = 0;
+  }
+  buffer_ = nullptr;
+  parent_ = nullptr;
+}
+
+CommonPjRtBuffer::ScopedInPlaceWrite
+CommonPjRtBuffer::GetBufferForInPlaceWrite() {
+  absl::MutexLock lock(mu_);
+  WaitForOutstandingDonationHold();
+  if (device_buffer_ == nullptr) {
+    return ScopedInPlaceWrite(
+        this, nullptr,
+        absl::InvalidArgumentError(
+            "In-place write requested for deleted or donated buffer"));
+  }
+  ++holds_[ScopedHold::kDonation];
+  WaitForOutstandingUsageHolds();
+  CHECK(device_buffer_ != nullptr);
+  return ScopedInPlaceWrite(this, device_buffer_.get(), absl::OkStatus());
+}
+
+std::optional<CommonPjRtBuffer::ScopedInPlaceWrite>
+CommonPjRtBuffer::TryGetBufferForInPlaceWrite() {
+  absl::MutexLock lock(mu_);
+  if (holds_[ScopedHold::kDonation] > 0 || holds_[ScopedHold::kUsage] > 0) {
+    return std::nullopt;
+  }
+  if (device_buffer_ == nullptr) {
+    return ScopedInPlaceWrite(
+        this, nullptr,
+        absl::InvalidArgumentError(
+            "In-place write requested for deleted or donated buffer"));
+  }
+  ++holds_[ScopedHold::kDonation];
+  return ScopedInPlaceWrite(this, device_buffer_.get(), absl::OkStatus());
+}
+
+void CommonPjRtBuffer::WaitUntilHoldAcquirable(ScopedHold::Type type) {
+  absl::MutexLock lock(mu_);
+  auto can_acquire = [&]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    if (holds_[ScopedHold::kDonation] > 0) {
+      return false;
+    }
+    if (type == ScopedHold::kDonation && holds_[ScopedHold::kUsage] > 0) {
+      return false;
+    }
+    return true;
+  };
+  mu_.Await(absl::Condition(&can_acquire));
 }
 
 void AbstractTrackedDeviceBuffer::AddUsageEvent(PjRtDeviceEventRef event) {
