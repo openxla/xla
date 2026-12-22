@@ -93,8 +93,8 @@ TEST_F(GpuKernelTilingTest, UnnestedTransposeWithProperDimensionsTiled) {
   if (rcc != nullptr && rcc->gfx12()) {
     // The arrive and wait calls must refer to the same barrier.
     expected_ir = R"(
-; CHECK: call BARRIER_ARRIVE([[BARRIER_ID:-?[0-9]+]])
-; CHECK: call BARRIER_WAIT([[BARRIER_ID]])
+; CHECK: call BARRIER_ARRIVE(-1)
+; CHECK: call BARRIER_WAIT(-1)
 )";
   } else {
     expected_ir = R"(
@@ -157,8 +157,8 @@ TEST_F(GpuKernelTilingTest, UnnestedTransposeWithSmallDimensionsNotTiled) {
   std::string expected_ir;
   if (rcc != nullptr && rcc->gfx12()) {
     expected_ir = R"(
-; CHECK-NOT: call BARRIER_ARRIVE({{-?[0-9]+}})
-; CHECK-NOT: call BARRIER_WAIT({{-?[0-9]+}})
+; CHECK-NOT: call BARRIER_ARRIVE(-1)
+; CHECK-NOT: call BARRIER_WAIT(-1)
 )";
   } else {
     expected_ir = R"(
@@ -188,8 +188,8 @@ TEST_F(GpuKernelTilingTest, UnnestedTransposeC128TypeRun) {
   if (rcc != nullptr && rcc->gfx12()) {
     // The arrive and wait calls must refer to the same barrier.
     expected_ir = R"(
-; CHECK: call BARRIER_ARRIVE([[BARRIER_ID:-?[0-9]+]])
-; CHECK: call BARRIER_WAIT([[BARRIER_ID]])
+; CHECK: call BARRIER_ARRIVE(-1)
+; CHECK: call BARRIER_WAIT(-1)
 )";
   } else {
     expected_ir = R"(
@@ -230,8 +230,8 @@ TEST_F(GpuKernelTilingTest, SimpleFusionWithTransposeTiled) {
     // The arrive and wait calls must refer to the same barrier.
     expected_ir = R"(
 ; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
-; CHECK: call BARRIER_ARRIVE([[BARRIER_ID:-?[0-9]+]])
-; CHECK: call BARRIER_WAIT([[BARRIER_ID]])
+; CHECK: call BARRIER_ARRIVE(-1)
+; CHECK: call BARRIER_WAIT(-1)
 ; CHECK: }
 )";
   } else {
@@ -283,8 +283,8 @@ TEST_F(GpuKernelTilingTest, MultipleOutputFusionWithOnePossibleTransposeTiled) {
     // The arrive and wait calls must refer to the same barrier.
     expected_ir = R"(
 ; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
-; CHECK: call BARRIER_ARRIVE([[BARRIER_ID:-?[0-9]+]])
-; CHECK: call BARRIER_WAIT([[BARRIER_ID]])
+; CHECK: call BARRIER_ARRIVE(-1)
+; CHECK: call BARRIER_WAIT(-1)
 ; CHECK: }
 )";
   } else {
@@ -327,8 +327,8 @@ TEST_F(GpuKernelTilingTest, TransposedInputWithUserReverseNotTiled) {
   if (rcc != nullptr && rcc->gfx12()) {
     expected_ir = R"(
 ; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
-; CHECK-NOT: call BARRIER_ARRIVE({{-?[0-9]+}})
-; CHECK-NOT: call BARRIER_WAIT({{-?[0-9]+}})
+; CHECK-NOT: call BARRIER_ARRIVE(-1)
+; CHECK-NOT: call BARRIER_WAIT(-1)
 ; CHECK: }
 )";
   } else {
@@ -368,8 +368,8 @@ TEST_F(GpuKernelTilingTest, TransposedInputWithUserBitcastNotTiled) {
   if (rcc != nullptr && rcc->gfx12()) {
     expected_ir = R"(
 ; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
-; CHECK-NOT: call BARRIER_ARRIVE({{-?[0-9]+}})
-; CHECK-NOT: call BARRIER_WAIT({{-?[0-9]+}})
+; CHECK-NOT: call BARRIER_ARRIVE(-1)
+; CHECK-NOT: call BARRIER_WAIT(-1)
 ; CHECK: }
 )";
   } else {
@@ -422,8 +422,8 @@ TEST_F(GpuKernelTilingTest, TransposedInputWithoutUnsafeUseTiled) {
     // The arrive and wait calls must refer to the same barrier.
     expected_ir = R"(
 ; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
-; CHECK: call BARRIER_ARRIVE([[BARRIER_ID:-?[0-9]+]])
-; CHECK: call BARRIER_WAIT([[BARRIER_ID]])
+; CHECK: call BARRIER_ARRIVE(-1)
+; CHECK: call BARRIER_WAIT(-1)
 ; CHECK: }
 )";
   } else {
