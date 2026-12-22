@@ -23,6 +23,7 @@ limitations under the License.
 #include "absl/base/casts.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/log.h"
 #include "absl/memory/memory.h"
 #include "absl/status/status.h"
@@ -44,6 +45,7 @@ limitations under the License.
 #include "xla/future.h"
 #include "xla/primitive_util.h"
 #include "xla/stream_executor/device_address.h"
+#include "xla/stream_executor/event.h"
 #include "xla/stream_executor/rocm/rocm_status.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/util.h"
@@ -212,6 +214,32 @@ absl::Status MoriCommunicator::AsyncDone(const Executor& executor) {
   return se::gpu::ToStatus(facade_->AsyncDone(AsHipStream(stream)));
 }
 
+absl::Status MoriCommunicator::RunWithLaunchEvent(
+    const Executor& executor, se::Stream* stream,
+    absl::FunctionRef<absl::Status()> run) {
+  se::Event* event =
+      absl::down_cast<const GpuCollectives::Executor&>(executor).launch_event();
+  if (event == nullptr) {
+    return run();
+  }
+  // The facade launches this call next on `stream` (inside a group, a call
+  // carrying the event launches alone), so this record precedes the launch.
+  ABSL_RETURN_IF_ERROR(stream->RecordEvent(event));
+  const bool was_pending = facade_->AsyncPending();
+  ABSL_RETURN_IF_ERROR(run());
+  if (in_group_) {
+    group_event_ = event;
+    group_stream_ = stream;
+    return absl::OkStatus();
+  }
+  // An async start kernel only issues the SDMA copies, so consumers can wait
+  // for it to finish; a synchronous launch keeps the record before it.
+  if (!was_pending && facade_->AsyncPending()) {
+    return stream->RecordEvent(event);
+  }
+  return absl::OkStatus();
+}
+
 absl::StatusOr<size_t> MoriCommunicator::NumRanks() const {
   CHECK_CANCELLED()
   return static_cast<size_t>(facade_->NumPes());
@@ -301,9 +329,11 @@ absl::Status MoriCommunicator::LaunchAllGather(
           << " recv_buffer=" << recv_buffer.opaque() << " count=" << count
           << " dtype=" << primitive_util::LowercasePrimitiveTypeName(dtype)
           << " stream=" << AsHipStream(stream);
-  return se::gpu::ToStatus(facade_->RunAllGather(
-      send_buffer.opaque(), recv_buffer.opaque(), ToMoriByteCount(dtype, count),
-      AsHipStream(stream), is_async_));
+  return RunWithLaunchEvent(executor, stream, [&] {
+    return se::gpu::ToStatus(facade_->RunAllGather(
+        send_buffer.opaque(), recv_buffer.opaque(),
+        ToMoriByteCount(dtype, count), AsHipStream(stream), is_async_));
+  });
 }
 
 absl::Status MoriCommunicator::LaunchAllReduce(
@@ -320,9 +350,11 @@ absl::Status MoriCommunicator::LaunchAllReduce(
           << " stream=" << AsHipStream(stream);
   ABSL_ASSIGN_OR_RETURN(auto dt, ToMoriDataType(dtype));
   ABSL_ASSIGN_OR_RETURN(auto op, ToMoriReduceOp(reduction_kind));
-  return se::gpu::ToStatus(
-      facade_->RunAllReduce(send_buffer.opaque(), recv_buffer.opaque(), count,
-                            dt, op, AsHipStream(stream), is_async_));
+  return RunWithLaunchEvent(executor, stream, [&] {
+    return se::gpu::ToStatus(
+        facade_->RunAllReduce(send_buffer.opaque(), recv_buffer.opaque(), count,
+                              dt, op, AsHipStream(stream), is_async_));
+  });
 }
 
 absl::Status MoriCommunicator::LaunchReduceScatter(
@@ -339,9 +371,11 @@ absl::Status MoriCommunicator::LaunchReduceScatter(
 
   ABSL_ASSIGN_OR_RETURN(auto dt, ToMoriDataType(dtype));
   ABSL_ASSIGN_OR_RETURN(auto op, ToMoriReduceOp(kind));
-  return se::gpu::ToStatus(
-      facade_->RunReduceScatter(send_buffer.opaque(), recv_buffer.opaque(),
-                                count, dt, op, AsHipStream(stream), is_async_));
+  return RunWithLaunchEvent(executor, stream, [&] {
+    return se::gpu::ToStatus(facade_->RunReduceScatter(
+        send_buffer.opaque(), recv_buffer.opaque(), count, dt, op,
+        AsHipStream(stream), is_async_));
+  });
 }
 
 absl::Status MoriCommunicator::LaunchAllToAll(
@@ -371,8 +405,10 @@ absl::Status MoriCommunicator::LaunchAllToAll(
   for (int p = 0; p < facade_->NumPes(); ++p) {
     addrs.emplace_back(send_buffers[p].opaque(), recv_buffers[p].opaque());
   }
-  return se::gpu::ToStatus(facade_->RunAllToAll(
-      addrs, ToMoriByteCount(dtype, count), AsHipStream(stream), is_async_));
+  return RunWithLaunchEvent(executor, stream, [&] {
+    return se::gpu::ToStatus(facade_->RunAllToAll(
+        addrs, ToMoriByteCount(dtype, count), AsHipStream(stream), is_async_));
+  });
 }
 
 absl::Status MoriCommunicator::LaunchRaggedAllToAll(
@@ -400,13 +436,15 @@ absl::Status MoriCommunicator::LaunchRaggedAllToAll(
         mori::ccl::kRaggedMaxUpdates, num_total_updates, num_ranks);
   }
 
-  return se::gpu::ToStatus(facade_->RunRaggedAllToAll(
-      input.opaque(), output.opaque(),
-      static_cast<const int64_t*>(input_offsets.opaque()),
-      static_cast<const int64_t*>(send_sizes.opaque()),
-      static_cast<const int64_t*>(output_offsets.opaque()),
-      static_cast<int>(num_updates), ToMoriByteCount(dtype, num_row_elements),
-      AsHipStream(stream), is_async_));
+  return RunWithLaunchEvent(executor, stream, [&] {
+    return se::gpu::ToStatus(facade_->RunRaggedAllToAll(
+        input.opaque(), output.opaque(),
+        static_cast<const int64_t*>(input_offsets.opaque()),
+        static_cast<const int64_t*>(send_sizes.opaque()),
+        static_cast<const int64_t*>(output_offsets.opaque()),
+        static_cast<int>(num_updates), ToMoriByteCount(dtype, num_row_elements),
+        AsHipStream(stream), is_async_));
+  });
 }
 
 absl::Status MoriCommunicator::LaunchSend(se::DeviceAddressBase send_buffer,
@@ -419,9 +457,11 @@ absl::Status MoriCommunicator::LaunchSend(se::DeviceAddressBase send_buffer,
           << " dtype=" << primitive_util::LowercasePrimitiveTypeName(dtype)
           << " count=" << count << " peer=" << peer.value()
           << " stream=" << AsHipStream(stream);
-  return se::gpu::ToStatus(facade_->RunSend(
-      send_buffer.opaque(), ToMoriByteCount(dtype, count),
-      static_cast<int>(peer.value()), AsHipStream(stream), is_async_));
+  return RunWithLaunchEvent(executor, stream, [&] {
+    return se::gpu::ToStatus(facade_->RunSend(
+        send_buffer.opaque(), ToMoriByteCount(dtype, count),
+        static_cast<int>(peer.value()), AsHipStream(stream), is_async_));
+  });
 }
 
 absl::Status MoriCommunicator::LaunchRecv(se::DeviceAddressBase recv_buffer,
@@ -434,9 +474,11 @@ absl::Status MoriCommunicator::LaunchRecv(se::DeviceAddressBase recv_buffer,
           << " dtype=" << primitive_util::LowercasePrimitiveTypeName(dtype)
           << " count=" << count << " peer=" << peer.value()
           << " stream=" << AsHipStream(stream);
-  return se::gpu::ToStatus(facade_->RunRecv(
-      recv_buffer.opaque(), ToMoriByteCount(dtype, count),
-      static_cast<int>(peer.value()), AsHipStream(stream), is_async_));
+  return RunWithLaunchEvent(executor, stream, [&] {
+    return se::gpu::ToStatus(facade_->RunRecv(
+        recv_buffer.opaque(), ToMoriByteCount(dtype, count),
+        static_cast<int>(peer.value()), AsHipStream(stream), is_async_));
+  });
 }
 
 absl::Status MoriCommunicator::LaunchCollectivePermute(
@@ -462,18 +504,32 @@ absl::Status MoriCommunicator::LaunchCollectivePermute(
   for (RankId rank : target_ranks) {
     dstPes.push_back(static_cast<int>(rank.value()));
   }
-  return se::gpu::ToStatus(facade_->RunCollectivePermute(
-      send_buffer.opaque(), recv_buffer.opaque(), ToMoriByteCount(dtype, count),
-      srcPe, dstPes, AsHipStream(stream), is_async_));
+  return RunWithLaunchEvent(executor, stream, [&] {
+    return se::gpu::ToStatus(facade_->RunCollectivePermute(
+        send_buffer.opaque(), recv_buffer.opaque(),
+        ToMoriByteCount(dtype, count), srcPe, dstPes, AsHipStream(stream),
+        is_async_));
+  });
 }
 
 Future<> MoriCommunicator::GroupExecute(
     absl::AnyInvocable<absl::Status() &&> group) {
   ABSL_RETURN_IF_ERROR(se::gpu::ToStatus(facade_->GroupStart()));
+  const bool was_pending = facade_->AsyncPending();
+  group_event_ = nullptr;
+  group_stream_ = nullptr;
+  in_group_ = true;
   absl::Status status = std::move(group)();
+  in_group_ = false;
   hipError_t end = facade_->GroupEnd(/*discard=*/!status.ok());
   ABSL_RETURN_IF_ERROR(status);
-  return se::gpu::ToStatus(end);
+  ABSL_RETURN_IF_ERROR(se::gpu::ToStatus(end));
+  // The group's launch event recorded before its call; record it again after
+  // the async start that GroupEnd issued.
+  if (group_event_ != nullptr && !was_pending && facade_->AsyncPending()) {
+    ABSL_RETURN_IF_ERROR(group_stream_->RecordEvent(group_event_));
+  }
+  return absl::OkStatus();
 }
 
 absl::Status MoriCommunicator::Quiet(const Executor& executor) {

@@ -22,6 +22,7 @@ limitations under the License.
 
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
@@ -36,6 +37,8 @@ limitations under the License.
 #include "xla/core/collectives/symmetric_memory.h"
 #include "xla/future.h"
 #include "xla/stream_executor/device_address.h"
+#include "xla/stream_executor/event.h"
+#include "xla/stream_executor/stream.h"
 #include "xla/xla_data.pb.h"
 
 namespace mori::ccl {
@@ -96,6 +99,15 @@ class MoriCommunicator : public GpuCommunicator {
 
   bool SetAsync(bool is_async) final;
   absl::Status AsyncDone(const Executor& executor) final;
+
+  // HIP has no launch-completion attribute: the launch event records before
+  // each launch, and again after an async start kernel.
+  bool SupportsLaunchCompletion() const final { return true; }
+  bool AllToAllSupportsLaunchCompletion(
+      absl::Span<const se::DeviceAddressBase> send_buffers,
+      absl::Span<const se::DeviceAddressBase> recv_buffers) const final {
+    return true;
+  }
 
   Future<> GroupExecute(absl::AnyInvocable<absl::Status() &&> group) final;
 
@@ -208,6 +220,11 @@ class MoriCommunicator : public GpuCommunicator {
   MoriCommunicator(std::shared_ptr<CancellationToken> cancel)
       : cancel_(std::move(cancel)) {}
 
+  // Runs a facade launch on `stream`, recording the executor's launch event
+  // before it, and again after it if the launch issued an async start.
+  absl::Status RunWithLaunchEvent(const Executor& executor, se::Stream* stream,
+                                  absl::FunctionRef<absl::Status()> run);
+
   // CollectivesFacade instance for this communicator's device
   std::unique_ptr<mori::ccl::CollectivesFacade> facade_;
   // GxlAdapter holding a back-pointer to this communicator.
@@ -218,6 +235,11 @@ class MoriCommunicator : public GpuCommunicator {
   // If a collective launch is split into async start/done pairs. The facade
   // runs a launch synchronously while another async start awaits AsyncDone.
   bool is_async_ = false;
+  // Inside GroupExecute the facade launches at GroupEnd, so the group's launch
+  // event and its stream are kept to record again after GroupEnd.
+  bool in_group_ = false;
+  se::Event* group_event_ = nullptr;
+  se::Stream* group_stream_ = nullptr;
 };
 
 }  // namespace xla::gpu
