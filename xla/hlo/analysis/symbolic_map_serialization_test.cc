@@ -82,6 +82,15 @@ TEST_F(SymbolicMapSerializationTest, PrintSymbolicExprOperatorPrecedence) {
   EXPECT_THAT(((v0 + v1) - v2).ToString(), MatchIndexingString("v0 + v1 - v2"));
 }
 
+TEST_F(SymbolicMapSerializationTest, PrintNegatedAdditionsPreserveStructure) {
+  EXPECT_EQ((v0 + ((v1 + v2) * -1)).ToString(), "v0 - (v1 + v2)");
+  EXPECT_EQ((v0 + ((v1 + v2) * -2)).ToString(), "v0 - (v1 + v2) * 2");
+  EXPECT_EQ((v0 + ((-v1) + (-v2))).ToString(), "v0 - (v1 + v2)");
+  EXPECT_EQ((v0 + ((-v1) + (v2 + v3))).ToString(), "v0 - (v1 - (v2 + v3))");
+  EXPECT_EQ((v0 + (((-v1) + v2) + v3)).ToString(), "v0 - (v1 - v2 - v3)");
+  EXPECT_EQ((v0 + (((v1 + v2) * -1) + v3)).ToString(), "v0 - (v1 + v2 - v3)");
+}
+
 TEST_F(SymbolicMapSerializationTest, ParseSymbolicExprAndPrint) {
   const std::string kStringContainingAllOperators =
       "((((v0 + 42) * max(min(v1, 2), 0)) / 2) ceildiv 2) mod 5";
