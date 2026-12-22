@@ -2013,7 +2013,10 @@ absl::StatusOr<HloInstruction*> TransformLoopForward(
     HloPredicate acceptable_formatting, HloPredicate reuse_output_buffer,
     int64_t& next_channel_id, bool update_collective_channel_id,
     CollectivePipeliner::HloPostprocessor post_processing_fn) {
+  // Read-modify-write deferral is validated only for level 0 (see
+  // IsSupportedDynamicUpdateSlice), so it must not run at higher levels.
   const bool read_modify_write_enabled =
+      level_to_operate_on == 0 &&
       loop_analysis.PipelineReadModifyWriteDynamicUpdateSlices();
   // Defining some maps/sets to keep track of instructions duplicated.
   InstructionMap while_body_to_peeled;
