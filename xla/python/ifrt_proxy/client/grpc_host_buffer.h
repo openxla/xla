@@ -19,11 +19,9 @@
 
 #include <cstdint>
 #include <memory>
-#include <optional>
 
 #include "absl/strings/cord.h"
 #include "absl/strings/string_view.h"
-#include "tsl/platform/unbounded_work_queue.h"
 #include "xla/pjrt/semaphore.h"
 #include "xla/python/ifrt_proxy/client/host_buffer.h"
 #include "xla/python/ifrt_proxy/common/grpc_ifrt_service.grpc.pb.h"
@@ -50,21 +48,22 @@ class GrpcClientHostBufferStore : public ClientHostBufferStore {
   tsl::Future<> Delete(uint64_t handle) override;
 
  private:
+  class BoundedWorkQueue;
+
   tsl::Future<> StoreToDisk(uint64_t handle, absl::string_view data);
 
+  // Declared before the work queues so they stay alive while worker threads
+  // drain during destruction.
   const std::shared_ptr<grpc::GrpcIfrtService::StubInterface> stub_;
   const IfrtProxyVersion version_;
   const uint64_t session_id_;
+  xla::Semaphore store_throttler_;
 
-  // Implementation note: `work_queue_` may have closures that invoke
-  // user-defined code. Each `Store()` and `Lookup()` call is associated with a
-  // scheduled closure, and the closure is used to first perform synchronous
-  // RPC reads or writes, and then to do `promise.Set()` for the Future returned
-  // to the caller.
-  std::unique_ptr<tsl::UnboundedWorkQueue> work_queue_;
-
-  std::optional<xla::Semaphore> store_throttler_;
-  std::optional<xla::Semaphore> lookup_throttler_;
+  // Separate bounded pools isolate Store, Lookup, and Delete RPCs. Callbacks
+  // run off-pool so destroying this store inside OnReady cannot self-join.
+  std::unique_ptr<BoundedWorkQueue> store_pool_;
+  std::unique_ptr<BoundedWorkQueue> lookup_pool_;
+  std::unique_ptr<BoundedWorkQueue> delete_pool_;
 };
 
 }  // namespace proxy

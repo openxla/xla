@@ -23,13 +23,18 @@ namespace xla {
 namespace ifrt {
 namespace proxy {
 
+inline constexpr int kDefaultGrpcMaxOngoingHostBufferStores = 128;
+inline constexpr int kDefaultGrpcMaxOngoingHostBufferLookups = 128;
+
 // Flags that are set based on command-line options or environment variables.
 // As of November 2024, the OSSed code does not actually have any mechanism
 // to configure these flags (global_flags_oss.cc has default values that are
 // compile-time constants); Google-internal code allows it to be configured from
 // command-line options.
 struct GlobalClientFlags {
-  // Zero or negative values are interpreted as no maximum.
+  // Zero or negative values fall back to
+  // `kDefaultGrpcMaxOngoingHostBufferStores` /
+  // `kDefaultGrpcMaxOngoingHostBufferLookups`.
   int grpc_max_ongoing_host_buffer_stores;
   int grpc_max_ongoing_host_buffer_lookups;
 
