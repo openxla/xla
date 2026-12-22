@@ -626,8 +626,6 @@ Build(
         "@rules_ml_toolchain//common:stdlib": "libc++",
         "@rules_ml_toolchain//common:static_libcxx": "true",
     },
-    # Provides the ROCm distribution URL and hash for rocm_base.
-    startup_options={"bazelrc": "build_tools/rocm/rocm_xla.bazelrc"},
     subcommand="build",
     # Do not enable bazel-diff here: this is a compile-only RBE build with high
     # remote cache hit rates, so running two `bazel cquery` passes for
