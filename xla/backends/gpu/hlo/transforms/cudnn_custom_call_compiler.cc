@@ -286,9 +286,8 @@ absl::StatusOr<se::gpu::CudnnGraph> BuildGraphForCustomCallToBackwardFMHA(
   ABSL_ASSIGN_OR_RETURN(const CudnnfMHAKind kind,
                         GetCudnnfMHAKind(custom_call));
 
-  const bool has_bias =
-      kind == CudnnfMHAKind::kBackwardScaleBiasSoftmax ||
-      kind == CudnnfMHAKind::kBackwardScaleBiasSoftmaxDropout;
+  const bool has_bias = kind == CudnnfMHAKind::kBackwardScaleBiasSoftmax ||
+                        kind == CudnnfMHAKind::kBackwardScaleBiasSoftmaxDropout;
   const int max_seg_per_batch = config.max_seg_per_batch();
   const bool has_seqlen =
       config.mask_type() == xla::gpu::CudnnfMHABackendConfig::PADDING ||
@@ -315,11 +314,11 @@ absl::StatusOr<se::gpu::CudnnGraph> BuildGraphForCustomCallToBackwardFMHA(
         custom_call->custom_call_target(), ", got ", computations.size()));
   }
   if (custom_call->operand_count() < expected_operand_count) {
-    return absl::InvalidArgumentError(absl::StrCat(
-        "Expected ", computations.empty() ? "" : "at least ",
-        expected_operand_count, " operands for ",
-        custom_call->custom_call_target(), ", got ",
-        custom_call->operand_count()));
+    return absl::InvalidArgumentError(
+        absl::StrCat("Expected ", computations.empty() ? "" : "at least ",
+                     expected_operand_count, " operands for ",
+                     custom_call->custom_call_target(), ", got ",
+                     custom_call->operand_count()));
   }
 
   const HloComputation* score_mod_fwd_comp = nullptr;
@@ -356,10 +355,9 @@ absl::StatusOr<se::gpu::CudnnGraph> BuildGraphForCustomCallToBackwardFMHA(
   }
 
   if (!custom_call->shape().IsTuple()) {
-    return absl::InvalidArgumentError(
-        absl::StrCat("Expected tuple output shape for ",
-                     custom_call->custom_call_target(), ", got ",
-                     custom_call->shape().ToString()));
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Expected tuple output shape for ", custom_call->custom_call_target(),
+        ", got ", custom_call->shape().ToString()));
   }
   const int64_t output_tuple_size =
       static_cast<int64_t>(custom_call->shape().tuple_shapes().size());

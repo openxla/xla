@@ -1514,6 +1514,7 @@ xla_cc_test(
         "//xla/backends/gpu/core:backend_configs_proto_cc",
         "//xla/backends/gpu/libraries/cudnn:cudnn_support_utils",
         "//xla/hlo/ir:hlo",
+        "//xla/hlo/parser:hlo_parser",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor:semantic_version",
