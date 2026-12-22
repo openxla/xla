@@ -783,6 +783,36 @@ TEST_F(LayoutAssignmentTest, TopKAfterAllGatherHasDefaultLayout) {
             LayoutUtil::MakeLayout({1, 0}));
 }
 
+TEST_F(LayoutAssignmentTest, MergeSortedHasDefaultLayout) {
+  const char* hlo_text = R"hlo(
+  HloModule merge_sorted
+
+  ENTRY main {
+    lhs = f32[8,16]{0,1} parameter(0)
+    rhs = f32[8,24]{0,1} parameter(1)
+    ROOT merge = (f32[8,40]{0,1}, s32[8,40]{0,1}) custom-call(lhs, rhs), custom_call_target="__gpu$MergeSorted"
+  })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+
+  ComputationLayout computation_layout(
+      module->entry_computation()->ComputeProgramShape(),
+      /*ignore_layouts=*/false);
+  GpuLayoutAssignment layout_assignment(&computation_layout, default_gpu_cc_,
+                                        default_device_description_);
+
+  EXPECT_THAT(layout_assignment.Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+
+  const HloInstruction* merge = FindInstruction(module.get(), "merge");
+  ASSERT_NE(merge, nullptr);
+  const Layout default_layout = LayoutUtil::MakeLayout({1, 0});
+  EXPECT_EQ(merge->operand(0)->shape().layout(), default_layout);
+  EXPECT_EQ(merge->operand(1)->shape().layout(), default_layout);
+  EXPECT_EQ(merge->shape().tuple_shapes(0).layout(), default_layout);
+  EXPECT_EQ(merge->shape().tuple_shapes(1).layout(), default_layout);
+}
+
 TEST_F(LayoutAssignmentTest,
        BitcastConvertFromNarrowerTypeGetsOptimalInputLayout) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,

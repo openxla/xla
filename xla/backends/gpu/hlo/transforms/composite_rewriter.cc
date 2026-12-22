@@ -15,8 +15,11 @@ limitations under the License.
 
 #include "xla/backends/gpu/hlo/transforms/composite_rewriter.h"
 
+#include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/log.h"
@@ -31,6 +34,7 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Parser/Parser.h"
 #include "mlir/Support/LLVM.h"
+#include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -38,7 +42,11 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/pass/hlo_pass_registry.h"
+#include "xla/permutation_util.h"
 #include "xla/service/decision.h"
+#include "xla/service/hlo_module_config.h"
+#include "xla/shape.h"
+#include "xla/shape_util.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
@@ -157,6 +165,202 @@ absl::Status RewriteScaledDot(
   return absl::OkStatus();
 }
 
+bool IsSupportedMergeSortedType(PrimitiveType type) {
+  switch (type) {
+    case F16:
+    case BF16:
+    case F32:
+    case F64:
+    case S8:
+    case S16:
+    case S32:
+    case S64:
+    case U8:
+    case U16:
+    case U32:
+    case U64:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Returns the merge dimension, or std::nullopt if the composite attributes do
+// not contain a valid one.
+std::optional<int64_t> GetMergeSortedDimension(const HloCallInstruction* call) {
+  std::optional<std::string> composite_attributes =
+      call->get_frontend_attribute("composite.attributes");
+  if (!composite_attributes.has_value()) {
+    return std::nullopt;
+  }
+  mlir::MLIRContext context;
+  auto attributes = mlir::dyn_cast_or_null<mlir::DictionaryAttr>(
+      mlir::parseAttribute(*composite_attributes, &context));
+  if (!attributes) {
+    return std::nullopt;
+  }
+  auto dimension = attributes.getAs<mlir::IntegerAttr>("dimension");
+  if (!dimension) {
+    return std::nullopt;
+  }
+  return dimension.getInt();
+}
+
+// Checks the operands and the result against version 0 of the
+// `xla.merge_sorted` contract:
+//   (T[..., n, ...], T[..., m, ...]) ->
+//       (T[..., n + m, ...], s32[..., n + m, ...])
+Decision CanRewriteMergeSorted(const HloCallInstruction* call,
+                               int64_t dimension) {
+  if (call->get_frontend_attribute("composite.version").value_or("0") != "0") {
+    return Decision::Forbid("unsupported composite version");
+  }
+  if (call->operand_count() != 2) {
+    return Decision::Forbid("expected 2 operands");
+  }
+  const Shape& lhs = call->operand(0)->shape();
+  const Shape& rhs = call->operand(1)->shape();
+  if (!lhs.IsArray() || !rhs.IsArray() || lhs.is_dynamic() ||
+      rhs.is_dynamic()) {
+    return Decision::Forbid("operands must be static arrays");
+  }
+  if (!IsSupportedMergeSortedType(lhs.element_type())) {
+    return Decision::Forbid(absl::StrCat(
+        "unsupported element type: ", PrimitiveType_Name(lhs.element_type())));
+  }
+  const int64_t rank = lhs.dimensions().size();
+  if (rhs.dimensions().size() != rank) {
+    return Decision::Forbid("operands must have the same rank");
+  }
+  if (dimension < 0 || dimension >= rank) {
+    return Decision::Forbid("dimension is out of range");
+  }
+  if (ShapeUtil::IsZeroElementArray(lhs) ||
+      ShapeUtil::IsZeroElementArray(rhs)) {
+    return Decision::Forbid("operands must not be empty");
+  }
+  Shape expected_rhs = lhs;
+  expected_rhs.set_dimensions(dimension, rhs.dimensions(dimension));
+  if (!ShapeUtil::Compatible(rhs, expected_rhs)) {
+    return Decision::Forbid(
+        "operands must match in element type and non-merge dimensions");
+  }
+  // The returned permutation is s32.
+  const int64_t merged_size =
+      lhs.dimensions(dimension) + rhs.dimensions(dimension);
+  if (merged_size > std::numeric_limits<int32_t>::max()) {
+    return Decision::Forbid("merged dimension does not fit in s32");
+  }
+  Shape merged_keys = lhs;
+  merged_keys.set_dimensions(dimension, merged_size);
+  const Shape expected_result = ShapeUtil::MakeTupleShape(
+      {merged_keys, ShapeUtil::ChangeElementType(merged_keys, S32)});
+  if (!ShapeUtil::Compatible(call->shape(), expected_result)) {
+    return Decision::Forbid("unexpected result shape");
+  }
+  return Decision::Allow();
+}
+
+// `__gpu$MergeSorted` merges along the last dimension, so other dimensions are
+// transposed into that position and back.
+absl::Status RewriteMergeSorted(HloComputation* computation,
+                                HloCallInstruction* call, int64_t dimension) {
+  const OpMetadata* metadata = &call->metadata();
+  HloInstruction* lhs = call->mutable_operand(0);
+  HloInstruction* rhs = call->mutable_operand(1);
+  const int64_t rank = lhs->shape().dimensions().size();
+
+  HloInstruction* replacement;
+  if (dimension == rank - 1) {
+    replacement = computation->AddInstruction(
+        HloInstruction::CreateCustomCall(call->shape(), {lhs, rhs},
+                                         kMergeSortedCustomCallTarget),
+        metadata);
+  } else {
+    std::vector<int64_t> to_last;
+    to_last.reserve(rank);
+    for (int64_t i = 0; i < rank; ++i) {
+      if (i != dimension) {
+        to_last.push_back(i);
+      }
+    }
+    to_last.push_back(dimension);
+    const std::vector<int64_t> from_last = InversePermutation(to_last);
+
+    auto transpose_to_last = [&](HloInstruction* operand) {
+      return computation->AddInstruction(
+          HloInstruction::CreateTranspose(
+              ShapeUtil::PermuteDimensions(to_last, operand->shape()), operand,
+              to_last),
+          metadata);
+    };
+    const Shape& keys_shape = call->shape().tuple_shapes(0);
+    const Shape& indices_shape = call->shape().tuple_shapes(1);
+    HloInstruction* merged = computation->AddInstruction(
+        HloInstruction::CreateCustomCall(
+            ShapeUtil::MakeTupleShape(
+                {ShapeUtil::PermuteDimensions(to_last, keys_shape),
+                 ShapeUtil::PermuteDimensions(to_last, indices_shape)}),
+            {transpose_to_last(lhs), transpose_to_last(rhs)},
+            kMergeSortedCustomCallTarget),
+        metadata);
+    auto transpose_result = [&](int64_t index, const Shape& shape) {
+      HloInstruction* element = computation->AddInstruction(
+          HloInstruction::CreateGetTupleElement(merged, index), metadata);
+      return computation->AddInstruction(
+          HloInstruction::CreateTranspose(shape, element, from_last), metadata);
+    };
+    replacement = computation->AddInstruction(
+        HloInstruction::CreateTuple({transpose_result(0, keys_shape),
+                                     transpose_result(1, indices_shape)}),
+        metadata);
+  }
+  // The replacement is not a composite, but should keep any other attributes.
+  call->erase_frontend_attribute("composite.name");
+  call->erase_frontend_attribute("composite.attributes");
+  call->erase_frontend_attribute("composite.version");
+  return computation
+      ->ReplaceInstruction(call, replacement, /*preserve_sharding=*/false,
+                           /*relay_control_dependency=*/true)
+      .status();
+}
+
+// Rewrites `instruction` if it is an eligible `xla.merge_sorted` composite.
+// Anything else is left unchanged, so that CallInliner falls back to the
+// decomposition of the composite.
+absl::StatusOr<bool> MaybeRewriteMergeSorted(HloComputation* computation,
+                                             HloInstruction* instruction) {
+  auto* call = DynCast<HloCallInstruction>(instruction);
+  if (call == nullptr || !call->is_composite() ||
+      call->get_frontend_attribute("composite.name") != "xla.merge_sorted") {
+    return false;
+  }
+  const HloModuleConfig& config = computation->parent()->config();
+  if (!config.debug_options()
+           .xla_gpu_experimental_enable_merge_sorted_emitter()) {
+    return false;
+  }
+  // SPMD partitioning cannot shard the batch dimensions of an opaque custom
+  // call and would gather the full operands on every device.
+  if (config.num_partitions() > 1) {
+    VLOG(3) << "Not rewriting " << call->name()
+            << ": multiple partitions are not supported";
+    return false;
+  }
+  std::optional<int64_t> dimension = GetMergeSortedDimension(call);
+  if (!dimension.has_value()) {
+    VLOG(3) << "Not rewriting " << call->name()
+            << ": missing or invalid dimension attribute";
+    return false;
+  }
+  if (Decision d = CanRewriteMergeSorted(call, *dimension); !d) {
+    VLOG(3) << "Not rewriting " << call->name() << ": " << d.Explain();
+    return false;
+  }
+  ABSL_RETURN_IF_ERROR(RewriteMergeSorted(computation, call, *dimension));
+  return true;
+}
+
 const HloPassFactory* const kCompositeRewriterRegistration =
     RegisterHloPassFactory<DefaultHloPassFactory<CompositeRewriter>>(
         "composite-rewriter");
@@ -167,6 +371,12 @@ absl::StatusOr<bool> CompositeRewriter::RewriteComputation(
     HloComputation* computation) {
   bool changed = false;
   for (HloInstruction* instruction : computation->MakeInstructionPostOrder()) {
+    ABSL_ASSIGN_OR_RETURN(bool rewrote_merge_sorted,
+                          MaybeRewriteMergeSorted(computation, instruction));
+    if (rewrote_merge_sorted) {
+      changed = true;
+      continue;
+    }
     if (Decision d = IsScaledDotComposite(instruction); !d) {
       VLOG(5) << d.Explain();
       continue;

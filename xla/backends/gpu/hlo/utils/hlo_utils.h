@@ -23,6 +23,10 @@ namespace xla::gpu {
 // Returns true if `hlo` will be implemented as a call to a TopK routine.
 bool IsCustomCallToTopK(const HloInstruction& hlo);
 
+// Returns true if `hlo` is a stable merge of two sorted arrays, created by
+// CompositeRewriter from an `xla.merge_sorted` composite.
+bool IsCustomCallToMergeSorted(const HloInstruction& hlo);
+
 // Returns true if no thunks are emitted for `hlo`, i.e. it does no work on any
 // device stream when the executable runs: its semantics are encoded by buffer
 // assignment, by the schedule, or by data that is set up when the executable
