@@ -41,12 +41,14 @@ limitations under the License.
 #include "xla/pjrt/c_api_client/pjrt_c_api_client.h"
 #include "xla/pjrt/c_api_client/pjrt_c_api_phase_compiler.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
+#include "xla/pjrt/pjrt_abi_version.h"
 #include "xla/pjrt/pjrt_api.h"
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/pjrt/pjrt_layout.h"
 #include "xla/pjrt/pjrt_phase_compile_sample_plugin.h"
 #include "xla/pjrt/pjrt_relocatable.h"
+#include "xla/pjrt/proto/pjrt_abi_version.pb.h"
 #include "xla/pjrt/proto/pjrt_partial_program.pb.h"
 #include "xla/pjrt/string_utils.h"
 #include "xla/tsl/lib/core/status_test_util.h"
@@ -174,6 +176,7 @@ TEST(BasicPhaseCompileExtensionTest, TestExtensionRegistration) {
   EXPECT_NE(phase_compile_extension.phase_compile_deserialize_relocatable,
             nullptr);
   EXPECT_NE(phase_compile_extension.phase_compile_link_relocatables, nullptr);
+  EXPECT_NE(phase_compile_extension.relocatable_get_abi_version, nullptr);
 }
 
 // Test the correct usage of the (1) GetCompiler, (2) DestroyCompiler, and (3)
@@ -361,6 +364,15 @@ TEST_F(PhaseCompileExtensionTest, CompileToRelocatableAndMetadata) {
 
   EXPECT_THAT(relocatable->GetParameterOutputAliases(),
               absl_testing::IsOkAndHolds(ElementsAre(Pair(0, 1))));
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtExecutableAbiVersion> abi_version,
+      relocatable->GetAbiVersion());
+  EXPECT_EQ(abi_version->platform_id(), xla::CpuId());
+  ASSERT_OK_AND_ASSIGN(xla::PjRtExecutableAbiVersionProto abi_proto,
+                       abi_version->ToProto());
+  EXPECT_EQ(abi_proto.platform(), xla::CpuId());
+  EXPECT_EQ(abi_proto.version(), "sample_relocatable_abi_v1");
 }
 
 TEST_F(PhaseCompileExtensionTest, CompileToRelocatableWithNullModule) {
@@ -645,6 +657,79 @@ TEST_F(PhaseCompileExtensionTest,
                   xla::CompileOptions(), *topology_description_,
                   /*entrypoint=*/nullptr, /*dependencies=*/{}),
               absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+}
+
+TEST_F(PhaseCompileExtensionTest,
+       RelocatableGetAbiVersionRejectsV2AndMissingAbiVersionExtension) {
+  ASSERT_OK_AND_ASSIGN(const PJRT_Api* c_api, pjrt::PjrtApi("sample-cpu"));
+  ASSERT_NE(c_api, nullptr);
+
+  PJRT_PhaseCompile_Extension v2_ext =
+      pjrt::phase_compile_sample_plugin::CreateSamplePhaseCompileExtension();
+  v2_ext.base.struct_size = PJRT_STRUCT_SIZE(PJRT_PhaseCompile_Extension,
+                                             phase_compile_link_relocatables);
+  v2_ext.base.next = nullptr;
+
+  PJRT_PhaseCompile_Get_Compiler_Args get_compiler_args{};
+  get_compiler_args.struct_size =
+      PJRT_PhaseCompile_Get_Compiler_Args_STRUCT_SIZE;
+  ASSERT_EQ(v2_ext.phase_compile_get_compiler(&get_compiler_args), nullptr);
+
+  xla::PjRtCApiPhaseCompiler v2_compiler(c_api, &v2_ext,
+                                         get_compiler_args.phase_compiler);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtRelocatable> v2_relocatable,
+      v2_compiler.CompileToRelocatable(
+          xla::CompileOptions(), ParseStablehloModule(), *topology_description_,
+          /*name=*/"v2_reloc", /*is_entrypoint=*/false, client_.get()));
+  EXPECT_THAT(v2_relocatable->GetAbiVersion(),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented,
+                                     HasSubstr("v3")));
+
+  PJRT_PhaseCompile_Extension null_cb_ext =
+      pjrt::phase_compile_sample_plugin::CreateSamplePhaseCompileExtension();
+  null_cb_ext.relocatable_get_abi_version = nullptr;
+  null_cb_ext.base.next = nullptr;
+
+  PJRT_PhaseCompile_Get_Compiler_Args get_compiler_args_null_cb{};
+  get_compiler_args_null_cb.struct_size =
+      PJRT_PhaseCompile_Get_Compiler_Args_STRUCT_SIZE;
+  ASSERT_EQ(null_cb_ext.phase_compile_get_compiler(&get_compiler_args_null_cb),
+            nullptr);
+
+  xla::PjRtCApiPhaseCompiler null_cb_compiler(
+      c_api, &null_cb_ext, get_compiler_args_null_cb.phase_compiler);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtRelocatable> null_cb_relocatable,
+      null_cb_compiler.CompileToRelocatable(
+          xla::CompileOptions(), ParseStablehloModule(), *topology_description_,
+          /*name=*/"null_cb_reloc", /*is_entrypoint=*/false, client_.get()));
+  EXPECT_THAT(null_cb_relocatable->GetAbiVersion(),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented,
+                                     HasSubstr("relocatable_get_abi_version")));
+
+  PJRT_PhaseCompile_Extension full_ext =
+      pjrt::phase_compile_sample_plugin::CreateSamplePhaseCompileExtension();
+  full_ext.base.next = nullptr;
+  PJRT_Api no_abi_ext_api = *c_api;
+  no_abi_ext_api.extension_start = &full_ext.base;
+
+  PJRT_PhaseCompile_Get_Compiler_Args get_compiler_args_2{};
+  get_compiler_args_2.struct_size =
+      PJRT_PhaseCompile_Get_Compiler_Args_STRUCT_SIZE;
+  ASSERT_EQ(full_ext.phase_compile_get_compiler(&get_compiler_args_2), nullptr);
+
+  xla::PjRtCApiPhaseCompiler no_abi_compiler(
+      &no_abi_ext_api, &full_ext, get_compiler_args_2.phase_compiler);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtRelocatable> no_abi_relocatable,
+      no_abi_compiler.CompileToRelocatable(
+          xla::CompileOptions(), ParseStablehloModule(), *topology_description_,
+          /*name=*/"no_abi_reloc", /*is_entrypoint=*/false,
+          /*client=*/nullptr));
+  EXPECT_THAT(no_abi_relocatable->GetAbiVersion(),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented,
+                                     HasSubstr("AbiVersion extension")));
 }
 
 }  // namespace

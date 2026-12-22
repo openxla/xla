@@ -21,6 +21,7 @@ limitations under the License.
 #include <stdint.h>
 
 #include "xla/pjrt/c/pjrt_c_api.h"
+#include "xla/pjrt/c/pjrt_c_api_abi_version_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_layouts_extension.h"
 
 #ifdef __cplusplus
@@ -30,7 +31,7 @@ extern "C" {
 // PJRT PhaseCompile extension provides the ability to interact with individual
 // compilation phases. This is essential for caching intermediate artifacts and
 // for facilitating debugging.
-#define PJRT_API_PHASE_COMPILE_EXTENSION_VERSION 2
+#define PJRT_API_PHASE_COMPILE_EXTENSION_VERSION 3
 
 // -------------------------------- Data types ---------------------------------
 
@@ -352,6 +353,19 @@ PJRT_DEFINE_STRUCT_TRAITS(PJRT_Relocatable_ParameterOutputAliases_Args,
 typedef PJRT_Error* PJRT_Relocatable_ParameterOutputAliases(
     PJRT_Relocatable_ParameterOutputAliases_Args* args);
 
+struct PJRT_Relocatable_GetAbiVersion_Args {
+  size_t struct_size;
+  PJRT_Extension_Base* extension_start;
+  const PJRT_Relocatable* relocatable;
+  PJRT_ExecutableAbiVersion* abi_version;  // out
+};
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_Relocatable_GetAbiVersion_Args, abi_version);
+
+// Returns the ABI version of `relocatable`. Returned `abi_version` must be
+// freed via `PJRT_ExecutableAbiVersion_Destroy`.
+typedef PJRT_Error* PJRT_Relocatable_GetAbiVersion(
+    PJRT_Relocatable_GetAbiVersion_Args* args);
+
 struct PJRT_PhaseCompile_CompileToRelocatable_Args {
   size_t struct_size;
   PJRT_Extension_Base* extension_start;
@@ -446,10 +460,11 @@ typedef struct PJRT_PhaseCompile_Extension {
       phase_compile_deserialize_relocatable;
   PJRT_NO_DISCARD PJRT_PhaseCompile_LinkRelocatables*
       phase_compile_link_relocatables;
+  PJRT_NO_DISCARD PJRT_Relocatable_GetAbiVersion* relocatable_get_abi_version;
 } PJRT_PhaseCompile_Extension;
 
 PJRT_DEFINE_STRUCT_TRAITS(PJRT_PhaseCompile_Extension,
-                          phase_compile_link_relocatables);
+                          relocatable_get_abi_version);
 
 #ifdef __cplusplus
 }

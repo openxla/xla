@@ -34,14 +34,6 @@ limitations under the License.
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/pjrt/proto/pjrt_abi_version.pb.h"
 
-struct PJRT_RuntimeAbiVersion {
-  std::unique_ptr<xla::PjRtRuntimeAbiVersion> version;
-};
-
-struct PJRT_ExecutableAbiVersion {
-  std::unique_ptr<xla::PjRtExecutableAbiVersion> version;
-};
-
 struct PJRT_SerializedProto {
   std::string str;
 };
