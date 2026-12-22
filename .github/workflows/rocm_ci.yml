@@ -133,7 +133,7 @@ jobs:
         working-directory: jax
         run: |
           # TODO: drop the ML_TOOLCHAIN_HIPCC_ROCM_DISTRO_* flags once JAX's
-          # bazelrc sets the ROCm distribution; XLA takes it from rocm_xla.bazelrc.
+          # bazelrc sets the ROCm distribution; XLA takes it from tensorflow.bazelrc.
           ./ci/run_bazel_test_rocm_rbe.sh \
             --override_repository=xla="${GITHUB_WORKSPACE}" \
             --override_module=xla="${GITHUB_WORKSPACE}" \
