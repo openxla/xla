@@ -412,6 +412,21 @@ cc_library(
 )
 
 cc_library(
+    name = "pjrt_c_api_command_buffer_extension_hdrs",
+    hdrs = ["pjrt_c_api_command_buffer_extension.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pjrt_c_api_hdrs",
+    ],
+)
+
+xla_cc_test(
+    name = "pjrt_c_api_command_buffer_extension_c_test",
+    srcs = ["pjrt_c_api_command_buffer_extension_c_test.c"],
+    deps = [":pjrt_c_api_command_buffer_extension_hdrs"],
+)
+
+cc_library(
     name = "pjrt_c_api_xla_transform_internal",
     srcs = ["pjrt_c_api_xla_transform_internal.cc"],
     hdrs = ["pjrt_c_api_xla_transform_internal.h"],
