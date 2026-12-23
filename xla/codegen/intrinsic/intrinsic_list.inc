@@ -36,10 +36,10 @@ XLA_INTRINSIC(FpTrunc, mlir::arith::TruncFOp)
 XLA_INTRINSIC(Rsqrt, mlir::math::RsqrtOp)
 XLA_INTRINSIC(Sin, mlir::math::SinOp)
 XLA_INTRINSIC(Sinh, mlir::math::SinhOp)
-XLA_INTRINSIC(Tanh, mlir::math::TanhOp)
 XLA_INTRINSIC(YnnExp, mlir::math::ExpOp)
 XLA_INTRINSIC(YnnLog, mlir::math::LogOp)
 XLA_INTRINSIC(YnnLog1p, mlir::math::Log1pOp)
 XLA_INTRINSIC(YnnPow, mlir::math::PowFOp)
+XLA_INTRINSIC(YnnTanh, mlir::math::TanhOp)
 
 #undef XLA_INTRINSIC

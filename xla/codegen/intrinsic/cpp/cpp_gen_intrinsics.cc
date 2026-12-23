@@ -98,7 +98,8 @@ std::vector<CppGenIntrinsicLibrary> GetCppGenLibraries(
   static constexpr absl::string_view kCustomFns[] = {"sin", "cos"};
   static constexpr absl::string_view kTrigFns[] = {"sinh", "cosh", "asin",
                                                    "acos"};
-  static constexpr absl::string_view kYnnpackFns[] = {"exp", "log", "log1p"};
+  static constexpr absl::string_view kYnnpackFns[] = {"exp", "log", "log1p",
+                                                      "tanh"};
   static constexpr absl::string_view kYnnpackBinaryFns[] = {"pow"};
   if (!::llvm_ir::kAtanLlIr.empty()) {
     libraries.emplace_back(::llvm_ir::kAtanLlIr, "atan", kAtanFns);
