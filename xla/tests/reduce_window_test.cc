@@ -1852,6 +1852,59 @@ ENTRY %reduce-window (parameter.0: f16[81,8], parameter.1: f16[]) -> f16[82,8] {
   EXPECT_TRUE(RunAndCompare(hlo_string, std::nullopt));
 }
 
+TEST_F(ReduceWindowHloTest, TreeScanPreservesDisallowExcessPrecision) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule TreeScanPreservesDisallowExcessPrecision
+
+add_f16 {
+  lhs = f16[] parameter(0)
+  rhs = f16[] parameter(1)
+  ROOT sum = f16[] add(lhs, rhs)
+}
+
+add_bf16 {
+  lhs = bf16[] parameter(0)
+  rhs = bf16[] parameter(1)
+  ROOT sum = bf16[] add(lhs, rhs)
+}
+
+ENTRY main {
+  p = pred[8,256]{1,0} parameter(0)
+  idx = s32[8,256]{1,0} iota(), iota_dimension=1
+  c0_s32 = s32[8,256]{1,0} broadcast(s32[] constant(0)), dimensions={}
+  c128_s32 = s32[8,256]{1,0} broadcast(s32[] constant(128)), dimensions={}
+  is0 = pred[8,256]{1,0} compare(idx, c0_s32), direction=EQ
+  is128 = pred[8,256]{1,0} compare(idx, c128_s32), direction=EQ
+
+  z_f16 = f16[] constant(0)
+  b0_f16 = f16[8,256]{1,0} broadcast(z_f16), dimensions={}
+  b2048_f16 = f16[8,256]{1,0} broadcast(f16[] constant(2048)), dimensions={}
+  b2052_f16 = f16[8,256]{1,0} broadcast(f16[] constant(2052)), dimensions={}
+  b075_f16 = f16[8,256]{1,0} broadcast(f16[] constant(0.75)), dimensions={}
+  b1_f16 = f16[8,256]{1,0} broadcast(f16[] constant(1)), dimensions={}
+  base_f16 = f16[8,256]{1,0} select(p, b2048_f16, b2052_f16)
+  v128_f16 = f16[8,256]{1,0} select(is128, b075_f16, b0_f16)
+  x_f16 = f16[8,256]{1,0} select(is0, base_f16, v128_f16)
+  rw_f16 = f16[8,256]{1,0} reduce-window(x_f16, z_f16), window={size=1x256 pad=0_0x255_0}, to_apply=add_f16, frontend_attributes={allow_excess_precision="false"}
+  out_f16 = f16[8,256]{1,0} add(rw_f16, b1_f16), frontend_attributes={allow_excess_precision="false"}
+
+  z_bf16 = bf16[] constant(0)
+  b0_bf16 = bf16[8,256]{1,0} broadcast(z_bf16), dimensions={}
+  b256_bf16 = bf16[8,256]{1,0} broadcast(bf16[] constant(256)), dimensions={}
+  b260_bf16 = bf16[8,256]{1,0} broadcast(bf16[] constant(260)), dimensions={}
+  b075_bf16 = bf16[8,256]{1,0} broadcast(bf16[] constant(0.75)), dimensions={}
+  base_bf16 = bf16[8,256]{1,0} select(p, b256_bf16, b260_bf16)
+  v128_bf16 = bf16[8,256]{1,0} select(is128, b075_bf16, b0_bf16)
+  x_bf16 = bf16[8,256]{1,0} select(is0, base_bf16, v128_bf16)
+  rw_bf16 = bf16[8,256]{1,0} reduce-window(x_bf16, z_bf16), window={size=1x256 pad=0_0x255_0}, to_apply=add_bf16, frontend_attributes={allow_excess_precision="false"}
+  out_bf16 = bf16[8,256]{1,0} add(rw_bf16, b075_bf16), frontend_attributes={allow_excess_precision="false"}
+
+  ROOT out = (f16[8,256]{1,0}, bf16[8,256]{1,0}) tuple(out_f16, out_bf16)
+}
+)hlo";
+  EXPECT_TRUE(RunAndCompare(kHlo, ErrorSpec{0, 0}));
+}
+
 TEST_F(ReduceWindowTextTest, R4OnlyDilation) {
   const std::string hlo_string = R"(
 HloModule R4OnlyDilation
