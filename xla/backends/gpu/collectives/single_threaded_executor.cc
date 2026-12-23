@@ -22,8 +22,20 @@ limitations under the License.
 
 namespace xla::gpu {
 
+namespace {
+// Asynchronous NCCL communicators are created on this thread, and NCCL's
+// topology search (`ncclTopoSearchRecGpu`) overflows the default thread stack
+// for large cliques (for example 64 GPUs over multi-node NVLink).
+tsl::ThreadOptions ExecutorThreadOptions() {
+  tsl::ThreadOptions options;
+  options.stack_size = 64 * 1024 * 1024;
+  return options;
+}
+}  // namespace
+
 SingleThreadedExecutor::SingleThreadedExecutor(tsl::Env& env)
-    : thread_pool_(&env, "SingleThreadedExecutor", 1) {}
+    : thread_pool_(&env, ExecutorThreadOptions(), "SingleThreadedExecutor", 1) {
+}
 
 void SingleThreadedExecutor::Execute(SingleThreadedExecutor::Task task) {
   thread_pool_.AsExecutor()->Execute(std::move(task));
