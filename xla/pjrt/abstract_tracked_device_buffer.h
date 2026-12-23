@@ -25,6 +25,7 @@ limitations under the License.
 #include "absl/base/thread_annotations.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -45,10 +46,11 @@ namespace xla {
 
 class CommonPjRtBufferImpl;
 class CommonPjRtClient;
+class SliceLeaseMetadata;
 
 class AbstractTrackedDeviceBuffer {
  public:
-  ~AbstractTrackedDeviceBuffer() = default;
+  ~AbstractTrackedDeviceBuffer();
   AbstractTrackedDeviceBuffer(
       PjRtRawBufferRef raw_buffer,
       absl::InlinedVector<PjRtDeviceEventRef, 2> definition_events,
@@ -97,12 +99,7 @@ class AbstractTrackedDeviceBuffer {
   // event to add to the usage events.
   void AddUsageEvent(PjRtDeviceEventRef event);
 
-  void ConfirmDonation() {
-    CHECK(!usage_events_locked_);
-    usage_events_locked_ = true;
-    usage_events_.clear();
-    ReleaseDeviceMemory();
-  }
+  void ConfirmDonation();
 
   // Asynchronously frees all memory.
   void Delete(PjRtMemorySpace* memory_space);
@@ -134,6 +131,17 @@ class AbstractTrackedDeviceBuffer {
   // AddUsageEvent.
   void LockUsageEvents();
 
+  // Slice-lease metadata accessors. Callers must either hold exclusive
+  // ownership of this buffer (e.g., via a `kDonation` hold) or hold the owning
+  // `CommonPjRtBuffer::mu_`, because parent metadata is initialized lazily.
+  SliceLeaseMetadata* slice_lease_metadata() const {
+    return slice_lease_metadata_.get();
+  }
+
+  tsl::RCReference<SliceLeaseMetadata> TakeSliceLeaseMetadata();
+
+  void SetSliceLeaseMetadata(tsl::RCReference<SliceLeaseMetadata> metadata);
+
  protected:
   void ReleaseDeviceMemory() {
     raw_buffer_ = PjRtRawBufferRef();
@@ -144,11 +152,13 @@ class AbstractTrackedDeviceBuffer {
   PjRtRawBufferRef raw_buffer_;
   absl::InlinedVector<PjRtDeviceEventRef, 2> definition_events_;
   absl::InlinedVector<PjRtDeviceEventRef, 4> usage_events_;
+  tsl::RCReference<SliceLeaseMetadata> slice_lease_metadata_;
   bool use_stream_based_compaction_;
   bool usage_events_locked_ = false;
 };
 
 class CommonPjRtBuffer : public PjRtBuffer {
+  friend class CommonPjRtBufferImpl;
   friend class CommonPjRtClient;
 
  public:
@@ -287,6 +297,13 @@ class CommonPjRtBuffer : public PjRtBuffer {
     // CommonPjRtBuffer.
     void DropHold();
 
+    // Transfers ownership of the donated buffer to `consume` while keeping the
+    // donation hold active, then clears the hold. Only valid for kDonation
+    // holds.
+    void TransferDonation(
+        absl::FunctionRef<void(std::unique_ptr<AbstractTrackedDeviceBuffer>)>
+            consume);
+
     CommonPjRtBuffer* const parent_;
     const Type type_;
 
@@ -338,12 +355,14 @@ class CommonPjRtBuffer : public PjRtBuffer {
   void WaitForOutstandingDonationHold() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
   // Adds a donation hold and returns device_buffer_. Returns an error if
-  // device_buffer_ is null, or if a donation hold was requested when there is
-  // an outstanding external hold.
+  // device_buffer_ is null, if there is an outstanding external hold, or if
+  // the buffer is a read-only slice lease and `allow_read_only_slice_lease` is
+  // false.
   // Requires holds_[kDonation] == 0 (i.e., WaitForOutstandingDonationHolds()
   // must be called first.)
   absl::StatusOr<std::unique_ptr<AbstractTrackedDeviceBuffer>>
-  GetBufferForDonationHoldLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  GetBufferForDonationHoldLocked(bool allow_read_only_slice_lease)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
   absl::StatusOr<std::unique_ptr<AbstractTrackedDeviceBuffer>>
   DonateTrackedBuffer();
@@ -384,6 +403,11 @@ class CommonPjRtBuffer : public PjRtBuffer {
 
   std::unique_ptr<AbstractTrackedDeviceBuffer> ReleaseBuffer()
       ABSL_LOCKS_EXCLUDED(mu_);
+
+  // Like `ReleaseBuffer()`, but returns INVALID_ARGUMENT without releasing the
+  // buffer if it is a leased slice or has any active slice leases.
+  absl::StatusOr<std::unique_ptr<AbstractTrackedDeviceBuffer>>
+  ReleaseBufferWithoutSliceLeases() ABSL_LOCKS_EXCLUDED(mu_);
 
   AbstractTrackedDeviceBuffer* device_buffer() const
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {

@@ -250,6 +250,7 @@ cc_library(
         ":pjrt_executable",
         ":raw_buffer",
         ":raw_pjrt_client",
+        ":slice_lease",
         ":staging_buffer",
         ":strided_gather",
         ":thread_pool_async_work_runner",
@@ -333,6 +334,7 @@ xla_cc_test(
         ":pjrt_executable",
         ":raw_buffer",
         ":raw_pjrt_client",
+        ":strided_gather",
         "//xla:future",
         "//xla:literal",
         "//xla:literal_util",
@@ -354,6 +356,7 @@ xla_cc_test(
         "//xla/runtime:device_id",
         "//xla/tsl/concurrency:async_value",
         "//xla/tsl/concurrency:ref_count",
+        "//xla/tsl/platform:env",
         "//xla/tsl/platform:test_main",
         "@com_google_absl//absl/base",
         "@com_google_absl//absl/container:flat_hash_map",
@@ -364,6 +367,7 @@ xla_cc_test(
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/types:span",
         "@com_google_benchmark//:benchmark",
         "@com_google_googletest//:gtest",
@@ -1577,6 +1581,41 @@ xla_cc_test(
         "@com_google_absl//absl/types:span",
         "@eigen_archive//:eigen3",
         "@highway//:hwy",
+    ],
+)
+
+cc_library(
+    name = "slice_lease",
+    srcs = ["slice_lease.cc"],
+    hdrs = ["slice_lease.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        "//xla/tsl/concurrency:ref_count",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/container:btree",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/container:inlined_vector",
+        "@com_google_absl//absl/functional:function_ref",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/synchronization",
+    ],
+)
+
+xla_cc_test(
+    name = "slice_lease_test",
+    srcs = ["slice_lease_test.cc"],
+    deps = [
+        ":slice_lease",
+        "//xla/tsl/concurrency:ref_count",
+        "//xla/tsl/platform:env",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 

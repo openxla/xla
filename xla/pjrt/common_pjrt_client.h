@@ -76,6 +76,8 @@ limitations under the License.
 
 namespace xla {
 
+class SliceLeaseTable;
+
 // Source and destination task incarnations, in that order. An empty snapshot
 // returns nullopt. A non-empty snapshot that is missing a participating task
 // returns FailedPrecondition.
@@ -1504,6 +1506,16 @@ class CommonPjRtBufferImpl : public CommonPjRtBuffer {
   absl::StatusOr<std::unique_ptr<PjRtBuffer>> UpdateSlice(
       const StridedGather& gather, PjRtBuffer* slice) override;
 
+  absl::StatusOr<std::unique_ptr<PjRtBuffer>> LeaseSlice(
+      int64_t byte_offset, absl::Span<const int64_t> dims,
+      SliceAccess access) override;
+
+  absl::StatusOr<std::unique_ptr<PjRtBuffer>> JoinLeasedSlice(
+      PjRtBuffer* donated_slice) override;
+
+  absl::StatusOr<std::unique_ptr<PjRtBuffer>> DiscardLeasedSlice(
+      PjRtBuffer* donated_slice) override;
+
   absl::StatusOr<std::unique_ptr<PjRtBuffer>> CopyToMemorySpace(
       PjRtMemorySpace* dst_memory_space) override;
   absl::StatusOr<std::unique_ptr<PjRtBuffer>> CopyToMemorySpace(
@@ -1573,7 +1585,22 @@ class CommonPjRtBufferImpl : public CommonPjRtBuffer {
  private:
   friend class CommonPjRtClient;
 
+  static void InvalidateSliceLeases(SliceLeaseTable& table);
+
+  static void TransferSliceLeaseMetadata(AbstractTrackedDeviceBuffer* src,
+                                         PjRtBuffer* dst);
+
+  void RegisterSliceAlias(tsl::RCReference<SliceLeaseTable> table)
+      ABSL_LOCKS_EXCLUDED(mu_);
+
+  absl::StatusOr<std::unique_ptr<PjRtBuffer>> FinishSliceLease(
+      PjRtBuffer* donated_slice, bool discard);
+
   std::shared_ptr<const Shape> on_device_shape_;
+
+  // Set once before publication for registered leased slices; immutable
+  // thereafter.
+  tsl::RCReference<SliceLeaseTable> parent_lease_table_;
 };
 
 // A common base class for PjRtDevice implementations that delegate to

@@ -3252,6 +3252,166 @@ TEST(StreamExecutorGpuClientTest,
                                       HasSubstr("pinned exec failed")));
 }
 
+TEST(StreamExecutorGpuClientTest,
+     LeaseSliceCopiesBetweenPinnedHostAndDeviceSlices) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(GetTestGpuClientOptions()));
+  PjRtDevice* device = client->addressable_devices()[0];
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * device_space,
+                       device->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * pinned_space,
+      device->memory_space_by_kind(PinnedHostMemorySpace::kKind));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> device_buf,
+      client->BufferFromHostLiteral(
+          LiteralUtil::CreateR1<int32_t>({1, 2, 3, 4}), device_space));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> pinned_buf,
+      client->BufferFromHostLiteral(
+          LiteralUtil::CreateR1<int32_t>({10, 20, 30, 40}), pinned_space));
+
+  // Use a sub-256-byte offset to verify slicing uses DMA size alignment rather
+  // than GetDeviceAddressAlignment().
+  constexpr int64_t kOffset = 2 * sizeof(int32_t);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> host_read,
+      pinned_buf->LeaseSlice(kOffset, {2}, PjRtBuffer::SliceAccess::kRead));
+  EXPECT_EQ(host_read->on_device_shape().layout().memory_space(),
+            Layout::kHostMemorySpace);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> dev_write,
+      device_buf->LeaseSlice(kOffset, {2}, PjRtBuffer::SliceAccess::kWrite));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> dev_written,
+                       host_read->CopyToMemorySpace(dev_write.get()));
+  ASSERT_OK_AND_ASSIGN(device_buf,
+                       device_buf->JoinLeasedSlice(dev_written.get()));
+  ASSERT_OK_AND_ASSIGN(pinned_buf,
+                       pinned_buf->JoinLeasedSlice(host_read.get()));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> dev_read,
+                       device_buf->LeaseSlice(/*byte_offset=*/0, {2},
+                                              PjRtBuffer::SliceAccess::kRead));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> host_write,
+      pinned_buf->LeaseSlice(kOffset, {2}, PjRtBuffer::SliceAccess::kWrite));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> host_written,
+                       dev_read->CopyToMemorySpace(host_write.get()));
+  ASSERT_OK_AND_ASSIGN(pinned_buf,
+                       pinned_buf->JoinLeasedSlice(host_written.get()));
+  ASSERT_OK_AND_ASSIGN(device_buf, device_buf->JoinLeasedSlice(dev_read.get()));
+
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> device_out,
+                       device_buf->ToLiteral().Await());
+  EXPECT_THAT(device_out->data<int32_t>(), ElementsAre(1, 2, 30, 40));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> pinned_out,
+                       pinned_buf->ToLiteral().Await());
+  EXPECT_THAT(pinned_out->data<int32_t>(), ElementsAre(10, 20, 1, 2));
+}
+
+TEST(StreamExecutorGpuClientTest,
+     DiscardLeasedSliceAfterFailedPendingCopyAllowsReuse) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(GetTestGpuClientOptions()));
+  PjRtDevice* device = client->addressable_devices()[0];
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * device_space,
+                       device->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * pinned_space,
+      device->memory_space_by_kind(PinnedHostMemorySpace::kKind));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> device_buf,
+      client->BufferFromHostLiteral(
+          LiteralUtil::CreateR1<int32_t>({1, 2, 3, 4}), device_space));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> bad_src,
+      client->BufferFromHostLiteral(LiteralUtil::CreateR1<int32_t>({99, 98}),
+                                    pinned_space));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> good_src,
+      client->BufferFromHostLiteral(LiteralUtil::CreateR1<int32_t>({42, 43}),
+                                    pinned_space));
+
+  constexpr int64_t kOffset = 2 * sizeof(int32_t);
+  auto [promise, future] = MakePromise();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> blocked_src,
+                       bad_src->DonateWithControlDependency(std::move(future)));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> first_slice,
+      device_buf->LeaseSlice(kOffset, {2}, PjRtBuffer::SliceAccess::kWrite));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> failed_write,
+                       blocked_src->CopyToMemorySpace(first_slice.get()));
+  ASSERT_OK_AND_ASSIGN(device_buf,
+                       device_buf->DiscardLeasedSlice(failed_write.get()));
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> reused_slice,
+      device_buf->LeaseSlice(kOffset, {2}, PjRtBuffer::SliceAccess::kWrite));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> good_write,
+                       good_src->CopyToMemorySpace(reused_slice.get()));
+  ASSERT_OK_AND_ASSIGN(device_buf,
+                       device_buf->JoinLeasedSlice(good_write.get()));
+
+  Future<> ready = device_buf->GetReadyFuture();
+  EXPECT_FALSE(ready.IsReady());
+  promise.Set(absl::InternalError("copy failed"));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> out,
+                       device_buf->ToLiteral().Await());
+  EXPECT_THAT(out->data<int32_t>(), ElementsAre(1, 2, 42, 43));
+}
+
+TEST(StreamExecutorGpuClientTest,
+     DiscardLeasedSliceOrdersReuseAfterPendingStreamCopy) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(GetTestGpuClientOptions()));
+  PjRtDevice* device = client->addressable_devices()[0];
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * device_space,
+                       device->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * pinned_space,
+      device->memory_space_by_kind(PinnedHostMemorySpace::kKind));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> device_buf,
+      client->BufferFromHostLiteral(
+          LiteralUtil::CreateR1<int32_t>({1, 2, 3, 4}), device_space));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> first_src,
+      client->BufferFromHostLiteral(LiteralUtil::CreateR1<int32_t>({99, 98}),
+                                    pinned_space));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> second_src,
+      client->BufferFromHostLiteral(LiteralUtil::CreateR1<int32_t>({42, 43}),
+                                    device_space));
+
+  constexpr int64_t kOffset = 2 * sizeof(int32_t);
+  auto [promise, future] = MakePromise();
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> blocked_src,
+      first_src->DonateWithControlDependency(std::move(future)));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> first_slice,
+      device_buf->LeaseSlice(kOffset, {2}, PjRtBuffer::SliceAccess::kWrite));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> first_write,
+                       blocked_src->CopyToMemorySpace(first_slice.get()));
+  ASSERT_OK_AND_ASSIGN(device_buf,
+                       device_buf->DiscardLeasedSlice(first_write.get()));
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> reused_slice,
+      device_buf->LeaseSlice(kOffset, {2}, PjRtBuffer::SliceAccess::kWrite));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> second_write,
+                       second_src->CopyToMemorySpace(reused_slice.get()));
+  ASSERT_OK_AND_ASSIGN(device_buf,
+                       device_buf->JoinLeasedSlice(second_write.get()));
+
+  Future<> ready = device_buf->GetReadyFuture();
+  EXPECT_FALSE(ready.IsReady());
+  promise.Set();
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> out,
+                       device_buf->ToLiteral().Await());
+  EXPECT_THAT(out->data<int32_t>(), ElementsAre(1, 2, 42, 43));
+}
+
 namespace {
 
 class FailingHostMemoryAllocator : public HostMemoryAllocator {

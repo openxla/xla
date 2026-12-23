@@ -391,6 +391,10 @@ class PjRtRawClientInterface : public PJRT_RawClient {
   absl::StatusOr<PjRtDeviceEventRef> CreateDeviceEvent(
       LocalDeviceId local_device_id, int memory_kind_id, Future<> dependency);
 
+  absl::StatusOr<PjRtDeviceEventRef> CreateDeviceEventIgnoringError(
+      LocalDeviceId local_device_id, int memory_kind_id,
+      PjRtDeviceEventRef event, absl::string_view debug_info);
+
   absl::StatusOr<PjRtDeviceEventRef> CreateDeviceEventForStream(
       LocalDeviceId local_device_id, std::intptr_t stream);
 
@@ -571,6 +575,14 @@ class PjRtRawClient : public PjRtRawClientInterface {
   virtual absl::StatusOr<PjRtDeviceEventRef> CreateDeviceEvent(
       LocalDeviceId local_device_id, int memory_kind_id,
       Future<> dependency) = 0;
+
+  // Creates a device event that completes with OK once `event` completes,
+  // ignoring any error on `event`. Backends with stream-ordered events should
+  // preserve stream-level ordering without waiting for device completion on the
+  // host.
+  virtual absl::StatusOr<PjRtDeviceEventRef> CreateDeviceEventIgnoringError(
+      LocalDeviceId local_device_id, int memory_kind_id,
+      PjRtDeviceEventRef event, absl::string_view debug_info);
 
   // Creates a device event that signals completion of work on an external
   // stream.

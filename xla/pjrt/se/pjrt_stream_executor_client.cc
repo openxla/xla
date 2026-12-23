@@ -613,6 +613,44 @@ PjRtStreamExecutorRawClient::CreateDeviceEvent(LocalDeviceId local_device_id,
   return PjRtDeviceEventRef(definition_event);
 }
 
+absl::StatusOr<PjRtDeviceEventRef>
+PjRtStreamExecutorRawClient::CreateDeviceEventIgnoringError(
+    LocalDeviceId local_device_id, int memory_kind_id, PjRtDeviceEventRef event,
+    absl::string_view debug_info) {
+  if (memory_kind_id != UnpinnedHostMemorySpace::kKindId &&
+      memory_kind_id != SwapMemorySpace::kKindId) {
+    if (auto se_event = event.down_cast<BufferSequencingEvent>()) {
+      ABSL_ASSIGN_OR_RETURN(LocalDeviceState * local_device,
+                            GetLocalDeviceState(local_device_id));
+      auto promise = tsl::MakeRef<PjRtStreamExecutorDeviceEventPromise>(
+          this, local_device, async_work_runner());
+      PjRtDeviceEventRef out = promise->event().CopyRef();
+      tsl::AsyncValueRef<BufferSequencingEvent::EventState> src_state =
+          se_event->event().CopyRef();
+      src_state.AndThen([promise = std::move(promise),
+                         se_event = std::move(se_event), src_state]() mutable {
+        if (src_state.IsError()) {
+          se_event.AndThen([promise = std::move(promise)]() mutable {
+            promise->SetReady();
+          });
+          return;
+        }
+        // Forward the recorded stream event immediately so downstream
+        // WaitForEventOnStream calls do not block the host on GPU completion.
+        promise->av()->ForwardTo(src_state.CopyRCRef());
+        se_event.AndThen(
+            [out = promise->event()
+                       .copy_down_cast<BufferSequencingEvent>()]() mutable {
+              out.SetStateConcrete();
+            });
+      });
+      return out;
+    }
+  }
+  return PjRtRawClient::CreateDeviceEventIgnoringError(
+      local_device_id, memory_kind_id, std::move(event), debug_info);
+}
+
 absl::Status PjRtStreamExecutorRawClient::DmaMap(void* data,
                                                  size_t buffer_size) {
   if (confidential_computing_enabled_) {

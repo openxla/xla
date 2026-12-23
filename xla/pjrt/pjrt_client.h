@@ -1455,6 +1455,111 @@ class PjRtBuffer {
     return absl::UnimplementedError("UpdateSlice is not supported.");
   }
 
+  enum class SliceAccess {
+    // Shared read-only lease. May overlap other kRead leases, not kWrite.
+    kRead,
+
+    // Exclusive read-write lease. May not overlap any active lease.
+    kWrite,
+  };
+
+  // Creates a zero-copy alias of the single contiguous byte range
+  // [byte_offset, byte_offset + byte_size) of this buffer with dimensions
+  // `dims` and this buffer's element type and layout. `byte_size` is the
+  // canonical on-device size of that slice shape in `memory_space()`,
+  // including any tile or tail padding from the inherited layout. This buffer
+  // must be a static array with a layout and without a dynamic shape metadata
+  // prefix, and `dims` must contain non-negative static dimensions matching
+  // this buffer's rank. Use `Bitcast` on the returned alias to reinterpret it
+  // with a different element type, rank, or layout of the same byte size.
+  //
+  // Does not donate this buffer and does not block or delay subsequent donating
+  // operations on it, except that `CreateAliasBuffer` fulfillment and
+  // `ReleaseDeviceMemoryOwnership` fail with INVALID_ARGUMENT while any lease
+  // is active. The alias stays valid across in-place donations of this buffer
+  // (and while donation recovery holds the backing storage), but does not
+  // extend the lifetime of the underlying allocation: once the last parent
+  // generation owning the backing storage is deleted, destroyed, converted via
+  // `MakeUndonatable`, or loses that storage, the alias becomes invalid as if
+  // `Delete()` were called.
+  // Operations already enqueued on the alias, and external or raw-buffer
+  // handles already acquired from it, keep the memory alive until they finish
+  // or are dropped. Deleting or dropping the last parent generation may briefly
+  // block if another thread is enqueuing an operation on a live alias, matching
+  // `Delete()`.
+  //
+  // Overlapping non-empty leases follow shared-read / exclusive-write rules
+  // across the parent's in-place donation lineage and fail synchronously with
+  // FAILED_PRECONDITION on conflict. For `kRead`, the alias waits on this
+  // buffer's definition and cannot be donated except via `JoinLeasedSlice` or
+  // metadata-only `Bitcast`. For `kWrite`, this buffer must be mutable and
+  // have no external reference; writes into the alias wait on this buffer's
+  // definition and all uses enqueued before this call. Leased aliases cannot be
+  // passed to `PjRtLoadedExecutable::Execute*`, `CreateAliasBuffer`
+  // fulfillment, `MakeUndonatable`, or `ReleaseDeviceMemoryOwnership` (fails
+  // synchronously with INVALID_ARGUMENT).
+  //
+  // Caller contract: while a lease is active, operations on the parent buffer
+  // or its donated successors must not write to a `kRead` range, and must
+  // neither read nor write a `kWrite` range. PJRT cannot enforce this inside
+  // compiled executables.
+  //
+  // If an alias is deleted without calling `JoinLeasedSlice` or
+  // `DiscardLeasedSlice`, its range remains reserved until all of its pending
+  // operations and external references finish, then is released asynchronously
+  // without modifying or poisoning the parent; for `kWrite`, the range's
+  // contents are unspecified. Callers that need deterministic immediate reuse
+  // should call `JoinLeasedSlice` or `DiscardLeasedSlice`.
+  //
+  // Fails synchronously with INVALID_ARGUMENT if this buffer is deleted,
+  // donated, has no backing memory, or is itself a leased alias, if `dims` is
+  // invalid, does not match this buffer's rank, or cannot preserve this
+  // buffer's layout, or if the range is out of bounds or violates backend
+  // slice alignment requirements (additional transfer alignment is checked by
+  // transfer operations). Returns UNIMPLEMENTED if the backend, memory space,
+  // or layout does not support slicing.
+  virtual absl::StatusOr<std::unique_ptr<PjRtBuffer>> LeaseSlice(
+      int64_t byte_offset, absl::Span<const int64_t> dims, SliceAccess access) {
+    return absl::UnimplementedError("LeaseSlice is not supported.");
+  }
+
+  // Ends an active lease and joins its ordering into this buffer, which must be
+  // the original parent or an in-place-donated successor sharing the same
+  // underlying allocation. `donated_slice` must be the alias returned by
+  // `LeaseSlice` or an in-place-donated successor of it. After a recoverable
+  // execution failure with donation recovery, callers must join into the
+  // recovered parent rather than the discarded errored output.
+  //
+  // Donates both this buffer and `donated_slice`, and releases the leased range
+  // immediately so subsequent `LeaseSlice` calls on the returned buffer may
+  // reuse it. On synchronous error (for example, null, deleted, mismatched
+  // lineage, or active external reference), leaves both this buffer and
+  // `donated_slice` unmodified.
+  //
+  // For `kWrite`, the returned buffer becomes ready only after both this buffer
+  // and `donated_slice` are ready, and transitions to error if either does.
+  // For both `kRead` and `kWrite`, pending reads on `donated_slice` are ordered
+  // before subsequent mutations of the returned buffer without blocking
+  // non-mutating reads or propagating read errors.
+  virtual absl::StatusOr<std::unique_ptr<PjRtBuffer>> JoinLeasedSlice(
+      PjRtBuffer* donated_slice) {
+    return absl::UnimplementedError("JoinLeasedSlice is not supported.");
+  }
+
+  // Ends an active `kWrite` lease without propagating errors from
+  // `donated_slice` (for example, after a failed or cancelled transfer). Uses
+  // the same lineage and donation rules as `JoinLeasedSlice`, and fails with
+  // INVALID_ARGUMENT on a `kRead` lease.
+  //
+  // The returned buffer waits for any still-pending writes on `donated_slice`
+  // to finish before becoming ready (ignoring their errors), orders any pending
+  // reads on `donated_slice` before subsequent mutations, preserves any error
+  // already on this buffer, and leaves the leased range's bytes unspecified.
+  virtual absl::StatusOr<std::unique_ptr<PjRtBuffer>> DiscardLeasedSlice(
+      PjRtBuffer* donated_slice) {
+    return absl::UnimplementedError("DiscardLeasedSlice is not supported.");
+  }
+
   // Donates 'this' and returns a new buffer that is ready only when both 'this'
   // and 'dependency' are ready.
   //

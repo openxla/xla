@@ -100,6 +100,7 @@ limitations under the License.
 #include "xla/pjrt/plugin/xla_cpu/cpu_topology.h"
 #include "xla/pjrt/raw_buffer.h"
 #include "xla/pjrt/raw_pjrt_client.h"
+#include "xla/pjrt/slice_lease.h"
 #include "xla/pjrt/staging_buffer.h"
 #include "xla/pjrt/strided_gather.h"
 #include "xla/pjrt/swap_raw_buffer.h"
@@ -2234,6 +2235,11 @@ absl::StatusOr<std::unique_ptr<PjRtBuffer>> CommonPjRtClient::MakeUndonatable(
     return absl::UnimplementedError(
         "MakeUndonatable is not supported for swap memory space.");
   }
+  if (absl::down_cast<CommonPjRtBufferImpl*>(common_pjrt_buffer)
+          ->parent_lease_table_ != nullptr) {
+    return InvalidArgument(
+        "MakeUndonatable is not supported for a leased slice.");
+  }
 
   ABSL_ASSIGN_OR_RETURN(auto tracked_buffer,
                         common_pjrt_buffer->DonateTrackedBuffer());
@@ -2535,33 +2541,46 @@ CommonPjRtClient::CreateAliasBuffer(const Shape& shape,
               std::move(buffer_promise), status);
           return status;
         }
-        xla::CommonPjRtBuffer::ScopedHold hold =
-            common_buffer->GetBufferWithHold(
-                xla::CommonPjRtBuffer::ScopedHold::kDonation);
-        if (!hold.ok()) {
-          absl::Status status = hold.status();
+        std::optional<xla::CommonPjRtBuffer::ScopedHold> hold;
+        hold.emplace(common_buffer->GetBufferWithHold(
+            xla::CommonPjRtBuffer::ScopedHold::kDonation));
+        absl::Status hold_status = hold->status();
+        if (hold_status.ok()) {
+          SliceLeaseMetadata* meta = hold->buffer()->slice_lease_metadata();
+          if (IsLeasedSlice(meta) ||
+              (meta != nullptr && meta->owned_table() != nullptr &&
+               meta->owned_table()->HasActiveLeases())) {
+            hold_status = InvalidArgument(
+                "CreateAliasBuffer cannot be fulfilled with a leased slice "
+                "or a buffer with active slice leases.");
+          }
+        }
+        if (!hold_status.ok()) {
+          hold.reset();
+          definition_event_promise.SetError(hold_status);
+          PjRtFulfillAliasRawBufferCallbackInterface::FulfillError(
+              std::move(buffer_promise), hold_status);
+          return hold_status;
+        }
+        absl::StatusOr<PjRtDeviceEventRef> device_event =
+            hold->buffer()->GetDefinitionEvent(memory_space);
+        if (!device_event.ok()) {
+          absl::Status status = device_event.status();
           definition_event_promise.SetError(status);
           PjRtFulfillAliasRawBufferCallbackInterface::FulfillError(
               std::move(buffer_promise), status);
           return status;
         }
-        auto device_event_or = hold.buffer()->GetDefinitionEvent(memory_space);
-        if (!device_event_or.ok()) {
-          auto status = device_event_or.status();
-          definition_event_promise.SetError(status);
-          PjRtFulfillAliasRawBufferCallbackInterface::FulfillError(
-              std::move(buffer_promise), status);
-          return status;
-        }
-        auto status = PjRtFulfillAliasRawBufferCallbackInterface::FulfillBuffer(
-            std::move(buffer_promise), hold.buffer()->raw_buffer());
+        absl::Status status =
+            PjRtFulfillAliasRawBufferCallbackInterface::FulfillBuffer(
+                std::move(buffer_promise), hold->buffer()->raw_buffer());
         if (!status.ok()) {
           definition_event_promise.SetError(status);
           return status;
         }
 
-        definition_event_promise.Set(std::move(*device_event_or));
-        hold.ConfirmDonation();
+        definition_event_promise.Set(std::move(*device_event));
+        hold->ConfirmDonation();
         return absl::OkStatus();
       };
 
@@ -2700,6 +2719,8 @@ CommonPjRtClient::BufferFromHostBuffer(
     return output_buffer.status();
   }
   auto events = hold.buffer()->GetAsyncValueDefinitionAndUsageDeviceEvents();
+  CommonPjRtBufferImpl::TransferSliceLeaseMetadata(hold.buffer(),
+                                                   output_buffer->get());
   hold.ConfirmDonation();
 
   xla::ExecuteWhenReady(
@@ -2925,6 +2946,10 @@ bool HasDynamicShapeOrMetadataPrefix(const Shape& shape) {
   return shape.is_dynamic() ||
          (shape.has_layout() &&
           shape.layout().dynamic_shape_metadata_prefix_bytes() != 0);
+}
+
+bool IsPendingDeviceEvent(PjRtDeviceEventPtr ev) {
+  return ev && ev.state() == PJRT_DeviceEvent_State_Unavailable;
 }
 
 // Validates that `src_shape` and `dst_shape` are static without dynamic shape
@@ -3610,13 +3635,25 @@ absl::StatusOr<std::unique_ptr<PjRtBuffer>> CommonPjRtBufferImpl::Bitcast(
         ShapeUtil::ArraySize(new_on_device_shape));
   }
 
-  std::unique_ptr<AbstractTrackedDeviceBuffer> device_buffer = ReleaseBuffer();
-  if (device_buffer == nullptr) {
-    return InvalidArgument("Bitcast was called on deleted or donated buffer.");
+  ScopedHold hold(this, ScopedHold::kDonation);
+  {
+    absl::MutexLock lock(mu_);
+    WaitForOutstandingDonationHold();
+    hold.AcquireDonation(
+        GetBufferForDonationHoldLocked(/*allow_read_only_slice_lease=*/true));
   }
-  return std::make_unique<CommonPjRtBufferImpl>(
-      std::make_shared<const Shape>(std::move(new_on_device_shape)),
-      std::move(device_buffer), memory_space());
+  if (!hold.ok()) {
+    return InvalidArgument("Invalid buffer passed to Bitcast: %s",
+                           hold.status().ToString());
+  }
+  std::unique_ptr<PjRtBuffer> new_buffer;
+  hold.TransferDonation(
+      [&](std::unique_ptr<AbstractTrackedDeviceBuffer> tracked_buffer) {
+        new_buffer = std::make_unique<CommonPjRtBufferImpl>(
+            std::make_shared<const Shape>(std::move(new_on_device_shape)),
+            std::move(tracked_buffer), memory_space());
+      });
+  return new_buffer;
 }
 
 absl::Status CommonPjRtClient::PrepareArguments(
@@ -3785,6 +3822,12 @@ absl::Status CommonPjRtClient::PrepareArguments(
       }
 
       auto* tfrt_buffer = absl::down_cast<CommonPjRtBufferImpl*>(handle);
+      if (tfrt_buffer->parent_lease_table_ != nullptr) {
+        return InvalidArgument(
+            "Leased slice cannot be passed to Execute() as argument %d to "
+            "replica %d.",
+            i, replica);
+      }
       ABSL_RETURN_IF_ERROR(TestBufferDonationClashes(
           tfrt_buffer, donation_clashes, must_donate, i, replica, partition));
       if (allow_fallback_for_donation && must_donate) {
@@ -3815,6 +3858,16 @@ absl::Status CommonPjRtClient::PrepareArguments(
             i, replica, hold.status().ToString());
       }
       auto* device_buffer = hold.buffer();
+      if (hold.type() == CommonPjRtBuffer::ScopedHold::kDonation) {
+        SliceLeaseMetadata* meta = device_buffer->slice_lease_metadata();
+        if (meta != nullptr && meta->owned_table() != nullptr &&
+            meta->owned_table()->HasActiveLeases()) {
+          return Unimplemented(
+              "Donating a buffer with active slice leases to Execute() is not "
+              "yet supported (argument: %d, replica: %d).",
+              i, replica);
+        }
+      }
 
       if (device_buffer->raw_buffer()) {
         ABSL_ASSIGN_OR_RETURN(
@@ -6236,6 +6289,7 @@ CommonPjRtBufferImpl::CopyFromCpuToMemorySpace(
         definition_events.push_back(std::move(ev));
       });
     }
+    TransferSliceLeaseMetadata(hold.buffer(), dst_buffer.get());
     hold.ConfirmDonation();
     std::move(release_src_usage).Cancel();
     if (!src_raw_buffer || !dst_raw_buffer) {
@@ -6807,6 +6861,8 @@ CommonPjRtClient::CreateCopyDestination(
   }
   PjRtDeviceEventRefVector dependency_events =
       hold.buffer()->GetAsyncValueDefinitionAndUsageDeviceEvents();
+  CommonPjRtBufferImpl::TransferSliceLeaseMetadata(hold.buffer(),
+                                                   dst_buffer.get());
   hold.ConfirmDonation();
   return std::make_pair(
       std::move(dst_buffer),
@@ -6893,6 +6949,7 @@ CommonPjRtBufferImpl::DirectCopyToMemorySpace(PjRtBuffer* donated_dst) {
         client()->DefineBuffer(on_device_shape_, dst_memory_space,
                                std::move(raw_buffer),
                                std::move(inlined_events)));
+    TransferSliceLeaseMetadata(hold.buffer(), dst_buffer.get());
     hold.ConfirmDonation();
     return dst_buffer;
   }
@@ -7013,6 +7070,7 @@ absl::StatusOr<std::unique_ptr<PjRtBuffer>> CommonPjRtBufferImpl::UpdateSlice(
       src_usage_event_promise, src_raw_buffer, dst_raw_buffer, dst_buffer,
       definition_events, allocation_event));
 
+  TransferSliceLeaseMetadata(hold.buffer(), dst_buffer.get());
   hold.ConfirmDonation();
 
   if (src_raw_buffer) {
@@ -7025,6 +7083,310 @@ absl::StatusOr<std::unique_ptr<PjRtBuffer>> CommonPjRtBufferImpl::UpdateSlice(
                                         std::move(src_usage_event_promise));
   }
   return dst_buffer;
+}
+
+void CommonPjRtBufferImpl::InvalidateSliceLeases(SliceLeaseTable& table) {
+  absl::InlinedVector<
+      std::pair<std::unique_ptr<AbstractTrackedDeviceBuffer>, PjRtMemorySpace*>,
+      4>
+      to_delete;
+  table.InvalidateAll([&to_delete](CommonPjRtBufferImpl* alias) {
+    if (std::unique_ptr<AbstractTrackedDeviceBuffer> buffer =
+            alias->ReleaseBuffer()) {
+      to_delete.emplace_back(std::move(buffer), alias->memory_space_);
+    }
+  });
+  // Delete after draining all alias holds so `DecrefAfter` runs outside
+  // `InvalidateAll`'s in-flight window.
+  for (auto& [buffer, memory_space] : to_delete) {
+    buffer.release()->Delete(memory_space);
+  }
+}
+
+void CommonPjRtBufferImpl::TransferSliceLeaseMetadata(
+    AbstractTrackedDeviceBuffer* src, PjRtBuffer* dst) {
+  if (src->slice_lease_metadata() == nullptr) {
+    return;
+  }
+  tsl::RCReference<SliceLeaseMetadata> metadata = src->TakeSliceLeaseMetadata();
+  tsl::RCReference<SliceLeaseTable> table =
+      metadata->lease() != nullptr ? metadata->lease()->table()
+                                   : tsl::RCReference<SliceLeaseTable>();
+  auto* dst_buf = absl::down_cast<CommonPjRtBufferImpl*>(dst);
+  {
+    absl::MutexLock lock(dst_buf->mu_);
+    AbstractTrackedDeviceBuffer* dst_tracked = dst_buf->device_buffer();
+    CHECK(dst_tracked != nullptr);
+    if (table != nullptr) {
+      // Carry prior pending events so an early error or cancellation on `dst`
+      // (e.g. `CopyDestination::SetError` or a GPU copy failing before prior
+      // stream-recorded events finish) cannot let `DiscardLeasedSlice` or
+      // `Delete` release the range prematurely.
+      absl::flat_hash_set<void*> existing_defs;
+      for (const PjRtDeviceEventRef& ev : dst_tracked->definition_events()) {
+        if (ev) {
+          existing_defs.insert(ev.ptr().ToC().device_event);
+        }
+      }
+      for (const PjRtDeviceEventRef& ev : src->definition_events()) {
+        if (IsPendingDeviceEvent(ev.ptr()) &&
+            existing_defs.insert(ev.ptr().ToC().device_event).second) {
+          dst_tracked->UnsafePrependDefinitionEvent(ev);
+        }
+      }
+      for (const PjRtDeviceEventRef& ev : src->usage_events()) {
+        if (IsPendingDeviceEvent(ev.ptr())) {
+          dst_tracked->AddUsageEvent(ev);
+        }
+      }
+    }
+    dst_tracked->SetSliceLeaseMetadata(std::move(metadata));
+  }
+  if (table != nullptr) {
+    dst_buf->RegisterSliceAlias(std::move(table));
+  }
+}
+
+void CommonPjRtBufferImpl::RegisterSliceAlias(
+    tsl::RCReference<SliceLeaseTable> table) {
+  DCHECK(parent_lease_table_ == nullptr);
+  if (table->RegisterAlias(this)) {
+    parent_lease_table_ = std::move(table);
+    return;
+  }
+  if (std::unique_ptr<AbstractTrackedDeviceBuffer> buffer = ReleaseBuffer()) {
+    buffer.release()->Delete(memory_space_);
+  }
+}
+
+absl::StatusOr<std::unique_ptr<PjRtBuffer>> CommonPjRtBufferImpl::LeaseSlice(
+    int64_t byte_offset, absl::Span<const int64_t> dims, SliceAccess access) {
+  tsl::profiler::TraceMe traceme("CommonPjRtBufferImpl::LeaseSlice");
+  if (!on_device_shape().IsArray() || !on_device_shape().has_layout()) {
+    return InvalidArgument(
+        "LeaseSlice requires an array parent buffer with a layout "
+        "(parent: %s).",
+        on_device_shape().ToString(/*print_layout=*/true));
+  }
+  if (dims.size() != on_device_shape().dimensions().size()) {
+    return InvalidArgument(
+        "LeaseSlice dims rank must match parent rank (dims_rank: %d, "
+        "parent: %s).",
+        dims.size(), on_device_shape().ToString(/*print_layout=*/true));
+  }
+  ABSL_ASSIGN_OR_RETURN(
+      Shape slice_shape,
+      ShapeUtil::MakeValidatedShape(on_device_shape().element_type(), dims));
+  if (HasDynamicShapeOrMetadataPrefix(on_device_shape()) ||
+      slice_shape.is_dynamic()) {
+    return InvalidArgument(
+        "LeaseSlice does not support dynamic shapes or dynamic shape metadata "
+        "prefixes (parent: %s, slice: %s).",
+        on_device_shape().ToString(/*print_layout=*/true),
+        slice_shape.ToString());
+  }
+  ABSL_ASSIGN_OR_RETURN(
+      Shape canonical_slice_shape,
+      client()->MakeDefaultShapeForMemorySpace(
+          memory_space(), std::move(slice_shape), &on_device_shape().layout()));
+  ABSL_RETURN_IF_ERROR(ValidateSliceLayouts("LeaseSlice", on_device_shape(),
+                                            canonical_slice_shape));
+  ABSL_ASSIGN_OR_RETURN(
+      const int64_t byte_size,
+      client()->GetOnDeviceBytesCount(memory_space(), canonical_slice_shape));
+  ABSL_ASSIGN_OR_RETURN(
+      const int64_t parent_bytes,
+      client()->GetOnDeviceBytesCount(memory_space(), *on_device_shape_));
+  if (byte_offset < 0 || byte_size < 0 || byte_offset > parent_bytes ||
+      byte_size > parent_bytes - byte_offset) {
+    return InvalidArgument(
+        "LeaseSlice range is out of bounds (byte_offset: %d, byte_size: %d, "
+        "parent_bytes: %d).",
+        byte_offset, byte_size, parent_bytes);
+  }
+  if (byte_size > 0 && !IsHostMemorySpace(client(), memory_space())) {
+    const size_t alignment = GetPartialDmaDeviceAlignment(*client());
+    if (alignment > 1 &&
+        (byte_offset % alignment != 0 || byte_size % alignment != 0)) {
+      return InvalidArgument(
+          "LeaseSlice range is not aligned to %zu bytes (byte_offset: %d, "
+          "byte_size: %d).",
+          alignment, byte_offset, byte_size);
+    }
+  }
+
+  ScopedHold hold =
+      GetBufferWithHold(access == SliceAccess::kWrite ? ScopedHold::kDonation
+                                                      : ScopedHold::kUsage);
+  if (!hold.ok()) {
+    return InvalidArgument("Invalid buffer passed to LeaseSlice: %s",
+                           hold.status().ToString());
+  }
+  PjRtRawBufferRef parent_raw = hold.buffer()->raw_buffer();
+  if (!parent_raw) {
+    return InvalidArgument(
+        "LeaseSlice called on a buffer without backing memory.");
+  }
+  if (access == SliceAccess::kWrite && !parent_raw->is_mutable()) {
+    return InvalidArgument(
+        "Cannot acquire a write slice lease on an immutable buffer.");
+  }
+  if (parent_lease_table_ != nullptr) {
+    return InvalidArgument("Cannot lease a slice of a leased slice.");
+  }
+  ABSL_ASSIGN_OR_RETURN(PjRtRawBufferRef sliced_raw,
+                        parent_raw->Slice(byte_offset, byte_size));
+  tsl::RCReference<SliceLeaseTable> lease_table;
+  {
+    absl::MutexLock lock(mu_);
+    SliceLeaseMetadata* meta = hold.buffer()->slice_lease_metadata();
+    DCHECK(!IsLeasedSlice(meta));
+    if (meta == nullptr) {
+      auto new_meta = tsl::MakeRef<SliceLeaseMetadata>(
+          tsl::MakeRef<SliceLeaseTable>(), &InvalidateSliceLeases);
+      meta = new_meta.get();
+      hold.buffer()->SetSliceLeaseMetadata(std::move(new_meta));
+    }
+    DCHECK(meta->owned_table() != nullptr);
+    lease_table = meta->owned_table();
+  }
+  ABSL_ASSIGN_OR_RETURN(
+      tsl::RCReference<ActiveSliceLease> active_lease,
+      access == SliceAccess::kWrite
+          ? lease_table->AcquireExclusive(byte_offset, byte_offset + byte_size)
+          : lease_table->AcquireShared(byte_offset, byte_offset + byte_size));
+
+  absl::InlinedVector<PjRtDeviceEventRef, 2> definition_events(
+      hold.buffer()->definition_events().begin(),
+      hold.buffer()->definition_events().end());
+  auto tracked_buffer = std::make_unique<AbstractTrackedDeviceBuffer>(
+      std::move(sliced_raw), std::move(definition_events),
+      client()->use_stream_based_compaction());
+  if (access == SliceAccess::kWrite) {
+    for (const PjRtDeviceEventRef& ev : hold.buffer()->usage_events()) {
+      if (IsPendingDeviceEvent(ev.ptr())) {
+        tracked_buffer->AddUsageEvent(ev);
+      }
+    }
+  }
+  tracked_buffer->SetSliceLeaseMetadata(
+      tsl::MakeRef<SliceLeaseMetadata>(std::move(active_lease)));
+  return std::make_unique<CommonPjRtBufferImpl>(
+      std::make_shared<const Shape>(std::move(canonical_slice_shape)),
+      std::move(tracked_buffer), memory_space());
+}
+
+absl::StatusOr<std::unique_ptr<PjRtBuffer>>
+CommonPjRtBufferImpl::JoinLeasedSlice(PjRtBuffer* donated_slice) {
+  tsl::profiler::TraceMe traceme("CommonPjRtBufferImpl::JoinLeasedSlice");
+  return FinishSliceLease(donated_slice, /*discard=*/false);
+}
+
+absl::StatusOr<std::unique_ptr<PjRtBuffer>>
+CommonPjRtBufferImpl::DiscardLeasedSlice(PjRtBuffer* donated_slice) {
+  tsl::profiler::TraceMe traceme("CommonPjRtBufferImpl::DiscardLeasedSlice");
+  return FinishSliceLease(donated_slice, /*discard=*/true);
+}
+
+absl::StatusOr<std::unique_ptr<PjRtBuffer>>
+CommonPjRtBufferImpl::FinishSliceLease(PjRtBuffer* donated_slice,
+                                       bool discard) {
+  const absl::string_view op_name =
+      discard ? "DiscardLeasedSlice" : "JoinLeasedSlice";
+  if (donated_slice == nullptr || donated_slice == this) {
+    return InvalidArgument("%s: donated_slice must be non-null and not this.",
+                           op_name);
+  }
+  auto* common_slice = dynamic_cast<CommonPjRtBufferImpl*>(donated_slice);
+  if (common_slice == nullptr || common_slice->parent_lease_table_ == nullptr) {
+    return InvalidArgument("%s: donated_slice is not an active leased slice.",
+                           op_name);
+  }
+
+  ScopedHold parent_hold = GetBufferWithHold(ScopedHold::kDonation);
+  if (!parent_hold.ok()) {
+    return InvalidArgument("Invalid parent buffer passed to %s: %s", op_name,
+                           parent_hold.status().ToString());
+  }
+  AbstractTrackedDeviceBuffer* parent_buf = parent_hold.buffer();
+  SliceLeaseMetadata* parent_meta = parent_buf->slice_lease_metadata();
+  if (parent_meta == nullptr ||
+      parent_meta->owned_table() != common_slice->parent_lease_table_) {
+    return InvalidArgument(
+        "%s: donated_slice does not belong to this buffer's lease lineage.",
+        op_name);
+  }
+
+  ScopedHold slice_hold(common_slice, ScopedHold::kDonation);
+  {
+    absl::MutexLock lock(common_slice->mu_);
+    common_slice->WaitForOutstandingDonationHold();
+    slice_hold.AcquireDonation(common_slice->GetBufferForDonationHoldLocked(
+        /*allow_read_only_slice_lease=*/!discard));
+  }
+  if (!slice_hold.ok()) {
+    return InvalidArgument("Invalid slice buffer passed to %s: %s", op_name,
+                           slice_hold.status().ToString());
+  }
+  AbstractTrackedDeviceBuffer* slice_buf = slice_hold.buffer();
+  DCHECK(IsLeasedSlice(slice_buf->slice_lease_metadata()));
+  ActiveSliceLease& active_lease = *slice_buf->slice_lease_metadata()->lease();
+  DCHECK(!discard || active_lease.is_exclusive());
+
+  absl::flat_hash_set<void*> seen_def;
+  absl::InlinedVector<PjRtDeviceEventRef, 2> new_def_events;
+  auto append_def = [&](absl::Span<const PjRtDeviceEventRef> events) {
+    for (const PjRtDeviceEventRef& ev : events) {
+      if (ev && ev.state() != PJRT_DeviceEvent_State_Ready &&
+          seen_def.insert(ev.ptr().ToC().device_event).second) {
+        new_def_events.push_back(ev);
+      }
+    }
+  };
+  append_def(parent_buf->definition_events());
+
+  if (discard) {
+    for (const PjRtDeviceEventRef& ev : slice_buf->definition_events()) {
+      if (!IsPendingDeviceEvent(ev.ptr()) ||
+          !seen_def.insert(ev.ptr().ToC().device_event).second) {
+        continue;
+      }
+      ABSL_ASSIGN_OR_RETURN(
+          PjRtDeviceEventRef barrier_event,
+          client()->raw_client()->CreateDeviceEventIgnoringError(
+              memory_space()->devices()[0]->local_device_id(),
+              memory_space()->kind_id(), ev, "DiscardLeasedSlice"));
+      if (client()->event_tracking_enabled()) {
+        client()->AddEventDependencies(memory_space(), barrier_event.ptr(),
+                                       absl::MakeConstSpan(&ev, 1));
+      }
+      new_def_events.push_back(std::move(barrier_event));
+    }
+  } else if (active_lease.is_exclusive()) {
+    append_def(slice_buf->definition_events());
+  }
+
+  CHECK(active_lease.TryRelease());
+
+  auto new_tracked = std::make_unique<AbstractTrackedDeviceBuffer>(
+      parent_buf->raw_buffer(), std::move(new_def_events),
+      client()->use_stream_based_compaction());
+  absl::flat_hash_set<void*> seen_usage;
+  for (absl::Span<const PjRtDeviceEventRef> events :
+       {parent_buf->usage_events(), slice_buf->usage_events()}) {
+    for (const PjRtDeviceEventRef& ev : events) {
+      if (IsPendingDeviceEvent(ev.ptr()) &&
+          seen_usage.insert(ev.ptr().ToC().device_event).second) {
+        new_tracked->AddUsageEvent(ev);
+      }
+    }
+  }
+  new_tracked->SetSliceLeaseMetadata(parent_buf->TakeSliceLeaseMetadata());
+  slice_buf->TakeSliceLeaseMetadata();
+  slice_hold.ConfirmDonation();
+  parent_hold.ConfirmDonation();
+  return std::make_unique<CommonPjRtBufferImpl>(
+      on_device_shape_, std::move(new_tracked), memory_space());
 }
 
 Future<> CommonPjRtBufferImpl::LazyToLiteral(
@@ -7306,11 +7668,13 @@ CommonPjRtBufferImpl::AcquireExternalReference() {
     return absl::UnimplementedError(
         "AcquireExternalReference is not supported for swap memory space.");
   }
-  // Snapshot `raw_buffer` and `definition_events` under `mu_` because
-  // `ReleaseBuffer()` does not wait for `kExternalReference` holds.
+  // Snapshot `raw_buffer`, `definition_events`, and any active lease under
+  // `mu_` because `ReleaseBuffer()` does not wait for `kExternalReference`
+  // holds.
   ScopedHold hold(this, ScopedHold::kExternalReference);
   PjRtRawBufferRef raw_buffer;
   absl::InlinedVector<PjRtDeviceEventRef, 2> definition_events;
+  tsl::RCReference<ActiveSliceLease> active_slice_lease;
   {
     absl::MutexLock lock(mu_);
 
@@ -7321,6 +7685,9 @@ CommonPjRtBufferImpl::AcquireExternalReference() {
       absl::Span<const PjRtDeviceEventRef> events =
           hold.buffer()->definition_events();
       definition_events.assign(events.begin(), events.end());
+      if (SliceLeaseMetadata* meta = hold.buffer()->slice_lease_metadata()) {
+        active_slice_lease = meta->lease();
+      }
     }
   }
   ABSL_RETURN_IF_ERROR(hold.status());
@@ -7330,8 +7697,10 @@ CommonPjRtBufferImpl::AcquireExternalReference() {
     ScopedHoldAsExternalReference(
         ScopedHold hold, PjRtRawBufferRef raw_buffer,
         absl::InlinedVector<PjRtDeviceEventRef, 2> definition_events,
-        PjRtMemorySpace* memory_space)
-        : external_reference_(std::move(hold)),
+        PjRtMemorySpace* memory_space,
+        tsl::RCReference<ActiveSliceLease> active_slice_lease)
+        : active_slice_lease_(std::move(active_slice_lease)),
+          external_reference_(std::move(hold)),
           raw_buffer_(std::move(raw_buffer)),
           definition_events_(std::move(definition_events)),
           memory_space_(memory_space) {
@@ -7359,6 +7728,7 @@ CommonPjRtBufferImpl::AcquireExternalReference() {
     ~ScopedHoldAsExternalReference() override = default;
 
    private:
+    tsl::RCReference<ActiveSliceLease> active_slice_lease_;
     ScopedHold external_reference_;
     PjRtRawBufferRef raw_buffer_;
     absl::InlinedVector<PjRtDeviceEventRef, 2> definition_events_;
@@ -7368,7 +7738,7 @@ CommonPjRtBufferImpl::AcquireExternalReference() {
   return std::unique_ptr<ExternalReference>(
       std::make_unique<ScopedHoldAsExternalReference>(
           std::move(hold), std::move(raw_buffer), std::move(definition_events),
-          memory_space_));
+          memory_space_, std::move(active_slice_lease)));
 }
 
 Future<> CommonPjRtBufferImpl::CopyRawToHost(void* dst, int64_t offset,
@@ -7611,9 +7981,20 @@ CommonPjRtBufferImpl::CommonPjRtBufferImpl(
     std::unique_ptr<AbstractTrackedDeviceBuffer> tracked_device_buffer,
     PjRtMemorySpace* memory_space)
     : CommonPjRtBuffer(std::move(tracked_device_buffer), memory_space),
-      on_device_shape_(std::move(on_device_shape)) {}
+      on_device_shape_(std::move(on_device_shape)) {
+  if (device_buffer_ != nullptr &&
+      IsLeasedSlice(device_buffer_->slice_lease_metadata())) {
+    RegisterSliceAlias(
+        device_buffer_->slice_lease_metadata()->lease()->table());
+  }
+}
 
-CommonPjRtBufferImpl::~CommonPjRtBufferImpl() { Delete(); }
+CommonPjRtBufferImpl::~CommonPjRtBufferImpl() {
+  if (parent_lease_table_ != nullptr) {
+    parent_lease_table_->UnregisterAlias(this);
+  }
+  CommonPjRtBufferImpl::Delete();
+}
 
 PjRtDevice* CommonPjRtBufferImpl::device() const {
   CHECK_EQ(memory_space_->devices().size(), 1);
@@ -7639,7 +8020,9 @@ CommonPjRtBufferImpl::ReleaseDeviceMemoryOwnership(
     return InvalidArgument(
         "ReleaseDeviceMemoryOwnership allowed only for non-tuple");
   }
-  auto device_buffer = ReleaseBuffer();
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<AbstractTrackedDeviceBuffer> device_buffer,
+      ReleaseBufferWithoutSliceLeases());
   if (device_buffer == nullptr) {
     return {nullptr};
   }
@@ -7679,18 +8062,21 @@ CommonPjRtBufferImpl::DonateWithControlDependency(Future<> dependency) {
   ABSL_ASSIGN_OR_RETURN(
       auto extra_definition_event,
       client()->CreateDeviceEvent(memory_space(), dependency));
-  absl::StatusOr<std::unique_ptr<AbstractTrackedDeviceBuffer>> tracked_buffer =
-      DonateTrackedBuffer();
-  if (!tracked_buffer.ok()) {
+  ScopedHold hold = GetBufferWithHold(ScopedHold::kDonation);
+  if (!hold.ok()) {
     return InvalidArgument(
         "Invalid buffer passed to DonateWithControlDependency: %s",
-        tracked_buffer.status().ToString());
+        hold.status().ToString());
   }
-  (*tracked_buffer)
-      ->UnsafePrependDefinitionEvent(std::move(extra_definition_event));
-
-  return std::make_unique<CommonPjRtBufferImpl>(
-      on_device_shape_, std::move(*tracked_buffer), memory_space());
+  hold.buffer()->UnsafePrependDefinitionEvent(
+      std::move(extra_definition_event));
+  std::unique_ptr<PjRtBuffer> new_buffer;
+  hold.TransferDonation(
+      [&](std::unique_ptr<AbstractTrackedDeviceBuffer> tracked_buffer) {
+        new_buffer = std::make_unique<CommonPjRtBufferImpl>(
+            on_device_shape_, std::move(tracked_buffer), memory_space());
+      });
+  return new_buffer;
 }
 
 absl::StatusOr<std::unique_ptr<PjRtBuffer>>
@@ -7759,6 +8145,7 @@ CommonPjRtBufferImpl::DonateToExternalWrite(
       std::unique_ptr<PjRtBuffer> new_buffer,
       buf_client->DefineBuffer(on_device_shape_, memory_space(), raw_buffer,
                                std::move(new_definition_events)));
+  TransferSliceLeaseMetadata(hold.buffer(), new_buffer.get());
   hold.ConfirmDonation();
 
   auto [writable_promise, writable] = MakePromise<>();
