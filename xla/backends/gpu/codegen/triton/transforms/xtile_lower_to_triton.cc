@@ -20,11 +20,14 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "llvm/ADT/APInt.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVectorExtras.h"
+#include "llvm/Support/MathExtras.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Arith/IR/ArithAttributes.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
@@ -42,10 +45,10 @@ limitations under the License.
 #include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "stablehlo/dialect/StablehloOps.h"
-#include "triton/Dialect/Triton/IR/Dialect.h"
 #include "xla/backends/gpu/codegen/triton/transforms/lowering_utils.h"
 #include "xla/codegen/xtile/ir/xtile_ops.h"
 #include "xla/service/llvm_ir/llvm_util.h"
+#include "triton/Dialect/Triton/IR/Dialect.h"
 
 namespace mlir::triton::xla {
 
@@ -246,6 +249,24 @@ class LowerDotScaled
   }
 };
 
+// Returns a tensor of the same shape as `type` with the index along `axis`.
+Value CreateIota(mlir::RankedTensorType type, int32_t axis, mlir::Location loc,
+                 mlir::PatternRewriter& rewriter) {
+  mlir::Type i32_type = rewriter.getI32Type();
+  int64_t axis_size = type.getDimSize(axis);
+  Value iota = ttir::MakeRangeOp::create(
+      rewriter, loc, mlir::RankedTensorType::get({axis_size}, i32_type),
+      /*start=*/0, /*end=*/axis_size);
+  // Inserting the unit dimensions in increasing order leaves the range in
+  // dimension `axis`.
+  for (int32_t dim = 0; dim < type.getRank(); ++dim) {
+    if (dim != axis) {
+      iota = ttir::ExpandDimsOp::create(rewriter, loc, iota, dim);
+    }
+  }
+  return ttir::BroadcastOp::create(rewriter, loc, type.clone(i32_type), iota);
+}
+
 class LowerScan : public mlir::OpRewritePattern<::xla::xtile::ScanOp> {
  public:
   using OpRewritePattern::OpRewritePattern;
@@ -357,24 +378,6 @@ class LowerScan : public mlir::OpRewritePattern<::xla::xtile::ScanOp> {
     return tensor_outputs;
   }
 
-  // Returns a tensor of the same shape as `type` with the index along `axis`.
-  static Value CreateIota(mlir::RankedTensorType type, int32_t axis,
-                          mlir::Location loc, mlir::PatternRewriter& rewriter) {
-    mlir::Type i32_type = rewriter.getI32Type();
-    int64_t axis_size = type.getDimSize(axis);
-    Value iota = ttir::MakeRangeOp::create(
-        rewriter, loc, mlir::RankedTensorType::get({axis_size}, i32_type),
-        /*start=*/0, /*end=*/axis_size);
-    // Inserting the unit dimensions in increasing order leaves the range in
-    // dimension `axis`.
-    for (int32_t dim = 0; dim < type.getRank(); ++dim) {
-      if (dim != axis) {
-        iota = ttir::ExpandDimsOp::create(rewriter, loc, iota, dim);
-      }
-    }
-    return ttir::BroadcastOp::create(rewriter, loc, type.clone(i32_type), iota);
-  }
-
   // Returns the last element that the scan produces along `axis`, which is the
   // element at index 0 for reverse scans and at the last index otherwise,
   // keeping `axis` as a unit dimension.
@@ -480,14 +483,242 @@ class LowerScan : public mlir::OpRewritePattern<::xla::xtile::ScanOp> {
   }
 };
 
+// Lowers `xtile.topk` to `k` rounds of unsigned row maxima over integer keys.
+// Each key is `hi << 32 | lo`, with
+// `hi` the F32 bits mapped so that unsigned order is the total order of the
+// values, and `lo = 0xFFFFFFFF - col` so that among equal values the lower
+// column wins. BF16 values are widened to F32 bits, which is exact and keeps
+// the order; the lower half of their `hi` is then all zeros or all ones, so
+// for rows of at most 2^15 elements the 32-bit key `hi & 0xFFFF0000 | lo` with
+// `lo = 0xFFFF - col` orders them the same with half the key width.
+class LowerTopK : public mlir::OpRewritePattern<::xla::xtile::TopKOp> {
+ public:
+  using OpRewritePattern::OpRewritePattern;
+
+  mlir::LogicalResult matchAndRewrite(
+      ::xla::xtile::TopKOp op, mlir::PatternRewriter& rewriter) const override {
+    mlir::Location loc = op.getLoc();
+    auto input_type =
+        mlir::cast<mlir::RankedTensorType>(op.getInput().getType());
+    auto values_type =
+        mlir::cast<mlir::RankedTensorType>(op.getValues().getType());
+    const int32_t axis = input_type.getRank() - 1;
+    mlir::Type i32_type = rewriter.getI32Type();
+    mlir::Type i64_type = rewriter.getI64Type();
+    // With columns below 2^15, `lo` and thus every key is nonzero, which
+    // RoundsTopK relies on.
+    const bool keys32 = values_type.getElementType().isBF16() &&
+                        input_type.getShape().back() <= (int64_t{1} << 15);
+    mlir::Type key_type = keys32 ? i32_type : i64_type;
+    mlir::RankedTensorType keys_type = input_type.clone(key_type);
+    mlir::RankedTensorType top_type = values_type.clone(key_type);
+
+    // Pack.
+    Value bits = F32Bits(op.getInput(), loc, rewriter);
+    auto bits_type = mlir::cast<mlir::RankedTensorType>(bits.getType());
+    Value sign = mlir::arith::ShRSIOp::create(
+        rewriter, loc, bits, Const(bits_type, 31, loc, rewriter));
+    Value hi = mlir::arith::XOrIOp::create(
+        rewriter, loc, bits,
+        mlir::arith::OrIOp::create(
+            rewriter, loc, sign, Const(bits_type, 0x80000000, loc, rewriter)));
+    const uint64_t lo_mask = keys32 ? 0xFFFF : 0xFFFFFFFF;
+    Value lo = mlir::arith::SubIOp::create(
+        rewriter, loc, Const(bits_type, lo_mask, loc, rewriter),
+        CreateIota(input_type, axis, loc, rewriter));
+    Value keys;
+    if (keys32) {
+      keys = mlir::arith::OrIOp::create(
+          rewriter, loc,
+          mlir::arith::AndIOp::create(
+              rewriter, loc, hi, Const(bits_type, 0xFFFF0000, loc, rewriter)),
+          lo);
+    } else {
+      keys = mlir::arith::OrIOp::create(
+          rewriter, loc,
+          mlir::arith::ShLIOp::create(
+              rewriter, loc,
+              mlir::arith::ExtUIOp::create(rewriter, loc, keys_type, hi),
+              Const(keys_type, 32, loc, rewriter)),
+          mlir::arith::ExtUIOp::create(rewriter, loc, keys_type, lo));
+    }
+
+    Value top = RoundsTopK(keys, top_type, axis, op.getK(), loc, rewriter);
+
+    // Unpack.
+    mlir::RankedTensorType top_i32_type = top_type.clone(i32_type);
+    Value top_lo, top_hi;
+    if (keys32) {
+      top_lo = mlir::arith::AndIOp::create(
+          rewriter, loc, top, Const(top_i32_type, 0xFFFF, loc, rewriter));
+      top_hi = mlir::arith::AndIOp::create(
+          rewriter, loc, top, Const(top_i32_type, 0xFFFF0000, loc, rewriter));
+    } else {
+      top_lo = mlir::arith::TruncIOp::create(rewriter, loc, top_i32_type, top);
+      top_hi = mlir::arith::TruncIOp::create(
+          rewriter, loc, top_i32_type,
+          mlir::arith::ShRUIOp::create(rewriter, loc, top,
+                                       Const(top_type, 32, loc, rewriter)));
+    }
+    Value indices = mlir::arith::SubIOp::create(
+        rewriter, loc, Const(top_i32_type, lo_mask, loc, rewriter), top_lo);
+    // bits = hi ^ (((hi >>u 31) - 1) | 0x80000000)
+    Value top_bits = mlir::arith::XOrIOp::create(
+        rewriter, loc, top_hi,
+        mlir::arith::OrIOp::create(
+            rewriter, loc,
+            mlir::arith::SubIOp::create(
+                rewriter, loc,
+                mlir::arith::ShRUIOp::create(
+                    rewriter, loc, top_hi,
+                    Const(top_i32_type, 31, loc, rewriter)),
+                Const(top_i32_type, 1, loc, rewriter)),
+            Const(top_i32_type, 0x80000000, loc, rewriter)));
+    Value values;
+    if (values_type.getElementType().isF32()) {
+      values = ttir::BitcastOp::create(rewriter, loc, values_type, top_bits);
+    } else {
+      mlir::RankedTensorType top_i16_type =
+          top_type.clone(rewriter.getI16Type());
+      values = ttir::BitcastOp::create(
+          rewriter, loc, values_type,
+          mlir::arith::TruncIOp::create(
+              rewriter, loc, top_i16_type,
+              mlir::arith::ShRUIOp::create(
+                  rewriter, loc, top_bits,
+                  Const(top_i32_type, 16, loc, rewriter))));
+    }
+    rewriter.replaceOp(op, {values, indices});
+    return mlir::success();
+  }
+
+ private:
+  // Round j moves the largest remaining key of each row to column j and
+  // replaces it by 0, which is below every key. Keys within a row are
+  // distinct, so each round removes exactly one element per row.
+  static Value RoundsTopK(Value keys, mlir::RankedTensorType top_type,
+                          int32_t axis, int64_t k, mlir::Location loc,
+                          mlir::PatternRewriter& rewriter) {
+    auto keys_type = mlir::cast<mlir::RankedTensorType>(keys.getType());
+    Value top_columns = CreateIota(top_type, axis, loc, rewriter);
+    auto loop = mlir::scf::ForOp::create(
+        rewriter, loc, mlir::arith::ConstantIntOp::create(rewriter, loc, 0, 32),
+        mlir::arith::ConstantIntOp::create(rewriter, loc, k, 32),
+        mlir::arith::ConstantIntOp::create(rewriter, loc, 1, 32),
+        mlir::ValueRange{keys, Const(top_type, 0, loc, rewriter)});
+    mlir::OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPointToStart(loop.getBody());
+    Value round = loop.getInductionVar();
+    Value cur_keys = loop.getRegionIterArgs()[0];
+    Value cur_top = loop.getRegionIterArgs()[1];
+    Value row_max = RowMax(cur_keys, axis, loc, rewriter);
+    Value is_max = mlir::arith::CmpIOp::create(
+        rewriter, loc, mlir::arith::CmpIPredicate::eq, cur_keys,
+        ttir::BroadcastOp::create(rewriter, loc, keys_type, row_max));
+    Value next_keys = mlir::arith::SelectOp::create(
+        rewriter, loc, is_max, Const(keys_type, 0, loc, rewriter), cur_keys);
+    Value is_round_column = mlir::arith::CmpIOp::create(
+        rewriter, loc, mlir::arith::CmpIPredicate::eq, top_columns,
+        ttir::SplatOp::create(rewriter, loc, top_columns.getType(), round));
+    Value next_top = mlir::arith::SelectOp::create(
+        rewriter, loc, is_round_column,
+        ttir::BroadcastOp::create(rewriter, loc, top_type, row_max), cur_top);
+    mlir::scf::YieldOp::create(rewriter, loc,
+                               mlir::ValueRange{next_keys, next_top});
+    return loop.getResult(1);
+  }
+
+  // A tensor of `type` filled with `value`, taken modulo 2^width.
+  static Value Const(mlir::RankedTensorType type, uint64_t value,
+                     mlir::Location loc, mlir::PatternRewriter& rewriter) {
+    mlir::Attribute element = rewriter.getIntegerAttr(
+        type.getElementType(),
+        llvm::APInt(type.getElementTypeBitWidth(), value, /*isSigned=*/false,
+                    /*implicitTrunc=*/true));
+    return mlir::arith::ConstantOp::create(
+        rewriter, loc, mlir::DenseElementsAttr::get(type, element));
+  }
+
+  // The F32 bit pattern of each element of `x` (F32 or BF16), as i32.
+  static Value F32Bits(Value x, mlir::Location loc,
+                       mlir::PatternRewriter& rewriter) {
+    auto type = mlir::cast<mlir::RankedTensorType>(x.getType());
+    mlir::RankedTensorType i32_type = type.clone(rewriter.getI32Type());
+    if (type.getElementType().isF32()) {
+      return ttir::BitcastOp::create(rewriter, loc, i32_type, x);
+    }
+    Value bf16_bits = ttir::BitcastOp::create(
+        rewriter, loc, type.clone(rewriter.getI16Type()), x);
+    return mlir::arith::ShLIOp::create(
+        rewriter, loc,
+        mlir::arith::ExtUIOp::create(rewriter, loc, i32_type, bf16_bits),
+        Const(i32_type, 16, loc, rewriter));
+  }
+
+  // The unsigned maximum of `keys` along `axis`, kept as a unit dimension.
+  static Value RowMax(Value keys, int32_t axis, mlir::Location loc,
+                      mlir::PatternRewriter& rewriter) {
+    auto type = mlir::cast<mlir::RankedTensorType>(keys.getType());
+    mlir::Type element_type = type.getElementType();
+    SmallVector<int64_t> reduced_shape(type.getShape());
+    reduced_shape.erase(reduced_shape.begin() + axis);
+    mlir::Type reduced_type =
+        reduced_shape.empty()
+            ? element_type
+            : mlir::RankedTensorType::get(reduced_shape, element_type);
+    auto reduce_op = ttir::ReduceOp::create(
+        rewriter, loc, reduced_type, keys, axis, ttir::InThreadReductionAttr{});
+    {
+      mlir::OpBuilder::InsertionGuard guard(rewriter);
+      mlir::Block* block = rewriter.createBlock(
+          &reduce_op.getCombineOp(), reduce_op.getCombineOp().begin(),
+          {element_type, element_type}, {loc, loc});
+      Value max = mlir::arith::MaxUIOp::create(
+          rewriter, loc, block->getArgument(0), block->getArgument(1));
+      ttir::ReduceReturnOp::create(rewriter, loc, max);
+    }
+    SmallVector<int64_t> max_shape(type.getShape());
+    max_shape[axis] = 1;
+    Value max = reduce_op.getResult().front();
+    if (reduced_shape.empty()) {
+      return ttir::SplatOp::create(
+          rewriter, loc, mlir::RankedTensorType::get(max_shape, element_type),
+          max);
+    }
+    return ttir::ExpandDimsOp::create(rewriter, loc, max, axis);
+  }
+};
+
+// Triton ranges require power-of-two physical tiles.
+// Check the tile shapes, not the logical k, which can be smaller than its tile.
+mlir::WalkResult CheckTopKTileShapes(::xla::xtile::TopKOp op) {
+  auto valid = [](mlir::Value value) {
+    auto type = mlir::cast<mlir::RankedTensorType>(value.getType());
+    return llvm::all_of(type.getShape(), [](int64_t dim) {
+      return dim > 0 && llvm::isPowerOf2_64(dim);
+    });
+  };
+  // The XTile verifier checks that values and indices have the same shape.
+  if (!valid(op.getInput()) || !valid(op.getValues())) {
+    op.emitOpError(
+        "requires static, positive power-of-two tile dimensions "
+        "for Triton lowering");
+    return mlir::WalkResult::interrupt();
+  }
+  return mlir::WalkResult::advance();
+}
+
 class XTileLowerToTritonPass
     : public impl::XTileLowerToTritonPassBase<XTileLowerToTritonPass> {
  public:
   void runOnOperation() override {
+    if (getOperation().walk(&CheckTopKTileShapes).wasInterrupted()) {
+      return signalPassFailure();
+    }
     mlir::MLIRContext* mlir_context = &getContext();
     mlir::RewritePatternSet patterns(mlir_context);
     patterns.add<CanonicalizeDotScaled, LowerDotScaled, LowerReshape, LowerScan,
-                 LowerTranspose>(mlir_context);
+                 LowerTopK, LowerTranspose>(mlir_context);
     if (mlir::failed(
             mlir::applyPatternsGreedily(getOperation(), std::move(patterns)))) {
       return signalPassFailure();
