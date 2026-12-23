@@ -108,7 +108,7 @@ absl::Status AssignTileSizesIfAvailable(
       debug_options
           .xla_gpu_experimental_enable_same_shape_multi_output_fusion();
   if (block_level_parameters.output_tile_sizes.size() > 1 &&
-      !enable_same_shape_mof &&
+      !enable_same_shape_mof && !tiling_space->RootsShareDimensions() &&
       debug_options.xla_gpu_unsupported_enable_triton_multi_output_fusion()) {
     std::vector<int64_t> flattened;
     for (const auto& sizes : block_level_parameters.output_tile_sizes) {
