@@ -16,15 +16,19 @@ limitations under the License.
 #ifndef XLA_PJRT_SLICE_LEASE_H_
 #define XLA_PJRT_SLICE_LEASE_H_
 
+#include <cstddef>
 #include <cstdint>
 
 #include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/btree_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/functional/function_ref.h"
 #include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/types/span.h"
+#include "xla/pjrt/device_event.h"
 #include "xla/tsl/concurrency/ref_count.h"
 
 namespace xla {
@@ -32,8 +36,9 @@ namespace xla {
 class ActiveSliceLease;
 class CommonPjRtBufferImpl;
 
-// Tracks active half-open [start, end) byte-range leases and live alias
-// buffers across a parent PjRtBuffer's in-place donation lineage.
+// Tracks active half-open [start, end) byte-range leases, pending usage events
+// from dropped shared leases, and live alias buffers across a parent
+// PjRtBuffer's in-place donation lineage.
 //
 // Thread-safe. Uses a leaf lock and never holds it while invoking callbacks or
 // acquiring external locks.
@@ -57,7 +62,14 @@ class SliceLeaseTable : public tsl::ReferenceCounted<SliceLeaseTable> {
   absl::StatusOr<tsl::RCReference<ActiveSliceLease>> AcquireExclusive(
       int64_t start, int64_t end);
 
-  // Returns true if any active lease remains.
+  // Returns still-pending usage events recorded from dropped shared leases
+  // overlapping [start, end) (0 <= start <= end). Empty ranges never overlap.
+  // Must not be called after `InvalidateAll()`.
+  absl::InlinedVector<PjRtDeviceEventRef, 2> GetPendingUsageEvents(
+      int64_t start, int64_t end);
+
+  // Returns true if any active lease or pending usage event from a dropped
+  // shared lease remains.
   bool HasActiveLeases();
 
   // Registers a live alias buffer for invalidation. Returns false without
@@ -70,16 +82,25 @@ class SliceLeaseTable : public tsl::ReferenceCounted<SliceLeaseTable> {
   // `InvalidateAll()` had already removed it.
   bool UnregisterAlias(CommonPjRtBufferImpl* absl_nonnull alias);
 
-  // Marks the table invalidated, clears all tracked ranges, and calls
-  // `release_alias` once per registered alias with the table mutex unlocked.
-  // Must be called at most once. `release_alias` must not call
+  // Marks the table invalidated, clears all tracked ranges and pending events,
+  // calls `release_alias` once per registered alias with the table mutex
+  // unlocked, and returns all still-pending events recorded from dropped
+  // shared leases. Must be called at most once. `release_alias` must not call
   // `UnregisterAlias()` on the alias passed to it (or block on another thread
   // doing so), or it will deadlock.
-  void InvalidateAll(
+  PjRtDeviceEventRefVector InvalidateAll(
       absl::FunctionRef<void(CommonPjRtBufferImpl*)> release_alias);
 
  private:
   friend class ActiveSliceLease;
+
+  struct PendingUsageEvent {
+    int64_t start;
+    int64_t end;
+    PjRtDeviceEventRef event;
+  };
+
+  static constexpr size_t kMinPruneThreshold = 4;
 
   absl::StatusOr<tsl::RCReference<ActiveSliceLease>> Acquire(int64_t start,
                                                              int64_t end,
@@ -91,12 +112,27 @@ class SliceLeaseTable : public tsl::ReferenceCounted<SliceLeaseTable> {
   void AdjustRangeLocked(int64_t start, int64_t end, int delta)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
+  // Removes already-available entries from `pending_usage_events_`, resets
+  // `prune_threshold_`, and returns the removed event refs so callers destroy
+  // them after unlocking `mu_`.
+  absl::InlinedVector<PjRtDeviceEventRef, 4> TakeReadyEventsLocked()
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+
   absl::Mutex mu_;
 
   // Step function mapping offset to lease count on [offset, next_offset): 0 is
   // free, -1 is an exclusive writer, and > 0 is the shared reader count.
   // Implicitly 0 before begin(), with no adjacent equal values.
   absl::btree_map<int64_t, int> state_ ABSL_GUARDED_BY(mu_);
+
+  // Pending usage events converted from dropped shared leases, retained until
+  // available or drained by `InvalidateAll()`.
+  absl::InlinedVector<PendingUsageEvent, kMinPruneThreshold>
+      pending_usage_events_ ABSL_GUARDED_BY(mu_);
+
+  // Next `pending_usage_events_` size at which recording prunes ready entries.
+  // Doubled after each prune so insertion stays amortized O(1).
+  size_t prune_threshold_ ABSL_GUARDED_BY(mu_) = kMinPruneThreshold;
 
   int64_t active_lease_count_ ABSL_GUARDED_BY(mu_) = 0;
 
@@ -110,8 +146,8 @@ class SliceLeaseTable : public tsl::ReferenceCounted<SliceLeaseTable> {
 
 // Handle for one lease in a `SliceLeaseTable`, shared by all owners keeping the
 // range reserved (such as the alias buffer, external references, or pending
-// completion callbacks). Releases the range when `TryRelease()` is called or
-// when the last owner is destroyed.
+// completion callbacks for dropped exclusive leases). Releases the range when
+// `TryRelease()` is called or when the last owner is destroyed.
 class ActiveSliceLease : public tsl::ReferenceCounted<ActiveSliceLease> {
  public:
   ActiveSliceLease(tsl::RCReference<SliceLeaseTable> table, int64_t start,
@@ -123,6 +159,14 @@ class ActiveSliceLease : public tsl::ReferenceCounted<ActiveSliceLease> {
   const tsl::RCReference<SliceLeaseTable>& table() const { return table_; }
 
   bool is_exclusive() const { return exclusive_; }
+
+  // Records still-pending usage events on this shared lease's range so
+  // `GetPendingUsageEvents()` returns them for overlapping ranges and
+  // `InvalidateAll()` returns them if still pending when the parent drops.
+  // Must be called on a shared (`!is_exclusive()`) lease before it is released.
+  // Returns false without recording if the table has already been invalidated.
+  bool RecordPendingUsageEvents(
+      absl::Span<const PjRtDeviceEventRef> usage_events);
 
   // Releases the lease from its table. Returns false if already released.
   bool TryRelease();

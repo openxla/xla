@@ -1588,6 +1588,8 @@ cc_library(
     hdrs = ["slice_lease.h"],
     visibility = ["//visibility:private"],
     deps = [
+        ":device_event",
+        "//xla/pjrt/c:pjrt_c_api_device_event_hdrs",
         "//xla/tsl/concurrency:ref_count",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:nullability",
@@ -1600,6 +1602,7 @@ cc_library(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
@@ -1607,7 +1610,9 @@ xla_cc_test(
     name = "slice_lease_test",
     srcs = ["slice_lease_test.cc"],
     deps = [
+        ":device_event",
         ":slice_lease",
+        "//xla/tsl/concurrency:async_value",
         "//xla/tsl/concurrency:ref_count",
         "//xla/tsl/platform:env",
         "@com_google_absl//absl/status",
