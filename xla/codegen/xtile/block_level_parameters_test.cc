@@ -139,12 +139,12 @@ TEST(BlockLevelParametersTest, TilingConfigRoundTrip) {
     tiling {
       anchors {
         instruction: "dot"
-        parallel: [ 64, 128 ]
-        sequential: [ 32 ]
+        output: [ 64, 128 ]
+        extra: [ 32 ]
       }
       anchors {
         instruction: "root@0"
-        parallel: [ 64, 128 ]
+        output: [ 64, 128 ]
       }
       num_tiles_per_pid: 2
       group_size: 8
@@ -209,7 +209,7 @@ TEST(BlockLevelParametersTest, SerializationPrefersAnchorTiling) {
   params.tiling = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "root"
-      parallel: [ 16 ]
+      output: [ 16 ]
     }
   )pb");
 
@@ -221,7 +221,7 @@ TEST(BlockLevelParametersTest, SerializationPrefersAnchorTiling) {
                 tiling {
                   anchors {
                     instruction: "root"
-                    parallel: [ 16 ]
+                    output: [ 16 ]
                   }
                 }
               )pb"));
@@ -238,7 +238,7 @@ TEST(BlockLevelParametersTest, ParsingPrefersAnchorTiling) {
     tiling {
       anchors {
         instruction: "root"
-        parallel: [ 16 ]
+        output: [ 16 ]
       }
     }
   )pb");
@@ -257,7 +257,7 @@ TEST(BlockLevelParametersTest, ToStringIncludesTiling) {
   params.tiling = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "root"
-      parallel: [ 16 ]
+      output: [ 16 ]
     }
   )pb");
 

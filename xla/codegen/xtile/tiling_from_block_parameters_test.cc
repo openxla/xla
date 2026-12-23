@@ -753,7 +753,7 @@ ENTRY entry {
   ROOT fusion = f32[64,128] fusion(param_0),
     kind=kCustom, calls=f,
     backend_config={fusion_backend_config:{block_level_fusion_config:{
-      tiling:{anchors:[{instruction:"root", parallel:[4, 8]}]}
+      tiling:{anchors:[{instruction:"root", output:[4, 8]}]}
     }}}
 }
 )hlo"));
@@ -783,23 +783,23 @@ ENTRY entry {
 )hlo"));
   const HloInstruction* root = module->entry_computation()->root_instruction();
 
-  TilingConfig with_sequential = ParseTextProtoOrDie(R"pb(
+  TilingConfig with_extra = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "root"
-      parallel: [ 3, 8 ]
-      sequential: [ 17 ]
+      output: [ 3, 8 ]
+      extra: [ 17 ]
     }
   )pb");
-  EXPECT_THAT(ComputeConcreteTileSizesFromConfig(root, with_sequential),
+  EXPECT_THAT(ComputeConcreteTileSizesFromConfig(root, with_extra),
               IsOkAndHolds(ElementsAre(3, 8, 17)));
 
-  TilingConfig without_sequential = ParseTextProtoOrDie(R"pb(
+  TilingConfig without_extra = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "root"
-      parallel: [ 3, 8 ]
+      output: [ 3, 8 ]
     }
   )pb");
-  EXPECT_THAT(ComputeConcreteTileSizesFromConfig(root, without_sequential),
+  EXPECT_THAT(ComputeConcreteTileSizesFromConfig(root, without_extra),
               IsOkAndHolds(ElementsAre(3, 8, 128)));
 }
 
@@ -836,8 +836,8 @@ ENTRY entry {
   TilingConfig config = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "root@0"
-      parallel: [ 16 ]
-      sequential: [ 32, 48 ]
+      output: [ 16 ]
+      extra: [ 32, 48 ]
     }
   )pb");
   EXPECT_THAT(ComputeConcreteTileSizesFromConfig(root, config),
@@ -885,15 +885,15 @@ ENTRY entry {
   TilingConfig both_reduces = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "root"
-      parallel: [ 1, 16 ]
+      output: [ 1, 16 ]
     }
     anchors {
       instruction: "reduce.0"
-      sequential: [ 32 ]
+      extra: [ 32 ]
     }
     anchors {
       instruction: "reduce.1"
-      sequential: [ 64 ]
+      extra: [ 64 ]
     }
   )pb");
   EXPECT_THAT(ComputeConcreteTileSizesFromConfig(root, both_reduces),
@@ -902,11 +902,11 @@ ENTRY entry {
   TilingConfig only_reduce_0 = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "root"
-      parallel: [ 1, 16 ]
+      output: [ 1, 16 ]
     }
     anchors {
       instruction: "reduce.0"
-      sequential: [ 32 ]
+      extra: [ 32 ]
     }
   )pb");
   EXPECT_THAT(ComputeConcreteTileSizesFromConfig(root, only_reduce_0),
@@ -937,7 +937,7 @@ ENTRY entry {
   TilingConfig tuple_operand = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "multiply"
-      parallel: [ 4, 32 ]
+      output: [ 4, 32 ]
     }
   )pb");
   EXPECT_THAT(ComputeConcreteTileSizesFromConfig(root, tuple_operand),
@@ -971,11 +971,11 @@ ENTRY entry {
   TilingConfig config = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "root@1"
-      parallel: [ 2, 4 ]
+      output: [ 2, 4 ]
     }
     anchors {
       instruction: "root@0"
-      parallel: [ 4, 8 ]
+      output: [ 4, 8 ]
     }
   )pb");
   EXPECT_THAT(ComputeConcreteTileSizesFromConfig(root, config),
@@ -1029,7 +1029,7 @@ ENTRY entry {
   TilingConfig config = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "root"
-      parallel: [ 1, 8 ]
+      output: [ 1, 8 ]
     }
   )pb");
   EXPECT_THAT(ComputeConcreteTileSizesFromConfig(root, config),
@@ -1062,7 +1062,7 @@ ENTRY entry {
   TilingConfig config = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "scan@1"
-      parallel: [ 4, 2 ]
+      output: [ 4, 2 ]
     }
   )pb");
   EXPECT_THAT(ComputeConcreteTileSizesFromConfig(
@@ -1098,7 +1098,7 @@ ENTRY entry {
   TilingConfig config = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "scan@1"
-      parallel: [ 4, 2 ]
+      output: [ 4, 2 ]
     }
   )pb");
   EXPECT_THAT(ComputeConcreteTileSizesFromConfig(
@@ -1131,8 +1131,8 @@ ENTRY entry {
   TilingConfig config = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "dot"
-      parallel: [ 32, 64 ]
-      sequential: [ 16 ]
+      output: [ 32, 64 ]
+      extra: [ 16 ]
     }
   )pb");
   EXPECT_THAT(ComputeConcreteTileSizesFromConfig(fusion, config),
@@ -1158,7 +1158,7 @@ ENTRY entry {
   TilingConfig invalid_config = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "root"
-      parallel: [ 0, 8 ]
+      output: [ 0, 8 ]
     }
   )pb");
   EXPECT_THAT(ComputeConcreteTileSizesFromConfig(root, invalid_config),
@@ -1198,7 +1198,7 @@ ENTRY entry {
   TilingConfig config_2d = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "root"
-      parallel: [ 4, 8 ]
+      output: [ 4, 8 ]
     }
   )pb");
   EXPECT_THAT(
@@ -1206,7 +1206,7 @@ ENTRY entry {
                                   *fusion_2d->fused_instructions_computation()),
       StatusIs(absl::StatusCode::kInternal,
                HasSubstr("tiling space (3) does not match the number of "
-                         "parallel tile sizes (2) from sizing anchor(s) "
+                         "output tile sizes (2) from sizing anchor(s) "
                          "[root]")));
 }
 
@@ -1235,7 +1235,7 @@ ENTRY entry {
   TilingConfig config = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "root"
-      parallel: [ 1, 4, 16 ]
+      output: [ 1, 4, 16 ]
     }
   )pb");
   EXPECT_THAT(ComputeConcreteTileSizesFromConfig(
