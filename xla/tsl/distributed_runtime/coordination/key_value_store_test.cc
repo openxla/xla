@@ -21,6 +21,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
@@ -29,13 +30,13 @@ limitations under the License.
 namespace tsl {
 namespace {
 
+using ::absl_testing::IsOkAndHolds;
+using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
 using ::testing::Eq;
 using ::testing::IsEmpty;
 using ::testing::Optional;
 using ::testing::Pair;
-using ::testing::status::IsOkAndHolds;
-using ::testing::status::StatusIs;
 
 // Converts a list of KeyValueEntries into a list of pairs.
 std::vector<std::pair<std::string, std::string>> AsPairs(
