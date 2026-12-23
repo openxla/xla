@@ -115,9 +115,16 @@ class HloReachabilityMap {
   // (operands and control predecessors) of 'instruction' has changed.
   void UpdateReachabilityThroughInstruction(const HloInstruction* instruction);
 
-  // Bulk update reachabilities for multiple instructions. All works if new
-  // predecessors are added to the instructions, but not removed. to_update is a
-  // map from instruction to new predecessors.
+  // Updates reachability for a batch of newly added `(predecessor, successor)`
+  // edges in the computation. Only valid when predecessors are added, not
+  // removed.
+  void AddReachabilityEdges(
+      absl::Span<const std::pair<const HloInstruction*, const HloInstruction*>>
+          edges);
+
+  // Bulk updates reachability for multiple instructions. Only valid when new
+  // predecessors are added to instructions, not removed. `to_update` maps each
+  // instruction to its newly added predecessors.
   void UpdateMultipleInstructions(
       absl::flat_hash_map<const HloInstruction*,
                           absl::flat_hash_set<const HloInstruction*>>
@@ -349,6 +356,9 @@ class HloReachabilityMap {
       absl::Span<const HloInstruction* const> inputs, Index index);
   void SetReachabilityToUnionHelper(absl::Span<const Index> input_indices,
                                     Index index);
+  // Propagates updated reachability bitsets forward from instructions queued in
+  // `tmp_instruction_worklist_` until convergence.
+  void PropagateReachabilityFromWorklist();
 
   // Map from instruction to index. The index is used for bit_set_ and the bits
   // within a BitSet.
@@ -381,10 +391,10 @@ class HloReachabilityMap {
   BitSet tmp_bit_set_;
   int64_t computation_id_;
 
-  // Used by UpdateReachabilityForMerge to avoid an allocation with each call
-  // to the method.
+  // Reusable scratch buffers for bulk reachability updates.
   std::vector<std::pair<size_t, BitSet::Word>> tmp_changed_words_;
   std::vector<uintptr_t> tmp_worklist_;
+  std::vector<const HloInstruction*> tmp_instruction_worklist_;
   std::vector<Index> tmp_indices_to_update_;
 };
 

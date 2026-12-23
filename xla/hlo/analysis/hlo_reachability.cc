@@ -360,31 +360,56 @@ void HloReachabilityMap::UpdateReachabilityForMerge(
   tmp_indices_to_update_.clear();
 }
 
+void HloReachabilityMap::PropagateReachabilityFromWorklist() {
+  while (!tmp_instruction_worklist_.empty()) {
+    const HloInstruction* instruction = tmp_instruction_worklist_.back();
+    tmp_instruction_worklist_.pop_back();
+    BitSet bit_set = BitSetFromIndex(GetIndex(instruction));
+    for (const HloInstruction* user : instruction->users()) {
+      if (BitSetFromIndex(GetIndex(user)).OrUpdate(bit_set)) {
+        tmp_instruction_worklist_.push_back(user);
+      }
+    }
+    for (const HloInstruction* succ : instruction->control_successors()) {
+      if (BitSetFromIndex(GetIndex(succ)).OrUpdate(bit_set)) {
+        tmp_instruction_worklist_.push_back(succ);
+      }
+    }
+  }
+}
+
+void HloReachabilityMap::AddReachabilityEdges(
+    absl::Span<const std::pair<const HloInstruction*, const HloInstruction*>>
+        edges) {
+  DCHECK(tmp_instruction_worklist_.empty());
+  for (const auto& [pred, succ] : edges) {
+    if (BitSetFromIndex(GetIndex(succ))
+            .OrUpdate(BitSetFromIndex(GetIndex(pred)))) {
+      tmp_instruction_worklist_.push_back(succ);
+    }
+  }
+  PropagateReachabilityFromWorklist();
+}
+
 void HloReachabilityMap::UpdateMultipleInstructions(
     absl::flat_hash_map<const HloInstruction*,
                         absl::flat_hash_set<const HloInstruction*>>
         to_update) {
-  while (!to_update.empty()) {
-    auto it = to_update.begin();
-    const HloInstruction* instruction = it->first;
-
+  DCHECK(tmp_instruction_worklist_.empty());
+  // Bitwise OR reachability closure is independent of seed order.
+  // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+  for (const auto& [instruction, operands] : to_update) {
     BitSet bit_set = BitSetFromIndex(GetIndex(instruction));
     bool changed = false;
-    // NOLINTNEXTLINE the loop aggregation is order independent.
-    for (const HloInstruction* operand : it->second) {
-      BitSet operand_bit_set = BitSetFromIndex(GetIndex(operand));
-      changed |= bit_set.OrUpdate(operand_bit_set);
+    // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+    for (const HloInstruction* operand : operands) {
+      changed |= bit_set.OrUpdate(BitSetFromIndex(GetIndex(operand)));
     }
-    to_update.erase(it);
     if (changed) {
-      for (const HloInstruction* user : instruction->users()) {
-        to_update[user].insert(instruction);
-      }
-      for (const HloInstruction* succ : instruction->control_successors()) {
-        to_update[succ].insert(instruction);
-      }
+      tmp_instruction_worklist_.push_back(instruction);
     }
   }
+  PropagateReachabilityFromWorklist();
 }
 
 }  // namespace xla
