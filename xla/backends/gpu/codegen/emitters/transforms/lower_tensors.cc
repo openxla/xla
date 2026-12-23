@@ -227,8 +227,8 @@ mlir::TypedValue<mlir::RankedTensorType> MapDsmemTensor(
           .getResult(0));
 }
 
-LogicalResult ValidateClusterOps(mlir::ModuleOp module,
-                                 bool supports_cta_cluster) {
+LogicalResult ValidateClusterOps(mlir::ModuleOp module, bool supports_dsmem,
+                                 bool supports_cluster_sync) {
   bool valid = true;
   module.walk([&](mlir::Operation* op) {
     Value dsmem_tensor;
@@ -238,7 +238,7 @@ LogicalResult ValidateClusterOps(mlir::ModuleOp module,
       dsmem_tensor = insert.getDest();
     }
     if (dsmem_tensor) {
-      if (!supports_cta_cluster) {
+      if (!supports_dsmem) {
         op->emitOpError(
             "DSMEM accesses are only supported on Hopper+ CUDA GPUs");
         valid = false;
@@ -250,9 +250,10 @@ LogicalResult ValidateClusterOps(mlir::ModuleOp module,
     }
     if (auto sync = mlir::dyn_cast<SyncThreadsOp>(op);
         sync && sync.getScope() == mlir::gpu::BarrierScope::Cluster &&
-        !supports_cta_cluster) {
+        !supports_cluster_sync) {
       op->emitOpError(
-          "cluster-scoped sync_threads is only supported on Hopper+ CUDA GPUs");
+          "cluster-scoped sync_threads requires a GPU with clusters (Hopper+ "
+          "CUDA GPUs or ROCm GPUs with workgroup clusters)");
       valid = false;
     }
   });
@@ -1113,10 +1114,10 @@ class LowerTensorsPass : public impl::LowerTensorsPassBase<LowerTensorsPass> {
     config.atomic_sync_scope = std::string(GetAtomicSyncScope(gpu_cc_));
     config.atomic_load_store_ordering = GetAtomicLoadStoreOrdering(gpu_cc_);
 
-    const bool supports_cta_cluster =
+    const bool supports_dsmem =
         cuda_cc != nullptr && cuda_cc->IsAtLeastHopper();
-    if (mlir::failed(
-            ValidateClusterOps(getOperation(), supports_cta_cluster))) {
+    if (mlir::failed(ValidateClusterOps(getOperation(), supports_dsmem,
+                                        gpu_cc_.SupportsClusterLaunch()))) {
       signalPassFailure();
       return;
     }
