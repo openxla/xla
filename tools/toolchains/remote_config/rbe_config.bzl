@@ -44,8 +44,8 @@ def _tensorflow_rbe_config(name, os, rocm_version = None, cuda_version = None, c
             "Pool": "default",
         }
     elif rocm_version != None:
-        # The rocm toolchain currently contains its own C++ toolchain definition,
-        # so we do not fetch local_config_cc.
+        # The C++ toolchain comes from rules_ml_toolchain, so we do not fetch
+        # local_config_cc.
         env.update({
             "TF_NEED_ROCM": "1",
         })
