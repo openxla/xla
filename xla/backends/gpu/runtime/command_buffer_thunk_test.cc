@@ -29,6 +29,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/container/btree_map.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
@@ -38,10 +39,15 @@ limitations under the License.
 #include "tsl/profiler/lib/profiler_lock.h"
 #include "xla/backends/gpu/codegen/gpu_kernel_spec.h"
 #include "xla/backends/gpu/codegen/kernels/custom_kernel.h"
+#include "xla/backends/gpu/collectives/cancellation_token.h"
+#include "xla/backends/gpu/collectives/gpu_clique.h"
+#include "xla/backends/gpu/collectives/gpu_clique_key.h"
+#include "xla/backends/gpu/collectives/gpu_cliques.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/libraries/cublas/gemm_config.h"
 #include "xla/backends/gpu/runtime/annotation.h"
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
+#include "xla/backends/gpu/runtime/collective_cliques.h"
 #include "xla/backends/gpu/runtime/command.h"
 #include "xla/backends/gpu/runtime/command_buffer_cmd_emitter.h"
 #include "xla/backends/gpu/runtime/command_executor.h"
@@ -55,9 +61,12 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/thunk_test_utils.h"
 #include "xla/backends/gpu/runtime/while_thunk.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
+#include "xla/core/collectives/communicator.h"
+#include "xla/core/collectives/rank_id.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/runtime/buffer_use.h"
+#include "xla/runtime/device_id.h"
 #include "xla/service/buffer_allocation.h"
 #include "xla/service/platform_util.h"
 #include "xla/service/shaped_slice.h"
@@ -2075,6 +2084,68 @@ TEST(CommandBufferThunkTest, DynamicWarmupRequestInPrepare) {
     EXPECT_EQ(exec_count, 1);
     EXPECT_EQ(record_count, 1);
   }
+}
+
+TEST(CommandBufferThunkTest, InitializeWithCancelledCliqueRejectsWithoutHang) {
+  se::StreamExecutor* stream_executor = GpuExecutor();
+  ASSERT_OK_AND_ASSIGN(auto stream, stream_executor->CreateStream());
+
+  constexpr int64_t kByteLength = sizeof(int32_t) * 4;
+  se::DeviceAddress<int32_t> a = stream_executor->AllocateArray<int32_t>(4, 0);
+  se::DeviceAddress<int32_t> b = stream_executor->AllocateArray<int32_t>(4, 0);
+  BufferAllocation src(/*index=*/0, kByteLength, /*color=*/0);
+  BufferAllocation dst(/*index=*/1, kByteLength, /*color=*/0);
+  Shape shape = ShapeUtil::MakeShape(S32, {4});
+
+  ThunkSequence thunks;
+  thunks.push_back(std::make_unique<DeviceToDeviceCopyThunk>(
+      Thunk::ThunkInfo(),
+      ShapedSlice{BufferAllocation::Slice(&src, 0, kByteLength), shape},
+      ShapedSlice{BufferAllocation::Slice(&dst, 0, kByteLength), shape},
+      kByteLength));
+  ASSERT_OK_AND_ASSIGN(CommandExecutor cmd_executor,
+                       ConvertToCommands(thunks, {serialize}));
+  CommandBufferThunk thunk(std::move(cmd_executor), Thunk::ThunkInfo(),
+                           /*devices_in_process=*/1);
+
+  // Build CollectiveCliques with one healthy clique and one cancelled clique
+  // ordered so the healthy clique iterates first (`AcquiredCliquesMap` uses
+  // `std::greater<GpuCliqueKey>`), forcing `TieAllBeforeAbort()` to tie the
+  // first clique and fail on the second. Destroying both the partial `TiedRef`
+  // and the untied `CliqueState` must happen after releasing
+  // `DeviceState::mutex` (no self-deadlock).
+  GpuCliqueKey healthy_key({GlobalDeviceId(0)}, /*num_local_participants=*/1,
+                           CommunicationId(1));
+  GpuCliqueKey cancelled_key({GlobalDeviceId(0)}, /*num_local_participants=*/1,
+                             CommunicationId(0));
+  ASSERT_GT(healthy_key, cancelled_key);
+  auto healthy_clique = std::make_shared<LockableGpuClique>(
+      healthy_key, std::nullopt,
+      absl::btree_map<RankId, std::unique_ptr<Communicator>>{},
+      /*peer_access_enabled=*/false, std::make_shared<CancellationToken>());
+  auto cancelled_clique = std::make_shared<LockableGpuClique>(
+      cancelled_key, std::nullopt,
+      absl::btree_map<RankId, std::unique_ptr<Communicator>>{},
+      /*peer_access_enabled=*/false, std::make_shared<CancellationToken>());
+  cancelled_clique->Cancel();
+
+  AcquiredCliquesMap cliques_map;
+  cliques_map[healthy_key] =
+      std::make_shared<LockableGpuClique::Lock>(healthy_clique->Acquire());
+  cliques_map[cancelled_key] =
+      std::make_shared<LockableGpuClique::Lock>(cancelled_clique->Acquire());
+  CollectiveCliques cliques(std::move(cliques_map));
+
+  stream_executor::StreamExecutorAddressAllocator allocator(stream_executor);
+  BufferAllocations allocations({a, b}, /*device_ordinal=*/0, &allocator);
+  std::vector<BufferAllocation::Index> persistent_alloc_indices = {0, 1};
+  TestThunkParams thunk_params(stream_executor, &allocations, stream.get());
+  thunk_params.WithCommandBufferTraceStream(stream.get())
+      .WithPersistentAllocIndices(persistent_alloc_indices)
+      .WithCollectiveCliques(&cliques);
+
+  EXPECT_THAT(thunk.Initialize(thunk_params.InitializeParams()),
+              ::absl_testing::StatusIs(absl::StatusCode::kCancelled));
 }
 
 }  // namespace xla::gpu

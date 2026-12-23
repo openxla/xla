@@ -28,6 +28,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "tsl/platform/path.h"
+#include "xla/backends/gpu/collectives/gpu_cliques.h"
 #include "xla/backends/gpu/tests/collective_ops_e2e_test_base.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
@@ -475,6 +476,88 @@ TEST_F(CollectiveOpsCommandBufferTest, WhileWithAsyncAllReduce) {
                                      results[0]));
   EXPECT_TRUE(LiteralTestUtil::Equal(LiteralUtil::CreateR1<float>({4.0f, 8.0f}),
                                      results[1]));
+}
+
+TEST_F(CollectiveOpsCommandBufferTest,
+       AbortAllCliquesReleasesCapturedCollectiveCommandBuffer) {
+  constexpr absl::string_view kHloText = R"(
+  HloModule module, replica_count=2
+
+  add {
+    lhs = f32[] parameter(0)
+    rhs = f32[] parameter(1)
+    ROOT add = f32[] add(lhs, rhs)
+  }
+
+  ENTRY main {
+    data = f32[2] parameter(0)
+    ROOT ar = f32[2] all-reduce(data), replica_groups={{0,1}}, to_apply=add
+  }
+  )";
+
+  constexpr int64_t kNumReplicas = 2;
+  if (device_count() < kNumReplicas) {
+    GTEST_SKIP() << "Test requires at least " << kNumReplicas << " devices ("
+                 << device_count() << " available)";
+  }
+
+  ASSERT_OK_AND_ASSIGN(
+      tsl::testing::TemporaryDirectory dump_dir,
+      tsl::testing::TemporaryDirectory::CreateForCurrentTestcase());
+  HloModuleConfig config =
+      GetModuleConfigForTest(/*replica_count=*/kNumReplicas);
+  config.mutable_debug_options().set_xla_dump_to(dump_dir.path());
+  config.mutable_debug_options().clear_xla_gpu_enable_command_buffer();
+  config.mutable_debug_options().add_xla_gpu_enable_command_buffer(
+      DebugOptions::COLLECTIVES);
+  config.mutable_debug_options().set_xla_gpu_graph_min_graph_size(1);
+  config.mutable_debug_options().add_xla_disable_hlo_passes(
+      "collective-fusion");
+
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(kHloText, config));
+  ASSERT_OK(PreprocessModuleForTestRunner(module.get()));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<OpaqueExecutable> executable,
+                       CreateExecutable(std::move(module),
+                                        /*run_hlo_passes=*/true));
+
+  ASSERT_OK_AND_ASSIGN(CommandBufferThunkCounts counts,
+                       CountThunksInDump(dump_dir.path(), "kAllReduce"));
+  ASSERT_GE(counts.in_command_buffer, 1);
+  ASSERT_EQ(counts.outside_command_buffer, 0);
+
+  Literal input = LiteralUtil::CreateR1<float>({1.0f, 2.0f});
+  Literal expected = LiteralUtil::CreateR1<float>({2.0f, 4.0f});
+  // Run multiple iterations so iteration 1 warms up the collective and
+  // iterations 2-3 record, instantiate, and replay the captured CUDA graph
+  // (holding NCCL localPersistentRefs on the live GpuClique).
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_OK_AND_ASSIGN(
+        std::vector<Literal> first_results,
+        ExecuteReplicated(executable.get(), {{&input}, {&input}},
+                          /*run_hlo_passes=*/true));
+    ASSERT_EQ(first_results.size(), kNumReplicas);
+    EXPECT_TRUE(LiteralTestUtil::Equal(expected, first_results[0]));
+    EXPECT_TRUE(LiteralTestUtil::Equal(expected, first_results[1]));
+  }
+
+  // Keep `executable` alive so the captured CUDA graph (holding NCCL
+  // localPersistentRefs) is still tied to the live GpuClique. AbortAllCliques()
+  // must destroy pre-abort tied objects before calling ncclCommAbort(),
+  // otherwise NCCL deadlocks waiting for localPersistentRefs to drop to zero.
+  ASSERT_OK(gpu::AbortAllCliques());
+
+  // Re-executing the same live executable multiple times must cleanly recreate
+  // the clique, warm up, and recapture/replay the command buffer.
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_OK_AND_ASSIGN(
+        std::vector<Literal> recovery_results,
+        ExecuteReplicated(executable.get(), {{&input}, {&input}},
+                          /*run_hlo_passes=*/true));
+    ASSERT_EQ(recovery_results.size(), kNumReplicas);
+    EXPECT_TRUE(LiteralTestUtil::Equal(expected, recovery_results[0]));
+    EXPECT_TRUE(LiteralTestUtil::Equal(expected, recovery_results[1]));
+  }
 }
 
 }  // namespace
