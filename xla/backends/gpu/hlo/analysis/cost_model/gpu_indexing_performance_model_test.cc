@@ -48,7 +48,9 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/core/mlir_context_pool.h"
+#include "xla/hlo/analysis/indexing/symbolic_map.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
+#include "xla/hlo/analysis/tiling/tile.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
 #include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/analysis/tiling/tiling_util.h"
@@ -88,7 +90,25 @@ using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::Not;
 using ::testing::SizeIs;
+using ::testing::UnorderedElementsAre;
 using ::xla::xtile::BlockLevelParameters;
+
+absl::StatusOr<TiledHloComputation> TileWithSpace(
+    const HloFusionAdaptor& fusion, std::unique_ptr<TilingSpace> tiling_space,
+    absl::Span<const int64_t> tile_sizes) {
+  size_t expected_root_tiles = 0;
+  for (const HloInstructionAdaptor& root : fusion.GetRoots()) {
+    expected_root_tiles +=
+        root.shape().IsTuple() ? root.shape().tuple_shapes().size() : 1;
+  }
+  if (tiling_space->tiled_roots().size() != expected_root_tiles) {
+    return absl::InternalError(
+        "Expected tiling_space->tiled_roots().size() to match the fusion "
+        "root count.");
+  }
+  ABSL_RETURN_IF_ERROR(tiling_space->AssignTileSizes(tile_sizes));
+  return TiledHloComputation::Tile(fusion, std::move(tiling_space));
+}
 
 class GpuIndexingPerformanceModelTest : public HloHardwareIndependentTestBase {
  public:
@@ -4526,6 +4546,490 @@ ENTRY main {
   for (const TiledRunTimeData& candidate : candidates) {
     EXPECT_LE(candidate.runtime_data.shared_memory_per_block_bytes, 4096);
   }
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       EstimateRunTimeForTiledHloComputationNumTilesPerPidPartialLastProgram) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule m
+
+fused_computation {
+  p0 = f32[10,256] parameter(0)
+  e0 = f32[10,256] exponential(p0)
+  e1 = f32[10,256] exponential(e0)
+  e2 = f32[10,256] exponential(e1)
+  ROOT e3 = f32[10,256] exponential(e2)
+}
+
+ENTRY main {
+  p0 = f32[10,256] parameter(0)
+  ROOT fusion = f32[10,256] fusion(p0), kind=kCustom, calls=fused_computation
+}
+)hlo"));
+  HloInstruction* fusion = module->entry_computation()->root_instruction();
+  const HloInstruction* root = fusion->fused_expression_root();
+  std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
+      HloFusionAdaptor::ForInstruction(fusion);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(TiledHloComputation tiled_computation,
+                       TileWithSpace(*fusion_adaptor, std::move(space),
+                                     /*tile_sizes=*/{1, 256}));
+
+  BlockLevelParameters params_1;
+  params_1.num_warps = 1;
+  params_1.num_tiles_per_pid = 1;
+  ASSERT_OK_AND_ASSIGN(
+      EstimateRunTimeData result_1,
+      indexing_cost_model_.EstimateRunTimeForTiledHloComputation(
+          *fusion_adaptor, tiled_computation, params_1));
+
+  // 10 tiles with num_tiles_per_pid = 4 launches 3 programs (4 + 4 + 2 valid
+  // tiles). Work counts stay at 10 tiles (not 12 or 3), while fewer active
+  // blocks on an 84-core GPU increase execution time.
+  BlockLevelParameters params_4;
+  params_4.num_warps = 1;
+  params_4.num_tiles_per_pid = 4;
+  ASSERT_OK_AND_ASSIGN(
+      EstimateRunTimeData result_4,
+      indexing_cost_model_.EstimateRunTimeForTiledHloComputation(
+          *fusion_adaptor, tiled_computation, params_4));
+
+  const int64_t exp_flops = indexing_cost_model_.FlopsPerElement(root);
+  ASSERT_GT(exp_flops, 0);
+  const int64_t expected_flops = 4 * 10 * 256 * exp_flops;
+  const int64_t expected_bytes_read = 10 * 256 * 4;
+  EXPECT_EQ(result_1.flops, expected_flops);
+  EXPECT_EQ(result_4.flops, expected_flops);
+  EXPECT_EQ(result_1.bytes_read, expected_bytes_read);
+  EXPECT_EQ(result_4.bytes_read, expected_bytes_read);
+  ASSERT_GT(result_1.compute_time, result_1.read_time + result_1.write_time);
+  EXPECT_GT(result_4.exec_time, result_1.exec_time);
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       EstimateRunTimeForTiledHloComputationTupleRootScanCountsScanIterations) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule m
+
+add {
+  p0 = f32[64] parameter(0)
+  p1 = f32[64] parameter(1)
+  sum = f32[64] add(p0, p1)
+  ROOT tuple = (f32[64], f32[64]) tuple(sum, sum)
+}
+
+scan_fusion {
+  p0 = f32[64,16] parameter(0)
+  init = f32[64] parameter(1)
+  ROOT scan = (f32[64,16], f32[64]) scan(p0, init), dimensions={1},
+    num_carries=1, is_associative=true, to_apply=add
+}
+
+ENTRY main {
+  p0 = f32[64,16] parameter(0)
+  init = f32[64] parameter(1)
+  ROOT fusion = (f32[64,16], f32[64]) fusion(p0, init), kind=kCustom,
+    calls=scan_fusion
+}
+)hlo"));
+  HloInstruction* fusion = module->entry_computation()->root_instruction();
+  const HloInstruction* scan = fusion->fused_expression_root();
+  std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
+      HloFusionAdaptor::ForInstruction(fusion);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  // 8 parallel tiles (64 / 8) * 4 sequential scan iterations (16 / 4) = 32
+  // root tile executions.
+  ASSERT_OK_AND_ASSIGN(TiledHloComputation tiled_computation,
+                       TileWithSpace(*fusion_adaptor, std::move(space),
+                                     /*tile_sizes=*/{8, 4}));
+
+  BlockLevelParameters params;
+  params.num_warps = 1;
+  ASSERT_OK_AND_ASSIGN(
+      EstimateRunTimeData result,
+      indexing_cost_model_.EstimateRunTimeForTiledHloComputation(
+          *fusion_adaptor, tiled_computation, params));
+
+  const int64_t num_root_executions = 8 * 4;
+  const int64_t scan_flops = indexing_cost_model_.FlopsPerElement(scan);
+  ASSERT_GT(scan_flops, 0);
+  EXPECT_EQ(result.flops, scan_flops * (8 * 4) * num_root_executions);
+  EXPECT_EQ(result.bytes_read, (4 * 8 * 4 + 4 * 8) * num_root_executions);
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       EstimateRunTimeForTiledHloComputationDotAnchorWithEpilogue) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule m
+
+fused_computation {
+  lhs = f32[64,32] parameter(0)
+  rhs = f32[32,64] parameter(1)
+  dot = f32[64,64] dot(lhs, rhs),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  ROOT slice = f32[32,64] slice(dot), slice={[0:32], [0:64]}
+}
+
+ENTRY main {
+  lhs = f32[64,32] parameter(0)
+  rhs = f32[32,64] parameter(1)
+  ROOT fusion = f32[32,64] fusion(lhs, rhs), kind=kCustom,
+    calls=fused_computation
+}
+)hlo"));
+  HloInstruction* fusion = module->entry_computation()->root_instruction();
+  const HloInstruction* slice = fusion->fused_expression_root();
+  const HloInstruction* dot = slice->operand(0);
+  std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
+      HloFusionAdaptor::ForInstruction(fusion);
+
+  auto space = std::make_unique<TilingSpace>(&mlir_context_);
+  space->AppendDimension(dot, /*dim_position=*/0, /*dim_size=*/64,
+                         TilingSpace::DimensionSemantics::kParallel);
+  space->AppendDimension(dot, /*dim_position=*/1, /*dim_size=*/64,
+                         TilingSpace::DimensionSemantics::kParallel);
+  space->AppendDimension(dot, /*dim_position=*/2, /*dim_size=*/32,
+                         TilingSpace::DimensionSemantics::kSequential);
+  const int64_t num_dims = space->num_dimensions();
+  space->AppendRootTile(OpTile(
+      *space,
+      {GetDefaultDimTile(TiledDimId(0),
+                         CreateSymbolExpr(0, num_dims, &mlir_context_), 32),
+       GetDefaultDimTile(TiledDimId(1),
+                         CreateSymbolExpr(1, num_dims, &mlir_context_), 64)}));
+
+  // dot[64,64] with [16,16] tiles has 16 schedule tiles (2 K iterations each),
+  // whereas slice[32,64] has only 8 tiles.
+  ASSERT_OK_AND_ASSIGN(TiledHloComputation tiled_computation,
+                       TileWithSpace(*fusion_adaptor, std::move(space),
+                                     /*tile_sizes=*/{16, 16, 16}));
+
+  BlockLevelParameters params;
+  params.num_warps = 4;
+  ASSERT_OK_AND_ASSIGN(
+      EstimateRunTimeData result,
+      indexing_cost_model_.EstimateRunTimeForTiledHloComputation(
+          *fusion_adaptor, tiled_computation, params));
+
+  const int64_t dot_flops = indexing_cost_model_.FlopsPerElement(dot);
+  ASSERT_GT(dot_flops, 0);
+  EXPECT_EQ(result.flops, 16 * (16 * 16) * dot_flops);
+  EXPECT_EQ(result.bytes_read, 16 * 2 * (16 * 16 * 4 + 16 * 16 * 4));
+}
+
+TEST_F(
+    GpuIndexingPerformanceModelTest,
+    EstimateRunTimeForTiledHloComputationHeterogeneousMultiOutputOrderIndependent) {
+  auto estimate_for_order =
+      [&](bool reverse_roots) -> absl::StatusOr<EstimateRunTimeData> {
+    SCOPED_TRACE(reverse_roots ? "reversed roots" : "forward roots");
+    std::string hlo = absl::Substitute(
+        R"hlo(
+HloModule m
+
+add {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT add = f32[] add(lhs, rhs)
+}
+
+fused_computation {
+  p0 = f32[64,32] parameter(0)
+  abs = f32[64,32] abs(p0)
+  zero = f32[] constant(0)
+  row_sum = f32[64] reduce(abs, zero), dimensions={1}, to_apply=add
+  col_sum = f32[32] reduce(abs, zero), dimensions={0}, to_apply=add
+  ROOT tuple = $0 tuple($1)
+}
+
+ENTRY main {
+  p0 = f32[64,32] parameter(0)
+  ROOT fusion = $0 fusion(p0), kind=kCustom, calls=fused_computation
+}
+)hlo",
+        reverse_roots ? "(f32[32], f32[64])" : "(f32[64], f32[32])",
+        reverse_roots ? "col_sum, row_sum" : "row_sum, col_sum");
+
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<VerifiedHloModule> module,
+                          ParseAndReturnVerifiedModule(hlo));
+    HloInstruction* fusion = module->entry_computation()->root_instruction();
+    const HloInstruction* tuple = fusion->fused_expression_root();
+    const HloInstruction* row_sum =
+        reverse_roots ? tuple->operand(1) : tuple->operand(0);
+    const HloInstruction* col_sum =
+        reverse_roots ? tuple->operand(0) : tuple->operand(1);
+    const HloInstruction* abs_inst = row_sum->operand(0);
+    std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
+        HloFusionAdaptor::ForInstruction(fusion);
+
+    auto space = std::make_unique<TilingSpace>(&mlir_context_);
+    space->AppendDimension(abs_inst, /*dim_position=*/0, /*dim_size=*/64,
+                           TilingSpace::DimensionSemantics::kParallel);
+    space->AppendDimension(abs_inst, /*dim_position=*/1, /*dim_size=*/32,
+                           TilingSpace::DimensionSemantics::kParallel);
+    space->AppendDimension(row_sum, /*dim_position=*/1, /*dim_size=*/32,
+                           TilingSpace::DimensionSemantics::kSequential);
+    space->AppendDimension(col_sum, /*dim_position=*/1, /*dim_size=*/64,
+                           TilingSpace::DimensionSemantics::kSequential);
+    const int64_t num_dims = space->num_dimensions();
+    OpTile row_tile(
+        *space,
+        {GetDefaultDimTile(TiledDimId(0),
+                           CreateSymbolExpr(0, num_dims, &mlir_context_), 64)});
+    OpTile col_tile(
+        *space,
+        {GetDefaultDimTile(TiledDimId(1),
+                           CreateSymbolExpr(1, num_dims, &mlir_context_), 32)});
+    if (reverse_roots) {
+      space->AppendRootTile(std::move(col_tile));
+      space->AppendRootTile(std::move(row_tile));
+    } else {
+      space->AppendRootTile(std::move(row_tile));
+      space->AppendRootTile(std::move(col_tile));
+    }
+
+    // abs[64,32] with [16,16] tiles gives 8 schedule tiles (row_sum has 4 tiles
+    // and col_sum has 2 tiles).
+    ABSL_ASSIGN_OR_RETURN(TiledHloComputation tiled_computation,
+                          TileWithSpace(*fusion_adaptor, std::move(space),
+                                        /*tile_sizes=*/{16, 16, 32, 64}));
+
+    BlockLevelParameters params;
+    params.num_warps = 1;
+    ABSL_ASSIGN_OR_RETURN(
+        EstimateRunTimeData result,
+        indexing_cost_model_.EstimateRunTimeForTiledHloComputation(
+            *fusion_adaptor, tiled_computation, params));
+
+    const int64_t expected_flops =
+        8 *
+        (16 * indexing_cost_model_.FlopsPerElement(row_sum) +
+         16 * indexing_cost_model_.FlopsPerElement(col_sum) +
+         (16 * 32 + 64 * 16) * indexing_cost_model_.FlopsPerElement(abs_inst));
+    EXPECT_EQ(result.flops, expected_flops);
+    EXPECT_EQ(result.bytes_read, 8 * (16 * 32 + 64 * 16) * 4);
+    EXPECT_EQ(result.bytes_written, (64 + 32) * 4);
+    return result;
+  };
+
+  ASSERT_OK_AND_ASSIGN(EstimateRunTimeData forward,
+                       estimate_for_order(/*reverse_roots=*/false));
+  ASSERT_OK_AND_ASSIGN(EstimateRunTimeData reversed,
+                       estimate_for_order(/*reverse_roots=*/true));
+  EXPECT_EQ(forward.exec_time, reversed.exec_time);
+}
+
+TEST_F(
+    GpuIndexingPerformanceModelTest,
+    EstimateRunTimeForTiledHloComputationVariadicCollectiveUsesScheduleTileCount) {
+  auto estimate_for_order =
+      [&](bool reverse_roots) -> absl::StatusOr<EstimateRunTimeData> {
+    SCOPED_TRACE(reverse_roots ? "reversed roots" : "forward roots");
+    std::string hlo = absl::Substitute(
+        R"hlo(
+HloModule m
+
+fused_computation {
+  p0 = f32[1,64] parameter(0)
+  p1 = f32[1,32] parameter(1)
+  ag = (f32[2,64], f32[2,32]) all-gather(p0, p1),
+    replica_groups={{0,1}}, dimensions={0}
+  gte0 = f32[2,64] get-tuple-element(ag), index=0
+  gte1 = f32[2,32] get-tuple-element(ag), index=1
+  c0 = f32[2,64] abs(gte0)
+  c1 = f32[2,32] abs(gte1)
+  ROOT tuple = $0 tuple($1)
+}
+
+ENTRY main {
+  p0 = f32[1,64] parameter(0)
+  p1 = f32[1,32] parameter(1)
+  ROOT fusion = $0 fusion(p0, p1), kind=kCustom, calls=fused_computation
+}
+)hlo",
+        reverse_roots ? "(f32[2,32], f32[2,64])" : "(f32[2,64], f32[2,32])",
+        reverse_roots ? "c1, c0" : "c0, c1");
+
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<VerifiedHloModule> module,
+                          ParseAndReturnVerifiedModule(hlo));
+    HloInstruction* fusion = module->entry_computation()->root_instruction();
+    const HloInstruction* tuple = fusion->fused_expression_root();
+    const HloInstruction* c0 =
+        reverse_roots ? tuple->operand(1) : tuple->operand(0);
+    const HloInstruction* c1 =
+        reverse_roots ? tuple->operand(0) : tuple->operand(1);
+    const HloInstruction* p0 =
+        fusion->fused_instructions_computation()->parameter_instruction(0);
+    std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
+        HloFusionAdaptor::ForInstruction(fusion);
+
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> space,
+                          TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+    // 2 peers * max(4, 2) = 8 zipped tiles (<= 16 blocks so RTX A6000 DRAM
+    // bandwidth scales with schedule.num_pids rather than saturating).
+    ABSL_ASSIGN_OR_RETURN(TiledHloComputation tiled_computation,
+                          TileWithSpace(*fusion_adaptor, std::move(space),
+                                        /*tile_sizes=*/{1, 16, 1, 16}));
+
+    BlockLevelParameters params;
+    params.num_warps = 1;
+    ABSL_ASSIGN_OR_RETURN(
+        EstimateRunTimeData result,
+        indexing_cost_model_.EstimateRunTimeForTiledHloComputation(
+            *fusion_adaptor, tiled_computation, params));
+
+    const int64_t expected_flops =
+        8 * (16 * indexing_cost_model_.FlopsPerElement(c0) +
+             16 * indexing_cost_model_.FlopsPerElement(c1));
+    EXPECT_EQ(result.flops, expected_flops);
+    EXPECT_EQ(result.bytes_read, 8 * (16 + 16) * 4);
+    EXPECT_EQ(result.bytes_written, (2 * 64 + 2 * 32) * 4);
+    const absl::Duration expected_read_time =
+        GpuPerformanceModelBase::ReadTimeWithDRAMHeuristic(
+            device_info_, /*num_blocks=*/8, /*n_bytes_net=*/64 * 4,
+            /*n_bytes_total=*/8 * 16 * 4, p0->shape().element_type(),
+            /*hbm_bandwidth_utilization_rate=*/1.0) +
+        GpuPerformanceModelBase::ReadTimeWithDRAMHeuristic(
+            device_info_, /*num_blocks=*/8, /*n_bytes_net=*/32 * 4,
+            /*n_bytes_total=*/8 * 16 * 4, p0->shape().element_type(),
+            /*hbm_bandwidth_utilization_rate=*/1.0);
+    EXPECT_EQ(result.read_time, expected_read_time);
+    return result;
+  };
+
+  ASSERT_OK_AND_ASSIGN(EstimateRunTimeData forward,
+                       estimate_for_order(/*reverse_roots=*/false));
+  ASSERT_OK_AND_ASSIGN(EstimateRunTimeData reversed,
+                       estimate_for_order(/*reverse_roots=*/true));
+  EXPECT_EQ(forward.exec_time, reversed.exec_time);
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       EstimateRunTimeForTiledHloComputationDotUsesScheduleNumTilesForWaves) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule m
+
+fused_computation {
+  lhs = bf16[4096,1024] parameter(0)
+  rhs = bf16[1024,4096] parameter(1)
+  ROOT dot = bf16[4096,4096] dot(lhs, rhs),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}
+}
+
+ENTRY main {
+  lhs = bf16[4096,1024] parameter(0)
+  rhs = bf16[1024,4096] parameter(1)
+  ROOT fusion = bf16[4096,4096] fusion(lhs, rhs), kind=kCustom,
+    calls=fused_computation
+}
+)hlo"));
+  HloInstruction* fusion = module->entry_computation()->root_instruction();
+  std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
+      HloFusionAdaptor::ForInstruction(fusion);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  // 32 * 32 = 1024 dot tiles; with num_tiles_per_pid = 4, num_pids = 256 while
+  // LaunchConfig.threadblock_count still uses schedule.num_tiles (1024).
+  ASSERT_OK_AND_ASSIGN(TiledHloComputation tiled_computation,
+                       TileWithSpace(*fusion_adaptor, std::move(space),
+                                     /*tile_sizes=*/{128, 128, 32}));
+
+  BlockLevelParameters params_1;
+  params_1.num_warps = 4;
+  params_1.num_stages = 2;
+  params_1.num_tiles_per_pid = 1;
+  ASSERT_OK_AND_ASSIGN(
+      EstimateRunTimeData result_1,
+      indexing_cost_model_.EstimateRunTimeForTiledHloComputation(
+          *fusion_adaptor, tiled_computation, params_1));
+  ASSERT_NE(result_1.exec_time, absl::InfiniteDuration());
+  ASSERT_GT(result_1.compute_utilization, 0.0);
+
+  BlockLevelParameters params_4 = params_1;
+  params_4.num_tiles_per_pid = 4;
+  ASSERT_OK_AND_ASSIGN(
+      EstimateRunTimeData result_4,
+      indexing_cost_model_.EstimateRunTimeForTiledHloComputation(
+          *fusion_adaptor, tiled_computation, params_4));
+
+  EXPECT_EQ(result_4.flops, result_1.flops);
+  EXPECT_EQ(result_4.bytes_read, result_1.bytes_read);
+  EXPECT_EQ(result_4.exec_time, result_1.exec_time);
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       TryFindTopKBestTilingsForFusionAsyncSkipsUnschedulableCandidates) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule m
+
+fused_computation {
+  p0 = f32[2] parameter(0)
+  p1 = f32[2] parameter(1)
+  ag = (f32[4], f32[4]) all-gather(p0, p1),
+    replica_groups={{0,1}}, dimensions={0}
+  gte0 = f32[4] get-tuple-element(ag), index=0
+  gte1 = f32[4] get-tuple-element(ag), index=1
+  s0 = f32[3] slice(gte0), slice={[0:3]}
+  ROOT tuple = (f32[3], f32[4]) tuple(s0, gte1)
+}
+
+ENTRY main {
+  p0 = f32[2] parameter(0)
+  p1 = f32[2] parameter(1)
+  ROOT fusion = (f32[3], f32[4]) fusion(p0, p1), kind=kCustom,
+    calls=fused_computation
+}
+)hlo"));
+  HloInstruction* fusion = module->entry_computation()->root_instruction();
+  std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
+      HloFusionAdaptor::ForInstruction(fusion);
+
+  // Tile size 1 on s0[3] divides the per-rank size (2) so tiling succeeds, but
+  // produces 3 blocks, which is not a multiple of the 2 peers, so GetSchedule
+  // fails.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(TiledHloComputation unschedulable_tiled,
+                       TileWithSpace(*fusion_adaptor, std::move(space),
+                                     /*tile_sizes=*/{1, 2}));
+  BlockLevelParameters params;
+  params.num_warps = 1;
+  ASSERT_THAT(indexing_cost_model_.EstimateRunTimeForTiledHloComputation(
+                  *fusion_adaptor, unschedulable_tiled, params),
+              absl_testing::StatusIs(
+                  absl::StatusCode::kUnimplemented,
+                  HasSubstr("not a multiple of the number of peers")));
+
+  // Candidate search must skip the unschedulable candidates instead of failing,
+  // and keep the schedulable tile size 2 on s0[3] (2 blocks = 1 per peer).
+  ASSERT_OK_AND_ASSIGN(
+      TopKTiledRunTimeDataOrError top_k_result,
+      indexing_cost_model_
+          .TryFindTopKBestTilingsForFusionAsync(*fusion_adaptor, /*top_k=*/100)
+          .Await());
+  ASSERT_TRUE((std::holds_alternative<absl::InlinedVector<TiledRunTimeData, 4>>(
+      top_k_result)));
+  const auto& candidates =
+      std::get<absl::InlinedVector<TiledRunTimeData, 4>>(top_k_result);
+  auto output_tiles_are = [](auto matcher) {
+    return Field(&TiledRunTimeData::block_level_parameters,
+                 Field(&BlockLevelParameters::output_tile_sizes, matcher));
+  };
+  EXPECT_THAT(
+      candidates,
+      UnorderedElementsAre(
+          output_tiles_are(ElementsAre(ElementsAre(2), ElementsAre(1))),
+          output_tiles_are(ElementsAre(ElementsAre(2), ElementsAre(2)))));
 }
 
 }  // namespace

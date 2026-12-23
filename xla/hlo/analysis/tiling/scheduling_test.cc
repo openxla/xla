@@ -36,11 +36,13 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "mlir/IR/MLIRContext.h"
+#include "xla/hlo/analysis/indexing/symbolic_map.h"
 #include "xla/hlo/analysis/indexing_test_utils.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/tiling/tile.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
 #include "xla/hlo/analysis/tiling/tiling_space.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
@@ -1282,5 +1284,76 @@ INSTANTIATE_TEST_SUITE_P(
          "divisible by num_groups"},
     }),
     [](const auto& info) { return info.param.name; });
+
+TEST_F(SchedulingTest, GetScheduleRejectsInvalidInputs) {
+  const std::string hlo = MakeNegateHlo(/*rows=*/2, /*cols=*/4);
+  ASSERT_OK_AND_ASSIGN(const TiledHloComputation concrete,
+                       ParseAndTile(hlo, {1, 32}));
+  EXPECT_THAT(GetSchedule(concrete, /*num_tiles_per_pid=*/0),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("num_tiles_per_pid")));
+  EXPECT_THAT(GetSchedule(concrete, /*num_tiles_per_pid=*/-1),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("num_tiles_per_pid")));
+
+  ASSERT_OK_AND_ASSIGN(const TiledHloComputation symbolic, ParseAndTile(hlo));
+  EXPECT_THAT(GetSchedule(symbolic),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("tile sizes to be assigned")));
+}
+
+TEST_F(SchedulingTest, GetScheduleNonAnchorDotRootSkipsPermutation) {
+  HloInstruction* fusion = ParseAndGetRoot(R"hlo(
+    fusion {
+      lhs = f32[32,16] parameter(0)
+      rhs = f32[16,64] parameter(1)
+      ROOT dot = f32[32,64] dot(lhs, rhs),
+        lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    }
+    ENTRY main {
+      lhs = f32[32,16] parameter(0)
+      rhs = f32[16,64] parameter(1)
+      ROOT fusion = f32[32,64] fusion(lhs, rhs), kind=kCustom, calls=fusion
+    })hlo");
+  const HloComputation* fused = fusion->fused_instructions_computation();
+  const HloInstruction* lhs = fused->parameter_instruction(0);
+  const HloInstruction* rhs = fused->parameter_instruction(1);
+  const HloInstruction* dot = fused->root_instruction();
+  std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
+      HloFusionAdaptor::ForInstruction(fusion);
+
+  auto space = std::make_unique<TilingSpace>(&mlir_context_);
+  // Own the parallel dimensions on non-root parameters so `dot` has no entries
+  // for its output dimensions in the tiling space.
+  space->AppendDimension(lhs, /*dim_position=*/0, /*dim_size=*/32,
+                         TilingSpace::DimensionSemantics::kParallel);
+  space->AppendDimension(rhs, /*dim_position=*/1, /*dim_size=*/64,
+                         TilingSpace::DimensionSemantics::kParallel);
+  // Register `dot`'s contracting dimension at dim_position=2 for tile
+  // propagation.
+  space->AppendDimension(dot, /*dim_position=*/2, /*dim_size=*/16,
+                         TilingSpace::DimensionSemantics::kSequential);
+  const int64_t num_dims = space->num_dimensions();
+  space->AppendRootTile(OpTile(
+      *space,
+      {GetDefaultDimTile(TiledDimId(0),
+                         CreateSymbolExpr(0, num_dims, &mlir_context_), 32),
+       GetDefaultDimTile(TiledDimId(1),
+                         CreateSymbolExpr(1, num_dims, &mlir_context_), 64)}));
+  ASSERT_OK(space->AssignTileSizes({16, 16, 16}));
+
+  ASSERT_OK_AND_ASSIGN(
+      TiledHloComputation tiled_computation,
+      TiledHloComputation::Tile(*fusion_adaptor, std::move(space)));
+  tiled_computation.Simplify();
+  tiled_computation.SortInstructionsPostOrder();
+
+  // ByteSizeOf(lhs) < ByteSizeOf(rhs) would trigger an M/N swap if `dot` owned
+  // its parallel dimensions; instead the swap is skipped and row-major order is
+  // preserved.
+  EXPECT_THAT(GetSchedule(tiled_computation),
+              IsOkAndHolds(MatchSchedule(
+                  "d0 -> pid / 4, d1 -> pid mod 4, num_pids=8, num_tiles=8")));
+}
 
 }  // namespace xla
