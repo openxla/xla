@@ -42,6 +42,7 @@ package(
         "//tensorflow/core/platform:__subpackages__",
         "//tensorflow/core/tfrt:__subpackages__",
         # tensorflow/compiler/xla/pjrt:metrics depends on this package
+        "//xla/backends/cpu:__pkg__",
         "//xla/backends/cpu/core:__subpackages__",
         "//xla/backends/gpu/core:__subpackages__",
         "//xla/pjrt:__subpackages__",
