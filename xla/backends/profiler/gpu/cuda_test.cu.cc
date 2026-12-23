@@ -27,12 +27,14 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/base/thread_annotations.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/debugging/leak_check.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
@@ -918,6 +920,523 @@ absl::Status ExecuteCrossContextWorkloadDuringProfilerSubscribe(
           "(worker_step=%s, completed_iters=%d)",
           attempt, max_profiler_sessions,
           CrossContextWorkerStepName(deadlocked_step), deadlocked_iters));
+    }
+
+    CUresult iter_err = state->worker_cu_err.load(std::memory_order_acquire);
+    if (iter_err != CUDA_SUCCESS) {
+      return stream_executor::cuda::ToStatus(iter_err, "worker loop");
+    }
+    if (!state->keep_going.load(std::memory_order_acquire)) {
+      break;
+    }
+  }
+
+  return absl::OkStatus();
+}
+
+namespace {
+
+// Reusable two-thread barrier that wakes waiters immediately on Cancel().
+class StoppableTwoThreadBarrier {
+ public:
+  bool Wait() {
+    absl::MutexLock lock(mu_);
+    if (cancelled_) {
+      return false;
+    }
+    const uint64_t my_gen = generation_;
+    if (++arrived_ == 2) {
+      arrived_ = 0;
+      ++generation_;
+      return true;
+    }
+    auto ready_or_cancelled = [this, my_gen]()
+                                  ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+                                    return cancelled_ || generation_ != my_gen;
+                                  };
+    mu_.Await(absl::Condition(&ready_or_cancelled));
+    return !cancelled_;
+  }
+
+  void Cancel() {
+    absl::MutexLock lock(mu_);
+    cancelled_ = true;
+  }
+
+ private:
+  absl::Mutex mu_;
+  int arrived_ ABSL_GUARDED_BY(mu_) = 0;
+  uint64_t generation_ ABSL_GUARDED_BY(mu_) = 0;
+  bool cancelled_ ABSL_GUARDED_BY(mu_) = false;
+};
+
+absl::string_view HostRendezvousRankAStepName(int step) {
+  switch (step) {
+    case 0:
+      return "init";
+    case 1:
+      return "ctx_a_cuLaunchKernel(wait_peer_rank)";
+    case 2:
+      return "ctx_a_cuEventRecord_and_cuStreamWaitEvent_before_rendezvous";
+    case 3:
+      return "host_rendezvous_join";
+    case 4:
+      return "ctx_a_cuStreamSynchronize";
+    default:
+      return "unknown";
+  }
+}
+
+absl::string_view HostRendezvousRankBStepName(int step) {
+  switch (step) {
+    case 0:
+      return "init";
+    case 1:
+      return "host_rendezvous_join_waiting_for_rank_a";
+    case 2:
+      return "ctx_b_cuLaunchKernel(signal_peer_rank)";
+    case 3:
+      return "ctx_b_cuStreamSynchronize";
+    default:
+      return "unknown";
+  }
+}
+
+struct HostRendezvousAttemptState {
+  CUcontext ctx_a = nullptr;
+  CUcontext ctx_b = nullptr;
+  void* host_flag = nullptr;
+  CUdeviceptr dev_flag_a = 0;
+  CUdeviceptr dev_flag_b = 0;
+  CUfunction fn_wait_a = nullptr;
+  CUfunction fn_signal_b = nullptr;
+  CUstream stream_a = nullptr;
+  CUstream stream_a_aux = nullptr;
+  CUevent ev_a = nullptr;
+  CUstream stream_b = nullptr;
+  uint64_t safety_limit_cycles = 0;
+
+  StoppableTwoThreadBarrier iter_start_barrier;
+  StoppableTwoThreadBarrier collective_rendezvous;
+  StoppableTwoThreadBarrier iter_end_barrier;
+
+  std::atomic<bool> stop{false};
+  std::atomic<bool> in_active_window{false};
+  std::atomic<int> rank_a_step{0};
+  std::atomic<int> rank_b_step{0};
+  std::atomic<uint64_t> completed_iters{0};
+  std::atomic<CUresult> worker_cu_err{CUDA_SUCCESS};
+  std::atomic<bool> keep_going{true};
+
+  absl::Notification warmup_done;
+  absl::Notification rank_a_done;
+  absl::Notification rank_b_done;
+  absl::Notification session_done;
+
+  void CancelBarriers() {
+    iter_start_barrier.Cancel();
+    collective_rendezvous.Cancel();
+    iter_end_barrier.Cancel();
+  }
+};
+
+void RunHostRendezvousRankA(std::shared_ptr<HostRendezvousAttemptState> state) {
+  absl::LeakCheckDisabler leak_disabler;
+  absl::Cleanup notify_done = [&]() {
+    state->in_active_window.store(false, std::memory_order_release);
+    if (!state->warmup_done.HasBeenNotified()) {
+      state->warmup_done.Notify();
+    }
+    state->rank_a_done.Notify();
+  };
+
+  auto fail_rank_a = [&](CUresult err) {
+    CUresult expected = CUDA_SUCCESS;
+    state->worker_cu_err.compare_exchange_strong(expected, err,
+                                                 std::memory_order_acq_rel);
+    state->stop.store(true, std::memory_order_release);
+    state->CancelBarriers();
+  };
+
+  CUresult err = cuCtxSetCurrent(state->ctx_a);
+  if (err != CUDA_SUCCESS) {
+    fail_rank_a(err);
+    return;
+  }
+
+  void* wait_args[] = {&state->dev_flag_a, &state->safety_limit_cycles};
+  constexpr int kActiveWindowIters = 40;
+
+  while (state->iter_start_barrier.Wait()) {
+    if (state->stop.load(std::memory_order_acquire)) {
+      break;
+    }
+
+    *static_cast<volatile uint32_t*>(state->host_flag) = 0;
+    state->rank_a_step.store(1, std::memory_order_release);
+    err = cuLaunchKernel(state->fn_wait_a, 1, 1, 1, 1, 1, 1, 0, state->stream_a,
+                         wait_args, nullptr);
+    if (err != CUDA_SUCCESS) {
+      fail_rank_a(err);
+      return;
+    }
+
+    state->in_active_window.store(true, std::memory_order_release);
+    state->rank_a_step.store(2, std::memory_order_release);
+    for (int i = 0; i < kActiveWindowIters; ++i) {
+      if (state->stop.load(std::memory_order_acquire)) {
+        break;
+      }
+      err = cuEventRecord(state->ev_a, state->stream_a);
+      if (err == CUDA_SUCCESS) {
+        err = cuStreamWaitEvent(state->stream_a_aux, state->ev_a, 0);
+      }
+      if (err != CUDA_SUCCESS) {
+        fail_rank_a(err);
+        return;
+      }
+      absl::SleepFor(absl::Microseconds(250));
+    }
+
+    // Always complete the current iteration's rendezvous so Rank B launches
+    // SignalPeerRankKernel and releases the in-flight WaitPeerRankKernel.
+    state->rank_a_step.store(3, std::memory_order_release);
+    if (!state->collective_rendezvous.Wait()) {
+      break;
+    }
+
+    state->rank_a_step.store(4, std::memory_order_release);
+    err = cuStreamSynchronize(state->stream_a);
+    if (err == CUDA_SUCCESS) {
+      err = cuStreamSynchronize(state->stream_a_aux);
+    }
+    state->in_active_window.store(false, std::memory_order_release);
+    if (err != CUDA_SUCCESS) {
+      fail_rank_a(err);
+      return;
+    }
+
+    uint64_t completed =
+        state->completed_iters.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (completed == 2 && !state->warmup_done.HasBeenNotified()) {
+      state->warmup_done.Notify();
+    }
+    if (!state->iter_end_barrier.Wait()) {
+      break;
+    }
+  }
+}
+
+void RunHostRendezvousRankB(std::shared_ptr<HostRendezvousAttemptState> state) {
+  absl::LeakCheckDisabler leak_disabler;
+  absl::Cleanup notify_done = [&]() { state->rank_b_done.Notify(); };
+
+  auto fail_rank_b = [&](CUresult err) {
+    CUresult expected = CUDA_SUCCESS;
+    state->worker_cu_err.compare_exchange_strong(expected, err,
+                                                 std::memory_order_acq_rel);
+    state->stop.store(true, std::memory_order_release);
+    state->CancelBarriers();
+  };
+
+  CUresult err = cuCtxSetCurrent(state->ctx_b);
+  if (err != CUDA_SUCCESS) {
+    fail_rank_b(err);
+    return;
+  }
+
+  void* sig_args[] = {&state->dev_flag_b};
+
+  while (state->iter_start_barrier.Wait()) {
+    if (state->stop.load(std::memory_order_acquire)) {
+      break;
+    }
+
+    state->rank_b_step.store(1, std::memory_order_release);
+    if (!state->collective_rendezvous.Wait()) {
+      break;
+    }
+
+    state->rank_b_step.store(2, std::memory_order_release);
+    err = cuLaunchKernel(state->fn_signal_b, 1, 1, 1, 1, 1, 1, 0,
+                         state->stream_b, sig_args, nullptr);
+    if (err == CUDA_SUCCESS) {
+      state->rank_b_step.store(3, std::memory_order_release);
+      err = cuStreamSynchronize(state->stream_b);
+    }
+    if (err != CUDA_SUCCESS) {
+      fail_rank_b(err);
+      return;
+    }
+    if (!state->iter_end_barrier.Wait()) {
+      break;
+    }
+  }
+}
+
+}  // namespace
+
+absl::Status ExecuteHostRendezvousWorkloadDuringProfiler(
+    int max_profiler_sessions, absl::Duration session_timeout,
+    const HostRendezvousProfilerCallbacks& callbacks) {
+  absl::LeakCheckDisabler leak_disabler;
+  ABSL_RETURN_IF_ERROR(stream_executor::cuda::ToStatus(cuInit(0), "cuInit(0)"));
+
+  int driver_version = 0;
+  ABSL_RETURN_IF_ERROR(stream_executor::cuda::ToStatus(
+      cuDriverGetVersion(&driver_version), "cuDriverGetVersion"));
+  if (driver_version < 12050) {
+    return absl::CancelledError(absl::StrFormat(
+        "cuCtxCreate_v4 requires CUDA driver 12.5+, found %d", driver_version));
+  }
+
+  int num_devs = 0;
+  ABSL_RETURN_IF_ERROR(stream_executor::cuda::ToStatus(
+      cuDeviceGetCount(&num_devs), "cuDeviceGetCount"));
+  if (num_devs < 1) {
+    return absl::CancelledError("No CUDA devices available");
+  }
+
+  CUcontext saved_ctx = nullptr;
+  cuCtxGetCurrent(&saved_ctx);
+  absl::Cleanup restore_ctx = [saved_ctx]() { cuCtxSetCurrent(saved_ctx); };
+
+  CUdevice dev_a = 0;
+  CUdevice dev_b = 0;
+  ABSL_RETURN_IF_ERROR(stream_executor::cuda::ToStatus(cuDeviceGet(&dev_a, 0),
+                                                       "cuDeviceGet(0)"));
+  ABSL_RETURN_IF_ERROR(stream_executor::cuda::ToStatus(
+      cuDeviceGet(&dev_b, (num_devs > 1) ? 1 : 0), "cuDeviceGet(peer)"));
+
+  int clock_rate_khz = 0;
+  absl::Status clock_status = stream_executor::cuda::ToStatus(
+      cuDeviceGetAttribute(&clock_rate_khz, CU_DEVICE_ATTRIBUTE_CLOCK_RATE,
+                           dev_a),
+      "cuDeviceGetAttribute(CLOCK_RATE)");
+  if (!clock_status.ok() || clock_rate_khz <= 0) {
+    clock_rate_khz = 2000000;
+  }
+
+  cudaKernel_t wait_kernel = nullptr;
+  ABSL_RETURN_IF_ERROR(stream_executor::cuda::ToStatus(
+      cudaGetKernel(&wait_kernel,
+                    reinterpret_cast<const void*>(WaitPeerRankKernel)),
+      "cudaGetKernel(WaitPeerRankKernel)"));
+  cudaKernel_t signal_kernel = nullptr;
+  ABSL_RETURN_IF_ERROR(stream_executor::cuda::ToStatus(
+      cudaGetKernel(&signal_kernel,
+                    reinterpret_cast<const void*>(SignalPeerRankKernel)),
+      "cudaGetKernel(SignalPeerRankKernel)"));
+
+  for (int attempt = 1; attempt <= max_profiler_sessions; ++attempt) {
+    if (callbacks.before_context_creation) {
+      cuCtxSetCurrent(nullptr);
+      callbacks.before_context_creation();
+    }
+
+    auto state = std::make_shared<HostRendezvousAttemptState>();
+    state->safety_limit_cycles =
+        static_cast<uint64_t>(
+            absl::ToInt64Milliseconds(session_timeout + absl::Seconds(3))) *
+        static_cast<uint64_t>(clock_rate_khz);
+
+    absl::Cleanup state_cleanup = [state]() {
+      if (state->ctx_b != nullptr) {
+        cuCtxSetCurrent(state->ctx_b);
+        if (state->stream_b != nullptr) {
+          cuStreamDestroy(state->stream_b);
+        }
+        cuCtxDestroy(state->ctx_b);
+      }
+      if (state->ctx_a != nullptr) {
+        cuCtxSetCurrent(state->ctx_a);
+        if (state->ev_a != nullptr) {
+          cuEventDestroy(state->ev_a);
+        }
+        if (state->stream_a_aux != nullptr) {
+          cuStreamDestroy(state->stream_a_aux);
+        }
+        if (state->stream_a != nullptr) {
+          cuStreamDestroy(state->stream_a);
+        }
+        if (state->host_flag != nullptr) {
+          cuMemFreeHost(state->host_flag);
+        }
+        cuCtxDestroy(state->ctx_a);
+      }
+    };
+
+    ABSL_RETURN_IF_ERROR(stream_executor::cuda::ToStatus(
+        cuCtxCreate_v4(&state->ctx_a, /*ctxCreateParams=*/nullptr, /*flags=*/0,
+                       dev_a),
+        "cuCtxCreate_v4(ctx_a)"));
+    ABSL_RETURN_IF_ERROR(stream_executor::cuda::ToStatus(
+        cuCtxCreate_v4(&state->ctx_b, /*ctxCreateParams=*/nullptr, /*flags=*/0,
+                       dev_b),
+        "cuCtxCreate_v4(ctx_b)"));
+    ABSL_RETURN_IF_ERROR(stream_executor::cuda::ToStatus(
+        cuCtxSetCurrent(state->ctx_a), "cuCtxSetCurrent(ctx_a)"));
+    ABSL_RETURN_IF_ERROR(stream_executor::cuda::ToStatus(
+        cuMemHostAlloc(&state->host_flag, sizeof(uint32_t),
+                       CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP),
+        "cuMemHostAlloc"));
+    ABSL_RETURN_IF_ERROR(stream_executor::cuda::ToStatus(
+        cuMemHostGetDevicePointer(&state->dev_flag_a, state->host_flag, 0),
+        "cuMemHostGetDevicePointer(ctx_a)"));
+    ABSL_RETURN_IF_ERROR(stream_executor::cuda::ToStatus(
+        cuKernelGetFunction(&state->fn_wait_a, wait_kernel),
+        "cuKernelGetFunction(wait_kernel)"));
+    ABSL_RETURN_IF_ERROR(stream_executor::cuda::ToStatus(
+        cuStreamCreate(&state->stream_a, CU_STREAM_NON_BLOCKING),
+        "cuStreamCreate(stream_a)"));
+    ABSL_RETURN_IF_ERROR(stream_executor::cuda::ToStatus(
+        cuStreamCreate(&state->stream_a_aux, CU_STREAM_NON_BLOCKING),
+        "cuStreamCreate(stream_a_aux)"));
+    ABSL_RETURN_IF_ERROR(stream_executor::cuda::ToStatus(
+        cuEventCreate(&state->ev_a, CU_EVENT_DISABLE_TIMING),
+        "cuEventCreate(ev_a)"));
+
+    ABSL_RETURN_IF_ERROR(stream_executor::cuda::ToStatus(
+        cuCtxSetCurrent(state->ctx_b), "cuCtxSetCurrent(ctx_b)"));
+    ABSL_RETURN_IF_ERROR(stream_executor::cuda::ToStatus(
+        cuMemHostGetDevicePointer(&state->dev_flag_b, state->host_flag, 0),
+        "cuMemHostGetDevicePointer(ctx_b)"));
+    ABSL_RETURN_IF_ERROR(stream_executor::cuda::ToStatus(
+        cuKernelGetFunction(&state->fn_signal_b, signal_kernel),
+        "cuKernelGetFunction(signal_kernel)"));
+    ABSL_RETURN_IF_ERROR(stream_executor::cuda::ToStatus(
+        cuStreamCreate(&state->stream_b, CU_STREAM_NON_BLOCKING),
+        "cuStreamCreate(stream_b)"));
+
+    if (callbacks.before_workers_start) {
+      cuCtxSetCurrent(nullptr);
+      ABSL_RETURN_IF_ERROR(callbacks.before_workers_start());
+    }
+
+    std::thread rank_a(RunHostRendezvousRankA, state);
+    std::thread rank_b(RunHostRendezvousRankB, state);
+
+    auto stop_workers = [&](bool cancel_barriers) {
+      state->stop.store(true, std::memory_order_release);
+      if (cancel_barriers) {
+        state->CancelBarriers();
+      }
+      bool a_joined =
+          state->rank_a_done.WaitForNotificationWithTimeout(absl::Seconds(6));
+      bool b_joined =
+          state->rank_b_done.WaitForNotificationWithTimeout(absl::Seconds(6));
+      if (!a_joined || !b_joined) {
+        state->CancelBarriers();
+        if (!a_joined) {
+          a_joined = state->rank_a_done.WaitForNotificationWithTimeout(
+              absl::Seconds(4));
+        }
+        if (!b_joined) {
+          b_joined = state->rank_b_done.WaitForNotificationWithTimeout(
+              absl::Seconds(4));
+        }
+      }
+      if (a_joined) {
+        rank_a.join();
+      } else {
+        rank_a.detach();
+      }
+      if (b_joined) {
+        rank_b.join();
+      } else {
+        rank_b.detach();
+      }
+      return a_joined && b_joined;
+    };
+
+    if (!state->warmup_done.WaitForNotificationWithTimeout(absl::Seconds(10))) {
+      if (!stop_workers(/*cancel_barriers=*/true)) {
+        std::move(state_cleanup).Cancel();
+      }
+      return absl::DeadlineExceededError(
+          absl::StrFormat("Worker warmup timed out on attempt %d", attempt));
+    }
+
+    CUresult warmup_err = state->worker_cu_err.load(std::memory_order_acquire);
+    if (warmup_err != CUDA_SUCCESS) {
+      if (!stop_workers(/*cancel_barriers=*/true)) {
+        std::move(state_cleanup).Cancel();
+      }
+      return stream_executor::cuda::ToStatus(warmup_err, "worker warmup");
+    }
+
+    // Wait for Rank A to enter its active driver-API window before launching
+    // the profiler phase.
+    const absl::Time window_wait_deadline =
+        absl::Now() + absl::Milliseconds(50);
+    while (!state->in_active_window.load(std::memory_order_acquire) &&
+           absl::Now() < window_wait_deadline) {
+      absl::SleepFor(absl::Microseconds(50));
+    }
+    absl::SleepFor(absl::Microseconds((attempt * 97) % 1000));
+
+    std::thread profiler_thread(
+        [state, session_fn = callbacks.during_active_workload]() {
+          absl::LeakCheckDisabler thread_leak_disabler;
+          state->keep_going.store(session_fn ? session_fn() : true,
+                                  std::memory_order_release);
+          state->session_done.Notify();
+        });
+
+    bool finished =
+        state->session_done.WaitForNotificationWithTimeout(session_timeout);
+    bool deadlocked = false;
+    int deadlocked_rank_a_step = 0;
+    int deadlocked_rank_b_step = 0;
+    uint64_t deadlocked_iters = 0;
+
+    for (int extra_window = 0; !finished && extra_window < 2; ++extra_window) {
+      uint64_t it0 = state->completed_iters.load(std::memory_order_acquire);
+      if (state->session_done.WaitForNotificationWithTimeout(
+              absl::Milliseconds(500))) {
+        finished = true;
+        break;
+      }
+      uint64_t it1 = state->completed_iters.load(std::memory_order_acquire);
+      if (it1 == it0) {
+        deadlocked = true;
+        deadlocked_rank_a_step =
+            state->rank_a_step.load(std::memory_order_acquire);
+        deadlocked_rank_b_step =
+            state->rank_b_step.load(std::memory_order_acquire);
+        deadlocked_iters = it1;
+        break;
+      }
+    }
+    if (!finished && !deadlocked) {
+      deadlocked = true;
+      deadlocked_rank_a_step =
+          state->rank_a_step.load(std::memory_order_acquire);
+      deadlocked_rank_b_step =
+          state->rank_b_step.load(std::memory_order_acquire);
+      deadlocked_iters = state->completed_iters.load(std::memory_order_acquire);
+    }
+
+    const bool workers_joined = stop_workers(/*cancel_barriers=*/deadlocked);
+    const bool prof_joined =
+        state->session_done.WaitForNotificationWithTimeout(absl::Seconds(6));
+    if (prof_joined) {
+      profiler_thread.join();
+    } else {
+      profiler_thread.detach();
+    }
+    if (!(prof_joined && workers_joined)) {
+      std::move(state_cleanup).Cancel();
+    }
+
+    if (deadlocked) {
+      return absl::DeadlineExceededError(absl::StrFormat(
+          "Profiler session deadlocked on attempt %d/%d "
+          "(rank_a_step=%s, rank_b_step=%s, completed_iters=%d)",
+          attempt, max_profiler_sessions,
+          HostRendezvousRankAStepName(deadlocked_rank_a_step),
+          HostRendezvousRankBStepName(deadlocked_rank_b_step),
+          deadlocked_iters));
     }
 
     CUresult iter_err = state->worker_cu_err.load(std::memory_order_acquire);

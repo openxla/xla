@@ -105,6 +105,27 @@ absl::Status ExecuteCrossContextWorkloadDuringProfilerSubscribe(
     const std::function<void()>& reset_profiler_before_context_creation,
     const std::function<bool()>& run_single_profiler_session);
 
+struct HostRendezvousProfilerCallbacks {
+  // Invoked on each attempt before creating the test contexts.
+  std::function<void()> before_context_creation;
+  // Invoked after context creation while GPUs are idle.
+  std::function<absl::Status()> before_workers_start;
+  // Invoked under the watchdog while workers are active; returns true to
+  // continue to the next attempt.
+  std::function<bool()> during_active_workload;
+};
+
+// Runs a two-context host-rendezvous workload (Rank A launches a peer-waiting
+// kernel and executes cuEventRecord/cuStreamWaitEvent on context A before
+// joining a host barrier that gates Rank B's signaling launch on context B)
+// while invoking `callbacks` up to `max_profiler_sessions` times with watchdog
+// `session_timeout`. Returns `absl::DeadlineExceededError` if a profiler phase
+// deadlocks with zero worker progress, or `absl::OkStatus()` if all sessions
+// complete.
+absl::Status ExecuteHostRendezvousWorkloadDuringProfiler(
+    int max_profiler_sessions, absl::Duration session_timeout,
+    const HostRendezvousProfilerCallbacks& callbacks);
+
 }  // namespace test
 }  // namespace profiler
 }  // namespace xla

@@ -256,6 +256,7 @@ cuda_library(
     deps = [
         "//xla/stream_executor/cuda:cuda_status",
         "//xla/tsl/cuda",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/debugging:leak_check",
         "@com_google_absl//absl/status",

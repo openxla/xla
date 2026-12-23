@@ -246,6 +246,87 @@ class CuptiTracerTest : public ::testing::Test {
     EXPECT_THAT(workload_status, IsOk());
   }
 
+  enum class HostRendezvousSubscribeApi { kV1, kV2 };
+
+  void RunHostRendezvousSubscribeDeadlockTest(
+      HostRendezvousSubscribeApi subscribe_api) {
+    CuptiTracer* real_tracer = CuptiTracer::GetCuptiTracerSingleton();
+    absl::Status last_session_status = absl::OkStatus();
+    HostRendezvousProfilerCallbacks callbacks;
+    callbacks.before_context_creation = [&]() { cupti_wrapper_->Finalize(); };
+    callbacks.during_active_workload = [&]() {
+      CuptiTracerOptions options;
+      options.cbids_selected = CuptiTracer::CreateDefaultCallbackIds();
+      options.prefer_cupti_v2 =
+          (subscribe_api == HostRendezvousSubscribeApi::kV2);
+      options.cupti_finalize = false;
+
+      last_session_status = real_tracer->PrepareForProfilerStart(options);
+      if (!last_session_status.ok()) {
+        return false;
+      }
+      last_session_status =
+          real_tracer->Enable(options, cupti_collector_.get());
+      if (!last_session_status.ok()) {
+        real_tracer->Disable();
+        return false;
+      }
+      real_tracer->Disable();
+      tensorflow::profiler::XSpace space;
+      cupti_collector_->Export(&space, CuptiTracer::GetTimestamp());
+      return true;
+    };
+
+    absl::Status workload_status = ExecuteHostRendezvousWorkloadDuringProfiler(
+        /*max_profiler_sessions=*/20, /*session_timeout=*/absl::Seconds(4),
+        callbacks);
+    if (absl::IsCancelled(workload_status)) {
+      GTEST_SKIP() << workload_status.message();
+    }
+    EXPECT_THAT(last_session_status, IsOk());
+    EXPECT_THAT(workload_status, IsOk());
+  }
+
+  void RunHostRendezvousFinalizeDeadlockTest() {
+    CuptiTracer* real_tracer = CuptiTracer::GetCuptiTracerSingleton();
+    HostRendezvousProfilerCallbacks callbacks;
+    callbacks.before_context_creation = [&]() { cupti_wrapper_->Finalize(); };
+    callbacks.before_workers_start = [&]() -> absl::Status {
+      CuptiTracerOptions options;
+      options.cbids_selected = CuptiTracer::CreateDefaultCallbackIds();
+      options.prefer_cupti_v2 = false;
+      options.cupti_finalize = true;
+
+      absl::Status status = real_tracer->PrepareForProfilerStart(options);
+      if (!status.ok()) {
+        return status;
+      }
+      status = real_tracer->Enable(options, cupti_collector_.get());
+      if (!status.ok()) {
+        real_tracer->Disable();
+      }
+      return status;
+    };
+    callbacks.during_active_workload = [&]() {
+      real_tracer->Disable();
+      tensorflow::profiler::XSpace space;
+      cupti_collector_->Export(&space, CuptiTracer::GetTimestamp());
+      return true;
+    };
+
+    absl::Status workload_status = ExecuteHostRendezvousWorkloadDuringProfiler(
+        /*max_profiler_sessions=*/20, /*session_timeout=*/absl::Seconds(4),
+        callbacks);
+    if (!absl::IsDeadlineExceeded(workload_status) &&
+        !real_tracer->IsAvailable()) {
+      real_tracer->Disable();
+    }
+    if (absl::IsCancelled(workload_status)) {
+      GTEST_SKIP() << workload_status.message();
+    }
+    EXPECT_THAT(workload_status, IsOk());
+  }
+
   StrictMock<MockCupti>* mock_;
   std::unique_ptr<TestableCuptiTracer> cupti_tracer_;
   std::unique_ptr<CuptiErrorManager> cupti_error_manager_;
@@ -1321,6 +1402,41 @@ TEST_F(CuptiTracerTest,
        DISABLED_ConcurrentCrossContextGraphLaunchDuringSubscribeDeadlocks) {
   RunCrossContextSubscribeDeadlockTest(
       CrossContextWorkloadMode::kPreinstantiatedGraphLaunchOnly);
+}
+
+// Reproduces the 3-way deadlock during cold V1 cuptiSubscribe when two peer
+// CUcontext threads coordinate through a host-side rendezvous (modeling
+// CollectivePermuteThunk::RunPeerAccessPermute): CUPTI synchronizes context A
+// under a CUDA driver lock, blocking Rank A's cuEventRecord/cuStreamWaitEvent
+// before the host rendezvous while Rank B waits at the rendezvous before
+// launching the peer kernel that unblocks context A.
+// Disabled by default because it deadlocks CUPTI; run manually with
+// --test_arg=--gunit_also_run_disabled_tests (or
+// --test_arg=--gtest_also_run_disabled_tests in OSS).
+TEST_F(CuptiTracerTest,
+       DISABLED_ConcurrentHostRendezvousDuringSubscribeV1Deadlocks) {
+  RunHostRendezvousSubscribeDeadlockTest(HostRendezvousSubscribeApi::kV1);
+}
+
+// Reproduces the same host-rendezvous deadlock during cold V2
+// cuptiSubscribe_v2 attach.
+// Disabled by default because it deadlocks CUPTI; run manually with
+// --test_arg=--gunit_also_run_disabled_tests (or
+// --test_arg=--gtest_also_run_disabled_tests in OSS).
+TEST_F(CuptiTracerTest,
+       DISABLED_ConcurrentHostRendezvousDuringSubscribeV2Deadlocks) {
+  RunHostRendezvousSubscribeDeadlockTest(HostRendezvousSubscribeApi::kV2);
+}
+
+// Reproduces the symmetric host-rendezvous deadlock during cuptiFinalize() at
+// session teardown when CUPTI attaches while GPUs are idle and finalizes while
+// multi-context host-synchronized collective work is in flight.
+// Disabled by default because it deadlocks CUPTI; run manually with
+// --test_arg=--gunit_also_run_disabled_tests (or
+// --test_arg=--gtest_also_run_disabled_tests in OSS).
+TEST_F(CuptiTracerTest,
+       DISABLED_ConcurrentHostRendezvousDuringFinalizeDeadlocks) {
+  RunHostRendezvousFinalizeDeadlockTest();
 }
 
 TEST_F(CuptiTracerTest,
