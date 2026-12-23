@@ -1952,6 +1952,160 @@ TEST(ExecutableTest, UnloadedExecutableSerialization) {
   }
 }
 
+TEST(ExecutableTest, DisassembleUnevenShardedOutputAndCopyToHost) {
+  static constexpr absl::string_view kUnevenOutputModule = R"mlir(
+    module @uneven_output attributes {
+      mhlo.num_replicas = 1 : i32,
+      mhlo.num_partitions = 2 : i32
+    } {
+      func.func @main() -> (
+        tensor<3x5xi32> {mhlo.sharding = "{devices=[1,2]<=[2]}"},
+        tensor<2x1xi32> {mhlo.sharding = "{devices=[1,2]<=[2]}"},
+        tensor<9x257xi32> {mhlo.sharding = "{devices=[1,2]<=[2]}"}
+      ) {
+        %0 = stablehlo.constant dense<[
+          [0, 1, 2, 3, 4],
+          [5, 6, 7, 8, 9],
+          [10, 11, 12, 13, 14]
+        ]> : tensor<3x5xi32>
+        %1 = stablehlo.constant dense<[[10], [20]]> : tensor<2x1xi32>
+        %2 = stablehlo.iota dim = 0 : tensor<9x257xi32>
+        %3 = stablehlo.iota dim = 1 : tensor<9x257xi32>
+        %c = stablehlo.constant dense<1000> : tensor<9x257xi32>
+        %4 = stablehlo.multiply %2, %c : tensor<9x257xi32>
+        %5 = stablehlo.add %4, %3 : tensor<9x257xi32>
+        return %0, %1, %5 : tensor<3x5xi32>, tensor<2x1xi32>, tensor<9x257xi32>
+      }
+    }
+  )mlir";
+
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
+  if (client->addressable_devices().size() < 2) {
+    GTEST_SKIP() << "This test requires at least 2 addressable devices.";
+  }
+  Compiler* compiler = client->GetDefaultCompiler();
+  absl::Span<Device* const> devices =
+      client->addressable_devices().subspan(0, 2);
+  ASSERT_OK_AND_ASSIGN(DeviceListRef device_list,
+                       client->MakeDeviceList(devices));
+
+  mlir::MLIRContext context;
+  ASSERT_OK_AND_ASSIGN(
+      mlir::OwningOpRef<mlir::ModuleOp> module,
+      xla::ParseMlirModuleString(kUnevenOutputModule, context));
+
+  xla::CompileOptions compile_options;
+  ExecutableBuildOptions& build_options =
+      compile_options.executable_build_options;
+  build_options.set_num_replicas(1);
+  build_options.set_num_partitions(2);
+  build_options.set_use_spmd_partitioning(true);
+  DeviceAssignment device_assignment(1, 2);
+  device_assignment(0, 0) = devices[0]->Id().value();
+  device_assignment(0, 1) = devices[1]->Id().value();
+  build_options.set_device_assignment(device_assignment);
+
+  ASSERT_OK_AND_ASSIGN(
+      LoadedExecutableRef loaded_executable,
+      compiler
+          ->CompileAndLoad(
+              std::make_unique<HloProgram>(*module),
+              std::make_unique<XlaCompileOptions>(compile_options, device_list))
+          .Await());
+
+  LoadedExecutable::ExecuteOptions execute_options;
+  execute_options.fill_status = true;
+  ASSERT_OK_AND_ASSIGN(LoadedExecutable::ExecuteResult result,
+                       loaded_executable->Execute(/*args=*/{}, execute_options,
+                                                  /*devices=*/std::nullopt));
+  ASSERT_OK(result.status.Await());
+  ASSERT_THAT(result.outputs, SizeIs(3));
+
+  // Output 0: [3, 5] sharded [1, 2] -> shards [3, 3] and [3, 2], both backed
+  // by padded [3, 3] PjRtBuffers (same TPU (8, 128) tile count).
+  ASSERT_OK_AND_ASSIGN(std::vector<ArrayRef> shards0,
+                       result.outputs[0]->DisassembleIntoSingleDeviceArrays(
+                           ArrayCopySemantics::kReuseInput,
+                           SingleDeviceShardSemantics::kAddressableShards));
+  ASSERT_THAT(shards0, SizeIs(2));
+  EXPECT_EQ(shards0[0]->shape(), Shape({3, 3}));
+  EXPECT_EQ(shards0[1]->shape(), Shape({3, 2}));
+
+  std::vector<int32_t> shard0_data(9);
+  ASSERT_OK(shards0[0]
+                ->CopyToHostBuffer(shard0_data.data(),
+                                   /*byte_strides=*/std::nullopt,
+                                   ArrayCopySemantics::kAlwaysCopy)
+                .Await());
+  EXPECT_THAT(shard0_data, ElementsAre(0, 1, 2, 5, 6, 7, 10, 11, 12));
+
+  std::vector<int32_t> shard1_data(6);
+  ASSERT_OK(shards0[1]
+                ->CopyToHostBuffer(shard1_data.data(),
+                                   /*byte_strides=*/std::nullopt,
+                                   ArrayCopySemantics::kAlwaysCopy)
+                .Await());
+  EXPECT_THAT(shard1_data, ElementsAre(3, 4, 8, 9, 13, 14));
+
+  // Transposed byte_strides on the unpadded trailing shard.
+  std::vector<int32_t> shard1_col_major(6);
+  std::vector<int64_t> col_major_strides = {4, 12};
+  ASSERT_OK(shards0[1]
+                ->CopyToHostBuffer(shard1_col_major.data(), col_major_strides,
+                                   ArrayCopySemantics::kAlwaysCopy)
+                .Await());
+  EXPECT_THAT(shard1_col_major, ElementsAre(3, 8, 13, 4, 9, 14));
+
+  // Output 1: [2, 1] sharded [1, 2] -> shards [2, 1] and [2, 0] (empty
+  // trailing shard backed by a padded [2, 1] PjRtBuffer).
+  ASSERT_OK_AND_ASSIGN(std::vector<ArrayRef> shards1,
+                       result.outputs[1]->DisassembleIntoSingleDeviceArrays(
+                           ArrayCopySemantics::kReuseInput,
+                           SingleDeviceShardSemantics::kAddressableShards));
+  ASSERT_THAT(shards1, SizeIs(2));
+  EXPECT_EQ(shards1[0]->shape(), Shape({2, 1}));
+  EXPECT_EQ(shards1[1]->shape(), Shape({2, 0}));
+
+  std::vector<int32_t> out1_shard0(2);
+  ASSERT_OK(shards1[0]
+                ->CopyToHostBuffer(out1_shard0.data(),
+                                   /*byte_strides=*/std::nullopt,
+                                   ArrayCopySemantics::kAlwaysCopy)
+                .Await());
+  EXPECT_THAT(out1_shard0, ElementsAre(10, 20));
+  ASSERT_OK(shards1[1]
+                ->CopyToHostBuffer(/*data=*/nullptr,
+                                   /*byte_strides=*/std::nullopt,
+                                   ArrayCopySemantics::kAlwaysCopy)
+                .Await());
+
+  // Output 2: [9, 257] sharded [1, 2] -> shards [9, 129] and [9, 128]
+  // (trailing shard crosses a 128-lane TPU tile boundary with >8 rows, so
+  // outer tile strides differ from the padded [9, 129] device buffer).
+  ASSERT_OK_AND_ASSIGN(std::vector<ArrayRef> shards2,
+                       result.outputs[2]->DisassembleIntoSingleDeviceArrays(
+                           ArrayCopySemantics::kReuseInput,
+                           SingleDeviceShardSemantics::kAddressableShards));
+  ASSERT_THAT(shards2, SizeIs(2));
+  EXPECT_EQ(shards2[0]->shape(), Shape({9, 129}));
+  EXPECT_EQ(shards2[1]->shape(), Shape({9, 128}));
+
+  std::vector<int32_t> out2_shard1(9 * 128);
+  ASSERT_OK(shards2[1]
+                ->CopyToHostBuffer(out2_shard1.data(),
+                                   /*byte_strides=*/std::nullopt,
+                                   ArrayCopySemantics::kAlwaysCopy)
+                .Await());
+  std::vector<int32_t> expected_out2_shard1;
+  expected_out2_shard1.reserve(9 * 128);
+  for (int row = 0; row < 9; ++row) {
+    for (int col = 129; col < 257; ++col) {
+      expected_out2_shard1.push_back(row * 1000 + col);
+    }
+  }
+  EXPECT_THAT(out2_shard1, ElementsAreArray(expected_out2_shard1));
+}
+
 }  // namespace
 }  // namespace ifrt
 }  // namespace xla

@@ -144,6 +144,27 @@ absl::StatusOr<MemoryKind> GetMemoryKindFromPjRtBuffers(
   return first_memory_kind;
 }
 
+// Returns true when `buffer_dims` has the same rank as `logical_dims`, is at
+// least as large in every dimension, and is strictly larger in at least one
+// dimension (for example, a padded shard produced by XLA SPMD for an uneven
+// `HloSharding`).
+bool IsPaddedShardDims(absl::Span<const int64_t> logical_dims,
+                       absl::Span<const int64_t> buffer_dims) {
+  if (logical_dims.size() != buffer_dims.size()) {
+    return false;
+  }
+  bool has_padding = false;
+  for (int i = 0; i < logical_dims.size(); ++i) {
+    if (logical_dims[i] < 0 || logical_dims[i] > buffer_dims[i]) {
+      return false;
+    }
+    if (logical_dims[i] < buffer_dims[i]) {
+      has_padding = true;
+    }
+  }
+  return has_padding;
+}
+
 }  // namespace
 
 char PjRtCompatibleArray::ID = 0;
@@ -464,20 +485,55 @@ tsl::Future<> PjRtArray::CopyToHostBuffer(
     dims = *logical_dims;
   }
 
-  std::unique_ptr<xla::MutableBorrowingLiteral> literal;
+  xla::Shape host_shape;
   if (byte_strides.has_value()) {
-    auto xla_shape =
+    absl::StatusOr<xla::Shape> xla_shape =
         MakeShapeWithTrivialByteStrides(*dtype, dims, *byte_strides);
     if (!xla_shape.ok()) {
       return tsl::Future<>(std::move(xla_shape).status());
     }
-    literal = std::make_unique<xla::MutableBorrowingLiteral>(
-        static_cast<char*>(data), *xla_shape);
+    host_shape = *std::move(xla_shape);
   } else {
-    auto xla_shape = ShapeUtil::MakeShapeWithDescendingLayout(*dtype, dims);
-    literal = std::make_unique<xla::MutableBorrowingLiteral>(
-        static_cast<char*>(data), xla_shape);
+    host_shape = ShapeUtil::MakeShapeWithDescendingLayout(*dtype, dims);
   }
+
+  // Disassembling an unevenly sharded SPMD array can produce a single-device
+  // array whose logical shape is smaller than the underlying uniformly padded
+  // PjRtBuffer. Copy into a temporary padded literal and slice out the valid
+  // region.
+  if (!pjrt_buffer->has_dynamic_dimensions() &&
+      IsPaddedShardDims(dims, pjrt_buffer->dimensions())) {
+    if (ShapeUtil::IsZeroElementArray(host_shape)) {
+      return pjrt_buffer->GetReadyFuture();
+    }
+    auto padded_literal =
+        std::make_unique<xla::Literal>(ShapeUtil::MakeShapeWithDescendingLayout(
+            *dtype, pjrt_buffer->dimensions()));
+    auto* padded_literal_ptr = padded_literal.get();
+    auto [promise, future] = tsl::MakePromise<>();
+    // TODO(hyeontaek): Handle semantics == kDonateInput.
+    pjrt_buffer->ToLiteral(padded_literal_ptr)
+        .OnReady([padded_literal = std::move(padded_literal),
+                  host_shape = std::move(host_shape), data,
+                  promise = std::move(promise)](absl::Status s) mutable {
+          if (!s.ok()) {
+            padded_literal.reset();
+            promise.Set(std::move(s));
+            return;
+          }
+          xla::MutableBorrowingLiteral dst_literal(static_cast<char*>(data),
+                                                   host_shape);
+          std::vector<int64_t> zeros(host_shape.dimensions().size(), 0);
+          absl::Status copy_status = dst_literal.CopySliceFrom(
+              *padded_literal, zeros, zeros, host_shape.dimensions());
+          padded_literal.reset();
+          promise.Set(std::move(copy_status));
+        });
+    return future;
+  }
+
+  auto literal = std::make_unique<xla::MutableBorrowingLiteral>(
+      static_cast<char*>(data), host_shape);
   auto* literal_ptr = literal.get();
   auto [promise, future] = tsl::MakePromise<>();
   // TODO(hyeontaek): Handle semantics == kDonateInput.
