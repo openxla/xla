@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_HLO_TRANSFORMS_CALL_OUTLINER_H_
 #define XLA_HLO_TRANSFORMS_CALL_OUTLINER_H_
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -53,6 +54,7 @@ class CallOutliner : public HloModulePass {
     HloInstruction* before;
     HloInstruction* after;
     std::vector<HloInstruction*> body;
+    absl::flat_hash_set<HloInstruction*> body_set;
   };
 
   // Creates parameters for the new computation corresponding to the operands
@@ -64,10 +66,13 @@ class CallOutliner : public HloModulePass {
 
   // Resolves an operand from the original computation to its counterpart in the
   // new outlined computation.
-  // - If the operand was already cloned, returns the clone.
-  // - If it is a GTE on the `_before` marker, returns the corresponding
-  // parameter.
-  // - If it is an external value, creates a new parameter for it in the new
+  // - If the operand was already cloned or mapped, returns it.
+  // - If it is a GTE on (or direct use of) the `_before` marker, returns the
+  //   corresponding parameter.
+  // - If it is an external pure constant/iota expression (free of control
+  //   dependencies and large non-scalar constant duplication), clones it into
+  //   the new computation.
+  // - Otherwise, creates a new parameter for the external value in the new
   //   computation and records the mapping.
   HloInstruction* GetOrCreateMappedOperand(
       HloInstruction* operand, const OutlineBlock& block,
@@ -75,33 +80,39 @@ class CallOutliner : public HloModulePass {
       std::vector<HloInstruction*>& new_parameters,
       std::vector<HloInstruction*>& old_operands);
 
-  // Clones `inst` into the new computation after remapping its operands.
-  void ProcessInstruction(HloInstruction* instruction,
-                          const OutlineBlock& block,
-                          HloComputation::Builder& builder,
-                          std::vector<HloInstruction*>& new_parameters,
-                          std::vector<HloInstruction*>& old_operands);
+  // Clones a pure external constant/iota expression rooted at `operand` into
+  // `builder`, reusing any sub-operands already present in
+  // `original_to_outlined_map_`.
+  HloInstruction* CloneExternalOperand(HloInstruction* operand,
+                                       HloComputation::Builder& builder);
 
-  bool IsBeforeMarker(const HloInstruction* instruction);
-  bool IsAfterMarker(const HloInstruction* instruction);
+  // Clones `instruction` into the new computation after remapping its operands
+  // and preserving intra-block control dependencies.
+  absl::Status ProcessInstruction(HloInstruction* instruction,
+                                  const OutlineBlock& block,
+                                  HloComputation::Builder& builder,
+                                  std::vector<HloInstruction*>& new_parameters,
+                                  std::vector<HloInstruction*>& old_operands);
 
-  // Pushes a new block to the stack and records its index for fast lookup.
+  // Pushes a `_before` marker onto the stack and records its index.
   void HandleBeforeMarker(HloInstruction* instruction);
 
-  // Accumulates non-marker instructions into the body of the current block.
-  void HandleOtherInstruction(HloInstruction* instruction);
+  // Collects instructions belonging to the marked block `[before, after]` in
+  // topological order, independent of DFS operand visit order.
+  OutlineBlock CollectBlockBody(HloInstruction* before, HloInstruction* after);
 
-  // Constructs the new computation from the block body, handling parameter
-  // mapping and external captures.
+  // Constructs the new computation from `block`, handling parameter mapping and
+  // external captures.
   absl::StatusOr<HloComputation*> BuildOutlinedComputation(
       HloModule* module, const OutlineBlock& block,
       std::vector<HloInstruction*>& old_operands);
 
-  // Coordinates the outlining process for a block: builds the computation,
-  // creates the call, and cleans up markers.
+  // Coordinates outlining `[innermost_before, innermost_after]`: collects the
+  // block body, builds the callee computation, creates the call, and cleans up
+  // markers and caller instructions.
   absl::StatusOr<HloInstruction*> OutlineAndReplaceBlock(
       HloModule* module, HloComputation* computation,
-      const OutlineBlock& block);
+      HloInstruction* innermost_before, HloInstruction* innermost_after);
 
   // Resolves abandoned blocks and triggers outlining when an `_after` marker is
   // seen.
@@ -120,11 +131,21 @@ class CallOutliner : public HloModulePass {
   absl::flat_hash_map<HloInstruction*, HloInstruction*>
       original_to_outlined_map_;
 
-  // Stack to track active outline blocks during post-order traversal of a
-  // computation. Pushed when a `_before` marker is seen, and popped when a
-  // matching `_after` marker is seen (or when abandoned due to unbalanced
-  // markers).
-  std::vector<OutlineBlock> stack_;
+  // Stack of active `_before` markers during marker traversal of a computation.
+  // Pushed when a `_before` marker is seen, and popped when a matching `_after`
+  // marker is seen (or checked for unbalanced/overlapping markers).
+  std::vector<HloInstruction*> stack_;
+
+  // Topological post-order rank of instructions in the computation being
+  // outlined. Used to bound backward reachability and sort block bodies.
+  absl::flat_hash_map<const HloInstruction*, int64_t> instruction_rank_;
+
+  // Memoizes `IsPureZeroInputSubgraph` results across blocks within the
+  // computation currently being outlined. Safe to reuse across blocks because
+  // outlining never mutates instructions previously found pure, and removed
+  // instructions remain owned by `HloComputation::to_be_deleted_` until
+  // cleanup.
+  absl::flat_hash_map<const HloInstruction*, bool> pure_memo_;
 
   // Maps computation names (from frontend attributes of markers) to their
   // indices in `stack_`. This enables fast lookup of the matching `_before`

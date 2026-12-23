@@ -20,6 +20,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
@@ -27,6 +28,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "xla/hlo/ir/dfs_hlo_visitor_with_default.h"
 #include "xla/hlo/ir/hlo_clone_context.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -43,6 +45,96 @@ limitations under the License.
 namespace xla {
 namespace {
 
+bool IsBeforeMarker(const HloInstruction* instruction) {
+  return instruction->opcode() == HloOpcode::kCustomCall &&
+         instruction->custom_call_target() == kCallMarkerBeforeTarget;
+}
+
+bool IsAfterMarker(const HloInstruction* instruction) {
+  return instruction->opcode() == HloOpcode::kCustomCall &&
+         instruction->custom_call_target() == kCallMarkerAfterTarget;
+}
+
+// Returns true if `root` and every instruction reachable from its operands are
+// side-effect-free, free of control dependencies, and do not read parameters,
+// calls, or call-marker boundaries.
+bool IsPureZeroInputSubgraph(
+    const HloInstruction* root,
+    absl::flat_hash_map<const HloInstruction*, bool>& memo) {
+  if (auto it = memo.find(root); it != memo.end()) {
+    return it->second;
+  }
+  struct Frame {
+    const HloInstruction* inst;
+    int64_t next_operand = 0;
+  };
+  std::vector<Frame> stack = {{root, 0}};
+  while (!stack.empty()) {
+    Frame& top = stack.back();
+    const HloInstruction* inst = top.inst;
+    if (top.next_operand == 0) {
+      if (inst->opcode() == HloOpcode::kParameter ||
+          inst->opcode() == HloOpcode::kCall || IsBeforeMarker(inst) ||
+          IsAfterMarker(inst) || inst->HasSideEffect() ||
+          inst->HasControlDependencies()) {
+        memo[inst] = false;
+        stack.pop_back();
+        continue;
+      }
+    } else if (!memo.at(inst->operand(top.next_operand - 1))) {
+      memo[inst] = false;
+      stack.pop_back();
+      continue;
+    }
+    if (top.next_operand < inst->operand_count()) {
+      const HloInstruction* op = inst->operand(top.next_operand++);
+      auto it = memo.find(op);
+      if (it == memo.end()) {
+        stack.push_back({op, 0});
+      } else if (!it->second) {
+        memo[inst] = false;
+        stack.pop_back();
+      }
+      continue;
+    }
+    memo[inst] = true;
+    stack.pop_back();
+  }
+  return memo.at(root);
+}
+
+// Returns true if `instruction` is a pure external constant, iota, or unary
+// layout/dtype/broadcast chain over an iota or scalar constant that can be
+// safely cloned into an outlined computation. Bare top-level constants are also
+// allowed to preserve existing outlining behavior, while constants inside
+// compound chains must be scalar to avoid duplicating large literals.
+bool CanCloneExternalOperand(const HloInstruction* instruction) {
+  const HloInstruction* curr = instruction;
+  for (int depth = 0;; ++depth) {
+    if (curr->HasControlDependencies() || curr->HasSideEffect()) {
+      return false;
+    }
+    switch (curr->opcode()) {
+      case HloOpcode::kConstant:
+        return depth == 0 || ShapeUtil::IsEffectiveScalar(curr->shape());
+      case HloOpcode::kIota:
+        return true;
+      case HloOpcode::kBroadcast:
+      case HloOpcode::kReshape:
+      case HloOpcode::kBitcast:
+      case HloOpcode::kConvert:
+      case HloOpcode::kTranspose:
+        if (curr->operand_count() != 1) {
+          return false;
+        }
+        curr = curr->operand(0);
+        continue;
+      default:
+        return false;
+    }
+  }
+}
+
 // Extracts the original computation name from the frontend attributes.
 std::string GetMarkedComputationName(const HloInstruction* instruction) {
   return instruction->get_frontend_attribute(kCallMarkedComputationAttribute)
@@ -51,13 +143,16 @@ std::string GetMarkedComputationName(const HloInstruction* instruction) {
 
 // Safely replaces all uses of a marker with its operands, reconstructing
 // the tuple if the marker has a tuple shape and has been flattened or
-// is otherwise shape-incompatible with its single operand.
-absl::Status ReplaceMarkerWithOperands(HloComputation* computation,
-                                       HloInstruction* marker) {
+// is otherwise shape-incompatible with its single operand. Returns the newly
+// created tuple instruction, if any.
+absl::StatusOr<HloInstruction*> ReplaceMarkerWithOperands(
+    HloComputation* computation, HloInstruction* marker) {
   if (marker->shape().IsTuple()) {
     if (marker->operand_count() == 1 &&
         marker->shape() == marker->operand(0)->shape()) {
-      return marker->ReplaceAllUsesWith(marker->mutable_operand(0));
+      ABSL_RETURN_IF_ERROR(
+          marker->ReplaceAllUsesWith(marker->mutable_operand(0)));
+      return nullptr;
     }
     // Reconstruct the tuple.
     std::vector<HloInstruction*> tuple_operands;
@@ -67,13 +162,15 @@ absl::Status ReplaceMarkerWithOperands(HloComputation* computation,
     }
     HloInstruction* new_tuple = computation->AddInstruction(
         HloInstruction::CreateTuple(tuple_operands));
-    return marker->ReplaceAllUsesWith(new_tuple);
+    ABSL_RETURN_IF_ERROR(marker->ReplaceAllUsesWith(new_tuple));
+    return new_tuple;
   }
 
   TF_RET_CHECK(marker->operand_count() == 1)
       << "Non-tuple marker must have exactly one operand, but has "
       << marker->operand_count();
-  return marker->ReplaceAllUsesWith(marker->mutable_operand(0));
+  ABSL_RETURN_IF_ERROR(marker->ReplaceAllUsesWith(marker->mutable_operand(0)));
+  return nullptr;
 }
 
 // Restores metadata, sharding, frontend attributes, and control dependencies
@@ -151,6 +248,34 @@ void CallOutliner::InitializeParameters(
   }
 }
 
+HloInstruction* CallOutliner::CloneExternalOperand(
+    HloInstruction* operand, HloComputation::Builder& builder) {
+  std::vector<HloInstruction*> chain;
+  HloInstruction* curr = operand;
+  while (!original_to_outlined_map_.contains(curr)) {
+    chain.push_back(curr);
+    if (curr->operand_count() == 0) {
+      break;
+    }
+    curr = curr->mutable_operand(0);
+  }
+
+  for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+    HloInstruction* inst = *it;
+    HloInstruction* cloned = nullptr;
+    if (inst->operand_count() == 0) {
+      cloned = builder.AddInstruction(inst->Clone(/*suffix=*/""));
+    } else {
+      HloInstruction* mapped_op =
+          original_to_outlined_map_.at(inst->mutable_operand(0));
+      cloned = builder.AddInstruction(
+          inst->CloneWithNewOperands(inst->shape(), {mapped_op}));
+    }
+    original_to_outlined_map_[inst] = cloned;
+  }
+  return original_to_outlined_map_.at(operand);
+}
+
 HloInstruction* CallOutliner::GetOrCreateMappedOperand(
     HloInstruction* operand, const OutlineBlock& block,
     HloComputation::Builder& builder,
@@ -167,10 +292,8 @@ HloInstruction* CallOutliner::GetOrCreateMappedOperand(
   if (operand == block.before && !operand->shape().IsTuple()) {
     return new_parameters[0];
   }
-  if (operand->opcode() == HloOpcode::kConstant) {
-    HloInstruction* cloned = builder.AddInstruction(operand->Clone());
-    original_to_outlined_map_[operand] = cloned;
-    return cloned;
+  if (CanCloneExternalOperand(operand)) {
+    return CloneExternalOperand(operand, builder);
   }
   // Capture externally defined values implicitly referenced in the block.
   int add_index = old_operands.size();
@@ -183,7 +306,7 @@ HloInstruction* CallOutliner::GetOrCreateMappedOperand(
   return param;
 }
 
-void CallOutliner::ProcessInstruction(
+absl::Status CallOutliner::ProcessInstruction(
     HloInstruction* instruction, const OutlineBlock& block,
     HloComputation::Builder& builder,
     std::vector<HloInstruction*>& new_parameters,
@@ -192,7 +315,7 @@ void CallOutliner::ProcessInstruction(
       instruction->operand(0) == block.before) {
     original_to_outlined_map_[instruction] =
         new_parameters[instruction->tuple_index()];
-    return;
+    return absl::OkStatus();
   }
 
   std::vector<HloInstruction*> new_operands;
@@ -205,7 +328,17 @@ void CallOutliner::ProcessInstruction(
 
   HloInstruction* cloned = builder.AddInstruction(
       instruction->CloneWithNewOperands(instruction->shape(), new_operands));
+  for (HloInstruction* pred : instruction->control_predecessors()) {
+    if (block.body_set.contains(pred)) {
+      ABSL_RETURN_IF_ERROR(
+          original_to_outlined_map_.at(pred)->AddControlDependencyTo(cloned));
+    } else if (pred == block.before && !block.before->shape().IsTuple() &&
+               !new_parameters.empty()) {
+      ABSL_RETURN_IF_ERROR(new_parameters[0]->AddControlDependencyTo(cloned));
+    }
+  }
   original_to_outlined_map_[instruction] = cloned;
+  return absl::OkStatus();
 }
 
 absl::StatusOr<HloComputation*> CallOutliner::BuildOutlinedComputation(
@@ -222,13 +355,8 @@ absl::StatusOr<HloComputation*> CallOutliner::BuildOutlinedComputation(
 
   original_to_outlined_map_.clear();
   for (HloInstruction* instruction : block.body) {
-    // Skip instructions that have been removed. This could happen when an inner
-    // block is outlined before an outer block.
-    if (instruction->parent() == nullptr) {
-      continue;
-    }
-    ProcessInstruction(instruction, block, builder, new_parameters,
-                       old_operands);
+    ABSL_RETURN_IF_ERROR(ProcessInstruction(instruction, block, builder,
+                                            new_parameters, old_operands));
   }
 
   // If the outlined block has multiple outputs, the '_after' marker will have
@@ -252,10 +380,93 @@ absl::StatusOr<HloComputation*> CallOutliner::BuildOutlinedComputation(
                                new_parameters, old_operands)));
 }
 
+CallOutliner::OutlineBlock CallOutliner::CollectBlockBody(
+    HloInstruction* before, HloInstruction* after) {
+  absl::flat_hash_set<HloInstruction*> body_set;
+  const int64_t before_rank = instruction_rank_.at(before);
+  absl::flat_hash_map<HloInstruction*, bool> depends_on_before;
+  depends_on_before[before] = true;
+
+  struct Frame {
+    HloInstruction* inst;
+    int64_t next_edge = 0;
+  };
+  std::vector<Frame> stack = {{after, 0}};
+  while (!stack.empty()) {
+    Frame& top = stack.back();
+    HloInstruction* inst = top.inst;
+    const int64_t op_count = inst->operand_count();
+    const absl::Span<HloInstruction* const> ctrl_preds =
+        inst->control_predecessors();
+    const int64_t total_edges = op_count + ctrl_preds.size();
+    if (top.next_edge < total_edges) {
+      HloInstruction* child = top.next_edge < op_count
+                                  ? inst->mutable_operand(top.next_edge)
+                                  : ctrl_preds[top.next_edge - op_count];
+      ++top.next_edge;
+      if (depends_on_before.contains(child)) {
+        continue;
+      }
+      if (child->opcode() == HloOpcode::kParameter ||
+          instruction_rank_.at(child) < before_rank) {
+        depends_on_before[child] = false;
+        continue;
+      }
+      stack.push_back({child, 0});
+      continue;
+    }
+    stack.pop_back();
+    bool deps = absl::c_any_of(inst->operands(),
+                               [&](const HloInstruction* op) {
+                                 return depends_on_before.at(op);
+                               }) ||
+                absl::c_any_of(ctrl_preds, [&](const HloInstruction* pred) {
+                  return depends_on_before.at(pred);
+                });
+    depends_on_before[inst] = deps;
+    if (deps && inst != before && inst != after) {
+      body_set.insert(inst);
+    }
+  }
+
+  // Pull in pure zero-input subgraphs (e.g., constant broadcasts, iotas, causal
+  // masks, exclusive AllocateBuffer) whose only consumers are inside the block,
+  // regardless of operand evaluation order.
+  absl::flat_hash_map<HloInstruction*, int64_t> remaining_users;
+  std::vector<HloInstruction*> worklist(body_set.begin(), body_set.end());
+  worklist.push_back(after);
+  absl::flat_hash_set<HloInstruction*> seen_operands;
+
+  while (!worklist.empty()) {
+    HloInstruction* consumer = worklist.back();
+    worklist.pop_back();
+
+    seen_operands.clear();
+    for (HloInstruction* op : consumer->mutable_operands()) {
+      if (!seen_operands.insert(op).second || op == before ||
+          body_set.contains(op)) {
+        continue;
+      }
+      auto it = remaining_users.try_emplace(op, op->user_count()).first;
+      if (--it->second == 0 && !op->IsRoot() &&
+          IsPureZeroInputSubgraph(op, pure_memo_)) {
+        body_set.insert(op);
+        worklist.push_back(op);
+      }
+    }
+  }
+
+  std::vector<HloInstruction*> body(body_set.begin(), body_set.end());
+  absl::c_sort(body, [&](const HloInstruction* a, const HloInstruction* b) {
+    return instruction_rank_.at(a) < instruction_rank_.at(b);
+  });
+  return OutlineBlock{before, after, std::move(body), std::move(body_set)};
+}
+
 absl::StatusOr<HloInstruction*> CallOutliner::OutlineAndReplaceBlock(
-    HloModule* module, HloComputation* computation, const OutlineBlock& block) {
-  HloInstruction* innermost_before = block.before;
-  HloInstruction* innermost_after = block.after;
+    HloModule* module, HloComputation* computation,
+    HloInstruction* innermost_before, HloInstruction* innermost_after) {
+  OutlineBlock block = CollectBlockBody(innermost_before, innermost_after);
 
   std::vector<HloInstruction*> call_operands;
   ABSL_ASSIGN_OR_RETURN(HloComputation * outlined_computation,
@@ -268,9 +479,29 @@ absl::StatusOr<HloInstruction*> CallOutliner::OutlineAndReplaceBlock(
       computation->AddInstruction(HloInstruction::CreateCall(
           outlined_computation->root_instruction()->shape(), call_operands,
           outlined_computation));
+  instruction_rank_[call_instruction] = instruction_rank_.at(innermost_after);
 
   ABSL_RETURN_IF_ERROR(RestoreMetadataAndDependencies(
       call_instruction, innermost_before, innermost_after));
+
+  // Preserve external control predecessors targeting instructions inside the
+  // outlined body or `_after` itself by lifting them onto `call_instruction`.
+  // (External control successors of the original call are already anchored on
+  // `_after` by CallMarker and restored above, keeping `instruction_rank_`
+  // acyclic.)
+  auto lift_external_control_preds = [&](HloInstruction* inst) -> absl::Status {
+    for (HloInstruction* pred : inst->control_predecessors()) {
+      if (pred != innermost_before && pred != call_instruction &&
+          !block.body_set.contains(pred)) {
+        ABSL_RETURN_IF_ERROR(pred->AddControlDependencyTo(call_instruction));
+      }
+    }
+    return absl::OkStatus();
+  };
+  for (HloInstruction* inst : block.body) {
+    ABSL_RETURN_IF_ERROR(lift_external_control_preds(inst));
+  }
+  ABSL_RETURN_IF_ERROR(lift_external_control_preds(innermost_after));
 
   // Replace _after marker uses with the new call result.
   ABSL_RETURN_IF_ERROR(innermost_after->ReplaceAllUsesWith(call_instruction));
@@ -284,14 +515,19 @@ absl::StatusOr<HloInstruction*> CallOutliner::OutlineAndReplaceBlock(
         int index = use->tuple_index();
         ABSL_RETURN_IF_ERROR(
             use->ReplaceAllUsesWith(innermost_before->mutable_operand(index)));
+        ABSL_RETURN_IF_ERROR(use->SafelyDropAllControlDependencies());
         ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(use));
       }
     }
   }
 
   if (!innermost_before->IsDead()) {
-    ABSL_RETURN_IF_ERROR(
+    ABSL_ASSIGN_OR_RETURN(
+        HloInstruction * new_tuple,
         ReplaceMarkerWithOperands(computation, innermost_before));
+    if (new_tuple != nullptr) {
+      instruction_rank_[new_tuple] = instruction_rank_.at(innermost_before);
+    }
   }
 
   // Verify that markers are dead before removal.
@@ -305,8 +541,8 @@ absl::StatusOr<HloInstruction*> CallOutliner::OutlineAndReplaceBlock(
     ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(innermost_after));
   }
 
-  // Explicitly remove all instructions belonging to block.body from the caller
-  // computation in reverse post-order after cloning into the outlined callee.
+  // Explicitly remove all instructions belonging to the outlined body from the
+  // caller computation in reverse topological order.
   for (auto it = block.body.rbegin(); it != block.body.rend(); ++it) {
     HloInstruction* inst = *it;
     if (inst->parent() != nullptr && inst->IsDead()) {
@@ -325,20 +561,10 @@ absl::StatusOr<HloInstruction*> CallOutliner::OutlineAndReplaceBlock(
   return call_instruction;
 }
 
-bool CallOutliner::IsBeforeMarker(const HloInstruction* instruction) {
-  return instruction->opcode() == HloOpcode::kCustomCall &&
-         instruction->custom_call_target() == kCallMarkerBeforeTarget;
-}
-
-bool CallOutliner::IsAfterMarker(const HloInstruction* instruction) {
-  return instruction->opcode() == HloOpcode::kCustomCall &&
-         instruction->custom_call_target() == kCallMarkerAfterTarget;
-}
-
 void CallOutliner::HandleBeforeMarker(HloInstruction* instruction) {
   std::string name = GetMarkedComputationName(instruction);
   name_to_stack_indices_[name].push_back(stack_.size());
-  stack_.push_back(OutlineBlock{instruction, nullptr, {}});
+  stack_.push_back(instruction);
 }
 
 absl::StatusOr<bool> CallOutliner::HandleAfterMarker(
@@ -356,13 +582,13 @@ absl::StatusOr<bool> CallOutliner::HandleAfterMarker(
 
   if (stack_.size() - 1 > target_index) {
     std::string abandoned_name =
-        GetMarkedComputationName(stack_[target_index + 1].before);
+        GetMarkedComputationName(stack_[target_index + 1]);
     return absl::InternalError(absl::StrCat(
         "Found _after marker for ", target_name,
         " but nested _before marker for ", abandoned_name, " was not closed."));
   }
 
-  OutlineBlock block = std::move(stack_.back());
+  HloInstruction* before = stack_.back();
   stack_.pop_back();
 
   stack_index_vector.pop_back();
@@ -370,28 +596,10 @@ absl::StatusOr<bool> CallOutliner::HandleAfterMarker(
     name_to_stack_indices_.erase(it);
   }
 
-  block.after = instruction;
-
-  // Outline the block.
-  ABSL_ASSIGN_OR_RETURN(HloInstruction * call_instruction,
-                        OutlineAndReplaceBlock(module, computation, block));
-
-  // The new call instruction is added to the parent block's body if any.
-  if (!stack_.empty()) {
-    stack_.back().body.push_back(call_instruction);
-  }
+  ABSL_RETURN_IF_ERROR(
+      OutlineAndReplaceBlock(module, computation, before, instruction)
+          .status());
   return true;
-}
-
-void CallOutliner::HandleOtherInstruction(HloInstruction* instruction) {
-  // Only accumulate instructions if:
-  // 1. The stack is not empty (we are inside an outline block). Instructions
-  //    outside of markers should not be outlined.
-  // 2. The instruction is not a parameter. Parent parameters cannot be cloned
-  //    directly;
-  if (!stack_.empty() && instruction->opcode() != HloOpcode::kParameter) {
-    stack_.back().body.push_back(instruction);
-  }
 }
 
 absl::StatusOr<bool> CallOutliner::OutlineComputation(
@@ -410,28 +618,20 @@ absl::StatusOr<bool> CallOutliner::OutlineComputation(
 
   stack_.clear();
   name_to_stack_indices_.clear();
-  // We must process instructions in post-order (dependency-first). An arbitrary
-  // order or preorder traversal would not work because they can visit a user
-  // instruction before call is outlined. In our mapping logic, if operand of an
-  // instruction inside the block is not yet mapped, it is assumed to be an
-  // externally defined value and is captured as a parameter to the outlined
-  // computation. Post-order ensures that all internal dependencies are mapped
-  // before their users are processed.
-  //
-  // The traversal is rooted at the `_after` markers so that each block, i.e.
-  // everything its `_after` marker depends on that was not visited earlier, is
-  // contiguous in the order. Rooting it at arbitrary instructions without users
-  // (as `MakeInstructionPostOrder` does) could visit the `_before` markers of
-  // sibling blocks before either of their `_after` markers.
-  //
-  // Only the `_after` markers that no other `_after` marker depends on are used
-  // as roots, so that a nested block is visited as part of its enclosing block.
-  // Starting at a nested marker would open the enclosing block without closing
-  // it, and the sibling blocks visited next would end up in its body. Scanning
-  // the post-order backwards finds these roots: a marker that was not reached
-  // from a later marker has no marker depending on it.
+  // Root the traversal at top-level `_after` markers (reverse post-order
+  // filter) so nested and sibling `_before`/`_after` pairs are visited in
+  // innermost-first order and unbalanced/overlapping markers are detected.
+  // Block membership itself is computed by `CollectBlockBody` independently of
+  // operand visit order.
   std::vector<HloInstruction*> post_order =
       computation->MakeInstructionPostOrder();
+  instruction_rank_.clear();
+  pure_memo_.clear();
+  instruction_rank_.reserve(post_order.size());
+  for (int64_t i = 0; i < post_order.size(); ++i) {
+    instruction_rank_[post_order[i]] = i;
+  }
+
   std::vector<HloInstruction*> root_after_markers;
   FunctionVisitor reachability(
       [](HloInstruction*) { return absl::OkStatus(); });
@@ -472,14 +672,11 @@ absl::StatusOr<bool> CallOutliner::OutlineComputation(
       ABSL_ASSIGN_OR_RETURN(
           bool outlined, HandleAfterMarker(module, computation, instruction));
       mutated |= outlined;
-    } else {
-      HandleOtherInstruction(instruction);
     }
   }
 
   if (!stack_.empty()) {
-    std::string abandoned_name =
-        GetMarkedComputationName(stack_.front().before);
+    std::string abandoned_name = GetMarkedComputationName(stack_.front());
     return absl::InternalError(
         absl::StrCat("Found _before marker without matching _after marker for ",
                      abandoned_name));
