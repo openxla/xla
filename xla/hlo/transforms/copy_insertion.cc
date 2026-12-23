@@ -837,6 +837,59 @@ std::vector<HloInstruction*> CollectWhilesWithDisabledCopies(
 // LINT.ThenChange(:disabled_copies_buffer_reads)
 
 // Computes copy masks and prologue scalar copies on the unmutated graph.
+// Returns true for single operand, shape preserving `xla_coloring_hint` custom
+// calls without side effects or output to operand aliasing, which forward their
+// operand read only and are erased before buffer assignment.
+bool IsReadOnlyPassthroughColoringHint(const HloInstruction* inst) {
+  if (inst->opcode() != HloOpcode::kCustomCall || inst->operand_count() != 1 ||
+      !inst->called_computations().empty() ||
+      !inst->has_frontend_attribute("xla_coloring_hint") ||
+      !ShapeUtil::Equal(inst->shape(), inst->operand(0)->shape())) {
+    return false;
+  }
+  const auto* cc = Cast<HloCustomCallInstruction>(inst);
+  return !cc->custom_call_has_side_effect() &&
+         cc->output_to_operand_aliasing().empty();
+}
+
+// Resolves `values` through read only passthrough `xla_coloring_hint` custom
+// calls, ignoring self phi references for `xla_while` at `full`.
+std::vector<const HloValue*> UnwrapPassthroughColoringHintValues(
+    const HloDataflowAnalysis& dataflow,
+    const std::vector<const HloValue*>& values, const HloInstruction* xla_while,
+    const ShapeIndex& full) {
+  const HloInstruction* body_param =
+      (xla_while->while_body() != nullptr &&
+       xla_while->while_body()->num_parameters() > 0)
+          ? xla_while->while_body()->parameter_instruction(0)
+          : nullptr;
+  auto is_self_phi = [&](const HloValue* v) {
+    return v->is_phi() && v->defining_index() == full &&
+           (v->defining_instruction() == xla_while ||
+            v->defining_instruction() == body_param);
+  };
+  std::vector<const HloValue*> work(values.begin(), values.end());
+  absl::flat_hash_set<const HloValue*> visited;
+  std::vector<const HloValue*> resolved;
+  for (size_t i = 0; i < work.size(); ++i) {
+    const HloValue* v = work[i];
+    if (!visited.insert(v).second || is_self_phi(v)) {
+      continue;
+    }
+    const HloInstruction* def = v->defining_instruction();
+    if (!v->is_phi() && IsReadOnlyPassthroughColoringHint(def)) {
+      for (const HloValue* op_val :
+           dataflow.GetValueSet(def->operand(0), v->defining_index())
+               .values()) {
+        work.push_back(op_val);
+      }
+    } else {
+      resolved.push_back(v);
+    }
+  }
+  return resolved;
+}
+
 DisabledWhileCopyPlan PlanCopiesForDisabledWhile(
     const HloDataflowAnalysis& dataflow, const HloAliasAnalysis* alias_analysis,
     HloInstruction* xla_while) {
@@ -850,53 +903,78 @@ DisabledWhileCopyPlan PlanCopiesForDisabledWhile(
   HloComputation* while_body = xla_while->while_body();
   ShapeTree<bool> is_async_pipelined(xla_while->shape(), false);
   absl::flat_hash_set<const HloBuffer*> modified_async_buffers;
-  ShapeUtil::ForEachSubshape(
-      xla_while->shape(), [&](const Shape& subshape, const ShapeIndex& p) {
-        if ((!subshape.IsTuple() && !subshape.IsArrayExcludingBuffer()) ||
-            is_async_pipelined.element(p)) {
-          return;
-        }
-        auto init_defs = CollectAsyncProducers(while_init, p, while_body);
-        const bool is_async =
-            !init_defs.empty() ||
-            (while_body != nullptr &&
-             (!CollectAsyncProducers(while_body->root_instruction(), p, nullptr)
-                   .empty() ||
-              (while_body->num_parameters() > 0 &&
-               HasAsyncConsumer(while_body->parameter_instruction(0), p)))) ||
-            HasAsyncConsumer(xla_while, p);
-        if (!is_async) {
-          return;
-        }
-        ShapeUtil::ForEachSubshape(subshape, [&](const Shape& leaf,
-                                                 const ShapeIndex& sub) {
-          ShapeIndex full = p;
-          full.insert(full.end(), sub.begin(), sub.end());
-          *is_async_pipelined.mutable_element(full) = true;
-          *plan.body_indices_to_copy.mutable_element(full) = false;
-          // Keep scalar init copies only for pure non-async placeholders;
-          // live async handles (including mixed phis) stay uncopied before
-          // `*-done`.
-          if (IsCopyableScalar(leaf) && init_defs.empty()) {
-            return;
-          }
-          if (leaf.IsArrayExcludingBuffer()) {
-            const auto& iv = dataflow.GetValueSet(while_init, full).values();
-            const auto& wv = dataflow.GetValueSet(xla_while, full).values();
-            if (!(iv.size() == 1 && wv.size() == 1 && iv[0] == wv[0])) {
-              if (!init_defs.empty() && IsCopyableScalar(leaf)) {
-                RecordPrologueScalarCopy(while_body, init_defs, sub,
-                                         plan.prologue_copies);
-              }
-              for (const HloBuffer* b :
-                   alias_analysis->ComputeBuffersAt(while_init, full)) {
-                modified_async_buffers.insert(b);
-              }
+  ShapeUtil::ForEachSubshape(xla_while->shape(), [&](const Shape& subshape,
+                                                     const ShapeIndex& p) {
+    if ((!subshape.IsTuple() && !subshape.IsArrayExcludingBuffer()) ||
+        is_async_pipelined.element(p)) {
+      return;
+    }
+    auto init_defs = CollectAsyncProducers(while_init, p, while_body);
+    const bool is_async =
+        !init_defs.empty() ||
+        (while_body != nullptr &&
+         (!CollectAsyncProducers(while_body->root_instruction(), p, nullptr)
+               .empty() ||
+          (while_body->num_parameters() > 0 &&
+           HasAsyncConsumer(while_body->parameter_instruction(0), p)))) ||
+        HasAsyncConsumer(xla_while, p);
+    if (!is_async) {
+      return;
+    }
+    ShapeUtil::ForEachSubshape(subshape, [&](const Shape& leaf,
+                                             const ShapeIndex& sub) {
+      ShapeIndex full = p;
+      full.insert(full.end(), sub.begin(), sub.end());
+      *is_async_pipelined.mutable_element(full) = true;
+      *plan.body_indices_to_copy.mutable_element(full) = false;
+      // Keep scalar init copies only for pure non-async placeholders;
+      // live async handles (including mixed phis) stay uncopied before
+      // `*-done`.
+      if (IsCopyableScalar(leaf) && init_defs.empty()) {
+        return;
+      }
+      if (leaf.IsArrayExcludingBuffer()) {
+        const auto& iv = dataflow.GetValueSet(while_init, full).values();
+        const auto& wv = dataflow.GetValueSet(xla_while, full).values();
+        bool is_invariant = iv.size() == 1 && wv.size() == 1 && iv[0] == wv[0];
+        std::vector<const HloValue*> unwrapped_init;
+        if (!is_invariant && while_body != nullptr) {
+          unwrapped_init = UnwrapPassthroughColoringHintValues(dataflow, iv,
+                                                               xla_while, full);
+          if (unwrapped_init.size() == 1) {
+            const HloValue* init_val = unwrapped_init.front();
+            const auto& bv =
+                dataflow.GetValueSet(while_body->root_instruction(), full)
+                    .values();
+            if (!bv.empty()) {
+              auto unwrapped_body = UnwrapPassthroughColoringHintValues(
+                  dataflow, bv, xla_while, full);
+              is_invariant = absl::c_all_of(
+                  unwrapped_body,
+                  [&](const HloValue* v) { return v == init_val; });
             }
           }
-          *plan.init_indices_to_copy.mutable_element(full) = false;
-        });
-      });
+        }
+        if (!is_invariant) {
+          if (!init_defs.empty() && IsCopyableScalar(leaf)) {
+            RecordPrologueScalarCopy(while_body, init_defs, sub,
+                                     plan.prologue_copies);
+          }
+          for (const HloBuffer* b :
+               alias_analysis->ComputeBuffersAt(while_init, full)) {
+            modified_async_buffers.insert(b);
+          }
+          for (const HloValue* v : unwrapped_init) {
+            for (const HloBuffer* b : alias_analysis->ComputeBuffersAt(
+                     v->defining_instruction(), v->defining_index())) {
+              modified_async_buffers.insert(b);
+            }
+          }
+        }
+      }
+      *plan.init_indices_to_copy.mutable_element(full) = false;
+    });
+  });
 
   for (auto& [index, copy_body] : plan.body_indices_to_copy) {
     if (is_async_pipelined.element(index)) {
