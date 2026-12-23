@@ -26,7 +26,9 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
@@ -67,6 +69,18 @@ using ::testing::UnorderedElementsAre;
 
 namespace xla {
 namespace gpu {
+
+class PriorityFusionTestPeer {
+ public:
+  static void SetReuseTritonRuntimeEstimate(PriorityFusion& fusion,
+                                            bool reuse) {
+    fusion.reuse_triton_runtime_estimate_ = reuse;
+  }
+
+  static int64_t LastRunTritonEstimateCount(const PriorityFusion& fusion) {
+    return fusion.last_run_triton_estimate_count_;
+  }
+};
 
 class PriorityFusionTest : public HloHardwareIndependentTestBase {
  public:
@@ -2921,6 +2935,485 @@ ENTRY main {
   using Kind = HloFusionAnalysis::EmitterFusionKind;
   EXPECT_THAT(RunAndGetFusionKinds(kHloText),
               UnorderedElementsAre(Kind::kConcatenate));
+}
+
+absl::StatusOr<std::pair<bool, int64_t>> RunPriorityFusionWithReuse(
+    HloModule* module, bool reuse_triton_runtime_estimate,
+    const se::DeviceDescription& device_info, const AliasInfo* alias_info,
+    mlir::MLIRContext* mlir_context, GpuHloCostAnalysis::Options options = {},
+    tsl::thread::ThreadPool* thread_pool = nullptr,
+    MlirContextPool* mlir_context_pool = nullptr) {
+  options.count_multiple_input_accesses = true;
+  PriorityFusion priority_fusion(thread_pool, device_info, alias_info,
+                                 std::move(options), mlir_context,
+                                 mlir_context_pool);
+  PriorityFusionTestPeer::SetReuseTritonRuntimeEstimate(
+      priority_fusion, reuse_triton_runtime_estimate);
+  ABSL_ASSIGN_OR_RETURN(bool changed, priority_fusion.Run(module));
+  return std::make_pair(
+      changed,
+      PriorityFusionTestPeer::LastRunTritonEstimateCount(priority_fusion));
+}
+
+TEST_F(HerolessPriorityFusionTest, ReusesTritonRuntimeEstimateForSingleOutput) {
+  constexpr absl::string_view kHlo = R"(
+HloModule m
+
+ENTRY main {
+  p0 = f32[2048] parameter(0)
+  p1 = f32[2048] parameter(1)
+  add = f32[2048] add(p0, p1)
+  ROOT mul = f32[2048] multiply(add, p0)
+})";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module_with_reuse,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module_without_reuse,
+                       ParseAndReturnVerifiedModule(kHlo));
+
+  ASSERT_OK_AND_ASSIGN(
+      auto with_reuse,
+      RunPriorityFusionWithReuse(module_with_reuse.get(), /*reuse=*/true,
+                                 device_info_, &alias_info_, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto without_reuse,
+      RunPriorityFusionWithReuse(module_without_reuse.get(), /*reuse=*/false,
+                                 device_info_, &alias_info_, &mlir_context_));
+
+  EXPECT_TRUE(with_reuse.first);
+  EXPECT_TRUE(without_reuse.first);
+  EXPECT_EQ(with_reuse.second, 0);
+  EXPECT_GE(without_reuse.second, 1);
+  EXPECT_TRUE(IsGenericTritonFusion(
+      *module_with_reuse->entry_computation()->root_instruction()));
+  EXPECT_EQ(module_with_reuse->ToString(HloPrintOptions::ShortParsable()),
+            module_without_reuse->ToString(HloPrintOptions::ShortParsable()));
+}
+
+TEST_F(PriorityFusionTest,
+       ReusesTritonRuntimeEstimateForSingleOutputMergeWithPreExistingTriton) {
+  constexpr absl::string_view kHlo = R"(
+HloModule t
+
+producer_computation {
+  parameter_0 = f32[125]{0} parameter(0)
+  ROOT broadcast = f32[125,127] broadcast(parameter_0), dimensions={0}
+}
+
+consumer_computation {
+  parameter_0 = f32[125,127] parameter(0)
+  ROOT log = f32[125,127] log(parameter_0)
+}
+
+ENTRY main {
+  param_0 = f32[125]{0} parameter(0)
+  producer_fusion = f32[125,127] fusion(param_0), kind=kCustom,
+    calls=producer_computation,
+    backend_config={"fusion_backend_config":{"kind":"__triton",
+      "block_level_fusion_config":{"output_tiles":[{"sizes":["1","127"]}],
+      "num_warps":"1","num_ctas":"1","num_stages":"1"}}}
+  ROOT consumer_fusion = f32[125,127] fusion(producer_fusion), kind=kLoop,
+    calls=consumer_computation
+})";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module_with_reuse,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module_without_reuse,
+                       ParseAndReturnVerifiedModule(kHlo));
+
+  ASSERT_OK_AND_ASSIGN(
+      auto with_reuse,
+      RunPriorityFusionWithReuse(module_with_reuse.get(), /*reuse=*/true,
+                                 device_info_, &alias_info_, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto without_reuse,
+      RunPriorityFusionWithReuse(module_without_reuse.get(), /*reuse=*/false,
+                                 device_info_, &alias_info_, &mlir_context_));
+
+  EXPECT_TRUE(with_reuse.first);
+  EXPECT_TRUE(without_reuse.first);
+  // 1 estimate for pre-existing `producer_fusion` during queue init, 0 after
+  // `Fuse` when reuse is enabled vs. +1 when disabled.
+  EXPECT_EQ(with_reuse.second, 1);
+  EXPECT_EQ(without_reuse.second, 2);
+  EXPECT_TRUE(IsGenericTritonFusion(
+      *module_with_reuse->entry_computation()->root_instruction()));
+  EXPECT_EQ(module_with_reuse->ToString(HloPrintOptions::ShortParsable()),
+            module_without_reuse->ToString(HloPrintOptions::ShortParsable()));
+}
+
+TEST_F(HerolessPriorityFusionTest,
+       SuccessiveMergesReuseEstimateAndRevisitCostAnalysis) {
+  constexpr absl::string_view kHlo = R"(
+HloModule m
+
+inner_fusion {
+  p = f32[17,32] parameter(0)
+  mid = bf16[17,32] convert(p)
+  ROOT back = f32[17,32] convert(mid)
+}
+
+ENTRY main {
+  p0 = f32[17,32] parameter(0)
+  p1 = f32[17,32] parameter(1)
+  sib = f32[17,32] negate(p1)
+  op1 = f32[17,32] exponential(p0)
+  op2 = f32[17,32] add(op1, sib)
+  op3 = f32[17,32] fusion(op2), kind=kLoop, calls=inner_fusion
+  ROOT op4 = f32[17,32] log(op3)
+})";
+
+  int internal_shape_size_calls = 0;
+  GpuHloCostAnalysis::Options probe_options;
+  probe_options.count_multiple_input_accesses = true;
+  probe_options.shape_size = [&](const Shape& shape) {
+    if (shape.IsArray() && shape.element_type() == BF16 &&
+        shape.dimensions().size() == 2 && shape.dimensions(0) == 17 &&
+        shape.dimensions(1) == 32) {
+      ++internal_shape_size_calls;
+    }
+    return ShapeUtil::ByteSizeOf(shape, /*pointer_size=*/8);
+  };
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> baseline_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  GpuHloCostAnalysis baseline_analysis(probe_options, device_info_);
+  ASSERT_THAT(baseline_module->entry_computation()->Accept(&baseline_analysis),
+              absl_testing::IsOk());
+  const int initial_calls = internal_shape_size_calls;
+  ASSERT_GT(initial_calls, 0);
+
+  // Serial run with reuse enabled vs. disabled.
+  internal_shape_size_calls = 0;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module_with_reuse,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(
+      auto with_reuse,
+      RunPriorityFusionWithReuse(module_with_reuse.get(), /*reuse=*/true,
+                                 device_info_, &alias_info_, &mlir_context_,
+                                 probe_options));
+  EXPECT_TRUE(with_reuse.first);
+  EXPECT_EQ(with_reuse.second, 0);
+  // `cost_analysis_->RevisitInstruction` must still run on Triton cache hits.
+  EXPECT_GT(internal_shape_size_calls, initial_calls);
+  EXPECT_TRUE(IsGenericTritonFusion(
+      *module_with_reuse->entry_computation()->root_instruction()));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module_without_reuse,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(
+      auto without_reuse,
+      RunPriorityFusionWithReuse(module_without_reuse.get(), /*reuse=*/false,
+                                 device_info_, &alias_info_, &mlir_context_));
+  EXPECT_TRUE(without_reuse.first);
+  EXPECT_GE(without_reuse.second, 3);
+  EXPECT_EQ(module_with_reuse->ToString(HloPrintOptions::ShortParsable()),
+            module_without_reuse->ToString(HloPrintOptions::ShortParsable()));
+
+  // Threaded run with ThreadPool + MlirContextPool.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> parallel_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "test_pool", 4);
+  MlirContextPool mlir_context_pool(CreateMlirContext, /*preallocate=*/4);
+  std::unique_ptr<mlir::MLIRContext> parallel_mlir_context =
+      CreateMlirContext();
+  ASSERT_OK_AND_ASSIGN(
+      auto parallel_result,
+      RunPriorityFusionWithReuse(
+          parallel_module.get(), /*reuse=*/true, device_info_, &alias_info_,
+          parallel_mlir_context.get(), {}, &thread_pool, &mlir_context_pool));
+  EXPECT_TRUE(parallel_result.first);
+  EXPECT_EQ(parallel_result.second, 0);
+}
+
+TEST_F(HerolessPriorityFusionTest,
+       RecomputesOnOneStepAndTwoStepOperandSharingCollisions) {
+  // 1-step collision: `e1 -> a1` shares `p0` (`add(exp(p0), p0)`), whereas
+  // `e2 -> a2` reads distinct `p0` and `p1` (`add(exp(p0), p1)`). Both pairs
+  // share one `FusionId` in `FusionDeduplicationCache`.
+  constexpr absl::string_view kOneStepHlo = R"(
+HloModule one_step
+
+ENTRY main {
+  p0 = f32[2048] parameter(0)
+  p1 = f32[2048] parameter(1)
+  e1 = f32[2048] exponential(p0)
+  a1 = f32[2048] add(e1, p0)
+  e2 = f32[2048] exponential(p0)
+  a2 = f32[2048] add(e2, p1)
+  ROOT t = (f32[2048], f32[2048]) tuple(a1, a2)
+})";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> one_step_reuse,
+                       ParseAndReturnVerifiedModule(kOneStepHlo));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> one_step_no_reuse,
+                       ParseAndReturnVerifiedModule(kOneStepHlo));
+  ASSERT_OK_AND_ASSIGN(
+      auto one_step_with,
+      RunPriorityFusionWithReuse(one_step_reuse.get(), /*reuse=*/true,
+                                 device_info_, &alias_info_, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto one_step_without,
+      RunPriorityFusionWithReuse(one_step_no_reuse.get(), /*reuse=*/false,
+                                 device_info_, &alias_info_, &mlir_context_));
+  EXPECT_TRUE(one_step_with.first);
+  EXPECT_EQ(one_step_with.second, 1);
+  EXPECT_EQ(one_step_without.second, 2);
+  EXPECT_EQ(one_step_reuse->ToString(HloPrintOptions::ShortParsable()),
+            one_step_no_reuse->ToString(HloPrintOptions::ShortParsable()));
+
+  // 2-step collision: `add(transpose(p0), p0)` and `add(transpose(p0),
+  // transpose(p0))` collide in `FusionDeduplicationCache` after the first
+  // merge, and both take a single external operand `p0`. Narrowing `compare`
+  // to `pred` keeps `t -> b` ahead of `b -> c`, so step 2 tests that bottom-up
+  // exact IDs distinguish the two fusions despite identical 1-step operand
+  // sharing.
+  constexpr absl::string_view kTwoStepHlo = R"(
+HloModule two_step
+
+ENTRY main {
+  p0 = f32[256,256] parameter(0)
+  t1 = f32[256,256] transpose(p0), dimensions={1,0}
+  b1 = f32[256,256] add(t1, p0)
+  c1 = pred[256,256] compare(b1, b1), direction=EQ
+  t2 = f32[256,256] transpose(p0), dimensions={1,0}
+  b2 = f32[256,256] add(t2, t2)
+  c2 = pred[256,256] compare(b2, b2), direction=EQ
+  ROOT t = (pred[256,256], pred[256,256]) tuple(c1, c2)
+})";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> two_step_reuse,
+                       ParseAndReturnVerifiedModule(kTwoStepHlo));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> two_step_no_reuse,
+                       ParseAndReturnVerifiedModule(kTwoStepHlo));
+  ASSERT_OK_AND_ASSIGN(
+      auto two_step_with,
+      RunPriorityFusionWithReuse(two_step_reuse.get(), /*reuse=*/true,
+                                 device_info_, &alias_info_, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto two_step_without,
+      RunPriorityFusionWithReuse(two_step_no_reuse.get(), /*reuse=*/false,
+                                 device_info_, &alias_info_, &mlir_context_));
+  EXPECT_TRUE(two_step_with.first);
+  // 4 Triton merges total: 1 recompute on step 1 (`t -> b` mismatch) and 1
+  // recompute on step 2 (`f -> c` bottom-up exact-ID mismatch).
+  EXPECT_EQ(two_step_with.second, 2);
+  EXPECT_EQ(two_step_without.second, 4);
+  EXPECT_EQ(two_step_reuse->ToString(HloPrintOptions::ShortParsable()),
+            two_step_no_reuse->ToString(HloPrintOptions::ShortParsable()));
+
+  // Threaded run on colliding pairs: do not compare HLO across threaded runs
+  // because colliding `FusionId` writes race in `tiled_run_time_data_cache_`.
+  tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "test_pool", 4);
+  MlirContextPool mlir_context_pool(CreateMlirContext, /*preallocate=*/4);
+  std::unique_ptr<mlir::MLIRContext> parallel_mlir_context =
+      CreateMlirContext();
+  for (absl::string_view hlo : {kOneStepHlo, kTwoStepHlo}) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> parallel_module,
+                         ParseAndReturnVerifiedModule(hlo));
+    ASSERT_OK_AND_ASSIGN(
+        auto parallel_result,
+        RunPriorityFusionWithReuse(
+            parallel_module.get(), /*reuse=*/true, device_info_, &alias_info_,
+            parallel_mlir_context.get(), {}, &thread_pool, &mlir_context_pool));
+    EXPECT_TRUE(parallel_result.first);
+    EXPECT_GE(parallel_result.second, 1);
+  }
+}
+
+TEST_F(PriorityFusionTest, ReusesTritonRuntimeEstimateForMultiOutputFusion) {
+  auto enable_mof = [](HloModule* module) {
+    DebugOptions& debug_options =
+        module->mutable_config().mutable_debug_options();
+    debug_options.set_xla_gpu_unsupported_enable_triton_multi_output_fusion(
+        true);
+    debug_options
+        .set_xla_gpu_experimental_enable_same_shape_multi_output_fusion(true);
+  };
+
+  // Case (a): create a 2-output same-shape Triton fusion from a single-output
+  // producer and a pre-existing `__triton` consumer.
+  constexpr absl::string_view kCreateMofHlo = R"(
+HloModule create_mof
+
+consumer_computation {
+  parameter_0 = f32[125,127] parameter(0)
+  ROOT log = f32[125,127] log(parameter_0)
+}
+
+ENTRY main {
+  param_0 = f32[125]{0} parameter(0)
+  producer = f32[125,127] broadcast(param_0), dimensions={0}
+  consumer_fusion = f32[125,127] fusion(producer), kind=kCustom,
+    calls=consumer_computation,
+    backend_config={"fusion_backend_config":{"kind":"__triton",
+      "block_level_fusion_config":{"output_tiles":[{"sizes":["1","127"]}],
+      "num_warps":"1","num_ctas":"1","num_stages":"1"}}}
+  ROOT tuple = (f32[125,127], f32[125,127]) tuple(consumer_fusion, producer)
+})";
+
+  // Case (b): fuse a single-output producer into an existing 2-output
+  // same-shape Triton fusion.
+  constexpr absl::string_view kIntoExistingMofHlo = R"(
+HloModule into_existing_mof
+
+two_output_consumer {
+  p0 = f32[125,127] parameter(0)
+  a = f32[125,127] log(p0)
+  b = f32[125,127] negate(p0)
+  ROOT out = (f32[125,127], f32[125,127]) tuple(a, b)
+}
+
+ENTRY main {
+  param_0 = f32[125]{0} parameter(0)
+  producer = f32[125,127] broadcast(param_0), dimensions={0}
+  ROOT consumer_fusion = (f32[125,127], f32[125,127]) fusion(producer),
+    kind=kCustom, calls=two_output_consumer,
+    backend_config={"fusion_backend_config":{"kind":"__triton",
+      "block_level_fusion_config":{
+        "output_tiles":[{"sizes":["1","127"]},{"sizes":["1","127"]}],
+        "num_warps":"1","num_ctas":"1","num_stages":"1"}}}
+})";
+
+  for (absl::string_view hlo : {kCreateMofHlo, kIntoExistingMofHlo}) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module_with_reuse,
+                         ParseAndReturnVerifiedModule(hlo));
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<VerifiedHloModule> module_without_reuse,
+        ParseAndReturnVerifiedModule(hlo));
+    enable_mof(module_with_reuse.get());
+    enable_mof(module_without_reuse.get());
+
+    ASSERT_OK_AND_ASSIGN(
+        auto with_reuse,
+        RunPriorityFusionWithReuse(module_with_reuse.get(), /*reuse=*/true,
+                                   device_info_, &alias_info_, &mlir_context_));
+    ASSERT_OK_AND_ASSIGN(
+        auto without_reuse,
+        RunPriorityFusionWithReuse(module_without_reuse.get(), /*reuse=*/false,
+                                   device_info_, &alias_info_, &mlir_context_));
+    EXPECT_TRUE(with_reuse.first);
+    EXPECT_TRUE(without_reuse.first);
+    EXPECT_EQ(without_reuse.second, with_reuse.second + 1);
+    EXPECT_EQ(module_with_reuse->ToString(HloPrintOptions::ShortParsable()),
+              module_without_reuse->ToString(HloPrintOptions::ShortParsable()));
+
+    const HloInstruction* triton_fusion = nullptr;
+    for (const HloInstruction* instr :
+         module_with_reuse->entry_computation()->instructions()) {
+      if (instr->opcode() == HloOpcode::kFusion) {
+        triton_fusion = instr;
+      }
+    }
+    ASSERT_NE(triton_fusion, nullptr);
+    EXPECT_TRUE(IsGenericTritonFusion(*triton_fusion));
+    EXPECT_EQ(GetOutputSizeOfFusible(*triton_fusion), 2);
+    ASSERT_OK_AND_ASSIGN(GpuBackendConfig gpu_config,
+                         triton_fusion->backend_config<GpuBackendConfig>());
+    EXPECT_EQ(gpu_config.fusion_backend_config()
+                  .block_level_fusion_config()
+                  .output_tiles_size(),
+              2);
+  }
+}
+
+TEST_F(HerolessPriorityFusionTest, RecomputesForDynamicSliceWithConstantIndex) {
+  constexpr absl::string_view kHlo = R"(
+HloModule m
+
+ENTRY main {
+  p0 = f32[64,128] parameter(0)
+  c0 = s32[] constant(0)
+  c4 = s32[] constant(4)
+  ds = f32[32,128] dynamic-slice(p0, c4, c0), dynamic_slice_sizes={32,128}
+  sl = f32[32,128] slice(p0), slice={[0:32], [0:128]}
+  ROOT add = f32[32,128] add(ds, sl)
+})";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module_with_reuse,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module_without_reuse,
+                       ParseAndReturnVerifiedModule(kHlo));
+
+  ASSERT_OK_AND_ASSIGN(
+      auto with_reuse,
+      RunPriorityFusionWithReuse(module_with_reuse.get(), /*reuse=*/true,
+                                 device_info_, &alias_info_, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto without_reuse,
+      RunPriorityFusionWithReuse(module_without_reuse.get(), /*reuse=*/false,
+                                 device_info_, &alias_info_, &mlir_context_));
+
+  EXPECT_TRUE(with_reuse.first);
+  EXPECT_TRUE(without_reuse.first);
+  // The `dynamic-slice` merge opts out of reuse (+1), while the `slice` merge
+  // reuses its estimate (+0).
+  EXPECT_EQ(with_reuse.second, 1);
+  EXPECT_EQ(without_reuse.second, 2);
+  EXPECT_TRUE(IsGenericTritonFusion(
+      *module_with_reuse->entry_computation()->root_instruction()));
+  EXPECT_EQ(module_with_reuse->ToString(HloPrintOptions::ShortParsable()),
+            module_without_reuse->ToString(HloPrintOptions::ShortParsable()));
+}
+
+TEST_F(PriorityFusionTest, MultiConsumerAndBitcastSkipHandling) {
+  constexpr absl::string_view kHlo = R"(
+HloModule t
+
+producer_computation {
+  parameter_0 = f32[125]{0} parameter(0)
+  ROOT broadcast = f32[125,127] broadcast(parameter_0), dimensions={0}
+}
+
+consumer_computation.1 {
+  parameter_0 = f32[125,127] parameter(0)
+  ROOT log = f32[125,127] log(parameter_0)
+}
+
+consumer_computation.2 {
+  parameter_0 = f32[125,127] parameter(0)
+  ROOT exp = f32[125,127] exponential(parameter_0)
+}
+
+ENTRY main {
+  param_0 = f32[125]{0} parameter(0)
+  producer_fusion = f32[125,127] fusion(param_0), kind=kCustom,
+    calls=producer_computation,
+    backend_config={"fusion_backend_config":{"kind":"__triton",
+      "block_level_fusion_config":{"output_tiles":[{"sizes":["1","127"]}],
+      "num_warps":"1","num_ctas":"1","num_stages":"1"}}}
+  consumer_fusion.1 = f32[125,127] fusion(producer_fusion), kind=kLoop,
+    calls=consumer_computation.1
+  consumer_fusion.2 = f32[125,127] fusion(producer_fusion), kind=kLoop,
+    calls=consumer_computation.2
+  bc = f32[15875] bitcast(producer_fusion)
+  ROOT tuple = (f32[125,127], f32[125,127], f32[15875])
+    tuple(consumer_fusion.1, consumer_fusion.2, bc)
+})";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module_with_reuse,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module_without_reuse,
+                       ParseAndReturnVerifiedModule(kHlo));
+
+  ASSERT_OK_AND_ASSIGN(
+      auto with_reuse,
+      RunPriorityFusionWithReuse(module_with_reuse.get(), /*reuse=*/true,
+                                 device_info_, &alias_info_, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto without_reuse,
+      RunPriorityFusionWithReuse(module_without_reuse.get(), /*reuse=*/false,
+                                 device_info_, &alias_info_, &mlir_context_));
+
+  EXPECT_TRUE(with_reuse.first);
+  EXPECT_TRUE(without_reuse.first);
+  // Only the pre-existing `producer_fusion` is estimated during queue init;
+  // both fused consumers reuse their estimates and the bitcast sibling is
+  // skipped without fusing.
+  EXPECT_EQ(with_reuse.second, 1);
+  EXPECT_EQ(without_reuse.second, 3);
+  EXPECT_EQ(module_with_reuse->ToString(HloPrintOptions::ShortParsable()),
+            module_without_reuse->ToString(HloPrintOptions::ShortParsable()));
 }
 }  // namespace gpu
 }  // namespace xla

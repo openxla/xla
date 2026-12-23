@@ -16,6 +16,10 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_HLO_ANALYSIS_COST_MODEL_COMBINED_GPU_PERFORMANCE_MODEL_H_
 #define XLA_BACKENDS_GPU_HLO_ANALYSIS_COST_MODEL_COMBINED_GPU_PERFORMANCE_MODEL_H_
 
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+
 #include "absl/base/attributes.h"
 #include "absl/status/statusor.h"
 #include "absl/time/time.h"
@@ -105,6 +109,23 @@ class CombinedGpuPerformanceModel : public GpuPerformanceModelBase {
   // this class.
   void Invalidate(const HloInstruction& instruction);
 
+  // Stores `runtime_data` for `instr` in `cache_` if `instr` is a generic
+  // Triton fusion whose output count equals `expected_output_count` and whose
+  // backend config content ID equals `expected_backend_config_content_id`.
+  // In debug builds, verifies `runtime_data` against an uncached Triton
+  // estimate before storing. Returns true if the estimate was stored.
+  absl::StatusOr<bool> StoreTritonRunTimeIfUnchanged(
+      const HloInstruction& instr, const EstimateRunTimeData& runtime_data,
+      size_t expected_output_count,
+      uint64_t expected_backend_config_content_id);
+
+  // Returns the number of cache-miss Triton standalone estimates computed by
+  // `EstimateRunTimeForInstruction`. Does not count debug verification calls
+  // inside `StoreTritonRunTimeIfUnchanged`.
+  int64_t triton_instruction_estimate_count() const {
+    return triton_instruction_estimate_count_.load(std::memory_order_relaxed);
+  }
+
   // TODO: b/493907020 Remove this when no longer needed in PriorityFusionQueue.
   GpuPerformanceModelCache& GetCache() { return cache_; }
 
@@ -133,6 +154,8 @@ class CombinedGpuPerformanceModel : public GpuPerformanceModelBase {
   // reads/writes at the CombinedGpuPerformanceModel level when only the runtime
   // cache is accessed.
   GpuPerformanceModelCache cache_;
+
+  std::atomic<int64_t> triton_instruction_estimate_count_{0};
 };
 
 }  // namespace gpu
