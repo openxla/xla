@@ -74,6 +74,7 @@ struct TileLoopCase {
   LoopKind loop_kind;
   bool has_apply_indexing;
   bool fail_body = false;
+  int64_t step = 1;
 };
 
 class EmitTileLoopTest : public ::testing::TestWithParam<TileLoopCase> {};
@@ -97,7 +98,7 @@ TEST_P(EmitTileLoopTest, DispatchesAndRestoresInsertionPoint) {
                                          : CreateDimExpr(0, &ctx) + 1;
   mlir::Value seen_tile;
   absl::Status status = EmitTileLoop(
-      b, fn.getProgramId(), kNumPids, count_expr, tc.max_count,
+      b, fn.getProgramId(), kNumPids, count_expr, tc.max_count, tc.step,
       [&](mlir::Value tile_in_block) -> absl::Status {
         seen_tile = tile_in_block;
         b.setInsertionPointToEnd(&entry);
@@ -125,6 +126,7 @@ TEST_P(EmitTileLoopTest, DispatchesAndRestoresInsertionPoint) {
   }
   if (tc.loop_kind == LoopKind::kFor) {
     EXPECT_EQ(seen_tile, (*fors.begin()).getInductionVar());
+    EXPECT_EQ(mlir::getConstantIntValue((*fors.begin()).getStep()), tc.step);
   } else {
     EXPECT_EQ(mlir::getConstantIntValue(seen_tile), 0);
   }
@@ -137,6 +139,8 @@ INSTANTIATE_TEST_SUITE_P(
         {"IfConstantZero", CountKind::kZero, 1, LoopKind::kIf, false},
         {"IfDynamic", CountKind::kDynamic, 1, LoopKind::kIf, true},
         {"ForLoop", CountKind::kDynamic, 3, LoopKind::kFor, true},
+        {"SteppedForLoop", CountKind::kDynamic, 6, LoopKind::kFor, true, false,
+         4},
         {"BodyError", CountKind::kDynamic, 3, LoopKind::kFor, true, true},
     }),
     [](const auto& info) { return info.param.name; });
