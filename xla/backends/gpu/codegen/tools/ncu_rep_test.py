@@ -14,6 +14,7 @@
 # ==============================================================================
 
 import io
+from absl import app
 from absl.testing import absltest
 from xla.backends.gpu.codegen.tools import ncu_rep_lib
 
@@ -76,6 +77,47 @@ class NcuRepTest(absltest.TestCase):
             ["d", "4", "b"],
         ],
     )
+
+  def test_aggregate_kernel_metrics_preserves_precision(self):
+    rows = [
+        {
+            "duration.sum": ("0.0000012", "s"),
+            "bytes.sum": ("9,007,199,254,740,993", "byte"),
+        },
+        {"duration.sum": ("0.0000013", "s"), "bytes.sum": ("2", "byte")},
+    ]
+
+    self.assertEqual(
+        ncu_rep_lib.aggregate_kernel_metrics(["duration.sum", "bytes.sum"], rows),
+        [
+            ["duration.sum", "0.0000025", "s"],
+            ["bytes.sum", "9007199254740995", "byte"],
+        ],
+    )
+
+  def test_integral_scientific_notation_preserves_integer_text(self):
+    rows = [
+        {"counter.max": ("1.2e4", "byte"), "counter.min": ("1.1e4", "byte")},
+        {"counter.max": ("1.4e4", "byte"), "counter.min": ("1.3e4", "byte")},
+    ]
+    metrics = ncu_rep_lib.aggregate_kernel_metrics(
+        ["counter.max", "counter.min"], rows
+    )
+    self.assertEqual(
+        metrics,
+        [
+            ["counter.max", "14000", "byte"],
+            ["counter.min", "11000", "byte"],
+        ],
+    )
+
+  def test_invalid_and_nonfinite_measurements_report_metric_name(self):
+    for sample in ("n/a", "NaN", "Inf"):
+      with self.subTest(sample=sample):
+        with self.assertRaisesRegex(app.UsageError, "metric 'counter.sum'"):
+          ncu_rep_lib.aggregate_kernel_metrics(
+              ["counter.sum"], [{"counter.sum": (sample, "byte")}]
+          )
 
   def test_filter_kernels(self):
     data = [

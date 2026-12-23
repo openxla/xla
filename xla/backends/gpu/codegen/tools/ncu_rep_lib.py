@@ -18,6 +18,7 @@ Separate library from ncu_rep_main.py to enable unit tests.
 """
 
 import csv
+import decimal
 import itertools
 import json
 import logging
@@ -53,14 +54,14 @@ def get_metrics_by_kernel(
   return results
 
 
-def aggregate(metric_values: list[float], metric_name: str):
+def aggregate(metric_values: list[decimal.Decimal], metric_name: str):
   """Aggregates metric values using a function based on the metric name.
 
   If metric name does not match any of the known patterns, the first value from
   the input list is returned.
 
   Args:
-    metric_values: list of metric values, floats
+    metric_values: list of decimal metric values
     metric_name: metric name
 
   Returns:
@@ -89,7 +90,7 @@ def aggregate_kernel_metrics(
   """
   if not kernel_metrics:
     raise app.UsageError("no metrics found")
-  results: dict[str, tuple[list[float], str]] = {}  # name -> (float[], unit)
+  results: dict[str, tuple[list[decimal.Decimal], str]] = {}
   for vals in kernel_metrics:
     for name in metrics:
       if name not in vals:
@@ -101,17 +102,23 @@ def aggregate_kernel_metrics(
         # That should not happen with `--print-units base` but left as a
         # safety check.
         raise app.UsageError(f"unit mismatch for metric '{name}'")
-      # Replace ',' in value to parse it as a float. It is printed in
+      # Remove the grouping separator before parsing. It is printed in
       # en_US.UTF-8 locale but we don't want to change the runtime locale just
       # for this as that might affect downstream.
-      results[name][0].append(float(value.replace(",", "")))
+      try:
+        number = decimal.Decimal(value.replace(",", ""))
+      except decimal.InvalidOperation as error:
+        raise app.UsageError(
+            f"invalid value for metric '{name}': {value}"
+        ) from error
+      if not number.is_finite():
+        raise app.UsageError(f"non-finite value for metric '{name}': {value}")
+      results[name][0].append(number)
   kernel_metrics = []
   for name, (values, unit) in results.items():
     a = aggregate(values, name)
-    if round(a) == a:
-      kernel_metrics.append([name, f"{round(a)}", unit])
-    else:
-      kernel_metrics.append([name, f"{round(a, 2)}", unit])
+    value = str(int(a)) if a == a.to_integral_value() else str(a)
+    kernel_metrics.append([name, value, unit])
   return kernel_metrics
 
 

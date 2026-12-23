@@ -200,6 +200,7 @@ py_test(
     type_checking = False,
     deps = [
         ":ncu_rep_lib",
+        "@absl_py//absl:app",
         "@absl_py//absl/testing:absltest",
     ],
 )
