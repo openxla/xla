@@ -1,5 +1,6 @@
-// RUN: hlo-opt %s --platform=gpu --stage=llvm-before-optimizations --xla_gpu_target_config_filename=%S/../target_config/specs/%{GPU}.txtpb --split-input-file | FileCheck --check-prefixes=CHECK,CHECK-%{PTX},CHECK-%{GPU} --allow-unused-prefixes %s
-// RUN: hlo-opt %s --platform=gpu --stage=llvm-before-optimizations --xla_gpu_target_config_filename=%S/../target_config/specs/%{GPU}.txtpb --split-input-file | FileCheck --check-prefix=NOINV %s
+// RUN: hlo-opt %s --platform=gpu --xla_gpu_enable_pdl=false --stage=llvm-before-optimizations --xla_gpu_target_config_filename=%S/../target_config/specs/%{GPU}.txtpb --split-input-file | FileCheck --check-prefixes=CHECK,CHECK-%{PTX} %s
+// RUN: hlo-opt %s --platform=gpu --xla_gpu_enable_pdl=false --stage=llvm-before-optimizations --xla_gpu_target_config_filename=%S/../target_config/specs/%{GPU}.txtpb --split-input-file | FileCheck --check-prefix=NOINV %s
+// RUN: %if !IS_ROCM %{ hlo-opt %s --platform=gpu --stage=llvm-before-optimizations --xla_gpu_target_config_filename=%S/../target_config/specs/h100_sxm.txtpb --split-input-file | FileCheck --check-prefix=PDL %s %}
 
 // Loads are not invariant over the whole program.
 // NOINV-NOT: !invariant.load
@@ -48,29 +49,28 @@ ENTRY main {
 
 // -----
 
-// All (Triton) fusions with matching PDL launch state reuse the same kernel.
-// Example: on Hopper+ (h100_sxm, b200), dot1 and dot2 each have a successor
-// fusion so both get PDL launch and share @triton_gemm_dot1; dot0 is last so
-// it gets its own kernel without launch_dependents. On older GPUs and ROCm,
-// all three share @triton_gemm_dot1.
+// Without PDL, all (Triton) fusions reuse the same kernel:
 // CHECK-LABEL: target triple
 // CHECK-PTX-NOT: define ptx_kernel void
 // CHECK-GCN-NOT: define amdgpu_kernel void
 // CHECK-PTX: define ptx_kernel void @triton_gemm_dot1(
-// CHECK-h100_sxm: call void @llvm.nvvm.griddepcontrol.launch.dependents()
-// CHECK-h100_sxm-NOT: define ptx_kernel void
-// CHECK-h100_sxm: define ptx_kernel void @triton_gemm_dot0(
-// CHECK-h100_sxm-NOT: call void @llvm.nvvm.griddepcontrol.launch.dependents()
-// CHECK-h100_sxm-NOT: define ptx_kernel void
-// CHECK-b200: call void @llvm.nvvm.griddepcontrol.launch.dependents()
-// CHECK-b200-NOT: define ptx_kernel void
-// CHECK-b200: define ptx_kernel void @triton_gemm_dot0(
-// CHECK-b200-NOT: call void @llvm.nvvm.griddepcontrol.launch.dependents()
-// CHECK-b200-NOT: define ptx_kernel void
-// CHECK-a100_pcie_80-NOT: define ptx_kernel void
-// CHECK-a6000-NOT: define ptx_kernel void
 // CHECK-GCN: define amdgpu_kernel void @triton_gemm_dot1(
+// CHECK-PTX-NOT: define ptx_kernel void
 // CHECK-GCN-NOT: define amdgpu_kernel void
+
+// With PDL, fusions reuse kernels only if they match in PDL launch state and in
+// which operands they may read with non-coherent loads. dot1 and dot2 each have
+// a successor fusion, so both get PDL launch; dot0 is last and doesn't. dot1 is
+// first, so it may start while operations before the computation still write
+// its parameters, and it doesn't treat them as read-only.
+// PDL-LABEL: define ptx_kernel void @triton_gemm_dot2(ptr noalias readonly align 16 dereferenceable(323) %{{.*}}, ptr noalias readonly align 16 dereferenceable(570) %{{.*}}, ptr noalias align 16 dereferenceable(510) %{{.*}})
+// PDL: call void @llvm.nvvm.griddepcontrol.launch.dependents()
+// PDL-LABEL: define ptx_kernel void @triton_gemm_dot1(ptr align 16 dereferenceable(323) %{{.*}}, ptr align 16 dereferenceable(570) %{{.*}}, ptr noalias align 16 dereferenceable(510) %{{.*}})
+// PDL: call void @llvm.nvvm.griddepcontrol.launch.dependents()
+// PDL-LABEL: define ptx_kernel void @triton_gemm_dot0(ptr noalias readonly align 16 dereferenceable(323) %{{.*}}, ptr noalias readonly align 16 dereferenceable(570) %{{.*}}, ptr noalias align 16 dereferenceable(510) %{{.*}})
+// PDL-NOT: call void @llvm.nvvm.griddepcontrol.launch.dependents()
+// PDL-NOT: define ptx_kernel void
+// PDL: target triple
 
 HloModule t, is_scheduled=true
 

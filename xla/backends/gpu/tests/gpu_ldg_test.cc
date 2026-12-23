@@ -23,6 +23,7 @@ limitations under the License.
 #include <utility>
 
 #include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
 #include "xla/backends/gpu/tests/gpu_pjrt_codegen_test.h"
 #include "xla/core/autotuner/backends.pb.h"
@@ -39,29 +40,38 @@ limitations under the License.
 namespace xla::gpu {
 namespace {
 
-using GpuLdgTest = GpuPjRtCodegenTest;
+class GpuLdgTest : public GpuPjRtCodegenTest {
+ protected:
+  absl::StatusOr<std::unique_ptr<VerifiedHloModule>> ParseWithPdl(
+      absl::string_view hlo, bool enable_pdl) {
+    DebugOptions debug_options = GetDebugOptionsForTest();
+    debug_options.set_xla_gpu_enable_pdl(enable_pdl);
+    HloModuleConfig config;
+    config.set_debug_options(debug_options);
+    return ParseAndReturnVerifiedModule(hlo, config);
+  }
+};
 
-// Parameters are never overwritten, so parameter reads should get ld.global.nc
-// reads.
+// A module with one kernel that reads a parameter.
+constexpr absl::string_view kParamReadHlo = R"(
+HloModule m
+
+ENTRY e {
+  x = f32[2,2] parameter(0)
+  ROOT add = f32[2,2] add(x, x)
+})";
+
+// Without PDL, parameters are never written while a kernel runs, so reading
+// them uses ld.global.nc.
 //
 // On the ROCM platform the "ptx" string is not populated for the compiled
 // executable, and hence the call to CompileAdnVerifyPtx does not do the
 // "VerifyPtx" part, it merely compiles the executable
 //
-TEST_F(GpuLdgTest, LdgForParamRead) {
-  HloComputation::Builder builder(TestName());
-
-  auto shape = ShapeUtil::MakeShape(F32, {2, 2});
-  HloInstruction* param =
-      builder.AddInstruction(HloInstruction::CreateParameter(0, shape, "x"));
-  builder.AddInstruction(
-      HloInstruction::CreateBinary(shape, HloOpcode::kAdd, param, param));
-  std::unique_ptr<HloComputation> computation = builder.Build();
-
-  auto hlo_module = CreateNewVerifiedModule();
-  hlo_module->AddEntryComputation(std::move(computation));
-
-  CompileAndOptionallyVerifyPtx(std::move(hlo_module), R"(
+TEST_F(GpuLdgTest, DoNonCoherentLoadForParamReadWithoutPdl) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseWithPdl(kParamReadHlo,
+                                                 /*enable_pdl=*/false));
+  CompileAndOptionallyVerifyPtx(std::move(module), R"(
     CHECK-NOT: ld.global.b32
     CHECK: ld.global.nc.b32
   )");
@@ -92,6 +102,9 @@ TEST_F(GpuLdgTest, LdgForNonParamRead) {
   // Force the native emitter to verify LLVM ld.global.nc emission.
   DebugOptions& debug_options =
       hlo_module->mutable_config().mutable_debug_options();
+  // Without PDL, which makes kernels read parameters and the outputs of the
+  // kernel before them with coherent loads.
+  debug_options.set_xla_gpu_enable_pdl(false);
   debug_options.clear_xla_config_assigner_backends();
   debug_options.add_xla_config_assigner_backends(
       autotuner::Backend::NATIVE_EMITTER);
@@ -117,7 +130,7 @@ TEST_F(GpuLdgTest, LdgForNonParamRead) {
 // the "VerifyPtx" part, it merely compiles the executable.
 TEST_F(GpuLdgTest, NoLdgWhenSharingBuffer) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> hlo_module,
-                       ParseAndReturnVerifiedModule(R"(
+                       ParseWithPdl(R"(
 HloModule NoLdgWhenSharingBuffer
 
 add_f32 {
@@ -131,7 +144,8 @@ ENTRY main {
   zero = f32[] constant(0)
   red = f32[32] reduce(x, zero), dimensions={0}, to_apply=add_f32
   ROOT neg = f32[32] negate(red)
-})"));
+})",
+                                    /*enable_pdl=*/false));
   // Allow ROOT neg to reuse reduce's temp buffer in place.
   hlo_module->mutable_config()
       .mutable_debug_options()
@@ -150,8 +164,11 @@ ENTRY main {
 
 class NonInvariantLdgTest : public GpuLdgTest {
  protected:
-  std::unique_ptr<VerifiedHloModule> CreateTestModule(bool add_non_invariant) {
-    return ParseAndReturnVerifiedModule(absl::Substitute(R"(
+  // Without PDL, so that the annotation alone decides which loads are
+  // coherent.
+  absl::StatusOr<std::unique_ptr<VerifiedHloModule>> CreateTestModule(
+      bool add_non_invariant) {
+    return ParseWithPdl(absl::Substitute(R"(
 add {
   a = f16[3] parameter(0)
   b = f16[3] parameter(1)
@@ -163,17 +180,17 @@ e {
   b = f16[3] parameter(1)
   c = f16[3] fusion(a, b), kind=kLoop, calls=add, frontend_attributes={$0}
 })",
-                                                         add_non_invariant
-                                                             ? R"(
+                                         add_non_invariant ? R"(
 xla.no_invariant_operands="0")"
-                                                             : ""))
-        .value();
+                                                           : ""),
+                        /*enable_pdl=*/false);
   }
 };
 
 TEST_F(NonInvariantLdgTest, DoNonCoherentLoadsByDefault) {
-  CompileAndOptionallyVerifyPtx(CreateTestModule(/*add_non_invariant=*/false),
-                                R"(
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       CreateTestModule(/*add_non_invariant=*/false));
+  CompileAndOptionallyVerifyPtx(std::move(module), R"(
      CHECK-NOT: ld.global.b16
      CHECK: ld.global.nc.b16
      CHECK: ld.global.nc.b16
@@ -181,8 +198,9 @@ TEST_F(NonInvariantLdgTest, DoNonCoherentLoadsByDefault) {
 }
 
 TEST_F(NonInvariantLdgTest, DoSelectiveCoherentLoadWithNoInvariantAnnotation) {
-  CompileAndOptionallyVerifyPtx(CreateTestModule(/*add_non_invariant=*/true),
-                                R"(
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       CreateTestModule(/*add_non_invariant=*/true));
+  CompileAndOptionallyVerifyPtx(std::move(module), R"(
      CHECK: ld.global.b16
      CHECK: ld.global.nc.b16
    )");
@@ -244,18 +262,79 @@ e {
   }
 };
 
-TEST_F(PdlLdgTest, DoNonCoherentLoadWhenPrecedentKernelHasNoPdlLaunch) {
+// With PDL a kernel may start before the kernel before it has completed and
+// its writes are visible, so it reads that kernel's output with coherent loads.
+TEST_F(PdlLdgTest, DoCoherentLoadOfPrecedentKernelOutput) {
   ASSERT_OK_AND_ASSIGN(auto module,
                        CreateTestModule(/*enable_pdl_launch=*/false));
   CompileAndOptionallyVerifyPtx(std::move(module),
                                 R"(
-    CHECK-LABEL: .entry triton_gemm
-    CHECK-NOT: griddepcontrol.launch_dependents
+    CHECK-LABEL: .entry wrapped_add
+    CHECK: ld.global.b16
+    CHECK: ld.global.nc.b16
+  )");
+}
+
+// The kernel between the GEMM and the consumer waits for the GEMM to complete
+// before it lets the consumer start, so the consumer keeps non-coherent loads.
+TEST_F(PdlLdgTest, DoNonCoherentLoadWhenPrecedentKernelDoesNotWriteOperand) {
+  DebugOptions debug_options = GetDebugOptionsForTest();
+  debug_options.set_xla_gpu_enable_pdl(true);
+  debug_options.set_xla_gpu_enable_pdl_launch(true);
+  HloModuleConfig config;
+  config.set_debug_options(debug_options);
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+HloModule m, is_scheduled=true
+
+triton_gemm {
+  lhs = f16[15,19] parameter(0)
+  rhs = f16[19,17] parameter(1)
+  dot = f16[15,17] dot(lhs, rhs),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0},
+    backend_config={sizes:[64]}
+}
+
+negate {
+  a = f16[15,17] parameter(0)
+  n = f16[15,17] negate(a)
+}
+
+add {
+  a = f16[15,17] parameter(0)
+  b = f16[15,17] parameter(1)
+  c = f16[15,17] add(a, b)
+}
+
+e {
+  lhs = f16[15,19] parameter(0)
+  rhs = f16[19,17] parameter(1)
+  x = f16[15,17] parameter(2)
+  y = f16[15,17] parameter(3)
+  triton_gemm = f16[15,17] fusion(lhs, rhs), kind=kCustom,
+    calls=triton_gemm, backend_config={
+      fusion_backend_config:{
+        kind:"__triton_nested_gemm_fusion",
+        block_level_fusion_config:{
+          output_tiles:[{sizes:[64,32]}],
+          num_stages:2,
+          num_warps:8,
+          num_ctas:1
+        }
+      }
+    }
+  n = f16[15,17] fusion(y), kind=kLoop, calls=negate
+  wrapped_add = f16[15,17] fusion(triton_gemm, x), kind=kLoop, calls=add
+  t = tuple(n, wrapped_add)
+})",
+                                                                 config));
+  CompileAndOptionallyVerifyPtx(std::move(module),
+                                R"(
     CHECK-LABEL: .entry wrapped_add
     CHECK-NOT: ld.global.b16
     CHECK: ld.global.nc.b16
     CHECK: ld.global.nc.b16
-  )");
+  )",
+                                /*run_optimization_passes=*/false);
 }
 
 TEST_F(PdlLdgTest, DoCoherentLoadWhenPrecedentKernelHasPdlLaunch) {
@@ -269,6 +348,85 @@ TEST_F(PdlLdgTest, DoCoherentLoadWhenPrecedentKernelHasPdlLaunch) {
     CHECK: ld.global.b16
     CHECK: ld.global.nc.b16
   )");
+}
+
+// The first kernel of a program may start while the last kernel of the
+// previous program on the same stream still runs, and that kernel may write the
+// buffers passed in as parameters, so the first kernel reads them with coherent
+// loads.
+TEST_F(PdlLdgTest, DoCoherentLoadForParamReadInFirstKernel) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseWithPdl(kParamReadHlo,
+                                                 /*enable_pdl=*/true));
+  CompileAndOptionallyVerifyPtx(std::move(module), R"(
+    CHECK-NOT: ld.global.nc.b32
+    CHECK: ld.global.b32
+    CHECK-NOT: ld.global.nc.b32
+  )");
+}
+
+// The first kernel waits for the previous program to complete before it lets
+// the second kernel start, so the second kernel reads parameters with
+// ld.global.nc.
+TEST_F(PdlLdgTest, DoNonCoherentLoadForParamReadInSecondKernel) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseWithPdl(R"(
+HloModule m, is_scheduled=true
+
+negate {
+  a = f32[2,2] parameter(0)
+  ROOT n = f32[2,2] negate(a)
+}
+
+add {
+  a = f32[2,2] parameter(0)
+  b = f32[2,2] parameter(1)
+  ROOT c = f32[2,2] add(a, b)
+}
+
+ENTRY e {
+  x = f32[2,2] parameter(0)
+  y = f32[2,2] parameter(1)
+  first = f32[2,2] fusion(x), kind=kLoop, calls=negate
+  second = f32[2,2] fusion(first, y), kind=kLoop, calls=add
+  ROOT t = (f32[2,2], f32[2,2]) tuple(first, second)
+})",
+                                                 /*enable_pdl=*/true));
+  // `first` is still in flight, `y` is not.
+  CompileAndOptionallyVerifyPtx(std::move(module),
+                                R"(
+    CHECK-LABEL: .entry second
+    CHECK-DAG: ld.global.b32
+    CHECK-DAG: ld.global.nc.b32
+  )",
+                                /*run_optimization_passes=*/false);
+}
+
+// Custom calls that XLA compiles to kernels follow the same rule as fusions.
+constexpr absl::string_view kPadToStaticHlo = R"(
+HloModule m, is_scheduled=true
+
+ENTRY e {
+  x = f32[<=64] parameter(0)
+  ROOT s = (f32[64], s32[]) custom-call(x), custom_call_target="PadToStatic"
+})";
+
+TEST_F(PdlLdgTest, DoCoherentLoadForParamReadInFirstPadToStatic) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseWithPdl(kPadToStaticHlo,
+                                                 /*enable_pdl=*/true));
+  CompileAndOptionallyVerifyPtx(std::move(module), R"(
+    CHECK-NOT: ld.global.nc.b32
+    CHECK: ld.global.b32
+    CHECK-NOT: ld.global.nc.b32
+  )",
+                                /*run_optimization_passes=*/false);
+}
+
+TEST_F(GpuLdgTest, DoNonCoherentLoadForParamReadInPadToStaticWithoutPdl) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseWithPdl(kPadToStaticHlo,
+                                                 /*enable_pdl=*/false));
+  CompileAndOptionallyVerifyPtx(std::move(module), R"(
+    CHECK: ld.global.nc.b32
+  )",
+                                /*run_optimization_passes=*/false);
 }
 
 }  // namespace

@@ -34,28 +34,17 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/thread_block_specialized.h"
 #include "xla/backends/gpu/codegen/triton/fusion.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
+#include "xla/backends/gpu/hlo/utils/hlo_utils.h"
 #include "xla/codegen/ir_emission_utils.h"
-#include "xla/hlo/ir/hlo_instruction.h"
-#include "xla/hlo/ir/hlo_opcode.h"
-#include "xla/hlo/utils/hlo_traversal.h"
-#include "xla/layout_util.h"
-#include "xla/shape.h"
 
 namespace xla {
 namespace gpu {
 
 std::optional<std::unique_ptr<FusionInterface>> HloFusionInfo::GetCopyFusion()
     const {
-  for (const HloInstructionAdaptor& root_adaptor : analysis().fusion_roots()) {
-    const HloInstruction* root = &root_adaptor.instruction();
-    if (root->opcode() != HloOpcode::kCopy ||
-        root->operand(0)->opcode() != HloOpcode::kParameter ||
-        !LayoutUtil::Equal(root->operand(0)->shape().layout(),
-                           root->shape().layout())) {
-      return std::nullopt;
-    }
+  if (!IsMemcpyFusion(analysis().fusion_roots())) {
+    return std::nullopt;
   }
-
   return std::make_unique<MemcpyFusion>(analysis());
 }
 
