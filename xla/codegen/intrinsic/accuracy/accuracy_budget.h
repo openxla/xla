@@ -158,7 +158,7 @@ constexpr AccuracyBudget kRsqrtF64Budget = {
 
 // Tanh
 constexpr AccuracyBudget kTanhF32Budget = {
-    /*cpu=*/{/*regular=*/3,
+    /*cpu=*/{/*regular=*/1,
              /*subnormal=*/0},
     /*gpu=*/
     {/*regular=*/3,
@@ -166,7 +166,7 @@ constexpr AccuracyBudget kTanhF32Budget = {
 };
 
 constexpr AccuracyBudget kTanhF64Budget = {
-    /*cpu=*/{/*regular=*/4,
+    /*cpu=*/{/*regular=*/2,
              /*subnormal=*/1},
     /*gpu=*/
     {/*regular=*/1,

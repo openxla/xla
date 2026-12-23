@@ -47,7 +47,6 @@ limitations under the License.
 #include "xla/codegen/intrinsic/fpext.h"
 #include "xla/codegen/intrinsic/fptrunc.h"
 #include "xla/codegen/intrinsic/rsqrt.h"
-#include "xla/codegen/intrinsic/tanh.h"
 #include "xla/codegen/intrinsic/type.h"
 #include "xla/mlir/utils/type_util.h"
 #include "xla/xla_data.pb.h"

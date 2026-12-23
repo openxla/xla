@@ -16,6 +16,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -25,6 +26,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
 #include "absl/types/span.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
 #include "xla/shape_util.h"
@@ -541,6 +543,45 @@ ENTRY main {
                          Execute(std::move(module), {&x, &y}));
     EXPECT_EQ(result, expected);
   }
+}
+
+// The compiled tanh kernel keeps the sign of zero, returns the float below 1
+// just before the first input where tanh rounds to 1, and exactly +-1 from
+// there on. Nine elements leave a remainder, so more than one width runs.
+TEST_F(CpuEdgeCasesTest, TanhSpecialValues) {
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule m
+
+ENTRY main {
+  x = f32[9] parameter(0)
+  y = f64[9] parameter(1)
+  tanh_x = f32[9] tanh(x)
+  tanh_y = f64[9] tanh(y)
+  ROOT r = (f32[9], f64[9]) tuple(tanh_x, tanh_y)
+}
+)hlo";
+  constexpr float kInfF32 = std::numeric_limits<float>::infinity();
+  constexpr double kInfF64 = std::numeric_limits<double>::infinity();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  Literal x = LiteralUtil::CreateR1<float>(
+      {-0.0f, 0.0f, 0x1.205966p+3f, -0x1.205966p+3f, 0x1.205968p+3f,
+       -0x1.205968p+3f, kInfF32, -kInfF32, 0x1.205966p+3f});
+  Literal y = LiteralUtil::CreateR1<double>(
+      {-0.0, 0.0, 0x1.30fc1931f09c9p+4, -0x1.30fc1931f09c9p+4,
+       0x1.30fc1931f09cap+4, -0x1.30fc1931f09cap+4, kInfF64, -kInfF64,
+       0x1.30fc1931f09c9p+4});
+  ASSERT_OK_AND_ASSIGN(const Literal result,
+                       Execute(std::move(module), {&x, &y}));
+  Literal tanh_x = LiteralUtil::CreateR1<float>({-0.0f, 0.0f, 0x1.fffffep-1f,
+                                                 -0x1.fffffep-1f, 1.0f, -1.0f,
+                                                 1.0f, -1.0f, 0x1.fffffep-1f});
+  Literal tanh_y = LiteralUtil::CreateR1<double>(
+      {-0.0, 0.0, 0x1.fffffffffffffp-1, -0x1.fffffffffffffp-1, 1.0, -1.0, 1.0,
+       -1.0, 0x1.fffffffffffffp-1});
+  // Literals compare bit for bit, so -0 is not +0 here.
+  EXPECT_EQ(result,
+            LiteralUtil::MakeTupleOwned(std::move(tanh_x), std::move(tanh_y)));
 }
 
 }  // namespace
