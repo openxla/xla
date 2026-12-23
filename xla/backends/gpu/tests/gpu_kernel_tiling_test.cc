@@ -95,17 +95,17 @@ TEST_F(GpuKernelTilingTest, UnnestedTransposeWithProperDimensionsTiled) {
 ; CHECK: call BARRIER()
 )";
   } else {
-      if (rcc->gfx9_mi100_or_later() || rcc->gfx10_rx69xx() || rcc->gfx11()) {
-    expected_ir = R"(
+    if (rcc->gfx9_mi100_or_later() || rcc->gfx10_rx69xx() || rcc->gfx11()) {
+      expected_ir = R"(
 ; CHECK: call BARRIER()
 )";
-      } else {
-    // -1 stands for workgroup barrier.
-    expected_ir = R"(
+    } else {
+      // -1 stands for workgroup barrier.
+      expected_ir = R"(
 ; CHECK: call BARRIER_ARRIVE(-1)
 ; CHECK: call BARRIER_WAIT(-1)
 )";
-      }
+    }
   }
   ASSERT_OK(CompileAndVerifyIr(std::move(hlo_module),
                                MakePlatformSpecificLlvm(expected_ir),
@@ -139,17 +139,17 @@ TEST_F(GpuKernelTilingTest,
 ; CHECK: call BARRIER()
 )";
   } else {
-      if (rcc->gfx9_mi100_or_later() || rcc->gfx10_rx69xx() || rcc->gfx11()) {
-    expected_ir = R"(
+    if (rcc->gfx9_mi100_or_later() || rcc->gfx10_rx69xx() || rcc->gfx11()) {
+      expected_ir = R"(
 ; CHECK: call BARRIER()
 )";
-      } else {
-    // -1 stands for workgroup barrier.
-    expected_ir = R"(
+    } else {
+      // -1 stands for workgroup barrier.
+      expected_ir = R"(
 ; CHECK: call BARRIER_ARRIVE(-1)
 ; CHECK: call BARRIER_WAIT(-1)
 )";
-      }
+    }
   }
   ASSERT_OK(CompileAndVerifyIr(std::move(hlo_module),
                                MakePlatformSpecificLlvm(expected_ir),
@@ -183,17 +183,17 @@ TEST_F(GpuKernelTilingTest, UnnestedTransposeWithSmallDimensionsNotTiled) {
 ; CHECK-NOT: call BARRIER()
 )";
   } else {
-      if (rcc->gfx9_mi100_or_later() || rcc->gfx10_rx69xx() || rcc->gfx11()) {
-    expected_ir = R"(
+    if (rcc->gfx9_mi100_or_later() || rcc->gfx10_rx69xx() || rcc->gfx11()) {
+      expected_ir = R"(
 ; CHECK-NOT: call BARRIER()
 )";
-      } else {
-    // -1 stands for workgroup barrier.
-    expected_ir = R"(
+    } else {
+      // -1 stands for workgroup barrier.
+      expected_ir = R"(
 ; CHECK-NOT: call BARRIER_ARRIVE(-1)
 ; CHECK-NOT: call BARRIER_WAIT(-1)
 )";
-      }
+    }
   }
   EXPECT_OK(CompileAndVerifyIr(std::move(hlo_module),
                                MakePlatformSpecificLlvm(expected_ir),
@@ -220,17 +220,17 @@ TEST_F(GpuKernelTilingTest, UnnestedTransposeC128TypeRun) {
 ; CHECK: call BARRIER()
 )";
   } else {
-      if (rcc->gfx9_mi100_or_later() || rcc->gfx10_rx69xx() || rcc->gfx11()) {
-    expected_ir = R"(
+    if (rcc->gfx9_mi100_or_later() || rcc->gfx10_rx69xx() || rcc->gfx11()) {
+      expected_ir = R"(
 ; CHECK: call BARRIER()
 )";
-      } else {
-    // -1 stands for workgroup barrier.
-    expected_ir = R"(
+    } else {
+      // -1 stands for workgroup barrier.
+      expected_ir = R"(
 ; CHECK: call BARRIER_ARRIVE(-1)
 ; CHECK: call BARRIER_WAIT(-1)
 )";
-      }
+    }
   }
   ASSERT_OK(CompileAndVerifyIr(std::move(hlo_module),
                                MakePlatformSpecificLlvm(expected_ir),
@@ -269,21 +269,21 @@ TEST_F(GpuKernelTilingTest, SimpleFusionWithTransposeTiled) {
 ; CHECK: }
 )";
   } else {
-      if (rcc->gfx9_mi100_or_later() || rcc->gfx10_rx69xx() || rcc->gfx11()) {
-    expected_ir = R"(
+    if (rcc->gfx9_mi100_or_later() || rcc->gfx10_rx69xx() || rcc->gfx11()) {
+      expected_ir = R"(
 ; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
 ; CHECK: call BARRIER()
 ; CHECK: }
 )";
-      } else {
-    // -1 stands for workgroup barrier.
-    expected_ir = R"(
+    } else {
+      // -1 stands for workgroup barrier.
+      expected_ir = R"(
 ; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
 ; CHECK: call BARRIER_ARRIVE(-1)
 ; CHECK: call BARRIER_WAIT(-1)
 ; CHECK: }
 )";
-      }
+    }
   }
   ASSERT_OK(CompileAndVerifyIr(std::move(hlo_module),
                                MakePlatformSpecificLlvm(expected_ir),
@@ -330,21 +330,21 @@ TEST_F(GpuKernelTilingTest, MultipleOutputFusionWithOnePossibleTransposeTiled) {
 ; CHECK: }
 )";
   } else {
-      if (rcc->gfx9_mi100_or_later() || rcc->gfx10_rx69xx() || rcc->gfx11()) {
-    expected_ir = R"(
+    if (rcc->gfx9_mi100_or_later() || rcc->gfx10_rx69xx() || rcc->gfx11()) {
+      expected_ir = R"(
 ; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
 ; CHECK: call BARRIER()
 ; CHECK: }
 )";
-      } else {
-    // -1 stands for workgroup barrier.
-    expected_ir = R"(
+    } else {
+      // -1 stands for workgroup barrier.
+      expected_ir = R"(
 ; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
 ; CHECK: call BARRIER_ARRIVE(-1)
 ; CHECK: call BARRIER_WAIT(-1)
 ; CHECK: }
 )";
-      }
+    }
   }
   ASSERT_OK(CompileAndVerifyIr(std::move(hlo_module),
                                MakePlatformSpecificLlvm(expected_ir),
@@ -383,21 +383,21 @@ TEST_F(GpuKernelTilingTest, TransposedInputWithUserReverseNotTiled) {
 ; CHECK: }
 )";
   } else {
-      if (rcc->gfx9_mi100_or_later() || rcc->gfx10_rx69xx() || rcc->gfx11()) {
-    expected_ir = R"(
+    if (rcc->gfx9_mi100_or_later() || rcc->gfx10_rx69xx() || rcc->gfx11()) {
+      expected_ir = R"(
 ; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
 ; CHECK-NOT: call BARRIER()
 ; CHECK: }
 )";
-      } else {
-    // -1 stands for workgroup barrier.
-    expected_ir = R"(
+    } else {
+      // -1 stands for workgroup barrier.
+      expected_ir = R"(
 ; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
 ; CHECK-NOT: call BARRIER_ARRIVE(-1)
 ; CHECK-NOT: call BARRIER_WAIT(-1)
 ; CHECK: }
 )";
-      }
+    }
   }
   EXPECT_OK(CompileAndVerifyIr(std::move(hlo_module),
                                MakePlatformSpecificLlvm(expected_ir),
@@ -433,21 +433,21 @@ TEST_F(GpuKernelTilingTest, TransposedInputWithUserBitcastNotTiled) {
 ; CHECK: }
 )";
   } else {
-      if (rcc->gfx9_mi100_or_later() || rcc->gfx10_rx69xx() || rcc->gfx11()) {
-    expected_ir = R"(
+    if (rcc->gfx9_mi100_or_later() || rcc->gfx10_rx69xx() || rcc->gfx11()) {
+      expected_ir = R"(
 ; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
 ; CHECK-NOT: call BARRIER()
 ; CHECK: }
 )";
-      } else {
-    // -1 stands for workgroup barrier.
-    expected_ir = R"(
+    } else {
+      // -1 stands for workgroup barrier.
+      expected_ir = R"(
 ; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
 ; CHECK-NOT: call BARRIER_ARRIVE(-1)
 ; CHECK-NOT: call BARRIER_WAIT(-1)
 ; CHECK: }
 )";
-      }
+    }
   }
   ASSERT_OK(CompileAndVerifyIr(std::move(hlo_module),
                                MakePlatformSpecificLlvm(expected_ir),
@@ -495,21 +495,21 @@ TEST_F(GpuKernelTilingTest, TransposedInputWithoutUnsafeUseTiled) {
 ; CHECK: }
 )";
   } else {
-      if (rcc->gfx9_mi100_or_later() || rcc->gfx10_rx69xx() || rcc->gfx11()) {
-    expected_ir = R"(
+    if (rcc->gfx9_mi100_or_later() || rcc->gfx10_rx69xx() || rcc->gfx11()) {
+      expected_ir = R"(
 ; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
 ; CHECK: call BARRIER()
 ; CHECK: }
 )";
-      } else {
-    // -1 stands for workgroup barrier.
-    expected_ir = R"(
+    } else {
+      // -1 stands for workgroup barrier.
+      expected_ir = R"(
 ; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
 ; CHECK: call BARRIER_ARRIVE(-1)
 ; CHECK: call BARRIER_WAIT(-1)
 ; CHECK: }
 )";
-      }
+    }
   }
   ASSERT_OK(CompileAndVerifyIr(std::move(hlo_module),
                                MakePlatformSpecificLlvm(expected_ir),
