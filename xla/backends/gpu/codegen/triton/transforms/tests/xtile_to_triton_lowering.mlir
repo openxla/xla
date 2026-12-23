@@ -253,3 +253,57 @@ func.func @lower_dot_scaled_mismatched_lhs_scale_rank_falls_back_to_xtile(
   %1 = arith.addf %acc, %0 : tensor<16x64xf32>
   return %1 : tensor<16x64xf32>
 }
+
+// -----
+
+// CHECK-LABEL: func.func @topk_lowering(
+// CHECK-SAME: %[[INPUT:.*]]: tensor<4x1024xf32>
+func.func @topk_lowering(%input: tensor<4x1024xf32>) -> (tensor<4x8xf32>, tensor<4x8xi32>) {
+  // CHECK: %[[BITS:.*]] = tt.bitcast %[[INPUT]] : tensor<4x1024xf32> -> tensor<4x1024xi32>
+  // CHECK: %[[KEYS:.*]] = arith.ori {{.*}} : tensor<4x1024xi64>
+  // CHECK: %[[LOOP:.*]]:2 = scf.for %[[ROUND:.*]] = %{{.*}} to %c6_i32 step %{{.*}} iter_args(%{{.*}} = %[[KEYS]], %{{.*}} = %{{.*}}) -> (tensor<4x1024xi64>, tensor<4x8xi64>) : i32 {
+  // CHECK:   "tt.reduce"({{.*}}) <{axis = 1 : i32}>
+  // CHECK:     arith.maxui {{.*}} : i64
+  // CHECK:   tt.splat %[[ROUND]] : i32 -> tensor<4x8xi32>
+  // CHECK:   scf.yield {{.*}} : tensor<4x1024xi64>, tensor<4x8xi64>
+  // CHECK: arith.trunci %[[LOOP]]#1 : tensor<4x8xi64> to tensor<4x8xi32>
+  // CHECK: %[[VALUES:.*]] = tt.bitcast {{.*}} : tensor<4x8xi32> -> tensor<4x8xf32>
+  // CHECK: return %[[VALUES]], %{{.*}} : tensor<4x8xf32>, tensor<4x8xi32>
+  %values, %indices = xtile.topk %input k = 6 : tensor<4x1024xf32> -> tensor<4x8xf32>, tensor<4x8xi32>
+  return %values, %indices : tensor<4x8xf32>, tensor<4x8xi32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @topk_lowering_bf16(
+// CHECK-SAME: %[[INPUT:.*]]: tensor<2x256xbf16>
+func.func @topk_lowering_bf16(%input: tensor<2x256xbf16>) -> (tensor<2x8xbf16>, tensor<2x8xi32>) {
+  // CHECK: %[[BF16_BITS:.*]] = tt.bitcast %[[INPUT]] : tensor<2x256xbf16> -> tensor<2x256xi16>
+  // CHECK: %[[WIDE:.*]] = arith.extui %[[BF16_BITS]] : tensor<2x256xi16> to tensor<2x256xi32>
+  // CHECK: arith.shli %[[WIDE]], %{{.*}} : tensor<2x256xi32>
+  // CHECK-NOT: i64
+  // CHECK: %[[HI16:.*]] = arith.andi {{.*}} : tensor<2x256xi32>
+  // CHECK: %[[KEYS:.*]] = arith.ori %[[HI16]], {{.*}} : tensor<2x256xi32>
+  // CHECK-NOT: i64
+  // CHECK: %[[LOOP:.*]]:2 = scf.for {{.*}} iter_args(%{{.*}} = %[[KEYS]], %{{.*}} = %{{.*}}) -> (tensor<2x256xi32>, tensor<2x8xi32>)
+  // CHECK:   arith.maxui {{.*}} : i32
+  // CHECK-NOT: i64
+  // CHECK: arith.andi %[[LOOP]]#1, %{{.*}} : tensor<2x8xi32>
+  // CHECK-NOT: i64
+  // CHECK: %[[NARROW:.*]] = arith.trunci {{.*}} : tensor<2x8xi32> to tensor<2x8xi16>
+  // CHECK: %[[VALUES:.*]] = tt.bitcast %[[NARROW]] : tensor<2x8xi16> -> tensor<2x8xbf16>
+  // CHECK: return %[[VALUES]], %{{.*}} : tensor<2x8xbf16>, tensor<2x8xi32>
+  %values, %indices = xtile.topk %input k = 8 : tensor<2x256xbf16> -> tensor<2x8xbf16>, tensor<2x8xi32>
+  return %values, %indices : tensor<2x8xbf16>, tensor<2x8xi32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @topk_lowering_bf16_long_row(
+func.func @topk_lowering_bf16_long_row(%input: tensor<1x65536xbf16>) -> (tensor<1x8xbf16>, tensor<1x8xi32>) {
+  // CHECK: arith.ori {{.*}} : tensor<1x65536xi64>
+  // CHECK: arith.trunci {{.*}} : tensor<1x8xi64> to tensor<1x8xi32>
+  // CHECK: return {{.*}} : tensor<1x8xbf16>, tensor<1x8xi32>
+  %values, %indices = xtile.topk %input k = 8 : tensor<1x65536xbf16> -> tensor<1x8xbf16>, tensor<1x8xi32>
+  return %values, %indices : tensor<1x8xbf16>, tensor<1x8xi32>
+}
