@@ -162,8 +162,8 @@ TEST(CudaRuntimeKernelRegistryTest, ExtractsFuncAttributes) {
                                   reinterpret_cast<const void*>(host_fn)),
             cudaSuccess);
 
-  EXPECT_EQ(attrs.compute_capability.major, cc.major);
-  EXPECT_EQ(attrs.compute_capability.minor, cc.minor);
+  EXPECT_EQ(attrs.compute_capability.major_version(), cc.major);
+  EXPECT_EQ(attrs.compute_capability.minor_version(), cc.minor);
   EXPECT_EQ(attrs.num_regs, runtime_attrs.numRegs);
   int reserved_shared_bytes = 0;
   ASSERT_EQ(cudaDeviceGetAttribute(&reserved_shared_bytes,
@@ -228,8 +228,18 @@ TEST(CudaRuntimeKernelRegistryTest,
 
   ASSERT_OK_AND_ASSIGN(CudaKernelFuncAttributes attrs,
                        FindCudaRuntimeKernelFuncAttributes(host_fn, cc));
-  EXPECT_EQ(attrs.compute_capability.major, cc.major);
-  EXPECT_EQ(attrs.compute_capability.minor, cc.minor);
+  EXPECT_EQ(attrs.compute_capability.major_version(), cc.major);
+  EXPECT_EQ(attrs.compute_capability.minor_version(), cc.minor);
+
+  const TargetCudaComputeCapability target_cc =
+      TargetCudaComputeCapability::DefaultForDevice(cc);
+  ASSERT_OK_AND_ASSIGN(KernelLoaderSpec target_cubin_spec,
+                       FindCudaRuntimeKernel(host_fn, target_cc));
+  EXPECT_THAT(target_cubin_spec.kernel_name(),
+              HasSubstr("Write42NoCudartKernel"));
+  ASSERT_OK_AND_ASSIGN(CudaKernelFuncAttributes target_attrs,
+                       FindCudaRuntimeKernelFuncAttributes(host_fn, target_cc));
+  EXPECT_EQ(target_attrs.compute_capability, target_cc);
 
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<Stream> stream,
                        executor->CreateStream());

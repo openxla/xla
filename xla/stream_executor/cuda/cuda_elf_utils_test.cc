@@ -43,6 +43,7 @@ namespace {
 
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
+using ::testing::AllOf;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
@@ -172,103 +173,91 @@ TEST(CudaElfUtilsTest, CudaElfSizeCalculations) {
 TEST(CudaElfUtilsTest, CudaElfSmArchAbiV1StandardSm) {
   Elf64_Ehdr header_sm70 = MakeElfHeader(/*abi_version=*/7, /*flags=*/0x46);
   EXPECT_THAT(CudaElfSmArch(header_sm70),
-              IsOkAndHolds(CudaComputeCapability(7, 0)));
+              IsOkAndHolds(TargetCudaComputeCapability::Create<7, 0>()));
 
   Elf64_Ehdr header_sm80 = MakeElfHeader(/*abi_version=*/7, /*flags=*/0x50);
   EXPECT_THAT(CudaElfSmArch(header_sm80),
-              IsOkAndHolds(CudaComputeCapability(8, 0)));
+              IsOkAndHolds(TargetCudaComputeCapability::Ampere()));
 
   Elf64_Ehdr header_sm89 = MakeElfHeader(/*abi_version=*/7, /*flags=*/0x59);
   EXPECT_THAT(CudaElfSmArch(header_sm89),
-              IsOkAndHolds(CudaComputeCapability(8, 9)));
+              IsOkAndHolds(TargetCudaComputeCapability::Create<8, 9>()));
 
   Elf64_Ehdr header_sm90 = MakeElfHeader(/*abi_version=*/7, /*flags=*/0x5a);
   EXPECT_THAT(CudaElfSmArch(header_sm90),
-              IsOkAndHolds(CudaComputeCapability(9, 0)));
+              IsOkAndHolds(TargetCudaComputeCapability::Hopper()));
 }
 
 TEST(CudaElfUtilsTest, CudaElfSmArchAbiV1Accelerated) {
   Elf64_Ehdr header = MakeElfHeader(/*abi_version=*/7, /*flags=*/0x5a | 0x800);
-  EXPECT_THAT(
-      CudaElfSmArch(header),
-      IsOkAndHolds(CudaComputeCapability(
-          9, 0,
-          CudaComputeCapability::FeatureExtension::kAcceleratedFeatures)));
+  EXPECT_THAT(CudaElfSmArch(header),
+              IsOkAndHolds(TargetCudaComputeCapability::H100Accelerated()));
 }
 
 TEST(CudaElfUtilsTest, CudaElfSmArchAbiV1VirtualSm) {
   Elf64_Ehdr header_virtual =
       MakeElfHeader(/*abi_version=*/7, /*flags=*/0x50 << 16);
   EXPECT_THAT(CudaElfSmArch(header_virtual),
-              IsOkAndHolds(CudaComputeCapability(8, 0)));
+              IsOkAndHolds(TargetCudaComputeCapability::Ampere()));
 
   Elf64_Ehdr header_virtual_acc =
       MakeElfHeader(/*abi_version=*/7, /*flags=*/(0x5a << 16) | 0x800);
-  EXPECT_THAT(
-      CudaElfSmArch(header_virtual_acc),
-      IsOkAndHolds(CudaComputeCapability(
-          9, 0,
-          CudaComputeCapability::FeatureExtension::kAcceleratedFeatures)));
+  EXPECT_THAT(CudaElfSmArch(header_virtual_acc),
+              IsOkAndHolds(TargetCudaComputeCapability::H100Accelerated()));
 
   Elf64_Ehdr header_both =
       MakeElfHeader(/*abi_version=*/7, /*flags=*/0x50 | (0x5a << 16));
   EXPECT_THAT(CudaElfSmArch(header_both),
-              IsOkAndHolds(CudaComputeCapability(8, 0)));
+              IsOkAndHolds(TargetCudaComputeCapability::Ampere()));
 }
 
 TEST(CudaElfUtilsTest, CudaElfSmArchAbiV2StandardSm) {
   Elf64_Ehdr header_sm100 =
       MakeElfHeader(/*abi_version=*/8, /*flags=*/0x64 << 8);
   EXPECT_THAT(CudaElfSmArch(header_sm100),
-              IsOkAndHolds(CudaComputeCapability(10, 0)));
+              IsOkAndHolds(TargetCudaComputeCapability::Blackwell()));
 
   Elf64_Ehdr header_sm101 =
       MakeElfHeader(/*abi_version=*/8, /*flags=*/0x65 << 8);
   EXPECT_THAT(CudaElfSmArch(header_sm101),
-              IsOkAndHolds(CudaComputeCapability(10, 1)));
+              IsOkAndHolds(TargetCudaComputeCapability::Create<10, 1>()));
 
   Elf64_Ehdr header_sm120 =
       MakeElfHeader(/*abi_version=*/8, /*flags=*/0x78 << 8);
   EXPECT_THAT(CudaElfSmArch(header_sm120),
-              IsOkAndHolds(CudaComputeCapability(12, 0)));
+              IsOkAndHolds(TargetCudaComputeCapability::Create<12, 0>()));
 }
 
 TEST(CudaElfUtilsTest, CudaElfSmArchAbiV2Accelerated) {
   Elf64_Ehdr header_sm100a =
       MakeElfHeader(/*abi_version=*/8, /*flags=*/(0x64 << 8) | 0x8);
-  EXPECT_THAT(
-      CudaElfSmArch(header_sm100a),
-      IsOkAndHolds(CudaComputeCapability(
-          10, 0,
-          CudaComputeCapability::FeatureExtension::kAcceleratedFeatures)));
+  EXPECT_THAT(CudaElfSmArch(header_sm100a),
+              IsOkAndHolds(TargetCudaComputeCapability::B200Accelerated()));
 
   Elf64_Ehdr header_sm103a =
       MakeElfHeader(/*abi_version=*/8, /*flags=*/(0x67 << 8) | 0x8);
-  EXPECT_THAT(
-      CudaElfSmArch(header_sm103a),
-      IsOkAndHolds(CudaComputeCapability(
-          10, 3,
-          CudaComputeCapability::FeatureExtension::kAcceleratedFeatures)));
+  EXPECT_THAT(CudaElfSmArch(header_sm103a),
+              IsOkAndHolds(TargetCudaComputeCapability::Create<
+                           10, 3,
+                           TargetCudaComputeCapability::FeatureExtension::
+                               kAcceleratedFeatures>()));
 }
 
 TEST(CudaElfUtilsTest, CudaElfSmArchAbiV2VirtualSm) {
   Elf64_Ehdr header_virtual =
       MakeElfHeader(/*abi_version=*/8, /*flags=*/0x64 << 16);
   EXPECT_THAT(CudaElfSmArch(header_virtual),
-              IsOkAndHolds(CudaComputeCapability(10, 0)));
+              IsOkAndHolds(TargetCudaComputeCapability::Blackwell()));
 
   Elf64_Ehdr header_virtual_acc =
       MakeElfHeader(/*abi_version=*/8, /*flags=*/(0x64 << 16) | 0x8);
-  EXPECT_THAT(
-      CudaElfSmArch(header_virtual_acc),
-      IsOkAndHolds(CudaComputeCapability(
-          10, 0,
-          CudaComputeCapability::FeatureExtension::kAcceleratedFeatures)));
+  EXPECT_THAT(CudaElfSmArch(header_virtual_acc),
+              IsOkAndHolds(TargetCudaComputeCapability::B200Accelerated()));
 
   Elf64_Ehdr header_both = MakeElfHeader(
       /*abi_version=*/8, /*flags=*/(0x64 << 8) | (0x64 << 16));
   EXPECT_THAT(CudaElfSmArch(header_both),
-              IsOkAndHolds(CudaComputeCapability(10, 0)));
+              IsOkAndHolds(TargetCudaComputeCapability::Blackwell()));
 }
 
 TEST(CudaElfUtilsTest, CudaElfSmArchErrors) {
@@ -276,6 +265,12 @@ TEST(CudaElfUtilsTest, CudaElfSmArchErrors) {
   Elf64_Ehdr header_invalid_abi0 =
       MakeElfHeader(/*abi_version=*/0, /*flags=*/0x50);
   EXPECT_THAT(CudaElfSmArch(header_invalid_abi0),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Accelerated flag on pre-Hopper SM 8.0 is rejected.
+  Elf64_Ehdr header_sm80a =
+      MakeElfHeader(/*abi_version=*/7, /*flags=*/0x50 | 0x800);
+  EXPECT_THAT(CudaElfSmArch(header_sm80a),
               StatusIs(absl::StatusCode::kInvalidArgument));
 
   Elf64_Ehdr header_invalid_abi9 =
@@ -291,47 +286,6 @@ TEST(CudaElfUtilsTest, CudaElfSmArchErrors) {
   Elf64_Ehdr header_no_sm_v2 = MakeElfHeader(/*abi_version=*/8, /*flags=*/0);
   EXPECT_THAT(CudaElfSmArch(header_no_sm_v2),
               StatusIs(absl::StatusCode::kInvalidArgument));
-}
-
-TEST(CudaElfUtilsTest, CanRunOn) {
-  using FeatureExtension = CudaComputeCapability::FeatureExtension;
-
-  CudaComputeCapability sm70{7, 0};
-  CudaComputeCapability sm80{8, 0};
-  CudaComputeCapability sm86{8, 6};
-  CudaComputeCapability sm90{9, 0};
-  CudaComputeCapability sm90a{9, 0, FeatureExtension::kAcceleratedFeatures};
-  CudaComputeCapability sm100{10, 0};
-  CudaComputeCapability sm100a{10, 0, FeatureExtension::kAcceleratedFeatures};
-  CudaComputeCapability sm100f{10, 0,
-                               FeatureExtension::kFamilyCompatibleFeatures};
-  CudaComputeCapability sm103{10, 3};
-  CudaComputeCapability sm107{10, 7};
-  CudaComputeCapability sm120{12, 0};
-
-  // Same major, standard minor comparison
-  EXPECT_TRUE(CanRunOn(sm80, sm80));
-  EXPECT_TRUE(CanRunOn(sm80, sm86));
-  EXPECT_FALSE(CanRunOn(sm86, sm80));
-
-  // Different major cannot run (binary SASS requires same major)
-  EXPECT_FALSE(CanRunOn(sm80, sm90));
-  EXPECT_FALSE(CanRunOn(sm70, sm80));
-
-  // Accelerated kernels require exact match on (major, minor)
-  EXPECT_TRUE(CanRunOn(sm90a, sm90));
-  EXPECT_TRUE(CanRunOn(sm90a, sm90a));
-  EXPECT_TRUE(CanRunOn(sm100a, sm100));
-  EXPECT_TRUE(CanRunOn(sm100a, sm100a));
-  EXPECT_FALSE(CanRunOn(sm100a, sm107));
-
-  // Standard kernels on newer minor within same major
-  EXPECT_TRUE(CanRunOn(sm100, sm107));
-  EXPECT_TRUE(CanRunOn(sm100, sm100a));
-
-  // Family compatible kernels within same major
-  EXPECT_TRUE(CanRunOn(sm100f, sm103));
-  EXPECT_FALSE(CanRunOn(sm100f, sm120));
 }
 
 std::vector<uint8_t> CreateMinimalCubin(uint8_t abi_version, uint32_t flags,
@@ -617,6 +571,37 @@ TEST(CudaElfUtilsTest, FindCubinForArchFatbinPrefersMoreSpecificFeatureOnTie) {
   EXPECT_EQ(found_family_first.span(), absl::MakeConstSpan(cubin_sm100f));
 }
 
+TEST(CudaElfUtilsTest,
+     FindCubinForArchFatbinUncompressedPrefersFamilyCompatible) {
+  std::vector<uint8_t> cubin_sm100 = CreateMinimalCubin(8, 0x64 << 8, 128);
+  std::vector<uint8_t> cubin_sm100f = CreateMinimalCubin(8, 0x64 << 8, 144);
+
+  const TestFatbinEntry entry_sm100 = {
+      /*kind=*/kFatbinKindElf,    /*arch=*/100,
+      /*flags=*/kFatbinFlag64Bit,
+      /*compressed_size=*/0,      /*header_size=*/96,
+      /*payload=*/cubin_sm100};
+  const TestFatbinEntry entry_sm100f = {
+      /*kind=*/kFatbinKindElf,
+      /*arch=*/100,
+      /*flags=*/kFatbinFlag64Bit | kFatbinFlagFamilyCompatible,
+      /*compressed_size=*/0,
+      /*header_size=*/96,
+      /*payload=*/cubin_sm100f};
+
+  const std::vector<uint8_t> base_first =
+      CreateTestFatbin(kFatbinMagicUncompressed, {entry_sm100, entry_sm100f});
+  const std::vector<uint8_t> family_first =
+      CreateTestFatbin(kFatbinMagicUncompressed, {entry_sm100f, entry_sm100});
+  for (const std::vector<uint8_t>& fatbin : {base_first, family_first}) {
+    ASSERT_OK_AND_ASSIGN(
+        tsl::MaybeOwningSpan<uint8_t> found,
+        FindCubinForArch(fatbin, DeviceCudaComputeCapability(10, 3)));
+    EXPECT_FALSE(found.is_owned());
+    EXPECT_EQ(found.span(), absl::MakeConstSpan(cubin_sm100f));
+  }
+}
+
 TEST(CudaElfUtilsTest, FindCubinForArchFatbinMixedUncompressedAndCompressed) {
   std::vector<uint8_t> cubin_sm80 = CreateMinimalCubin(7, 0x50, 128);
   std::vector<uint8_t> cubin_sm90 = CreateMinimalCubin(7, 0x5a, 128);
@@ -667,6 +652,62 @@ TEST(CudaElfUtilsTest, FindCubinForArchFatbinCompressedZeroHeaderArchSkipsBad) {
   ASSERT_OK_AND_ASSIGN(tsl::MaybeOwningSpan<uint8_t> found_sm80,
                        FindCubinForArch(fatbin, CudaComputeCapability(8, 0)));
   EXPECT_TRUE(found_sm80.is_owned());
+  EXPECT_EQ(found_sm80.span(), absl::MakeConstSpan(cubin_sm80));
+}
+
+TEST(CudaElfUtilsTest,
+     FindCubinForArchFatbinCompressedSkipsInvalidFeatureExtension) {
+  std::vector<uint8_t> cubin_sm80_invalid = CreateMinimalCubin(7, 0x50, 128);
+  std::vector<uint8_t> cubin_sm80_valid = CreateMinimalCubin(7, 0x50, 144);
+  // Family-compatible features are invalid on sm_80, even though the
+  // compressed ELF payload itself encodes a valid sm_80 CUBIN.
+  TestFatbinEntry invalid_sm80f = MakeCompressedEntry(
+      /*arch=*/80, kFatbinFlagCompressedZstd | kFatbinFlagFamilyCompatible,
+      CompressZstd(cubin_sm80_invalid), cubin_sm80_invalid.size(),
+      /*header_size=*/96);
+
+  std::vector<uint8_t> only_invalid =
+      CreateTestFatbin(kFatbinMagicCompressed, {invalid_sm80f});
+  EXPECT_THAT(ParseFatbinCubinArchs(only_invalid), IsOkAndHolds(IsEmpty()));
+  EXPECT_THAT(FindCubinForArch(only_invalid, DeviceCudaComputeCapability(8, 0)),
+              StatusIs(absl::StatusCode::kNotFound,
+                       HasSubstr("no CUDA ELF images were found")));
+
+  std::vector<uint8_t> with_valid = CreateTestFatbin(
+      kFatbinMagicCompressed,
+      {invalid_sm80f,
+       MakeCompressedEntry(/*arch=*/80, kFatbinFlagCompressedZstd,
+                           CompressZstd(cubin_sm80_valid),
+                           cubin_sm80_valid.size())});
+  ASSERT_OK_AND_ASSIGN(
+      tsl::MaybeOwningSpan<uint8_t> found_sm80,
+      FindCubinForArch(with_valid, DeviceCudaComputeCapability(8, 0)));
+  EXPECT_TRUE(found_sm80.is_owned());
+  EXPECT_EQ(found_sm80.span(), absl::MakeConstSpan(cubin_sm80_valid));
+}
+
+TEST(CudaElfUtilsTest,
+     FindCubinForArchFatbinUncompressedSkipsInvalidAndFallsBackOnZeroArch) {
+  std::vector<uint8_t> cubin_sm80 = CreateMinimalCubin(7, 0x50, 128);
+
+  const std::vector<uint8_t> only_invalid = CreateTestFatbin(
+      kFatbinMagicUncompressed,
+      {{/*kind=*/kFatbinKindElf, /*arch=*/80,
+        /*flags=*/kFatbinFlag64Bit | kFatbinFlagFamilyCompatible,
+        /*compressed_size=*/0, /*header_size=*/96, /*payload=*/cubin_sm80}});
+  EXPECT_THAT(FindCubinForArch(only_invalid, DeviceCudaComputeCapability(8, 0)),
+              StatusIs(absl::StatusCode::kNotFound,
+                       HasSubstr("no CUDA ELF images were found")));
+
+  const std::vector<uint8_t> zero_arch = CreateTestFatbin(
+      kFatbinMagicUncompressed,
+      {{/*kind=*/kFatbinKindElf, /*arch=*/0, /*flags=*/kFatbinFlag64Bit,
+        /*compressed_size=*/0, /*header_size=*/sizeof(FatEntryHeader),
+        /*payload=*/cubin_sm80}});
+  ASSERT_OK_AND_ASSIGN(
+      tsl::MaybeOwningSpan<uint8_t> found_sm80,
+      FindCubinForArch(zero_arch, DeviceCudaComputeCapability(8, 0)));
+  EXPECT_FALSE(found_sm80.is_owned());
   EXPECT_EQ(found_sm80.span(), absl::MakeConstSpan(cubin_sm80));
 }
 
@@ -878,8 +919,127 @@ TEST(CudaElfUtilsTest, FindCubinForArchMalformedFatbin) {
   fatbin.resize(old_size + sizeof(bad_ehdr));
   std::memcpy(fatbin.data() + old_size, &bad_ehdr, sizeof(bad_ehdr));
 
-  EXPECT_THAT(FindCubinForArch(fatbin, CudaComputeCapability(8, 0)),
+  EXPECT_THAT(FindCubinForArch(fatbin, DeviceCudaComputeCapability(8, 0)),
               StatusIs(absl::StatusCode::kNotFound));
+}
+
+TEST(CudaElfUtilsTest, FindCubinForArchDeviceRanksExtensionSpecificity) {
+  std::vector<uint8_t> cubin_sm100 = CreateMinimalCubin(8, 0x64 << 8, 128);
+  std::vector<uint8_t> cubin_sm100a =
+      CreateMinimalCubin(8, (0x64 << 8) | 0x8, 192);
+
+  const std::vector<uint8_t> fatbin_asc = CreateTestFatbin(
+      kFatbinMagicUncompressed,
+      {{/*kind=*/kFatbinKindElf, /*arch=*/100, /*flags=*/kFatbinFlag64Bit,
+        /*compressed_size=*/0, /*header_size=*/96, /*payload=*/cubin_sm100},
+       {/*kind=*/kFatbinKindElf, /*arch=*/100,
+        /*flags=*/kFatbinFlag64Bit | kFatbinFlagAccelerated,
+        /*compressed_size=*/0, /*header_size=*/96, /*payload=*/cubin_sm100a}});
+  const std::vector<uint8_t> fatbin_desc = CreateTestFatbin(
+      kFatbinMagicUncompressed,
+      {{/*kind=*/kFatbinKindElf, /*arch=*/100,
+        /*flags=*/kFatbinFlag64Bit | kFatbinFlagAccelerated,
+        /*compressed_size=*/0, /*header_size=*/96, /*payload=*/cubin_sm100a},
+       {/*kind=*/kFatbinKindElf, /*arch=*/100, /*flags=*/kFatbinFlag64Bit,
+        /*compressed_size=*/0, /*header_size=*/96, /*payload=*/cubin_sm100}});
+
+  // On device 10.0, sm_100a is preferred over sm_100 regardless of entry order.
+  for (const auto& fatbin : {fatbin_asc, fatbin_desc}) {
+    ASSERT_OK_AND_ASSIGN(
+        tsl::MaybeOwningSpan<uint8_t> found_100,
+        FindCubinForArch(fatbin, DeviceCudaComputeCapability(10, 0)));
+    EXPECT_EQ(found_100.span().size(), cubin_sm100a.size());
+
+    // On device 10.3, sm_100a cannot run, so sm_100 is selected.
+    ASSERT_OK_AND_ASSIGN(
+        tsl::MaybeOwningSpan<uint8_t> found_103,
+        FindCubinForArch(fatbin, DeviceCudaComputeCapability(10, 3)));
+    EXPECT_EQ(found_103.span().size(), cubin_sm100.size());
+  }
+}
+
+TEST(CudaElfUtilsTest, FindCubinForArchTargetOverloadEnforcesCompatibility) {
+  std::vector<uint8_t> cubin_sm100 = CreateMinimalCubin(8, 0x64 << 8, 128);
+  std::vector<uint8_t> cubin_sm100a =
+      CreateMinimalCubin(8, (0x64 << 8) | 0x8, 192);
+
+  const std::vector<uint8_t> fatbin_both = CreateTestFatbin(
+      kFatbinMagicUncompressed,
+      {{/*kind=*/kFatbinKindElf, /*arch=*/100, /*flags=*/kFatbinFlag64Bit,
+        /*compressed_size=*/0, /*header_size=*/96, /*payload=*/cubin_sm100},
+       {/*kind=*/kFatbinKindElf, /*arch=*/100,
+        /*flags=*/kFatbinFlag64Bit | kFatbinFlagAccelerated,
+        /*compressed_size=*/0, /*header_size=*/96, /*payload=*/cubin_sm100a}});
+  const std::vector<uint8_t> fatbin_accel_only = CreateTestFatbin(
+      kFatbinMagicUncompressed,
+      {{/*kind=*/kFatbinKindElf, /*arch=*/100,
+        /*flags=*/kFatbinFlag64Bit | kFatbinFlagAccelerated,
+        /*compressed_size=*/0, /*header_size=*/96, /*payload=*/cubin_sm100a}});
+
+  // Target sm_100a selects sm_100a over sm_100.
+  ASSERT_OK_AND_ASSIGN(
+      tsl::MaybeOwningSpan<uint8_t> found_accel,
+      FindCubinForArch(fatbin_both,
+                       TargetCudaComputeCapability::B200Accelerated()));
+  EXPECT_EQ(found_accel.span().size(), cubin_sm100a.size());
+
+  // Target sm_100f and sm_100 must skip sm_100a and select sm_100.
+  ASSERT_OK_AND_ASSIGN(
+      tsl::MaybeOwningSpan<uint8_t> found_family,
+      FindCubinForArch(fatbin_both,
+                       TargetCudaComputeCapability::BlackwellFamily()));
+  EXPECT_EQ(found_family.span().size(), cubin_sm100.size());
+  ASSERT_OK_AND_ASSIGN(
+      tsl::MaybeOwningSpan<uint8_t> found_base,
+      FindCubinForArch(fatbin_both, TargetCudaComputeCapability::Blackwell()));
+  EXPECT_EQ(found_base.span().size(), cubin_sm100.size());
+
+  // An sm_100a-only fatbin must be rejected for sm_100f and sm_100 AOT targets.
+  EXPECT_THAT(FindCubinForArch(fatbin_accel_only,
+                               TargetCudaComputeCapability::BlackwellFamily()),
+              StatusIs(absl::StatusCode::kNotFound,
+                       AllOf(HasSubstr("sm_100f"), HasSubstr("[sm_100a]"))));
+  EXPECT_THAT(FindCubinForArch(fatbin_accel_only,
+                               TargetCudaComputeCapability::Blackwell()),
+              StatusIs(absl::StatusCode::kNotFound));
+}
+
+TEST(CudaElfUtilsTest,
+     FindCubinForArchTargetOverloadPrefersExactUncompressedFamilyMatch) {
+  std::vector<uint8_t> cubin_sm100 = CreateMinimalCubin(8, 0x64 << 8, 128);
+  std::vector<uint8_t> cubin_sm100f = CreateMinimalCubin(8, 0x64 << 8, 144);
+
+  const TestFatbinEntry entry_sm100 = {
+      /*kind=*/kFatbinKindElf,    /*arch=*/100,
+      /*flags=*/kFatbinFlag64Bit,
+      /*compressed_size=*/0,      /*header_size=*/96,
+      /*payload=*/cubin_sm100};
+  const TestFatbinEntry entry_sm100f = {
+      /*kind=*/kFatbinKindElf,
+      /*arch=*/100,
+      /*flags=*/kFatbinFlag64Bit | kFatbinFlagFamilyCompatible,
+      /*compressed_size=*/0,
+      /*header_size=*/96,
+      /*payload=*/cubin_sm100f};
+
+  const std::vector<uint8_t> base_first =
+      CreateTestFatbin(kFatbinMagicUncompressed, {entry_sm100, entry_sm100f});
+  const std::vector<uint8_t> family_first =
+      CreateTestFatbin(kFatbinMagicUncompressed, {entry_sm100f, entry_sm100});
+  for (const std::vector<uint8_t>& fatbin : {base_first, family_first}) {
+    ASSERT_OK_AND_ASSIGN(
+        tsl::MaybeOwningSpan<uint8_t> found_base,
+        FindCubinForArch(fatbin, TargetCudaComputeCapability::Blackwell()));
+    EXPECT_FALSE(found_base.is_owned());
+    EXPECT_EQ(found_base.span(), absl::MakeConstSpan(cubin_sm100));
+
+    ASSERT_OK_AND_ASSIGN(
+        tsl::MaybeOwningSpan<uint8_t> found_family,
+        FindCubinForArch(fatbin,
+                         TargetCudaComputeCapability::BlackwellFamily()));
+    EXPECT_FALSE(found_family.is_owned());
+    EXPECT_EQ(found_family.span(), absl::MakeConstSpan(cubin_sm100f));
+  }
 }
 
 TEST(CudaElfUtilsTest, ParseFatbinPtxArchsMixedCompressedAndExtendedHeaders) {
@@ -907,10 +1067,11 @@ TEST(CudaElfUtilsTest, ParseFatbinPtxArchsMixedCompressedAndExtendedHeaders) {
         /*compressed_size=*/0, /*header_size=*/96,
         /*payload=*/ptx_data}});
 
-  EXPECT_THAT(ParseFatbinPtxArchs(fatbin),
-              IsOkAndHolds(ElementsAre(CudaComputeCapability(8, 0),
-                                       CudaComputeCapability(10, 0),
-                                       CudaComputeCapability(12, 0))));
+  EXPECT_THAT(
+      ParseFatbinPtxArchs(fatbin),
+      IsOkAndHolds(ElementsAre(TargetCudaComputeCapability::Ampere(),
+                               TargetCudaComputeCapability::Blackwell(),
+                               TargetCudaComputeCapability::Create<12, 0>())));
 }
 
 TEST(CudaElfUtilsTest, ParseFatbinPtxArchsFeatureExtensions) {
@@ -937,15 +1098,9 @@ TEST(CudaElfUtilsTest, ParseFatbinPtxArchsFeatureExtensions) {
 
   EXPECT_THAT(
       ParseFatbinPtxArchs(fatbin),
-      IsOkAndHolds(ElementsAre(
-          CudaComputeCapability(
-              10, 0,
-              CudaComputeCapability::FeatureExtension::kAcceleratedFeatures),
-          CudaComputeCapability(10, 0,
-                                CudaComputeCapability::FeatureExtension::
-                                    kFamilyCompatibleFeatures),
-          CudaComputeCapability(
-              10, 0, CudaComputeCapability::FeatureExtension::kNone))));
+      IsOkAndHolds(ElementsAre(TargetCudaComputeCapability::B200Accelerated(),
+                               TargetCudaComputeCapability::BlackwellFamily(),
+                               TargetCudaComputeCapability::Blackwell())));
 }
 
 TEST(CudaElfUtilsTest, ParseFatbinPtxArchsElfOnlyAndEmptyFatbin) {
@@ -1010,7 +1165,7 @@ TEST(CudaElfUtilsTest, ParseFatbinPtxArchsSkipsZeroArchAndStopsOnMalformed) {
   std::memcpy(fatbin.data(), &fhdr, sizeof(FatHeader));
 
   EXPECT_THAT(ParseFatbinPtxArchs(fatbin),
-              IsOkAndHolds(ElementsAre(CudaComputeCapability(9, 0))));
+              IsOkAndHolds(ElementsAre(TargetCudaComputeCapability::Hopper())));
 }
 
 TEST(CudaElfUtilsTest, ParseFatbinCubinArchsMixedCompressedAndFeatureExts) {
@@ -1046,16 +1201,12 @@ TEST(CudaElfUtilsTest, ParseFatbinCubinArchsMixedCompressedAndFeatureExts) {
         /*compressed_size=*/64, /*header_size=*/96,
         /*payload=*/compressed_blob}});
 
-  EXPECT_THAT(
-      ParseFatbinCubinArchs(fatbin),
-      IsOkAndHolds(ElementsAre(
-          CudaComputeCapability(7, 0), CudaComputeCapability(8, 0),
-          CudaComputeCapability(
-              10, 0,
-              CudaComputeCapability::FeatureExtension::kAcceleratedFeatures),
-          CudaComputeCapability(10, 0,
-                                CudaComputeCapability::FeatureExtension::
-                                    kFamilyCompatibleFeatures))));
+  EXPECT_THAT(ParseFatbinCubinArchs(fatbin),
+              IsOkAndHolds(
+                  ElementsAre(TargetCudaComputeCapability::Create<7, 0>(),
+                              TargetCudaComputeCapability::Ampere(),
+                              TargetCudaComputeCapability::B200Accelerated(),
+                              TargetCudaComputeCapability::BlackwellFamily())));
 }
 
 TEST(CudaElfUtilsTest, ParseFatbinCubinArchsPtxOnlyEmptyAndInvalid) {
@@ -1262,16 +1413,25 @@ TEST(CudaElfUtilsTest, ParseFuncAttributesFromCubin) {
   std::vector<uint8_t> cubin =
       BuildSyntheticCubinForAttributesTest(kernel_name);
 
-  CudaComputeCapability cc(9, 0);
-  ASSERT_OK_AND_ASSIGN(CudaKernelFuncAttributes attrs,
-                       ParseFuncAttributesFromCubin(cubin, kernel_name, cc));
+  TargetCudaComputeCapability target_cc = TargetCudaComputeCapability::Hopper();
+  ASSERT_OK_AND_ASSIGN(
+      CudaKernelFuncAttributes attrs,
+      ParseFuncAttributesFromCubin(cubin, kernel_name, target_cc));
 
-  EXPECT_EQ(attrs.compute_capability, cc);
+  EXPECT_EQ(attrs.compute_capability, target_cc);
   EXPECT_EQ(attrs.num_regs, 48);
   EXPECT_EQ(attrs.num_barriers, 3);
   EXPECT_EQ(attrs.static_shared_size_bytes, 2048);
   EXPECT_EQ(attrs.const_size_bytes, 512);
   EXPECT_EQ(attrs.max_threads_per_block, 512);
+
+  ASSERT_OK_AND_ASSIGN(
+      CudaKernelFuncAttributes device_attrs,
+      ParseFuncAttributesFromCubin(cubin, kernel_name,
+                                   DeviceCudaComputeCapability(9, 0)));
+  EXPECT_EQ(device_attrs.compute_capability,
+            TargetCudaComputeCapability::Hopper());
+  EXPECT_EQ(device_attrs.num_regs, 48);
 }
 
 TEST(CudaElfUtilsTest, ParseFuncAttributesFromCubinUnalignedSectionTable) {
@@ -1280,7 +1440,7 @@ TEST(CudaElfUtilsTest, ParseFuncAttributesFromCubinUnalignedSectionTable) {
   std::vector<uint8_t> cubin = BuildSyntheticCubinForAttributesTest(
       kernel_name, /*section_table_offset_mod8=*/2);
 
-  CudaComputeCapability cc(10, 7);
+  TargetCudaComputeCapability cc = TargetCudaComputeCapability::Rubin();
   ASSERT_OK_AND_ASSIGN(CudaKernelFuncAttributes attrs,
                        ParseFuncAttributesFromCubin(cubin, kernel_name, cc));
 
@@ -1294,7 +1454,7 @@ TEST(CudaElfUtilsTest, ParseFuncAttributesFromCubinUnalignedSectionTable) {
 
 TEST(CudaElfUtilsTest, ParseFuncAttributesFromCubinWrapAroundChecks) {
   const std::string kernel_name = "_Z8MyKernelv";
-  CudaComputeCapability cc(9, 0);
+  TargetCudaComputeCapability cc = TargetCudaComputeCapability::Hopper();
 
   // 1. CUBIN with overflowing section table offset
   {

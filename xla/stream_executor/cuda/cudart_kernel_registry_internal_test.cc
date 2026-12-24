@@ -82,6 +82,7 @@ struct SyntheticFatbinEntry {
   uint32_t arch = 0;
   bool compressed = false;
   std::vector<uint8_t> cubin;
+  uint32_t extra_flags = 0;
 };
 
 std::vector<uint8_t> CreateSyntheticFatbin(
@@ -93,7 +94,7 @@ std::vector<uint8_t> CreateSyntheticFatbin(
     ehdr.unknown = 0x0101;
     ehdr.header_size = sizeof(FatEntryHeader);
     ehdr.arch = entry.arch;
-    ehdr.flags = kFatbinFlag64Bit;
+    ehdr.flags = kFatbinFlag64Bit | entry.extra_flags;
 
     std::vector<uint8_t> payload;
     if (entry.compressed) {
@@ -359,6 +360,49 @@ TEST(KernelRegistryTest, LookupErrors) {
   EXPECT_THAT(
       registry.FindCudaRuntimeKernel(&orphan_fun, CudaComputeCapability(8, 0)),
       StatusIs(absl::StatusCode::kNotFound));
+}
+
+TEST(KernelRegistryTest, DeviceAndTargetLookupsDoNotCollideInCache) {
+  const std::vector<uint8_t> cubin_sm100 =
+      CreateMinimalCubin(/*abi_version=*/8, /*flags=*/0x64 << 8, 128,
+                         /*marker=*/1);
+  const std::vector<uint8_t> cubin_sm100a =
+      CreateMinimalCubin(/*abi_version=*/8, /*flags=*/(0x64 << 8) | 0x8, 192,
+                         /*marker=*/2);
+  const std::vector<uint8_t> fatbin =
+      CreateSyntheticFatbin({{/*arch=*/100, /*compressed=*/true, cubin_sm100},
+                             {/*arch=*/100, /*compressed=*/true, cubin_sm100a,
+                              /*extra_flags=*/kFatbinFlagAccelerated}});
+
+  for (bool device_first : {true, false}) {
+    KernelRegistry registry;
+    FatbinWrapper wrapper{/*magic=*/kFatbinMagicRelocatable, /*version=*/1,
+                          /*data=*/fatbin.data(),
+                          /*filename_or_fatbins=*/nullptr};
+    void* dummy_handle = nullptr;
+    void** handle = &dummy_handle;
+    int host_fun = 0;
+    registry.RegisterFatBinary(handle, &wrapper);
+    registry.RegisterCudaRuntimeKernel(handle, &host_fun, "blackwell_kernel");
+
+    auto lookup_device = [&] {
+      return registry.FindCudaRuntimeKernel(&host_fun,
+                                            DeviceCudaComputeCapability(10, 0));
+    };
+    auto lookup_target = [&] {
+      return registry.FindCudaRuntimeKernel(
+          &host_fun, TargetCudaComputeCapability::Blackwell());
+    };
+    ASSERT_OK_AND_ASSIGN(ResolvedKernel first,
+                         device_first ? lookup_device() : lookup_target());
+    ASSERT_OK_AND_ASSIGN(ResolvedKernel second,
+                         device_first ? lookup_target() : lookup_device());
+    const ResolvedKernel& device_res = device_first ? first : second;
+    const ResolvedKernel& target_res = device_first ? second : first;
+    EXPECT_EQ(device_res.cubin, absl::MakeConstSpan(cubin_sm100a));
+    EXPECT_EQ(target_res.cubin, absl::MakeConstSpan(cubin_sm100));
+    EXPECT_NE(device_res.cubin.data(), target_res.cubin.data());
+  }
 }
 
 }  // namespace
