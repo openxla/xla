@@ -58,9 +58,9 @@ bazel_dep(name = "rules_ml_toolchain")
 # echo "sha256-${HASH}"
 archive_override(
     module_name = "rules_ml_toolchain",
-    integrity = "sha256-sbHpWMTmdcGhuWUIOJg6m9HnZOKHyA/4cBQFJdM0CGY=",
-    strip_prefix = "rules_ml_toolchain-1cd182385dc10193739336ca689d9200056e51f4",
-    urls = ["https://github.com/google-ml-infra/rules_ml_toolchain/archive/1cd182385dc10193739336ca689d9200056e51f4.tar.gz"],
+    integrity = "sha256-t94SOQnFkow+CaXSsB7qFszzMfejA0NAppGQbaevq0E=",
+    strip_prefix = "rules_ml_toolchain-685d0cf7b5d3eb068bbc4877e259e8801e9e9dc2",
+    urls = ["https://github.com/google-ml-infra/rules_ml_toolchain/archive/685d0cf7b5d3eb068bbc4877e259e8801e9e9dc2.tar.gz"],
 )
 
 # TODO: Upstream the patch?
