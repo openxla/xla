@@ -1532,6 +1532,12 @@ class MutableLiteralBase : public LiteralBase {
       absl::FunctionRef<void(void*, int64_t, int)> populator, bool parallel,
       PrimitiveType element_type = PRIMITIVE_TYPE_INVALID);
 
+ private:
+  // Copies static contiguous row major `src` bytes when this literal is
+  // monotonic dim 0 major or 2D dim 0 minor (32x32 blocked transpose). Returns
+  // false when the caller should fall back to general indexing.
+  bool TryPopulateStaticFromRowMajorData(const void* src, int64_t num_elements);
+
   friend class LiteralBase;
   friend class MutableBorrowingLiteral;
 };
@@ -2146,8 +2152,21 @@ TF_ATTRIBUTE_NOINLINE void MutableLiteralBase::PopulateFromArray(
                              : shape().dimensions(dim);
     CHECK_EQ(values.dim(dim), shape_size);
   }
-  values.Each([this](absl::Span<const int64_t> indices, NativeT value) {
-    this->Set(indices, value);
+  const int64_t num_elements = values.num_elements();
+  if (num_elements == 0) {
+    return;
+  }
+  const Shape& s = shape();
+  if (!s.is_dynamic() &&
+      TryPopulateStaticFromRowMajorData(values.data(), num_elements)) {
+    return;
+  }
+  NativeT* dst = data<NativeT>().data();
+  const absl::Span<const int64_t> minor_to_major = s.layout().minor_to_major();
+  values.TemplatedEach([&s, minor_to_major, dst](
+                           absl::Span<const int64_t> indices, NativeT value) {
+    dst[IndexUtil::MultidimensionalIndexToLinearIndex(s, minor_to_major,
+                                                      indices)] = value;
   });
 }
 
