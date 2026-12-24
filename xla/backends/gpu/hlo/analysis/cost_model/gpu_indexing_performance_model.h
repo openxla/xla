@@ -164,6 +164,11 @@ class GpuPerformanceModelWithIndexingAnalysis : public GpuPerformanceModelBase {
 
 namespace internal {
 
+// Applies the same register budget used during tiling search for a fusion
+// input, output or iota. The estimate counts 32-bit registers per block.
+bool DoesBoundaryTileFitInRegisters(int64_t num_registers,
+                                    const se::DeviceDescription& device_info);
+
 // Checks if all tiles in the computation fit in registers.
 //
 // There is no way to know for sure if emitted computation will not spill
