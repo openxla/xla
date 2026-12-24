@@ -24,6 +24,14 @@ struct TritonTopKConfig {
   // The HLO splitter and XTile lowering must agree on which padded K tiles
   // use bitonic selection. Lowering has no device-specific split policy.
   static constexpr int64_t kMinBitonicTileK = 16;
+
+  // Chunk bounds are performance heuristics, independent of tile legality.
+  int64_t initial_chunk_bound;
+  int64_t max_bitonic_row_length;
+  int64_t max_bitonic_candidate_row_length;
+  uint64_t large_tile_k;
+  int64_t small_k_chunk_bound;
+  int64_t large_k_chunk_bound;
 };
 
 }  // namespace xla::gpu
