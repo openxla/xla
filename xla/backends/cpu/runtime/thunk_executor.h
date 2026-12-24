@@ -199,7 +199,7 @@ class ThunkExecutor {
 
     Node& node(NodeId id) {
       DCHECK_LT(id, nodes.size()) << "Node id is out of bounds";
-      return *reinterpret_cast<Node*>(&nodes.data()[id]);
+      return *reinterpret_cast<Node*>(&nodes[id]);
     }
 
     // Note: using alignas(Node) here instead of in NodeStorage does not work:
