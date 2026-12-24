@@ -326,7 +326,9 @@ class RelativeLocationAnalysis {
       return {order, forced_intercept};
     }
     if (def->opcode() == HloOpcode::kParameter &&
-        use == use->parent()->root_instruction()) {
+        (use == use->parent()->root_instruction() ||
+         use ==
+             dataflow_->UnwrapPassthrough(use->parent()->root_instruction()))) {
       return {order, true};
     }
     // Writes inside a while body do not intercept an outer def/use chain.
@@ -362,7 +364,8 @@ class RelativeLocationAnalysis {
     const bool instr2_first = (desired == kBeforeStart);
     auto can_order = [this, same_buffer](HloInstruction* pred,
                                          HloInstruction* succ) {
-      if (pred == pred->parent()->root_instruction()) {
+      const HloInstruction* root = pred->parent()->root_instruction();
+      if (pred == root || pred == dataflow_->UnwrapPassthrough(root)) {
         return false;
       }
       if (succ->opcode() != HloOpcode::kCopy) {
