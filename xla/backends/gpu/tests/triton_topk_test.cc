@@ -56,8 +56,9 @@ struct TopKCase {
   int64_t k;
 };
 
-bool HasTritonTopKFusion(const HloModule& module,
-                         HloOpcode producer = HloOpcode::kTopK) {
+int64_t CountTritonTopKFusions(const HloModule& module,
+                               HloOpcode producer = HloOpcode::kTopK) {
+  int64_t count = 0;
   for (const HloComputation* comp : module.computations()) {
     const auto* fusion = comp->FusionInstruction();
     if (fusion != nullptr && IsGpuFusionKind(*fusion, kTritonFusionKind) &&
@@ -66,10 +67,15 @@ bool HasTritonTopKFusion(const HloModule& module,
         absl::c_any_of(comp->instructions(), [&](const HloInstruction* op) {
           return op->opcode() == producer;
         })) {
-      return true;
+      ++count;
     }
   }
-  return false;
+  return count;
+}
+
+bool HasTritonTopKFusion(const HloModule& module,
+                         HloOpcode producer = HloOpcode::kTopK) {
+  return CountTritonTopKFusions(module, producer) > 0;
 }
 
 // Integers in [-8, 8] with many ties, plus (unless `finite`) quiet NaNs of
@@ -83,6 +89,13 @@ Literal MakeF32Input(const Shape& shape, bool finite = false) {
     const float nan = std::numeric_limits<float>::quiet_NaN();
     const float inf = std::numeric_limits<float>::infinity();
     if (!finite) {
+      // Force later chunks to contribute winners, including in the recursive
+      // merge. The periodic background alone fills the top K in chunk zero.
+      if (n > 16384) {
+        if (col == n - 1 - row % 4) return 100.0f;
+        if (col == n / 3 || col == n / 2) return 90.0f;
+        if (col == n - 5) return -100.0f;  // Winner after negate.
+      }
       if (col == (row * 31) % n) return nan;
       if (col == (row * 37 + 5) % n) return std::copysign(nan, -1.0f);
       if (col == (row * 41 + 3) % n) return inf;
@@ -252,6 +265,87 @@ ENTRY main {
                                      outputs[1]));
 }
 
+TEST_F(TritonTopKTestBase, RecoversOriginalColumnsAcrossChunks) {
+  const std::string kHlo = R"hlo(
+HloModule topk
+ENTRY main {
+  x = f32[100003] parameter(0)
+  ROOT topk = (f32[4], s32[4]) topk(x), k=4, largest=true
+})hlo";
+  ASSERT_OK_AND_ASSIGN(auto optimized,
+                       GetOptimizedModule(kHlo, ConfigWithTritonTopK(true)));
+  ASSERT_GE(CountTritonTopKFusions(*optimized), 2);
+  // With 25 chunks of 4001, the winners include the first column of chunk 1,
+  // the last real column before padding, and a tie across chunks 0 and 2.
+  std::vector<float> data(100003, 0.0f);
+  data[4001] = 100.0f;
+  data[100002] = 95.0f;
+  data[7] = data[8010] = 90.0f;
+  const Literal input = LiteralUtil::CreateR1<float>(data);
+  ASSERT_OK_AND_ASSIGN(Literal result, RunTopK(kHlo, input, true));
+  std::vector<Literal> outputs = result.DecomposeTuple();
+  ASSERT_EQ(outputs.size(), 2);
+  EXPECT_TRUE(LiteralTestUtil::Equal(
+      LiteralUtil::CreateR1<float>({100, 95, 90, 90}), outputs[0]));
+  EXPECT_TRUE(LiteralTestUtil::Equal(
+      LiteralUtil::CreateR1<int32_t>({4001, 100002, 7, 8010}), outputs[1]));
+}
+
+TEST_F(TritonTopKTestBase, Bf16BitonicSplitPreservesBitsAndOriginalColumns) {
+  const std::string kHlo = R"hlo(
+HloModule topk
+ENTRY main {
+  x = bf16[9999] parameter(0)
+  ROOT topk = (bf16[16], s32[16]) topk(x), k=16, largest=true
+})hlo";
+  ASSERT_OK_AND_ASSIGN(auto optimized,
+                       GetOptimizedModule(kHlo, ConfigWithTritonTopK(true)));
+  // Both the chunk selection and the final merge must run through Triton.
+  ASSERT_GE(CountTritonTopKFusions(*optimized), 2);
+
+  // Twenty chunks of 500. The real lowest-order values tie with padding,
+  // so the remaining nine winners must be the first nine real columns.
+  std::vector<uint16_t> bits(9999, 0xffff);
+  bits[9998] = 0x7fc2;             // Positive NaN in the last real column.
+  bits[499] = bits[500] = 0x3f80;  // Equal values across the first boundary.
+  bits[9997] = 0x0000;  // +0 must precede -0 despite its larger index.
+  bits[42] = 0x8000;
+  bits[1000] = 0xff80;  // Negative infinity.
+  bits[9499] = 0xffc1;  // Negative NaN with a distinct payload.
+  ASSERT_OK_AND_ASSIGN(Literal input,
+                       LiteralUtil::CreateR1<uint16_t>(bits).BitcastConvert(
+                           ShapeUtil::MakeShape(BF16, {9999})));
+  ASSERT_OK_AND_ASSIGN(Literal result, RunTopK(kHlo, input, true));
+  std::vector<Literal> outputs = result.DecomposeTuple();
+  ASSERT_EQ(outputs.size(), 2);
+  const std::vector<int32_t> expected_indices = {
+      9998, 499, 500, 9997, 42, 1000, 9499, 0, 1, 2, 3, 4, 5, 6, 7, 8};
+  EXPECT_TRUE(LiteralTestUtil::Equal(
+      LiteralUtil::CreateR1<int32_t>(expected_indices), outputs[1]));
+  std::vector<uint16_t> expected_bits;
+  expected_bits.reserve(expected_indices.size());
+  for (int32_t index : expected_indices) {
+    expected_bits.push_back(bits[index]);
+  }
+  ASSERT_OK_AND_ASSIGN(
+      Literal actual_bits,
+      outputs[0].BitcastConvert(ShapeUtil::MakeShape(U16, {16})));
+  EXPECT_TRUE(LiteralTestUtil::Equal(
+      LiteralUtil::CreateR1<uint16_t>(expected_bits), actual_bits));
+}
+
+TEST_F(TritonTopKTestBase, FusesNegateIntoLongRowChunkSelection) {
+  const std::string hlo = R"(
+HloModule topk
+ENTRY main {
+  x = f32[4,100003] parameter(0)
+  y = f32[4,100003] negate(x)
+  ROOT topk = (f32[4,8], s32[4,8]) topk(y), k=8, largest=true
+})";
+  const Literal input = MakeF32Input(ShapeUtil::MakeShape(F32, {4, 100003}));
+  CheckTopK(hlo, input, F32, /*eligible=*/true, HloOpcode::kNegate);
+}
+
 // Use the default path to identify the winning indices under total order.
 TEST_P(TritonTopKTest, MatchesDefaultIndicesAndPreservesValues) {
   const TopKCase& c = GetParam();
@@ -276,17 +370,20 @@ ENTRY main {
   CheckTopK(hlo, input, c.type);
 }
 
-INSTANTIATE_TEST_SUITE_P(TritonTopKTestSuite, TritonTopKTest,
-                         ::testing::Values(TopKCase{F32, {64, 1000}, 8},
-                                           TopKCase{BF16, {64, 1000}, 8},
-                                           TopKCase{F32, {64, 1024}, 8},
-                                           TopKCase{BF16, {64, 1024}, 8},
-                                           // k is padded to 32.
-                                           TopKCase{F32, {64, 1000}, 20},
-                                           TopKCase{F32, {1000}, 4},
-                                           // The longest row and the largest k.
-                                           TopKCase{F32, {4, 16384}, 128},
-                                           TopKCase{BF16, {4, 16384}, 128}));
+INSTANTIATE_TEST_SUITE_P(
+    TritonTopKTestSuite, TritonTopKTest,
+    ::testing::Values(
+        TopKCase{F32, {64, 1000}, 8}, TopKCase{BF16, {64, 1000}, 8},
+        TopKCase{F32, {64, 1024}, 8}, TopKCase{BF16, {64, 1024}, 8},
+        // k is padded to 32.
+        TopKCase{F32, {64, 1000}, 20}, TopKCase{F32, {1000}, 4},
+        // Bitonic rows that fit one tile.
+        TopKCase{F32, {4, 16384}, 128}, TopKCase{BF16, {4, 16384}, 128},
+        TopKCase{F32, {4, 100003}, 8}, TopKCase{BF16, {4, 50000}, 8},
+        TopKCase{F32, {100000}, 16}, TopKCase{F32, {8, 32768}, 128},
+        TopKCase{BF16, {4, 9999}, 16},
+        // Recursively split the candidates.
+        TopKCase{F32, {1, 2100000}, 128}));
 
 // Check fusion of producers whose outputs are exactly representable.
 struct ProducerCase {

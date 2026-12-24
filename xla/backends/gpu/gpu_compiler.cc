@@ -921,7 +921,6 @@ absl::Status RunOptimizationPasses(
   if (debug_options.xla_gpu_multi_streamed_windowed_einsum()) {
     pipeline.AddPass<WindowedEinsumHandler>();
   }
-  pipeline.AddPass<TopKSplitter>();
   if (IsTritonTopKEnabled(gpu_version, hlo_module)) {
     const auto& device = gpu_target_config.device_description;
     // Leave exactly the same calls for the post-layout Triton rewriter in
@@ -929,9 +928,11 @@ absl::Status RunOptimizationPasses(
     auto use_default_path = [&device](const HloInstruction* instr) {
       return !IsTritonTopKCandidate(*instr, device);
     };
+    pipeline.AddPass<TopKSplitter>(device);
     pipeline.AddPass<TopkSpecializer>(device, use_default_path);
     pipeline.AddPass<TopkDecomposer>(use_default_path);
   } else {
+    pipeline.AddPass<TopKSplitter>();
     pipeline.AddPass<TopkSpecializer>(gpu_target_config.device_description);
     pipeline.AddPass<TopkDecomposer>();
   }
