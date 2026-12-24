@@ -32,6 +32,7 @@ limitations under the License.
 #include "xla/core/host_offloading/hlo_host_device_type_call_wrapper.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/pass/hlo_pass_context.h"
 #include "xla/hlo/pass/hlo_pass_options.h"
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
@@ -41,6 +42,7 @@ limitations under the License.
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/pattern_matcher_gmock.h"
 #include "xla/hlo/transforms/simplifiers/algebraic_simplifier.h"
+#include "xla/hlo/transforms/simplifiers/while_loop_constant_sinking.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/pattern_matcher.h"
@@ -111,10 +113,16 @@ TEST_P(DefaultPipelineCreatabilityTest, PassesAreCreatable) {
       /*set_backend_config_fn=*/noop,
       /*clear_backend_config_device_type=*/noop,
   };
+  const WhileLoopConstantSinking::Hooks while_loop_sinking_hooks{
+      /*should_sink=*/[](const HloInstruction&, const HloInstruction&) {
+        return true;
+      },
+  };
   HloPassContext context;
   ASSERT_OK(context.Set(device_description));
   ASSERT_OK(context.Set(gpu_topology));
   ASSERT_OK(context.Set(host_device_type_options));
+  ASSERT_OK(context.Set(while_loop_sinking_hooks));
 
   ASSERT_OK_AND_ASSIGN(const HloPipelineProto proto,
                        GetDefaultCompilationPipeline(config, context));
@@ -145,11 +153,14 @@ class GpuSpmdPartitioningTest : public HloHardwareIndependentTestBase,
                                 public WithParamInterface<bool> {
  protected:
   absl::StatusOr<std::unique_ptr<HloModule>> PartitionComputation(
-      absl::string_view hlo_text, int64_t num_devices) {
+      absl::string_view hlo_text, int64_t num_devices,
+      bool enable_enzyme_comms_opt = false) {
     HloModuleConfig config = GetModuleConfigForTest(
         /*replica_count=*/1, /*num_partitions=*/num_devices);
     config.set_use_spmd_partitioning(true);
     config.set_use_shardy_partitioner(GetParam());
+    config.mutable_debug_options().set_xla_enable_enzyme_comms_opt(
+        enable_enzyme_comms_opt);
     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
                           ParseAndReturnVerifiedModule(hlo_text, config));
     if (GetParam()) {
@@ -162,9 +173,15 @@ class GpuSpmdPartitioningTest : public HloHardwareIndependentTestBase,
     const GpuTopology gpu_topology("test", /*num_partitions=*/1,
                                    /*num_hosts_per_partition=*/1,
                                    /*num_devices_per_host=*/8);
+    const WhileLoopConstantSinking::Hooks while_loop_sinking_hooks{
+        /*should_sink=*/[](const HloInstruction&, const HloInstruction&) {
+          return true;
+        },
+    };
     HloPassContext context;
     ABSL_RETURN_IF_ERROR(context.Set(device_description));
     ABSL_RETURN_IF_ERROR(context.Set(gpu_topology));
+    ABSL_RETURN_IF_ERROR(context.Set(while_loop_sinking_hooks));
 
     ABSL_ASSIGN_OR_RETURN(
         const HloPipelineProto full_proto,
@@ -209,6 +226,72 @@ TEST_P(GpuSpmdPartitioningTest, DotWithEntryComputationLayout) {
             ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 24}, {1, 0}));
 }
 
+TEST_P(GpuSpmdPartitioningTest,
+       SinksFusibleBroadcastThroughShardingBeforeSpmd) {
+  constexpr absl::string_view kHloModule = R"hlo(
+    HloModule while_boundary_bcast
+
+    cond {
+      p = (s32[], f32[8,16], f32[2,16]) parameter(0)
+      i = s32[] get-tuple-element(p), index=0
+      limit = s32[] constant(4)
+      ROOT cmp = pred[] compare(i, limit), direction=LT
+    }
+
+    body {
+      p = (s32[], f32[8,16], f32[2,16]) parameter(0)
+      i = s32[] get-tuple-element(p), index=0
+      x = f32[8,16] get-tuple-element(p), index=1
+      half = f32[2,16] get-tuple-element(p), index=2
+      half_sharded = f32[2,16] custom-call(half), custom_call_target="Sharding",
+        sharding={devices=[2,2]<=[4]}
+      s = f32[2,16] slice(x), slice={[6:8], [0:16]}
+      scaled = f32[2,16] multiply(s, half_sharded)
+      zero = s32[] constant(0)
+      next_x = f32[8,16] dynamic-update-slice(x, scaled, zero, zero)
+      one = s32[] constant(1)
+      next_i = s32[] add(i, one)
+      ROOT out = (s32[], f32[8,16], f32[2,16]) tuple(next_i, next_x, half)
+    }
+
+    ENTRY main {
+      x = f32[8,16] parameter(0), sharding={devices=[2,2]<=[4]}
+      zero = s32[] constant(0)
+      c = f32[] constant(0.5)
+      half = f32[2,16] broadcast(c), dimensions={}
+      init = (s32[], f32[8,16], f32[2,16]) tuple(zero, x, half)
+      loop = (s32[], f32[8,16], f32[2,16]) while(init), condition=cond, body=body
+      ROOT res = f32[8,16] get-tuple-element(loop), index=1
+    })hlo";
+
+  auto count_collectives = [](const HloInstruction* while_op) {
+    return absl::c_count_if(while_op->while_body()->instructions(),
+                            [](const HloInstruction* instr) {
+                              return instr->opcode() ==
+                                         HloOpcode::kCollectivePermute ||
+                                     instr->opcode() == HloOpcode::kAllGather;
+                            });
+  };
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> without_opt,
+                       PartitionComputation(kHloModule, /*num_devices=*/4,
+                                            /*enable_enzyme_comms_opt=*/false));
+  const HloInstruction* while_off =
+      FindInstruction(without_opt.get(), HloOpcode::kWhile);
+  ASSERT_NE(while_off, nullptr);
+  EXPECT_EQ(while_off->shape().tuple_shapes().size(), 3);
+  EXPECT_GT(count_collectives(while_off), 1);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> with_opt,
+                       PartitionComputation(kHloModule, /*num_devices=*/4,
+                                            /*enable_enzyme_comms_opt=*/true));
+  const HloInstruction* while_on =
+      FindInstruction(with_opt.get(), HloOpcode::kWhile);
+  ASSERT_NE(while_on, nullptr);
+  EXPECT_EQ(while_on->shape().tuple_shapes().size(), 2);
+  EXPECT_EQ(count_collectives(while_on), 1);
+}
+
 INSTANTIATE_TEST_SUITE_P(All, GpuSpmdPartitioningTest, Values(true, false),
                          [](const TestParamInfo<bool>& info) {
                            return info.param ? "Shardy" : "GSPMD";
@@ -232,6 +315,30 @@ TEST(GpuPipelineTest, MissingGpuTopologyInContextFails) {
   ASSERT_OK(context.Set(device_description));
   EXPECT_THAT(GetDefaultCompilationPipeline(HloModuleConfig(), context),
               StatusIs(absl::StatusCode::kNotFound, HasSubstr("GpuTopology")));
+}
+
+TEST(GpuPipelineTest, MissingWhileLoopSinkingHooksInContextFails) {
+  const se::DeviceDescription device_description =
+      TestGpuDeviceInfo::RTXA6000DeviceInfo();
+  const GpuTopology gpu_topology("test", /*num_partitions=*/1,
+                                 /*num_hosts_per_partition=*/1,
+                                 /*num_devices_per_host=*/8);
+  HloModuleConfig config;
+  config.set_num_partitions(2);
+  config.set_use_spmd_partitioning(true);
+  config.mutable_debug_options().set_xla_enable_enzyme_comms_opt(true);
+
+  HloPassContext context;
+  ASSERT_OK(context.Set(device_description));
+  ASSERT_OK(context.Set(gpu_topology));
+  EXPECT_THAT(GetDefaultCompilationPipeline(config, context),
+              StatusIs(absl::StatusCode::kNotFound, HasSubstr("Hooks")));
+
+  const WhileLoopConstantSinking::Hooks null_hooks{/*should_sink=*/nullptr};
+  ASSERT_OK(context.Set(null_hooks));
+  EXPECT_THAT(
+      GetDefaultCompilationPipeline(config, context),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("should_sink")));
 }
 
 using GpuPipelineAlgebraicSimplifierTest = HloHardwareIndependentTestBase;
