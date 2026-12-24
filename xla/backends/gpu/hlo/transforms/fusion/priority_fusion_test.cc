@@ -2922,5 +2922,467 @@ ENTRY main {
   EXPECT_THAT(RunAndGetFusionKinds(kHloText),
               UnorderedElementsAre(Kind::kConcatenate));
 }
+
+TEST_F(PriorityFusionTest, FusesTritonProducerIntoLoopMultiOutputFusion) {
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule test_module
+
+producer_computation {
+  p0 = f32[128,128]{1,0} parameter(0)
+  ROOT abs = f32[128,128]{1,0} abs(p0)
+}
+
+consumer_computation {
+  p0 = f32[128,128]{1,0} parameter(0)
+  log = f32[128,128]{1,0} log(p0)
+  neg = f32[128,128]{1,0} negate(p0)
+  ROOT out = (f32[128,128]{1,0}, f32[128,128]{1,0}) tuple(log, neg)
+}
+
+ENTRY main {
+  p0 = f32[128,128]{1,0} parameter(0)
+  producer_fusion = f32[128,128]{1,0} fusion(p0), kind=kCustom,
+    calls=producer_computation,
+    backend_config={"fusion_backend_config":{"kind":"__triton",
+      "block_level_fusion_config":{"output_tiles":[{"sizes":["1","128"]}],
+      "num_warps":"1","num_ctas":"1","num_stages":"1"}}}
+  ROOT consumer_fusion = (f32[128,128]{1,0}, f32[128,128]{1,0})
+    fusion(producer_fusion), kind=kLoop, calls=consumer_computation
+})hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_gpu_experimental_enable_same_shape_multi_output_fusion(true);
+  EXPECT_THAT(priority_fusion_.Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()), absl_testing::IsOk());
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_THAT(root, GmockMatch(m::Fusion(m::Parameter())));
+  EXPECT_TRUE(IsGenericTritonFusion(*root));
+  EXPECT_THAT(root->fused_expression_root(),
+              GmockMatch(m::Tuple(m::Log(m::Abs(m::Parameter())),
+                                  m::Negate(m::Abs(m::Parameter())))));
+}
+
+TEST_F(PriorityFusionTest, DoesNotFuseIntoLoopFusionWithInteriorTuple) {
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule test_module
+
+producer_computation {
+  p0 = f32[128,128]{1,0} parameter(0)
+  ROOT abs = f32[128,128]{1,0} abs(p0)
+}
+
+consumer_computation {
+  p0 = f32[128,128]{1,0} parameter(0)
+  a = f32[128,128]{1,0} log(p0)
+  b = f32[128,128]{1,0} negate(p0)
+  inner = (f32[128,128]{1,0}, f32[128,128]{1,0}) tuple(a, b)
+  ROOT outer = ((f32[128,128]{1,0}, f32[128,128]{1,0}), f32[128,128]{1,0})
+    tuple(inner, a)
+}
+
+ENTRY main {
+  p0 = f32[128,128]{1,0} parameter(0)
+  producer_fusion = f32[128,128]{1,0} fusion(p0), kind=kCustom,
+    calls=producer_computation,
+    backend_config={"fusion_backend_config":{"kind":"__triton",
+      "block_level_fusion_config":{"output_tiles":[{"sizes":["1","128"]}],
+      "num_warps":"1","num_ctas":"1","num_stages":"1"}}}
+  ROOT consumer_fusion =
+    ((f32[128,128]{1,0}, f32[128,128]{1,0}), f32[128,128]{1,0})
+    fusion(producer_fusion), kind=kLoop, calls=consumer_computation
+})hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_gpu_experimental_enable_same_shape_multi_output_fusion(true);
+  EXPECT_THAT(priority_fusion_.Run(module.get()),
+              absl_testing::IsOkAndHolds(false));
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_THAT(root, GmockMatch(m::Fusion(m::Fusion(m::Parameter()))));
+  EXPECT_EQ(root->fusion_kind(), HloInstruction::FusionKind::kLoop);
+}
+
+TEST_F(PriorityFusionTest,
+       FusesLoopFusionWithVariadicReduceGetTupleElementIntoTriton) {
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule test_module
+
+argmax {
+  acc_v = f32[] parameter(0)
+  acc_i = s32[] parameter(1)
+  v = f32[] parameter(2)
+  i = s32[] parameter(3)
+  ge = pred[] compare(acc_v, v), direction=GE
+  best_v = f32[] select(ge, acc_v, v)
+  best_i = s32[] select(ge, acc_i, i)
+  ROOT res = (f32[], s32[]) tuple(best_v, best_i)
+}
+
+producer_computation {
+  p0 = f32[64,128]{1,0} parameter(0)
+  idx = s32[64,128]{1,0} iota(), iota_dimension=1
+  lowest = f32[] constant(-inf)
+  zero = s32[] constant(0)
+  reduce = (f32[64]{0}, s32[64]{0}) reduce(p0, idx, lowest, zero),
+    dimensions={1}, to_apply=argmax
+  ROOT index = s32[64]{0} get-tuple-element(reduce), index=1
+}
+
+triton_computation {
+  p0 = s32[64]{0} parameter(0)
+  one = s32[] constant(1)
+  bcast = s32[64]{0} broadcast(one), dimensions={}
+  ROOT add = s32[64]{0} add(p0, bcast)
+}
+
+ENTRY main {
+  p0 = f32[64,128]{1,0} parameter(0)
+  producer_fusion = s32[64]{0} fusion(p0), kind=kLoop,
+    calls=producer_computation
+  ROOT triton_fusion = s32[64]{0} fusion(producer_fusion), kind=kCustom,
+    calls=triton_computation,
+    backend_config={"fusion_backend_config":{"kind":"__triton",
+      "block_level_fusion_config":{"output_tiles":[{"sizes":["64"]}],
+      "num_warps":"1","num_ctas":"1","num_stages":"1"}}}
+})hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  EXPECT_THAT(priority_fusion_.Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()), absl_testing::IsOk());
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_THAT(root, GmockMatch(m::Fusion(m::Parameter())));
+  EXPECT_TRUE(IsGenericTritonFusion(*root));
+  EXPECT_THAT(root->fused_expression_root(),
+              GmockMatch(m::Add(m::GetTupleElement(m::Reduce(), 1),
+                                m::Broadcast(m::Constant()))));
+}
+
+TEST_F(PriorityFusionTest,
+       DoesNotFuseLoopFusionWithUnalignedConcatenateIntoTriton) {
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule test_module
+
+producer_computation {
+  p0 = f32[16,32]{1,0} parameter(0)
+  p1 = f32[16,32]{1,0} parameter(1)
+  concat = f32[16,64]{1,0} concatenate(p0, p1), dimensions={1}
+  ROOT abs = f32[16,64]{1,0} abs(concat)
+}
+
+triton_computation {
+  p0 = f32[16,64]{1,0} parameter(0)
+  ROOT negate = f32[16,64]{1,0} negate(p0)
+}
+
+ENTRY main {
+  p0 = f32[16,32]{1,0} parameter(0)
+  p1 = f32[16,32]{1,0} parameter(1)
+  producer_fusion = f32[16,64]{1,0} fusion(p0, p1), kind=kLoop,
+    calls=producer_computation
+  ROOT triton_fusion = f32[16,64]{1,0} fusion(producer_fusion), kind=kCustom,
+    calls=triton_computation,
+    backend_config={"fusion_backend_config":{"kind":"__triton",
+      "block_level_fusion_config":{"output_tiles":[{"sizes":["1","64"]}],
+      "num_warps":"1","num_ctas":"1","num_stages":"1"}}}
+})hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  EXPECT_THAT(priority_fusion_.Run(module.get()),
+              absl_testing::IsOkAndHolds(false));
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_THAT(root,
+              GmockMatch(m::Fusion(m::Fusion(m::Parameter(), m::Parameter()))));
+  EXPECT_TRUE(IsGenericTritonFusion(*root));
+}
+
+// TODO(b/593322743): Remove this test once PriorityFusion can fuse shift ops
+// into Triton fusions without severely regressing compile time (verify
+// b/592705587).
+TEST_F(PriorityFusionTest, DoesNotFuseLoopFusionWithShiftOpIntoTriton) {
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule test_module
+
+producer_computation {
+  p0 = u32[128,128]{1,0} parameter(0)
+  p1 = u32[128,128]{1,0} parameter(1)
+  shifted = u32[128,128]{1,0} shift-right-logical(p0, p1)
+  ROOT out = u32[128,128]{1,0} add(shifted, shifted)
+}
+
+triton_computation {
+  p0 = u32[128,128]{1,0} parameter(0)
+  ROOT out = u32[128,128]{1,0} add(p0, p0)
+}
+
+ENTRY main {
+  p0 = u32[128,128]{1,0} parameter(0)
+  p1 = u32[128,128]{1,0} parameter(1)
+  producer_fusion = u32[128,128]{1,0} fusion(p0, p1), kind=kLoop,
+    calls=producer_computation
+  ROOT triton_fusion = u32[128,128]{1,0} fusion(producer_fusion), kind=kCustom,
+    calls=triton_computation,
+    backend_config={"fusion_backend_config":{"kind":"__triton",
+      "block_level_fusion_config":{"output_tiles":[{"sizes":["1","128"]}],
+      "num_warps":"1","num_ctas":"1","num_stages":"1"}}}
+})hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  EXPECT_THAT(priority_fusion_.Run(module.get()),
+              absl_testing::IsOkAndHolds(false));
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_THAT(root,
+              GmockMatch(m::Fusion(m::Fusion(m::Parameter(), m::Parameter()))));
+  EXPECT_TRUE(IsGenericTritonFusion(*root));
+}
+
+TEST_F(PriorityFusionTest,
+       MultiOutputTritonFusionPricesProducerSideOutputWrite) {
+  constexpr absl::string_view kHloTemplate = R"hlo(
+HloModule test_module
+
+add_f32 {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT out = f32[] add(lhs, rhs)
+}
+
+producer_computation {
+  p0 = f32[2048,2048,4]{2,1,0} parameter(0)
+  zero = f32[] constant(0)
+  ROOT reduce = f32[2048,2048]{1,0} reduce(p0, zero), dimensions={2}, to_apply=add_f32
+}
+
+consumer_computation {
+  p0 = f32[2048,2048]{1,0} parameter(0)
+  ROOT transpose = f32[2048,2048]{1,0} transpose(p0), dimensions={1,0}
+}
+
+ENTRY main {
+  p0 = f32[2048,2048,4]{2,1,0} parameter(0)
+  producer_fusion = f32[2048,2048]{1,0} fusion(p0), kind=kCustom, calls=producer_computation,
+    backend_config={"fusion_backend_config":{"kind":"__triton","block_level_fusion_config":{"output_tiles":[{"sizes":["1","128"]}],"num_warps":"4","num_ctas":"1","num_stages":"1"}}}
+  $0consumer_fusion = f32[2048,2048]{1,0} fusion(producer_fusion), kind=kCustom, calls=consumer_computation,
+    backend_config={"fusion_backend_config":{"kind":"__triton","block_level_fusion_config":{"output_tiles":[{"sizes":["32","32"]}],"num_warps":"4","num_ctas":"1","num_stages":"1"}}}
+  $1
+})hlo";
+  auto enable_mof = [](HloModule* module) {
+    DebugOptions& opts = module->mutable_config().mutable_debug_options();
+    opts.set_xla_gpu_unsupported_enable_triton_multi_output_fusion(true);
+    opts.set_xla_gpu_experimental_enable_same_shape_multi_output_fusion(true);
+  };
+
+  // With an outside tuple user, multi-output fusion recomputes the reduction
+  // twice and writes a side output, making it slower than staying unfused.
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<VerifiedHloModule> multi_output_module,
+      ParseAndReturnVerifiedModule(absl::Substitute(
+          kHloTemplate, "",
+          "ROOT out = (f32[2048,2048]{1,0}, f32[2048,2048]{1,0}) "
+          "tuple(consumer_fusion, producer_fusion)")));
+  enable_mof(multi_output_module.get());
+  EXPECT_THAT(priority_fusion_.Run(multi_output_module.get()),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(multi_output_module->entry_computation()->root_instruction(),
+              GmockMatch(m::Tuple(m::Fusion(m::Fusion(m::Parameter())),
+                                  m::Fusion(m::Parameter()))));
+
+  // Without an outside user, single-output fusion eliminates intermediate
+  // traffic and fuses the pair.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> single_output_module,
+                       ParseAndReturnVerifiedModule(
+                           absl::Substitute(kHloTemplate, "ROOT ", "")));
+  enable_mof(single_output_module.get());
+  EXPECT_THAT(priority_fusion_.Run(single_output_module.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(single_output_module.get()), absl_testing::IsOk());
+  const HloInstruction* single_root =
+      single_output_module->entry_computation()->root_instruction();
+  ASSERT_THAT(single_root, GmockMatch(m::Fusion(m::Parameter())));
+  EXPECT_TRUE(IsGenericTritonFusion(*single_root));
+}
+
+TEST_F(PriorityFusionTest,
+       MultiOutputProbeDoesNotOverwriteSingleOutputCacheEntry) {
+  // With heroless Triton disabled, `producer_reduce` caches a single-output
+  // estimate for `c1`, fails on native `c2`, and probes multi-output on `c1`.
+  // Once `trigger_triton` fuses into `c2` and promotes it to Triton,
+  // `producer_reduce` reuses `can_fuse_cache_` for `c1` and reads the intact
+  // single-output `(producer_reduce, c1)` entry when fusing into `{c1, c2}`.
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule test_module
+
+add_f32 {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT out = f32[] add(lhs, rhs)
+}
+
+producer_reduce_computation {
+  p0 = f32[2048,2048,2]{2,1,0} parameter(0)
+  zero = f32[] constant(0)
+  ROOT reduce = f32[2048,2048]{1,0} reduce(p0, zero), dimensions={2}, to_apply=add_f32
+}
+
+trigger_triton_computation {
+  p0 = f32[2048]{0} parameter(0)
+  ROOT bcast = f32[2048,2048]{1,0} broadcast(p0), dimensions={0}
+}
+
+triton_transpose_computation {
+  p0 = f32[2048,2048]{1,0} parameter(0)
+  ROOT transpose = f32[2048,2048]{1,0} transpose(p0), dimensions={1,0}
+}
+
+native_transpose_computation {
+  p0 = f32[2048,2048]{1,0} parameter(0)
+  p1 = f32[2048,2048]{1,0} parameter(1)
+  sum = f32[2048,2048]{1,0} add(p0, p1)
+  ROOT transpose = f32[2048,2048]{1,0} transpose(sum), dimensions={1,0}
+}
+
+ENTRY main {
+  p0 = f32[2048,2048,2]{2,1,0} parameter(0)
+  p1 = f32[2048]{0} parameter(1)
+  producer_reduce = f32[2048,2048]{1,0} fusion(p0), kind=kInput, calls=producer_reduce_computation
+  trigger_triton = f32[2048,2048]{1,0} fusion(p1), kind=kCustom, calls=trigger_triton_computation,
+    backend_config={"fusion_backend_config":{"kind":"__triton","block_level_fusion_config":{"output_tiles":[{"sizes":["1","128"]}],"num_warps":"4","num_ctas":"1","num_stages":"1"}}}
+  c1 = f32[2048,2048]{1,0} fusion(producer_reduce), kind=kCustom, calls=triton_transpose_computation,
+    backend_config={"fusion_backend_config":{"kind":"__triton","block_level_fusion_config":{"output_tiles":[{"sizes":["32","32"]}],"num_warps":"4","num_ctas":"1","num_stages":"1"}}}
+  c2 = f32[2048,2048]{1,0} fusion(producer_reduce, trigger_triton), kind=kInput, calls=native_transpose_computation
+  ROOT out = (f32[2048,2048]{1,0}, f32[2048,2048]{1,0}) tuple(c1, c2)
+})hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  DebugOptions& opts = module->mutable_config().mutable_debug_options();
+  opts.set_xla_gpu_unsupported_enable_triton_multi_output_fusion(true);
+  opts.set_xla_gpu_experimental_enable_same_shape_multi_output_fusion(true);
+  opts.set_xla_gpu_experimental_enable_triton_heroless_priority_fusion(false);
+
+  EXPECT_THAT(priority_fusion_.Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()), absl_testing::IsOk());
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  const HloInstruction* fusion1 = nullptr;
+  const HloInstruction* fusion2 = nullptr;
+  ASSERT_THAT(root, GmockMatch(m::Tuple(m::Fusion(&fusion1, m::Parameter(0)),
+                                        m::Fusion(&fusion2))))
+      << module->ToString();
+  EXPECT_TRUE(IsGenericTritonFusion(*fusion1));
+  EXPECT_TRUE(IsGenericTritonFusion(*fusion2));
+  EXPECT_THAT(fusion2->operands(),
+              UnorderedElementsAre(
+                  module->entry_computation()->parameter_instruction(0),
+                  module->entry_computation()->parameter_instruction(1)))
+      << module->ToString();
+}
+
+TEST_F(PriorityFusionTest,
+       MultiOutputQueuedOperandRecomputesPriorityWithoutIncrementalError) {
+  // With heroless Triton disabled, `m` cannot fuse into native `c2` and stays
+  // queued with `preferred_consumer_[m] = c1`. When `x` fuses in place into
+  // `m`, `c1`, and `c2`, `preferred_consumer_[m]` remains set so
+  // `ComputeRuntimesOfRemovedConsumers()` skips `m`; once `c2` is promoted to
+  // Triton, `m` recomputes from scratch and fuses into both `c1` and `c2`.
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule test_module
+
+add_f32 {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT out = f32[] add(lhs, rhs)
+}
+
+trigger_triton_computation {
+  p0 = f32[2048]{0} parameter(0)
+  ROOT bcast = f32[2048,2048]{1,0} broadcast(p0), dimensions={0}
+}
+
+multi_output_producer_computation {
+  p_red = f32[2048,2048,2]{2,1,0} parameter(0)
+  p_half = bf16[2048,2048]{1,0} parameter(1)
+  x = f32[2048,2048]{1,0} parameter(2)
+  zero = f32[] constant(0)
+  half_f32 = f32[2048,2048]{1,0} convert(p_half)
+  sum = f32[2048,2048]{1,0} add(half_f32, x)
+  bcast_sum = f32[2048,2048,2]{2,1,0} broadcast(sum), dimensions={0,1}
+  combined = f32[2048,2048,2]{2,1,0} add(p_red, bcast_sum)
+  ROOT out = f32[2048,2048]{1,0} reduce(combined, zero), dimensions={2}, to_apply=add_f32
+}
+
+triton_consumer_computation {
+  m = f32[2048,2048]{1,0} parameter(0)
+  x = f32[2048,2048]{1,0} parameter(1)
+  neg = f32[2048,2048]{1,0} negate(m)
+  ROOT out = f32[2048,2048]{1,0} add(neg, x)
+}
+
+native_transpose_computation {
+  m = f32[2048,2048]{1,0} parameter(0)
+  x = f32[2048,2048]{1,0} parameter(1)
+  sum = f32[2048,2048]{1,0} add(m, x)
+  ROOT out = f32[2048,2048]{1,0} transpose(sum), dimensions={1,0}
+}
+
+ENTRY main {
+  p_red = f32[2048,2048,2]{2,1,0} parameter(0)
+  p_half = bf16[2048,2048]{1,0} parameter(1)
+  p_x = f32[2048]{0} parameter(2)
+  x = f32[2048,2048]{1,0} fusion(p_x), kind=kCustom, calls=trigger_triton_computation,
+    backend_config={"fusion_backend_config":{"kind":"__triton","block_level_fusion_config":{"output_tiles":[{"sizes":["1","128"]}],"num_warps":"4","num_ctas":"1","num_stages":"1"}}}
+  m = f32[2048,2048]{1,0} fusion(p_red, p_half, x), kind=kInput, calls=multi_output_producer_computation
+  c1 = f32[2048,2048]{1,0} fusion(m, x), kind=kCustom, calls=triton_consumer_computation,
+    backend_config={"fusion_backend_config":{"kind":"__triton","block_level_fusion_config":{"output_tiles":[{"sizes":["1","128"]}],"num_warps":"4","num_ctas":"1","num_stages":"1"}}}
+  c2 = f32[2048,2048]{1,0} fusion(m, x), kind=kInput, calls=native_transpose_computation
+  ROOT out = (f32[2048,2048]{1,0}, f32[2048,2048]{1,0}) tuple(c1, c2)
+})hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  DebugOptions& opts = module->mutable_config().mutable_debug_options();
+  opts.set_xla_gpu_unsupported_enable_triton_multi_output_fusion(true);
+  opts.set_xla_gpu_experimental_enable_same_shape_multi_output_fusion(true);
+  opts.set_xla_gpu_experimental_enable_triton_heroless_priority_fusion(false);
+
+  EXPECT_THAT(priority_fusion_.Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()), absl_testing::IsOk());
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  const HloInstruction* fusion1 = nullptr;
+  const HloInstruction* fusion2 = nullptr;
+  ASSERT_THAT(root,
+              GmockMatch(m::Tuple(m::Fusion(&fusion1), m::Fusion(&fusion2))))
+      << module->ToString();
+  EXPECT_TRUE(IsGenericTritonFusion(*fusion1));
+  EXPECT_TRUE(IsGenericTritonFusion(*fusion2));
+  const HloComputation* entry = module->entry_computation();
+  EXPECT_THAT(fusion1->operands(),
+              UnorderedElementsAre(entry->parameter_instruction(0),
+                                   entry->parameter_instruction(1),
+                                   entry->parameter_instruction(2)))
+      << module->ToString();
+  EXPECT_THAT(fusion2->operands(),
+              UnorderedElementsAre(entry->parameter_instruction(0),
+                                   entry->parameter_instruction(1),
+                                   entry->parameter_instruction(2)))
+      << module->ToString();
+}
 }  // namespace gpu
 }  // namespace xla

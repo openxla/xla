@@ -100,11 +100,15 @@ std::optional<EstimateRunTimeData> GpuPerformanceModelCache::Get(
 }
 
 std::optional<absl::Duration> GpuPerformanceModelCache::Get(
-    const HloInstruction& producer, const HloInstruction& consumer) {
+    const HloInstruction& producer, const HloInstruction& consumer,
+    FusionOutputKind output_kind) {
   absl::MutexLock lock(mutex_);
-
-  auto it = fusion_runtime_data_.find(&producer);
-  if (it != fusion_runtime_data_.end()) {
+  const FusionRuntimeMap& runtime_data =
+      output_kind == FusionOutputKind::kMultiOutput
+          ? multi_output_fusion_runtime_data_
+          : fusion_runtime_data_;
+  auto it = runtime_data.find(&producer);
+  if (it != runtime_data.end()) {
     auto jt = it->second.find(&consumer);
     if (jt != it->second.end()) {
       return jt->second;
@@ -114,7 +118,8 @@ std::optional<absl::Duration> GpuPerformanceModelCache::Get(
 }
 
 absl::flat_hash_map<const HloInstruction*, absl::Duration>
-GpuPerformanceModelCache::GetAllConsumers(const HloInstruction& producer) {
+GpuPerformanceModelCache::GetAllSingleOutputConsumers(
+    const HloInstruction& producer) {
   absl::MutexLock lock(mutex_);
   auto it = fusion_runtime_data_.find(&producer);
   if (it != fusion_runtime_data_.end()) {
@@ -123,7 +128,7 @@ GpuPerformanceModelCache::GetAllConsumers(const HloInstruction& producer) {
   return {};
 }
 
-bool GpuPerformanceModelCache::ContainsConsumers(
+bool GpuPerformanceModelCache::ContainsSingleOutputConsumers(
     const HloInstruction& producer) {
   absl::MutexLock lock(mutex_);
   auto it = fusion_runtime_data_.find(&producer);
@@ -138,9 +143,13 @@ void GpuPerformanceModelCache::Set(const HloInstruction& instruction,
 
 void GpuPerformanceModelCache::Set(const HloInstruction& producer,
                                    const HloInstruction& consumer,
-                                   absl::Duration runtime) {
+                                   absl::Duration runtime,
+                                   FusionOutputKind output_kind) {
   absl::MutexLock lock(mutex_);
-  fusion_runtime_data_[&producer][&consumer] = runtime;
+  FusionRuntimeMap& runtime_data = output_kind == FusionOutputKind::kMultiOutput
+                                       ? multi_output_fusion_runtime_data_
+                                       : fusion_runtime_data_;
+  runtime_data[&producer][&consumer] = runtime;
 }
 
 void GpuPerformanceModelCache::Invalidate(const HloInstruction& instruction) {
@@ -149,19 +158,29 @@ void GpuPerformanceModelCache::Invalidate(const HloInstruction& instruction) {
   // Remove runtime data for the instruction.
   instruction_runtime_data_.erase(&instruction);
 
-  // Remove cache for all producer-consumer pairs where the instruction is
-  // producer.
-  fusion_runtime_data_.erase(&instruction);
-
-  // Iterate through operands to find all producer-consumer pairs where
-  // instruction is consumer and remove them from cache.
-  for (auto* operand : instruction.operands()) {
-    if (operand->opcode() == HloOpcode::kGetTupleElement) {
-      operand = operand->mutable_operand(0);
+  for (FusionRuntimeMap* runtime_data :
+       {&fusion_runtime_data_, &multi_output_fusion_runtime_data_}) {
+    if (runtime_data->empty()) {
+      continue;
     }
-    auto it = fusion_runtime_data_.find(operand);
-    if (it != fusion_runtime_data_.end()) {
+    // Remove cache for all producer-consumer pairs where the instruction is
+    // producer.
+    runtime_data->erase(&instruction);
+
+    // Iterate through operands to find all producer-consumer pairs where
+    // instruction is consumer and remove them from cache.
+    for (const HloInstruction* operand : instruction.operands()) {
+      if (operand->opcode() == HloOpcode::kGetTupleElement) {
+        operand = operand->operand(0);
+      }
+      auto it = runtime_data->find(operand);
+      if (it == runtime_data->end()) {
+        continue;
+      }
       it->second.erase(&instruction);
+      if (it->second.empty()) {
+        runtime_data->erase(it);
+      }
     }
   }
 }

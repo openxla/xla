@@ -121,10 +121,15 @@ absl::Duration CombinedGpuPerformanceModel::EstimateRunTimeForFusion(
   VLOG(8) << "EstimateRunTimeForFusion, producer: " << producer->name()
           << " consumer: " << consumer->name();
 
+  const GpuPerformanceModelCache::FusionOutputKind output_kind =
+      producer_writes_side_output
+          ? GpuPerformanceModelCache::FusionOutputKind::kMultiOutput
+          : GpuPerformanceModelCache::FusionOutputKind::kSingleOutput;
+
   // `cache_` (`GpuPerformanceModelCache`) is internally synchronized by its own
   // `absl::Mutex`, and `PriorityFusionQueue` evaluates each producer on at most
   // one thread at a time, so no external mutex is needed here.
-  if (auto cached = cache_.Get(*producer, *consumer)) {
+  if (auto cached = cache_.Get(*producer, *consumer, output_kind)) {
     return *cached;
   }
 
@@ -132,7 +137,7 @@ absl::Duration CombinedGpuPerformanceModel::EstimateRunTimeForFusion(
       producer, consumer, producer_runtime, consumer_runtime, cost_analysis,
       producer_writes_side_output);
 
-  cache_.Set(*producer, *consumer, result);
+  cache_.Set(*producer, *consumer, result, output_kind);
   return result;
 }
 

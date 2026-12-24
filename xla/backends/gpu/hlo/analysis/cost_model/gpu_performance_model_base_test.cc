@@ -41,6 +41,9 @@ namespace gpu {
 namespace {
 
 using ::mlir::MLIRContext;
+using ::testing::IsEmpty;
+using ::testing::Pair;
+using ::testing::UnorderedElementsAre;
 
 class GpuPerformanceModelBaseTest : public HloHardwareIndependentTestBase {
  public:
@@ -428,30 +431,180 @@ ENTRY entry_computation {
   auto* consumer_2 = module->entry_computation()->GetInstructionWithName("neg");
 
   GpuPerformanceModelCache cache;
-  EXPECT_FALSE(cache.ContainsConsumers(*producer));
+  EXPECT_FALSE(cache.ContainsSingleOutputConsumers(*producer));
 
   cache.Set(*producer, *consumer_1, absl::Microseconds(10));
   cache.Set(*producer, *consumer_2, absl::Microseconds(20));
-  EXPECT_TRUE(cache.ContainsConsumers(*producer));
-  EXPECT_EQ(cache.GetAllConsumers(*producer).size(), 2);
+  EXPECT_TRUE(cache.ContainsSingleOutputConsumers(*producer));
+  EXPECT_EQ(cache.GetAllSingleOutputConsumers(*producer).size(), 2);
 
   // Invalidate first consumer: producer still has consumer_2.
   cache.Invalidate(*consumer_1);
-  EXPECT_TRUE(cache.ContainsConsumers(*producer));
-  EXPECT_EQ(cache.GetAllConsumers(*producer).size(), 1);
+  EXPECT_TRUE(cache.ContainsSingleOutputConsumers(*producer));
+  EXPECT_EQ(cache.GetAllSingleOutputConsumers(*producer).size(), 1);
 
   // Invalidate second (and final) consumer: producer now has no consumers in
   // cache.
   cache.Invalidate(*consumer_2);
-  EXPECT_FALSE(cache.ContainsConsumers(*producer));
-  EXPECT_TRUE(cache.GetAllConsumers(*producer).empty());
+  EXPECT_FALSE(cache.ContainsSingleOutputConsumers(*producer));
+  EXPECT_TRUE(cache.GetAllSingleOutputConsumers(*producer).empty());
 
   // Re-populating and invalidating producer itself also resets
-  // ContainsConsumers.
+  // ContainsSingleOutputConsumers.
   cache.Set(*producer, *consumer_1, absl::Microseconds(10));
-  EXPECT_TRUE(cache.ContainsConsumers(*producer));
+  EXPECT_TRUE(cache.ContainsSingleOutputConsumers(*producer));
   cache.Invalidate(*producer);
-  EXPECT_FALSE(cache.ContainsConsumers(*producer));
+  EXPECT_FALSE(cache.ContainsSingleOutputConsumers(*producer));
+}
+
+constexpr absl::string_view kCacheIsolationHlo = R"hlo(
+HloModule m
+
+ENTRY entry_computation {
+  p0 = f32[8,16] parameter(0)
+  p1 = f32[8,16] parameter(1)
+  prod_a = f32[8,16] log(p0)
+  prod_b = f32[8,16] negate(p1)
+  cons_a = f32[8,16] exponential(prod_a)
+  cons_b = f32[8,16] abs(prod_b)
+  tup = (f32[8,16], f32[8,16]) tuple(prod_a, prod_b)
+  gte = f32[8,16] get-tuple-element(tup), index=0
+  cons_gte = f32[8,16] sqrt(gte)
+  ROOT root = (f32[8,16], f32[8,16], f32[8,16]) tuple(cons_a, cons_b, cons_gte)
+})hlo";
+
+TEST_F(GpuPerformanceModelBaseTest, CacheIsolatesSingleThenMultiOutputEntries) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kCacheIsolationHlo));
+  HloComputation* entry = module->entry_computation();
+  const HloInstruction* prod_a = entry->GetInstructionWithName("prod_a");
+  const HloInstruction* cons_a = entry->GetInstructionWithName("cons_a");
+
+  GpuPerformanceModelCache cache;
+  cache.Set(*prod_a, *cons_a, absl::Microseconds(10));
+  EXPECT_EQ(cache.Get(*prod_a, *cons_a,
+                      GpuPerformanceModelCache::FusionOutputKind::kMultiOutput),
+            std::nullopt);
+  cache.Set(*prod_a, *cons_a, absl::Microseconds(30),
+            GpuPerformanceModelCache::FusionOutputKind::kMultiOutput);
+  EXPECT_EQ(cache.Get(*prod_a, *cons_a), absl::Microseconds(10));
+  EXPECT_EQ(cache.Get(*prod_a, *cons_a,
+                      GpuPerformanceModelCache::FusionOutputKind::kMultiOutput),
+            absl::Microseconds(30));
+}
+
+TEST_F(GpuPerformanceModelBaseTest, CacheIsolatesMultiThenSingleOutputEntries) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kCacheIsolationHlo));
+  HloComputation* entry = module->entry_computation();
+  const HloInstruction* prod_b = entry->GetInstructionWithName("prod_b");
+  const HloInstruction* cons_b = entry->GetInstructionWithName("cons_b");
+
+  // ContainsSingleOutputConsumers and GetAllSingleOutputConsumers inspect
+  // single-output entries only.
+  GpuPerformanceModelCache cache;
+  cache.Set(*prod_b, *cons_b, absl::Microseconds(40),
+            GpuPerformanceModelCache::FusionOutputKind::kMultiOutput);
+  EXPECT_EQ(cache.Get(*prod_b, *cons_b), std::nullopt);
+  EXPECT_FALSE(cache.ContainsSingleOutputConsumers(*prod_b));
+  EXPECT_THAT(cache.GetAllSingleOutputConsumers(*prod_b), IsEmpty());
+
+  cache.Set(*prod_b, *cons_b, absl::Microseconds(20));
+  EXPECT_EQ(cache.Get(*prod_b, *cons_b), absl::Microseconds(20));
+  EXPECT_EQ(cache.Get(*prod_b, *cons_b,
+                      GpuPerformanceModelCache::FusionOutputKind::kMultiOutput),
+            absl::Microseconds(40));
+  EXPECT_TRUE(cache.ContainsSingleOutputConsumers(*prod_b));
+  EXPECT_THAT(cache.GetAllSingleOutputConsumers(*prod_b),
+              UnorderedElementsAre(Pair(cons_b, absl::Microseconds(20))));
+}
+
+TEST_F(GpuPerformanceModelBaseTest,
+       CacheInvalidateProducerClearsBothOutputKinds) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kCacheIsolationHlo));
+  HloComputation* entry = module->entry_computation();
+  const HloInstruction* prod_a = entry->GetInstructionWithName("prod_a");
+  const HloInstruction* prod_b = entry->GetInstructionWithName("prod_b");
+  const HloInstruction* cons_a = entry->GetInstructionWithName("cons_a");
+  const HloInstruction* cons_b = entry->GetInstructionWithName("cons_b");
+
+  GpuPerformanceModelCache cache;
+  cache.Set(*prod_a, *cons_a, absl::Microseconds(10));
+  cache.Set(*prod_a, *cons_a, absl::Microseconds(30),
+            GpuPerformanceModelCache::FusionOutputKind::kMultiOutput);
+  cache.Set(*prod_b, *cons_b, absl::Microseconds(20));
+  cache.Set(*prod_b, *cons_b, absl::Microseconds(40),
+            GpuPerformanceModelCache::FusionOutputKind::kMultiOutput);
+
+  cache.Invalidate(*prod_a);
+  EXPECT_EQ(cache.Get(*prod_a, *cons_a), std::nullopt);
+  EXPECT_EQ(cache.Get(*prod_a, *cons_a,
+                      GpuPerformanceModelCache::FusionOutputKind::kMultiOutput),
+            std::nullopt);
+  EXPECT_EQ(cache.Get(*prod_b, *cons_b), absl::Microseconds(20));
+  EXPECT_EQ(cache.Get(*prod_b, *cons_b,
+                      GpuPerformanceModelCache::FusionOutputKind::kMultiOutput),
+            absl::Microseconds(40));
+}
+
+TEST_F(GpuPerformanceModelBaseTest,
+       CacheInvalidateConsumerClearsBothOutputKinds) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kCacheIsolationHlo));
+  HloComputation* entry = module->entry_computation();
+  const HloInstruction* prod_b = entry->GetInstructionWithName("prod_b");
+  const HloInstruction* cons_b = entry->GetInstructionWithName("cons_b");
+
+  GpuPerformanceModelCache cache;
+  cache.Set(*prod_b, *cons_b, absl::Microseconds(20));
+  cache.Set(*prod_b, *cons_b, absl::Microseconds(40),
+            GpuPerformanceModelCache::FusionOutputKind::kMultiOutput);
+
+  cache.Invalidate(*cons_b);
+  EXPECT_EQ(cache.Get(*prod_b, *cons_b), std::nullopt);
+  EXPECT_EQ(cache.Get(*prod_b, *cons_b,
+                      GpuPerformanceModelCache::FusionOutputKind::kMultiOutput),
+            std::nullopt);
+  EXPECT_FALSE(cache.ContainsSingleOutputConsumers(*prod_b));
+}
+
+TEST_F(GpuPerformanceModelBaseTest,
+       CacheInvalidateGteConsumerClearsBothOutputKinds) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kCacheIsolationHlo));
+  HloComputation* entry = module->entry_computation();
+  const HloInstruction* tup = entry->GetInstructionWithName("tup");
+  const HloInstruction* cons_gte = entry->GetInstructionWithName("cons_gte");
+
+  GpuPerformanceModelCache cache;
+  cache.Set(*tup, *cons_gte, absl::Microseconds(15));
+  cache.Set(*tup, *cons_gte, absl::Microseconds(35),
+            GpuPerformanceModelCache::FusionOutputKind::kMultiOutput);
+
+  cache.Invalidate(*cons_gte);
+  EXPECT_EQ(cache.Get(*tup, *cons_gte), std::nullopt);
+  EXPECT_EQ(cache.Get(*tup, *cons_gte,
+                      GpuPerformanceModelCache::FusionOutputKind::kMultiOutput),
+            std::nullopt);
+}
+
+TEST_F(GpuPerformanceModelBaseTest,
+       CacheInvalidateGteConsumerClearsMultiOutputOnlyEntry) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kCacheIsolationHlo));
+  HloComputation* entry = module->entry_computation();
+  const HloInstruction* tup = entry->GetInstructionWithName("tup");
+  const HloInstruction* cons_gte = entry->GetInstructionWithName("cons_gte");
+
+  GpuPerformanceModelCache cache;
+  cache.Set(*tup, *cons_gte, absl::Microseconds(35),
+            GpuPerformanceModelCache::FusionOutputKind::kMultiOutput);
+
+  cache.Invalidate(*cons_gte);
+  EXPECT_EQ(cache.Get(*tup, *cons_gte,
+                      GpuPerformanceModelCache::FusionOutputKind::kMultiOutput),
+            std::nullopt);
 }
 
 }  // namespace

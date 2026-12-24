@@ -581,19 +581,21 @@ class PriorityFusionQueue {
   void ComputeRuntimesOfRemovedConsumers() {
     for (const auto& pair : operands_to_new_consumers_) {
       auto operand = pair.first;
-      // Checks if this producer's priority was calculated before. If so, we can
-      // do incremental update here.
-      if (!reverse_map_.contains(operand)) {
+      // Incremental updates apply only to single-output queue entries;
+      // multi-output entries recompute from scratch.
+      if (!reverse_map_.contains(operand) ||
+          GetPreferredConsumer(operand).has_value()) {
         continue;
       }
       // Get all of this producer's original consumers. Bitcast/constant have
       // priority calculated but they don't have cache entries.
-      if (!combined_gpu_performance_model_.GetCache().ContainsConsumers(
-              *operand)) {
+      if (!combined_gpu_performance_model_.GetCache()
+               .ContainsSingleOutputConsumers(*operand)) {
         continue;
       }
       const auto& original_consumers =
-          combined_gpu_performance_model_.GetCache().GetAllConsumers(*operand);
+          combined_gpu_performance_model_.GetCache()
+              .GetAllSingleOutputConsumers(*operand);
       GpuPerformanceModel::RunTimes runtimes;
       for (auto consumer : current_consumers()) {
         UpdateRuntimes(runtimes, consumer, original_consumers);
@@ -647,13 +649,8 @@ class PriorityFusionQueue {
           *fusion);
     }
 
-    if (fusion == original_consumer) {
-      // We need to check again whether we can use `original_consumer` as a
-      // producer for a ProducerConsumer multi-output fusion.
-      absl::MutexLock lock(preferred_consumer_mutex_);
-      preferred_consumer_.erase(original_consumer);
-    } else {
-      // The original consumer was replaced with the fusion, but it's pointer
+    if (fusion != original_consumer) {
+      // The original consumer was replaced with the fusion, but its pointer
       // can still be referenced somewhere, for example, in to_update_priority_.
       // Priority recomputation is called before DCE. Remove all references to
       // the original consumer here.
@@ -685,14 +682,6 @@ class PriorityFusionQueue {
       // Update the consumers of this operand that we care about,
       // so we can do incremental update of the operand.
       operands_to_new_consumers_[operand].push_back(fusion);
-
-      // We may need to reset `preferred_consumer_`, as we don't know yet
-      // whether that fusion would still be valid.
-      absl::MutexLock lock(preferred_consumer_mutex_);
-      auto it = preferred_consumer_.find(operand);
-      if (it != preferred_consumer_.end() && it->second == original_consumer) {
-        preferred_consumer_.erase(it);
-      }
     }
     // TODO(b/390559452): For multi-output fusion, we would also need to update
     // the priorities of the other consumers of `producer` with which we did not
@@ -707,14 +696,17 @@ class PriorityFusionQueue {
     to_update_priority_.erase(instruction);
     updated_fusions_.erase(instruction);
 
+    {
+      absl::MutexLock lock(preferred_consumer_mutex_);
+      preferred_consumer_.erase(instruction);
+    }
+
     auto reverse_it = reverse_map_.find(instruction);
     if (reverse_it == reverse_map_.end()) {
       return;
     }
     producer_priority_queue_.erase(reverse_it->second);
     reverse_map_.erase(reverse_it);
-    absl::MutexLock lock(preferred_consumer_mutex_);
-    preferred_consumer_.erase(instruction);
   }
 
   // Returns a map from consumer to BlockLevelParameters. This is used to
@@ -799,12 +791,18 @@ class PriorityFusionQueue {
                                                      possible_consumers)) {
             ABSL_ASSIGN_OR_RETURN(
                 CombinedGpuPerformanceModel::RunTimes run_times,
-                combined_gpu_performance_model_.EstimateRunTimes(
-                    producer, cost_analysis_.get(),
-                    /*fused_consumers=*/possible_consumers));
-            absl::MutexLock lock(preferred_consumer_mutex_);
-            preferred_consumer_[producer] = possible_consumers[0];
-            return run_times.time_unfused - run_times.time_fused;
+                combined_gpu_performance_model_.EstimateRunTimesForMultiOutput(
+                    producer, possible_consumers[0], cost_analysis_.get()));
+            const Priority priority =
+                run_times.time_unfused - run_times.time_fused;
+            // Only record `preferred_consumer_` when the producer will be
+            // queued; `ComputeAndSetPriorities()` drops negative-priority
+            // producers without inserting them into `reverse_map_`.
+            if (priority >= absl::ZeroDuration()) {
+              absl::MutexLock lock(preferred_consumer_mutex_);
+              preferred_consumer_[producer] = possible_consumers[0];
+            }
+            return priority;
           }
           // Don't fuse if we can't fuse in all users.
           if (fusion_process_dump_) {
@@ -873,32 +871,30 @@ class PriorityFusionQueue {
       return FusionDecision::Allow();
     }
 
-    auto is_supported = [&](const HloInstruction& instr) -> CodegenDecision {
+    auto is_unaligned_concat = [](const HloInstruction* instr) {
       // In PriorityFusion, concatenate operands must be aligned to a minimum
       // tile size (64) to avoid an expensive tiling search that cannot tile
       // across unaligned boundaries.
-      if (const auto* concat = DynCast<HloConcatenateInstruction>(&instr);
-          concat != nullptr &&
-          !IsConcatenateAligned(*concat, /*min_fragment_size=*/64)) {
-        return CodegenDecision::Forbid(
-            "Concatenate operand is not aligned for tiling in PriorityFusion.");
+      const auto* concat = DynCast<HloConcatenateInstruction>(instr);
+      return concat != nullptr &&
+             !IsConcatenateAligned(*concat, /*min_fragment_size=*/64);
+    };
+    constexpr absl::string_view kUnalignedConcatReason =
+        "Concatenate operand is not aligned for tiling in PriorityFusion.";
+    if (instruction.opcode() != HloOpcode::kFusion) {
+      if (is_unaligned_concat(&instruction)) {
+        return FusionDecision::Forbid(kUnalignedConcatReason);
       }
       return IsTritonSupportedInstructionForFusion(
-          instr, device_info_->gpu_compute_capability());
-    };
-
-    if (instruction.opcode() != HloOpcode::kFusion) {
-      return is_supported(instruction);
+          instruction, device_info_->gpu_compute_capability());
     }
-
-    for (const HloInstruction* instr :
-         instruction.fused_instructions_computation()->instructions()) {
-      if (CodegenDecision decision = is_supported(*instr); !decision) {
-        return decision;
-      }
+    const HloComputation& computation =
+        *instruction.fused_instructions_computation();
+    if (absl::c_any_of(computation.instructions(), is_unaligned_concat)) {
+      return FusionDecision::Forbid(kUnalignedConcatReason);
     }
-
-    return FusionDecision::Allow();
+    return IsTritonSupportedComputationForFusion(
+        computation, device_info_->gpu_compute_capability());
   }
 
   [[nodiscard]] tsl::Future<TiledRunTimeDataOrError>
@@ -1028,7 +1024,7 @@ class PriorityFusionQueue {
 
     return GetTiledRunTimeDataCachedAsync(producer, consumer,
                                           use_multi_output_fusion)
-        .Map([this, producer, consumer](
+        .Map([this, producer, consumer, use_multi_output_fusion](
                  const TiledRunTimeDataOrError& tiled_run_time_data_or_error)
                  -> FusionDecision {
           if (const auto* fusion_decision =
@@ -1039,17 +1035,16 @@ class PriorityFusionQueue {
           const TiledRunTimeData& tiled_run_time_data =
               std::get<TiledRunTimeData>(tiled_run_time_data_or_error);
 
-          // This is our way to pass the runtime estimate to the
-          // CalculatePriorities() function.
-          // This is somewhat brittle as we currently don't distinguish between
-          // ProducerConsumer fusion where we allow multi-output fusions to be
-          // formed, and ProducerConsumer fusion where we don't allow it. Same
-          // for the `block_level_parameters_cache_` down below. Currently we
-          // only try out multi-output fusion if we cannot fuse into all
-          // consumers, and it is tried last, so the final cached value should
-          // be what we want.
+          // Pass the runtime estimate to priority calculation through the
+          // shared performance model cache, isolating single-output and
+          // multi-output estimates.
+          const GpuPerformanceModelCache::FusionOutputKind output_kind =
+              use_multi_output_fusion
+                  ? GpuPerformanceModelCache::FusionOutputKind::kMultiOutput
+                  : GpuPerformanceModelCache::FusionOutputKind::kSingleOutput;
           combined_gpu_performance_model_.GetCache().Set(
-              *producer, *consumer, tiled_run_time_data.runtime_data.exec_time);
+              *producer, *consumer, tiled_run_time_data.runtime_data.exec_time,
+              output_kind);
 
           return FusionDecision::Allow();
         });
@@ -1471,7 +1466,10 @@ class PriorityFusionQueue {
 
   // Stores a mapping from the producer to the preferred consumer to fuse into.
   // This is only used in case that we want to use ProducerConsumer multi-output
-  // fusion.
+  // fusion. Entries stay intact through `ComputeRuntimesOfRemovedConsumers()`
+  // (which uses presence here to skip single-output incremental updates for
+  // multi-output queue entries) and are cleared by `RemoveInstruction()` or
+  // when `UpdatePriorities()` runs `CalculateProducerPriorityAsync()`.
   absl::flat_hash_map<HloInstruction*, HloInstruction*> preferred_consumer_
       ABSL_GUARDED_BY(preferred_consumer_mutex_);
   absl::Mutex preferred_consumer_mutex_;
