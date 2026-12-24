@@ -24,8 +24,10 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
+#include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
@@ -37,6 +39,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/command.h"
 #include "xla/backends/gpu/runtime/command_buffer_thunk.h"
 #include "xla/backends/gpu/runtime/command_executor.h"
+#include "xla/backends/gpu/runtime/command_state.h"
 #include "xla/backends/gpu/runtime/device_to_device_copy_thunk.h"
 #include "xla/backends/gpu/runtime/memset_thunk.h"
 #include "xla/backends/gpu/runtime/thunk.h"
@@ -49,7 +52,9 @@ limitations under the License.
 #include "xla/service/shaped_slice.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/device_address.h"
+#include "xla/stream_executor/mock_command_buffer.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/platform_manager.h"
 #include "xla/stream_executor/semantic_version.h"
@@ -789,6 +794,352 @@ TEST_P(DynamicSliceFusionV2CommandBufferTest, UpdatesLoopDependentOffsets) {
 
 INSTANTIATE_TEST_SUITE_P(LinearAndTable, DynamicSliceFusionV2CommandBufferTest,
                          ::testing::Bool());
+
+struct FakeRecordedCommand final : public se::CommandBuffer::Command {};
+
+class RecordingEmbeddedCommand final : public Command {
+ public:
+  explicit RecordingEmbeddedCommand(
+      const se::CommandBuffer::Command* return_cmd)
+      : Command(Thunk::Kind::kCommand), return_cmd_(return_cmd) {}
+
+  absl::StatusOr<const se::CommandBuffer::Command*> Record(
+      const Thunk::ExecuteParams& execute_params, const RecordParams&,
+      RecordAction action, se::CommandBuffer* command_buffer) override {
+    last_command_buffer_ = command_buffer;
+    had_persistent_alloc_indices_ =
+        execute_params.persistent_alloc_indices.has_value();
+    last_buffers_.clear();
+    for (int i = 0; i < 2; ++i) {
+      last_buffers_.push_back(
+          execute_params.buffer_allocations->GetDeviceAddress(i));
+    }
+    if (auto* create = std::get_if<RecordCreate>(&action)) {
+      ++create_count_;
+      last_dependencies_.assign(create->dependencies.begin(),
+                                create->dependencies.end());
+      return return_cmd_;
+    }
+    auto* update = std::get_if<RecordUpdate>(&action);
+    ++update_count_;
+    last_updated_command_ = update->command;
+    return update->command;
+  }
+
+  BufferUses buffer_uses() const override { return {}; }
+
+  int create_count_ = 0;
+  int update_count_ = 0;
+  se::CommandBuffer* last_command_buffer_ = nullptr;
+  bool had_persistent_alloc_indices_ = false;
+  std::vector<se::DeviceAddressBase> last_buffers_;
+  std::vector<const se::CommandBuffer::Command*> last_dependencies_;
+  const se::CommandBuffer::Command* last_updated_command_ = nullptr;
+
+ private:
+  const se::CommandBuffer::Command* return_cmd_;
+};
+
+TEST(DynamicSliceFusionV2ThunkTest, InlinesStaticOffsetsAndUpdates) {
+  ASSERT_OK_AND_ASSIGN(auto* executor, CreateExecutor());
+  ASSERT_OK_AND_ASSIGN(auto stream, executor->CreateStream());
+
+  constexpr int64_t kSrcBytes = sizeof(int32_t) * 4;
+  constexpr int64_t kSliceBytes = sizeof(int32_t);
+
+  std::vector<BufferAllocation> embedded_allocations;
+  embedded_allocations.reserve(2);
+  embedded_allocations.emplace_back(/*index=*/0, kSliceBytes, /*color=*/0);
+  BufferAllocation::Slice embedded_src(&embedded_allocations.back(), 0,
+                                       kSliceBytes);
+  embedded_allocations.emplace_back(/*index=*/1, kSliceBytes, /*color=*/0);
+  BufferAllocation::Slice embedded_dst(&embedded_allocations.back(), 0,
+                                       kSliceBytes);
+
+  Shape src_shape = ShapeUtil::MakeShape(S32, {4});
+  Shape slice_shape = ShapeUtil::MakeShape(S32, {1});
+
+  ThunkSequence embedded_thunks = ThunkSequence::Of<DeviceToDeviceCopyThunk>(
+      Thunk::ThunkInfo(), ShapedSlice{embedded_src, slice_shape},
+      ShapedSlice{embedded_dst, slice_shape}, kSliceBytes);
+
+  CommandSequence embedded_commands;
+  embedded_commands.Emplace<DeviceToDeviceCopyThunk>(
+      Thunk::ThunkInfo(), ShapedSlice{embedded_src, slice_shape},
+      ShapedSlice{embedded_dst, slice_shape}, kSliceBytes);
+  ASSERT_OK_AND_ASSIGN(CommandExecutor embedded_executor,
+                       CommandExecutor::Create(
+                           std::move(embedded_commands),
+                           CommandExecutor::SynchronizationMode::kSerialize));
+
+  // Place parent buffers at indices 2 and 3 while marking 0 and 1 persistent so
+  // the test fails if parent persistent_alloc_indices leaks into the embedded
+  // executor's local 0..1 indices on update.
+  BufferAllocation src_alloc(2, kSrcBytes, 0);
+  BufferAllocation dst_alloc(3, kSrcBytes, 0);
+  DynamicSliceConfig src_config = MakeConfig(0, /*offset=*/8, /*stride=*/0);
+  DynamicSliceConfig dst_config = MakeConfig(0, /*offset=*/4, /*stride=*/0);
+
+  auto dynamic_slice_thunk = std::make_unique<DynamicSliceFusionV2Thunk>(
+      Thunk::ThunkInfo(),
+      std::vector<Parameter>{{0, src_shape, slice_shape, src_config}},
+      std::vector<Result>{
+          {std::nullopt, 0, src_shape, slice_shape, dst_config}},
+      std::vector<BufferAllocation::Slice>{
+          BufferAllocation::Slice(&src_alloc, 0, kSrcBytes)},
+      std::vector<BufferAllocation::Slice>{
+          BufferAllocation::Slice(&dst_alloc, 0, kSrcBytes)},
+      std::move(embedded_allocations), std::move(embedded_thunks));
+  ASSERT_OK(dynamic_slice_thunk->SetOrUpdateCommandBufferExecutor(
+      std::move(embedded_executor)));
+
+  CommandSequence commands;
+  commands.Append(dynamic_slice_thunk.get());
+  ASSERT_OK_AND_ASSIGN(CommandExecutor command_executor,
+                       CommandExecutor::Create(
+                           std::move(commands),
+                           CommandExecutor::SynchronizationMode::kSerialize));
+
+  CommandBufferThunkOptions options;
+  options.enable_command_buffers_during_profiling = true;
+  CommandBufferThunk command_buffer_thunk(std::move(command_executor),
+                                          Thunk::ThunkInfo(),
+                                          /*devices_in_process=*/1,
+                                          /*thunks=*/nullptr, options);
+
+  auto run_with_buffers = [&](const std::vector<int32_t>& src_data,
+                              int32_t expected_val, bool init) {
+    se::DeviceAddress<int32_t> src = executor->AllocateArray<int32_t>(4, 0);
+    se::DeviceAddress<int32_t> dst = executor->AllocateArray<int32_t>(4, 0);
+    ASSERT_OK(stream->Memcpy(&src, src_data.data(), kSrcBytes));
+    ASSERT_OK(stream->MemZero(&dst, kSrcBytes));
+    stream_executor::StreamExecutorAddressAllocator allocator(executor);
+    BufferAllocations allocations(
+        {se::DeviceAddressBase(), se::DeviceAddressBase(), src, dst},
+        executor->device_ordinal(), &allocator);
+    TestThunkParams thunk_params(executor, &allocations, stream.get());
+    thunk_params.WithCommandBufferTraceStream(stream.get());
+    if (init) {
+      ASSERT_OK(command_buffer_thunk.Prepare(thunk_params.PrepareParams()));
+      ASSERT_OK(
+          command_buffer_thunk.Initialize(thunk_params.InitializeParams()));
+    }
+    thunk_params.WithPersistentAllocIndices({0, 1});
+    ASSERT_OK(
+        command_buffer_thunk.ExecuteOnStream(thunk_params.ExecuteParams()));
+    std::vector<int32_t> out(4, 0);
+    ASSERT_OK(stream->Memcpy(out.data(), dst, kSrcBytes));
+    ASSERT_OK(stream->BlockHostUntilDone());
+    EXPECT_EQ(out, (std::vector<int32_t>{0, expected_val, 0, 0}));
+  };
+
+  run_with_buffers({10, 20, 30, 40}, 30, /*init=*/true);
+  run_with_buffers({100, 200, 300, 400}, 300, /*init=*/false);
+}
+
+TEST(DynamicSliceFusionV2ThunkTest,
+     RecordInlinesStaticCommandAndFallsBackOnRepeatAndLoop) {
+  constexpr int64_t kSrcBytes = 16;
+  constexpr int64_t kSliceBytes = 4;
+  Shape src_shape = ShapeUtil::MakeShape(S32, {4});
+  Shape slice_shape = ShapeUtil::MakeShape(S32, {1});
+
+  FakeRecordedCommand dep0;
+  FakeRecordedCommand dep1;
+  FakeRecordedCommand inlined_cmd;
+  FakeRecordedCommand child_cmd;
+  FakeRecordedCommand loop_child_cmd;
+
+  std::vector<BufferAllocation> embedded_allocations;
+  embedded_allocations.emplace_back(/*index=*/0, kSliceBytes, /*color=*/0);
+  embedded_allocations.emplace_back(/*index=*/1, kSliceBytes, /*color=*/0);
+
+  CommandSequence embedded_commands;
+  auto embedded_cmd = std::make_unique<RecordingEmbeddedCommand>(&inlined_cmd);
+  RecordingEmbeddedCommand* embedded_ptr = embedded_cmd.get();
+  embedded_commands.Append(std::move(embedded_cmd));
+  ASSERT_OK_AND_ASSIGN(CommandExecutor embedded_executor,
+                       CommandExecutor::Create(
+                           std::move(embedded_commands),
+                           CommandExecutor::SynchronizationMode::kSerialize));
+
+  BufferAllocation src_alloc(0, kSrcBytes, 0);
+  BufferAllocation dst_alloc(1, kSrcBytes, 0);
+  DynamicSliceFusionV2Thunk thunk(
+      Thunk::ThunkInfo(),
+      std::vector<Parameter>{{0, src_shape, slice_shape, MakeConfig(0, 8, 0)}},
+      std::vector<Result>{
+          {std::nullopt, 0, src_shape, slice_shape, MakeConfig(0, 4, 0)}},
+      std::vector<BufferAllocation::Slice>{
+          BufferAllocation::Slice(&src_alloc, 0, kSrcBytes)},
+      std::vector<BufferAllocation::Slice>{
+          BufferAllocation::Slice(&dst_alloc, 0, kSrcBytes)},
+      std::move(embedded_allocations), ThunkSequence());
+  ASSERT_OK(
+      thunk.SetOrUpdateCommandBufferExecutor(std::move(embedded_executor)));
+
+  std::array<char, kSrcBytes> src_storage{};
+  std::array<char, kSrcBytes> dst_storage{};
+  BufferAllocations allocs(
+      {se::DeviceAddressBase(src_storage.data(), kSrcBytes),
+       se::DeviceAddressBase(dst_storage.data(), kSrcBytes)},
+      /*device_ordinal=*/0, /*memory_allocator=*/nullptr);
+  TestThunkParams thunk_params(/*executor=*/nullptr, &allocs);
+  thunk_params.WithPersistentAllocIndices({0, 1});
+  CommandStateManager state_manager;
+  Command::RecordParams record_params{state_manager};
+
+  using RecordFn = absl::AnyInvocable<absl::Status(se::CommandBuffer*)>;
+  ::testing::NiceMock<se::MockCommandBuffer> cb;
+  ON_CALL(cb, state())
+      .WillByDefault(::testing::Return(se::CommandBuffer::State::kCreate));
+  ON_CALL(cb, mode())
+      .WillByDefault(::testing::Return(se::CommandBuffer::Mode::kNested));
+  EXPECT_CALL(cb, CreateChildCommand(::testing::An<const se::CommandBuffer&>(),
+                                     ::testing::_))
+      .Times(0);
+  EXPECT_CALL(cb, UpdateChildCommand(::testing::_,
+                                     ::testing::An<const se::CommandBuffer&>()))
+      .Times(0);
+  EXPECT_CALL(cb, CreateChildCommand(::testing::An<RecordFn>(), ::testing::_))
+      .Times(1)
+      .WillOnce(::testing::Return(&child_cmd));
+  EXPECT_CALL(cb, UpdateChildCommand(&child_cmd, ::testing::An<RecordFn>()))
+      .Times(1)
+      .WillOnce(::testing::Return(absl::OkStatus()));
+
+  std::vector<const se::CommandBuffer::Command*> deps = {&dep0, &dep1};
+  ASSERT_OK_AND_ASSIGN(const se::CommandBuffer::Command* first,
+                       thunk.Record(thunk_params.ExecuteParams(), record_params,
+                                    Command::RecordCreate{deps}, &cb));
+  EXPECT_EQ(first, &inlined_cmd);
+  EXPECT_EQ(embedded_ptr->create_count_, 1);
+  EXPECT_EQ(embedded_ptr->last_command_buffer_, &cb);
+  EXPECT_FALSE(embedded_ptr->had_persistent_alloc_indices_);
+  EXPECT_THAT(embedded_ptr->last_dependencies_,
+              ::testing::ElementsAre(&dep0, &dep1));
+  ASSERT_EQ(embedded_ptr->last_buffers_.size(), 2);
+  EXPECT_EQ(embedded_ptr->last_buffers_[0].opaque(), src_storage.data() + 8);
+  EXPECT_EQ(embedded_ptr->last_buffers_[1].opaque(), dst_storage.data() + 4);
+
+  // Repeated RecordCreate on the same command buffer falls back to a child.
+  ASSERT_OK_AND_ASSIGN(const se::CommandBuffer::Command* second,
+                       thunk.Record(thunk_params.ExecuteParams(), record_params,
+                                    Command::RecordCreate{deps}, &cb));
+  EXPECT_EQ(second, &child_cmd);
+  EXPECT_EQ(embedded_ptr->create_count_, 1);
+
+  ON_CALL(cb, state())
+      .WillByDefault(::testing::Return(se::CommandBuffer::State::kUpdate));
+  ASSERT_OK_AND_ASSIGN(const se::CommandBuffer::Command* updated_first,
+                       thunk.Record(thunk_params.ExecuteParams(), record_params,
+                                    Command::RecordUpdate{first}, &cb));
+  EXPECT_EQ(updated_first, &inlined_cmd);
+  EXPECT_EQ(embedded_ptr->update_count_, 1);
+  EXPECT_EQ(embedded_ptr->last_updated_command_, &inlined_cmd);
+  EXPECT_FALSE(embedded_ptr->had_persistent_alloc_indices_);
+
+  ASSERT_OK_AND_ASSIGN(const se::CommandBuffer::Command* updated_second,
+                       thunk.Record(thunk_params.ExecuteParams(), record_params,
+                                    Command::RecordUpdate{second}, &cb));
+  EXPECT_EQ(updated_second, &child_cmd);
+  EXPECT_EQ(embedded_ptr->update_count_, 1);
+
+  // Inside a while-loop nest, static offsets still use CreateChildCommand.
+  ::testing::NiceMock<se::MockCommandBuffer> loop_cb;
+  EXPECT_CALL(loop_cb,
+              CreateChildCommand(::testing::An<RecordFn>(), ::testing::_))
+      .Times(1)
+      .WillOnce(::testing::Return(&loop_child_cmd));
+  ScopedWhileLoop loop("static_dsf_in_loop", /*trip_count=*/2);
+  ASSERT_OK_AND_ASSIGN(const se::CommandBuffer::Command* in_loop,
+                       thunk.Record(thunk_params.ExecuteParams(), record_params,
+                                    Command::RecordCreate{deps}, &loop_cb));
+  EXPECT_EQ(in_loop, &loop_child_cmd);
+}
+
+TEST(DynamicSliceFusionV2ThunkTest,
+     RecordInlinesNoOpCommandReturnsNullptrAndUpdates) {
+  constexpr int64_t kSrcBytes = 16;
+  constexpr int64_t kSliceBytes = 4;
+  Shape src_shape = ShapeUtil::MakeShape(S32, {4});
+  Shape slice_shape = ShapeUtil::MakeShape(S32, {1});
+
+  FakeRecordedCommand dep0;
+  FakeRecordedCommand dep1;
+  FakeRecordedCommand child_cmd;
+
+  std::vector<BufferAllocation> embedded_allocations;
+  embedded_allocations.emplace_back(/*index=*/0, kSliceBytes, /*color=*/0);
+  embedded_allocations.emplace_back(/*index=*/1, kSliceBytes, /*color=*/0);
+
+  CommandSequence embedded_commands;
+  auto embedded_cmd = std::make_unique<RecordingEmbeddedCommand>(nullptr);
+  RecordingEmbeddedCommand* embedded_ptr = embedded_cmd.get();
+  embedded_commands.Append(std::move(embedded_cmd));
+  ASSERT_OK_AND_ASSIGN(CommandExecutor embedded_executor,
+                       CommandExecutor::Create(
+                           std::move(embedded_commands),
+                           CommandExecutor::SynchronizationMode::kSerialize));
+
+  BufferAllocation src_alloc(0, kSrcBytes, 0);
+  BufferAllocation dst_alloc(1, kSrcBytes, 0);
+  DynamicSliceFusionV2Thunk thunk(
+      Thunk::ThunkInfo(),
+      std::vector<Parameter>{{0, src_shape, slice_shape, MakeConfig(0, 8, 0)}},
+      std::vector<Result>{
+          {std::nullopt, 0, src_shape, slice_shape, MakeConfig(0, 4, 0)}},
+      std::vector<BufferAllocation::Slice>{
+          BufferAllocation::Slice(&src_alloc, 0, kSrcBytes)},
+      std::vector<BufferAllocation::Slice>{
+          BufferAllocation::Slice(&dst_alloc, 0, kSrcBytes)},
+      std::move(embedded_allocations), ThunkSequence());
+  ASSERT_OK(
+      thunk.SetOrUpdateCommandBufferExecutor(std::move(embedded_executor)));
+
+  std::array<char, kSrcBytes> src_storage{};
+  std::array<char, kSrcBytes> dst_storage{};
+  BufferAllocations allocs(
+      {se::DeviceAddressBase(src_storage.data(), kSrcBytes),
+       se::DeviceAddressBase(dst_storage.data(), kSrcBytes)},
+      /*device_ordinal=*/0, /*memory_allocator=*/nullptr);
+  TestThunkParams thunk_params(/*executor=*/nullptr, &allocs);
+  CommandStateManager state_manager;
+  Command::RecordParams record_params{state_manager};
+
+  using RecordFn = absl::AnyInvocable<absl::Status(se::CommandBuffer*)>;
+  ::testing::NiceMock<se::MockCommandBuffer> cb;
+  ON_CALL(cb, state())
+      .WillByDefault(::testing::Return(se::CommandBuffer::State::kCreate));
+  ON_CALL(cb, mode())
+      .WillByDefault(::testing::Return(se::CommandBuffer::Mode::kNested));
+  EXPECT_CALL(cb, CreateChildCommand(::testing::An<RecordFn>(), ::testing::_))
+      .Times(1)
+      .WillOnce(::testing::Return(&child_cmd));
+  EXPECT_CALL(cb, UpdateChildCommand(::testing::_, ::testing::An<RecordFn>()))
+      .Times(0);
+
+  std::vector<const se::CommandBuffer::Command*> deps = {&dep0, &dep1};
+  ASSERT_OK_AND_ASSIGN(const se::CommandBuffer::Command* first,
+                       thunk.Record(thunk_params.ExecuteParams(), record_params,
+                                    Command::RecordCreate{deps}, &cb));
+  EXPECT_EQ(first, nullptr);
+  EXPECT_EQ(embedded_ptr->create_count_, 1);
+
+  ASSERT_OK_AND_ASSIGN(const se::CommandBuffer::Command* second,
+                       thunk.Record(thunk_params.ExecuteParams(), record_params,
+                                    Command::RecordCreate{deps}, &cb));
+  EXPECT_EQ(second, &child_cmd);
+
+  ON_CALL(cb, state())
+      .WillByDefault(::testing::Return(se::CommandBuffer::State::kUpdate));
+  ASSERT_OK_AND_ASSIGN(const se::CommandBuffer::Command* updated,
+                       thunk.Record(thunk_params.ExecuteParams(), record_params,
+                                    Command::RecordUpdate{nullptr}, &cb));
+  EXPECT_EQ(updated, nullptr);
+  EXPECT_EQ(embedded_ptr->update_count_, 1);
+  EXPECT_EQ(embedded_ptr->last_updated_command_, nullptr);
+}
 
 //===----------------------------------------------------------------------===//
 // Serialization
