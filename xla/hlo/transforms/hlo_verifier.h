@@ -438,6 +438,10 @@ class InstructionVerifier : public DfsHloVisitorWithDefault {
     }
   }
 
+  void ReserveInstructionNames(int64_t num_instructions) {
+    instructions_by_name_.reserve(num_instructions);
+  }
+
   absl::Status DefaultAction(HloInstruction*) override;
   absl::Status HandleFusion(HloInstruction* fusion) override;
   absl::Status HandleBroadcast(HloInstruction* broadcast) override;

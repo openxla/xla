@@ -1986,8 +1986,18 @@ absl::Status HloDataflowAnalysis::InitializeInstructionValueSets(
   // Use DFS post-order so HloValue IDs are assigned consistently independent of
   // prior computation/edge insertion history. HloAliasAnalysis::buffers() and
   // downstream BufferAssignment / compiled metadata inherit this order.
-  for (const HloComputation* computation :
-       module_.MakeComputationPostOrder(/*dfs_postorder=*/true)) {
+  const auto computations =
+      module_.MakeComputationPostOrder(/*dfs_postorder=*/true);
+  int64_t total_instructions = 0;
+  for (const HloComputation* computation : computations) {
+    if (HloInstruction::IsThreadIncluded(computation->execution_thread(),
+                                         execution_threads_)) {
+      total_instructions += computation->instruction_count();
+    }
+  }
+  value_sets_.reserve(total_instructions);
+  values_.reserve(total_instructions);
+  for (const HloComputation* computation : computations) {
     if (!HloInstruction::IsThreadIncluded(computation->execution_thread(),
                                           execution_threads_)) {
       continue;

@@ -705,6 +705,13 @@ absl::StatusOr<bool> FloatNormalization::RunImpl(
       module, execution_threads, float_support_);
 
   FloatNormalizationVisitor visitor(float_support_, this);
+  int64_t total_instructions = 0;
+  for (const auto* comp : computations_to_visit) {
+    if (!computations_to_skip.contains(comp)) {
+      total_instructions += comp->instruction_count();
+    }
+  }
+  visitor.ReserveVisitStates(total_instructions);
   for (auto* comp : computations_to_visit) {
     if (computations_to_skip.contains(comp)) continue;
     ABSL_RETURN_IF_ERROR(comp->Accept(&visitor));
