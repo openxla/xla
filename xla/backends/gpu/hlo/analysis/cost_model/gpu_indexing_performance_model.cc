@@ -265,10 +265,9 @@ bool DoesTileFitInRegisters(int64_t num_registers,
   // Roots, fusion operands, and iotas are likely to fully materialize in
   // registers. We use a more relaxed check on intermediate instructions
   // (e.g. needed for broadcasts that expand tensor sizes).
-  double fraction_of_registers_available =
-      (is_root || is_operand || is_iota)
-          ? kFractionOfRegistersEstimatedForBoundaryAndIotaTiles
-          : 1.0;
+  if (is_root || is_operand || is_iota) {
+    return internal::DoesBoundaryTileFitInRegisters(num_registers, device_info);
+  }
 
   // Register allocation happens at PTX->SASS level, so we can't know the exact
   // number of registers used by a kernel. We make a few assumptions about the
@@ -283,8 +282,7 @@ bool DoesTileFitInRegisters(int64_t num_registers,
   // TODO(b/363194951): Check how many registers we need for scratch memory
   // for indexing computation and expensive instructions like exponential or
   // cosine.
-  return num_registers <= fraction_of_registers_available *
-                              device_info.registers_per_block_limit();
+  return num_registers <= device_info.registers_per_block_limit();
 }
 
 // How the instructions of a region are executed relative to the root of the
@@ -599,6 +597,12 @@ int64_t NumReductionDimensions(const TilingSpace& tiling_space) {
 }  // namespace
 
 namespace internal {
+
+bool DoesBoundaryTileFitInRegisters(int64_t num_registers,
+                                    const se::DeviceDescription& device_info) {
+  return num_registers <= kFractionOfRegistersEstimatedForBoundaryAndIotaTiles *
+                              device_info.registers_per_block_limit();
+}
 
 bool DoesComputationFitInRegisters(
     const HloFusionAdaptor& fusion_adaptor,
