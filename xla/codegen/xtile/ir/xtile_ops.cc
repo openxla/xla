@@ -302,6 +302,27 @@ mlir::LogicalResult KernelEpochOp::verify() {
   return mlir::success();
 }
 
+namespace {
+
+// Pairwise and consumer_symmetric write target_block slots that alias with
+// other modes or strides on the same program.
+bool IsExclusiveMode(BarrierMode mode) {
+  return mode == BarrierMode::kPairwiseSymmetric ||
+         mode == BarrierMode::kConsumerSymmetric;
+}
+
+// Returns the first pid after the phase, or nullopt if there is no phase.
+// Example: pid_offset = 8 and num_pids = 4 give 12.
+// The PhaseOp verifier keeps pid_offset + num_pids within i32.
+std::optional<int64_t> PhaseEnd(PhaseOp phase) {
+  if (!phase) {
+    return std::nullopt;
+  }
+  return int64_t{phase.getPidOffset()} + phase.getNumPids();
+}
+
+}  // namespace
+
 mlir::LogicalResult BarrierOp::verify() {
   // Barriers may sit in nested regions, so search all ancestors.
   auto entry = (*this)->getParentOfType<EntryFuncOp>();
@@ -339,35 +360,25 @@ mlir::LogicalResult BarrierOp::verify() {
       std::numeric_limits<int32_t>::max()) {
     return emitOpError("signal_stride * world_size must fit in i32");
   }
-  // Pairwise and consumer_symmetric write target_block slots that alias with
-  // other modes or strides on the same program.
-  auto is_exclusive = [](BarrierMode mode) {
-    return mode == BarrierMode::kPairwiseSymmetric ||
-           mode == BarrierMode::kConsumerSymmetric;
-  };
-  // The PhaseOp verifier keeps pid_offset + num_pids within i32.
-  auto valid_end = [](PhaseOp phase) -> std::optional<int64_t> {
-    if (!phase) {
-      return std::nullopt;
-    }
-    return int64_t{phase.getPidOffset()} + phase.getNumPids();
-  };
   PhaseOp my_phase = (*this)->getParentOfType<PhaseOp>();
-  std::optional<int64_t> my_end = valid_end(my_phase);
+  std::optional<int64_t> my_end = PhaseEnd(my_phase);
   mlir::LogicalResult conflict = mlir::success();
   entry.walk([&](BarrierOp other) {
     if (other == *this) {
       return mlir::WalkResult::interrupt();
     }
     PhaseOp other_phase = other->getParentOfType<PhaseOp>();
-    if (std::optional<int64_t> other_end = valid_end(other_phase);
+    // Two barriers can only clash if some block runs both. Skip the other
+    // barrier when the two phases run on different blocks.
+    // Example: one phase runs on blocks 0 to 3 and the other on blocks 4 to 7.
+    if (std::optional<int64_t> other_end = PhaseEnd(other_phase);
         my_end && other_end &&
         (*my_end <= other_phase.getPidOffset() ||
          *other_end <= my_phase.getPidOffset())) {
       return mlir::WalkResult::advance();
     }
-    if ((is_exclusive(getBarrierMode()) ||
-         is_exclusive(other.getBarrierMode())) &&
+    if ((IsExclusiveMode(getBarrierMode()) ||
+         IsExclusiveMode(other.getBarrierMode())) &&
         (getBarrierMode() != other.getBarrierMode() ||
          getSignalStride() != other.getSignalStride())) {
       conflict = emitOpError(
@@ -380,8 +391,8 @@ mlir::LogicalResult BarrierOp::verify() {
 }
 
 mlir::LogicalResult PhaseOp::verify() {
-  // HasParent<"EntryFuncOp"> already rejects nested phases and phases outside
-  // an entry function.
+  // The HasParent<"EntryFuncOp"> trait already rejects nested phases and phases
+  // outside an entry function.
   // Kernels number their programs with 32-bit integers.
   if (int64_t{getPidOffset()} + getNumPids() >
       std::numeric_limits<int32_t>::max()) {
