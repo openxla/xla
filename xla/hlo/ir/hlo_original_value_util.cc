@@ -23,19 +23,63 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_original_value.h"
 #include "xla/hlo/utils/pointer_utils.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 
 namespace xla {
+namespace {
+
+bool CanCopyOriginalValue(const HloInstruction* src_instruction,
+                          const HloInstruction* dest_instruction) {
+  if (!src_instruction || !dest_instruction) {
+    return false;
+  }
+  const Shape& src_shape = src_instruction->shape();
+  const Shape& dest_shape = dest_instruction->shape();
+  if (!ShapeUtil::Compatible(src_shape, dest_shape)) {
+    return false;
+  }
+  // A bitcast reinterprets raw physical bytes without reordering them, so a
+  // direct bitcast between `src_instruction` and `dest_instruction` only
+  // preserves the logical tensor value when their layouts agree on everything
+  // that affects logical-to-physical element mapping (ignoring memory space and
+  // split configs).
+  const bool is_direct_bitcast =
+      (dest_instruction->opcode() == HloOpcode::kBitcast &&
+       dest_instruction->operand_count() == 1 &&
+       dest_instruction->operand(0) == src_instruction) ||
+      (src_instruction->opcode() == HloOpcode::kBitcast &&
+       src_instruction->operand_count() == 1 &&
+       src_instruction->operand(0) == dest_instruction);
+  if (is_direct_bitcast) {
+    if (!Shape::Equal()
+             .IgnoreDynamicDimension()
+             .IgnoreMemorySpaceInLayout()
+             .IgnoreSplitConfigInLayout()(src_shape, dest_shape)) {
+      return false;
+    }
+    // `Layout::Equal` does not compare `dynamic_shape_metadata_prefix_bytes`,
+    // which shifts the starting byte offset of tensor elements in the physical
+    // buffer (and can be non-zero even on static shapes whose buffer comes from
+    // a dynamic shape).
+    if (src_shape.has_layout() && dest_shape.has_layout() &&
+        src_shape.layout().dynamic_shape_metadata_prefix_bytes() !=
+            dest_shape.layout().dynamic_shape_metadata_prefix_bytes()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
 
 void CopyOriginalValue(const HloInstruction* src_instruction,
                        HloInstruction* dest_instruction, bool clone,
                        bool issue_warning) {
-  if (!src_instruction || !dest_instruction ||
-      !ShapeUtil::Compatible(src_instruction->shape(),
-                             dest_instruction->shape())) {
+  if (!CanCopyOriginalValue(src_instruction, dest_instruction)) {
     if (issue_warning) {
       LOG(WARNING)
           << "Expect the new instruction to have the same shape with the old "
