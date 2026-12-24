@@ -275,8 +275,7 @@ absl::StatusOr<CUmodule> LoadCubin(Context* context, const char* cubin_bytes) {
   ABSL_RETURN_IF_ERROR(cuda::ToStatus(
       cuModuleLoadData(&module, cubin_bytes),
       absl::StrCat(xla::XlaFormatDevice(context->device_ordinal()),
-                   "Failed to load in-memory CUBIN "
-                   "(compiled for a different GPU?).")));
+                   "Failed to load module")));
   return module;
 }
 
