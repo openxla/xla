@@ -46,6 +46,7 @@ limitations under the License.
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "xla/backends/gpu/codegen/triton/transforms/lowering_utils.h"
+#include "xla/backends/gpu/codegen/triton/triton_topk_config.h"
 #include "xla/codegen/xtile/ir/xtile_ops.h"
 #include "xla/service/llvm_ir/llvm_util.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -483,8 +484,8 @@ class LowerScan : public mlir::OpRewritePattern<::xla::xtile::ScanOp> {
   }
 };
 
-// Lowers `xtile.topk` to `k` rounds of unsigned row maxima over integer keys.
-// Each key is `hi << 32 | lo`, with
+// Lowers `xtile.topk` to a selection over integer keys: `k` rounds of a row
+// maximum, or a bitonic top-k. The key of an element is `hi << 32 | lo`, with
 // `hi` the F32 bits mapped so that unsigned order is the total order of the
 // values, and `lo = 0xFFFFFFFF - col` so that among equal values the lower
 // column wins. BF16 values are widened to F32 bits, which is exact and keeps
@@ -543,7 +544,10 @@ class LowerTopK : public mlir::OpRewritePattern<::xla::xtile::TopKOp> {
           mlir::arith::ExtUIOp::create(rewriter, loc, keys_type, lo));
     }
 
-    Value top = RoundsTopK(keys, top_type, axis, op.getK(), loc, rewriter);
+    Value top =
+        UseBitonicSelection(keys_type, top_type)
+            ? BitonicTopK(keys, top_type, loc, rewriter)
+            : RoundsTopK(keys, top_type, axis, op.getK(), loc, rewriter);
 
     // Unpack.
     mlir::RankedTensorType top_i32_type = top_type.clone(i32_type);
@@ -593,6 +597,18 @@ class LowerTopK : public mlir::OpRewritePattern<::xla::xtile::TopKOp> {
   }
 
  private:
+  // The rounds grow linearly with `k`, the bitonic steps with log2(n) *
+  // log2(k). On MI350 the bitonic selection is faster from a `k` tile of 16 on;
+  // below that the two are within about 15% either way. BitonicTopK needs the
+  // `k` tile to be no wider than the row.
+  static bool UseBitonicSelection(mlir::RankedTensorType keys_type,
+                                  mlir::RankedTensorType top_type) {
+    const int64_t block_n = keys_type.getShape().back();
+    const int64_t block_k = top_type.getShape().back();
+    return block_k >= ::xla::gpu::TritonTopKConfig::kMinBitonicTileK &&
+           block_k <= block_n;
+  }
+
   // Round j moves the largest remaining key of each row to column j and
   // replaces it by 0, which is below every key. Keys within a row are
   // distinct, so each round removes exactly one element per row.
@@ -626,6 +642,135 @@ class LowerTopK : public mlir::OpRewritePattern<::xla::xtile::TopKOp> {
     mlir::scf::YieldOp::create(rewriter, loc,
                                mlir::ValueRange{next_keys, next_top});
     return loop.getResult(1);
+  }
+
+  // The bitonic top-k of Triton's tl.topk
+  // (https://www.doc.ic.ac.uk/~hlgr/pdfs/MassivelyParallelTopK.pdf), with the
+  // same result as RoundsTopK. The tile is viewed as a hypercube [2, ..., 2]
+  // whose innermost dimensions are the positions within a row. Groups of
+  // `block_k` keys are sorted, alternately descending and ascending; then each
+  // step keeps the larger key of each pair of groups and sorts the groups
+  // again, until one group is left. All tile sizes are powers of two.
+  static Value BitonicTopK(Value keys, mlir::RankedTensorType top_type,
+                           mlir::Location loc,
+                           mlir::PatternRewriter& rewriter) {
+    auto keys_type = mlir::cast<mlir::RankedTensorType>(keys.getType());
+    const int64_t log_n = Log2(keys_type.getShape().back());
+    const int64_t log_k = Log2(top_type.getShape().back());
+    if (log_k == 0) {
+      return RowMax(keys, keys_type.getRank() - 1, loc, rewriter);
+    }
+    Value cube = ttir::ReshapeOp::create(
+        rewriter, loc,
+        SmallVector<int64_t>(Log2(keys_type.getNumElements()), 2), keys);
+    for (int64_t stage = 1; stage <= log_k; ++stage) {
+      cube = BitonicMerge(cube, stage, /*descending=*/stage == log_n, loc,
+                          rewriter);
+    }
+    for (int64_t i = log_k + 1; i <= log_n; ++i) {
+      cube = ReduceAlong<mlir::arith::MaxUIOp>(cube, Rank(cube) - 1 - log_k,
+                                               loc, rewriter);
+      cube =
+          BitonicMerge(cube, log_k, /*descending=*/i == log_n, loc, rewriter);
+    }
+    return ttir::ReshapeOp::create(rewriter, loc, top_type.getShape(), cube);
+  }
+
+  // Sorts the groups of 2^stage keys along the innermost `stage` dimensions of
+  // the hypercube `cube`: all descending, or alternately descending and
+  // ascending by the next dimension. Each group must be bitonic.
+  static Value BitonicMerge(Value cube, int64_t stage, bool descending,
+                            mlir::Location loc,
+                            mlir::PatternRewriter& rewriter) {
+    auto type = mlir::cast<mlir::RankedTensorType>(cube.getType());
+    Value flip = descending
+                     ? Const(type.clone(rewriter.getI1Type()), 1, loc, rewriter)
+                     : Indicator(type, stage, loc, rewriter);
+    for (int64_t i = stage - 1; i >= 0; --i) {
+      cube = CompareAndSwap(cube, flip, i, loc, rewriter);
+    }
+    return cube;
+  }
+
+  // Orders each pair of keys along the `i`-th innermost dimension of `cube`:
+  // the larger key goes to the right where `flip` is false, to the left where
+  // it is true.
+  static Value CompareAndSwap(Value cube, Value flip, int64_t i,
+                              mlir::Location loc,
+                              mlir::PatternRewriter& rewriter) {
+    auto type = mlir::cast<mlir::RankedTensorType>(cube.getType());
+    const int64_t axis = type.getRank() - 1 - i;
+    // a ^ (a ^ b) = b: the xor of each pair gives every key its partner.
+    Value pair_xor =
+        ReduceAlong<mlir::arith::XOrIOp>(cube, axis, loc, rewriter);
+    pair_xor =
+        type.getRank() == 1
+            ? ttir::SplatOp::create(rewriter, loc, type, pair_xor).getResult()
+            : ttir::BroadcastOp::create(
+                  rewriter, loc, type,
+                  ttir::ExpandDimsOp::create(rewriter, loc, pair_xor, axis))
+                  .getResult();
+    Value partner = mlir::arith::XOrIOp::create(rewriter, loc, cube, pair_xor);
+    Value is_larger = mlir::arith::CmpIOp::create(
+        rewriter, loc, mlir::arith::CmpIPredicate::ugt, cube, partner);
+    Value take_partner = mlir::arith::XOrIOp::create(
+        rewriter, loc, is_larger,
+        mlir::arith::XOrIOp::create(rewriter, loc, flip,
+                                    Indicator(type, i, loc, rewriter)));
+    return mlir::arith::SelectOp::create(rewriter, loc, take_partner, partner,
+                                         cube);
+  }
+
+  // An i1 tensor of the shape of the hypercube `type` that is true at the
+  // right position of the `j`-th innermost dimension.
+  static Value Indicator(mlir::RankedTensorType type, int64_t j,
+                         mlir::Location loc, mlir::PatternRewriter& rewriter) {
+    mlir::Type i32_type = rewriter.getI32Type();
+    Value is_right = mlir::arith::CmpIOp::create(
+        rewriter, loc, mlir::arith::CmpIPredicate::eq,
+        ttir::MakeRangeOp::create(rewriter, loc,
+                                  mlir::RankedTensorType::get({2}, i32_type),
+                                  /*start=*/0, /*end=*/2),
+        Const(mlir::RankedTensorType::get({2}, i32_type), 1, loc, rewriter));
+    SmallVector<int64_t> pair_shape(type.getRank(), 1);
+    pair_shape[type.getRank() - 1 - j] = 2;
+    return ttir::BroadcastOp::create(
+        rewriter, loc, type.clone(rewriter.getI1Type()),
+        ttir::ReshapeOp::create(rewriter, loc, pair_shape, is_right));
+  }
+
+  // Reduces `x` along `axis` with `CombineOp`, removing the dimension; a rank
+  // 1 `x` gives a scalar.
+  template <typename CombineOp>
+  static Value ReduceAlong(Value x, int64_t axis, mlir::Location loc,
+                           mlir::PatternRewriter& rewriter) {
+    auto type = mlir::cast<mlir::RankedTensorType>(x.getType());
+    mlir::Type element_type = type.getElementType();
+    SmallVector<int64_t> shape(type.getShape());
+    shape.erase(shape.begin() + axis);
+    mlir::Type result_type =
+        shape.empty() ? element_type
+                      : mlir::RankedTensorType::get(shape, element_type);
+    auto reduce_op = ttir::ReduceOp::create(rewriter, loc, result_type, x, axis,
+                                            ttir::InThreadReductionAttr{});
+    mlir::OpBuilder::InsertionGuard guard(rewriter);
+    mlir::Block* block = rewriter.createBlock(
+        &reduce_op.getCombineOp(), reduce_op.getCombineOp().begin(),
+        {element_type, element_type}, {loc, loc});
+    ttir::ReduceReturnOp::create(
+        rewriter, loc,
+        mlir::ValueRange{CombineOp::create(rewriter, loc, block->getArgument(0),
+                                           block->getArgument(1))});
+    return reduce_op.getResult().front();
+  }
+
+  static int64_t Rank(Value x) {
+    return mlir::cast<mlir::RankedTensorType>(x.getType()).getRank();
+  }
+
+  // log2 of a power of two.
+  static int64_t Log2(int64_t x) {
+    return llvm::Log2_64(static_cast<uint64_t>(x));
   }
 
   // A tensor of `type` filled with `value`, taken modulo 2^width.
@@ -689,7 +834,7 @@ class LowerTopK : public mlir::OpRewritePattern<::xla::xtile::TopKOp> {
   }
 };
 
-// Triton ranges require power-of-two physical tiles.
+// Triton ranges and the bitonic reshape require power-of-two physical tiles.
 // Check the tile shapes, not the logical k, which can be smaller than its tile.
 mlir::WalkResult CheckTopKTileShapes(::xla::xtile::TopKOp op) {
   auto valid = [](mlir::Value value) {
