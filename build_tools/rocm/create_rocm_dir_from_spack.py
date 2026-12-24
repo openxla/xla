@@ -25,7 +25,7 @@ looks for libraries such as libdrm and libnuma. When --llvm-path is set, llvm,
 lib/llvm, and amdgcn are symlinked to it.
 
 Example:
-  python3 third_party/gpus/create_rocm_dir_from_spack.py \\
+  python3 build_tools/rocm/create_rocm_dir_from_spack.py \\
       --output "$PWD/rocm-spack" \\
       --rocm-paths "$TF_ROCM_MULTIPLE_PATHS" \\
       --sysdeps-paths "$TF_ROCM_SYSDEPS_PATHS" \\
