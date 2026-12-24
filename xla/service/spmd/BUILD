@@ -387,16 +387,6 @@ cc_library(
     ],
 )
 
-cc_library(
-    name = "spmd_partitioner_util_internal",
-    hdrs = ["spmd_partitioner_util_internal.h"],
-    deps = [
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/ir:hlo_sharding",
-        "@com_google_absl//absl/types:span",
-    ],
-)
-
 xla_cc_test(
     name = "whole_graph_manual_pass_test",
     srcs = ["whole_graph_manual_pass_test.cc"],

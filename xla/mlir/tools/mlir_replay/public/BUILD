@@ -23,23 +23,6 @@ package(
 )
 
 cc_library(
-    name = "compiler_trace_instrumentation",
-    srcs = ["compiler_trace_instrumentation.cc"],
-    hdrs = ["compiler_trace_instrumentation.h"],
-    deps = [
-        ":compiler_trace_proto_cc",
-        ":compiler_trace_proto_cc_impl",
-        "//xla/service/llvm_ir:llvm_util",
-        "//xla/tsl/platform:logging",
-        "@com_google_absl//absl/log",
-        "@llvm-project//llvm:Support",
-        "@llvm-project//mlir:IR",
-        "@llvm-project//mlir:Pass",
-        "@tsl//tsl/platform:path",
-    ],
-)
-
-cc_library(
     name = "execution_trace_utils",
     srcs = ["execution_trace_utils.cc"],
     hdrs = ["execution_trace_utils.h"],
