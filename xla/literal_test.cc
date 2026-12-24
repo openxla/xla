@@ -3380,6 +3380,33 @@ TEST_F(LiteralUtilTest, PopulateFrom1DArray) {
   EXPECT_EQ(expected, literal.ToString());
 }
 
+TEST_F(LiteralUtilTest, PopulateFromArrayStaticLayouts) {
+  // Exercise both full and partial 32x32 tiles for 2D layouts.
+  constexpr int64_t kRows = 35;
+  constexpr int64_t kCols = 67;
+  xla::Array2D<int32_t> arr(kRows, kCols);
+  for (int64_t r = 0; r < kRows; ++r) {
+    for (int64_t c = 0; c < kCols; ++c) {
+      arr(r, c) = static_cast<int32_t>(r * 1000 + c);
+    }
+  }
+  for (const auto& minor_to_major :
+       {std::vector<int64_t>{1, 0}, std::vector<int64_t>{0, 1}}) {
+    Literal literal(ShapeUtil::MakeShapeWithDenseLayout(S32, {kRows, kCols},
+                                                        minor_to_major));
+    literal.PopulateFromArray(arr);
+    for (int64_t r = 0; r < kRows; ++r) {
+      for (int64_t c = 0; c < kCols; ++c) {
+        ASSERT_EQ(literal.Get<int32_t>({r, c}), arr(r, c));
+      }
+    }
+  }
+  // Empty static array must be a no-op.
+  Literal empty(ShapeUtil::MakeShapeWithDenseLayout(F32, {0, 4}, {0, 1}));
+  empty.PopulateFromArray(xla::Array2D<float>(0, 4));
+  EXPECT_EQ(empty.element_count(), 0);
+}
+
 TEST_F(LiteralUtilTest, PopulateFromArrayDynamicDim0) {
   auto literal = Literal(ShapeUtil::MakeShape(F32, {5, 5}));
   const uint32_t rows = 3;
