@@ -2503,6 +2503,7 @@ cc_library(
         "//xla/backends/gpu/hlo/utils:conv_utils",
         "//xla/backends/gpu/hlo/utils:dot_utils",
         "//xla/backends/gpu/hlo/utils:hlo_utils",
+        "//xla/backends/gpu/hlo/utils:triton_topk",
         "//xla/backends/gpu/libraries/cub:cub_support_utils",
         "//xla/backends/gpu/libraries/cublas:cublas_support_utils",
         "//xla/backends/gpu/libraries/cublas:gemm_config",
