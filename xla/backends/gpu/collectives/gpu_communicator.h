@@ -233,6 +233,18 @@ class GpuCommunicator : public Communicator {
     return Unimplemented("Symmetric memory is not implemented");
   }
 
+  // Tells the communicator whether the following collective launches belong
+  // to an async start/done pair, and returns the mode it now uses. A
+  // communicator that returns true gets AsyncDone called by the async-done;
+  // one without async start/done support always returns false.
+  virtual bool SetAsync(bool is_async) { return false; }
+
+  // Called by the async-done of a scope that launched collectives on this
+  // communicator, after the compute stream waits for the start's event.
+  virtual absl::Status AsyncDone(const Executor& executor) {
+    return absl::OkStatus();
+  }
+
   absl::StatusOr<std::unique_ptr<SymmetricMemory>> CreateSymmetricMemory(
       se::DeviceAddressBase addr) {
     return CreateSymmetricMemory(addr, /*symmetric_window=*/false);

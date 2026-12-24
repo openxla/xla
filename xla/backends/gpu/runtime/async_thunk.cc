@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/backends/gpu/runtime/async_thunk.h"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <iterator>
@@ -28,8 +29,13 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
+#include "xla/backends/gpu/collectives/gpu_clique_key.h"
+#include "xla/backends/gpu/collectives/gpu_collectives.h"
+#include "xla/backends/gpu/collectives/gpu_communicator.h"
 #include "xla/backends/gpu/runtime/async_execution.h"
+#include "xla/backends/gpu/runtime/collective_cliques.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
+#include "xla/backends/gpu/runtime/collective_thunk.h"
 #include "xla/backends/gpu/runtime/command.h"
 #include "xla/backends/gpu/runtime/command_state.h"
 #include "xla/backends/gpu/runtime/execution_stream_id.h"
@@ -45,6 +51,25 @@ limitations under the License.
 #include "xla/util.h"
 
 namespace xla::gpu {
+namespace {
+
+// Marks the collective as async and registers it with `async_execution`, so
+// that the async-done can resolve its communicator. Only a scope that wraps a
+// single collective qualifies, since the async-done completes one async start;
+// collective groups and multi-thunk scopes launch synchronously.
+void RegisterNestedCollective(ThunkSequence& thunks,
+                              AsyncExecution& async_execution) {
+  if (thunks.size() != 1) {
+    return;
+  }
+  if (auto* coll = dynamic_cast<CollectiveThunk*>(thunks.front().get())) {
+    coll->set_async(async_execution.async_done_flag());
+    async_execution.SetCollective(
+        {coll->collective_config(), coll->communication_id()});
+  }
+}
+
+}  // namespace
 
 namespace {
 
@@ -82,7 +107,9 @@ AsyncStartThunk::AsyncStartThunk(ThunkInfo thunk_info,
       execution_stream_id_(execution_stream_id),
       executor_(std::move(thunks)),
       async_execution_(std::make_shared<AsyncExecution>(this->thunk_info(),
-                                                        devices_per_host)) {}
+                                                        devices_per_host)) {
+  RegisterNestedCollective(executor_.thunks(), *async_execution_);
+}
 
 AsyncStartThunk::AsyncStartThunk(
     ThunkInfo thunk_info, ExecutionStreamId execution_stream_id,
@@ -90,7 +117,9 @@ AsyncStartThunk::AsyncStartThunk(
     : Command(Thunk::kAsyncStart, std::move(thunk_info)),
       execution_stream_id_(execution_stream_id),
       executor_(std::move(thunks)),
-      async_execution_(std::move(async_execution)) {}
+      async_execution_(std::move(async_execution)) {
+  RegisterNestedCollective(executor_.thunks(), *async_execution_);
+}
 
 std::string AsyncStartThunk::ToString(int indent) const {
   std::string result;
@@ -346,7 +375,26 @@ std::string AsyncDoneThunk::ToString(int indent) const {
 }
 
 absl::Status AsyncDoneThunk::ExecuteOnStream(const ExecuteParams& params) {
-  return async_execution_->Done(params.execution_scoped_state, params.stream);
+  ABSL_RETURN_IF_ERROR(
+      async_execution_->Done(params.execution_scoped_state, params.stream));
+
+  if (!async_execution_->async_done_flag()->load(std::memory_order_relaxed) ||
+      params.collective_params == nullptr ||
+      params.collective_cliques == nullptr) {
+    return absl::OkStatus();
+  }
+
+  if (auto nested = async_execution_->collective()) {
+    ABSL_ASSIGN_OR_RETURN(
+        GpuCliqueKey clique_key,
+        GetCollectiveGpuCliqueKey(*params.collective_params, nested->config,
+                                  nested->communication_id));
+    ABSL_ASSIGN_OR_RETURN(
+        auto comm, params.collective_cliques->GetComm(
+                       clique_key, params.collective_params->global_device_id));
+    ABSL_RETURN_IF_ERROR(comm->AsyncDone(GpuCollectives::On(*params.stream)));
+  }
+  return absl::OkStatus();
 }
 
 absl::StatusOr<const se::CommandBuffer::Command*> AsyncDoneThunk::Record(
