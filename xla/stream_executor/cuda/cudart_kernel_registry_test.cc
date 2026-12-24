@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "absl/status/status.h"
@@ -230,6 +231,21 @@ TEST(CudaRuntimeKernelRegistryTest,
                        FindCudaRuntimeKernelFuncAttributes(host_fn, cc));
   EXPECT_EQ(attrs.compute_capability.major, cc.major);
   EXPECT_EQ(attrs.compute_capability.minor, cc.minor);
+
+  const TargetCudaComputeCapability target_cc =
+      TargetCudaComputeCapability::DefaultForDevice(cc);
+  ASSERT_OK_AND_ASSIGN(KernelLoaderSpec target_cubin_spec,
+                       FindCudaRuntimeKernel(host_fn, target_cc));
+  EXPECT_THAT(target_cubin_spec.kernel_name(),
+              HasSubstr("Write42NoCudartKernel"));
+  EXPECT_EQ(target_cubin_spec.arity(), 2);
+  const std::optional<CudaCubinInMemory> device_cubin =
+      cubin_spec.cuda_cubin_in_memory();
+  const std::optional<CudaCubinInMemory> target_cubin =
+      target_cubin_spec.cuda_cubin_in_memory();
+  ASSERT_TRUE(device_cubin.has_value());
+  ASSERT_TRUE(target_cubin.has_value());
+  EXPECT_EQ(target_cubin->cubin_bytes, device_cubin->cubin_bytes);
 
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<Stream> stream,
                        executor->CreateStream());
