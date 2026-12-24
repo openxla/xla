@@ -299,6 +299,20 @@ func.func @topk_lowering_bf16(%input: tensor<2x256xbf16>) -> (tensor<2x8xbf16>, 
 
 // -----
 
+// CHECK-LABEL: func.func @topk_lowering_bitonic_bf16(
+func.func @topk_lowering_bitonic_bf16(%input: tensor<2x64xbf16>) -> (tensor<2x32xbf16>, tensor<2x32xi32>) {
+  // CHECK-NOT: i64
+  // CHECK: %[[CUBE:.*]] = tt.reshape {{.*}} : tensor<2x64xi32> -> tensor<2x2x2x2x2x2x2xi32>
+  // CHECK-NOT: i64
+  // CHECK: tt.reshape {{.*}} : tensor<2x2x2x2x2x2xi32> -> tensor<2x32xi32>
+  // CHECK-NOT: i64
+  // CHECK: return {{.*}} : tensor<2x32xbf16>, tensor<2x32xi32>
+  %values, %indices = xtile.topk %input k = 32 : tensor<2x64xbf16> -> tensor<2x32xbf16>, tensor<2x32xi32>
+  return %values, %indices : tensor<2x32xbf16>, tensor<2x32xi32>
+}
+
+// -----
+
 // CHECK-LABEL: func.func @topk_lowering_bf16_long_row(
 func.func @topk_lowering_bf16_long_row(%input: tensor<1x65536xbf16>) -> (tensor<1x8xbf16>, tensor<1x8xi32>) {
   // CHECK: arith.ori {{.*}} : tensor<1x65536xi64>
@@ -306,4 +320,47 @@ func.func @topk_lowering_bf16_long_row(%input: tensor<1x65536xbf16>) -> (tensor<
   // CHECK: return {{.*}} : tensor<1x8xbf16>, tensor<1x8xi32>
   %values, %indices = xtile.topk %input k = 8 : tensor<1x65536xbf16> -> tensor<1x8xbf16>, tensor<1x8xi32>
   return %values, %indices : tensor<1x8xbf16>, tensor<1x8xi32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @topk_lowering_bitonic(
+// CHECK-SAME: %[[INPUT:.*]]: tensor<2x64xf32>
+func.func @topk_lowering_bitonic(%input: tensor<2x64xf32>) -> (tensor<2x32xf32>, tensor<2x32xi32>) {
+  // CHECK: %[[KEYS:.*]] = arith.ori {{.*}} : tensor<2x64xi64>
+  // CHECK-NOT: scf.for
+  // CHECK: %[[CUBE:.*]] = tt.reshape %[[KEYS]] : tensor<2x64xi64> -> tensor<2x2x2x2x2x2x2xi64>
+  // CHECK: "tt.reduce"(%[[CUBE]]) <{axis = 6 : i32}>
+  // CHECK:   arith.xori {{.*}} : i64
+  // CHECK: "tt.reduce"({{.*}}) <{axis = 1 : i32}>
+  // CHECK:   arith.maxui {{.*}} : i64
+  // CHECK-NOT: scf.for
+  // CHECK: %[[TOP:.*]] = tt.reshape {{.*}} : tensor<2x2x2x2x2x2xi64> -> tensor<2x32xi64>
+  // CHECK: arith.trunci %[[TOP]] : tensor<2x32xi64> to tensor<2x32xi32>
+  // CHECK: return {{.*}} : tensor<2x32xf32>, tensor<2x32xi32>
+  %values, %indices = xtile.topk %input k = 32 : tensor<2x64xf32> -> tensor<2x32xf32>, tensor<2x32xi32>
+  return %values, %indices : tensor<2x32xf32>, tensor<2x32xi32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @topk_lowering_bitonic_padded_k(
+func.func @topk_lowering_bitonic_padded_k(%input: tensor<2x64xf32>) -> (tensor<2x16xf32>, tensor<2x16xi32>) {
+  // CHECK-NOT: scf.for
+  // CHECK: tt.reshape {{.*}} : tensor<2x64xi64> -> tensor<2x2x2x2x2x2x2xi64>
+  // CHECK-NOT: scf.for
+  // CHECK: tt.reshape {{.*}} : tensor<2x2x2x2x2xi64> -> tensor<2x16xi64>
+  // CHECK: return {{.*}} : tensor<2x16xf32>, tensor<2x16xi32>
+  %values, %indices = xtile.topk %input k = 10 : tensor<2x64xf32> -> tensor<2x16xf32>, tensor<2x16xi32>
+  return %values, %indices : tensor<2x16xf32>, tensor<2x16xi32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @topk_lowering_rounds_wide_k_tile(
+func.func @topk_lowering_rounds_wide_k_tile(%input: tensor<2x16xf32>) -> (tensor<2x32xf32>, tensor<2x32xi32>) {
+  // CHECK: scf.for {{.*}} to %c16_i32
+  // CHECK: return {{.*}} : tensor<2x32xf32>, tensor<2x32xi32>
+  %values, %indices = xtile.topk %input k = 16 : tensor<2x16xf32> -> tensor<2x32xf32>, tensor<2x32xi32>
+  return %values, %indices : tensor<2x32xf32>, tensor<2x32xi32>
 }
