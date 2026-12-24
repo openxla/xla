@@ -19,13 +19,18 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <iterator>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"
 #include "absl/container/inlined_vector.h"
+#include "absl/hash/hash.h"
 #include "absl/log/check.h"
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
@@ -2235,6 +2240,271 @@ TEST(HloCostAnalysisProperties, SetValues) {
   EXPECT_EQ(101, p["bar"]);
 }
 
+TEST(HloCostAnalysisProperties, PropertyKeyEqualityHashAndToString) {
+  using PropertyKey = HloCostAnalysis::PropertyKey;
+  using PropertyKind = HloCostAnalysis::PropertyKind;
+
+  PropertyKey key = HloCostAnalysis::GetOperandBytesAccessedKey(2, {1, 3});
+  PropertyKey same{PropertyKind::kOperandBytesAccessed, 2, {1, 3}};
+  PropertyKey diff = HloCostAnalysis::GetOperandBytesAccessedKey(2, {1, 4});
+  EXPECT_EQ(key, same);
+  EXPECT_NE(key, diff);
+  EXPECT_EQ(absl::HashOf(key), absl::HashOf(same));
+  std::ostringstream oss;
+  oss << key;
+  EXPECT_EQ(oss.str(), "bytes accessed2{1,3}");
+
+  const std::pair<PropertyKey, absl::string_view> kExpected[] = {
+      {HloCostAnalysis::GetOperandUtilizationKey(0, {}), "utilization0{}"},
+      {HloCostAnalysis::GetOperandUtilizationKey(1, {}), "utilization1{}"},
+      {HloCostAnalysis::GetOperandUtilizationKey(3, {0, 2, 4}),
+       "utilization3{0,2,4}"},
+      {HloCostAnalysis::GetOperandBytesAccessedKey(0, {}), "bytes accessed0{}"},
+      {HloCostAnalysis::GetOperandBytesAccessedKey(1, {}), "bytes accessed1{}"},
+      {HloCostAnalysis::GetOutputBytesAccessedKey({}), "bytes accessedout{}"},
+      {HloCostAnalysis::GetOutputBytesAccessedKey({5, 0}),
+       "bytes accessedout{5,0}"},
+      {{PropertyKind::kFlops}, kFlopsKey},
+      {{PropertyKind::kTranscendentals}, kTranscendentalsKey},
+      {{PropertyKind::kBytesAccessed}, kBytesAccessedKey},
+      {{PropertyKind::kOptimalSeconds}, kOptimalSecondsKey},
+      {{PropertyKind::kUtilization}, kUtilizationKey},
+      {{PropertyKind::kReserved0}, kReserved0Key},
+  };
+  for (const auto& [prop_key, expected] : kExpected) {
+    EXPECT_EQ(prop_key.ToString(), expected);
+  }
+}
+
+TEST(HloCostAnalysisProperties, StringAndStructuredKeyInteroperability) {
+  Properties p;
+  const Properties& cp = p;
+
+  p.set_operand_bytes_accessed(0, {}, 10);
+  p.set_operand_bytes_accessed(2, {}, 12);
+  p.set_operand_bytes_accessed(0, {1, 2}, 13);
+  p.set_operand_bytes_accessed(4, {0, 1, 2, 3, 4}, 14);
+  p.set_operand_utilization(3, {2}, 15);
+  p.set_output_bytes_accessed({0, 1, 2, 3, 4}, 16);
+
+  EXPECT_EQ(cp["bytes accessed0{}"], 10);
+  EXPECT_EQ(cp["bytes accessed2{}"], 12);
+  EXPECT_EQ(cp["bytes accessed0{1,2}"], 13);
+  EXPECT_EQ(cp["bytes accessed4{0,1,2,3,4}"], 14);
+  EXPECT_EQ(cp["utilization3{2}"], 15);
+  EXPECT_EQ(cp["bytes accessedout{0,1,2,3,4}"], 16);
+  EXPECT_EQ(cp[HloCostAnalysis::GetOperandBytesAccessedKey(4, {0, 1, 2, 3, 4})],
+            14);
+  EXPECT_EQ(cp[HloCostAnalysis::GetOutputBytesAccessedKey({0, 1, 2, 3, 4})],
+            16);
+
+  p["bytes accessed1{}"] = 21;
+  p["bytes accessed5{}"] = 22;
+  p["bytes accessed1{0,3}"] = 23;
+  p["utilization5{1,0}"] = 25;
+  p["bytes accessedout{7}"] = 27;
+  p["reserved0"] = 28;
+  EXPECT_EQ(cp.operand_bytes_accessed(1, {}), 21);
+  EXPECT_EQ(cp.operand_bytes_accessed(5, {}), 22);
+  EXPECT_EQ(cp.operand_bytes_accessed(1, {0, 3}), 23);
+  EXPECT_EQ(cp.operand_utilization(5, {1, 0}), 25);
+  EXPECT_EQ(cp.output_bytes_accessed({7}), 27);
+  EXPECT_EQ(cp[HloCostAnalysis::PropertyKey{
+                HloCostAnalysis::PropertyKind::kReserved0}],
+            28);
+
+  // Clearing a non-inline entry back to 0 removes it from getters and ForEach.
+  p.set_operand_bytes_accessed(5, {}, 0);
+  p.set_output_bytes_accessed({7}, 0);
+  EXPECT_EQ(cp["bytes accessed5{}"], 0);
+  EXPECT_EQ(cp["bytes accessedout{7}"], 0);
+
+  absl::flat_hash_map<std::string, float> seen;
+  cp.ForEach([&](absl::string_view key, float val) { seen[key] = val; });
+  EXPECT_FALSE(seen.contains("bytes accessed5{}"));
+  EXPECT_FALSE(seen.contains("bytes accessedout{7}"));
+  EXPECT_EQ(seen["bytes accessed0{1,2}"], 13);
+  EXPECT_EQ(seen["utilization5{1,0}"], 25);
+  EXPECT_EQ(seen["reserved0"], 28);
+}
+
+TEST(HloCostAnalysisProperties, CustomKeysPreservedInForEachAndToString) {
+  Properties p;
+  const Properties& cp = p;
+  // GPU/XProf custom keys plus malformed indexed-like keys that must not
+  // collide with canonical indexed keys.
+  const std::pair<absl::string_view, float> kCustomEntries[] = {
+      {"Collective algorithm's scaling ratio", 1.5f},
+      {"Number of devices of a collective group", 8.0f},
+      {"Number of bytes transferred.", 4096.0f},
+      {"device_flops_adjustment", 0.75f},
+      {"utilizationout{}", 3.0f},
+      {"bytes accessed00{}", 4.0f},
+      {"bytes accessed-1{}", 5.0f},
+      {"bytes accessed0{0,}", 6.0f},
+      {"bytes accessed 0{}", 7.0f},
+      {"bytes accessed0{0, 1}", 8.0f},
+      {"bytes accessed999999999999{}", 9.0f},
+  };
+  for (const auto& [k, v] : kCustomEntries) {
+    p[k] = v;
+  }
+  EXPECT_EQ(cp.operand_bytes_accessed(0, {}), 0.0f);
+  EXPECT_EQ(cp.operand_utilization(0, {}), 0.0f);
+  EXPECT_EQ(cp.output_bytes_accessed({}), 0.0f);
+
+  absl::flat_hash_map<std::string, float> visited;
+  cp.ForEach([&](absl::string_view k, float v) { visited[k] = v; });
+  EXPECT_EQ(visited.size(), std::size(kCustomEntries));
+  for (const auto& [k, v] : kCustomEntries) {
+    EXPECT_EQ(visited[k], v);
+  }
+  std::string str = cp.ToString(/*print_named_properties=*/true);
+  EXPECT_THAT(str,
+              ::testing::HasSubstr("Collective algorithm's scaling ratio"));
+  EXPECT_THAT(str, ::testing::HasSubstr("utilizationout{}"));
+}
+
+TEST(HloCostAnalysisProperties, CopyAndMoveSemantics) {
+  Properties orig;
+  orig[kFlopsKey] = 42.0f;
+  orig.set_operand_bytes_accessed(2, {1, 0}, 128.0f);
+  orig.set_output_bytes_accessed({0}, 256.0f);
+  orig["custom_key"] = 3.5f;
+
+  Properties copy(orig);
+  copy.set_operand_bytes_accessed(2, {1, 0}, 999.0f);
+  copy["custom_key"] = 99.0f;
+  EXPECT_EQ(orig.operand_bytes_accessed(2, {1, 0}), 128.0f);
+  EXPECT_EQ(orig["custom_key"], 3.5f);
+
+  Properties assigned;
+  assigned = orig;
+  EXPECT_EQ(assigned.operand_bytes_accessed(2, {1, 0}), 128.0f);
+  assigned = copy;
+  EXPECT_EQ(assigned.operand_bytes_accessed(2, {1, 0}), 999.0f);
+  assigned = Properties();
+  EXPECT_EQ(assigned.operand_bytes_accessed(2, {1, 0}), 0.0f);
+  EXPECT_EQ(assigned["custom_key"], 0.0f);
+
+  Properties moved(std::move(copy));
+  EXPECT_EQ(moved.operand_bytes_accessed(2, {1, 0}), 999.0f);
+  EXPECT_EQ(moved.output_bytes_accessed({0}), 256.0f);
+  EXPECT_EQ(moved["custom_key"], 99.0f);
+  // Moved-from Properties can be safely reassigned.
+  copy = orig;
+  EXPECT_EQ(copy.operand_bytes_accessed(2, {1, 0}), 128.0f);
+  EXPECT_EQ(copy["custom_key"], 3.5f);
+
+  Properties moved_assign;
+  moved_assign = std::move(moved);
+  EXPECT_EQ(moved_assign.operand_bytes_accessed(2, {1, 0}), 999.0f);
+  moved = Properties();
+  EXPECT_EQ(moved.operand_bytes_accessed(2, {1, 0}), 0.0f);
+}
+
+class CustomPropertyCostAnalysis : public HloCostAnalysis {
+ public:
+  static constexpr absl::string_view kCustomMetricKey = "custom_metric";
+
+  using HloCostAnalysis::HloCostAnalysis;
+
+  absl::Status HandleElementwiseOp(const HloInstruction* hlo) override {
+    if (absl::Status s = HloCostAnalysis::HandleElementwiseOp(hlo); !s.ok()) {
+      return s;
+    }
+    current_properties_[kCustomMetricKey] = 10.0f;
+    current_properties_[kReserved0Key] = 2.0f;
+    return absl::OkStatus();
+  }
+
+ protected:
+  std::unique_ptr<HloCostAnalysis> CreateNestedCostAnalysis() override {
+    return std::make_unique<CustomPropertyCostAnalysis>(options_);
+  }
+};
+
+TEST(HloCostAnalysisProperties, CustomPropertiesPropagateAndRemoveCleanly) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule custom_props_module
+
+%add_scalar (a: f32[], b: f32[]) -> f32[] {
+  %a = f32[] parameter(0)
+  %b = f32[] parameter(1)
+  ROOT %s = f32[] add(%a, %b)
+}
+
+%branch_true (x: f32[4]) -> f32[4] {
+  %x = f32[4]{0} parameter(0)
+  %a = f32[4]{0} add(%x, %x)
+  ROOT %b = f32[4]{0} multiply(%a, %x)
+}
+
+%branch_false (x: f32[4]) -> f32[4] {
+  %x = f32[4]{0} parameter(0)
+  ROOT %a = f32[4]{0} add(%x, %x)
+}
+
+%while_cond (st: f32[4]) -> pred[] {
+  %st = f32[4]{0} parameter(0)
+  %z = f32[] constant(0)
+  %r = f32[] reduce(%st, %z), dimensions={0}, to_apply=%add_scalar
+  ROOT %cmp = pred[] compare(%r, %z), direction=LT
+}
+
+%while_body (st: f32[4]) -> f32[4] {
+  %st = f32[4]{0} parameter(0)
+  %flag = pred[] constant(true)
+  ROOT %c = f32[4]{0} conditional(%flag, %st, %st),
+      true_computation=%branch_true, false_computation=%branch_false
+}
+
+ENTRY %main (p: f32[4]) -> f32[4] {
+  %p = f32[4]{0} parameter(0)
+  %w = f32[4]{0} while(%p), condition=%while_cond, body=%while_body
+  ROOT %out = f32[4]{0} negate(%w)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kHlo));
+  HloCostAnalysis::Options options;
+  options.per_second_rates[CustomPropertyCostAnalysis::kCustomMetricKey] = 2.0f;
+  options.min_latencies_seconds[CustomPropertyCostAnalysis::kCustomMetricKey] =
+      1.0f;
+  CustomPropertyCostAnalysis analysis(options);
+  ASSERT_IS_OK(module->entry_computation()->Accept(&analysis));
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  const HloInstruction* while_inst = root->operand(0);
+  // %branch_true has 2 elementwise ops (custom_metric=20), %branch_false has 1
+  // (custom_metric=10), so conditional takes max=20.
+  // %while_cond has reduce (3 reductions * 10 = 30) + compare (10) = 40.
+  // %while combines body (20) + cond (40) = 60.
+  // %out adds 10 -> total custom_metric = 70.
+  EXPECT_EQ(analysis.properties(
+                *while_inst)[CustomPropertyCostAnalysis::kCustomMetricKey],
+            60.0f);
+  EXPECT_EQ(analysis.properties()[CustomPropertyCostAnalysis::kCustomMetricKey],
+            70.0f);
+  // Bottleneck time for %out: custom_metric (10) / rate (2) = 5s.
+  EXPECT_FLOAT_EQ(analysis.optimal_seconds(*root), 5.0f);
+
+  // Verify ForEach preserves the exact custom key string.
+  absl::flat_hash_map<std::string, float> total_props;
+  analysis.properties().ForEach(
+      [&](absl::string_view key, float val) { total_props[key] = val; });
+  EXPECT_EQ(total_props[CustomPropertyCostAnalysis::kCustomMetricKey], 70.0f);
+
+  // RemoveInstruction subtracts custom_metric cleanly.
+  ASSERT_IS_OK(analysis.RemoveInstruction(root));
+  EXPECT_EQ(analysis.properties()[CustomPropertyCostAnalysis::kCustomMetricKey],
+            60.0f);
+  ASSERT_IS_OK(analysis.RevisitInstruction(root));
+  EXPECT_EQ(analysis.properties()[CustomPropertyCostAnalysis::kCustomMetricKey],
+            70.0f);
+}
+
 class CountingCostAnalysis : public HloCostAnalysis {
  public:
   using HloCostAnalysis::HloCostAnalysis;
@@ -2756,6 +3026,101 @@ void BM_EntryAcceptSharedSubcomputations(benchmark::State& state) {
   }
 }
 BENCHMARK(BM_EntryAcceptSharedSubcomputations)->Arg(4)->Arg(8)->Arg(12);
+
+void BM_OperandBytesAccessedTupleMiss(benchmark::State& state) {
+  const int num_leaves = state.range(0);
+  std::string tuple_elements;
+  for (int i = 0; i < num_leaves; ++i) {
+    if (i > 0) {
+      absl::StrAppend(&tuple_elements, ", ");
+    }
+    absl::StrAppend(&tuple_elements, "f32[8]{0}");
+  }
+  std::string hlo =
+      absl::StrCat("HloModule huge_tuple\nENTRY %main (p: (", tuple_elements,
+                   ")) -> f32[8] {\n"
+                   "  %p = (",
+                   tuple_elements,
+                   ") parameter(0)\n"
+                   "  ROOT %gte = f32[8]{0} get-tuple-element(%p), index=0\n"
+                   "}\n");
+  absl::StatusOr<std::unique_ptr<HloModule>> module =
+      ParseAndReturnUnverifiedModule(hlo);
+  CHECK_OK(module.status());
+  HloCostAnalysis analysis;
+  CHECK_OK((*module)->entry_computation()->Accept(&analysis));
+  const HloInstruction* gte =
+      (*module)->entry_computation()->root_instruction();
+  std::vector<ShapeIndex> indices;
+  indices.reserve(num_leaves);
+  for (int i = 0; i < num_leaves; ++i) {
+    indices.push_back(ShapeIndex{i});
+  }
+  for (auto s : state) {
+    int64_t total = 0;
+    for (const ShapeIndex& idx : indices) {
+      total += analysis.operand_bytes_accessed(*gte, 0, idx);
+    }
+    benchmark::DoNotOptimize(total);
+  }
+}
+BENCHMARK(BM_OperandBytesAccessedTupleMiss)->Arg(64)->Arg(1024);
+
+void BM_OperandBytesAccessedTupleHit(benchmark::State& state) {
+  const int num_leaves = state.range(0);
+  HloCostAnalysis::Properties props;
+  std::vector<ShapeIndex> indices;
+  indices.reserve(num_leaves);
+  for (int i = 0; i < num_leaves; ++i) {
+    indices.push_back(ShapeIndex{i});
+    props.set_operand_bytes_accessed(0, indices.back(),
+                                     static_cast<float>(i + 1));
+  }
+  for (auto s : state) {
+    float total = 0.0f;
+    for (const ShapeIndex& idx : indices) {
+      total += props.operand_bytes_accessed(0, idx);
+    }
+    benchmark::DoNotOptimize(total);
+  }
+}
+BENCHMARK(BM_OperandBytesAccessedTupleHit)->Arg(64)->Arg(1024);
+
+void BM_PropertiesGpuHotPath(benchmark::State& state) {
+  const int num_ops = state.range(0);
+  std::vector<const void*> fake_ptrs(num_ops);
+  for (int i = 0; i < num_ops; ++i) {
+    fake_ptrs[i] = reinterpret_cast<const void*>(static_cast<uintptr_t>(i + 1));
+  }
+  for (auto s : state) {
+    absl::flat_hash_map<const void*, HloCostAnalysis::Properties> props_map;
+    props_map.reserve(num_ops);
+    HloCostAnalysis::Properties sum;
+    for (int i = 0; i < num_ops; ++i) {
+      HloCostAnalysis::Properties cur;
+      cur[HloCostAnalysis::kFlopsKey] = 1024.0f;
+      cur[HloCostAnalysis::kBytesAccessedKey] = 512.0f;
+      cur[HloCostAnalysis::kReserved0Key] = 1.0f;
+      cur.set_operand_bytes_accessed(0, 256.0f);
+      cur.set_operand_bytes_accessed(1, 256.0f);
+      cur.set_operand_utilization(0, 1.0f);
+      cur.set_operand_utilization(1, 1.0f);
+      cur.set_output_bytes_accessed(256.0f);
+      cur.ForEach([&](absl::string_view key, float val) { sum[key] += val; });
+      props_map.emplace(fake_ptrs[i], std::move(cur));
+    }
+    float check = 0.0f;
+    for (int i = 0; i < num_ops; ++i) {
+      const HloCostAnalysis::Properties& p = props_map.at(fake_ptrs[i]);
+      check += p[HloCostAnalysis::kFlopsKey] +
+               p[HloCostAnalysis::kReserved0Key] + p.operand_utilization(0) +
+               p["Collective algorithm's scaling ratio"];
+    }
+    benchmark::DoNotOptimize(check);
+    benchmark::DoNotOptimize(sum[HloCostAnalysis::kFlopsKey]);
+  }
+}
+BENCHMARK(BM_PropertiesGpuHotPath)->Arg(256)->Arg(4096);
 // NOLINTEND(misc-include-cleaner)
 
 }  // namespace
