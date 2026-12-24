@@ -27,6 +27,7 @@ limitations under the License.
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/MathExtras.h"
+#include "xla/backends/gpu/hlo/utils/triton_topk.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
 #include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -188,6 +189,33 @@ Decision VerifyTritonConstraints(const TiledHloComputation& tiled_computation,
           shared_memory_bytes,
           " bytes of shared memory, which exceeds the device limit of ",
           shared_memory_limit, " bytes."));
+    }
+  }
+
+  // 4. Check enablement and input tile size for TopK. Explicit Triton
+  // fusions can bypass the support check in the rewriter.
+  for (const TiledHloInstruction* inst : all_instructions) {
+    if (inst->hlo()->opcode() != HloOpcode::kTopK) {
+      continue;
+    }
+    if (Decision enabled = IsTritonTopKEnabled(
+            device_info.gpu_compute_capability(), inst->hlo()->GetModule());
+        !enabled) {
+      return enabled;
+    }
+    auto input_tile_sizes_or = inst->operand(0)->tile().GetStaticTileSizes();
+    if (!input_tile_sizes_or.ok()) {
+      return Decision(input_tile_sizes_or.status());
+    }
+    int64_t num_elements = 1;
+    for (int64_t size : *input_tile_sizes_or) {
+      num_elements *= llvm::PowerOf2Ceil(size);
+    }
+    if (num_elements > kMaxTopKInputTileNumElements) {
+      return Decision::Forbid(absl::StrCat(
+          "TopK instruction ", inst->hlo()->name(), " has an input tile of ",
+          num_elements, " elements, which exceeds the maximum of ",
+          kMaxTopKInputTileNumElements, "."));
     }
   }
 
