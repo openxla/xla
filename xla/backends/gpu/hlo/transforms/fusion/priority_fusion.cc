@@ -284,6 +284,51 @@ tsl::Executor* absl_nullable TilingSearchExecutor(
   return thread_pool->AsExecutor();
 }
 
+// Return true, if instr is a small constant.
+//
+// There is not single definition for what is a small constant in XLA.
+// ThunkEmitter::EmitConstant treats as small only constants of 1 element.
+// HloPrintOptions::print_large_constants is effective for constants larger
+// than 10 elements.
+//
+// This function matches the emitter logic.
+bool IsSmallConstant(const HloInstruction* instr) {
+  return HloPredicateIsOp<HloOpcode::kConstant>(instr) &&
+         instr->shape().IsArray() && ShapeUtil::ElementsIn(instr->shape()) <= 1;
+}
+
+// Whether priority fusion fuses `constant` into `user` once its queue is empty.
+FusionDecision CanFuseConstant(const HloInstruction* constant,
+                               const HloInstruction* user,
+                               const se::DeviceDescription& device_info) {
+  // If user is a scatter, verify that we can fuse the constant correctly.
+  if (auto fusion_decision = CanEmitInputFusedScatter(*constant, *user);
+      !fusion_decision) {
+    return fusion_decision;
+  }
+
+  // If user is a Triton fusion, verify that the constant is supported
+  // by Triton.
+  //
+  // Note: `IsFusible` should not be used for Triton fusions. Generally,
+  // `IsFusible` returns `false` for Triton fusions, because Triton fusions have
+  // kCustom fusion kind, but sometimes `IsFusible` will return `true` if the
+  // fusion contains only elementwise instructions.
+  // We can always fuse a producer into Triton fusions if the producer is
+  // supported by Triton, so it's enough to check if the constant is supported.
+  if (IsGenericTritonFusion(*user)) {
+    return IsTritonSupportedInstruction(*constant,
+                                        device_info.gpu_compute_capability());
+  }
+
+  // Verify that the user is fusible.
+  if (!IsFusible(*user)) {
+    return FusionDecision::Forbid("User is not fusible");
+  }
+
+  return FusionDecision::Allow();
+}
+
 // An implementation of FusionQueue that determines whether to fuse instructions
 // according to a cost model, and chooses the next fusion candidate according to
 // dynamically updated priorities. The elements in the queue are producer nodes
@@ -1021,7 +1066,10 @@ class PriorityFusionQueue {
     // regarding the maximum number of parameters that can be passed to a
     // kernel.
     if (auto fits_budget = FusionFitsInParameterLimit(
-            *consumer, *producer, /*is_consumer_producer_fusion=*/true);
+            *consumer, *producer, /*is_consumer_producer_fusion=*/true,
+            [&](const HloInstruction* operand) {
+              return IsFusedAsConstant(operand, consumer);
+            });
         !fits_budget) {
       return fits_budget;
     }
@@ -1103,6 +1151,14 @@ class PriorityFusionQueue {
         });
   }
 
+  // Whether `operand` is a constant that is fused into `consumer` after the
+  // queue is empty, so that it never becomes a kernel parameter.
+  bool IsFusedAsConstant(const HloInstruction* operand,
+                         const HloInstruction* consumer) {
+    return IsSmallConstant(operand) &&
+           CanFuseConstant(operand, consumer, *device_info_);
+  }
+
   // Checks whether `producer` can be fused into `consumer` using native
   // emitters.
   FusionDecision CanFuseWithNativeEmitter(HloInstruction* producer,
@@ -1151,7 +1207,10 @@ class PriorityFusionQueue {
     // Would be nice to model this with cost instead.
     if (auto fits_budget = FusionFitsInBudget(
             *consumer, *producer, *device_info_,
-            /*is_consumer_producer_fusion=*/true, &fusion_info_cache_);
+            /*is_consumer_producer_fusion=*/true, &fusion_info_cache_,
+            [&](const HloInstruction* operand) {
+              return IsFusedAsConstant(operand, consumer);
+            });
         !fits_budget) {
       return fits_budget;
     }
@@ -1546,55 +1605,12 @@ class PriorityFusionQueue {
 
 }  // namespace
 
-// Return true, if instr is a small constant.
-//
-// There is not single definition for what is a small constant in XLA.
-// ThunkEmitter::EmitConstant treats as small only constants of 1 element.
-// HloPrintOptions::print_large_constants is effective for constants larger
-// than 10 elements.
-//
-// This function matches the emitter logic.
-bool IsSmallConstant(const HloInstruction* instr) {
-  return HloPredicateIsOp<HloOpcode::kConstant>(instr) &&
-         instr->shape().IsArray() && ShapeUtil::ElementsIn(instr->shape()) <= 1;
-}
-
 bool PriorityFusion::ConsumeFuel(HloInstruction* producer,
                                  HloInstruction* consumer) {
   return xla::ConsumeFuel(name(), /*ran_out_of_fuel_msg=*/[&] {
     return absl::StrFormat("Not fusing producer %s with consumer %s",
                            producer->name(), consumer->name());
   });
-}
-
-FusionDecision PriorityFusion::CanFuseConstant(const HloInstruction* constant,
-                                               const HloInstruction* user) {
-  // If user is a scatter, verify that we can fuse the constant correctly.
-  if (auto fusion_decision = CanEmitInputFusedScatter(*constant, *user);
-      !fusion_decision) {
-    return fusion_decision;
-  }
-
-  // If user is a Triton fusion, verify that the constant is supported
-  // by Triton.
-  //
-  // Note: `IsFusible` should not be used for Triton fusions. Generally,
-  // `IsFusible` returns `false` for Triton fusions, because Triton fusions have
-  // kCustom fusion kind, but sometimes `IsFusible` will return `true` if the
-  // fusion contains only elementwise instructions.
-  // We can always fuse a producer into Triton fusions if the producer is
-  // supported by Triton, so it's enough to check if the constant is supported.
-  if (IsGenericTritonFusion(*user)) {
-    return IsTritonSupportedInstruction(*constant,
-                                        device_info_.gpu_compute_capability());
-  }
-
-  // Verify that the user is fusible.
-  if (!IsFusible(*user)) {
-    return FusionDecision::Forbid("User is not fusible");
-  }
-
-  return FusionDecision::Allow();
 }
 
 absl::StatusOr<bool> PriorityFusion::RunImpl(
@@ -1725,7 +1741,7 @@ absl::StatusOr<bool> PriorityFusion::RunImpl(
     for (auto* constant : constants) {
       auto users = constant->users();
       for (auto* user : users) {
-        if (CanFuseConstant(constant, user)) {
+        if (CanFuseConstant(constant, user, device_info_)) {
           Fuse(constant, user);
           changed = true;
         }

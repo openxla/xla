@@ -26,6 +26,7 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
+#include "absl/functional/function_ref.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
@@ -205,21 +206,26 @@ bool IsConcatenateFusion(const HloInstruction& instr);
 // multi-output) fusion fits within the maximum number of parameters that can be
 // passed to a kernel. If the fusion is a producer/consumer fusion and `instr1`
 // is the consumer and `instr2` is the producer, set consumer_producer_fusion to
-// true to enable more fusion.
+// true to enable more fusion. Operands for which `is_inlined_operand` holds are
+// not counted: the caller guarantees that they do not become kernel parameters.
 FusionDecision FusionFitsInParameterLimit(
     const HloInstruction& instr1, const HloInstruction& instr2,
-    bool is_consumer_producer_fusion = false);
+    bool is_consumer_producer_fusion = false,
+    absl::FunctionRef<bool(const HloInstruction*)> is_inlined_operand =
+        [](const HloInstruction*) { return false; });
 
 // Determines whether the combination of `instr1` and `instr2` into a (possibly
 // multi-output) fusion fits within a "budget" -- i.e., does have more operands
 // and outputs than is allowed or occupy too much shared memory. If the fusion
 // is a producer/consumer fusion and `instr1` is the consumer and `instr2` is
-// the producer, set consumer_producer_fusion to true to enable more fusion.
-FusionDecision FusionFitsInBudget(const HloInstruction& instr1,
-                                  const HloInstruction& instr2,
-                                  const se::DeviceDescription& device_info,
-                                  bool is_consumer_producer_fusion = false,
-                                  FusionInfoCache* cache = nullptr);
+// the producer, set consumer_producer_fusion to true to enable more fusion. See
+// `FusionFitsInParameterLimit` for `is_inlined_operand`.
+FusionDecision FusionFitsInBudget(
+    const HloInstruction& instr1, const HloInstruction& instr2,
+    const se::DeviceDescription& device_info,
+    bool is_consumer_producer_fusion = false, FusionInfoCache* cache = nullptr,
+    absl::FunctionRef<bool(const HloInstruction*)> is_inlined_operand =
+        [](const HloInstruction*) { return false; });
 
 // Returns the instruction that determines the emitter used for lowering,
 // sometimes referred to as "the real hero".

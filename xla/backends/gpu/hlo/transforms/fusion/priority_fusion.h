@@ -114,10 +114,6 @@ class PriorityFusion : public HloModulePass {
   // continue with the transformation.
   bool ConsumeFuel(HloInstruction* producer, HloInstruction* consumer);
 
-  // Returns the decision if the constant can be fused into the user.
-  FusionDecision CanFuseConstant(const HloInstruction* constant,
-                                 const HloInstruction* user);
-
   tsl::thread::ThreadPool* thread_pool_;
   se::DeviceDescription device_info_;
   const AliasInfo* alias_info_;
