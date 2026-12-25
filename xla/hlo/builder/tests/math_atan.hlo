@@ -3,15 +3,15 @@
 
 // CHECK-LABEL: HloModule atan_f32, entry_computation_layout={(f32[])->f32[]}
 
-// CHECK:       %[[$xla_builder_math_Atan_4:[^ ]+]]
+// CHECK:       %[[$xla_builder_math_Atan_1:[^ ]+]]
 // CHECK-NEXT:  %[[arg0_1:[^ ]+]] = f32[] parameter(0)
-// CHECK-NEXT:  %[[constant_2:[^ ]+]] = f32[] constant(1)
-// CHECK-NEXT:  ROOT %[[atan2_3:[^ ]+]] = f32[] atan2(%[[arg0_1]], %[[constant_2]])
+// CHECK-NEXT:  %[[constant_1:[^ ]+]] = f32[] constant(1)
+// CHECK-NEXT:  ROOT %[[atan2_1:[^ ]+]] = f32[] atan2(%[[arg0_1]], %[[constant_1]])
 
 // CHECK:       ENTRY %[[$main_3:[^ ]+]]
 // CHECK-NEXT:  %[[Arg_0_1:[^ ]+]] = f32[] parameter(0)
 // CHECK-NEXT:  %[[custom_call_2:[^ ]+]] = f32[] custom-call(%[[Arg_0_1]]), custom_call_target="xla_builder.math.Atan"
-// CHECK-NEXT:  ROOT %[[custom_call:[^ ]+]] = f32[] custom-call(%[[Arg_0_1]]), custom_call_target="xla_builder.math.Atan", called_computations={%[[$xla_builder_math_Atan_4]]}
+// CHECK-NEXT:  ROOT %[[custom_call:[^ ]+]] = f32[] custom-call(%[[Arg_0_1]]), custom_call_target="xla_builder.math.Atan", called_computations={%[[$xla_builder_math_Atan_1]]}
 
 HloModule atan_f32, entry_computation_layout={(f32[])->f32[]}
 
@@ -24,15 +24,15 @@ ENTRY %main.3 (Arg_0.1: f32[]) -> f32[] {
 
 // CHECK-LABEL: HloModule atan_f64, entry_computation_layout={(f64[])->f64[]}
 
-// CHECK:       %[[$xla_builder_math_Atan_4:[^ ]+]]
+// CHECK:       %[[$xla_builder_math_Atan_1:[^ ]+]]
 // CHECK-NEXT:  %[[arg0_1:[^ ]+]] = f64[] parameter(0)
-// CHECK-NEXT:  %[[constant_2:[^ ]+]] = f64[] constant(1)
-// CHECK-NEXT:  ROOT %[[atan2_3:[^ ]+]] = f64[] atan2(%[[arg0_1]], %[[constant_2]])
+// CHECK-NEXT:  %[[constant_1:[^ ]+]] = f64[] constant(1)
+// CHECK-NEXT:  ROOT %[[atan2_1:[^ ]+]] = f64[] atan2(%[[arg0_1]], %[[constant_1]])
 
 // CHECK:       ENTRY %[[$main_3:[^ ]+]]
 // CHECK-NEXT:  %[[Arg_0_1:[^ ]+]] = f64[] parameter(0)
 // CHECK-NEXT:  %[[custom_call_2:[^ ]+]] = f64[] custom-call(%[[Arg_0_1]]), custom_call_target="xla_builder.math.Atan"
-// CHECK-NEXT:  ROOT %[[custom_call:[^ ]+]] = f64[] custom-call(%[[Arg_0_1]]), custom_call_target="xla_builder.math.Atan", called_computations={%[[$xla_builder_math_Atan_4]]}
+// CHECK-NEXT:  ROOT %[[custom_call:[^ ]+]] = f64[] custom-call(%[[Arg_0_1]]), custom_call_target="xla_builder.math.Atan", called_computations={%[[$xla_builder_math_Atan_1]]}
 
 HloModule atan_f64, entry_computation_layout={(f64[])->f64[]}
 
@@ -45,15 +45,123 @@ ENTRY %main.3 (Arg_0.1: f64[]) -> f64[] {
 
 // CHECK-LABEL: HloModule atan_complex64, entry_computation_layout={(c64[])->c64[]}
 
-// CHECK:       %[[$xla_builder_math_Atan_4:[^ ]+]]
+// CHECK:       %[[$xla_builder_math_Atan_1:[^ ]+]]
 // CHECK-NEXT:  %[[arg0_1:[^ ]+]] = c64[] parameter(0)
-// CHECK-NEXT:  %[[constant_2:[^ ]+]] = c64[] constant((1, 0))
-// CHECK-NEXT:  ROOT %[[atan2_3:[^ ]+]] = c64[] atan2(%[[arg0_1]], %[[constant_2]])
+// CHECK-NEXT:  %[[imag_3:[^ ]+]] = f32[] imag(%[[arg0_1]])
+// CHECK-NEXT:  %[[negate_3:[^ ]+]] = f32[] negate(%[[imag_3]])
+// CHECK-NEXT:  %[[real_3:[^ ]+]] = f32[] real(%[[arg0_1]])
+// CHECK-NEXT:  %[[complex_3:[^ ]+]] = c64[] complex(%[[negate_3]], %[[real_3]])
+// CHECK-NEXT:  %[[imag_4:[^ ]+]] = f32[] imag(%[[complex_3]])
+// CHECK-NEXT:  %[[abs_12:[^ ]+]] = f32[] abs(%[[imag_4]])
+// CHECK-NEXT:  %[[constant_26:[^ ]+]] = f32[] constant(inf)
+// CHECK-NEXT:  %[[compare_25:[^ ]+]] = pred[] compare(%[[abs_12]], %[[constant_26]]), direction=EQ
+// CHECK-NEXT:  %[[real_4:[^ ]+]] = f32[] real(%[[complex_3]])
+// CHECK-NEXT:  %[[compare_26:[^ ]+]] = pred[] compare(%[[real_4]], %[[real_4]]), direction=NE
+// CHECK-NEXT:  %[[and_8:[^ ]+]] = pred[] and(%[[compare_25]], %[[compare_26]])
+// CHECK-NEXT:  %[[constant_16:[^ ]+]] = f32[] constant(0)
+// CHECK-NEXT:  %[[sign_1:[^ ]+]] = f32[] sign(%[[real_4]])
+// CHECK-NEXT:  %[[abs_7:[^ ]+]] = f32[] abs(%[[real_4]])
+// CHECK-NEXT:  %[[constant_21:[^ ]+]] = f32[] constant(2.81475044e+14)
+// CHECK-NEXT:  %[[compare_16:[^ ]+]] = pred[] compare(%[[abs_7]], %[[constant_21]]), direction=GE
+// CHECK-NEXT:  %[[abs_8:[^ ]+]] = f32[] abs(%[[imag_4]])
+// CHECK-NEXT:  %[[compare_17:[^ ]+]] = pred[] compare(%[[abs_8]], %[[constant_21]]), direction=GE
+// CHECK-NEXT:  %[[or_3:[^ ]+]] = pred[] or(%[[compare_16]], %[[compare_17]])
+// CHECK-NEXT:  %[[not_2:[^ ]+]] = pred[] not(%[[or_3]])
+// CHECK-NEXT:  %[[compare_21:[^ ]+]] = pred[] compare(%[[abs_7]], %[[constant_16]]), direction=GT
+// CHECK-NEXT:  %[[and_5:[^ ]+]] = pred[] and(%[[not_2]], %[[compare_21]])
+// CHECK-NEXT:  %[[constant_17:[^ ]+]] = f32[] constant(1)
+// CHECK-NEXT:  %[[subtract_3:[^ ]+]] = f32[] subtract(%[[constant_17]], %[[abs_7]])
+// CHECK-NEXT:  %[[abs_9:[^ ]+]] = f32[] abs(%[[subtract_3]])
+// CHECK-NEXT:  %[[constant_22:[^ ]+]] = f32[] constant(4.33680869e-19)
+// CHECK-NEXT:  %[[compare_22:[^ ]+]] = pred[] compare(%[[abs_9]], %[[constant_22]]), direction=LT
+// CHECK-NEXT:  %[[compare_23:[^ ]+]] = pred[] compare(%[[abs_8]], %[[constant_22]]), direction=LT
+// CHECK-NEXT:  %[[and_6:[^ ]+]] = pred[] and(%[[compare_22]], %[[compare_23]])
+// CHECK-NEXT:  %[[and_7:[^ ]+]] = pred[] and(%[[and_5]], %[[and_6]])
+// CHECK-NEXT:  %[[constant_19:[^ ]+]] = f32[] constant(4)
+// CHECK-NEXT:  %[[multiply_23:[^ ]+]] = f32[] multiply(%[[constant_19]], %[[abs_7]])
+// CHECK-NEXT:  %[[log_2:[^ ]+]] = f32[] log(%[[multiply_23]])
+// CHECK-NEXT:  %[[constant_18:[^ ]+]] = f32[] constant(2)
+// CHECK-NEXT:  %[[maximum_1:[^ ]+]] = f32[] maximum(%[[abs_9]], %[[abs_8]])
+// CHECK-NEXT:  %[[compare_24:[^ ]+]] = pred[] compare(%[[maximum_1]], %[[constant_16]]), direction=EQ
+// CHECK-NEXT:  %[[minimum_1:[^ ]+]] = f32[] minimum(%[[abs_9]], %[[abs_8]])
+// CHECK-NEXT:  %[[divide_13:[^ ]+]] = f32[] divide(%[[minimum_1]], %[[maximum_1]])
+// CHECK-NEXT:  %[[multiply_21:[^ ]+]] = f32[] multiply(%[[divide_13]], %[[divide_13]])
+// CHECK-NEXT:  %[[add_6:[^ ]+]] = f32[] add(%[[constant_17]], %[[multiply_21]])
+// CHECK-NEXT:  %[[sqrt_1:[^ ]+]] = f32[] sqrt(%[[add_6]])
+// CHECK-NEXT:  %[[multiply_22:[^ ]+]] = f32[] multiply(%[[maximum_1]], %[[sqrt_1]])
+// CHECK-NEXT:  %[[select_12:[^ ]+]] = f32[] select(%[[compare_24]], %[[constant_16]], %[[multiply_22]])
+// CHECK-NEXT:  %[[log_3:[^ ]+]] = f32[] log(%[[select_12]])
+// CHECK-NEXT:  %[[multiply_24:[^ ]+]] = f32[] multiply(%[[constant_18]], %[[log_3]])
+// CHECK-NEXT:  %[[subtract_4:[^ ]+]] = f32[] subtract(%[[log_2]], %[[multiply_24]])
+// CHECK-NEXT:  %[[multiply_17:[^ ]+]] = f32[] multiply(%[[subtract_3]], %[[subtract_3]])
+// CHECK-NEXT:  %[[multiply_16:[^ ]+]] = f32[] multiply(%[[imag_4]], %[[imag_4]])
+// CHECK-NEXT:  %[[add_4:[^ ]+]] = f32[] add(%[[multiply_17]], %[[multiply_16]])
+// CHECK-NEXT:  %[[divide_7:[^ ]+]] = f32[] divide(%[[abs_7]], %[[add_4]])
+// CHECK-NEXT:  %[[constant_20:[^ ]+]] = f32[] constant(16777218)
+// CHECK-NEXT:  %[[multiply_20:[^ ]+]] = f32[] multiply(%[[abs_8]], %[[constant_20]])
+// CHECK-NEXT:  %[[compare_18:[^ ]+]] = pred[] compare(%[[multiply_20]], %[[abs_7]]), direction=LT
+// CHECK-NEXT:  %[[divide_8:[^ ]+]] = f32[] divide(%[[constant_17]], %[[abs_7]])
+// CHECK-NEXT:  %[[abs_10:[^ ]+]] = f32[] abs(%[[real_4]])
+// CHECK-NEXT:  %[[constant_24:[^ ]+]] = f32[] constant(inf)
+// CHECK-NEXT:  %[[compare_19:[^ ]+]] = pred[] compare(%[[abs_10]], %[[constant_24]]), direction=EQ
+// CHECK-NEXT:  %[[abs_11:[^ ]+]] = f32[] abs(%[[imag_4]])
+// CHECK-NEXT:  %[[constant_25:[^ ]+]] = f32[] constant(inf)
+// CHECK-NEXT:  %[[compare_20:[^ ]+]] = pred[] compare(%[[abs_11]], %[[constant_25]]), direction=EQ
+// CHECK-NEXT:  %[[or_4:[^ ]+]] = pred[] or(%[[compare_19]], %[[compare_20]])
+// CHECK-NEXT:  %[[constant_23:[^ ]+]] = f32[] constant(2.32830644e-10)
+// CHECK-NEXT:  %[[multiply_18:[^ ]+]] = f32[] multiply(%[[abs_7]], %[[constant_23]])
+// CHECK-NEXT:  %[[multiply_19:[^ ]+]] = f32[] multiply(%[[abs_8]], %[[constant_23]])
+// CHECK-NEXT:  %[[divide_9:[^ ]+]] = f32[] divide(%[[multiply_18]], %[[multiply_19]])
+// CHECK-NEXT:  %[[divide_10:[^ ]+]] = f32[] divide(%[[multiply_19]], %[[multiply_18]])
+// CHECK-NEXT:  %[[add_5:[^ ]+]] = f32[] add(%[[divide_9]], %[[divide_10]])
+// CHECK-NEXT:  %[[divide_11:[^ ]+]] = f32[] divide(%[[constant_17]], %[[add_5]])
+// CHECK-NEXT:  %[[divide_12:[^ ]+]] = f32[] divide(%[[divide_11]], %[[abs_8]])
+// CHECK-NEXT:  %[[select_10:[^ ]+]] = f32[] select(%[[or_4]], %[[constant_16]], %[[divide_12]])
+// CHECK-NEXT:  %[[select_11:[^ ]+]] = f32[] select(%[[compare_18]], %[[divide_8]], %[[select_10]])
+// CHECK-NEXT:  %[[select_13:[^ ]+]] = f32[] select(%[[not_2]], %[[divide_7]], %[[select_11]])
+// CHECK-NEXT:  %[[multiply_25:[^ ]+]] = f32[] multiply(%[[constant_19]], %[[select_13]])
+// CHECK-NEXT:  %[[log_plus_one_1:[^ ]+]] = f32[] log-plus-one(%[[multiply_25]])
+// CHECK-NEXT:  %[[select_14:[^ ]+]] = f32[] select(%[[and_7]], %[[subtract_4]], %[[log_plus_one_1]])
+// CHECK-NEXT:  %[[multiply_26:[^ ]+]] = f32[] multiply(%[[sign_1]], %[[select_14]])
+// CHECK-NEXT:  %[[constant_27:[^ ]+]] = f32[] constant(0.25)
+// CHECK-NEXT:  %[[multiply_27:[^ ]+]] = f32[] multiply(%[[multiply_26]], %[[constant_27]])
+// CHECK-NEXT:  %[[select_15:[^ ]+]] = f32[] select(%[[and_8]], %[[constant_16]], %[[multiply_27]])
+// CHECK-NEXT:  %[[multiply_29:[^ ]+]] = f32[] multiply(%[[constant_18]], %[[imag_4]])
+// CHECK-NEXT:  %[[add_7:[^ ]+]] = f32[] add(%[[constant_17]], %[[abs_7]])
+// CHECK-NEXT:  %[[multiply_30:[^ ]+]] = f32[] multiply(%[[subtract_3]], %[[add_7]])
+// CHECK-NEXT:  %[[subtract_5:[^ ]+]] = f32[] subtract(%[[multiply_30]], %[[multiply_16]])
+// CHECK-NEXT:  %[[atan2_1:[^ ]+]] = f32[] atan2(%[[multiply_29]], %[[subtract_5]])
+// CHECK-NEXT:  %[[compare_29:[^ ]+]] = pred[] compare(%[[imag_4]], %[[imag_4]]), direction=NE
+// CHECK-NEXT:  %[[compare_30:[^ ]+]] = pred[] compare(%[[real_4]], %[[real_4]]), direction=NE
+// CHECK-NEXT:  %[[abs_13:[^ ]+]] = f32[] abs(%[[imag_4]])
+// CHECK-NEXT:  %[[constant_30:[^ ]+]] = f32[] constant(inf)
+// CHECK-NEXT:  %[[compare_31:[^ ]+]] = pred[] compare(%[[abs_13]], %[[constant_30]]), direction=EQ
+// CHECK-NEXT:  %[[not_3:[^ ]+]] = pred[] not(%[[compare_31]])
+// CHECK-NEXT:  %[[and_9:[^ ]+]] = pred[] and(%[[compare_30]], %[[not_3]])
+// CHECK-NEXT:  %[[or_5:[^ ]+]] = pred[] or(%[[compare_29]], %[[and_9]])
+// CHECK-NEXT:  %[[compare_28:[^ ]+]] = pred[] compare(%[[imag_4]], %[[imag_4]]), direction=NE
+// CHECK-NEXT:  %[[select_17:[^ ]+]] = f32[] select(%[[compare_28]], %[[imag_4]], %[[real_4]])
+// CHECK-NEXT:  %[[bitcast_convert_1:[^ ]+]] = s32[] bitcast-convert(%[[imag_4]])
+// CHECK-NEXT:  %[[constant_29:[^ ]+]] = s32[] constant(0)
+// CHECK-NEXT:  %[[compare_27:[^ ]+]] = pred[] compare(%[[bitcast_convert_1]], %[[constant_29]]), direction=LT
+// CHECK-NEXT:  %[[negate_4:[^ ]+]] = f32[] negate(%[[constant_17]])
+// CHECK-NEXT:  %[[select_16:[^ ]+]] = f32[] select(%[[compare_27]], %[[negate_4]], %[[constant_17]])
+// CHECK-NEXT:  %[[constant_28:[^ ]+]] = f32[] constant(3.14159274)
+// CHECK-NEXT:  %[[multiply_28:[^ ]+]] = f32[] multiply(%[[select_16]], %[[constant_28]])
+// CHECK-NEXT:  %[[select_18:[^ ]+]] = f32[] select(%[[or_5]], %[[select_17]], %[[multiply_28]])
+// CHECK-NEXT:  %[[select_19:[^ ]+]] = f32[] select(%[[not_2]], %[[atan2_1]], %[[select_18]])
+// CHECK-NEXT:  %[[constant_31:[^ ]+]] = f32[] constant(0.5)
+// CHECK-NEXT:  %[[multiply_31:[^ ]+]] = f32[] multiply(%[[select_19]], %[[constant_31]])
+// CHECK-NEXT:  %[[complex_4:[^ ]+]] = c64[] complex(%[[select_15]], %[[multiply_31]])
+// CHECK-NEXT:  %[[imag_5:[^ ]+]] = f32[] imag(%[[complex_4]])
+// CHECK-NEXT:  %[[real_5:[^ ]+]] = f32[] real(%[[complex_4]])
+// CHECK-NEXT:  %[[negate_5:[^ ]+]] = f32[] negate(%[[real_5]])
+// CHECK-NEXT:  ROOT %[[complex_5:[^ ]+]] = c64[] complex(%[[imag_5]], %[[negate_5]])
 
 // CHECK:       ENTRY %[[$main_3:[^ ]+]]
 // CHECK-NEXT:  %[[Arg_0_1:[^ ]+]] = c64[] parameter(0)
 // CHECK-NEXT:  %[[custom_call_2:[^ ]+]] = c64[] custom-call(%[[Arg_0_1]]), custom_call_target="xla_builder.math.Atan"
-// CHECK-NEXT:  ROOT %[[custom_call:[^ ]+]] = c64[] custom-call(%[[Arg_0_1]]), custom_call_target="xla_builder.math.Atan", called_computations={%[[$xla_builder_math_Atan_4]]}
+// CHECK-NEXT:  ROOT %[[custom_call:[^ ]+]] = c64[] custom-call(%[[Arg_0_1]]), custom_call_target="xla_builder.math.Atan", called_computations={%[[$xla_builder_math_Atan_1]]}
 
 HloModule atan_complex64, entry_computation_layout={(c64[])->c64[]}
 
@@ -66,15 +174,123 @@ ENTRY %main.3 (Arg_0.1: c64[]) -> c64[] {
 
 // CHECK-LABEL: HloModule atan_complex128, entry_computation_layout={(c128[])->c128[]}
 
-// CHECK:       %[[$xla_builder_math_Atan_4:[^ ]+]]
+// CHECK:       %[[$xla_builder_math_Atan_1:[^ ]+]]
 // CHECK-NEXT:  %[[arg0_1:[^ ]+]] = c128[] parameter(0)
-// CHECK-NEXT:  %[[constant_2:[^ ]+]] = c128[] constant((1, 0))
-// CHECK-NEXT:  ROOT %[[atan2_3:[^ ]+]] = c128[] atan2(%[[arg0_1]], %[[constant_2]])
+// CHECK-NEXT:  %[[imag_3:[^ ]+]] = f64[] imag(%[[arg0_1]])
+// CHECK-NEXT:  %[[negate_3:[^ ]+]] = f64[] negate(%[[imag_3]])
+// CHECK-NEXT:  %[[real_3:[^ ]+]] = f64[] real(%[[arg0_1]])
+// CHECK-NEXT:  %[[complex_3:[^ ]+]] = c128[] complex(%[[negate_3]], %[[real_3]])
+// CHECK-NEXT:  %[[imag_4:[^ ]+]] = f64[] imag(%[[complex_3]])
+// CHECK-NEXT:  %[[abs_12:[^ ]+]] = f64[] abs(%[[imag_4]])
+// CHECK-NEXT:  %[[constant_26:[^ ]+]] = f64[] constant(inf)
+// CHECK-NEXT:  %[[compare_25:[^ ]+]] = pred[] compare(%[[abs_12]], %[[constant_26]]), direction=EQ
+// CHECK-NEXT:  %[[real_4:[^ ]+]] = f64[] real(%[[complex_3]])
+// CHECK-NEXT:  %[[compare_26:[^ ]+]] = pred[] compare(%[[real_4]], %[[real_4]]), direction=NE
+// CHECK-NEXT:  %[[and_8:[^ ]+]] = pred[] and(%[[compare_25]], %[[compare_26]])
+// CHECK-NEXT:  %[[constant_16:[^ ]+]] = f64[] constant(0)
+// CHECK-NEXT:  %[[sign_1:[^ ]+]] = f64[] sign(%[[real_4]])
+// CHECK-NEXT:  %[[abs_7:[^ ]+]] = f64[] abs(%[[real_4]])
+// CHECK-NEXT:  %[[constant_21:[^ ]+]] = f64[] constant(8.1129638414606718e+31)
+// CHECK-NEXT:  %[[compare_16:[^ ]+]] = pred[] compare(%[[abs_7]], %[[constant_21]]), direction=GE
+// CHECK-NEXT:  %[[abs_8:[^ ]+]] = f64[] abs(%[[imag_4]])
+// CHECK-NEXT:  %[[compare_17:[^ ]+]] = pred[] compare(%[[abs_8]], %[[constant_21]]), direction=GE
+// CHECK-NEXT:  %[[or_3:[^ ]+]] = pred[] or(%[[compare_16]], %[[compare_17]])
+// CHECK-NEXT:  %[[not_2:[^ ]+]] = pred[] not(%[[or_3]])
+// CHECK-NEXT:  %[[compare_21:[^ ]+]] = pred[] compare(%[[abs_7]], %[[constant_16]]), direction=GT
+// CHECK-NEXT:  %[[and_5:[^ ]+]] = pred[] and(%[[not_2]], %[[compare_21]])
+// CHECK-NEXT:  %[[constant_17:[^ ]+]] = f64[] constant(1)
+// CHECK-NEXT:  %[[subtract_3:[^ ]+]] = f64[] subtract(%[[constant_17]], %[[abs_7]])
+// CHECK-NEXT:  %[[abs_9:[^ ]+]] = f64[] abs(%[[subtract_3]])
+// CHECK-NEXT:  %[[constant_22:[^ ]+]] = f64[] constant(5.9666725849601654e-154)
+// CHECK-NEXT:  %[[compare_22:[^ ]+]] = pred[] compare(%[[abs_9]], %[[constant_22]]), direction=LT
+// CHECK-NEXT:  %[[compare_23:[^ ]+]] = pred[] compare(%[[abs_8]], %[[constant_22]]), direction=LT
+// CHECK-NEXT:  %[[and_6:[^ ]+]] = pred[] and(%[[compare_22]], %[[compare_23]])
+// CHECK-NEXT:  %[[and_7:[^ ]+]] = pred[] and(%[[and_5]], %[[and_6]])
+// CHECK-NEXT:  %[[constant_19:[^ ]+]] = f64[] constant(4)
+// CHECK-NEXT:  %[[multiply_23:[^ ]+]] = f64[] multiply(%[[constant_19]], %[[abs_7]])
+// CHECK-NEXT:  %[[log_2:[^ ]+]] = f64[] log(%[[multiply_23]])
+// CHECK-NEXT:  %[[constant_18:[^ ]+]] = f64[] constant(2)
+// CHECK-NEXT:  %[[maximum_1:[^ ]+]] = f64[] maximum(%[[abs_9]], %[[abs_8]])
+// CHECK-NEXT:  %[[compare_24:[^ ]+]] = pred[] compare(%[[maximum_1]], %[[constant_16]]), direction=EQ
+// CHECK-NEXT:  %[[minimum_1:[^ ]+]] = f64[] minimum(%[[abs_9]], %[[abs_8]])
+// CHECK-NEXT:  %[[divide_13:[^ ]+]] = f64[] divide(%[[minimum_1]], %[[maximum_1]])
+// CHECK-NEXT:  %[[multiply_21:[^ ]+]] = f64[] multiply(%[[divide_13]], %[[divide_13]])
+// CHECK-NEXT:  %[[add_6:[^ ]+]] = f64[] add(%[[constant_17]], %[[multiply_21]])
+// CHECK-NEXT:  %[[sqrt_1:[^ ]+]] = f64[] sqrt(%[[add_6]])
+// CHECK-NEXT:  %[[multiply_22:[^ ]+]] = f64[] multiply(%[[maximum_1]], %[[sqrt_1]])
+// CHECK-NEXT:  %[[select_12:[^ ]+]] = f64[] select(%[[compare_24]], %[[constant_16]], %[[multiply_22]])
+// CHECK-NEXT:  %[[log_3:[^ ]+]] = f64[] log(%[[select_12]])
+// CHECK-NEXT:  %[[multiply_24:[^ ]+]] = f64[] multiply(%[[constant_18]], %[[log_3]])
+// CHECK-NEXT:  %[[subtract_4:[^ ]+]] = f64[] subtract(%[[log_2]], %[[multiply_24]])
+// CHECK-NEXT:  %[[multiply_17:[^ ]+]] = f64[] multiply(%[[subtract_3]], %[[subtract_3]])
+// CHECK-NEXT:  %[[multiply_16:[^ ]+]] = f64[] multiply(%[[imag_4]], %[[imag_4]])
+// CHECK-NEXT:  %[[add_4:[^ ]+]] = f64[] add(%[[multiply_17]], %[[multiply_16]])
+// CHECK-NEXT:  %[[divide_7:[^ ]+]] = f64[] divide(%[[abs_7]], %[[add_4]])
+// CHECK-NEXT:  %[[constant_20:[^ ]+]] = f64[] constant(9007199254740994)
+// CHECK-NEXT:  %[[multiply_20:[^ ]+]] = f64[] multiply(%[[abs_8]], %[[constant_20]])
+// CHECK-NEXT:  %[[compare_18:[^ ]+]] = pred[] compare(%[[multiply_20]], %[[abs_7]]), direction=LT
+// CHECK-NEXT:  %[[divide_8:[^ ]+]] = f64[] divide(%[[constant_17]], %[[abs_7]])
+// CHECK-NEXT:  %[[abs_10:[^ ]+]] = f64[] abs(%[[real_4]])
+// CHECK-NEXT:  %[[constant_24:[^ ]+]] = f64[] constant(inf)
+// CHECK-NEXT:  %[[compare_19:[^ ]+]] = pred[] compare(%[[abs_10]], %[[constant_24]]), direction=EQ
+// CHECK-NEXT:  %[[abs_11:[^ ]+]] = f64[] abs(%[[imag_4]])
+// CHECK-NEXT:  %[[constant_25:[^ ]+]] = f64[] constant(inf)
+// CHECK-NEXT:  %[[compare_20:[^ ]+]] = pred[] compare(%[[abs_11]], %[[constant_25]]), direction=EQ
+// CHECK-NEXT:  %[[or_4:[^ ]+]] = pred[] or(%[[compare_19]], %[[compare_20]])
+// CHECK-NEXT:  %[[constant_23:[^ ]+]] = f64[] constant(5.4210108624275222e-20)
+// CHECK-NEXT:  %[[multiply_18:[^ ]+]] = f64[] multiply(%[[abs_7]], %[[constant_23]])
+// CHECK-NEXT:  %[[multiply_19:[^ ]+]] = f64[] multiply(%[[abs_8]], %[[constant_23]])
+// CHECK-NEXT:  %[[divide_9:[^ ]+]] = f64[] divide(%[[multiply_18]], %[[multiply_19]])
+// CHECK-NEXT:  %[[divide_10:[^ ]+]] = f64[] divide(%[[multiply_19]], %[[multiply_18]])
+// CHECK-NEXT:  %[[add_5:[^ ]+]] = f64[] add(%[[divide_9]], %[[divide_10]])
+// CHECK-NEXT:  %[[divide_11:[^ ]+]] = f64[] divide(%[[constant_17]], %[[add_5]])
+// CHECK-NEXT:  %[[divide_12:[^ ]+]] = f64[] divide(%[[divide_11]], %[[abs_8]])
+// CHECK-NEXT:  %[[select_10:[^ ]+]] = f64[] select(%[[or_4]], %[[constant_16]], %[[divide_12]])
+// CHECK-NEXT:  %[[select_11:[^ ]+]] = f64[] select(%[[compare_18]], %[[divide_8]], %[[select_10]])
+// CHECK-NEXT:  %[[select_13:[^ ]+]] = f64[] select(%[[not_2]], %[[divide_7]], %[[select_11]])
+// CHECK-NEXT:  %[[multiply_25:[^ ]+]] = f64[] multiply(%[[constant_19]], %[[select_13]])
+// CHECK-NEXT:  %[[log_plus_one_1:[^ ]+]] = f64[] log-plus-one(%[[multiply_25]])
+// CHECK-NEXT:  %[[select_14:[^ ]+]] = f64[] select(%[[and_7]], %[[subtract_4]], %[[log_plus_one_1]])
+// CHECK-NEXT:  %[[multiply_26:[^ ]+]] = f64[] multiply(%[[sign_1]], %[[select_14]])
+// CHECK-NEXT:  %[[constant_27:[^ ]+]] = f64[] constant(0.25)
+// CHECK-NEXT:  %[[multiply_27:[^ ]+]] = f64[] multiply(%[[multiply_26]], %[[constant_27]])
+// CHECK-NEXT:  %[[select_15:[^ ]+]] = f64[] select(%[[and_8]], %[[constant_16]], %[[multiply_27]])
+// CHECK-NEXT:  %[[multiply_29:[^ ]+]] = f64[] multiply(%[[constant_18]], %[[imag_4]])
+// CHECK-NEXT:  %[[add_7:[^ ]+]] = f64[] add(%[[constant_17]], %[[abs_7]])
+// CHECK-NEXT:  %[[multiply_30:[^ ]+]] = f64[] multiply(%[[subtract_3]], %[[add_7]])
+// CHECK-NEXT:  %[[subtract_5:[^ ]+]] = f64[] subtract(%[[multiply_30]], %[[multiply_16]])
+// CHECK-NEXT:  %[[atan2_1:[^ ]+]] = f64[] atan2(%[[multiply_29]], %[[subtract_5]])
+// CHECK-NEXT:  %[[compare_29:[^ ]+]] = pred[] compare(%[[imag_4]], %[[imag_4]]), direction=NE
+// CHECK-NEXT:  %[[compare_30:[^ ]+]] = pred[] compare(%[[real_4]], %[[real_4]]), direction=NE
+// CHECK-NEXT:  %[[abs_13:[^ ]+]] = f64[] abs(%[[imag_4]])
+// CHECK-NEXT:  %[[constant_30:[^ ]+]] = f64[] constant(inf)
+// CHECK-NEXT:  %[[compare_31:[^ ]+]] = pred[] compare(%[[abs_13]], %[[constant_30]]), direction=EQ
+// CHECK-NEXT:  %[[not_3:[^ ]+]] = pred[] not(%[[compare_31]])
+// CHECK-NEXT:  %[[and_9:[^ ]+]] = pred[] and(%[[compare_30]], %[[not_3]])
+// CHECK-NEXT:  %[[or_5:[^ ]+]] = pred[] or(%[[compare_29]], %[[and_9]])
+// CHECK-NEXT:  %[[compare_28:[^ ]+]] = pred[] compare(%[[imag_4]], %[[imag_4]]), direction=NE
+// CHECK-NEXT:  %[[select_17:[^ ]+]] = f64[] select(%[[compare_28]], %[[imag_4]], %[[real_4]])
+// CHECK-NEXT:  %[[bitcast_convert_1:[^ ]+]] = s64[] bitcast-convert(%[[imag_4]])
+// CHECK-NEXT:  %[[constant_29:[^ ]+]] = s64[] constant(0)
+// CHECK-NEXT:  %[[compare_27:[^ ]+]] = pred[] compare(%[[bitcast_convert_1]], %[[constant_29]]), direction=LT
+// CHECK-NEXT:  %[[negate_4:[^ ]+]] = f64[] negate(%[[constant_17]])
+// CHECK-NEXT:  %[[select_16:[^ ]+]] = f64[] select(%[[compare_27]], %[[negate_4]], %[[constant_17]])
+// CHECK-NEXT:  %[[constant_28:[^ ]+]] = f64[] constant(3.1415926535897931)
+// CHECK-NEXT:  %[[multiply_28:[^ ]+]] = f64[] multiply(%[[select_16]], %[[constant_28]])
+// CHECK-NEXT:  %[[select_18:[^ ]+]] = f64[] select(%[[or_5]], %[[select_17]], %[[multiply_28]])
+// CHECK-NEXT:  %[[select_19:[^ ]+]] = f64[] select(%[[not_2]], %[[atan2_1]], %[[select_18]])
+// CHECK-NEXT:  %[[constant_31:[^ ]+]] = f64[] constant(0.5)
+// CHECK-NEXT:  %[[multiply_31:[^ ]+]] = f64[] multiply(%[[select_19]], %[[constant_31]])
+// CHECK-NEXT:  %[[complex_4:[^ ]+]] = c128[] complex(%[[select_15]], %[[multiply_31]])
+// CHECK-NEXT:  %[[imag_5:[^ ]+]] = f64[] imag(%[[complex_4]])
+// CHECK-NEXT:  %[[real_5:[^ ]+]] = f64[] real(%[[complex_4]])
+// CHECK-NEXT:  %[[negate_5:[^ ]+]] = f64[] negate(%[[real_5]])
+// CHECK-NEXT:  ROOT %[[complex_5:[^ ]+]] = c128[] complex(%[[imag_5]], %[[negate_5]])
 
 // CHECK:       ENTRY %[[$main_3:[^ ]+]]
 // CHECK-NEXT:  %[[Arg_0_1:[^ ]+]] = c128[] parameter(0)
 // CHECK-NEXT:  %[[custom_call_2:[^ ]+]] = c128[] custom-call(%[[Arg_0_1]]), custom_call_target="xla_builder.math.Atan"
-// CHECK-NEXT:  ROOT %[[custom_call:[^ ]+]] = c128[] custom-call(%[[Arg_0_1]]), custom_call_target="xla_builder.math.Atan", called_computations={%[[$xla_builder_math_Atan_4]]}
+// CHECK-NEXT:  ROOT %[[custom_call:[^ ]+]] = c128[] custom-call(%[[Arg_0_1]]), custom_call_target="xla_builder.math.Atan", called_computations={%[[$xla_builder_math_Atan_1]]}
 
 HloModule atan_complex128, entry_computation_layout={(c128[])->c128[]}
 

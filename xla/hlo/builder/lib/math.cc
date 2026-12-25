@@ -1209,7 +1209,25 @@ XlaOp Asin(XlaOp x, const std::optional<ResultAccuracy>& result_accuracy) {
   return x.builder()->UnaryOp(HloOpcode::kAsin, x, result_accuracy);
 }
 
-XlaOp Atan(XlaOp x) { return Atan2(x, ScalarLike(x, 1.0)); }
+// Computes the arc tangent of 'x'. Complex inputs delegate to AtanhComplex to
+// avoid cancellation and overflow at large magnitudes; real inputs use
+// Atan2(x, 1).
+XlaOp Atan(XlaOp x) {
+  XlaBuilder* b = x.builder();
+  return b->ReportErrorOrReturn([&]() -> absl::StatusOr<XlaOp> {
+    ABSL_ASSIGN_OR_RETURN(Shape shape, b->GetShape(x));
+    if (primitive_util::IsComplexType(shape.element_type())) {
+      // Compute atan(z) = -i * atanh(i * z) component-wise to avoid spurious
+      // NaNs when multiplying i by complex infinities.
+      XlaOp iz = Complex(-Imag(x), Real(x));
+      XlaOp w = shape.element_type() == C64
+                    ? math_impl::AtanhComplex<float>(iz)
+                    : math_impl::AtanhComplex<double>(iz);
+      return Complex(Imag(w), -Real(w));
+    }
+    return Atan2(x, ScalarLike(x, 1.0));
+  });
+}
 
 // Hyperbolic trigonometric functions.
 
@@ -1288,13 +1306,19 @@ XlaOp Asinh(XlaOp x, const std::optional<ResultAccuracy>& result_accuracy,
       auto x_im = Imag(x);
       auto z = Asin(Complex(x_im, -x_re));
       auto z_im = Imag(z);
-      // when abs(x.imag) > 1 and x.real == 0, select correct branch
-      // from Asin(Complex(x.imag, -0)) result (assuming x.real is +0,
-      // the imaginary part of the argument to Asin approaches 0 from
-      // the negative side):
+      // When x.real is +0.0 (all-zero bits), AsinComplex treats -0.0 as
+      // non-negative and returns +0.0 (or +acosh(|x.imag|) on the branch cut),
+      // so negating z_im would flip +0.0 to -0.0. Keep real(asinh) non-negative
+      // for x.real == +0.0 and on the branch cut (x.real == +/-0, |x.imag| > 1)
+      // to match CHLO while leaving asinh(-0.0 + i*y) unchanged for |y| <= 1.
+      const PrimitiveType int_type = shape.element_type() == C64 ? S32 : S64;
+      XlaOp x_re_bits = BitcastConvertType(x_re, int_type);
+      XlaOp x_re_is_pos_zero = Eq(x_re_bits, ScalarLike(x_re_bits, 0));
       auto on_branch_cut = And(Eq(x_re, ScalarLike(x_re, 0)),
                                Gt(Abs(x_im), ScalarLike(x_im, 1)));
-      return Complex(Select(on_branch_cut, z_im, -z_im), Real(z));
+      return Complex(
+          Select(Or(x_re_is_pos_zero, on_branch_cut), Abs(z_im), -z_im),
+          Real(z));
     }
     // For small x, sqrt(x**2 + 1) will evaluate to 1 due to floating point
     // arithmetic. However, we would like to retain the low order term of this,
