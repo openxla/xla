@@ -342,6 +342,81 @@ static absl::Status ReduceScatterOp(
 }
 
 //===----------------------------------------------------------------------===//
+// Broadcast
+//===----------------------------------------------------------------------===//
+
+struct BroadcastParticipant {
+  size_t rank;
+  RankId root;
+  PrimitiveType dtype;
+  size_t count;
+  se::DeviceAddressBase src;
+  se::DeviceAddressBase dest;
+};
+
+struct BroadcastPlan {
+  std::vector<BroadcastParticipant> participants;
+  size_t root;
+  size_t bytes;
+};
+
+absl::StatusOr<BroadcastPlan> PrepareBroadcast(
+    absl::Span<BroadcastParticipant*> arrivals) {
+  auto participants = CollectParticipants(arrivals);
+  const auto& first = participants.front();
+  if (first.root.value() < 0 ||
+      static_cast<uint64_t>(first.root.value()) >= participants.size() ||
+      !primitive_util::IsArrayType(first.dtype) ||
+      primitive_util::IsSubByteNonPredType(first.dtype)) {
+    return absl::InvalidArgumentError("Invalid broadcast root or datatype");
+  }
+  const auto root = static_cast<size_t>(first.root.value());
+  const auto& source = participants[root].src;
+  const size_t width = primitive_util::ByteWidth(first.dtype);
+  for (const auto& peer : participants) {
+    if (peer.root != first.root || peer.dtype != first.dtype ||
+        peer.count != first.count) {
+      return absl::InvalidArgumentError("Inconsistent broadcast descriptors");
+    }
+    if (peer.count > peer.dest.size() / width ||
+        (peer.count != 0 && !peer.dest.opaque())) {
+      return absl::InvalidArgumentError("Invalid broadcast destination");
+    }
+  }
+  if (first.count > source.size() / width ||
+      (first.count != 0 && !source.opaque())) {
+    return absl::InvalidArgumentError("Invalid broadcast source");
+  }
+  const size_t bytes = first.count * width;
+  return BroadcastPlan{std::move(participants), root, bytes};
+}
+
+class BroadcastOperation {
+ public:
+  explicit BroadcastOperation(BroadcastPlan plan)
+      : root_(plan.root),
+        bytes_(plan.bytes),
+        participants_(std::move(plan.participants)) {}
+
+  absl::Status CopyToPeer(size_t rank) {
+    return participants_.Invoke(
+        [this](absl::Span<const BroadcastParticipant> peers, size_t rank) {
+          if (rank != root_ && bytes_ != 0) {
+            std::memcpy(peers[rank].dest.opaque(), peers[root_].src.opaque(),
+                        bytes_);
+          }
+          return absl::OkStatus();
+        },
+        rank);
+  }
+
+ private:
+  const size_t root_;
+  const size_t bytes_;
+  OpParticipants<BroadcastParticipant> participants_;
+};
+
+//===----------------------------------------------------------------------===//
 // AllGather
 //===----------------------------------------------------------------------===//
 
@@ -510,6 +585,32 @@ Future<> InProcessCommunicator::AllToAll(
   ABSL_RETURN_IF_ERROR(op->Invoke(AllToAllOp, rank_, num_bytes));
 
   return Future<>(absl::OkStatus());
+}
+
+Future<> InProcessCommunicator::Broadcast(se::DeviceAddressBase send_buffer,
+                                          se::DeviceAddressBase recv_buffer,
+                                          PrimitiveType dtype, size_t count,
+                                          RankId root,
+                                          const Executor& executor) {
+  ABSL_ASSIGN_OR_RETURN(auto cpu_executor, CpuCollectives::TryCast(&executor));
+  const auto& key = cpu_executor->rendezvous_key();
+  BroadcastParticipant participant{rank_, root,        dtype,
+                                   count, send_buffer, recv_buffer};
+  ABSL_ASSIGN_OR_RETURN(
+      auto op, Rendezvous<BroadcastOperation>(
+                   absl::StrCat("broadcast ", key.ToString()), key, participant,
+                   key.num_local_participants, PrepareBroadcast,
+                   WarnStuckTimeout(), TerminateTimeout()));
+  ABSL_RETURN_IF_ERROR(op->CopyToPeer(rank_));
+
+  // All peers have finished reading the root buffer before it can be
+  // overwritten by a partially overlapping local destination.
+  if (rank_ == static_cast<size_t>(root.value()) && count != 0 &&
+      send_buffer.opaque() != recv_buffer.opaque()) {
+    std::memmove(recv_buffer.opaque(), send_buffer.opaque(),
+                 count * primitive_util::ByteWidth(dtype));
+  }
+  return absl::OkStatus();
 }
 
 Future<> InProcessCommunicator::AllGather(se::DeviceAddressBase send_buffer,

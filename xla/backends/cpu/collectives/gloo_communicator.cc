@@ -40,6 +40,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "gloo/allgather.h"
 #include "gloo/allreduce.h"
+#include "gloo/broadcast.h"
 #include "gloo/context.h"
 #include "gloo/math.h"
 #include "gloo/transport/device.h"
@@ -468,6 +469,50 @@ Future<> GlooCommunicator::AllGather(se::DeviceAddressBase send_buffer,
   } catch (std::exception& e) {
     return absl::UnknownError(
         absl::StrCat("Gloo AllGather failed: ", e.what()));
+  }
+  return absl::OkStatus();
+}
+
+Future<> GlooCommunicator::Broadcast(se::DeviceAddressBase send_buffer,
+                                     se::DeviceAddressBase recv_buffer,
+                                     PrimitiveType dtype, size_t count,
+                                     RankId root, const Executor& executor) {
+  ABSL_ASSIGN_OR_RETURN(auto cpu_executor, CpuCollectives::TryCast(&executor));
+  if (root.value() < 0 || static_cast<uint64_t>(root.value()) >= num_ranks_) {
+    return absl::InvalidArgumentError("Broadcast root is outside the clique");
+  }
+  if (!primitive_util::IsArrayType(dtype) ||
+      primitive_util::IsSubByteNonPredType(dtype)) {
+    return absl::InvalidArgumentError("Invalid broadcast datatype");
+  }
+  const size_t width = primitive_util::ByteWidth(dtype);
+  const bool is_root = rank_ == static_cast<size_t>(root.value());
+  if (count > recv_buffer.size() / width ||
+      (is_root && count > send_buffer.size() / width)) {
+    return absl::InvalidArgumentError("Broadcast buffer is too small");
+  }
+  if (count == 0) {
+    return absl::OkStatus();
+  }
+  if (!recv_buffer.opaque() || (is_root && !send_buffer.opaque())) {
+    return absl::InvalidArgumentError("Null broadcast buffer");
+  }
+  const size_t bytes = count * width;
+  if (is_root && send_buffer.opaque() != recv_buffer.opaque()) {
+    std::memmove(recv_buffer.opaque(), send_buffer.opaque(), bytes);
+  }
+
+  try {
+    const uint32_t tag = NextTag(cpu_executor->rendezvous_key());
+    gloo::BroadcastOptions options(context_);
+    options.setRoot(root.value());
+    options.setTag(tag);
+    options.setTimeout(absl::ToChronoMilliseconds(cpu_executor->timeout()));
+    options.setOutput(static_cast<char*>(recv_buffer.opaque()), bytes);
+    gloo::broadcast(options);
+  } catch (const std::exception& e) {
+    return absl::UnknownError(
+        absl::StrCat("Gloo broadcast failed: ", e.what()));
   }
   return absl::OkStatus();
 }
