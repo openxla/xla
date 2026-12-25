@@ -556,6 +556,61 @@ TEST_F(CoalescingTest, DynamicSlice) {
               ElementsAre(true, true, true, true));
 }
 
+TEST_F(CoalescingTest, InPlaceDynamicUpdateSlice) {
+  absl::string_view ir = R"(
+    HloModule module
+    fusion {
+      %in = f32[20,30] parameter(0)
+      %updates = f32[5,6] parameter(1)
+      %i0 = s32[] parameter(2)
+      %i1 = s32[] parameter(3)
+      ROOT %updated = f32[20,30] dynamic-update-slice(f32[20,30] %in,
+        f32[5,6] %updates, s32[] %i0, s32[] %i1)
+    }
+    ENTRY entry {
+      %in = f32[20,30] parameter(0)
+      %updates = f32[5,6] parameter(1)
+      %i0 = s32[] parameter(2)
+      %i1 = s32[] parameter(3)
+      ROOT %fusion = f32[20,30] fusion(%in, %updates, %i0, %i1), kind=kLoop,
+        calls=fusion
+  })";
+  // The fusion is emitted in place: the threads read the update in row-major
+  // order, and the indexing of the updated buffer is undefined.
+  EXPECT_THAT(IsReadCoalescedPerOperand(ir),
+              ElementsAre(false, true, true, true));
+}
+
+TEST_F(CoalescingTest, BitcastOfInPlaceDynamicUpdateSlice) {
+  absl::string_view ir = R"(
+    HloModule module
+    fusion {
+      %in = f32[20,30] parameter(0)
+      %updates = f32[5,6] parameter(1)
+      %i0 = s32[] parameter(2)
+      %i1 = s32[] parameter(3)
+      %updated = f32[20,30] dynamic-update-slice(f32[20,30] %in,
+        f32[5,6] %updates, s32[] %i0, s32[] %i1)
+      ROOT %bitcast = f32[600] bitcast(f32[20,30] %updated)
+    }
+    ENTRY entry {
+      %in = f32[20,30] parameter(0)
+      %updates = f32[5,6] parameter(1)
+      %i0 = s32[] parameter(2)
+      %i1 = s32[] parameter(3)
+      ROOT %fusion = f32[600] fusion(%in, %updates, %i0, %i1), kind=kLoop,
+        calls=fusion
+  })";
+  // The fusion is emitted in place, and the hero of its root is the bitcast,
+  // whose operand is the updated buffer. Its indexing is undefined, so neither
+  // of the array operands is known to be read coalesced. A map written for the
+  // update would be written past the end of the emitter's result, which this
+  // test detects only as a memory error (a crash, ASan or a hardened standard
+  // library).
+  EXPECT_THAT(IsReadCoalescedPerOperand(ir),
+              ElementsAre(false, false, true, true));
+}
+
 TEST_F(CoalescingTest, UnusedParameter) {
   Shape shape = ShapeUtil::MakeShape(F32, {100000});
 
