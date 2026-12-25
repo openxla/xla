@@ -15,8 +15,8 @@ limitations under the License.
 
 #include <memory>
 
+#include "xla/backends/cpu/cpu_compiler.h"
 #include "xla/service/compiler.h"
-#include "xla/service/cpu/cpu_compiler.h"
 #include "xla/stream_executor/host/host_platform_id.h"
 
 static bool InitModule() {

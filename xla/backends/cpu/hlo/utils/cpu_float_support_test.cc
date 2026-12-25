@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/service/cpu/cpu_float_support.h"
+#include "xla/backends/cpu/hlo/utils/cpu_float_support.h"
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
