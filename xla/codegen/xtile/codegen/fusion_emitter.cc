@@ -15,7 +15,6 @@ limitations under the License.
 
 #include "xla/codegen/xtile/codegen/fusion_emitter.h"
 
-#include <algorithm>
 #include <complex>
 #include <cstdint>
 #include <iterator>
