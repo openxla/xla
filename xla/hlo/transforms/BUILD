@@ -2136,6 +2136,7 @@ cc_library(
         "//xla/hlo/transforms/collectives:collective_permute_cycle",
         "//xla/service:collective_ops_utils",
         "//xla/service:hlo_module_config",
+        "//xla/service:hlo_proto_cc",
         "//xla/service:matmul_indexing_utils",
         "//xla/service:shape_inference",
         "//xla/service:source_target_pairs",
