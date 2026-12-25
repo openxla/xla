@@ -23,6 +23,7 @@ limitations under the License.
 #include "absl/status/status_matchers.h"
 #include "absl/strings/string_view.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
+#include "xla/backends/gpu/hlo/transforms/collectives/collective_ops_utils.h"
 #include "xla/backends/gpu/tests/multi_process_gpu_test_base.h"
 #include "xla/debug_options_flags.h"
 #include "xla/hlo/builder/xla_computation.h"
@@ -33,6 +34,7 @@ limitations under the License.
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
+#include "xla/pjrt/gpu/se_gpu_topology_description.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_executable.h"
@@ -63,10 +65,15 @@ TEST_F(AllReduceMultiProcessE2ETest, OneShotAllReduce2Processes) {
                                                      ->IsAtLeastAmpere()) {
     GTEST_SKIP() << "One-shot all-reduce requires Ampere+ for CUDA.";
   }
-  if (!desc.gpu_compute_capability().IsCuda()) {
-    // Cross-host one-shot collectives read peer pointers out of an
-    // NCCL load/store-accessible window, which only exists on CUDA.
-    GTEST_SKIP() << "Cross-host one-shot collectives require CUDA.";
+  ASSERT_OK_AND_ASSIGN(const PjRtTopologyDescription* topology,
+                       client()->GetTopologyDescription());
+  const auto* gpu_topology =
+      dynamic_cast<const StreamExecutorGpuTopologyDescription*>(topology);
+  ASSERT_NE(gpu_topology, nullptr);
+  // One-shot collectives read peer pointers out of a
+  // load/store-accessible symmetric memory window.
+  if (!gpu::IsLsaPossible(gpu_topology->gpu_topology())) {
+    GTEST_SKIP() << "One-shot all-reduce requires LSA symmetric memory.";
   }
 
   ASSERT_EQ(client()->addressable_device_count(), 1);
