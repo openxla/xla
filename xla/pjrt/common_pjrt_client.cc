@@ -36,6 +36,7 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/base/attributes.h"
+#include "absl/base/call_once.h"
 #include "absl/base/casts.h"
 #include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
@@ -125,29 +126,98 @@ limitations under the License.
 #include "xla/xla_data.pb.h"
 
 namespace xla {
-namespace {
 
-// Wraps an AsyncWorkRunner so tasks run with denormal flushing disabled.
-// tsl::thread::ThreadPool enables ScopedFlushDenormal (FTZ+DAZ), which loses
-// subnormal low terms during F64 <-> EF57 conversions.
-// TODO(phawkins): Add support for non-FTZ semantics to tsl::thread::ThreadPool
-// and remove this wrapper.
-class DontFlushDenormalAsyncWorkRunner final : public AsyncWorkRunner {
+// Lazily creates a bounded `ThreadPoolAsyncWorkRunner` for one NUMA node (or
+// no affinity) and runs tasks with denormal flushing disabled.
+class LinearizeWorkRunners::Entry final : public AsyncWorkRunner {
  public:
-  explicit DontFlushDenormalAsyncWorkRunner(
-      std::unique_ptr<AsyncWorkRunner> runner)
-      : runner_(std::move(runner)) {}
+  Entry(int max_threads_per_numa_node, int numa_node)
+      : max_threads_per_numa_node_(max_threads_per_numa_node),
+        numa_node_(numa_node),
+        c_runner_(WrapAsyncWorkRunner(this)),
+        initialized_(false) {}
+
+  PjRtAsyncWorkRunnerInterface* c_runner() const { return c_runner_.get(); }
 
   void Execute(Task task) override {
+    absl::call_once(init_once_, [this]() {
+      tsl::ThreadOptions opts;
+      opts.numa_node = numa_node_;
+      const int num_threads = std::clamp(tsl::port::MaxParallelism(numa_node_),
+                                         1, max_threads_per_numa_node_);
+      const std::string name =
+          numa_node_ >= 0 ? absl::StrCat("pjrt_linearize_numa_", numa_node_)
+                          : "pjrt_linearize";
+      runner_ = MakeThreadPoolAsyncWorkRunner(tsl::Env::Default(), name,
+                                              num_threads, opts);
+      initialized_.store(true, std::memory_order_release);
+    });
     runner_->Execute([task = std::move(task)]() mutable {
+      // tsl::thread::ThreadPool enables ScopedFlushDenormal (FTZ+DAZ), which
+      // loses subnormal low terms during F64 <-> EF57 conversions.
+      // TODO(phawkins): Add support for non-FTZ semantics to
+      // tsl::thread::ThreadPool and remove this guard.
       tsl::port::ScopedDontFlushDenormal dont_flush;
       std::move(task)();
     });
   }
 
+  void Quiesce() override {
+    if (initialized_.load(std::memory_order_acquire)) {
+      runner_->Quiesce();
+    }
+  }
+
  private:
-  std::unique_ptr<AsyncWorkRunner> runner_;
+  const int max_threads_per_numa_node_;
+  const int numa_node_;
+  PjRtAsyncWorkRunnerRef c_runner_;
+  absl::once_flag init_once_;
+  std::unique_ptr<ThreadPoolAsyncWorkRunner> runner_;
+  std::atomic<bool> initialized_;
 };
+
+LinearizeWorkRunners::LinearizeWorkRunners(int max_threads_per_numa_node)
+    : max_threads_per_numa_node_(std::max(1, max_threads_per_numa_node)),
+      numa_enabled_(tsl::port::NUMAEnabled()) {}
+
+LinearizeWorkRunners::~LinearizeWorkRunners() { Quiesce(); }
+
+LinearizeWorkRunners::Entry* LinearizeWorkRunners::GetEntry(int numa_node) {
+  const int node = (numa_enabled_ && numa_node >= 0)
+                       ? numa_node
+                       : tsl::port::kNUMANoAffinity;
+  absl::MutexLock lock(mu_);
+  std::unique_ptr<Entry>& entry = entries_[node];
+  if (entry == nullptr) {
+    entry = std::make_unique<Entry>(max_threads_per_numa_node_, node);
+  }
+  return entry.get();
+}
+
+AsyncWorkRunner* LinearizeWorkRunners::Get(int numa_node) {
+  return GetEntry(numa_node);
+}
+
+PjRtAsyncWorkRunnerInterface* LinearizeWorkRunners::GetC(int numa_node) {
+  return GetEntry(numa_node)->c_runner();
+}
+
+void LinearizeWorkRunners::Quiesce() {
+  // Snapshot outside the wait so running tasks can still call `Get()`.
+  absl::InlinedVector<Entry*, 4> entries;
+  {
+    absl::MutexLock lock(mu_);
+    for (const auto& [node, entry] : entries_) {
+      entries.push_back(entry.get());
+    }
+  }
+  for (Entry* entry : entries) {
+    entry->Quiesce();
+  }
+}
+
+namespace {
 
 class CommonHostMemoryForDeviceManager : public PjRtHostMemoryForDeviceManager {
  public:
@@ -905,17 +975,25 @@ static void DelinearizeWhenReady(
       promise.Set(*error);
       return;
     }
+    const size_t input_bytes = staging_buffer->const_data().size();
     auto run_delinearize = [client, staging_buffer, memory_space, shape,
                             literal, context = std::move(context),
                             promise = std::move(promise)]() mutable {
       tsl::WithContext wc(context);
       absl::Span<const uint8_t> input_data = staging_buffer->const_data();
-      absl::Status status =
-          client->Delinearize(input_data, shape, literal, memory_space);
+      absl::Status status;
+      {
+        tsl::port::ScopedDontFlushDenormal dont_flush;
+        status = client->Delinearize(input_data, shape, literal, memory_space);
+      }
       staging_buffer.reset();
       promise.Set(status);
     };
-    AsyncWorkRunner* runner = client->GetLinearizeWorkRunner(memory_space);
+    // Keep small delinearizations off the bounded bulk transfer pool so they do
+    // not queue behind large transfers or spawn pool threads unnecessarily.
+    AsyncWorkRunner* runner = input_bytes > kMaxInlineHostTransferBytes
+                                  ? client->GetLinearizeWorkRunner(memory_space)
+                                  : client->async_work_runner();
     if (runner != nullptr) {
       runner->Execute(std::move(run_delinearize));
     } else {
@@ -1043,12 +1121,16 @@ std::shared_ptr<TransposePlan> CommonPjRtClient::CreateChunkedTransposePlan(
 
 AsyncWorkRunner* CommonPjRtClient::GetLinearizeWorkRunner(
     const PjRtMemorySpace* memory_space) const {
-  const int numa_node =
-      raw_client_->GetNumaNode(memory_space->devices()[0]->local_device_id());
-  if (numa_node >= 0 &&
-      static_cast<size_t>(numa_node) < linearize_work_runners_.size()) {
-    DCHECK(linearize_work_runners_[numa_node] != nullptr);
-    return linearize_work_runners_[numa_node].get();
+  PjRtAsyncWorkRunnerInterface* runner = raw_client_->linearize_work_runner(
+      raw_client_->GetNumaNode(memory_space->devices()[0]->local_device_id()));
+  if (runner != nullptr) {
+    if (AsyncWorkRunner* cpp = runner->AsAsyncWorkRunner(); cpp != nullptr) {
+      return cpp;
+    }
+    if (auto it = owned_c_api_work_runners_.find(runner);
+        it != owned_c_api_work_runners_.end()) {
+      return it->second.get();
+    }
   }
   return async_work_runner();
 }
@@ -1907,7 +1989,6 @@ absl::StatusOr<PjRtDeviceEventRef> CommonPjRtClient::LinearizeIntoImpl(
             raw_buffer));
     // Linearize tiny transfers inline in the caller when staging credit is
     // immediately available, avoiding thread-pool handoff overhead.
-    constexpr int64_t kMaxInlineLinearizeBytes = 64 * 1024;
     // TODO(parkers): IsCpuId because the linearization pool shares with the
     // execute pool on cpu, so we have potential deadlocks.
     if (host_buffer_semantics ==
@@ -1915,7 +1996,7 @@ absl::StatusOr<PjRtDeviceEventRef> CommonPjRtClient::LinearizeIntoImpl(
         IsCpuId(platform_id()) ||
         memory_space->kind_id() == UnpinnedHostMemorySpace::kKindId ||
         (reservation.IsAvailable() &&
-         raw_buffer->GetOnDeviceSizeInBytes() <= kMaxInlineLinearizeBytes)) {
+         raw_buffer->GetOnDeviceSizeInBytes() <= kMaxInlineHostTransferBytes)) {
       if (!reservation.IsAvailable()) {
         tsl::BlockUntilReady(reservation.GetAsyncValue());
       }
@@ -7855,11 +7936,7 @@ bool CommonPjRtClient::RequiresRuntimeShapeMetadata(
 namespace {
 
 std::unique_ptr<AsyncWorkRunner> MaybeWrapAsyncWorkRunner(
-    PjRtRawClientInterface* raw_client) {
-  if (raw_client == nullptr) {
-    return nullptr;
-  }
-  PjRtAsyncWorkRunnerInterface* runner = raw_client->async_work_runner();
+    PjRtAsyncWorkRunnerInterface* runner) {
   if (runner == nullptr || runner->AsAsyncWorkRunner() != nullptr) {
     return nullptr;
   }
@@ -7902,7 +7979,8 @@ CommonPjRtClient::CommonPjRtClient(CommonPjRtClientArgs args)
       plugin_attributes_(std::move(args.plugin_attributes)),
       kv_store_(std::move(args.kv_store)),
       raw_client_(std::move(args.raw_client)),
-      owned_async_work_runner_(MaybeWrapAsyncWorkRunner(raw_client_.get())),
+      owned_async_work_runner_(MaybeWrapAsyncWorkRunner(
+          raw_client_ != nullptr ? raw_client_->async_work_runner() : nullptr)),
       async_work_runner_(
           owned_async_work_runner_ != nullptr
               ? owned_async_work_runner_.get()
@@ -8016,28 +8094,12 @@ void CommonPjRtClient::AttachDevices(
     memory_spaces_.push_back(memory_space.get());
   }
 
-  if (IsTpuId(platform_id()) && tsl::port::NUMAEnabled()) {
-    constexpr int kMaxLinearizeThreadsPerNumaNode = 16;
-    for (const PjRtDevice* device : addressable_devices_) {
-      const int node = raw_client_->GetNumaNode(device->local_device_id());
-      if (node < 0) {
-        continue;
-      }
-      if (static_cast<size_t>(node) >= linearize_work_runners_.size()) {
-        linearize_work_runners_.resize(static_cast<size_t>(node) + 1);
-      }
-      if (linearize_work_runners_[node] == nullptr) {
-        tsl::ThreadOptions opts;
-        opts.numa_node = node;
-        const int num_threads = std::clamp(tsl::port::MaxParallelism(node), 1,
-                                           kMaxLinearizeThreadsPerNumaNode);
-        linearize_work_runners_[node] =
-            std::make_unique<DontFlushDenormalAsyncWorkRunner>(
-                MakeThreadPoolAsyncWorkRunner(
-                    tsl::Env::Default(),
-                    absl::StrCat("pjrt_linearize_numa_", node), num_threads,
-                    opts));
-      }
+  for (const PjRtDevice* device : addressable_devices_) {
+    PjRtAsyncWorkRunnerInterface* runner = raw_client_->linearize_work_runner(
+        raw_client_->GetNumaNode(device->local_device_id()));
+    if (std::unique_ptr<AsyncWorkRunner> wrapped =
+            MaybeWrapAsyncWorkRunner(runner)) {
+      owned_c_api_work_runners_.try_emplace(runner, std::move(wrapped));
     }
   }
 }

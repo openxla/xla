@@ -336,13 +336,14 @@ PjRtStreamExecutorRawClient::PjRtStreamExecutorRawClient(
         "pjrt_async_work_runner", {/*stack_size=*/512 * 1024});
   }
   c_async_work_runner_ = WrapAsyncWorkRunner(async_work_runner_.get());
+  linearize_work_runners_ = std::make_unique<LinearizeWorkRunners>();
   for (const auto& state : local_device_states_) {
     CHECK(state != nullptr);
     local_device_states_by_id_[state->local_device_id()] = state.get();
   }
 }
 
-PjRtStreamExecutorRawClient::~PjRtStreamExecutorRawClient() {
+void PjRtStreamExecutorRawClient::Quiesce() {
   // Properly quiesce async_dispatch_thread on all local devices.
   for (const auto& local_device_state : local_device_states_) {
     if (local_device_state != nullptr &&
@@ -350,6 +351,19 @@ PjRtStreamExecutorRawClient::~PjRtStreamExecutorRawClient() {
       local_device_state->async_dispatch_thread()->Drain();
     }
   }
+  // Drain async dispatch tasks before draining the linearization pools (whose
+  // tasks may post completions back to async_work_runner()), then drain those
+  // completions. Callers must not rely on completions chaining further host
+  // transfers during teardown.
+  if (async_work_runner_ != nullptr) {
+    async_work_runner_->Quiesce();
+    linearize_work_runners_->Quiesce();
+    async_work_runner_->Quiesce();
+  }
+}
+
+PjRtStreamExecutorRawClient::~PjRtStreamExecutorRawClient() {
+  PjRtStreamExecutorRawClient::Quiesce();
 }
 
 namespace {

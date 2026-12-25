@@ -34,6 +34,12 @@ class AsyncWorkRunner : public tsl::Executor {
   AsyncWorkRunner() = default;
   ~AsyncWorkRunner() override = default;
 
+  // Blocks until all queued and running tasks (including tasks they enqueue
+  // onto this runner) have finished and destroyed their captures. Defaults to a
+  // no-op for subclasses that do not support draining independently of
+  // destruction.
+  virtual void Quiesce() {}
+
   // Executes `task` when all dependencies become ready.
   void ExecuteWhenReady(
       absl::Span<const tsl::RCReference<tsl::AsyncValue>> dependencies,

@@ -111,6 +111,8 @@ class PjRtCpuRawClient : public PjRtRawClient {
 
   ~PjRtCpuRawClient() override;
 
+  void Quiesce() override;
+
   const std::function<void(HloModuleConfig&)>& customize_hlo_module_config()
       const {
     return customize_hlo_module_config_;
@@ -128,6 +130,11 @@ class PjRtCpuRawClient : public PjRtRawClient {
 
   PjRtAsyncWorkRunnerInterface* c_async_work_runner() const override {
     return c_async_work_runner_.get();
+  }
+
+  PjRtAsyncWorkRunnerInterface* c_linearize_work_runner(
+      int numa_node) const override {
+    return linearize_work_runners_->GetC(numa_node);
   }
 
   PjRtHostMemoryAllocatorInterface* c_host_memory_allocator() const override {
@@ -333,6 +340,9 @@ class PjRtCpuRawClient : public PjRtRawClient {
   std::unique_ptr<tsl::thread::ThreadPool> compile_thread_pool_;
   std::unique_ptr<ThreadPoolAsyncWorkRunner> execute_work_runner_;
   std::unique_ptr<ThreadPoolAsyncWorkRunner> async_work_runner_;
+  // Declared after `async_work_runner_` so in-flight tasks finish
+  // and post their completions before `async_work_runner_` is destroyed.
+  std::unique_ptr<LinearizeWorkRunners> linearize_work_runners_;
 };
 
 // Standalone factory that creates a CommonPjRtClient for CPU using the
