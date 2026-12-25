@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/stream_executor/cuda/cuda_executor.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -35,15 +36,23 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include "absl/cleanup/cleanup.h"
+#include "absl/functional/any_invocable.h"
+#include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"  // IWYU pragma: keep
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/mutex.h"
+#include "absl/synchronization/notification.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "third_party/gpus/cuda/include/cuda.h"
 #include "xla/debug_options_flags.h"
 #include "xla/stream_executor/activate_context.h"
+#include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
+#include "xla/stream_executor/cuda/cuda_device_allocator.h"
 #include "xla/stream_executor/cuda/cuda_kernel.h"
 #include "xla/stream_executor/cuda/cuda_platform.h"
 #include "xla/stream_executor/cuda/cuda_platform_id.h"
@@ -60,7 +69,10 @@ limitations under the License.
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/platform_manager.h"
 #include "xla/stream_executor/semantic_version.h"
+#include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
+#include "xla/stream_executor/trace_command_buffer_factory.h"
+#include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/util/command_line_flags.h"
 #include "xla/xla.pb.h"
@@ -716,6 +728,295 @@ TEST(CudaExecutorTest, ExportDmaBufRejectsEmptyRange) {
                                             : absl::StatusCode::kUnimplemented;
   EXPECT_THAT(cuda_executor->ExportDmaBuf(DeviceAddressBase()),
               StatusIs(expected_code));
+}
+
+TEST(CudaExecutorTest, NestedEnterStreamCaptureDoesNotDeadlockWithSync) {
+  ASSERT_OK_AND_ASSIGN(Platform * platform,
+                       PlatformManager::PlatformWithName("CUDA"));
+  ASSERT_OK_AND_ASSIGN(StreamExecutor * executor,
+                       platform->ExecutorForDevice(0));
+  auto* cuda_executor = dynamic_cast<CudaExecutor*>(executor);
+  ASSERT_NE(cuda_executor, nullptr);
+
+  CudaDeviceAllocator::CaptureToken outer_token =
+      cuda_executor->EnterStreamCapture();
+  std::unique_ptr<tsl::Thread> sync_thread(tsl::Env::Default()->StartThread(
+      tsl::ThreadOptions(), "sync_thread",
+      [&]() { EXPECT_TRUE(executor->SynchronizeAllActivity()); }));
+  absl::Cleanup exit_outer = [&] {
+    cuda_executor->ExitStreamCapture(std::move(outer_token));
+  };
+
+  ASSERT_TRUE(CudaDeviceAllocator::WaitForWaitingSyncForTesting(
+      executor, absl::Seconds(5)));
+
+  // Nested capture on the capturing thread must not block behind a waiting
+  // SynchronizeAllActivity() call.
+  CudaDeviceAllocator::CaptureToken inner_token =
+      cuda_executor->EnterStreamCapture();
+  cuda_executor->ExitStreamCapture(std::move(inner_token));
+  std::move(exit_outer).Cancel();
+  cuda_executor->ExitStreamCapture(std::move(outer_token));
+  sync_thread.reset();
+}
+
+TEST(CudaExecutorTest, SynchronizeAllActivityOnCapturingThreadFailsFast) {
+  ASSERT_OK_AND_ASSIGN(Platform * platform,
+                       PlatformManager::PlatformWithName("CUDA"));
+  ASSERT_OK_AND_ASSIGN(StreamExecutor * executor,
+                       platform->ExecutorForDevice(0));
+  auto* cuda_executor = dynamic_cast<CudaExecutor*>(executor);
+  ASSERT_NE(cuda_executor, nullptr);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Stream> stream,
+                       executor->CreateStream());
+  CUstream raw_stream =
+      static_cast<CUstream>(stream->platform_specific_handle().stream);
+
+  {
+    std::unique_ptr<ActivateContext> activation = executor->Activate();
+    CudaDeviceAllocator::CaptureToken capture_token =
+        cuda_executor->EnterStreamCapture();
+    absl::Cleanup exit_capture = [&] {
+      cuda_executor->ExitStreamCapture(std::move(capture_token));
+    };
+
+    ASSERT_EQ(
+        cuStreamBeginCapture(raw_stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL),
+        CUDA_SUCCESS);
+    // Calling SynchronizeAllActivity() on the capturing thread must fail fast
+    // without calling cuCtxSynchronize(), keeping the active capture valid.
+    EXPECT_FALSE(executor->SynchronizeAllActivity());
+
+    CUgraph captured_graph = nullptr;
+    EXPECT_EQ(cuStreamEndCapture(raw_stream, &captured_graph), CUDA_SUCCESS);
+    EXPECT_NE(captured_graph, nullptr);
+    if (captured_graph != nullptr) {
+      EXPECT_EQ(cuGraphDestroy(captured_graph), CUDA_SUCCESS);
+    }
+  }
+
+  // Verify the capture state was cleaned up and subsequent sync succeeds.
+  EXPECT_TRUE(executor->SynchronizeAllActivity());
+}
+
+TEST(CudaExecutorTest,
+     ConcurrentSynchronizeAndCaptureDoesNotInvalidateCapture) {
+  ASSERT_OK_AND_ASSIGN(Platform * platform,
+                       PlatformManager::PlatformWithName("CUDA"));
+  ASSERT_OK_AND_ASSIGN(StreamExecutor * executor,
+                       platform->ExecutorForDevice(0));
+  if (executor->GetDeviceDescription().driver_version() <
+      SemanticVersion{12, 3, 0}) {
+    GTEST_SKIP()
+        << "Stream capture to graph requires CUDA driver 12.3 or newer";
+  }
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Stream> stream,
+                       executor->CreateStream());
+  constexpr uint64_t kBufferSize = 1024;
+  DeviceAddressBase buffer = executor->Allocate(kBufferSize);
+  ASSERT_NE(buffer.opaque(), nullptr);
+  absl::Cleanup free_buffer = [&] { executor->Deallocate(&buffer); };
+
+  // Force an exact overlap between an active stream capture and
+  // SynchronizeAllActivity() on another thread.
+  absl::Notification capture_started;
+  std::unique_ptr<tsl::Thread> sync_thread(tsl::Env::Default()->StartThread(
+      tsl::ThreadOptions(), "sync_thread", [&]() {
+        capture_started.WaitForNotification();
+        EXPECT_TRUE(executor->SynchronizeAllActivity());
+      }));
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<CommandBuffer> overlap_cmd_buf,
+      TraceCommandBufferFactory::Create(
+          executor, stream.get(), [&](Stream* capture_stream) -> absl::Status {
+            capture_started.Notify();
+            if (!CudaDeviceAllocator::WaitForWaitingSyncForTesting(
+                    executor, absl::Seconds(5))) {
+              return absl::DeadlineExceededError(
+                  "Timed out waiting for SynchronizeAllActivity() to block");
+            }
+            return capture_stream->MemZero(&buffer, kBufferSize);
+          }));
+  EXPECT_NE(overlap_cmd_buf, nullptr);
+  sync_thread.reset();
+
+  // Stress concurrent stream captures and SynchronizeAllActivity().
+  constexpr int kCaptureIterations = 50;
+  std::atomic<bool> stop_sync{false};
+  std::unique_ptr<tsl::Thread> stress_sync_thread(
+      tsl::Env::Default()->StartThread(
+          tsl::ThreadOptions(), "stress_sync_thread", [&]() {
+            while (!stop_sync.load(std::memory_order_relaxed)) {
+              EXPECT_TRUE(executor->SynchronizeAllActivity());
+            }
+          }));
+  absl::Cleanup join_stress_thread = [&] {
+    stop_sync.store(true, std::memory_order_relaxed);
+    stress_sync_thread.reset();
+  };
+
+  for (int i = 0; i < kCaptureIterations; ++i) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommandBuffer> cmd_buf,
+                         TraceCommandBufferFactory::Create(
+                             executor, stream.get(),
+                             [&](Stream* capture_stream) -> absl::Status {
+                               return capture_stream->MemZero(&buffer,
+                                                              kBufferSize);
+                             }));
+    EXPECT_NE(cmd_buf, nullptr);
+  }
+}
+
+// Upper bound for the scenarios below. They finish in well under a second
+// when there is no deadlock.
+constexpr absl::Duration kDeadlockTimeout = absl::Seconds(30);
+
+// Runs `scenario` on its own thread and crashes the test binary if it does not
+// finish within `kDeadlockTimeout`, so that a deadlock fails fast with a clear
+// message instead of hanging until the test timeout.
+void RunOrCrashOnDeadlock(absl::string_view name,
+                          absl::AnyInvocable<void()> scenario) {
+  absl::Notification done;
+  std::unique_ptr<tsl::Thread> runner(tsl::Env::Default()->StartThread(
+      tsl::ThreadOptions(), "deadlock_watchdog", [&] {
+        scenario();
+        done.Notify();
+      }));
+  if (!done.WaitForNotificationWithTimeout(kDeadlockTimeout)) {
+    // Crash OK: the threads are deadlocked and cannot be joined.
+    LOG(FATAL) << "Deadlock: " << name << " did not finish within "
+               << kDeadlockTimeout;
+  }
+}
+
+// Thread C enters a capture while holding a lock that the thread holding an
+// active capture (D) needs, while a synchronizer (B) is waiting. This is the
+// cuDNN pattern: `CudnnAccess::GetHandle` locks the per-executor cuDNN mutex
+// and the `CudnnHandle` constructor then calls `EnterStreamCapture`, while a
+// traced cuDNN graph command (`CuDnnThunk` -> `CudnnGraph::Execute`) needs
+// the same mutex inside an active stream capture.
+TEST(CudaExecutorTest,
+     CaptureEntryUnderLockDoesNotDeadlockWithWaitingSynchronize) {
+  ASSERT_OK_AND_ASSIGN(Platform * platform,
+                       PlatformManager::PlatformWithName("CUDA"));
+  ASSERT_OK_AND_ASSIGN(StreamExecutor * executor,
+                       platform->ExecutorForDevice(0));
+  auto* cuda_executor = dynamic_cast<CudaExecutor*>(executor);
+  ASSERT_NE(cuda_executor, nullptr);
+
+  RunOrCrashOnDeadlock("capture entry under lock", [&]() {
+    absl::Mutex dnn_mu;  // Stands in for the cuDNN handle mutex.
+    absl::Notification capture_entered;
+    absl::Notification lock_taken;
+
+    // D: active capture that later needs `dnn_mu`.
+    std::unique_ptr<tsl::Thread> capture_thread(
+        tsl::Env::Default()->StartThread(
+            tsl::ThreadOptions(), "capture_thread", [&] {
+              CudaDeviceAllocator::CaptureToken capture_token =
+                  cuda_executor->EnterStreamCapture();
+              capture_entered.Notify();
+              lock_taken.WaitForNotification();
+              {
+                absl::MutexLock lock(dnn_mu);
+              }
+              cuda_executor->ExitStreamCapture(std::move(capture_token));
+            }));
+    // B: synchronizer that waits for D's capture to end.
+    std::unique_ptr<tsl::Thread> sync_thread(tsl::Env::Default()->StartThread(
+        tsl::ThreadOptions(), "sync_thread", [&] {
+          capture_entered.WaitForNotification();
+          EXPECT_TRUE(executor->SynchronizeAllActivity());
+        }));
+    // C: takes `dnn_mu`, then enters a capture.
+    std::unique_ptr<tsl::Thread> entry_thread(tsl::Env::Default()->StartThread(
+        tsl::ThreadOptions(), "entry_thread", [&] {
+          capture_entered.WaitForNotification();
+          EXPECT_TRUE(CudaDeviceAllocator::WaitForWaitingSyncForTesting(
+              executor, absl::Seconds(5)));
+          absl::MutexLock lock(dnn_mu);
+          lock_taken.Notify();
+          CudaDeviceAllocator::CaptureToken entry_token =
+              cuda_executor->EnterStreamCapture();
+          cuda_executor->ExitStreamCapture(std::move(entry_token));
+        }));
+  });
+
+  // The guard state must be balanced afterwards.
+  EXPECT_TRUE(executor->SynchronizeAllActivity());
+}
+
+// The synchronizer holds a lock that the thread with an active capture needs.
+// This is the BFC garbage-collection pattern: `BFCAllocator::AllocateRaw`
+// holds `mutex_` across `DeallocateFreeRegions` -> `DeviceMemAllocator::Free`
+// -> `SynchronizeAllActivity`, while a capturing thread allocates from the
+// same BFC allocator.
+TEST(CudaExecutorTest,
+     SynchronizeAllActivityUnderLockNeededByCaptureDoesNotHang) {
+  ASSERT_OK_AND_ASSIGN(Platform * platform,
+                       PlatformManager::PlatformWithName("CUDA"));
+  ASSERT_OK_AND_ASSIGN(StreamExecutor * executor,
+                       platform->ExecutorForDevice(0));
+  auto* cuda_executor = dynamic_cast<CudaExecutor*>(executor);
+  ASSERT_NE(cuda_executor, nullptr);
+
+  CudaDeviceAllocator::SetCaptureWaitTimeoutForTesting(executor,
+                                                       absl::Milliseconds(100));
+  absl::Cleanup reset_timeout = [executor] {
+    CudaDeviceAllocator::ResetCaptureWaitTimeoutForTesting(executor);
+  };
+  const uint64_t before_timeouts =
+      CudaDeviceAllocator::SyncTimeoutCountForTesting(executor);
+  const absl::Time start = absl::Now();
+
+  RunOrCrashOnDeadlock("synchronize under lock", [&]() {
+    absl::Mutex allocator_mu;  // Stands in for BFCAllocator::mutex_.
+    absl::Notification capture_entered;
+
+    std::unique_ptr<tsl::Thread> capture_thread(
+        tsl::Env::Default()->StartThread(
+            tsl::ThreadOptions(), "capture_thread", [&] {
+              CudaDeviceAllocator::CaptureToken capture_token =
+                  cuda_executor->EnterStreamCapture();
+              capture_entered.Notify();
+              {
+                absl::MutexLock lock(allocator_mu);
+              }
+              cuda_executor->ExitStreamCapture(std::move(capture_token));
+            }));
+    {
+      absl::MutexLock lock(allocator_mu);
+      capture_entered.WaitForNotification();
+      // The capture cannot exit while we hold the lock, so the guard gives up
+      // after its bounded wait and returns false without synchronizing.
+      EXPECT_FALSE(executor->SynchronizeAllActivity());
+    }
+  });
+
+  EXPECT_LT(absl::Now() - start, absl::Seconds(2));
+  EXPECT_EQ(CudaDeviceAllocator::SyncTimeoutCountForTesting(executor),
+            before_timeouts + 1);
+  EXPECT_TRUE(executor->SynchronizeAllActivity());
+}
+
+// A thread holding a cuDNN handle is not inside a cuDNN call, so it can and
+// must really synchronize (e.g. before unmapping memory when BFC garbage
+// collection runs from a cuDNN scratch allocation).
+TEST(CudaExecutorTest, SynchronizeAllActivityWhileHoldingCudnnHandleSyncs) {
+  ASSERT_OK_AND_ASSIGN(Platform * platform,
+                       PlatformManager::PlatformWithName("CUDA"));
+  ASSERT_OK_AND_ASSIGN(StreamExecutor * executor,
+                       platform->ExecutorForDevice(0));
+  RunOrCrashOnDeadlock("synchronize while holding cuDNN handle", [&]() {
+    CudaDeviceAllocator::CaptureToken token =
+        CudaDeviceAllocator::EnterStreamCapture(
+            executor, CudaDeviceAllocator::CaptureKind::kCudnnHandle);
+    EXPECT_TRUE(executor->SynchronizeAllActivity());
+    CudaDeviceAllocator::ExitStreamCapture(executor, std::move(token));
+  });
 }
 }  // namespace
 }  // namespace stream_executor::gpu

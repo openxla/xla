@@ -220,20 +220,21 @@ class CudnnHandle {
       : executor_(executor),
         context_(executor->Activate()),
         lock_(std::move(lock)),
-        handle_(handle) {
-    // cuDNN v9 internally captures temporary CUDA graphs during heuristic
-    // queries and execution plan creation (e.g. via
-    // cudnnBackendGetMetadataFromGraph), which does not go through
-    // CudaStream::CaptureHandle. Defer VMM deallocations (which call
-    // cuCtxSynchronize()) while a cuDNN handle is active on this executor.
-    CudaDeviceAllocator::EnterStreamCapture(executor_);
-  }
+        handle_(handle),
+        // cuDNN v9 internally captures temporary CUDA graphs during heuristic
+        // queries and execution plan creation (e.g. via
+        // cudnnBackendGetMetadataFromGraph), which does not go through
+        // CudaStream::CaptureHandle. Defer VMM deallocations (which call
+        // cuCtxSynchronize()) while a cuDNN handle is active on this executor.
+        capture_token_(CudaDeviceAllocator::EnterStreamCapture(
+            executor_, CudaDeviceAllocator::CaptureKind::kCudnnHandle)) {}
 
   CudnnHandle(CudnnHandle&& other) noexcept
       : executor_(std::exchange(other.executor_, nullptr)),
         context_(std::move(other.context_)),
         lock_(std::move(other.lock_)),
-        handle_(other.handle_) {}
+        handle_(other.handle_),
+        capture_token_(std::exchange(other.capture_token_, {})) {}
 
   CudnnHandle& operator=(CudnnHandle&&) = delete;
   CudnnHandle(const CudnnHandle&) = delete;
@@ -241,7 +242,8 @@ class CudnnHandle {
 
   ~CudnnHandle() {
     lock_.reset();
-    CudaDeviceAllocator::ExitStreamCapture(executor_);
+    CudaDeviceAllocator::ExitStreamCapture(executor_,
+                                           std::exchange(capture_token_, {}));
   }
 
   // Returns cuDNN handle. To be passed directly to cuDNN APIs, don't keep
@@ -253,6 +255,7 @@ class CudnnHandle {
   std::unique_ptr<ActivateContext> context_;
   std::unique_ptr<absl::MutexLock> lock_;
   cudnnHandle_t handle_;  // Not owned.
+  CudaDeviceAllocator::CaptureToken capture_token_;
 };
 
 // Major version is neither forward or backward compatible and therefore major
@@ -328,6 +331,7 @@ class CudnnAccess {
   // therefore a bad idea (performance wise) to call any cuDNN APIs that
   // enqueue work in the stream.
   CudnnHandle GetHandle(StreamExecutor* executor, Stream* stream) {
+    CudaDeviceAllocator::YieldForPendingSync(executor);
     auto lock = std::make_unique<absl::MutexLock>(mutex_);
     mutex_.AssertHeld();
     CUstream cu_stream = stream ? absl::bit_cast<CUstream>(
@@ -364,6 +368,7 @@ class CudnnAccess {
   // related tasks to avoid race conditions. Explore if we can use the default
   // stream instead.
   absl::StatusOr<CudnnHandle> GetCompilationHandle(StreamExecutor* executor) {
+    CudaDeviceAllocator::YieldForPendingSync(executor);
     auto lock = std::make_unique<absl::MutexLock>(compilation_mutex_);
     compilation_mutex_.AssertHeld();
     if (!compilation_handle_) {

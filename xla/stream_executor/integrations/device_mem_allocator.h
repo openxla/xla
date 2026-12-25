@@ -131,9 +131,16 @@ class DeviceMemAllocator : public tsl::SubAllocator {
           // region, or garbage-collecting the region. Buffers in this range
           // may have been handed out, and cuMemUnmap (unlike cuMemFree)
           // invalidates mappings immediately, so drain the device first.
-          // SynchronizeAllActivity bypasses CudaDeviceAllocator's graph
-          // capture guard; that is acceptable only because none of these
-          // callers runs while a capture using this arena is active.
+          //
+          // BFC may hold its mutex here. On CUDA, SynchronizeAllActivity waits
+          // only a bounded time for stream captures on other threads (which
+          // may need that mutex), and returns false without synchronizing on
+          // timeout or on a thread with an active capture. On false, Free
+          // unmaps without draining on this PJRT-only ReserveMemory path (same
+          // behavior as before the guard, where cuCtxSynchronize failed
+          // immediately during capture).
+          // TODO(wcui): Skip GC on reserved arenas while captures are active or
+          // defer region release.
           //
           // A suffix return (start > base) hands back backing that Extend
           // mapped moments ago and never published, so no device work can
