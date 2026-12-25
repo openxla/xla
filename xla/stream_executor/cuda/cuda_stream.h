@@ -22,6 +22,7 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <variant>
 
 #include "absl/base/call_once.h"
@@ -30,6 +31,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "third_party/gpus/cuda/include/cuda.h"
+#include "xla/stream_executor/cuda/cuda_device_allocator.h"
 #include "xla/stream_executor/cuda/cuda_event.h"
 #include "xla/stream_executor/cuda/cuda_executor.h"
 #include "xla/stream_executor/cuda/host_callback_registry.h"
@@ -145,10 +147,14 @@ class CudaStream : public StreamCommon {
     ~CaptureHandle();
 
    private:
-    CaptureHandle(CudaStream* stream, CUgraph graph)
-        : stream_(stream), graph_(graph) {}
+    CaptureHandle(CudaStream* stream, CUgraph graph,
+                  CudaDeviceAllocator::CaptureToken capture_token)
+        : stream_(stream),
+          graph_(graph),
+          capture_token_(std::move(capture_token)) {}
     CudaStream* stream_;
     CUgraph graph_;
+    CudaDeviceAllocator::CaptureToken capture_token_;
   };
 
  private:

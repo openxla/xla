@@ -21,6 +21,7 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
@@ -33,6 +34,10 @@ limitations under the License.
 #include "xla/stream_executor/stream_executor.h"
 
 namespace stream_executor::gpu {
+
+namespace internal {
+struct ExecutorVmmState;
+}  // namespace internal
 
 // CUDA device memory allocator. The current implementation uses CUDA Virtual
 // Memory Management (VMM) APIs (cuMemCreate/cuMemAddressReserve/cuMemMap).
@@ -77,10 +82,87 @@ class CudaDeviceAllocator : public MemoryAllocator {
 
   const Options& options() const { return options_; }
 
-  static void EnterStreamCapture(StreamExecutor* executor);
-  static void ExitStreamCapture(StreamExecutor* executor);
+  // Move-safe, kind-aware tracking of active CUDA stream captures on an
+  // executor so deferred VMM unmapping never runs concurrently with an active
+  // capture.
+  //
+  // EnterStreamCapture() returns a CaptureToken that ExitStreamCapture()
+  // consumes, so cross-thread moves of CaptureHandle or CudnnHandle always
+  // clear the originating thread's depth entry cleanly.
+  enum class CaptureKind {
+    // A real CUDA stream capture (cuStreamBeginCapture*) on this thread.
+    kStreamCapture,
+    // A cuDNN handle held by this thread. cuDNN captures only inside its own
+    // API calls, so the holder itself is not considered stream-capturing.
+    kCudnnHandle,
+  };
+
+  // Opaque move-only registration token returned by EnterStreamCapture() so
+  // that an Enter/Exit pair moved across threads always clears the
+  // originating thread's registration.
+  class [[nodiscard]] CaptureToken {
+   public:
+    CaptureToken() = default;
+    CaptureToken(const CaptureToken&) = delete;
+    CaptureToken& operator=(const CaptureToken&) = delete;
+    CaptureToken(CaptureToken&& other) noexcept
+        : id_(std::exchange(other.id_, 0)) {}
+    CaptureToken& operator=(CaptureToken&& other) noexcept;
+    ~CaptureToken();
+
+    bool is_valid() const { return id_ != 0; }
+
+   private:
+    friend class CudaDeviceAllocator;
+    explicit CaptureToken(uint64_t id) : id_(id) {}
+    // Non-zero unique registration ID assigned by EnterStreamCapture(), or 0
+    // when default-constructed or moved-from.
+    uint64_t id_ = 0;
+  };
+
+  // Registers an active CUDA stream capture (`CaptureKind::kStreamCapture`) on
+  // `executor`, waiting for any in-progress VMM unmap drain if this thread has
+  // no active registration. Returns an invalid token if `executor == nullptr`.
+  static CaptureToken EnterStreamCapture(StreamExecutor* executor) {
+    return EnterStreamCapture(executor, CaptureKind::kStreamCapture);
+  }
+
+  // Registers an active stream capture or cuDNN handle on `executor` with
+  // `kind`, waiting for any in-progress VMM unmap drain if this thread has no
+  // active registration. Returns an invalid token if `executor == nullptr`.
+  static CaptureToken EnterStreamCapture(StreamExecutor* executor,
+                                         CaptureKind kind);
+
+  // Consumes `token` and removes its active registration from `executor`,
+  // draining any queued VMM deallocations once no registrations remain.
+  // No-op when `executor == nullptr` or `!token.is_valid()` (e.g.,
+  // default-constructed or moved-from tokens). Logs a rate-limited error and
+  // increments UnmatchedExitCountForTesting() if a valid token is unknown or
+  // has already exited.
+  static void ExitStreamCapture(StreamExecutor* executor, CaptureToken token);
+
+  // Returns true if the calling thread currently holds at least one active
+  // kStreamCapture on `executor`.
+  static bool IsStreamCaptureActiveOnCurrentThread(StreamExecutor* executor);
+
+  // Test-only diagnostics for active capture registrations and unmatched
+  // token exits.
+  static uint64_t UnmatchedExitCountForTesting(StreamExecutor* executor);
+  static size_t ActiveCaptureCountForTesting(StreamExecutor* executor);
+  static CaptureToken DuplicateCaptureTokenForTesting(
+      const CaptureToken& token);
 
  private:
+  friend class CudaDeviceMemoryAllocation;
+
+  static internal::ExecutorVmmState* GetExecutorVmmState(
+      StreamExecutor* executor);
+  static void DrainPendingVmmDeallocations(StreamExecutor* executor,
+                                           internal::ExecutorVmmState* state);
+  static void DeallocateVmmMemory(StreamExecutor* executor, void* ptr,
+                                  uint64_t padded_size,
+                                  CUmemGenericAllocationHandle handle);
+
   CudaDeviceAllocator(StreamExecutor* executor, Options options);
 
   StreamExecutor* executor_;
