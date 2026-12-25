@@ -18,8 +18,6 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
-#include <unordered_set>
-
 #include "absl/container/flat_hash_set.h"
 #include "xla/backends/gpu/tests/hlo_pjrt_gpu_test_base.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -34,13 +32,9 @@ namespace {
 class HloOpProfilerTest : public HloPjRtGpuTestBase {
  protected:
   void SetUp() override {
-    if (IsRocm()) {
-      GTEST_SKIP() << "Test timeouts in rocm";  // TODO ROCm fix timeout
-    }
-
     const auto& cap = device_description().gpu_compute_capability();
-    if (!cap.IsCuda()) {
-      GTEST_SKIP() << "Not built with --config=cuda";
+    if (!cap.IsCuda() && !cap.IsRocm()) {
+      GTEST_SKIP() << "Not built with --config=cuda or --config=rocm";
     }
   }
 
@@ -117,22 +111,12 @@ TEST_F(HloOpProfilerTest, AllSupportedCombinationsAreMeasurable) {
       // go/keep-sorted end
   };
 
-  // TODO(esjoblom): These ops fail with too fast to measure on ROCm
-  // but let's just skip them for now.
-  const std::unordered_set<HloOpcode> skip_on_rocm = {
-      HloOpcode::kPopulationCount,
-      HloOpcode::kRoundNearestAfz,
-      HloOpcode::kRoundNearestEven,
-  };
-
   FloatTypes.insert(MeasurebleInFloat.begin(), MeasurebleInFloat.end());
   HloOpProfiler profiler(&test_runner(), &device_description());
 
-  const bool is_rocm = IsRocm();
   for (const HloOpcode op : HloOpProfiler::AllSupportedOps()) {
     if (!HloOpProfiler::TooFastToMeasure().count(op) &&
-        !HloOpProfiler::Unsupported().count(op) &&
-        !(is_rocm && skip_on_rocm.count(op))) {
+        !HloOpProfiler::Unsupported().count(op)) {
       auto Type = FloatTypes.count(op) ? F32 : S32;
       EXPECT_OK(profiler.MeasureClockCyclesPerOp(op, Type));
     }
