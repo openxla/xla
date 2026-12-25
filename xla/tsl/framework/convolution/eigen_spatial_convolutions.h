@@ -58,7 +58,9 @@ struct FinalizeDataMapperCoeffs<Scalar, DataMapper, packet_size,
                                             Index max_depth, bool pad = false) {
     Index num_coeffs = max_depth - depth;
     eigen_assert(num_coeffs <= packet_size);
-    if (num_coeffs == 0) return 0;
+    if (num_coeffs == 0) {
+      return 0;
+    }
 
     using Packet = typename packet_traits<Scalar>::type;
     Packet p = pad ? pset1<Packet>(Scalar(0))
