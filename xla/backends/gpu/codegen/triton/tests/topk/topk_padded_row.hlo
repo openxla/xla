@@ -1,0 +1,43 @@
+// RUN: fusion_to_triton --xla_gpu_target_config_filename=%S/../../../../target_config/specs/mi350.txtpb --xla_gpu_experimental_enable_triton_topk=true %s | FileCheck %s
+// RUN: fusion_to_triton --xla_gpu_target_config_filename=%S/../../../../target_config/specs/a6000.txtpb --xla_gpu_experimental_enable_triton_topk=true %s 2>&1 | FileCheck %s --check-prefix=CHECK-CUDA
+// RUN: fusion_to_triton --xla_gpu_target_config_filename=%S/../../../../target_config/specs/mi350.txtpb --xla_gpu_experimental_enable_triton_topk=false %s 2>&1 | FileCheck %s --check-prefix=CHECK-FLAG-OFF
+
+// CHECK-CUDA: INVALID_ARGUMENT: Triton constraints violated during codegen: Triton TopK requires ROCm.
+// CHECK-CUDA-NOT: xtile.entry_func
+// CHECK-FLAG-OFF: INVALID_ARGUMENT: Triton constraints violated during codegen: Triton TopK requires --xla_gpu_experimental_enable_triton_topk.
+// CHECK-FLAG-OFF-NOT: xtile.entry_func
+
+// CHECK: xtile.entry_func @triton_fn(%[[IN:.*]]: memref<512x1000xf32>, %[[VALUES_OUT:.*]]: memref<512x8xf32>, %[[INDICES_OUT:.*]]: memref<512x8xi32>
+// CHECK-DAG: %[[LOWEST:.*]] = arith.constant 0xFFFFFFFF : f32
+// CHECK: %[[ROW:.*]] = xtile.extract %[[IN]][{{.*}}] [4, 1024] [1, 1] : memref<512x1000xf32> -> tensor<4x1024xf32>
+// CHECK: %[[MASKED:.*]] = xtile.mask %[[ROW]] bounds [4, 1000], %[[LOWEST]] : tensor<4x1024xf32>
+// CHECK: tt.bitcast %[[MASKED]] : tensor<4x1024xf32> -> tensor<4x1024xi32>
+// CHECK: scf.for %{{.*}} = %c0_i32 to %c8_i32 step %c1_i32 iter_args({{.*}}) -> (tensor<4x1024xi64>, tensor<4x8xi64>)
+// CHECK:   "tt.reduce"
+// CHECK:     arith.maxui {{.*}} : i64
+// CHECK: %[[VALUES:.*]] = tt.bitcast {{.*}} : tensor<4x8xi32> -> tensor<4x8xf32>
+// CHECK: xtile.insert %[[VALUES]] into %[[VALUES_OUT]]{{.*}} : tensor<4x8xf32> -> memref<512x8xf32>
+// CHECK: xtile.insert %{{.*}} into %[[INDICES_OUT]]{{.*}} : tensor<4x8xi32> -> memref<512x8xi32>
+
+triton_topk_computation {
+  p0 = f32[512,1000] parameter(0)
+  topk = (f32[512,8], s32[512,8]) topk(p0), k=8, largest=true
+  values = f32[512,8] get-tuple-element(topk), index=0
+  indices = s32[512,8] get-tuple-element(topk), index=1
+  ROOT tuple = (f32[512,8], s32[512,8]) tuple(values, indices),
+    frontend_attributes={disable_tuple_simplifier="true"}
+}
+
+ENTRY main {
+  p0 = f32[512,1000] parameter(0)
+  ROOT fusion = (f32[512,8], s32[512,8]) fusion(p0), kind=kCustom,
+    calls=triton_topk_computation,
+    backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["4","8"]},{"sizes":["4","8"]}],
+          "num_warps":"4",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+}

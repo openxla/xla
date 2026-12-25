@@ -64,6 +64,13 @@ CodegenDecision IsTritonSupportedInstruction(
 CodegenDecision IsTritonSupportedInstructionForFusion(
     const HloInstruction& instr, const se::GpuComputeCapability& gpu_version);
 
+// Returns `CodegenDecision`'s equivalent of `true` if the Triton emitters
+// support a TopK of `k` elements along the last dimension of `input_shape`:
+// F32 or BF16, `largest`, 1 <= k <= 128, k / n < 0.85, and the row of `n`
+// elements, padded to a power of 2, fits one TopK input tile.
+CodegenDecision CanTritonHandleTopK(const Shape& input_shape, int64_t k,
+                                    bool largest);
+
 // Returns `CodegenDecision`'s equivalent of `true` if all the instructions in
 // the parameter computation are supported by the Triton emitters for the given
 // compute capability.
