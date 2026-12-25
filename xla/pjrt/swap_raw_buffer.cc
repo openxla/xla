@@ -31,7 +31,9 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "tsl/profiler/lib/traceme.h"
 #include "xla/pjrt/async_work_runner.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/chunk_transfer_utils.h"
@@ -171,32 +173,67 @@ void CopyChunksToChunks(const SwapChunkStorage& src_storage,
       });
 }
 
-// Shared implementation for `SwapRawBuffer::CopyRawHostToDeviceAndReturnEvent`
-// and `CopyRawDeviceToHostAndReturnEvent`.
-template <typename CopyFn>
-absl::StatusOr<PjRtDeviceEventRef> CopyRawAndReturnEvent(
-    tsl::RCReference<SwapRawBuffer> self, int64_t offset, int64_t transfer_size,
-    PjRtDeviceEventRefVector dependencies, AsyncWorkRunner* async_work_runner,
-    CopyFn copy_fn) {
-  ABSL_RETURN_IF_ERROR(self->ValidateSlice(offset, transfer_size));
-  tsl::AsyncValueRef<CpuEvent> event =
-      tsl::MakeUnconstructedAsyncValueRef<CpuEvent>();
-  ExecuteWhenReady(PjRtDeviceEventSpan(dependencies), async_work_runner,
-                   [self = std::move(self), offset, transfer_size,
-                    dependencies = dependencies, event,
-                    copy_fn = std::move(copy_fn)]() mutable {
-                     if (absl::Status dep_status = GetErrors(dependencies);
-                         !dep_status.ok()) {
-                       event.SetError(std::move(dep_status));
-                       return;
-                     }
-                     if (transfer_size > 0) {
-                       copy_fn(self->storage(), self->slice_offset() + offset,
-                               transfer_size);
-                     }
-                     event.emplace();
-                   });
-  return PjRtDeviceEventRef(std::move(event));
+bool IsSwapOrHostBuffer(const PjRtRawBufferInterface& buf) {
+  return buf.down_cast<SwapRawBuffer>() != nullptr ||
+         buf.GetHostPointer() != nullptr;
+}
+
+// Copies between equal-sized swap/host-pointer buffers (at least one of which
+// is a `SwapRawBuffer`), running inline on `completion_runner` for small copies
+// or offloading to `copy_runner` and settling both promises on
+// `completion_runner` for large copies.
+void RunSwapHostCopy(AsyncWorkRunner* copy_runner,
+                     AsyncWorkRunner* completion_runner, PjRtRawBufferRef src,
+                     PjRtRawBufferRef dst,
+                     PjRtDeviceEventPromiseRef definition_event_promise,
+                     PjRtDeviceEventPromiseRef src_usage_event_promise) {
+  const int64_t byte_size = src->GetOnDeviceSizeInBytes();
+  auto* src_swap = src->down_cast<SwapRawBuffer>();
+  auto* dst_swap = dst->down_cast<SwapRawBuffer>();
+  absl::string_view trace_name;
+  if (src_swap != nullptr && dst_swap != nullptr) {
+    trace_name = "SwapRawBuffer::CopyToSwap";
+  } else if (src_swap != nullptr) {
+    trace_name = "SwapRawBuffer::CopyToHost";
+  } else {
+    DCHECK_NE(dst_swap, nullptr);
+    trace_name = "SwapRawBuffer::CopyFromHost";
+  }
+  auto do_copy = [src = std::move(src), dst = std::move(dst), src_swap,
+                  dst_swap, byte_size, trace_name]() mutable {
+    if (byte_size > 0) {
+      tsl::profiler::TraceMe traceme([&] {
+        return tsl::profiler::TraceMeEncode(trace_name, {{"bytes", byte_size}});
+      });
+      if (src_swap != nullptr && dst_swap != nullptr) {
+        CopyChunksToChunks(src_swap->storage(), src_swap->slice_offset(),
+                           dst_swap->storage(), dst_swap->slice_offset(),
+                           byte_size);
+      } else if (src_swap != nullptr) {
+        CopyChunksToHost(src_swap->storage(), src_swap->slice_offset(),
+                         dst->GetHostPointer(), byte_size);
+      } else {
+        CopyHostToChunks(src->GetHostPointer(), dst_swap->storage(),
+                         dst_swap->slice_offset(), byte_size);
+      }
+    }
+    src.reset();
+    dst.reset();
+  };
+  auto on_done =
+      [definition_event_promise = std::move(definition_event_promise),
+       src_usage_event_promise = std::move(src_usage_event_promise)]() mutable {
+        definition_event_promise.SetReady();
+        src_usage_event_promise.SetReady();
+      };
+  if (byte_size > kMaxInlineHostTransferBytes &&
+      copy_runner != completion_runner) {
+    ScheduleHostCopy(copy_runner, completion_runner, std::move(do_copy),
+                     std::move(on_done));
+    return;
+  }
+  do_copy();
+  on_done();
 }
 
 }  // namespace
@@ -264,15 +301,19 @@ absl::StatusOr<PjRtRawBufferRef> SwapRawBuffer::Allocate(
     PjRtRawClient* raw_client, PJRT_Memory* memory_space,
     size_t on_device_bytes_count) {
   const LocalDeviceId local_device_id(memory_space->local_device_id);
+  const int numa_node = raw_client->GetNumaNode(local_device_id);
   PjRtHostMemoryAllocatorInterface* c_alloc =
       raw_client->c_host_memory_allocator();
   PjRtAsyncWorkRunnerInterface* c_runner = raw_client->c_async_work_runner();
+  PjRtAsyncWorkRunnerInterface* c_copy_runner =
+      raw_client->c_linearize_work_runner(numa_node);
   ABSL_ASSIGN_OR_RETURN(
       tsl::RCReference<SwapRawBuffer> buffer,
       Allocate(memory_space, on_device_bytes_count,
-               c_alloc ? c_alloc->AsHostMemoryAllocator() : nullptr,
-               raw_client->GetNumaNode(local_device_id), local_device_id,
-               c_runner ? c_runner->AsAsyncWorkRunner() : nullptr));
+               c_alloc ? c_alloc->AsHostMemoryAllocator() : nullptr, numa_node,
+               local_device_id,
+               c_runner ? c_runner->AsAsyncWorkRunner() : nullptr,
+               c_copy_runner ? c_copy_runner->AsAsyncWorkRunner() : nullptr));
   return PjRtRawBufferRef(std::move(buffer));
 }
 
@@ -280,7 +321,7 @@ absl::StatusOr<tsl::RCReference<SwapRawBuffer>> SwapRawBuffer::Allocate(
     PJRT_Memory* memory_space, size_t on_device_bytes_count,
     HostMemoryAllocator* allocator, int numa_node,
     std::optional<LocalDeviceId> local_device_id,
-    AsyncWorkRunner* async_work_runner) {
+    AsyncWorkRunner* async_work_runner, AsyncWorkRunner* host_copy_runner) {
   ABSL_ASSIGN_OR_RETURN(
       SwapChunkStorage storage,
       SwapChunkStorage::Allocate(on_device_bytes_count, allocator, numa_node,
@@ -288,18 +329,22 @@ absl::StatusOr<tsl::RCReference<SwapRawBuffer>> SwapRawBuffer::Allocate(
   return tsl::MakeRef<SwapRawBuffer>(
       memory_space,
       tsl::MakeAvailableAsyncValueRef<SwapChunkStorage>(std::move(storage)),
-      /*slice_offset=*/0, on_device_bytes_count, async_work_runner);
+      /*slice_offset=*/0, on_device_bytes_count, async_work_runner,
+      host_copy_runner);
 }
 
 SwapRawBuffer::SwapRawBuffer(PJRT_Memory* memory_space,
                              tsl::AsyncValueRef<SwapChunkStorage> storage,
                              int64_t slice_offset, size_t byte_size,
-                             AsyncWorkRunner* async_work_runner)
+                             AsyncWorkRunner* async_work_runner,
+                             AsyncWorkRunner* host_copy_runner)
     : memory_space_(memory_space),
       storage_(std::move(storage)),
       slice_offset_(slice_offset),
       byte_size_(byte_size),
-      async_work_runner_(async_work_runner) {
+      async_work_runner_(async_work_runner),
+      host_copy_runner_(host_copy_runner != nullptr ? host_copy_runner
+                                                    : async_work_runner) {
   CHECK(storage_.IsConcrete());
 }
 
@@ -394,18 +439,20 @@ absl::StatusOr<PjRtRawBufferRef> SwapRawBuffer::Slice(int64_t offset,
   ABSL_RETURN_IF_ERROR(ValidateSlice(offset, size));
   return tsl::MakeRef<SwapRawBuffer>(memory_space_, storage_,
                                      slice_offset_ + offset, size,
-                                     async_work_runner_);
+                                     async_work_runner_, host_copy_runner_);
 }
 
 absl::StatusOr<PjRtDeviceEventRef>
 SwapRawBuffer::CopyRawHostToDeviceAndReturnEvent(
     const void* src, int64_t offset, int64_t transfer_size,
     PjRtDeviceEventRefVector dependencies) {
-  return CopyRawAndReturnEvent(
-      tsl::FormRef(this), offset, transfer_size, std::move(dependencies),
-      async_work_runner_,
-      [src](const SwapChunkStorage& storage, int64_t abs_offset, int64_t size) {
-        CopyHostToChunks(src, storage, abs_offset, size);
+  ABSL_RETURN_IF_ERROR(ValidateSlice(offset, transfer_size));
+  return ScheduleHostCopyAndReturnEvent(
+      transfer_size, std::move(dependencies), async_work_runner_,
+      host_copy_runner_, "SwapRawBuffer::CopyRawHostToDevice",
+      [buf = tsl::FormRef(this), src, offset, transfer_size]() {
+        CopyHostToChunks(src, buf->storage(), buf->slice_offset() + offset,
+                         transfer_size);
       });
 }
 
@@ -413,11 +460,13 @@ absl::StatusOr<PjRtDeviceEventRef>
 SwapRawBuffer::CopyRawDeviceToHostAndReturnEvent(
     void* dst, int64_t offset, int64_t transfer_size,
     PjRtDeviceEventRefVector dependencies) {
-  return CopyRawAndReturnEvent(
-      tsl::FormRef(this), offset, transfer_size, std::move(dependencies),
-      async_work_runner_,
-      [dst](const SwapChunkStorage& storage, int64_t abs_offset, int64_t size) {
-        CopyChunksToHost(storage, abs_offset, dst, size);
+  ABSL_RETURN_IF_ERROR(ValidateSlice(offset, transfer_size));
+  return ScheduleHostCopyAndReturnEvent(
+      transfer_size, std::move(dependencies), async_work_runner_,
+      host_copy_runner_, "SwapRawBuffer::CopyRawDeviceToHost",
+      [buf = tsl::FormRef(this), dst, offset, transfer_size]() {
+        CopyChunksToHost(buf->storage(), buf->slice_offset() + offset, dst,
+                         transfer_size);
       });
 }
 
@@ -496,21 +545,13 @@ void SwapRawBuffer::ScheduleCopyTo(
           std::move(allocation_event)(absl::OkStatus());
         }
 
-        if (auto* dst_swap = dst_raw_buffer->down_cast<SwapRawBuffer>()) {
-          CopyChunksToChunks(src_buf->storage(), src_buf->slice_offset_,
-                             dst_swap->storage(), dst_swap->slice_offset_,
-                             src_buf->byte_size_);
-          definition_event_promise.SetReady();
-          src_usage_event_promise.SetReady();
-          return;
-        }
-
-        if (void* dst_host_ptr = dst_raw_buffer->GetHostPointer();
-            dst_host_ptr != nullptr) {
-          CopyChunksToHost(src_buf->storage(), src_buf->slice_offset_,
-                           dst_host_ptr, src_buf->byte_size_);
-          definition_event_promise.SetReady();
-          src_usage_event_promise.SetReady();
+        if (IsSwapOrHostBuffer(*dst_raw_buffer)) {
+          AsyncWorkRunner* copy_runner = src_buf->host_copy_runner_;
+          AsyncWorkRunner* completion_runner = src_buf->async_work_runner_;
+          RunSwapHostCopy(copy_runner, completion_runner, std::move(src_buf),
+                          std::move(dst_raw_buffer),
+                          std::move(definition_event_promise),
+                          std::move(src_usage_event_promise));
           return;
         }
 
@@ -596,21 +637,13 @@ void SwapRawBuffer::ScheduleCopyFrom(
           std::move(allocation_event)(absl::OkStatus());
         }
 
-        if (auto* src_swap = src_raw_buffer->down_cast<SwapRawBuffer>()) {
-          CopyChunksToChunks(src_swap->storage(), src_swap->slice_offset_,
-                             dst_buf->storage(), dst_buf->slice_offset_,
-                             dst_buf->byte_size_);
-          definition_event_promise.SetReady();
-          src_usage_event_promise.SetReady();
-          return;
-        }
-
-        if (void* src_host_ptr = src_raw_buffer->GetHostPointer();
-            src_host_ptr != nullptr) {
-          CopyHostToChunks(src_host_ptr, dst_buf->storage(),
-                           dst_buf->slice_offset_, dst_buf->byte_size_);
-          definition_event_promise.SetReady();
-          src_usage_event_promise.SetReady();
+        if (IsSwapOrHostBuffer(*src_raw_buffer)) {
+          AsyncWorkRunner* copy_runner = dst_buf->host_copy_runner_;
+          AsyncWorkRunner* completion_runner = dst_buf->async_work_runner_;
+          RunSwapHostCopy(copy_runner, completion_runner,
+                          std::move(src_raw_buffer), std::move(dst_buf),
+                          std::move(definition_event_promise),
+                          std::move(src_usage_event_promise));
           return;
         }
 

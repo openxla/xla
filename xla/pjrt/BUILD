@@ -1055,6 +1055,7 @@ xla_cc_test(
     name = "swap_raw_buffer_test",
     srcs = ["swap_raw_buffer_test.cc"],
     deps = [
+        ":async_work_runner",
         ":common_pjrt_client",
         ":device_event",
         ":host_memory_allocator",
@@ -1967,8 +1968,9 @@ cc_library(
     deps = [
         ":async_work_runner",
         "//xla/tsl/platform:env",
-        "@com_google_absl//absl/functional:any_invocable",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
         "@tsl//tsl/platform:unbounded_work_queue",
     ],
 )
