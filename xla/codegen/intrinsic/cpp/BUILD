@@ -174,6 +174,9 @@ cc_ir_header(
     name = "ynnpack_unary_ll",
     src = "ynnpack_unary.cc",
     copts = ["-fbuiltin"],
+    # Without FMA, vector llvm.fma is costed as libcalls. Some compilers like icpx
+    # then leave YNNPACK's polynomial loops rolled which the template resizer rejects.
+    x86_64_copts = ["-mfma"],
     deps = [
         ":cpp_context_provider",
         ":vector_ops",
