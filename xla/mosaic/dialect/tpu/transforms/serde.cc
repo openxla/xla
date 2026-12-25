@@ -1015,6 +1015,134 @@ LogicalResult matmul_downgrade(Operation* op, int version) {
   return success();
 }
 
+// Returns true if an indirect DMA reading from `source` is a gather, i.e. if
+// `source` is not in local VMEM. Mirrors `impl::isGather` for valid DMAs.
+FailureOr<bool> is_indirect_dma_gather(Operation* op, Value source) {
+  auto source_ty = dyn_cast<MemRefType>(source.getType());
+  auto memory_space =
+      source_ty == nullptr
+          ? nullptr
+          : dyn_cast_if_present<MemorySpaceAttr>(source_ty.getMemorySpace());
+  if (memory_space == nullptr) {
+    return op->emitError(
+        "Indirect DMA source must be a memref with a memory space");
+  }
+  return memory_space.getValue() != MemorySpace::kVmem ||
+         memory_space.getCoreType() == CoreType::kTc;
+}
+
+// Before version 24, tpu.enqueue_indirect_dma had a single semaphore, which
+// tracked the target of gathers and the source of scatters.
+LogicalResult enqueue_indirect_dma_upgrade(Operation* op, int version, bool&) {
+  if (version < 24) {
+    if (op->getNumOperands() != 4 && op->getNumOperands() != 5) {
+      return op->emitError(
+                 "Unexpected operand count in tpu.enqueue_indirect_dma: ")
+             << op->getNumOperands();
+    }
+    FailureOr<bool> is_gather = is_indirect_dma_gather(op, op->getOperand(0));
+    if (failed(is_gather)) {
+      return failure();
+    }
+    const int32_t num_offset_filters = op->getNumOperands() - 4;
+    op->setAttr(
+        OpTrait::AttrSizedOperandSegments<
+            EnqueueIndirectDMAOp>::getOperandSegmentSizeAttr(),
+        DenseI32ArrayAttr::get(
+            op->getContext(),
+            {1, 1, 1, /*source_semaphore=*/*is_gather ? 0 : 1,
+             /*target_semaphore=*/*is_gather ? 1 : 0, num_offset_filters}));
+  }
+  return success();
+}
+
+LogicalResult enqueue_indirect_dma_downgrade(Operation* op, int version) {
+  if (version < 24) {
+    auto segment_attr = op->getAttrOfType<DenseI32ArrayAttr>(
+        OpTrait::AttrSizedOperandSegments<
+            EnqueueIndirectDMAOp>::getOperandSegmentSizeAttr());
+    if (!segment_attr || segment_attr.size() != 6) {
+      return op->emitError("Missing or invalid AttrSizedOperandSegments");
+    }
+    FailureOr<bool> is_gather = is_indirect_dma_gather(op, op->getOperand(0));
+    if (failed(is_gather)) {
+      return failure();
+    }
+    if (segment_attr[3] != (*is_gather ? 0 : 1) ||
+        segment_attr[4] != (*is_gather ? 1 : 0)) {
+      return op->emitOpError(
+          "Can only downgrade below version 24 when only the target semaphore "
+          "of a gather or only the source semaphore of a scatter is set");
+    }
+    op->removeAttr(OpTrait::AttrSizedOperandSegments<
+                   EnqueueIndirectDMAOp>::getOperandSegmentSizeAttr());
+  }
+  return success();
+}
+
+// Before version 24, tpu.wait_indirect_dma had operands (semaphore, src, dst)
+// and awaited the target of gathers and the source of scatters.
+LogicalResult wait_indirect_dma_upgrade(Operation* op, int version, bool&) {
+  if (version < 24) {
+    if (op->getNumOperands() != 3) {
+      return op->emitError(
+                 "Unexpected operand count in tpu.wait_indirect_dma: ")
+             << op->getNumOperands();
+    }
+    Value semaphore = op->getOperand(0);
+    Value source = op->getOperand(1);
+    Value target = op->getOperand(2);
+    FailureOr<bool> is_gather = is_indirect_dma_gather(op, source);
+    if (failed(is_gather)) {
+      return failure();
+    }
+    op->setOperands({source, target, semaphore});
+    op->setAttr(
+        OpTrait::AttrSizedOperandSegments<
+            WaitIndirectDMAOp>::getOperandSegmentSizeAttr(),
+        DenseI32ArrayAttr::get(op->getContext(),
+                               {1, 1, /*source_semaphore=*/*is_gather ? 0 : 1,
+                                /*target_semaphore=*/*is_gather ? 1 : 0}));
+    op->setAttr("wait_target", BoolAttr::get(op->getContext(), *is_gather));
+  }
+  return success();
+}
+
+LogicalResult wait_indirect_dma_downgrade(Operation* op, int version) {
+  if (version < 24) {
+    auto segment_attr = op->getAttrOfType<DenseI32ArrayAttr>(
+        OpTrait::AttrSizedOperandSegments<
+            WaitIndirectDMAOp>::getOperandSegmentSizeAttr());
+    if (!segment_attr || segment_attr.size() != 4) {
+      return op->emitError("Missing or invalid AttrSizedOperandSegments");
+    }
+    auto wait_target_attr = op->getAttrOfType<BoolAttr>("wait_target");
+    if (!wait_target_attr) {
+      return op->emitError("Missing or invalid wait_target attribute");
+    }
+    Value source = op->getOperand(0);
+    Value target = op->getOperand(1);
+    FailureOr<bool> is_gather = is_indirect_dma_gather(op, source);
+    if (failed(is_gather)) {
+      return failure();
+    }
+    if (op->getNumOperands() != 3 || segment_attr[2] != (*is_gather ? 0 : 1) ||
+        segment_attr[3] != (*is_gather ? 1 : 0) ||
+        wait_target_attr.getValue() != *is_gather) {
+      return op->emitOpError(
+          "Can only downgrade below version 24 when awaiting only the target "
+          "semaphore of a gather or only the source semaphore of a scatter "
+          "with wait_target set to false");
+    }
+    Value semaphore = op->getOperand(2);
+    op->setOperands({semaphore, source, target});
+    op->removeAttr(OpTrait::AttrSizedOperandSegments<
+                   WaitIndirectDMAOp>::getOperandSegmentSizeAttr());
+    op->removeAttr("wait_target");
+  }
+  return success();
+}
+
 LogicalResult repeat_upgrade(Operation* op, int version, bool& erased) {
   if (op->getNumOperands() != 1 || op->getNumResults() != 1) {
     return op->emitError("Unexpected operand/result count in tpu.repeat");
@@ -1060,8 +1188,10 @@ LogicalResult top_k_downgrade(Operation* op, int version) {
 const llvm::StringMap<UpgradeRuleType>& upgrade_rules() {
   static auto rules = new llvm::StringMap<UpgradeRuleType>{
       {EnqueueDMAOp::getOperationName(), enqueue_dma_upgrade},
+      {EnqueueIndirectDMAOp::getOperationName(), enqueue_indirect_dma_upgrade},
       {WaitDMA2Op::getOperationName(), wait_dma2_upgrade},
       {WaitDMAOp::getOperationName(), wait_dma_upgrade},
+      {WaitIndirectDMAOp::getOperationName(), wait_indirect_dma_upgrade},
       {DynamicGatherOp::getOperationName(), dynamic_gather_upgrade},
       {ScanOp::getOperationName(), scan_upgrade},
       {ReduceOp::getOperationName(), reduce_upgrade},
@@ -1085,8 +1215,11 @@ const llvm::StringMap<DowngradeRuleType>& downgrade_rules() {
       {AllocaUnionOp::getOperationName(), alloca_union_downgrade},
       {TopKOp::getOperationName(), top_k_downgrade},
       {EnqueueDMAOp::getOperationName(), enqueue_dma_downgrade},
+      {EnqueueIndirectDMAOp::getOperationName(),
+       enqueue_indirect_dma_downgrade},
       {WaitDMA2Op::getOperationName(), wait_dma2_downgrade},
       {WaitDMAOp::getOperationName(), wait_dma_downgrade},
+      {WaitIndirectDMAOp::getOperationName(), wait_indirect_dma_downgrade},
       {DynamicGatherOp::getOperationName(), dynamic_gather_downgrade},
       {ScanOp::getOperationName(), scan_downgrade},
       {ReduceOp::getOperationName(), reduce_downgrade},
