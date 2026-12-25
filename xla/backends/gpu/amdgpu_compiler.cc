@@ -34,6 +34,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/conv_padding_legalization.h"
 #include "xla/backends/gpu/hlo/transforms/conv_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/cudnn_fused_conv_rewriter.h"
+#include "xla/backends/gpu/hlo/transforms/layout_normalization.h"
 #include "xla/backends/gpu/hlo/transforms/triangular_solve_rewriter.h"
 #include "xla/backends/gpu/target_lowering/amdgpu_backend.h"
 #include "xla/backends/gpu/target_lowering/target_constants.h"
@@ -182,6 +183,8 @@ absl::Status AMDGPUCompiler::OptimizeHloPostLayoutAssignment(
 
   HloPassPipeline post_pipeline("AMDGPU post-layout_assignment",
                                 compilation_stats);
+  post_pipeline.AddInvariantCheckerDebug<HloVerifier>(
+      EnableGPULayoutChecks(HloVerifierOpts{}));
 
   // Transform TriangularSolve ops into custom-calls, so we can add temp
   // memory.
