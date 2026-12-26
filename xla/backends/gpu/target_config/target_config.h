@@ -24,6 +24,7 @@ limitations under the License.
 #include "xla/stream_executor/device_description.pb.h"
 #include "xla/stream_executor/dnn.h"
 #include "xla/stream_executor/stream_executor.h"
+#include "xla/stream_executor/target_gpu_compute_capability.h"
 #include "xla/xla.pb.h"
 
 namespace xla::gpu {
@@ -66,9 +67,23 @@ struct GpuTargetConfig {
 
   bool operator==(const GpuTargetConfig& other) const = default;
 
+  // Compares this config with a compilation target, ignoring memory bus width
+  // only when the target omits it. Unlike operator==, this is directional and
+  // supports target configs serialized before memory bus width was recorded,
+  // without changing either config.
+  // TODO(yeliu): Replace this method with operator== once all supported
+  // compilation targets contain memory_bus_width.
+  bool MatchesTargetConfig(const GpuTargetConfig& target) const;
+
   std::string ToString() { return ToProto().DebugString(); }
 
   stream_executor::DeviceDescription device_description;
+  // Target compute capability to compile kernels for (including any CUDA
+  // feature extension such as sm_90a or sm_100f). May differ from
+  // `device_description.gpu_compute_capability()`, for example when targeting
+  // a family-compatible architecture (such as sm_100f on an sm_103 device) or
+  // omitting accelerated features.
+  stream_executor::TargetGpuComputeCapability target_compute_capability;
   std::string platform_name;
   std::string device_description_str;
 

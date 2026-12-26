@@ -34,11 +34,14 @@ limitations under the License.
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
-#include "xla/backends/gpu/cost_model/triton_emitter_constraints.h"
-#include "xla/codegen/tiling/tiled_hlo.h"
-#include "xla/codegen/tiling/tiling_space.h"
+#include "xla/backends/gpu/codegen/triton/triton_gemm_config.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/triton_emitter_constraints.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
+#include "xla/hlo/analysis/tiling/tiled_hlo.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/dfs_hlo_visitor_with_default.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -49,9 +52,6 @@ limitations under the License.
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/service/call_graph.h"
 #include "xla/service/decision.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/matmul_utils.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/matmul_indexing_utils.h"
 #include "xla/shape.h"
@@ -238,17 +238,17 @@ absl::StatusOr<BlockLevelParameters> FindBlockLevelParameters(
   do {
     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> ts,
                           TilingSpace::Create(fusion_adaptor, mlir_context));
-    llvm::SmallVector<int64_t> tile_sizes(ts->num_dimensions(), 1);
+    llvm::SmallVector<int64_t> tile_sizes;
+    tile_sizes.reserve(ts->num_dimensions());
     for (const DimensionInfo& dim : ts->dimensions()) {
       if (dim.type == DimensionSemantics::kParallel) {
         if (dim.dim_position >= parallel_tile_sizes.size()) {
           return absl::InternalError(
               "Parallel dimension position out of bounds");
         }
-        tile_sizes[dim.id.value()] = parallel_tile_sizes[dim.dim_position];
-      } else if (dim.type == DimensionSemantics::kSequential &&
-                 dim.hlo == dot) {
-        tile_sizes[dim.id.value()] = config.block_k;
+        tile_sizes.push_back(parallel_tile_sizes[dim.dim_position]);
+      } else if (dim.type == DimensionSemantics::kSequential) {
+        tile_sizes.push_back(dim.hlo == dot ? config.block_k : 1);
       }
     }
     absl::Status assign_status = ts->AssignTileSizes(tile_sizes);

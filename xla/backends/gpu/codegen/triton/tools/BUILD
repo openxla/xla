@@ -39,12 +39,13 @@ xla_cc_binary(
         "//xla:xla_proto_cc",
         "//xla/backends/gpu/codegen/triton:triton_kernel_source",
         "//xla/backends/gpu/codegen/triton:xtile_compiler",
+        "//xla/backends/gpu/core:backend_configs_proto_cc",
         "//xla/backends/gpu/target_config",
         "//xla/codegen/xtile:block_level_parameters",
+        "//xla/codegen/xtile:tiling_from_block_parameters",
         "//xla/hlo/ir:hlo",
-        "//xla/service/gpu:backend_configs_cc",
-        "//xla/service/gpu:gpu_device_info_for_tests",
         "//xla/stream_executor:device_description",
+        "//xla/stream_executor:gpu_device_info_for_tests",
         "//xla/tools:hlo_module_loader",
         "//xla/tsl/util:command_line_flags",
         "@com_google_absl//absl/log:check",
@@ -65,14 +66,14 @@ xla_cc_binary(
     deps = [
         "//xla:debug_options_flags",
         "//xla:xla_proto_cc",
-        "//xla/codegen/tiling:tile",
-        "//xla/codegen/tiling:tiled_hlo",
+        "//xla/backends/gpu/core:backend_configs_proto_cc",
         "//xla/codegen/xtile:block_level_parameters",
         "//xla/codegen/xtile:tiling_from_block_parameters",
         "//xla/hlo/analysis:symbolic_map",
+        "//xla/hlo/analysis/tiling:tile",
+        "//xla/hlo/analysis/tiling:tiled_hlo",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/utils:hlo_traversal",
-        "//xla/service/gpu:backend_configs_cc",
         "//xla/tools:hlo_module_loader",
         "//xla/tsl/util:command_line_flags",
         "@com_google_absl//absl/algorithm:container",
@@ -86,9 +87,4 @@ xla_cc_binary(
         "@llvm-project//mlir:IR",
         "@tsl//tsl/platform:platform_port",
     ],
-)
-
-alias(
-    name = "hlo_to_tiled_hlo",
-    actual = ":fusion_to_tiled_hlo",
 )

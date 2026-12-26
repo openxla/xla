@@ -137,6 +137,25 @@ absl::Status AsynchronousMemcpyH2D(StreamExecutor* executor,
   return absl::OkStatus();
 }
 
+// Returns whether the device associated with the currently active CUDA context
+// can directly access `ptr` (requiring read-write access when `write` is true,
+// or read access when false). Callers must activate the stream's context first.
+bool IsDirectlyAccessible(CUdeviceptr ptr, bool write) {
+  if (ptr == 0) {
+    return false;
+  }
+  unsigned int access_flags = 0;
+  CUresult result = cuPointerGetAttribute(
+      &access_flags, CU_POINTER_ATTRIBUTE_ACCESS_FLAGS, ptr);
+  if (result != CUDA_SUCCESS) {
+    return false;
+  }
+  const unsigned int required_flags =
+      write ? CU_POINTER_ATTRIBUTE_ACCESS_FLAG_READWRITE
+            : CU_POINTER_ATTRIBUTE_ACCESS_FLAG_READ;
+  return (access_flags & required_flags) == required_flags;
+}
+
 bool IsFabricMemory(CUdeviceptr ptr) {
   if (ptr == 0) {
     return false;
@@ -159,7 +178,13 @@ absl::Status AsynchronousMemcpyD2D(StreamExecutor* executor,
   // we can always make a call to cuMemcpyDtoDAsync.
   ABSL_ASSIGN_OR_RETURN(bool is_capturing, StreamIsCapturing(stream));
 
+  // Prefer cuMemcpyDtoDAsync whenever the active context can directly write
+  // `gpu_dst` and read `gpu_src` (e.g., peer-mapped VMM, memory pools, or P2P
+  // allocations): unlike cuMemcpyPeerAsync, it avoids acquiring the peer GPU's
+  // context lock on VMM and pool memory.
   if ((gpu_dst == 0 || gpu_src == 0) || is_capturing ||
+      (IsDirectlyAccessible(gpu_dst, /*write=*/true) &&
+       IsDirectlyAccessible(gpu_src, /*write=*/false)) ||
       IsFabricMemory(gpu_dst) || IsFabricMemory(gpu_src)) {
     // GetContextMap()->GetAnyContext() doesn't work when ptr == 0.
     // This happens when the size is 0.
@@ -557,7 +582,7 @@ absl::Status LaunchCudaKernel(
     unsigned int grid_dim_z, unsigned int block_dim_x, unsigned int block_dim_y,
     unsigned int block_dim_z, unsigned int shared_mem_bytes, CUstream stream,
     void** kernel_params, void** extra, std::optional<ClusterDim> cluster_dims,
-    bool use_pdl) {
+    bool use_pdl, Event* launch_completion_event) {
   TraceMe trace0([] { return TraceMeEncode("LaunchCudaKernel", {}); },
                  /*level=*/TraceMeLevel::kVerbose);
 
@@ -593,7 +618,8 @@ absl::Status LaunchCudaKernel(
     return cuda::ToStatus(result, msg);
   };
 
-  if (cluster_dims.has_value() || use_pdl) {
+  if (cluster_dims.has_value() || use_pdl ||
+      launch_completion_event != nullptr) {
     CUlaunchConfig launch_config;
     memset(&launch_config, 0, sizeof(launch_config));
     launch_config.blockDimX = block_dim_x;
@@ -605,7 +631,7 @@ absl::Status LaunchCudaKernel(
     launch_config.hStream = stream;
     launch_config.sharedMemBytes = shared_mem_bytes;
 
-    absl::InlinedVector<CUlaunchAttribute, 2> attrs;
+    absl::InlinedVector<CUlaunchAttribute, 3> attrs;
 
     if (cluster_dims.has_value()) {
       CUlaunchAttribute attr{};
@@ -620,6 +646,21 @@ absl::Status LaunchCudaKernel(
       CUlaunchAttribute attr{};
       attr.id = CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
       attr.value.programmaticStreamSerializationAllowed = 1;
+      attrs.push_back(attr);
+    }
+
+    // Records once the last block has been dispatched, not on completion.
+    if (launch_completion_event != nullptr) {
+      if (executor->GetDeviceDescription().driver_version() <
+          SemanticVersion{12, 3, 0}) {
+        return absl::UnimplementedError(
+            "Launch completion events require CUDA driver 12.3 or newer");
+      }
+      CUlaunchAttribute attr{};
+      attr.id = CU_LAUNCH_ATTRIBUTE_LAUNCH_COMPLETION_EVENT;
+      attr.value.launchCompletionEvent.event =
+          absl::down_cast<CudaEvent*>(launch_completion_event)->GetHandle();
+      attr.value.launchCompletionEvent.flags = 0;
       attrs.push_back(attr);
     }
 
@@ -647,14 +688,24 @@ absl::Status CudaStream::LaunchKernel(
     const ThreadDim& thread_dims, const BlockDim& block_dims,
     const std::optional<ClusterDim>& cluster_dims, void* function,
     absl::string_view name, void** args, int64_t shmem_bytes, bool use_pdl) {
+  return LaunchKernelWithCompletionEvent(thread_dims, block_dims, cluster_dims,
+                                         function, name, args, shmem_bytes,
+                                         use_pdl, nullptr);
+}
+
+absl::Status CudaStream::LaunchKernelWithCompletionEvent(
+    const ThreadDim& thread_dims, const BlockDim& block_dims,
+    const std::optional<ClusterDim>& cluster_dims, void* function,
+    absl::string_view name, void** args, int64_t shmem_bytes, bool use_pdl,
+    Event* launch_completion_event) {
   TraceMe trace([] { return TraceMeEncode("CudaStream::LaunchKernel", {}); },
                 /*level=*/TraceMeLevel::kVerbose);
 
-  return LaunchCudaKernel(executor_, name, static_cast<CUfunction>(function),
-                          block_dims.x, block_dims.y, block_dims.z,
-                          thread_dims.x, thread_dims.y, thread_dims.z,
-                          shmem_bytes, stream_handle_, args,
-                          /*extra=*/nullptr, cluster_dims, use_pdl);
+  return LaunchCudaKernel(
+      executor_, name, static_cast<CUfunction>(function), block_dims.x,
+      block_dims.y, block_dims.z, thread_dims.x, thread_dims.y, thread_dims.z,
+      shmem_bytes, stream_handle_, args,
+      /*extra=*/nullptr, cluster_dims, use_pdl, launch_completion_event);
 }
 
 void CudaStream::SetName(std::string name) {

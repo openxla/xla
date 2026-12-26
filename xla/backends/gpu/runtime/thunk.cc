@@ -25,6 +25,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/base/no_destructor.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -33,12 +34,15 @@ limitations under the License.
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
+#include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_cliques.h"
 #include "xla/backends/gpu/runtime/collective_memory.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/backends/gpu/runtime/execution_stream_id.h"
 #include "xla/backends/gpu/runtime/gpu_executable_run_options.h"
+#include "xla/backends/gpu/runtime/launch_ordering.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/runtime/thunk_id.h"
 #include "xla/backends/gpu/runtime/thunk_kind.pb.h"
@@ -46,13 +50,21 @@ limitations under the License.
 #include "xla/ffi/execution_context.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/runtime/buffer_use.h"
-#include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/backend_configs.pb.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/service_executable_run_options.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/util.h"
 
 namespace xla::gpu {
+
+//===----------------------------------------------------------------------===//
+// Thunk::ExecutableSource
+//===----------------------------------------------------------------------===//
+
+const BinaryMap& Thunk::ExecutableSource::EmptyDnnCompiledGraphs() {
+  static const absl::NoDestructor<BinaryMap> kEmpty;
+  return *kEmpty;
+}
 
 //===----------------------------------------------------------------------===//
 // Thunk::ExecuteParams
@@ -439,6 +451,14 @@ Thunk::ThunkInfo Thunk::ThunkInfo::WithProfileAnnotation(
   thunk_info.thunk_id = thunk_id;
   auto gpu_backend_config = instr->backend_config<GpuBackendConfig>();
   return thunk_info;
+}
+
+absl::StatusOr<se::Event*> Thunk::ExecuteParams::TakeLaunchEvent(
+    const Thunk* thunk, se::Stream* stream) const {
+  if (launch_ordering == nullptr) {
+    return nullptr;
+  }
+  return launch_ordering->TakeLaunchEvent(stream, thunk->profile_annotation());
 }
 
 bool Thunk::IsCollective() const {

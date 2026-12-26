@@ -18,19 +18,19 @@ syntax = "proto3";
 package xla.gpu;
 
 import "xla/backends/gpu/codegen/kernels/custom_kernel.proto";
+import "xla/backends/gpu/core/backend_configs.proto";
 import "xla/backends/gpu/core/launch_dimensions.proto";
 import "xla/backends/gpu/runtime/collective_kernel_thunk.proto";
 import "xla/backends/gpu/runtime/collective_thunk.proto";
 import "xla/backends/gpu/runtime/convolution_filter_thunk.proto";
 import "xla/backends/gpu/runtime/copy_thunk.proto";
+import "xla/backends/gpu/runtime/gpu_conv_runner.proto";
 import "xla/backends/gpu/runtime/thunk_kind.proto";
 import "xla/core/collectives/reduction_kind.proto";
 import "xla/core/host_offloading/host_offloading_executable.proto";
 import "xla/ffi/attribute_map.proto";
 import "xla/ffi/execution_state.proto";
 import "xla/service/buffer_assignment.proto";
-import "xla/service/gpu/backend_configs.proto";
-import "xla/service/gpu/gpu_conv_runner.proto";
 import "xla/service/hlo.proto";
 import "xla/service/shaped_slice.proto";
 import "xla/stream_executor/gpu/blas_lt_matmul_algorithm.proto";
@@ -103,7 +103,7 @@ message KernelThunkProto {
   // Deprecated: cluster dimensions are now stored in
   // LaunchDimensionsProto.cluster_dims. Kept for AOT compatibility; can be
   // removed and reserved in June 2027.
-  optional stream_executor.ClusterDimProto cluster_dim = 5;
+  optional stream_executor.ClusterDimProto cluster_dim = 5 [deprecated = true];
   int64 shmem_bytes = 6;
   optional stream_executor.gpu.TmaMetadataProto tma_metadata = 7;
   repeated int64 zeroed_output_buffer_indices = 9;

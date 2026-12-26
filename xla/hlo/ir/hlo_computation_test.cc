@@ -20,6 +20,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -30,13 +31,17 @@ limitations under the License.
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_input_output_alias_config.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_print_options.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
+#include "xla/literal.h"
+#include "xla/literal_util.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/shape.h"
@@ -713,6 +718,53 @@ TEST_F(HLOComputationTest, RemoveInstructionClearsParameterSlot) {
   EXPECT_EQ(comp->parameter_instruction(1), nullptr);
 }
 
+TEST_F(HLOComputationTest, RemoveConstantWithDroppedLiteral) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule m
+    ENTRY main {
+      dead = f32[2,2] constant({{1, 2}, {3, 4}})
+      replacement = pred[] constant(true)
+      ROOT root = f32[2,2] constant({{5, 6}, {7, 8}})
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kHlo));
+  HloComputation* entry = module->entry_computation();
+  auto* dead =
+      Cast<HloConstantInstruction>(entry->GetInstructionWithName("dead"));
+  dead->DropLiteral();
+  ASSERT_OK(entry->RemoveInstruction(dead));
+
+  auto* root = Cast<HloConstantInstruction>(entry->root_instruction());
+  root->DropLiteral();
+  HloInstruction* replacement = entry->GetInstructionWithName("replacement");
+  ASSERT_OK(entry->ReplaceInstructionWithDifferentShape(root, replacement));
+  EXPECT_EQ(entry->root_instruction(), replacement);
+  EXPECT_EQ(entry->instruction_count(), 1);
+}
+
+TEST_F(HLOComputationTest, RemoveConstantDropsSharedAndUniqueLiteralsEagerly) {
+  std::unique_ptr<HloComputation> comp = MakeComputationWithParameters(1);
+  auto literal =
+      std::make_shared<Literal>(LiteralUtil::CreateR1<float>({1.0f, 2.0f}));
+  std::weak_ptr<Literal> weak = literal;
+  auto* original = Cast<HloConstantInstruction>(comp->AddInstruction(
+      std::make_unique<HloConstantInstruction>(literal, literal->shape())));
+  auto* clone =
+      Cast<HloConstantInstruction>(comp->AddInstruction(original->Clone()));
+  literal.reset();
+  ASSERT_EQ(weak.use_count(), 2);
+
+  ASSERT_OK(comp->RemoveInstruction(clone));
+  EXPECT_EQ(weak.use_count(), 1);
+  EXPECT_FALSE(clone->HasLiteral());
+  EXPECT_EQ(original->literal(), LiteralUtil::CreateR1<float>({1.0f, 2.0f}));
+
+  ASSERT_OK(comp->RemoveInstruction(original));
+  EXPECT_FALSE(original->HasLiteral());
+  EXPECT_TRUE(weak.expired());
+}
+
 std::vector<std::unique_ptr<HloComputation>> MakeNestedComputationChain(
     const Shape& leaf_shape, int depth) {
   std::vector<std::unique_ptr<HloComputation>> chain;
@@ -958,6 +1010,175 @@ ENTRY non_async_comp {
   // Collective group computations are not restricted.
   EXPECT_FALSE(module->GetComputationWithName("collectives_group_comp")
                    ->IsRestrictedAsyncComputation());
+}
+
+TEST_F(HLOComputationTest, CallerInstructionsOrderedByUniqueIdAndOpcodeFilter) {
+  constexpr absl::string_view kHlo = R"(
+HloModule test
+
+callee {
+  p = f32[] parameter(0)
+  ROOT neg = f32[] negate(p)
+}
+
+other {
+  ROOT p = f32[] parameter(0)
+}
+
+helper {
+  p = f32[] parameter(0)
+  c0 = f32[] call(p), to_apply=callee
+  ROOT c1 = f32[] call(c0), to_apply=callee
+}
+
+ENTRY main {
+  p = f32[] parameter(0)
+  p1 = pred[] parameter(1)
+  c2 = f32[] call(p), to_apply=callee
+  h = f32[] call(c2), to_apply=helper
+  cond = f32[] conditional(p1, h, p), true_computation=callee,
+      false_computation=other
+  ROOT out = f32[] add(h, cond)
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloComputation* callee = module->GetComputationWithName("callee");
+  HloComputation* helper = module->GetComputationWithName("helper");
+  HloComputation* main = module->entry_computation();
+  HloInstruction* c0 = helper->GetInstructionWithName("c0");
+  HloInstruction* c1 = helper->GetInstructionWithName("c1");
+  HloInstruction* c2 = main->GetInstructionWithName("c2");
+  HloInstruction* cond = main->GetInstructionWithName("cond");
+
+  EXPECT_THAT(callee->caller_instructions(),
+              ::testing::ElementsAre(c0, c1, c2, cond));
+  EXPECT_THAT(callee->caller_instructions(HloOpcode::kCall),
+              ::testing::ElementsAre(c0, c1, c2));
+  EXPECT_THAT(callee->caller_instructions(HloOpcode::kConditional),
+              ::testing::ElementsAre(cond));
+  EXPECT_EQ(callee->GetUniqueCaller(HloOpcode::kConditional), cond);
+  EXPECT_EQ(callee->GetUniqueCaller(HloOpcode::kCall), std::nullopt);
+  EXPECT_EQ(callee->GetUniqueCaller(HloOpcode::kFusion), std::nullopt);
+  EXPECT_FALSE(callee->IsFusionComputation());
+  EXPECT_FALSE(callee->IsAsyncComputation());
+}
+
+TEST_F(HLOComputationTest, CallerInstructionsWithDetachedCallerDoesNotCrash) {
+  constexpr absl::string_view kHlo = R"(
+HloModule test
+
+callee {
+  ROOT p = f32[] parameter(0)
+}
+
+ENTRY main {
+  p = f32[] parameter(0)
+  ROOT c = f32[] call(p), to_apply=callee
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloComputation* callee = module->GetComputationWithName("callee");
+  HloInstruction* in_module_call =
+      module->entry_computation()->root_instruction();
+
+  const Shape shape = ShapeUtil::MakeShape(F32, {});
+  HloComputation::Builder detached_builder("detached");
+  HloInstruction* detached_param = detached_builder.AddInstruction(
+      HloInstruction::CreateParameter(0, shape, "p"));
+  HloInstruction* detached_call = detached_builder.AddInstruction(
+      HloInstruction::CreateCall(shape, {detached_param}, callee));
+  std::unique_ptr<HloComputation> detached_comp =
+      detached_builder.Build(detached_call);
+
+  EXPECT_THAT(callee->caller_instructions(),
+              ::testing::ElementsAre(detached_call, in_module_call));
+  EXPECT_EQ(callee->caller_instruction_count(), 2);
+  // Clear detached_comp before module teardown so RemoveCallee runs while
+  // callee is still alive.
+  detached_comp.reset();
+  EXPECT_EQ(callee->caller_instruction_count(), 1);
+  EXPECT_THAT(callee->caller_instructions(),
+              ::testing::ElementsAre(in_module_call));
+}
+
+TEST_F(HLOComputationTest, CallerInstructionCount) {
+  constexpr absl::string_view kHlo = R"(
+HloModule test
+
+callee {
+  ROOT p = f32[] parameter(0)
+}
+
+other {
+  ROOT p = f32[] parameter(0)
+}
+
+helper {
+  p = f32[] parameter(0)
+  c0 = f32[] call(p), to_apply=callee
+  ROOT out = f32[] add(c0, p)
+}
+
+ENTRY main {
+  p = f32[] parameter(0)
+  p1 = pred[] parameter(1)
+  c1 = f32[] call(p), to_apply=callee
+  h = f32[] call(p), to_apply=helper
+  cond = f32[] conditional(p1, p, p), true_computation=callee,
+      false_computation=callee
+  sum0 = f32[] add(c1, h)
+  ROOT out = f32[] add(sum0, cond)
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloComputation* callee = module->GetComputationWithName("callee");
+  HloComputation* other = module->GetComputationWithName("other");
+  HloComputation* helper = module->GetComputationWithName("helper");
+  HloComputation* main = module->entry_computation();
+  HloInstruction* p = main->parameter_instruction(0);
+  HloInstruction* c0 = helper->GetInstructionWithName("c0");
+  HloInstruction* c1 = main->GetInstructionWithName("c1");
+  HloInstruction* h = main->GetInstructionWithName("h");
+  HloInstruction* cond = main->GetInstructionWithName("cond");
+
+  // Entry computation has no callers.
+  EXPECT_EQ(main->caller_instruction_count(), 0);
+
+  // Single inline caller.
+  EXPECT_EQ(helper->caller_instruction_count(), 1);
+
+  // Multiple callers, including `cond` referencing `callee` in both branches.
+  EXPECT_EQ(callee->caller_instruction_count(), 3);
+
+  // Removing one of `cond`'s two references keeps `cond` as a live caller.
+  cond->set_branch_computation(1, other);
+  EXPECT_EQ(callee->caller_instruction_count(), 3);
+  EXPECT_EQ(other->caller_instruction_count(), 1);
+
+  // Removing callers from the map representation erases zero-count entries.
+  ASSERT_OK(c0->ReplaceAllUsesWith(helper->parameter_instruction(0)));
+  ASSERT_OK(helper->RemoveInstruction(c0));
+  EXPECT_EQ(callee->caller_instruction_count(), 2);
+
+  ASSERT_OK(c1->ReplaceAllUsesWith(p));
+  ASSERT_OK(main->RemoveInstruction(c1));
+  EXPECT_EQ(callee->caller_instruction_count(), 1);
+
+  ASSERT_OK(cond->ReplaceAllUsesWith(p));
+  ASSERT_OK(main->RemoveInstruction(cond));
+  EXPECT_EQ(callee->caller_instruction_count(), 0);
+  EXPECT_TRUE(callee->caller_instructions().empty());
+
+  // Re-adding a caller after draining the callers map works cleanly.
+  HloInstruction* c2 =
+      main->AddInstruction(HloInstruction::CreateCall(p->shape(), {p}, callee));
+  EXPECT_EQ(callee->caller_instruction_count(), 1);
+  EXPECT_THAT(callee->caller_instructions(), ::testing::ElementsAre(c2));
+
+  // Removing the sole inline caller drops the count to 0.
+  ASSERT_OK(h->ReplaceAllUsesWith(p));
+  ASSERT_OK(main->RemoveInstruction(h));
+  EXPECT_EQ(helper->caller_instruction_count(), 0);
 }
 
 std::unique_ptr<HloComputation> MakeAddChainComputation(

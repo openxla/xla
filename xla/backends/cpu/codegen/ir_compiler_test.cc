@@ -53,10 +53,10 @@ limitations under the License.
 #include "tsl/platform/cpu_info.h"
 #include "xla/backends/cpu/codegen/kernel_api_ir_builder.h"
 #include "xla/backends/cpu/codegen/object_buffer_identifier.h"
+#include "xla/backends/cpu/core/cpu_options.h"
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/codegen/intrinsic/cpp/cpp_gen_intrinsics.h"
 #include "xla/debug_options_flags.h"
-#include "xla/service/cpu/cpu_options.h"
 #include "xla/service/cpu/test_target_triple_helper.h"
 #include "xla/service/llvm_ir/llvm_util.h"
 #include "xla/tsl/lib/core/status_test_util.h"
@@ -581,8 +581,8 @@ TEST(IrCompilerTest, MarksOnlyFpAddSubMulAsContractable) {
 }
 
 TEST(IrCompilerTest, DoesNotContractCppGenIntrinsics) {
-  if (!codegen::AreCppGenIntrinsicsAvailable()) {
-    GTEST_SKIP() << "CppGen intrinsics are not available.";
+  if (!codegen::AreYnnpackUnaryIntrinsicsAvailable()) {
+    GTEST_SKIP() << "YNNPACK unary CppGen intrinsics are not available.";
   }
   constexpr absl::string_view kIr = R"(
     declare <4 x float> @xla.erf.v4f32(<4 x float>)
@@ -765,9 +765,54 @@ static absl::StatusOr<std::unique_ptr<llvm::Module>> CompileIr(
   return ir_module;
 }
 
+TEST(IrCompilerTest, PreparesOnlyDoubleToHalfTruncations) {
+  absl::call_once(init_once, InitializeAllLLVMTargets);
+  constexpr absl::string_view kIr = R"(
+    define half @scalar(double %x) {
+      %r = fptrunc double %x to half
+      ret half %r
+    }
+    define <2 x half> @vector(<2 x double> %v) {
+      %r = fptrunc <2 x double> %v to <2 x half>
+      ret <2 x half> %r
+    }
+    define half @from_float(float %f) {
+      %r = fptrunc float %f to half
+      ret half %r
+    }
+    define float @to_float(double %d) {
+      %r = fptrunc double %d to float
+      ret float %r
+    }
+  )";
+  llvm::LLVMContext context;
+  IrCompiler::Options options;
+  options.target_machine_options =
+      TargetMachineOptions("x86_64-unknown-linux-gnu", "haswell", "");
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       CompileIr(context, kIr, "double_to_half", options));
+  auto ir = llvm_ir::DumpToString(module.get());
+  EXPECT_THAT(ir, HasSubstr("bitcast double %x to i64"));
+  EXPECT_THAT(ir, HasSubstr("bitcast <2 x double> %v to <2 x i64>"));
+  EXPECT_THAT(ir, HasSubstr("fptrunc double "));
+  EXPECT_THAT(ir, HasSubstr("fptrunc <2 x double> "));
+  EXPECT_THAT(ir, Not(HasSubstr("fptrunc double %x to half")));
+  EXPECT_THAT(ir, Not(HasSubstr("fptrunc <2 x double> %v to <2 x half>")));
+  EXPECT_THAT(ir, HasSubstr("fptrunc float %f to half"));
+  EXPECT_THAT(ir, HasSubstr("fptrunc double %d to float"));
+
+  options.target_machine_options =
+      TargetMachineOptions("x86_64-unknown-linux-gnu", "sapphirerapids", "");
+  ASSERT_OK_AND_ASSIGN(auto native,
+                       CompileIr(context, kIr, "native_half", options));
+  auto native_ir = llvm_ir::DumpToString(native.get());
+  EXPECT_THAT(native_ir, HasSubstr("fptrunc double %x to half"));
+  EXPECT_THAT(native_ir, HasSubstr("fptrunc <2 x double> %v to <2 x half>"));
+}
+
 TEST(IrCompilerTest, DataFlowSanitizerInstrumentsIntrinsics) {
-  if (!codegen::AreCppGenIntrinsicsAvailable()) {
-    GTEST_SKIP() << "CppGen intrinsics are not available.";
+  if (!codegen::AreYnnpackUnaryIntrinsicsAvailable()) {
+    GTEST_SKIP() << "YNNPACK unary CppGen intrinsics are not available.";
   }
   constexpr absl::string_view kExpIr = R"(
   declare float @xla.exp.f32(float)
@@ -791,7 +836,8 @@ TEST(IrCompilerTest, DataFlowSanitizerInstrumentsIntrinsics) {
 
   auto ir = llvm_ir::DumpToString(ir_module.get());
   EXPECT_THAT(ir, HasSubstr("@test_exp.dfsan"));
-  EXPECT_THAT(ir, HasSubstr("fmul <4 x float>"));
+  EXPECT_THAT(ir, HasSubstr("fmul float"));
+  EXPECT_THAT(ir, Not(HasSubstr("xla.exp")));
   EXPECT_THAT(ir, ContainsRegex("store i8 %[0-9]+, ptr @__dfsan_retval_tls"));
 }
 

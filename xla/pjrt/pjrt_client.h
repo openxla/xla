@@ -638,7 +638,8 @@ class PjRtClient {
   // TODO(zhangqiaorjc): Convert this to pure virtual and push down.
   virtual absl::StatusOr<DeviceAssignment> GetDefaultDeviceAssignment(
       int num_replicas, std::optional<int> num_replicas_per_slice,
-      int num_partitions, const MultiSliceConfig* multi_slice_config) const {
+      int num_partitions,
+      const MultiSliceConfigInterface* multi_slice_config) const {
     return absl::UnimplementedError(
         "Multi slice device assignment is not supported.");
   }
@@ -734,8 +735,7 @@ class PjRtClient {
   // generate the executable. Load will use the CompileOptions from within the
   // executable.
   virtual absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> Load(
-      std::shared_ptr<PjRtExecutable> executable,
-      const LoadOptions& load_options) {
+      PjRtExecutableRef executable, const LoadOptions& load_options) {
     return absl::UnimplementedError("Loading executable not supported.");
   }
 
@@ -1423,15 +1423,33 @@ class PjRtBuffer {
       const Layout* device_layout) = 0;
 
   // Copies a strided slice of the buffer's on-device bytes into a new buffer
-  // of `dst_shape` in the same memory space.
+  // of `dst_shape` in `dst_memory_space` without layout conversion.
+  // `dst_memory_space` must be a non-null, addressable memory space belonging
+  // to the same client. Both buffers must have static shapes without dynamic
+  // shape metadata prefixes, and the destination buffer's layout must match
+  // this buffer's layout (ignoring layout memory space); otherwise fails with
+  // INVALID_ARGUMENT. Unsupported memory-space combinations fail with
+  // UNIMPLEMENTED. Backends may impose alignment requirements on slice
+  // offsets, strides, sizes, and host pointers, failing with INVALID_ARGUMENT
+  // synchronously or via the returned buffer's ready future.
   virtual absl::StatusOr<std::unique_ptr<PjRtBuffer>> CopySlice(
-      const StridedGather& gather, const xla::Shape& dst_shape) {
+      const StridedGather& gather, const xla::Shape& dst_shape,
+      PjRtMemorySpace* dst_memory_space) {
     return absl::UnimplementedError("CopySlice is not supported.");
   }
 
-  // Updates a strided slice of the buffer's on-device bytes with the contents
-  // of `slice` in the same memory space. The original buffer will be donated,
-  // and underlying device memory will be handed over to the new buffer.
+  // Updates a strided slice of the buffer's on-device bytes with the raw bytes
+  // of `slice` without layout conversion. `slice` must be non-null and reside
+  // in an addressable memory space belonging to the same client (which may
+  // differ from this buffer's memory space). Both buffers must have static
+  // shapes without dynamic shape metadata prefixes, and `slice`'s layout must
+  // match this buffer's layout (ignoring layout memory space); otherwise fails
+  // with INVALID_ARGUMENT. The original buffer will be donated, and underlying
+  // device memory will be handed over to the new buffer. Unsupported
+  // memory-space combinations fail with UNIMPLEMENTED. Backends may impose
+  // alignment requirements on slice offsets, strides, sizes, and host
+  // pointers, failing with INVALID_ARGUMENT synchronously or via the returned
+  // buffer's ready future.
   virtual absl::StatusOr<std::unique_ptr<PjRtBuffer>> UpdateSlice(
       const StridedGather& gather, PjRtBuffer* slice) {
     return absl::UnimplementedError("UpdateSlice is not supported.");
@@ -1450,6 +1468,27 @@ class PjRtBuffer {
     return absl::UnimplementedError(
         "DonateWithControlDependency is not supported.");
   }
+
+  // Donates this buffer and returns a new buffer on the same memory, to be
+  // populated by an external write. Returns an error and leaves this buffer
+  // unchanged if the donation cannot start (e.g. this buffer is deleted or
+  // donated, has an external reference, is immutable, is not an array, or the
+  // backend does not support raw-buffer access).
+  //
+  // `cb` is called before this method returns and must not block. `writable`
+  // signals when this buffer is defined and all prior uses have finished, or
+  // carries this buffer's definition error. An error from a prior use does not
+  // affect `writable` or the new buffer. The external write must not touch the
+  // memory before `writable` is ready.
+  //
+  // The future returned by `cb` defines the new buffer. The caller must fulfill
+  // that future with OK only after the full write completes, or with an error
+  // after the writer has stopped touching the memory. The memory stays alive
+  // until that future is ready, even if the new buffer is deleted first. If
+  // this buffer's definition failed, the new buffer carries that error even
+  // when the future returned by `cb` is OK.
+  virtual absl::StatusOr<std::unique_ptr<PjRtBuffer>> DonateToExternalWrite(
+      absl::FunctionRef<Future<>(PjRtRawBufferRef raw, Future<> writable)> cb);
 
   // Returns a future that can be used to discover when the data in the
   // PjRtBuffer has been computed, or an error has occurred.
@@ -1491,8 +1530,11 @@ class PjRtLoadedExecutable {
   };
 
   PjRtLoadedExecutable() {
-    executable_forwarder_ = std::make_unique<PjRtExecutableForwarder>(this);
+    executable_forwarder_ = tsl::MakeRef<PjRtExecutableForwarder>(this);
   }
+
+  PjRtLoadedExecutable(const PjRtLoadedExecutable&) = delete;
+  PjRtLoadedExecutable& operator=(const PjRtLoadedExecutable&) = delete;
 
   virtual ~PjRtLoadedExecutable() = default;
 
@@ -1786,7 +1828,7 @@ class PjRtLoadedExecutable {
   };
 
  private:
-  std::unique_ptr<PjRtExecutableForwarder> executable_forwarder_;
+  tsl::RCReference<PjRtExecutableForwarder> executable_forwarder_;
 };
 
 // This class is used to provide a wrapper around a PjRtLoadedExecutable that

@@ -18,6 +18,7 @@ limitations under the License.
 #include <memory>
 #include <optional>
 
+#include "absl/base/nullability.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -37,6 +38,8 @@ limitations under the License.
 
 namespace xla::gpu {
 
+class CollectiveLaunchInfo;
+
 class TritonFusion : public FusionInterface {
  public:
   struct LaunchConfig {
@@ -54,8 +57,9 @@ class TritonFusion : public FusionInterface {
       KernelReuseCache::Kernel)>;
 
   // Returns the launch config for Triton fusions that have a block level fusion
-  // config.
-  // Not supported for MatMul fusions yet.
+  // config, or `std::nullopt` when `block_level_fusion_config` is missing
+  // (e.g., MatMul fusions, which are not supported yet). Returns an error
+  // status if tiling or scheduling fails.
   //
   // If `thread_dims_override` is provided, it is used instead of the thread
   // dimensions calculated in the function.
@@ -63,7 +67,7 @@ class TritonFusion : public FusionInterface {
   // compilation, but there are use-cases where we want to call the function
   // without compiling, e.g. during cost modelling. In that case, the function
   // calculates the values.
-  static std::optional<LaunchConfig> GetLaunchConfig(
+  static absl::StatusOr<std::optional<LaunchConfig>> GetLaunchConfig(
       const HloFusionAnalysis* analysis,
       std::optional<se::ThreadDim> thread_dims_override = std::nullopt);
 
@@ -77,10 +81,13 @@ class TritonFusion : public FusionInterface {
       BorrowedMlirContext borrowed_context, KernelCompiler* compiler) const;
 
  private:
-  // Compiles (or fetches from cache) the Triton kernel for `fusion`.
+  // Compiles (or fetches from cache) the Triton kernel for `fusion`. If
+  // `collective_info` is non-null, builds collective kernel arguments from it;
+  // otherwise builds standard kernel arguments.
   xla::Future<KernelReuseCache::Kernel> EmitKernel(
       ThunkEmitterContext& thunk_emitter_context,
-      const HloFusionInstruction& fusion) const;
+      const HloFusionInstruction& fusion,
+      const CollectiveLaunchInfo* absl_nullable collective_info) const;
 
   const HloFusionAnalysis& analysis_;
 };

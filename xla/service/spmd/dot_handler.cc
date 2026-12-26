@@ -618,11 +618,32 @@ std::optional<WindowedEinsumConfig> GetWindowedEinsumConfiguration(
     }
   };
 
+  // Slicing an outer output dim inside a windowed loop slices each sub window
+  // and interleaves elements across outer contracting groups.
+  auto overlaps_sliced_output_dims =
+      [&](const HloSharding& sharding, absl::Span<const int64_t> output_to_op) {
+        return create_sharded_dot.has_value() &&
+               absl::c_any_of(
+                   create_sharded_dot->sliced_output_dims(), [&](int64_t dim) {
+                     return output_to_op[dim] >= 0 &&
+                            ShardCountAtDim(sharding, output_to_op[dim]) > 1;
+                   });
+      };
+  auto output_overlaps_sliced_output_dims = [&]() {
+    return create_sharded_dot.has_value() &&
+           absl::c_any_of(create_sharded_dot->sliced_output_dims(),
+                          [&](int64_t dim) {
+                            return ShardCountAtDim(output_sharding, dim) > 1;
+                          });
+  };
+
   if (output_lhs_non_contracting_partitions == num_partitions &&
       output_sharding_transposed_to_match_lhs == lhs_sharding &&
       should_enable_windowed_einsum_with_threshold(options, lhs, rhs,
                                                    rhs_shape_size) &&
       (!rhs || check_users_sharding(rhs)) &&
+      !overlaps_sliced_output_dims(rhs_sharding,
+                                   indices_map.output_to_rhs_indices) &&
       !disable_windowed_einsum(/*lhs_needs_ag=*/false, /*rhs_needs_ag=*/true) &&
       options.enable_windowed_einsum_for_all_gather) {
     if (rhs_contracting_partitions == num_partitions) {
@@ -655,6 +676,8 @@ std::optional<WindowedEinsumConfig> GetWindowedEinsumConfiguration(
       should_enable_windowed_einsum_with_threshold(options, lhs, rhs,
                                                    lhs_shape_size) &&
       (!lhs || check_users_sharding(lhs)) &&
+      !overlaps_sliced_output_dims(lhs_sharding,
+                                   indices_map.output_to_lhs_indices) &&
       !disable_windowed_einsum(/*lhs_needs_ag=*/true, /*rhs_needs_ag=*/false) &&
       options.enable_windowed_einsum_for_all_gather) {
     if (lhs_contracting_partitions == num_partitions) {
@@ -688,6 +711,7 @@ std::optional<WindowedEinsumConfig> GetWindowedEinsumConfiguration(
        output_rhs_non_contracting_partitions == num_partitions) &&
       should_enable_windowed_einsum_with_threshold(options, lhs, rhs,
                                                    output_shape_size) &&
+      !output_overlaps_sliced_output_dims() &&
       !disable_windowed_einsum(/*lhs_needs_ag=*/false,
                                /*rhs_needs_ag=*/false) &&
       options.enable_windowed_einsum_for_reduce_scatter) {
@@ -717,6 +741,8 @@ std::optional<WindowedEinsumConfig> GetWindowedEinsumConfiguration(
       partitioned_lhs &&
       should_enable_windowed_einsum_with_threshold(options, lhs, rhs,
                                                    rhs_shape_size) &&
+      !overlaps_sliced_output_dims(lhs_sharding,
+                                   indices_map.output_to_lhs_indices) &&
       options.partial_windowed_einsum) {
     TileAssignment lhs_tile_assignment = lhs_sharding.tile_assignment();
 
@@ -889,7 +915,7 @@ absl::StatusOr<HloInstruction*> EmitWindowedDotGeneral(
     const DotConvolutionDimsInfo& dims_mapping, int64_t num_partitions,
     int64_t loop_partitions, const CreateShardedFunctor& create_sharded_dot,
     const Window& conv_window, HloModule* module, HloInstruction* original_hlo,
-    const SpmdPartitionerOptions& options, SpmdBuilder* b,
+    SpmdPartitionerOptions options, SpmdBuilder* b,
     std::vector<SpmdPartitioningVisitor::WindowedDotGeneralLoop>*
         windowed_dot_general_loops,
     const WindowedEinsumConfig& einsum_config,
@@ -903,6 +929,11 @@ absl::StatusOr<HloInstruction*> EmitWindowedDotGeneral(
   CHECK(!einsum_config.windowed_at_batch_dims ||
         !einsum_config.windowed_at_contracting_dims);
   CHECK_EQ(num_partitions % loop_partitions, 0);
+  // Bidirectional windowed einsum builds raw dot/convolve ops instead of
+  // returning create_sharded_dot, so disable it when a custom creator is set.
+  if (create_sharded_dot.HasCustomCreateSharded()) {
+    options.bidirectional_windowed_einsum = false;
+  }
   const bool windowed_at_batch_dims = einsum_config.windowed_at_batch_dims;
   const bool windowed_at_contracting_dims =
       einsum_config.windowed_at_contracting_dims;
@@ -2787,17 +2818,36 @@ GetDotGroupPartitionContractingOutputShardings(
     }
   }
 
+  bool replicate_dim_grouped = absl::c_linear_search(
+      output_slice_dims, output_base_shape.dimensions().size());
+  // Remove the replication group dim and any unsharded (size 1) dims.
+  std::erase_if(output_slice_dims, [&](int64_t dim) {
+    return dim == output_base_shape.dimensions().size() ||
+           ShardCountAtDim(outer_output_tmp_sharding, dim) <= 1;
+  });
+  // Clear output_slice_dims up front when an actually sliced batch dim is
+  // still sharded on an inner operand: inner batch parallel or batch grouping
+  // paths (or InferDotOperandSharding on non contracting grouping) can leave
+  // that dim sharded on the leaf, interleaving local shards if sliced early.
+  if (!output_slice_dims.empty() &&
+      absl::c_any_of(dims_mapping.batch_dims, [&](const auto& dim) {
+        return dim.output >= 0 &&
+               absl::c_linear_search(output_slice_dims, dim.output) &&
+               ((dim.lhs >= 0 &&
+                 ShardCountAtDim(lhs_grouped.sharding, dim.lhs) > 1) ||
+                (dim.rhs >= 0 &&
+                 ShardCountAtDim(rhs_grouped.sharding, dim.rhs) > 1));
+      })) {
+    outer_output_tmp_sharding =
+        hlo_sharding_util::PartiallyReplicateTiledShardingOnDims(
+            outer_output_tmp_sharding, output_slice_dims);
+    output_slice_dims.clear();
+    replicate_dim_grouped = false;
+  }
   if (output_replicate_dim_grouped) {
-    *output_replicate_dim_grouped = absl::c_linear_search(
-        output_slice_dims, output_base_shape.dimensions().size());
+    *output_replicate_dim_grouped = replicate_dim_grouped;
   }
   if (output_slice_dims_out) {
-    if (output_sharding.ReplicateOnLastTileDim()) {
-      // Remove the replication group dim.
-      std::erase_if(output_slice_dims, [&](int64_t dim) {
-        return dim == output_base_shape.dimensions().size();
-      });
-    }
     (*output_slice_dims_out) = std::move(output_slice_dims);
   }
   return std::make_pair(inner_output_sharding, outer_output_tmp_sharding);
@@ -2834,6 +2884,28 @@ GetDotGroupPartitionContractingLhsRhsShardings(
                        : HloSharding::Tile(new_tile);
   }
   return std::make_pair(lhs_sharding, rhs_sharding);
+}
+
+bool MayEmitInnerWindowedEinsum(const PartitionedHlo& inner_lhs,
+                                const PartitionedHlo& inner_rhs,
+                                const Shape& output_base_shape,
+                                const HloSharding& inner_output_sharding,
+                                int64_t inner_num_partitions,
+                                const HloInstruction* original_hlo,
+                                const SpmdPartitionerOptions& options) {
+  return inner_num_partitions > 1 && !inner_output_sharding.IsReplicated() &&
+         (!inner_lhs.sharding().IsReplicated() ||
+          !inner_rhs.sharding().IsReplicated()) &&
+         (options.enable_windowed_einsum_for_all_gather ||
+          options.enable_windowed_einsum_for_reduce_scatter ||
+          options.partial_windowed_einsum) &&
+         original_hlo->get_frontend_attribute(kXlaCollectiveMatmulAttr) !=
+             kXlaCollectiveMatmulNone &&
+         should_enable_windowed_einsum_with_threshold(
+             options, original_hlo->operand(0), original_hlo->operand(1),
+             std::max({ShapeSizeInBytes(inner_lhs.base_shape()),
+                       ShapeSizeInBytes(inner_rhs.base_shape()),
+                       ShapeSizeInBytes(output_base_shape)}));
 }
 
 template <typename PartitionedHloMaybeMX, typename CreateShardedFunctor>
@@ -2982,71 +3054,73 @@ absl::StatusOr<HloInstruction*> PartitionDotGroupOnContractingImpl(
   PartitionedHlo::PartitioningState inner_state =
       CreatePerGroupPartitioningState(lhs.state(), lhs_grouped.device_groups,
                                       b);
+  const int64_t inner_num_partitions = num_partitions / group_count;
+  const PartitionedHloMaybeMX inner_lhs = MakePartitionedHloMaybeMX(
+      lhs, GetPerGroupBaseShape(lhs_grouped, lhs.base_shape()), inner_state);
+  const PartitionedHloMaybeMX inner_rhs = MakePartitionedHloMaybeMX(
+      rhs, GetPerGroupBaseShape(rhs_grouped, rhs.base_shape()), inner_state);
 
-  HloInstruction* maybe_windowed_dot = nullptr;
-
-  // Tentatively disables the inner reshard when the "faster windowed einsum"
-  // flag is enabled, because the windowed einsum implementation is currently
-  // slow with this kind of reshard happening.
-  int original_num_windowed_loops = windowed_dot_general_loops->size();
-  if (options.choose_faster_windowed_einsum_over_mem) {
+  // Tentatively disables the inner reshard when windowed einsum is possible and
+  // either the "faster windowed einsum" flag is enabled (because windowed
+  // einsum is slow with inner reshards) or output_slice_dims is empty (no
+  // memory savings from per step reduction, keeping bidirectional windowed
+  // einsum with a single post loop AllReduce).
+  bool defer_outer_all_reduce = false;
+  if constexpr (std::is_same_v<PartitionedHloMaybeMX, PartitionedHlo>) {
+    defer_outer_all_reduce =
+        (options.choose_faster_windowed_einsum_over_mem ||
+         output_slice_dims.empty()) &&
+        MayEmitInnerWindowedEinsum(inner_lhs, inner_rhs, output_base_shape,
+                                   inner_output_sharding, inner_num_partitions,
+                                   original_hlo, options);
+  }
+  if (defer_outer_all_reduce) {
+    int original_num_windowed_loops = windowed_dot_general_loops->size();
     Shape predicted_inner_output_base_shape = output_base_shape;
     auto predicted_inner_creator = create_sharded_dot;
     ABSL_ASSIGN_OR_RETURN(
-        maybe_windowed_dot,
-        PartitionDot(
-            MakePartitionedHloMaybeMX(
-                lhs, GetPerGroupBaseShape(lhs_grouped, lhs.base_shape()),
-                inner_state),
-            MakePartitionedHloMaybeMX(
-                rhs, GetPerGroupBaseShape(rhs_grouped, rhs.base_shape()),
-                inner_state),
-            predicted_inner_output_base_shape, inner_output_sharding,
-            dims_mapping, num_partitions / group_count, predicted_inner_creator,
-            conv_window, module, original_hlo, options, b,
-            windowed_dot_general_loops, visitor));
+        HloInstruction * maybe_windowed_dot,
+        PartitionDot(inner_lhs, inner_rhs, predicted_inner_output_base_shape,
+                     inner_output_sharding, dims_mapping, inner_num_partitions,
+                     predicted_inner_creator, conv_window, module, original_hlo,
+                     options, b, windowed_dot_general_loops, visitor));
+    if (maybe_windowed_dot &&
+        windowed_dot_general_loops->size() > original_num_windowed_loops) {
+      HloInstruction* ar = lhs.state().partitioner->AllReduceAlongShardingDims(
+          b, maybe_windowed_dot, lhs_sharding, lhs.state().next_channel_id,
+          lhs_dims, lhs.state().collective_ops_creator,
+          MakeBinaryAdd(output_base_shape.element_type(), module));
+      outer_output_tmp_sharding =
+          hlo_sharding_util::PartiallyReplicateTiledShardingOnDims(
+              outer_output_tmp_sharding, output_slice_dims);
+      ar->set_sharding(outer_output_tmp_sharding);
+      return PartitionedHlo(ar, output_base_shape, lhs.state())
+          .Reshard(output_sharding)
+          .hlo();
+    }
   }
-  int new_num_windowed_loops = windowed_dot_general_loops->size();
 
   // Pass a copy with inner_creator installed so recursive PartitionDot calls
   // neither overwrite create_sharded_dot in place nor leak on null fallbacks.
   CreateShardedFunctor next_create_sharded_dot = create_sharded_dot;
   next_create_sharded_dot.SetCustomCreateSharded(std::move(inner_creator));
+  for (int64_t dim : output_slice_dims) {
+    next_create_sharded_dot.AddSlicedOutputDim(dim);
+  }
 
   ABSL_ASSIGN_OR_RETURN(
-      auto inner_dot,
-      PartitionDot(MakePartitionedHloMaybeMX(
-                       lhs, GetPerGroupBaseShape(lhs_grouped, lhs.base_shape()),
-                       inner_state),
-                   MakePartitionedHloMaybeMX(
-                       rhs, GetPerGroupBaseShape(rhs_grouped, rhs.base_shape()),
-                       inner_state),
-                   inner_output_base_shape, inner_output_sharding, dims_mapping,
-                   num_partitions / group_count, next_create_sharded_dot,
-                   conv_window, module, original_hlo, options, b,
-                   windowed_dot_general_loops, visitor));
+      HloInstruction * inner_dot,
+      PartitionDot(inner_lhs, inner_rhs, inner_output_base_shape,
+                   inner_output_sharding, dims_mapping, inner_num_partitions,
+                   next_create_sharded_dot, conv_window, module, original_hlo,
+                   options, b, windowed_dot_general_loops, visitor));
 
-  // Reenables the inner reshard if there is an inner dot and no actual
-  // windowed_dot_general_loops generated.
-  if (inner_dot && (new_num_windowed_loops == original_num_windowed_loops)) {
-    maybe_windowed_dot = inner_dot;
-  } else if (maybe_windowed_dot) {
-    if (options.choose_faster_windowed_einsum_over_mem) {
-      HloInstruction* ar = lhs.state().partitioner->AllReduceAlongShardingDims(
-          b, maybe_windowed_dot, lhs_sharding, lhs.state().next_channel_id,
-          lhs_dims, lhs.state().collective_ops_creator,
-          MakeBinaryAdd(output_base_shape.element_type(), module));
-      maybe_windowed_dot = ar;
-      outer_output_tmp_sharding =
-          hlo_sharding_util::PartiallyReplicateTiledShardingOnDims(
-              outer_output_tmp_sharding, output_slice_dims);
-    }
-  } else {
+  if (!inner_dot) {
     return nullptr;
   }
 
-  maybe_windowed_dot->set_sharding(outer_output_tmp_sharding);
-  return PartitionedHlo(maybe_windowed_dot, output_base_shape, lhs.state())
+  inner_dot->set_sharding(outer_output_tmp_sharding);
+  return PartitionedHlo(inner_dot, output_base_shape, lhs.state())
       .Reshard(output_sharding)
       .hlo();
 }
@@ -3449,8 +3523,12 @@ bool PrioritizeContractingDimensionsPartitioning(
                                .xla_enable_rgv3_materialization();
   auto all_gather_subgroups = GetPartitionGroupsForReplication(
       other_sharding, ag_replication_dims, enable_rgv3);
-  auto reduce_scatter_subgroups = GetPartitionGroupsForReplication(
-      outer_output_tmp_sharding, output_slice_dims, enable_rgv3);
+  auto reduce_scatter_subgroups =
+      output_slice_dims.empty()
+          ? GetPartitionGroupsForReplication(lhs_sharding, lhs_dims,
+                                             enable_rgv3)
+          : GetPartitionGroupsForReplication(outer_output_tmp_sharding,
+                                             output_slice_dims, enable_rgv3);
   const double all_gather_time_in_ms = visitor->GetCommunicationTimeInMilliSec(
       all_gather_bytes, *all_gather_subgroups);
   const double reduce_scatter_time_in_ms =
@@ -3651,6 +3729,8 @@ PartitionConvOnBatchOrFeatureGroupedDims(
   if (original_hlo->feature_group_count() > 1 ||
       original_hlo->batch_group_count() > 1) {
     const auto& dnums = original_hlo->convolution_dimension_numbers();
+    const int64_t output_feature_shards =
+        ShardCountAtDim(output_sharding, dnums.output_feature_dimension());
     std::optional<DotConvolutionDimsInfo> new_dims_mapping;
     if (original_hlo->feature_group_count() > 1) {
       const int64_t input_feature_dim = dnums.input_feature_dimension();
@@ -3662,12 +3742,15 @@ PartitionConvOnBatchOrFeatureGroupedDims(
       // TODO(xla): Use halo exchange to solve this problem. Can be a
       // preprocessing that uses padding/slicing to make the shape evenly
       // shardable.
-      if (lhs.base_shape().dimensions(input_feature_dim) ==
-              rhs.base_shape().dimensions(kernel_output_feature_dim) ||
+      if ((lhs.base_shape().dimensions(input_feature_dim) ==
+               rhs.base_shape().dimensions(kernel_output_feature_dim) &&
+           original_hlo->feature_group_count() ==
+               lhs.base_shape().dimensions(input_feature_dim)) ||
           (lhs.sharding().IsTiled() &&
            original_hlo->feature_group_count() %
                    ShardCountAtDim(lhs.sharding(), input_feature_dim) ==
-               0)) {
+               0 &&
+           original_hlo->feature_group_count() % output_feature_shards == 0)) {
         new_dims_mapping =
             ConvertDimNumsWithFeatureGroupCount(dims_mapping, original_hlo);
       }
@@ -3677,12 +3760,15 @@ PartitionConvOnBatchOrFeatureGroupedDims(
       const int64_t input_batch_dim = dnums.input_batch_dimension();
       const int64_t kernel_output_feature_dim =
           dnums.kernel_output_feature_dimension();
-      if (lhs.base_shape().dimensions(input_batch_dim) ==
-              rhs.base_shape().dimensions(kernel_output_feature_dim) ||
+      if ((lhs.base_shape().dimensions(input_batch_dim) ==
+               rhs.base_shape().dimensions(kernel_output_feature_dim) &&
+           original_hlo->batch_group_count() ==
+               lhs.base_shape().dimensions(input_batch_dim)) ||
           (lhs.sharding().IsTiled() &&
            original_hlo->batch_group_count() %
                    ShardCountAtDim(lhs.sharding(), input_batch_dim) ==
-               0)) {
+               0 &&
+           original_hlo->batch_group_count() % output_feature_shards == 0)) {
         new_dims_mapping =
             ConvertDimNumsWithBatchGroupCount(dims_mapping, original_hlo);
       }
@@ -3865,7 +3951,7 @@ absl::StatusOr<std::optional<HloInstruction*>> PartitionConv(
     // 1 is not supported.
     const auto& dnums = original_hlo->convolution_dimension_numbers();
     if (original_hlo->feature_group_count() > 1 &&
-        rhs.hlo()->shape().dimensions(dnums.kernel_input_feature_dimension()) >
+        rhs.base_shape().dimensions(dnums.kernel_input_feature_dimension()) >
             1) {
       return nullptr;
     }
@@ -4260,6 +4346,40 @@ absl::StatusOr<HloInstruction*> PartitionDot(
   return nullptr;
 }
 
+bool CanReshardOperandsToMatchOutputSharding(
+    const DotConvolutionDimsInfo& dims_mapping,
+    const HloSharding& output_sharding, const HloInstruction* original_hlo) {
+  if (!dims_mapping.conv_spatial_dims.empty()) {
+    return false;
+  }
+  if (original_hlo == nullptr ||
+      original_hlo->opcode() != HloOpcode::kConvolution) {
+    return true;
+  }
+  const bool has_feature_groups = original_hlo->feature_group_count() > 1;
+  const bool has_batch_groups = original_hlo->batch_group_count() > 1;
+  if (!has_feature_groups && !has_batch_groups) {
+    return true;
+  }
+  // ConvertDimNumsWith{Feature,Batch}GroupCount rewrites the dims mapping with
+  // a synthetic group batch dim, which InferDotOperandSharding cannot consume.
+  if (absl::c_any_of(dims_mapping.batch_dims,
+                     [](const DotConvolutionDimsInfo::DimNums& dim) {
+                       return dim.spatial_dim < 0;
+                     })) {
+    return false;
+  }
+  const auto& dnums = original_hlo->convolution_dimension_numbers();
+  if (ShardCountAtDim(output_sharding, dnums.output_feature_dimension()) > 1) {
+    return false;
+  }
+  if (has_batch_groups &&
+      ShardCountAtDim(output_sharding, dnums.output_batch_dimension()) > 1) {
+    return false;
+  }
+  return true;
+}
+
 // Reshard the LHS and RHS to match the output sharding.
 template <typename PartitionedHloMaybeMX, typename CreateShardedFunctor>
 absl::StatusOr<HloInstruction*> ReshardLHSRHSToMatchOutputSharding(
@@ -4308,12 +4428,8 @@ absl::StatusOr<HloInstruction*> PartitionDot(
     }
   }
 
-  // Grouped convolutions cannot treat input_batch/output_batch or
-  // input_feature/output_feature as plain dot non-contracting dims.
-  if (dims_mapping.conv_spatial_dims.empty() &&
-      (original_hlo->opcode() != HloOpcode::kConvolution ||
-       (original_hlo->feature_group_count() == 1 &&
-        original_hlo->batch_group_count() == 1))) {
+  if (CanReshardOperandsToMatchOutputSharding(dims_mapping, output_sharding,
+                                              original_hlo)) {
     return ReshardLHSRHSToMatchOutputSharding(lhs, rhs, output_sharding,
                                               dims_mapping, create_sharded_dot,
                                               conv_window, b);

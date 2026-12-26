@@ -38,7 +38,6 @@ limitations under the License.
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
-#include "llvm-c/Target.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/CGSCCPassManager.h"
 #include "llvm/Analysis/LoopAnalysisManager.h"
@@ -48,14 +47,17 @@ limitations under the License.
 #include "llvm/ExecutionEngine/Orc/Mangling.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/BasicBlock.h"
+#include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Metadata.h"
+#include "llvm/IR/Module.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/MC/MCContext.h"
@@ -80,15 +82,16 @@ limitations under the License.
 #include "llvm/Transforms/IPO/AlwaysInliner.h"
 #include "llvm/Transforms/Instrumentation/DataFlowSanitizer.h"
 #include "llvm/Transforms/Instrumentation/MemorySanitizer.h"
+#include "llvm-c/Target.h"
 #include "xla/backends/cpu/codegen/kernel_api_ir_builder.h"
 #include "xla/backends/cpu/codegen/object_buffer_identifier.h"
 #include "xla/backends/cpu/codegen/target_machine_features.h"
+#include "xla/backends/cpu/core/cpu_options.h"
 #include "xla/backends/cpu/runtime/msan_emulated_tls.h"
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/codegen/intrinsic/intrinsic.h"
 #include "xla/codegen/intrinsic/intrinsic_compiler_lib.h"
 #include "xla/codegen/intrinsic_lib.h"
-#include "xla/service/cpu/cpu_options.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/llvm_ir/llvm_util.h"
 #include "xla/tsl/platform/logging.h"
@@ -429,6 +432,43 @@ llvm::Expected<std::unique_ptr<llvm::MemoryBuffer>> IrCompiler::operator()(
   return std::move(mc_memory_buffer);
 }
 
+// Some CPU targets lower fptrunc double to half to __truncdfhf2,
+// which can round through float. Keep the original conversion and its ABI,
+// but round its input to odd at float precision. Every half midpoint
+// (including 2^-25 and 65520) is exactly representable with an even float
+// significand. A nonzero discarded tail therefore stays on its original
+// side of each midpoint, and exact ties remain exact.
+static void PrepareF64ToF16Conversions(llvm::Module& module) {
+  constexpr uint64_t kOddBit = uint64_t{1} << (52 - 23);
+  constexpr uint64_t kTailMask = kOddBit - 1;
+  for (llvm::Function& function : module) {
+    for (llvm::Instruction& inst : llvm::instructions(function)) {
+      if (inst.getOpcode() != llvm::Instruction::FPTrunc ||
+          !inst.getType()->getScalarType()->isHalfTy()) {
+        continue;
+      }
+      llvm::Value* src = inst.getOperand(0);
+      llvm::Type* type = src->getType();
+      if (!type->getScalarType()->isDoubleTy()) {
+        continue;
+      }
+      llvm::IRBuilder<> b(&inst);
+      llvm::Type* int_type = b.getInt64Ty();
+      if (auto* vec = llvm::dyn_cast<llvm::VectorType>(type)) {
+        int_type = llvm::VectorType::get(int_type, vec->getElementCount());
+      }
+      llvm::Value* bits = b.CreateBitCast(src, int_type);
+      llvm::Value* tail = b.CreateAnd(bits, kTailMask);
+      llvm::Constant* zero = llvm::Constant::getNullValue(int_type);
+      llvm::Value* sticky =
+          b.CreateSelect(b.CreateICmpNE(tail, zero),
+                         llvm::ConstantInt::get(int_type, kOddBit), zero);
+      llvm::Value* odd = b.CreateOr(b.CreateAnd(bits, ~kTailMask), sticky);
+      inst.setOperand(0, b.CreateBitCast(odd, type));
+    }
+  }
+}
+
 llvm::Error IrCompiler::RunIrPasses(llvm::Module& module,
                                     llvm::TargetMachine* target_machine) const {
   // Some passes check for the msan attribute to avoid certain transformations
@@ -563,6 +603,14 @@ llvm::Error IrCompiler::RunIrPasses(llvm::Module& module,
   // Must run after post-inline passes and before sanitizer instrumentation, so
   // that neither can split contractable fmul/fadd pairs into separate blocks.
   llvm_ir::SinkContractableFMulToFAddFSub(module);
+
+  // Run after vectorization and inlining, which can create new truncations.
+  // On x86 even F16C lacks a direct double-to-half conversion. AVX512-FP16
+  // has one and needs no preparation.
+  if (target_triple.isX86() &&
+      !target_machine->getMCSubtargetInfo().checkFeatures("+avx512fp16")) {
+    PrepareF64ToF16Conversions(module);
+  }
 
   // Sanitizer instrumentation must be the last IR transformation.
   if (options_.dfsan_enabled || options_.msan_enabled) {

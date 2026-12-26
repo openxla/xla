@@ -47,25 +47,26 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "llvm/ADT/STLExtras.h"
 #include "mlir/IR/MLIRContext.h"
-#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
-#include "xla/backends/gpu/cost_model/combined_gpu_performance_model.h"
-#include "xla/backends/gpu/cost_model/fusion_analysis_cache.h"
-#include "xla/backends/gpu/cost_model/gpu_hlo_cost_analysis.h"
-#include "xla/backends/gpu/cost_model/gpu_indexing_performance_model.h"
-#include "xla/backends/gpu/cost_model/gpu_performance_model.h"
-#include "xla/backends/gpu/cost_model/gpu_performance_model_base.h"
-#include "xla/backends/gpu/cost_model/triton_emitter_constraints.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/combined_gpu_performance_model.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/fusion_analysis_cache.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_indexing_performance_model.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/triton_emitter_constraints.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/fusion_deduplication_cache.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/fusion_process_dump.pb.h"
 #include "xla/codegen/ir_emission_utils.h"
-#include "xla/codegen/tiling/tiling_space.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
+#include "xla/core/mlir_context_pool.h"
 #include "xla/debug_options_flags.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_dfs_reachability.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -77,8 +78,6 @@ limitations under the License.
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/map_util.h"
 #include "xla/service/dump.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/hlo_graph_dumper.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -519,7 +518,8 @@ class PriorityFusionQueue {
     // Revisit costs of all updated fusion ops. Unmodified operands in
     // `to_update_priority_` only had their consumers updated; their own HLO
     // costs and standalone runtime estimates have not changed.
-    for (HloInstruction* instruction : tsl::SortedRange(updated_fusions_)) {
+    for (HloInstruction* instruction :
+         tsl::SortedRange(updated_fusions_, HloPtrComparator{})) {
       ABSL_RETURN_IF_ERROR(cost_analysis_->RevisitInstruction(instruction));
       ABSL_RETURN_IF_ERROR(UpdatePerformanceModelCache(instruction));
     }
@@ -1130,19 +1130,20 @@ class PriorityFusionQueue {
           "both the producer and the consumer contain a reduce");
     }
 
-    // Avoid doing fusions into the output of an "input" fusion when it would
-    // switch it to the loop emitter. This often occurs during epilog fusion for
-    // reductions, which suffer from limited emitter support.
+    // Avoid doing fusions into the output of a reduction fusion when it would
+    // switch away from the reduction emitter (e.g. to the loop or concatenate
+    // emitter, which would emit the reduction as a sequential elemental loop).
     // TODO(b/312686229): Cost model should handle this.
     const auto& analysis = fusion_analysis_cache_.Get(*producer);
     if (analysis.emitter_fusion_kind() ==
         HloFusionAnalysis::EmitterFusionKind::kReduction) {
       const auto& analysis_fused =
           fusion_analysis_cache_.Get(*producer, *consumer);
-      if (analysis_fused.emitter_fusion_kind() ==
-          HloFusionAnalysis::EmitterFusionKind::kLoop) {
+      if (analysis_fused.emitter_fusion_kind() !=
+          HloFusionAnalysis::EmitterFusionKind::kReduction) {
         return FusionDecision::Forbid(
-            "fusion into output of a reduce fusion would create a loop fusion");
+            "fusion into output of a reduce fusion would drop the reduction "
+            "emitter");
       }
     }
 

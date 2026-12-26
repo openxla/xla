@@ -31,6 +31,7 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/base/log_severity.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/log/log.h"
 #include "absl/log/scoped_mock_log.h"
 #include "absl/status/status.h"
@@ -38,12 +39,13 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
+#include "google/protobuf/any.pb.h"
 #include "google/protobuf/text_format.h"
 #include "mlir/IR/MLIRContext.h"
 #include "tsl/profiler/protobuf/profiled_instructions.pb.h"
-#include "xla/backends/gpu/cost_model/sol_latency_estimator.h"
 #include "xla/backends/gpu/gpu_compiler.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/sol_latency_estimator.h"
 #include "xla/hlo/analysis/hlo_ordering.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -58,13 +60,13 @@ limitations under the License.
 #include "xla/hlo/transforms/hlo_scheduling/profile_guided_latency_estimator.h"
 #include "xla/hlo/utils/hlo_query.h"
 #include "xla/service/backend.h"
-#include "xla/service/gpu/gpu_device_info_for_tests.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/hlo_profiling_utils.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/tests/restricted/hlo_test_base_legacy.h"
 #include "xla/tests/test_utils.h"
 #include "xla/tsl/lib/core/status_test_util.h"
@@ -2942,10 +2944,8 @@ TEST_F(GpuHloScheduleTest, SchedulingAnnotationsKeepRaggedDotTritonFusion) {
 
   // A ragged-dot XTile fusion is a matmul and keeps its annotation, like a
   // Triton GEMM fusion. Other generic Triton fusions do not.
-  EXPECT_TRUE(
-      ragged->frontend_attributes().map().contains("_scheduling_group_id"));
-  EXPECT_FALSE(
-      generic->frontend_attributes().map().contains("_scheduling_group_id"));
+  EXPECT_TRUE(ragged->has_frontend_attribute("_scheduling_group_id"));
+  EXPECT_FALSE(generic->has_frontend_attribute("_scheduling_group_id"));
   EXPECT_TRUE(order.ExecutesBefore(ag_start, ragged));
   EXPECT_TRUE(order.ExecutesBefore(ragged, ag_done));
 }
@@ -2954,6 +2954,50 @@ INSTANTIATE_TEST_SUITE_P(GpuHloScheduleParameterizedTest,
                          GpuHloScheduleParameterizedTest,
                          ::testing::Combine(::testing::Bool(),
                                             ::testing::Bool()));
+
+namespace {
+
+TEST(FilterWithFingerprintTest, KeepsPlatformSpecificInfo) {
+  const std::string fingerprint = "0123456789abcdef0123456789abcdef";
+  const std::string other_fingerprint = "fedcba9876543210fedcba9876543210";
+  tensorflow::profiler::ProfiledInstructionsProto profile;
+  auto add_cost = [&](absl::string_view name,
+                      std::optional<absl::string_view> info) {
+    auto* cost = profile.add_costs();
+    cost->set_name(name);
+    cost->set_cost_us(1.0);
+    if (info.has_value()) {
+      cost->mutable_platform_specific_info()->set_type_url("test");
+      cost->mutable_platform_specific_info()->set_value(*info);
+    }
+  };
+  add_cost(FingerprintedCostName(fingerprint, "dot0"), "dot0");
+  add_cost(FingerprintedCostName(other_fingerprint, "dot0"), "other");
+  add_cost("add0", std::nullopt);
+  // The merged cost keeps the first info of the instruction or its clones.
+  add_cost("ar-start.remat1", std::nullopt);
+  add_cost("ar-start", "original");
+  add_cost("ar-start.remat2", "clone");
+  add_cost("ar-start1.remat1", "first clone");
+  add_cost("ar-start1.remat2", "second clone");
+
+  const tensorflow::profiler::ProfiledInstructionsProto filtered =
+      FilterWithFingerprint(profile, fingerprint);
+  absl::flat_hash_map<std::string, std::optional<std::string>> infos;
+  for (const auto& cost : filtered.costs()) {
+    infos[cost.name()] =
+        cost.has_platform_specific_info()
+            ? std::optional<std::string>(cost.platform_specific_info().value())
+            : std::nullopt;
+  }
+  EXPECT_THAT(infos, ::testing::UnorderedElementsAre(
+                         ::testing::Pair("dot0", "dot0"),
+                         ::testing::Pair("add0", std::nullopt),
+                         ::testing::Pair("ar-start", "original"),
+                         ::testing::Pair("ar-start1", "first clone")));
+}
+
+}  // namespace
 
 }  // namespace gpu
 }  // namespace xla

@@ -234,12 +234,11 @@ HloComputation* HloModule::AddEntryComputationWithLayouts(
 }
 
 absl::Status HloModule::RemoveEmbeddedComputation(HloComputation* to_remove) {
-  auto it =
-      absl::c_find_if(computations_, [to_remove](const auto& computation) {
-        return computation.get() == to_remove;
-      });
-  TF_RET_CHECK(it != computations_.end());
-  return RemoveEmbeddedComputation(it);
+  TF_RET_CHECK(to_remove != nullptr);
+  const int32_t idx = to_remove->index_in_module_;
+  TF_RET_CHECK(idx >= 0 && static_cast<size_t>(idx) < computations_.size() &&
+               computations_[idx].get() == to_remove);
+  return RemoveEmbeddedComputation(computations_.begin() + idx);
 }
 
 absl::Status HloModule::RemoveEmbeddedComputation(
@@ -252,6 +251,7 @@ absl::Status HloModule::RemoveEmbeddedComputation(
   topological_sort_.RemoveNode(computation.get());
 
   to_be_deleted_computations_.push_back(std::move(*to_remove));
+  to_be_deleted_computations_.back()->index_in_module_ = -1;
   to_be_deleted_computations_.back()->ClearCalledComputations();
   // Moving a unique_ptr from computations_ to to_be_deleted_computations_ will
   // morally reset() the unique_ptr in computations_.
@@ -350,9 +350,8 @@ void HloModule::ReplaceComputations(
     return lhs.first->unique_id() < rhs.first->unique_id();
   });
   for (const auto& [old_computation, new_computation] : sorted_replacements) {
-    auto caller_instructions = old_computation->caller_instructions();
-    absl::c_sort(caller_instructions, HloPtrComparator());
-    for (HloInstruction* caller_instruction : caller_instructions) {
+    for (HloInstruction* caller_instruction :
+         old_computation->caller_instructions()) {
       caller_instruction->ReplaceCalledComputations(
           [&](HloComputation* callee) {
             if (callee == old_computation) {
@@ -662,7 +661,8 @@ void HloModule::ToProto(HloModuleProto* proto, HloProtoOptions options) const {
     options.payload_deduplicator = &*payload_deduplicator;
   }
 
-  const std::vector<HloComputation*> post_order = MakeComputationPostOrder();
+  const std::vector<HloComputation*> post_order =
+      MakeComputationPostOrder(/*dfs_postorder=*/true);
   proto->mutable_computations()->Reserve(proto->computations_size() +
                                          post_order.size());
   for (const HloComputation* computation : post_order) {
@@ -1131,10 +1131,11 @@ absl::StatusOr<std::unique_ptr<HloModule>> HloModule::CreateFromProto(
   }
 
   for (const auto& prefetch : proto.cross_program_prefetches()) {
-    module->AddCrossProgramPrefetch(
-        prefetch.parameter(),
-        ShapeIndex(prefetch.index().begin(), prefetch.index().end()),
-        prefetch.offset());
+    int64_t parameter = prefetch.parameter();
+    ShapeIndex index(prefetch.index().begin(), prefetch.index().end());
+    ABSL_RETURN_IF_ERROR(
+        ValidateCrossProgramPrefetch(*entry, parameter, index));
+    module->AddCrossProgramPrefetch(parameter, index, prefetch.offset());
   }
 
   module->set_is_dynamic(proto.is_dynamic());
@@ -1475,7 +1476,8 @@ void HloModule::CanonicalizeComputationLocalIds() {
 }
 
 absl::Status HloModule::ReorderComputationsToPostOrder() {
-  std::vector<HloComputation*> post_order = MakeComputationPostOrder();
+  std::vector<HloComputation*> post_order =
+      MakeComputationPostOrder(/*dfs_postorder=*/true);
   // Reorder computations_ in place based on post_order.
   // We move the computations into a temporary map keyed by their raw pointers,
   // and then move unique_ptrs back into computations_ in the post-order.
@@ -1620,55 +1622,75 @@ std::vector<HloComputation*> HloModule::MakeComputationPostOrder(
 std::vector<HloComputation*> HloModule::MakeComputationPostOrder(
     const absl::flat_hash_set<absl::string_view>& execution_threads,
     bool dfs_postorder) const {
-  if (computations_.empty()) {
+  // Check computation_count() rather than computations_.empty(), since removed
+  // computations leave nullptr tombstones until CleanupComputations() runs.
+  if (computation_count() == 0) {
     return {};
   }
 
   if (dfs_postorder) {
-    // First determine all root computations by building a set of non-root
-    // computations (computations which are called by an instruction in the
-    // module).
-    absl::flat_hash_set<HloComputation*> nonroot_computations;
-    nonroot_computations.reserve(computation_count() - 1);
-    for (HloComputation* computation : computations()) {
-      if (!computation->HasCalledComputations()) {
-        continue;
-      }
-      for (const HloInstructionInfo& inst :
-           computation->instructions_with_info()) {
-        if (HloInstruction::MightHaveCalledComputations(inst.opcode())) {
-          for (HloComputation* called_computation :
-               inst->called_computations()) {
-            nonroot_computations.insert(called_computation);
-          }
-        }
-      }
-    }
-
-    // Keep track of computations which have already been added to the post
-    // order. This prevents duplication as an embedded computation may be called
-    // from two different root computations.
+    // Share `added_computations` as the DFS visited set across all root
+    // computations so shared subgraphs are traversed at most once. Mark a
+    // computation visited when expansion starts (rather than when pushed) so a
+    // single instruction whose earlier callee calls a later callee still emits
+    // the later callee first in valid post-order.
     absl::flat_hash_set<HloComputation*> added_computations;
     std::vector<HloComputation*> post_order;
     added_computations.reserve(computation_count());
     post_order.reserve(computation_count());
+    struct DfsFrame {
+      HloComputation* computation;
+      HloInstructionIterator instr_it;
+      HloInstructionIterator instr_end;
+      bool started;
+    };
+    std::vector<DfsFrame> stack;
+    auto push_computation = [&](HloComputation* comp) {
+      auto range = comp->instructions_with_info();
+      // Skip scanning instructions when `comp` has no called computations.
+      stack.push_back(
+          {comp, comp->HasCalledComputations() ? range.begin() : range.end(),
+           range.end(), /*started=*/false});
+    };
     size_t num_computations = 0;
     for (HloComputation* computation : computations()) {
       ++num_computations;
-      if (nonroot_computations.contains(computation)) {
+      if (computation->callers_begin() != computation->callers_end()) {
         continue;
       }
-      if (computation->HasCalledComputations()) {
-        for (HloComputation* embedded_computation :
-             computation->MakeEmbeddedComputationsList()) {
-          if (added_computations.insert(embedded_computation).second) {
-            post_order.push_back(embedded_computation);
+      // Root computations should only be encountered once.
+      CHECK(!added_computations.contains(computation));
+      push_computation(computation);
+      while (!stack.empty()) {
+        DfsFrame& frame = stack.back();
+        if (!frame.started) {
+          if (!added_computations.insert(frame.computation).second) {
+            stack.pop_back();
+            continue;
+          }
+          frame.started = true;
+        }
+        if (frame.instr_it == frame.instr_end) {
+          post_order.push_back(frame.computation);
+          stack.pop_back();
+          continue;
+        }
+        HloInstructionInfo inst = *frame.instr_it;
+        ++frame.instr_it;
+        if (!HloInstruction::MightHaveCalledComputations(inst.opcode())) {
+          continue;
+        }
+        // Push callees in reverse order so the first callee is visited first,
+        // matching recursive DFS enumeration.
+        const auto& called_computations = inst->called_computations();
+        for (auto it = called_computations.rbegin();
+             it != called_computations.rend(); ++it) {
+          HloComputation* callee = *it;
+          if (!added_computations.contains(callee)) {
+            push_computation(callee);
           }
         }
       }
-      // Root computations should only be encountered once.
-      CHECK(added_computations.insert(computation).second);
-      post_order.push_back(computation);
     }
     if (post_order.size() != num_computations) {
       for (HloComputation* computation : post_order) {
@@ -1764,7 +1786,7 @@ void SortComputationsByContent(std::vector<HloComputation*>* computations,
     return fingerprint_map.GetFingerprint(a) <
            fingerprint_map.GetFingerprint(b);
   };
-  absl::c_sort(*computations, cmp);
+  absl::c_stable_sort(*computations, cmp);
 }
 
 }  // anonymous namespace
@@ -1779,7 +1801,7 @@ std::vector<HloComputation*> HloModule::MakeComputationSortedInternal(
     const absl::flat_hash_set<absl::string_view>& execution_threads,
     const HloPrintOptions& print_options) const {
   std::vector<HloComputation*> result =
-      MakeComputationPostOrder(execution_threads);
+      MakeComputationPostOrder(execution_threads, /*dfs_postorder=*/true);
   if (config().content_aware_computation_sorting()) {
     SortComputationsByContent(&result, print_options);
   }
@@ -1799,7 +1821,9 @@ std::vector<HloComputation*> HloModule::MakeNonfusionComputationsSorted(
     const absl::flat_hash_set<absl::string_view>& execution_threads,
     const HloPrintOptions& print_options) const {
   std::vector<HloComputation*> result =
-      MakeNonfusionComputations(execution_threads);
+      MakeComputationPostOrder(execution_threads, /*dfs_postorder=*/true);
+  std::erase_if(result,
+                [](HloComputation* c) { return c->IsFusionComputation(); });
   if (config().content_aware_computation_sorting()) {
     SortComputationsByContent(&result, print_options);
   }
@@ -2246,6 +2270,28 @@ bool HloModule::IsEntryComputationUnboundedDynamic() const {
     return false;
   }
   return (*computations().begin())->IsEntryInstUnboundedDynamic();
+}
+
+/* static */ absl::Status HloModule::ValidateCrossProgramPrefetch(
+    const HloComputation& entry_computation, int64_t parameter,
+    const ShapeIndex& index) {
+  if (parameter < 0 || parameter >= entry_computation.num_parameters()) {
+    return InvalidArgument(
+        "CrossProgramPrefetch parameter %d is out of bounds for entry "
+        "computation with %d parameters.",
+        parameter, entry_computation.num_parameters());
+  }
+  const Shape& param_shape =
+      entry_computation.parameter_instruction(parameter)->shape();
+  ABSL_ASSIGN_OR_RETURN(const Shape* subshape,
+                        ShapeUtil::TryGetSubshape(param_shape, index));
+  if (subshape->IsTuple()) {
+    return InvalidArgument(
+        "CrossProgramPrefetch index %s for parameter %d refers to a tuple "
+        "shape %s, expected an array/leaf shape.",
+        index.ToString(), parameter, ShapeUtil::HumanString(param_shape));
+  }
+  return absl::OkStatus();
 }
 
 }  // namespace xla

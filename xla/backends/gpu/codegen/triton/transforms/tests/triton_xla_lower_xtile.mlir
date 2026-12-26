@@ -259,6 +259,20 @@ func.func @unlegalized_i1_insert_fails(%output: memref<32xi1>, %off: index, %til
 
 // -----
 
+func.func @unlegalized_i1_gather_fails(
+    %input: memref<32xi1>, %off: index) -> tensor<4x4xi1> {
+  // expected-error@+1 {{'xtile.gather' op unlegalized i1 storage; run xtile-legalize-i1-storage first}}
+  %tile = xtile.gather %input[%off : index] <
+    strides = [1],
+    batch_bounds = [3],
+    window_dims = [0],
+    window_steps = [1]
+  > : memref<32xi1> -> tensor<4x4xi1>
+  return %tile : tensor<4x4xi1>
+}
+
+// -----
+
 xtile.entry_func @negative_constant_offset(
     %input: memref<25xf32, #nvvm.memory_space<global>>,
     %output: memref<25xf32, #nvvm.memory_space<global>>,
@@ -320,6 +334,17 @@ xtile.entry_func @kernel_epoch_lowers_to_plain_counter_load(
 
 // -----
 
+xtile.entry_func @kernel_epoch_read_barrier_slot_without_barriers(
+    %signal_buffers: memref<2xi64>, %rank: index, %tile_id: index)
+    attributes {has_rank, has_signal_buffer} {
+  // expected-error@+2 {{read_barrier_slot requires at least one barrier}}
+  // expected-error@+1 {{unlowered xtile op}}
+  %epoch = xtile.kernel_epoch %signal_buffers, %rank, %tile_id <read_barrier_slot> : memref<2xi64>
+  xtile.return
+}
+
+// -----
+
 // CHECK-LABEL: func.func @barrier_symmetric_and_producer(
 // CHECK-SAME:    %[[SIG:[^:]+]]: !tt.ptr<i64>, %[[RANK:[^:]+]]: i32) {
 xtile.entry_func @barrier_symmetric_and_producer(
@@ -328,12 +353,19 @@ xtile.entry_func @barrier_symmetric_and_producer(
   // CHECK-DAG:  %[[C1:.*]] = arith.constant 1 : i32
   // CHECK-DAG:  %[[C2:.*]] = arith.constant 2 : i32
   // CHECK-DAG:  %[[C3:.*]] = arith.constant 3 : i32
+  // CHECK-DAG:  %[[PID:.*]] = tt.get_program_id x : i32
+  // Example (2 GPUs, 3 barrier slots): block pid loads local[pid * 2 + rank],
+  // divides by 3, and adds 1, with no barrier or write.
+  // CHECK:      %[[BASE:.*]] = arith.muli %[[PID]], %[[C2]] : i32
+  // CHECK:      %[[IDX:.*]] = arith.addi %[[BASE]], %[[RANK]] : i32
+  // CHECK:      %[[SLOT_PTR:.*]] = tt.addptr %{{[^ ]+}}, %[[IDX]] : !tt.ptr<i32>, i32
   // CHECK-NOT:  isVolatile
-  // CHECK:      %[[COUNTER:.*]] = tt.load %{{[^ ]+}} : !tt.ptr<i32>
-  // CHECK:      %[[EPOCH:.*]] = arith.addi %[[COUNTER]], %[[C1]] : i32
-  // CHECK:      scf.if %{{.*}} {
-  // CHECK:        triton_xla.atomic_write gpu, relaxed, %{{.*}}, %[[EPOCH]] : (!tt.ptr<i32>, i32) -> ()
-  // CHECK:      }
+  // CHECK:      %[[LAST:.*]] = tt.load %[[SLOT_PTR]] : !tt.ptr<i32>
+  // CHECK-NOT:  ttg.barrier global_read
+  // CHECK:      %[[DIV:.*]] = arith.divui %[[LAST]], %[[C3]] : i32
+  // CHECK:      %[[EPOCH:.*]] = arith.addi %[[DIV]], %[[C1]] : i32
+  // CHECK-NOT:  ttg.barrier global_read
+  // CHECK-NOT:  triton_xla.atomic_write
   // The highest barrier_index is 2, so each launch uses 3 signal values.
   // CHECK:      %[[SIGNAL0:.*]] = arith.muli %[[EPOCH]], %[[C3]] : i32
   // CHECK-NEXT: ttg.barrier local|global_read|global_write
@@ -345,7 +377,7 @@ xtile.entry_func @barrier_symmetric_and_producer(
   // CHECK-NEXT: triton_xla.block_barrier %[[SIG]], %[[RANK]], %[[SIGNAL2]], %[[SLOT]] <world_size = 2, signal_stride = 4, barrier_mode = producer_symmetric> : (!tt.ptr<i64>, i32, i32, i32) -> ()
   // CHECK-NOT:  xtile.barrier
   %c4 = arith.constant 4 : index
-  %epoch = xtile.kernel_epoch %signal_buffers, %rank, %tile_id : memref<2xi64>
+  %epoch = xtile.kernel_epoch %signal_buffers, %rank, %tile_id <read_barrier_slot> : memref<2xi64>
   xtile.barrier %signal_buffers, %rank, %epoch <barrier_mode = symmetric, barrier_index = 0> : memref<2xi64>
   %slot = arith.divui %tile_id, %c4 : index
   xtile.barrier %signal_buffers, %rank, %epoch, %slot <barrier_mode = producer_symmetric, signal_stride = 4, barrier_index = 2> : memref<2xi64>
@@ -354,23 +386,46 @@ xtile.entry_func @barrier_symmetric_and_producer(
 
 // -----
 
-// CHECK-LABEL: func.func @barrier_pairwise_and_consumer(
+// CHECK-LABEL: func.func @barrier_pairwise_single(
 // CHECK-SAME:    %[[SIG:[^:]+]]: !tt.ptr<i64>, %[[RANK:[^:]+]]: i32) {
-xtile.entry_func @barrier_pairwise_and_consumer(
+xtile.entry_func @barrier_pairwise_single(
     %signal_buffers: memref<2xi64>, %rank: index, %tile_id: index)
     attributes {has_rank, has_signal_buffer} {
+  // Example (1 barrier): adds 1 to the loaded slot with no divide, barrier,
+  // or write.
+  // CHECK-DAG:  %[[C1:.*]] = arith.constant 1 : i32
+  // CHECK-DAG:  %[[C2:.*]] = arith.constant 2 : i32
+  // CHECK-DAG:  %[[PID:.*]] = tt.get_program_id x : i32
+  // CHECK:      %[[BASE:.*]] = arith.muli %[[PID]], %[[C2]] : i32
+  // CHECK:      %[[IDX:.*]] = arith.addi %[[BASE]], %[[RANK]] : i32
+  // CHECK:      %[[SLOT_PTR:.*]] = tt.addptr %{{[^ ]+}}, %[[IDX]] : !tt.ptr<i32>, i32
+  // CHECK:      %[[LAST:.*]] = tt.load %[[SLOT_PTR]] : !tt.ptr<i32>
+  // CHECK-NOT:  ttg.barrier global_read
+  // CHECK-NOT:  arith.divui
+  // CHECK:      %[[EPOCH:.*]] = arith.addi %[[LAST]], %[[C1]] : i32
+  // CHECK-NOT:  ttg.barrier global_read
+  // CHECK-NOT:  triton_xla.atomic_write
   // CHECK:      ttg.barrier local|global_read|global_write
   // CHECK-NEXT: triton_xla.block_barrier %[[SIG]], %[[RANK]], %{{.*}}, %{{.*}} <world_size = 2, signal_stride = 4, barrier_mode = pairwise_symmetric> : (!tt.ptr<i64>, i32, i32, i32) -> ()
-  %epoch = xtile.kernel_epoch %signal_buffers, %rank, %tile_id : memref<2xi64>
-  xtile.barrier %signal_buffers, %rank, %epoch, %tile_id <barrier_mode = pairwise_symmetric, signal_stride = 4, barrier_index = 1> : memref<2xi64>
+  %epoch = xtile.kernel_epoch %signal_buffers, %rank, %tile_id <read_barrier_slot> : memref<2xi64>
+  xtile.barrier %signal_buffers, %rank, %epoch, %tile_id <barrier_mode = pairwise_symmetric, signal_stride = 4, barrier_index = 0> : memref<2xi64>
   xtile.return
 }
+
+// -----
 
 // CHECK-LABEL: func.func @barrier_consumer(
 // CHECK-SAME:    %[[SIG:[^:]+]]: !tt.ptr<i64>, %[[RANK:[^:]+]]: i32) {
 xtile.entry_func @barrier_consumer(
     %signal_buffers: memref<2xi64>, %rank: index, %tile_id: index)
     attributes {has_rank, has_signal_buffer} {
+  // Without read_barrier_slot: uses the tail counter with a barrier and write.
+  // CHECK:      tt.get_num_programs x : i32
+  // CHECK:      tt.load %{{[^ ]+}} : !tt.ptr<i32>
+  // CHECK:      ttg.barrier global_read
+  // CHECK:      scf.if %{{.*}} {
+  // CHECK:        triton_xla.atomic_write gpu, relaxed, %{{.*}}, %{{.*}} : (!tt.ptr<i32>, i32) -> ()
+  // CHECK:      }
   // CHECK:      ttg.barrier local|global_read|global_write
   // CHECK-NEXT: triton_xla.block_barrier %[[SIG]], %[[RANK]], %{{.*}}, %{{.*}} <world_size = 2, signal_stride = 4, barrier_mode = consumer_symmetric> : (!tt.ptr<i64>, i32, i32, i32) -> ()
   %epoch = xtile.kernel_epoch %signal_buffers, %rank, %tile_id : memref<2xi64>
@@ -379,6 +434,33 @@ xtile.entry_func @barrier_consumer(
 }
 
 // -----
+
+// CHECK-LABEL: func.func @barrier_mixed_with_consumer(
+// CHECK-SAME:    %[[SIG:[^:]+]]: !tt.ptr<i64>, %[[RANK:[^:]+]]: i32) {
+xtile.entry_func @barrier_mixed_with_consumer(
+    %signal_buffers: memref<2xi64>, %rank: index, %tile_id: index)
+    attributes {has_rank, has_signal_buffer} {
+  // Consumer-symmetric barrier lets peers overwrite this block's slot, so
+  // read_barrier_slot is off and epoch uses the tail counter.
+  // CHECK:      tt.get_num_programs x : i32
+  // CHECK:      ttg.barrier global_read
+  // CHECK:      triton_xla.atomic_write gpu, relaxed,
+  // CHECK:      triton_xla.block_barrier %[[SIG]], %[[RANK]], %{{.*}} <world_size = 2>
+  // CHECK:      triton_xla.block_barrier %[[SIG]], %[[RANK]], %{{.*}}, %{{.*}} <world_size = 2, signal_stride = 4, barrier_mode = consumer_symmetric>
+  %epoch = xtile.kernel_epoch %signal_buffers, %rank, %tile_id : memref<2xi64>
+  xtile.phase <pid_offset = 0, num_pids = 2> {
+  ^bb0(%local_pid: index):
+    xtile.barrier %signal_buffers, %rank, %epoch <barrier_mode = symmetric, barrier_index = 0> : memref<2xi64>
+  }
+  xtile.phase <pid_offset = 2, num_pids = 2> {
+  ^bb0(%local_pid: index):
+    xtile.barrier %signal_buffers, %rank, %epoch, %local_pid <barrier_mode = consumer_symmetric, signal_stride = 4, barrier_index = 0> : memref<2xi64>
+  }
+  xtile.return
+}
+
+// -----
+
 
 // CHECK-LABEL: @reinterpret_cast_with_and_without_offset
 xtile.entry_func @reinterpret_cast_with_and_without_offset(%src: memref<128xf32>, %dst: memref<128xf32>, %offset: index) {
@@ -433,5 +515,290 @@ xtile.entry_func @reinterpret_cast_dynamic_insert_and_transpose(%src: memref<128
   %t = xtile.extract %tr[%c0, %c0] [4, 4] [1, 1] : memref<4x8xf32, strided<[1, 4], offset: ?>> -> tensor<4x4xf32>
   %dst_dyn = memref.reinterpret_cast %dst to offset: [%offset], sizes: [4, 8], strides: [8, 1] : memref<128xf32> to memref<4x8xf32, strided<[8, 1], offset: ?>>
   xtile.insert %t into %dst_dyn[%c0, %c0] [4, 4] [1, 1] : tensor<4x4xf32> -> memref<4x8xf32, strided<[8, 1], offset: ?>>
+  xtile.return
+}
+
+// -----
+
+// CHECK-LABEL: func.func @gather_indirect
+xtile.entry_func @gather_indirect(
+    %src: memref<64x200xf32>, %idx: memref<4xi32>,
+    %dst: memref<4x32x1xf32>, %tile_id: index) {
+  // CHECK-DAG: %[[ZERO:.*]] = arith.constant dense<0.000000e+00> : tensor<4x32x1xf32>
+  // CHECK-DAG: %[[C0:.*]] = arith.constant dense<0> : tensor<4x32x1xi64>
+  // CHECK-DAG: %[[C64:.*]] = arith.constant dense<64> : tensor<4x32x1xi64>
+  // CHECK-DAG: %[[C200:.*]] = arith.constant dense<200> : tensor<4x32x1xi64>
+  // CHECK: tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32>
+  // CHECK: arith.extsi {{.*}} : tensor<32xi32> to tensor<32xi64>
+  // CHECK: %[[GE0:.*]] = arith.cmpi sge, {{.*}}, %[[C0]] : tensor<4x32x1xi64>
+  // CHECK: %[[LT64:.*]] = arith.cmpi slt, {{.*}}, %[[C64]] : tensor<4x32x1xi64>
+  // CHECK: %[[M0:.*]] = arith.andi %[[GE0]], %[[LT64]] : tensor<4x32x1xi1>
+  // CHECK: arith.muli {{.*}}, %[[C200]] : tensor<4x32x1xi64>
+  // CHECK: arith.extsi {{.*}} : tensor<4xi32> to tensor<4xi64>
+  // CHECK: %[[GE1:.*]] = arith.cmpi sge, {{.*}}, %[[C0]] : tensor<4x32x1xi64>
+  // CHECK: %[[LT200:.*]] = arith.cmpi slt, {{.*}}, %[[C200]] : tensor<4x32x1xi64>
+  // CHECK: %[[M1:.*]] = arith.andi %[[GE1]], %[[LT200]] : tensor<4x32x1xi1>
+  // CHECK: %[[MASK:.*]] = arith.andi %[[M0]], %[[M1]] : tensor<4x32x1xi1>
+  // CHECK: %[[PTRS:.*]] = tt.addptr {{.*}} : tensor<4x32x1x!tt.ptr<f32>>, tensor<4x32x1xi64>
+  // CHECK: tt.load %[[PTRS]], %[[MASK]], %[[ZERO]] : tensor<4x32x1x!tt.ptr<f32>>
+  %c0 = arith.constant 0 : index
+  %t_idx = xtile.extract %idx[%c0] [4] [1] : memref<4xi32> -> tensor<4xi32>
+  %t = xtile.gather %src[%c0, %t_idx : index, tensor<4xi32>] <
+    strides = [1, 1],
+    batch_bounds = [4],
+    index_batch_dims = [0]
+  > : memref<64x200xf32> -> tensor<4x32x1xf32>
+  xtile.insert %t into %dst[%c0, %c0, %c0] [4, 32, 1] [1, 1, 1]
+    : tensor<4x32x1xf32> -> memref<4x32x1xf32>
+  xtile.return
+}
+
+// -----
+
+// CHECK-LABEL: func.func @gather_windowed
+xtile.entry_func @gather_windowed(
+    %src: memref<10x16xf32>, %dst: memref<4x8x4xf32>, %tile_id: index) {
+  // CHECK-DAG: %[[ZERO:.*]] = arith.constant dense<0.000000e+00> : tensor<4x8x4xf32>
+  // CHECK-DAG: %[[BOUND:.*]] = arith.constant dense<3> : tensor<4xi32>
+  // CHECK-DAG: %[[MAX:.*]] = arith.constant dense<2> : tensor<4xi32>
+  // CHECK: %[[BBOX:.*]] = triton_xla.extract from %{{.*}} as memref<10x16xf32, #xtile.layout<[1, 0]>> [0, 0] [8, 8] [1, 1] : tensor<8x8xf32>
+  // CHECK: arith.minsi {{.*}}, %[[MAX]] : tensor<4xi32>
+  // CHECK: %[[GATHERED:.*]] = tt.gather %[[BBOX]][%{{.*}}] {axis = 1 : i32} : (tensor<8x8xf32>, tensor<8x16xi32>) -> tensor<8x16xf32>
+  // CHECK: %[[UNFLAT:.*]] = tt.reshape %[[GATHERED]] : tensor<8x16xf32> -> tensor<8x4x4xf32>
+  // CHECK: %[[TRANS:.*]] = tt.trans %[[UNFLAT]] {order = array<i32: 1, 0, 2>} : tensor<8x4x4xf32> -> tensor<4x8x4xf32>
+  // CHECK: arith.cmpi slt, {{.*}}, %[[BOUND]] : tensor<4xi32>
+  // CHECK: arith.select %{{.*}}, %[[TRANS]], %[[ZERO]] : tensor<4x8x4xi1>, tensor<4x8x4xf32>
+  %c0 = arith.constant 0 : index
+  %t = xtile.gather %src[%c0, %c0 : index, index] <
+    strides = [1, 1],
+    batch_bounds = [3],
+    window_dims = [1],
+    window_steps = [1]
+  > : memref<10x16xf32> -> tensor<4x8x4xf32>
+  xtile.insert %t into %dst[%c0, %c0, %c0] [4, 8, 4] [1, 1, 1]
+    : tensor<4x8x4xf32> -> memref<4x8x4xf32>
+  xtile.return
+}
+
+// -----
+
+// CHECK-LABEL: func.func @gather_combined_window_and_index
+xtile.entry_func @gather_combined_window_and_index(
+    %src: memref<100x64xf32>, %idx: memref<4xi32>,
+    %dst: memref<4x4x1x8xf32>, %tile_id: index) {
+  // CHECK-DAG: %[[ZERO:.*]] = arith.constant dense<0.000000e+00> : tensor<4x4x1x8xf32>
+  // CHECK-DAG: %[[C64:.*]] = arith.constant dense<64> : tensor<4x4x1x8xi64>
+  // CHECK-DAG: %[[C100:.*]] = arith.constant dense<100> : tensor<4x4x1x8xi64>
+  // CHECK-DAG: %[[BOUND:.*]] = arith.constant dense<3> : tensor<4xi32>
+  // CHECK: arith.extsi {{.*}} : tensor<4xi32> to tensor<4xi64>
+  // CHECK: arith.cmpi slt, {{.*}}, %[[C100]] : tensor<4x4x1x8xi64>
+  // CHECK: arith.muli {{.*}}, %[[C64]] : tensor<4x4x1x8xi64>
+  // CHECK: arith.cmpi slt, {{.*}}, %[[C64]] : tensor<4x4x1x8xi64>
+  // CHECK: arith.cmpi slt, {{.*}}, %[[BOUND]] : tensor<4xi32>
+  // CHECK: %[[MASK:.*]] = arith.andi {{.*}} : tensor<4x4x1x8xi1>
+  // CHECK: %[[PTRS:.*]] = tt.addptr {{.*}} : tensor<4x4x1x8x!tt.ptr<f32>>, tensor<4x4x1x8xi64>
+  // CHECK: tt.load %[[PTRS]], %[[MASK]], %[[ZERO]] : tensor<4x4x1x8x!tt.ptr<f32>>
+  %c0 = arith.constant 0 : index
+  %t_idx = xtile.extract %idx[%c0] [4] [1] : memref<4xi32> -> tensor<4xi32>
+  %t = xtile.gather %src[%t_idx, %c0 : tensor<4xi32>, index] <
+    strides = [1, 1],
+    batch_bounds = [3, 4],
+    index_batch_dims = [1],
+    window_dims = [1],
+    window_steps = [1]
+  > : memref<100x64xf32> -> tensor<4x4x1x8xf32>
+  xtile.insert %t into %dst[%c0, %c0, %c0, %c0] [4, 4, 1, 8] [1, 1, 1, 1]
+    : tensor<4x4x1x8xf32> -> memref<4x4x1x8xf32>
+  xtile.return
+}
+
+// -----
+
+// CHECK-LABEL: func.func @gather_windowed_clamps_padded_index
+xtile.entry_func @gather_windowed_clamps_padded_index(
+    %src: memref<4x16xf32>, %dst: memref<8x4x4xf32>, %tile_id: index) {
+  // CHECK-DAG: %[[ZERO:.*]] = arith.constant dense<0.000000e+00> : tensor<8x4x4xf32>
+  // CHECK-DAG: %[[BOUND:.*]] = arith.constant dense<5> : tensor<8xi32>
+  // CHECK-DAG: %[[MAX:.*]] = arith.constant dense<4> : tensor<8xi32>
+  // CHECK: triton_xla.extract
+  // CHECK-SAME: tensor<4x16xf32>
+  // CHECK: arith.minsi {{.*}}, %[[MAX]] : tensor<8xi32>
+  // CHECK: arith.muli {{.*}} : tensor<8xi32>
+  // CHECK: tt.gather
+  // CHECK: arith.cmpi slt, {{.*}}, %[[BOUND]] : tensor<8xi32>
+  // CHECK: arith.select {{.*}}, %[[ZERO]] : tensor<8x4x4xi1>, tensor<8x4x4xf32>
+  %c0 = arith.constant 0 : index
+  %t = xtile.gather %src[%c0, %c0 : index, index] <
+    strides = [1, 1],
+    batch_bounds = [5],
+    window_dims = [1],
+    window_steps = [2]
+  > : memref<4x16xf32> -> tensor<8x4x4xf32>
+  xtile.insert %t into %dst[%c0, %c0, %c0] [8, 4, 4] [1, 1, 1]
+    : tensor<8x4x4xf32> -> memref<8x4x4xf32>
+  xtile.return
+}
+
+// -----
+
+// CHECK-LABEL: func.func @gather_windowed_negative_step_fallback
+xtile.entry_func @gather_windowed_negative_step_fallback(
+    %src: memref<16xf32>, %dst: memref<4x4xf32>, %tile_id: index) {
+  // CHECK-DAG: %[[ZERO:.*]] = arith.constant dense<0.000000e+00> : tensor<4x4xf32>
+  // CHECK-DAG: %[[NEG1:.*]] = arith.constant dense<-1> : tensor<4xi64>
+  // CHECK-DAG: %[[C16:.*]] = arith.constant dense<16> : tensor<4x4xi64>
+  // CHECK-DAG: %[[BOUND:.*]] = arith.constant dense<3> : tensor<4xi32>
+  // CHECK-NOT: tt.gather
+  // CHECK: arith.muli {{.*}}, %[[NEG1]] : tensor<4xi64>
+  // CHECK: arith.cmpi slt, {{.*}}, %[[C16]] : tensor<4x4xi64>
+  // CHECK: arith.cmpi slt, {{.*}}, %[[BOUND]] : tensor<4xi32>
+  // CHECK: %[[MASK:.*]] = arith.andi {{.*}} : tensor<4x4xi1>
+  // CHECK: %[[PTRS:.*]] = tt.addptr {{.*}} : tensor<4x4x!tt.ptr<f32>>, tensor<4x4xi64>
+  // CHECK: tt.load %[[PTRS]], %[[MASK]], %[[ZERO]] : tensor<4x4x!tt.ptr<f32>>
+  %c3 = arith.constant 3 : index
+  %t = xtile.gather %src[%c3 : index] <
+    strides = [1],
+    batch_bounds = [3],
+    window_dims = [0],
+    window_steps = [-1]
+  > : memref<16xf32> -> tensor<4x4xf32>
+  xtile.insert %t into %dst[%c3, %c3] [4, 4] [1, 1]
+    : tensor<4x4xf32> -> memref<4x4xf32>
+  xtile.return
+}
+
+// -----
+
+// CHECK-LABEL: func.func @gather_windowed_zero_stride_fallback
+xtile.entry_func @gather_windowed_zero_stride_fallback(
+    %src: memref<8x16xf32>, %dst: memref<4x4x4xf32>, %tile_id: index) {
+  // CHECK-NOT: tt.gather
+  // CHECK: tt.addptr
+  // CHECK: tt.load {{.*}} : tensor<4x4x4x!tt.ptr<f32>>
+  %c0 = arith.constant 0 : index
+  %t = xtile.gather %src[%c0, %c0 : index, index] <
+    strides = [0, 1],
+    batch_bounds = [3],
+    window_dims = [1],
+    window_steps = [1]
+  > : memref<8x16xf32> -> tensor<4x4x4xf32>
+  xtile.insert %t into %dst[%c0, %c0, %c0] [4, 4, 4] [1, 1, 1]
+    : tensor<4x4x4xf32> -> memref<4x4x4xf32>
+  xtile.return
+}
+
+// -----
+
+// CHECK-LABEL: func.func @gather_windowed_large_intermediate_fallback
+xtile.entry_func @gather_windowed_large_intermediate_fallback(
+    %src: memref<1024x128xf32>, %dst: memref<128x4x256x4xf32>,
+    %tile_id: index) {
+  // CHECK-NOT: tt.gather
+  // CHECK: tt.addptr
+  // CHECK: tt.load {{.*}} : tensor<128x4x256x4x!tt.ptr<f32>>
+  %c0 = arith.constant 0 : index
+  %t = xtile.gather %src[%c0, %c0 : index, index] <
+    strides = [1, 1],
+    batch_bounds = [128, 4],
+    window_dims = [0, 1],
+    window_steps = [1, 16]
+  > : memref<1024x128xf32> -> tensor<128x4x256x4xf32>
+  xtile.insert %t into %dst[%c0, %c0, %c0, %c0] [128, 4, 256, 4] [1, 1, 1, 1]
+    : tensor<128x4x256x4xf32> -> memref<128x4x256x4xf32>
+  xtile.return
+}
+
+// -----
+
+// CHECK-LABEL: func.func @gather_mixed_width_col_major_multi_offset
+xtile.entry_func @gather_mixed_width_col_major_multi_offset(
+    %src: memref<16x32xf32, #xtile.layout<[0, 1]>>,
+    %idx0: memref<4xi32>, %idx1: memref<8xi64>,
+    %dst: memref<4x8x1x1xf32>, %tile_id: index) {
+  // CHECK-DAG: %[[ZERO:.*]] = arith.constant dense<0.000000e+00> : tensor<4x8x1x1xf32>
+  // CHECK-DAG: %[[C16:.*]] = arith.constant dense<16> : tensor<4x8x1x1xi64>
+  // CHECK-DAG: %[[C32:.*]] = arith.constant dense<32> : tensor<4x8x1x1xi64>
+  // CHECK: arith.extsi {{.*}} : tensor<4xi32> to tensor<4xi64>
+  // CHECK: arith.cmpi slt, {{.*}}, %[[C16]] : tensor<4x8x1x1xi64>
+  // CHECK: arith.cmpi slt, {{.*}}, %[[C32]] : tensor<4x8x1x1xi64>
+  // CHECK: arith.muli {{.*}}, %[[C16]] : tensor<4x8x1x1xi64>
+  // CHECK: %[[PTRS:.*]] = tt.addptr {{.*}} : tensor<4x8x1x1x!tt.ptr<f32>>, tensor<4x8x1x1xi64>
+  // CHECK: tt.load %[[PTRS]], %{{.*}}, %[[ZERO]] : tensor<4x8x1x1x!tt.ptr<f32>>
+  %c0 = arith.constant 0 : index
+  %t0 = xtile.extract %idx0[%c0] [4] [1] : memref<4xi32> -> tensor<4xi32>
+  %t1 = xtile.extract %idx1[%c0] [8] [1] : memref<8xi64> -> tensor<8xi64>
+  %t = xtile.gather %src[%t0, %t1 : tensor<4xi32>, tensor<8xi64>] <
+    strides = [1, 1],
+    batch_bounds = [4, 8],
+    index_batch_dims = [0, 1]
+  > : memref<16x32xf32, #xtile.layout<[0, 1]>> -> tensor<4x8x1x1xf32>
+  xtile.insert %t into %dst[%c0, %c0, %c0, %c0] [4, 8, 1, 1] [1, 1, 1, 1]
+    : tensor<4x8x1x1xf32> -> memref<4x8x1x1xf32>
+  xtile.return
+}
+
+// -----
+
+// CHECK-LABEL: func.func @gather_windowed_2d_strided
+xtile.entry_func @gather_windowed_2d_strided(
+    %src: memref<64x64xf32>, %dst: memref<4x4x4x4xf32>, %tile_id: index) {
+  // CHECK-DAG: %[[ZERO:.*]] = arith.constant dense<0.000000e+00> : tensor<4x4x4x4xf32>
+  // CHECK-DAG: %[[BOUND:.*]] = arith.constant dense<3> : tensor<4xi32>
+  // CHECK: %[[BBOX:.*]] = triton_xla.extract from %{{.*}} as memref<64x64xf32, #xtile.layout<[1, 0]>> [0, 0] [16, 16] [2, 2] : tensor<16x16xf32>
+  // CHECK: %[[G0:.*]] = tt.gather %[[BBOX]][%{{.*}}] {axis = 0 : i32} : (tensor<16x16xf32>, tensor<16x16xi32>) -> tensor<16x16xf32>
+  // CHECK: %[[G1:.*]] = tt.gather %[[G0]][%{{.*}}] {axis = 1 : i32} : (tensor<16x16xf32>, tensor<16x16xi32>) -> tensor<16x16xf32>
+  // CHECK: %[[UNFLAT:.*]] = tt.reshape %[[G1]] : tensor<16x16xf32> -> tensor<4x4x4x4xf32>
+  // CHECK: %[[TRANS:.*]] = tt.trans %[[UNFLAT]] {order = array<i32: 2, 0, 1, 3>} : tensor<4x4x4x4xf32> -> tensor<4x4x4x4xf32>
+  // CHECK: arith.cmpi slt, {{.*}}, %[[BOUND]] : tensor<4xi32>
+  // CHECK: arith.select %{{.*}}, %[[TRANS]], %[[ZERO]] : tensor<4x4x4x4xi1>, tensor<4x4x4x4xf32>
+  %c0 = arith.constant 0 : index
+  %t = xtile.gather %src[%c0, %c0 : index, index] <
+    strides = [2, 4],
+    batch_bounds = [3, 4],
+    window_dims = [1, 0],
+    window_steps = [2, 4]
+  > : memref<64x64xf32> -> tensor<4x4x4x4xf32>
+  xtile.insert %t into %dst[%c0, %c0, %c0, %c0] [4, 4, 4, 4] [1, 1, 1, 1]
+    : tensor<4x4x4x4xf32> -> memref<4x4x4x4xf32>
+  xtile.return
+}
+
+// -----
+
+// CHECK-LABEL: func.func @gather_windowed_duplicate_dim_fallback
+xtile.entry_func @gather_windowed_duplicate_dim_fallback(
+    %src: memref<32xf32>, %dst: memref<2x4x4xf32>, %tile_id: index) {
+  // CHECK-NOT: tt.gather
+  // CHECK: tt.addptr {{.*}} : tensor<2x4x4x!tt.ptr<f32>>, tensor<2x4x4xi64>
+  // CHECK: tt.load {{.*}} : tensor<2x4x4x!tt.ptr<f32>>
+  %c0 = arith.constant 0 : index
+  %t = xtile.gather %src[%c0 : index] <
+    strides = [1],
+    batch_bounds = [2, 4],
+    window_dims = [0, 0],
+    window_steps = [4, 1]
+  > : memref<32xf32> -> tensor<2x4x4xf32>
+  xtile.insert %t into %dst[%c0, %c0, %c0] [2, 4, 4] [1, 1, 1]
+    : tensor<2x4x4xf32> -> memref<2x4x4xf32>
+  xtile.return
+}
+
+// -----
+
+// CHECK-LABEL: func.func @gather_windowed_large_bbox_fallback
+xtile.entry_func @gather_windowed_large_bbox_fallback(
+    %src: memref<65536x8xf32>, %dst: memref<4x4096x8xf32>, %tile_id: index) {
+  // CHECK-NOT: tt.gather
+  // CHECK: tt.addptr {{.*}} : tensor<4x4096x8x!tt.ptr<f32>>, tensor<4x4096x8xi64>
+  // CHECK: tt.load {{.*}} : tensor<4x4096x8x!tt.ptr<f32>>
+  %c0 = arith.constant 0 : index
+  %t = xtile.gather %src[%c0, %c0 : index, index] <
+    strides = [1, 1],
+    batch_bounds = [4],
+    window_dims = [0],
+    window_steps = [2048]
+  > : memref<65536x8xf32> -> tensor<4x4096x8xf32>
+  xtile.insert %t into %dst[%c0, %c0, %c0] [4, 4096, 8] [1, 1, 1]
+    : tensor<4x4096x8xf32> -> memref<4x4096x8xf32>
   xtile.return
 }

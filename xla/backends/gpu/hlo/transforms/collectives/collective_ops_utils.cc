@@ -38,6 +38,8 @@ limitations under the License.
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/bit.h"
+#include "xla/backends/gpu/codegen/triton/triton_build_config.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -50,8 +52,6 @@ limitations under the License.
 #include "xla/runtime/device_id.h"
 #include "xla/service/collective_ops_utils.h"
 #include "xla/service/device_assignment.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/shape.h"
@@ -218,8 +218,8 @@ std::optional<CollectivePermuteProperty> GetCollectivePermuteProperty(
 }
 
 template <typename DeviceRangeT>
-bool IsLocalReplicaGroup(int64_t num_devices_per_host,
-                         const DeviceRangeT& devices) {
+bool IsLocalReplicaGroupImpl(int64_t num_devices_per_host,
+                             const DeviceRangeT& devices) {
   static constexpr auto get_id = []<typename T>(const T& device) {
     if constexpr (std::is_same_v<T, GlobalDeviceId>) {
       return device.value();
@@ -227,6 +227,12 @@ bool IsLocalReplicaGroup(int64_t num_devices_per_host,
       return device;
     }
   };
+  if (num_devices_per_host <= 0) {
+    LOG(WARNING) << "num_devices_per_host must be positive when verifying "
+                    "locality, got "
+                 << num_devices_per_host;
+    return false;
+  }
   if (devices.empty()) {
     LOG(WARNING) << "Device list was empty to when verifying locality.";
     return false;
@@ -380,6 +386,11 @@ int64_t GetCollectiveKernelDomainSize(
   return num_devices_per_process;
 }
 
+bool IsLocalReplicaGroup(int64_t num_devices_per_host,
+                         absl::Span<const GlobalDeviceId> devices) {
+  return IsLocalReplicaGroupImpl(num_devices_per_host, devices);
+}
+
 bool IsAllReplicasLocal(int64_t gpus_per_host,
                         absl::Span<const ReplicaGroup> replica_groups,
                         CollectiveOpGroupMode group_mode,
@@ -411,11 +422,11 @@ bool IsAllReplicasLocal(int64_t gpus_per_host,
       return false;
     }
     return absl::c_all_of(*status_or_groups, [&](const auto& group) {
-      return IsLocalReplicaGroup(gpus_per_host, group);
+      return IsLocalReplicaGroupImpl(gpus_per_host, group);
     });
   }
   return absl::c_all_of(replica_groups, [&](const auto& group) {
-    return IsLocalReplicaGroup(gpus_per_host, group.replica_ids());
+    return IsLocalReplicaGroupImpl(gpus_per_host, group.replica_ids());
   });
 }
 
@@ -533,6 +544,9 @@ bool IsTritonTwoShotAllGather(const HloInstruction& instr) {
 
 absl::StatusOr<absl::flat_hash_set<HloOpcode>> OpcodesForTritonCollectives(
     const DebugOptions& debug_options) {
+  if (!IsTritonEnabledInBuild()) {
+    return absl::flat_hash_set<HloOpcode>{};
+  }
   absl::flat_hash_set<HloOpcode> instructions_to_annotate;
   for (auto collective :
        debug_options.xla_gpu_experimental_use_collective_kernels()) {
@@ -565,6 +579,68 @@ absl::StatusOr<absl::flat_hash_set<HloOpcode>> OpcodesForTritonCollectives(
     }
   }
   return instructions_to_annotate;
+}
+
+absl::Status ValidateCollectiveKernelDeviceAndGroup(
+    const se::DeviceDescription& device_info, int64_t num_devices,
+    bool is_local, absl::Span<const ReplicaGroup> replica_groups,
+    CollectiveKernelRocmSupport rocm_support) {
+  const bool allow_rocm = rocm_support == CollectiveKernelRocmSupport::kAllowed;
+  const bool is_supported_device =
+      device_info.cuda_compute_capability().IsAtLeastHopper() ||
+      (allow_rocm && device_info.gpu_compute_capability().IsRocm());
+  if (!is_supported_device) {
+    if (allow_rocm) {
+      return absl::UnimplementedError(absl::StrFormat(
+          "Triton collective codegen requires CUDA compute capability >= 9.0 "
+          "(Hopper or newer) or a supported ROCm device. Got: %s.",
+          device_info.gpu_compute_capability().ToString()));
+    }
+    return absl::UnimplementedError(absl::StrFormat(
+        "Triton collective codegen requires CUDA compute capability >= 9.0. "
+        "Got: %s.",
+        device_info.gpu_compute_capability().ToString()));
+  }
+  // ROCm: the cross-device barrier relies on a system-scope release store
+  // becoming visible to peers without extra cache maintenance, which gfx90a
+  // does not guarantee.
+  if (const se::RocmComputeCapability* rocm_cc =
+          device_info.gpu_compute_capability().rocm_compute_capability();
+      rocm_cc != nullptr && !rocm_cc->has_peer_visible_atomics()) {
+    return absl::UnimplementedError(
+        absl::StrCat("Collective kernels are not supported on ",
+                     rocm_cc->gfx_version(), "."));
+  }
+  if (device_info.device_interconnect_info().active_links <= 0) {
+    return absl::UnimplementedError(
+        "Collective kernels are only supported on devices with NVLink/UALink "
+        "support.");
+  }
+  if (replica_groups.empty()) {
+    return absl::UnimplementedError(
+        "Replica groups must be explicitly provided for collective kernels.");
+  }
+  if (!is_local) {
+    return absl::UnimplementedError(
+        "Cross-host symmetric memory collectives are not supported.");
+  }
+  if (num_devices <= 0) {
+    return absl::UnimplementedError(absl::StrFormat(
+        "Collective kernels require a positive number of devices. Got %d.",
+        num_devices));
+  }
+  if (num_devices == 1) {
+    return absl::UnimplementedError(
+        "Degenerate collectives with a single device per replica group are not "
+        "supported by collective kernels.");
+  }
+  if (!llvm::has_single_bit(static_cast<uint64_t>(num_devices))) {
+    return absl::UnimplementedError(absl::StrFormat(
+        "Collective kernels are only supported for power of 2 number of "
+        "devices. Got %d.",
+        num_devices));
+  }
+  return absl::OkStatus();
 }
 
 llvm::SmallVector<int64_t> GreedyPowerOfTwoTiles(const Shape& output_shape,

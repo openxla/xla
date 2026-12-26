@@ -24,10 +24,10 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/onednn_workspace_pass.h"
 #include "xla/backends/gpu/hlo/transforms/triangular_solve_rewriter.h"
 #include "xla/backends/gpu/target_lowering/spirv_backend.h"
+#include "xla/backends/gpu/target_lowering/target_constants.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/pass/hlo_pass_fix.h"
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
-#include "xla/hlo/transforms/call_inliner.h"
 #include "xla/hlo/transforms/simplifiers/algebraic_simplifier.h"
 #include "xla/hlo/transforms/simplifiers/convert_mover.h"
 #include "xla/hlo/transforms/simplifiers/hlo_constant_folding.h"
@@ -35,7 +35,6 @@ limitations under the License.
 #include "xla/hlo/transforms/simplifiers/reshape_mover.h"
 #include "xla/hlo/transforms/simplifiers/tuple_simplifier.h"
 #include "xla/service/dump.h"
-#include "xla/service/gpu/target_constants.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo_verifier.h"
 #include "xla/stream_executor/sycl/sycl_platform_id.h"
@@ -71,7 +70,6 @@ absl::Status IntelGpuCompiler::OptimizeHloConvolutionCanonicalization(
 
   // ConvPaddingLegalization leaves behind unnecessary tuple/get-tuple-element
   // pairs that TupleSimplifier fixes.
-  pipeline.AddPass<CallInliner>();
   pipeline.AddPass<TupleSimplifier>();
 
   // ConvRewriter introduces reshapes and transposes that can be eliminated

@@ -59,6 +59,28 @@ limitations under the License.
 
 namespace xla {
 
+namespace {
+
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI void CallPropagateUserSharding(
+    JAX_CustomCallPartitioner_Callbacks* c_fns,
+    JAX_CustomCallPartitioner_PropagateUserSharding_Args* args) {
+  c_fns->propagate_user_sharding(c_fns, args);
+}
+
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI void CallInferSharding(
+    JAX_CustomCallPartitioner_Callbacks* c_fns,
+    JAX_CustomCallPartitioner_InferShardingFromOperands_Args* args) {
+  c_fns->infer_sharding(c_fns, args);
+}
+
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI void CallPartition(
+    JAX_CustomCallPartitioner_Callbacks* c_fns,
+    JAX_CustomCallPartitioner_Partition_Args* args) {
+  c_fns->partition(c_fns, args);
+}
+
+}  // namespace
+
 absl::StatusOr<HloInstruction*> InlineHloComputation(
     HloInstruction* instruction, HloComputation* computation,
     HloComputation::Builder* builder, std::vector<HloInstruction*> operands,
@@ -212,23 +234,21 @@ class CApiCustomCallPartitioner : public xla::CustomCallPartitioner {
     partitioner->SetPartitionedHlo(instruction, std::move(result_partitioned));
     return absl::OkStatus();
   }
-  ABSL_ATTRIBUTE_NO_SANITIZE_CFI
   HloSharding PropagateUserSharding(
       const HloInstruction* instruction, const HloInstruction* user,
       const HloSharding& sharding) const override {
     JAX_CustomCallPartitioner_PropagateUserSharding_Args args{};
     auto scratch = jax::PopulateArgs(&args, instruction, sharding);
-    c_fns_->propagate_user_sharding(c_fns_, &args);
+    CallPropagateUserSharding(c_fns_, &args);
     auto status_or_result = jax::ConsumeResults(&args);
     CHECK_OK(status_or_result.status());
     return *status_or_result;
   }
-  ABSL_ATTRIBUTE_NO_SANITIZE_CFI
   std::optional<HloSharding> InferShardingFromOperands(
       const HloInstruction* instruction) const override {
     JAX_CustomCallPartitioner_InferShardingFromOperands_Args args{};
     auto scratch = jax::PopulateArgs(&args, instruction);
-    c_fns_->infer_sharding(c_fns_, &args);
+    CallInferSharding(c_fns_, &args);
     auto status_or_result = jax::ConsumeResults(&args);
     CHECK_OK(status_or_result.status());
     return *status_or_result;
@@ -310,6 +330,15 @@ PartitionScratch PopulatePartitionArgs(
   return scratch;
 }
 
+struct HeaderCleanup {
+  JAX_CustomCallPartitioner_version_and_error* header;
+  ABSL_ATTRIBUTE_NO_SANITIZE_CFI void operator()() const {
+    if (header->cleanup_fn != nullptr) {
+      header->cleanup_fn(header->data);
+    }
+  }
+};
+
 }  // namespace
 
 struct ResultScratch {
@@ -348,8 +377,8 @@ bool PopulateErrorHeader(JAX_CustomCallPartitioner_version_and_error& header,
   if (header.has_error) {
     auto* status_copy = new absl::Status(status);
     header.data = status_copy;
-    header.cleanup_fn = reinterpret_cast<void (*)(void*)>(
-        +[](absl::Status* data) { delete data; });
+    header.cleanup_fn =
+        +[](void* data) { delete static_cast<absl::Status*>(data); };
     header.code = pjrt::StatusCodeToPjrtErrorCode(status_copy->code());
     header.error_msg.data = status_copy->message().data();
     header.error_msg.size = status_copy->message().size();
@@ -378,8 +407,8 @@ void PopulateResults(
   args->header.has_error = false;
   auto* scratch = new ResultScratch;
   args->header.data = scratch;
-  args->header.cleanup_fn = reinterpret_cast<void (*)(void*)>(
-      +[](ResultScratch* data) { delete data; });
+  args->header.cleanup_fn =
+      +[](void* data) { delete static_cast<ResultScratch*>(data); };
   auto& [mlir_module, shardings, result_shardings] = *results;
   scratch->strings.reserve(2 + args->num_args);
   SetCAPIString(args->mlir_module, std::move(mlir_module), scratch->strings);
@@ -397,15 +426,7 @@ void PopulateResults(
 absl::StatusOr<
     std::tuple<std::string, std::vector<xla::HloSharding>, xla::HloSharding>>
 ConsumeResults(JAX_CustomCallPartitioner_Partition_Args* args) {
-  struct Cleanup {
-    JAX_CustomCallPartitioner_version_and_error* header;
-    ABSL_ATTRIBUTE_NO_SANITIZE_CFI void operator()() const {
-      if (header->cleanup_fn != nullptr) {
-        header->cleanup_fn(header->data);
-      }
-    }
-  };
-  absl::Cleanup cleanup = Cleanup{&args->header};
+  absl::Cleanup cleanup = HeaderCleanup{&args->header};
   ABSL_RETURN_IF_ERROR(ConsumeHeader(args->header));
   ABSL_ASSIGN_OR_RETURN(auto result_sharding,
                         ReadHloSharding(args->result_sharding));
@@ -520,8 +541,8 @@ void PopulateResults(
   if (result->has_value()) {
     auto* data = new std::string((*result)->ToProto().SerializeAsString());
     args->header.data = data;
-    args->header.cleanup_fn = reinterpret_cast<void (*)(void*)>(
-        +[](std::string* data) { delete data; });
+    args->header.cleanup_fn =
+        +[](void* data) { delete static_cast<std::string*>(data); };
     args->result_sharding.data = data->data();
     args->result_sharding.size = data->size();
   } else {
@@ -530,15 +551,7 @@ void PopulateResults(
 }
 absl::StatusOr<std::optional<xla::HloSharding>> ConsumeResults(
     JAX_CustomCallPartitioner_InferShardingFromOperands_Args* args) {
-  struct Cleanup {
-    JAX_CustomCallPartitioner_version_and_error* header;
-    ABSL_ATTRIBUTE_NO_SANITIZE_CFI void operator()() const {
-      if (header->cleanup_fn != nullptr) {
-        header->cleanup_fn(header->data);
-      }
-    }
-  };
-  absl::Cleanup cleanup = Cleanup{&args->header};
+  absl::Cleanup cleanup = HeaderCleanup{&args->header};
   ABSL_RETURN_IF_ERROR(ConsumeHeader(args->header));
   if (!args->has_result_sharding) {
     return std::nullopt;
@@ -583,22 +596,14 @@ void PopulateResults(
   args->header.has_error = false;
   auto* data = new std::string(result->ToProto().SerializeAsString());
   args->header.data = data;
-  args->header.cleanup_fn = reinterpret_cast<void (*)(void*)>(
-      +[](std::string* data) { delete data; });
+  args->header.cleanup_fn =
+      +[](void* data) { delete static_cast<std::string*>(data); };
   args->result_sharding.data = data->data();
   args->result_sharding.size = data->size();
 }
 absl::StatusOr<xla::HloSharding> ConsumeResults(
     JAX_CustomCallPartitioner_PropagateUserSharding_Args* args) {
-  struct Cleanup {
-    JAX_CustomCallPartitioner_version_and_error* header;
-    ABSL_ATTRIBUTE_NO_SANITIZE_CFI void operator()() const {
-      if (header->cleanup_fn != nullptr) {
-        header->cleanup_fn(header->data);
-      }
-    }
-  };
-  absl::Cleanup cleanup = Cleanup{&args->header};
+  absl::Cleanup cleanup = HeaderCleanup{&args->header};
   ABSL_RETURN_IF_ERROR(ConsumeHeader(args->header));
   return ReadHloSharding(args->result_sharding);
 }
@@ -612,7 +617,6 @@ std::unique_ptr<xla::CustomCallPartitioner> CreateCApiCustomCallPartitioner(
 
 namespace xla {
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 absl::StatusOr<std::optional<CustomCallPartitionResult>>
 CApiCustomCallPartitioner::PartitionToMlir(
     absl::Span<const Shape> arg_shapes,
@@ -624,7 +628,7 @@ CApiCustomCallPartitioner::PartitionToMlir(
   jax::PartitionScratch scratch =
       jax::PopulatePartitionArgs(&args, arg_shapes, arg_shardings, result_shape,
                                  result_sharding, backend_config);
-  c_fns_->partition(c_fns_, &args);
+  CallPartition(c_fns_, &args);
 
   CustomCallPartitionResult out;
   ABSL_ASSIGN_OR_RETURN(

@@ -111,13 +111,19 @@ class PjRtStreamExecutorRawBuffer : public CommonPjRtRawBufferImpl {
 
   std::optional<absl::StatusOr<PjRtDeviceEventRef>>
   CopyChunksFromHostToDeviceAndReturnEvent(
-      absl::Span<const absl::Span<const uint8_t>> chunks,
-      PjRtDeviceEventRefVector dependencies) override;
+      absl::Span<const HostToDeviceChunk> chunks,
+      PjRtDeviceEventRefVector dependencies,
+      PjRtDeviceEventRefVector control_deps) override;
 
   std::optional<absl::StatusOr<PjRtDeviceEventRef>>
   CopyChunksFromDeviceToHostAndReturnEvent(
-      absl::Span<const absl::Span<uint8_t>> chunks,
-      PjRtDeviceEventRefVector dependencies) override;
+      absl::Span<const DeviceToHostChunk> chunks,
+      PjRtDeviceEventRefVector dependencies,
+      PjRtDeviceEventRefVector control_deps) override;
+
+  void MaterializeAllocationEvent() override {
+    client_->MaterializeAllocationEvent(*this);
+  }
 
   absl::StatusOr<PjRtDeviceEventRef> MakeAllocationReadyEvent() override;
 
@@ -133,7 +139,7 @@ class PjRtStreamExecutorRawBuffer : public CommonPjRtRawBufferImpl {
 
   void ScheduleCopyTo(
       PjRtDeviceEventRefVector transfer_dependency_events,
-      PjRtRawBufferRef dst_raw_buffer,
+      PjRtDeviceEventRefVector control_deps, PjRtRawBufferRef dst_raw_buffer,
       PjRtDeviceEventPromiseRef definition_event_promise,
       PjRtDeviceEventPromiseRef src_usage_event_promise,
       absl::AnyInvocable<void(absl::Status) &&> allocation_event) override;
@@ -151,7 +157,8 @@ class PjRtStreamExecutorRawBuffer : public CommonPjRtRawBufferImpl {
   size_t buffer_size_;
 
   void IntraClientCopyToWithDependencies(
-      PjRtDeviceEventRefVector dependencies, PjRtRawBufferRef dst_raw_buffer,
+      PjRtDeviceEventRefVector dependencies,
+      PjRtDeviceEventRefVector control_deps, PjRtRawBufferRef dst_raw_buffer,
       PjRtDeviceEventPromiseRef definition_event_promise,
       PjRtDeviceEventPromiseRef src_usage_event_promise,
       absl::AnyInvocable<void(absl::Status) &&> allocation_event);

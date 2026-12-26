@@ -17,10 +17,14 @@ limitations under the License.
 
 #include <sys/stat.h>
 
+#include <algorithm>
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -29,6 +33,9 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/base/const_init.h"
 #include "absl/base/thread_annotations.h"
+#include "absl/container/btree_map.h"
+#include "absl/container/flat_hash_map.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/statusor.h"
@@ -38,6 +45,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "xla/runtime/buffer_use.h"
 #include "xla/runtime/resource_use.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/util.h"
 
 namespace xla {
@@ -52,16 +60,80 @@ static auto EdgePredicate(ExecutionGraph::NodeId id) {
   return [id](const ExecutionGraph::NodeEdge& edge) { return edge.id == id; };
 }
 
-// If any of the resource uses requires execution edge, we return kExecution
-// edge kind, otherwise we return kScheduling edge kind.
-static auto EdgeKind(absl::Span<const ResourceUse> resource_uses) {
-  auto requires_execution_edge = [](const ResourceUse& resource_use) {
-    auto kind = resource_use.resource()->kind();
-    return ExecutionGraph::NodeEdge::KindOf(kind) == kExecution;
-  };
-  return absl::c_any_of(resource_uses, requires_execution_edge) ? kExecution
-                                                                : kScheduling;
+namespace {
+
+// The latest uses of a resource or of a part of a buffer allocation: the last
+// operation that wrote it and the operations that read it since.
+struct LatestUses {
+  std::optional<ExecutionGraph::NodeId> writer;
+  absl::InlinedVector<ExecutionGraph::NodeId, 4> readers;
+};
+
+// Latest uses of one buffer allocation. The entry at key k describes the points
+// in [k, next key); points below the first key are unused.
+using AllocationUses = absl::btree_map<uint64_t, LatestUses>;
+
+// Half-open range of points `[begin, end)` covered by a slice in its
+// allocation.
+struct PointRange {
+  uint64_t begin;
+  uint64_t end;
+};
+
+// Returns the half-open range of points that `slice` covers in its allocation.
+// Point 2 * i + 1 stands for byte i and point 2 * i for the boundary before it:
+// a non-empty slice covers its bytes and the boundaries between them, an empty
+// slice covers the boundary at its offset. Two slices of one allocation then
+// conflict by the rule of `BufferUse::ReadWriteSet::HasConflicts`
+// (`a.OverlapsWith(b) || a == b`) iff their ranges intersect.
+// Requires `slice.offset() >= 0`, `slice.size() >= 0`, and
+// `slice.offset() <= std::numeric_limits<int64_t>::max() - slice.size()`.
+PointRange SlicePointRange(const BufferAllocation::Slice& slice) {
+  const uint64_t begin = 2 * static_cast<uint64_t>(slice.offset());
+  if (slice.empty()) {
+    return {begin, begin + 1};
+  }
+  return {begin + 1, begin + 2 * static_cast<uint64_t>(slice.size())};
 }
+
+// Makes `pos` a key of `ranges`, with the uses of the range that it splits, and
+// returns its entry.
+AllocationUses::iterator SplitAt(AllocationUses& ranges, uint64_t pos) {
+  AllocationUses::iterator it = ranges.lower_bound(pos);
+  if (it != ranges.end() && it->first == pos) {
+    return it;
+  }
+  // Copy before inserting because btree insertion invalidates references.
+  LatestUses inherited =
+      it == ranges.begin() ? LatestUses{} : std::prev(it)->second;
+  return ranges.emplace_hint(it, pos, std::move(inherited));
+}
+
+// Appends to `in_edges` an edge of `kind` from every operation in `uses` that
+// a read (or, if `is_write`, a write) by `node` conflicts with, then records
+// that access in `uses`. May append duplicates and edges from `node` itself.
+void RecordUse(LatestUses& uses, ExecutionGraph::NodeId node, bool is_write,
+               ExecutionGraph::NodeEdge::Kind kind,
+               std::vector<ExecutionGraph::NodeEdge>& in_edges) {
+  if (uses.writer.has_value()) {
+    in_edges.push_back(ExecutionGraph::NodeEdge{kind, *uses.writer});
+  }
+  if (is_write) {
+    for (ExecutionGraph::NodeId reader : uses.readers) {
+      in_edges.push_back(ExecutionGraph::NodeEdge{kind, reader});
+    }
+    uses.writer = node;
+    uses.readers.clear();
+  } else {
+    // The uses of one operation are processed back to back, so a node that
+    // already reads this is the last reader.
+    if (uses.readers.empty() || uses.readers.back() != node) {
+      uses.readers.push_back(node);
+    }
+  }
+}
+
+}  // namespace
 
 ExecutionGraph::ExecutionGraph(NodesEdges nodes_in_edges,
                                NodesEdges nodes_out_edges,
@@ -73,12 +145,12 @@ ExecutionGraph::ExecutionGraph(NodesEdges nodes_in_edges,
   // Identify source and sink nodes in the execution graph.
   for (NodeId i = 0; i < nodes_defs_.size(); ++i) {
     // Mark nodes with empty in-edges as source nodes.
-    if (nodes_defs_[i].in_edges.empty()) {
+    if (nodes_defs_[i].in_edges().empty()) {
       source_.push_back(i);
     }
 
-    // Mark nodes with empty out-edges as sink nodes.
-    if (nodes_defs_[i].out_edges.empty()) {
+    // Mark nodes with no outgoing execution edges as sink nodes.
+    if (nodes_defs_[i].is_sink()) {
       sink_.push_back(i);
     }
   }
@@ -87,7 +159,9 @@ ExecutionGraph::ExecutionGraph(NodesEdges nodes_in_edges,
   // completion of the previous node.
   for (NodeId i = 1; i < nodes_defs_.size() && is_sequential_; ++i) {
     is_sequential_ &=
-        (absl::c_count_if(nodes_defs_[i].in_edges, EdgePredicate(i - 1)) != 0);
+        absl::c_any_of(nodes_defs_[i].in_edges(), [i](const NodeEdge& edge) {
+          return edge.id == i - 1 && edge.kind == kExecution;
+        });
   }
 
   VLOG(2) << absl::StreamFormat(
@@ -110,37 +184,71 @@ absl::StatusOr<ExecutionGraph> ExecutionGraph::Create(
 
   std::vector<NodeDefBuilder> builders(operations.size());
 
-  std::vector<BufferUse::ReadWriteSet> buffer_rwsets(operations.size());
-  std::vector<ResourceUse::ReadWriteSet> resource_rwsets(operations.size());
-
-  // TODO(ezhulenev): This is very inefficient O(N^2) complexity algorithm
-  // that will create a lot of redundant edges. We can do much better by
-  // stopping traversal once we prove that we already have dependencies on the
-  // most recent updates that touch the whole buffer slice.
+  // For every resource and every part of every buffer allocation, the latest
+  // writer and the readers since that write. An operation gets edges only from
+  // these: any other operation it conflicts with precedes one of them through
+  // edges of at least the same kind, so the transitive reduction below gives
+  // the same graph as an edge for every conflicting pair would.
+  absl::flat_hash_map<BufferAllocation::Index, AllocationUses>
+      latest_buffer_uses;
+  absl::flat_hash_map<const Resource*, LatestUses> latest_resource_uses;
 
   for (NodeId i = 0; i < operations.size(); ++i) {
     VLOG(2) << "Processing operation " << i << " " << operations[i]->ToString();
     builders[i].id = i;
 
     const Operation* op = operations[i];
-    buffer_rwsets[i].AddAll(op->BufferUses());
-    resource_rwsets[i].AddAll(op->ResourceUses());
+    std::vector<NodeEdge>& in_edges = builders[i].in_edges;
 
-    for (NodeId j = 0; j < i; ++j) {
-      if (buffer_rwsets[j].HasConflicts(buffer_rwsets[i])) {
-        // If we have buffer conflicts we must add an execution edge to
-        // guarantee that we don't have data races at run time.
-        builders[j].out_edges.push_back(NodeEdge{kExecution, i});
-        builders[i].in_edges.push_back(NodeEdge{kExecution, j});
-
-      } else if (resource_rwsets[j].HasConflicts(resource_rwsets[i])) {
-        // If we have resource conflicts, we must check resources that are
-        // accessed by both nodes to find out what kind of edge we need to add.
-        auto kind = EdgeKind(resource_rwsets[j].Conflicts(resource_rwsets[i]));
-        builders[j].out_edges.push_back(NodeEdge{kind, i});
-        builders[i].in_edges.push_back(NodeEdge{kind, j});
-        VLOG(2) << "Added edge " << j << " -> " << i << " " << kind;
+    // If we have buffer conflicts we must add an execution edge to guarantee
+    // that we don't have data races at run time.
+    for (const BufferUse& use : op->BufferUses()) {
+      const BufferAllocation::Slice& slice = use.slice();
+      if (slice.allocation() == nullptr || slice.offset() < 0 ||
+          slice.size() < 0 ||
+          slice.offset() > std::numeric_limits<int64_t>::max() - slice.size()) {
+        return InvalidArgument("Invalid buffer slice %s", slice.ToString());
       }
+      AllocationUses& ranges = latest_buffer_uses[slice.index()];
+      const auto [begin, end] = SlicePointRange(slice);
+      const bool is_write = use.access() == BufferUse::MemoryAccess::kWrite;
+      SplitAt(ranges, end);
+      const auto first = SplitAt(ranges, begin);
+      auto last = first;
+      for (; last->first < end; ++last) {
+        RecordUse(last->second, i, is_write, kExecution, in_edges);
+      }
+      if (is_write) {
+        // The entries of the written range are now equal; keep the first.
+        ranges.erase(std::next(first), last);
+      }
+    }
+
+    // Resource conflicts need the kind of edge that the resource asks for.
+    for (const ResourceUse& use : op->ResourceUses()) {
+      if (use.resource() == nullptr) {
+        continue;
+      }
+      const bool is_write = use.access() == ResourceUse::kWrite;
+      const NodeEdge::Kind kind = NodeEdge::KindOf(use.resource()->kind());
+      RecordUse(latest_resource_uses[use.resource().get()], i, is_write, kind,
+                in_edges);
+    }
+
+    // Drop edges from the operation itself and keep one edge per predecessor,
+    // the strongest, sorted by node id.
+    std::erase_if(in_edges, EdgePredicate(i));
+    absl::c_sort(in_edges, [](const NodeEdge& a, const NodeEdge& b) {
+      return a.id != b.id ? a.id < b.id : a.kind > b.kind;
+    });
+    in_edges.erase(std::unique(in_edges.begin(), in_edges.end(),
+                               [](const NodeEdge& a, const NodeEdge& b) {
+                                 return a.id == b.id;
+                               }),
+                   in_edges.end());
+    for (const NodeEdge& edge : in_edges) {
+      builders[edge.id].out_edges.push_back(NodeEdge{edge.kind, i});
+      VLOG(2) << "Added edge " << edge.id << " -> " << i << " " << edge.kind;
     }
   }
 
@@ -194,14 +302,13 @@ ExecutionGraph::CreateNodeDefs(std::vector<NodeDefBuilder> builders) {
     auto inserted_out_edges = nodes_out_edges.insert(
         nodes_out_edges.end(), b.out_edges.begin(), b.out_edges.end());
 
-    nodes_defs.push_back(NodeDef{
+    nodes_defs.emplace_back(
         b.id,
         num_in_edges ? absl::MakeConstSpan(&*inserted_in_edges, num_in_edges)
                      : absl::Span<const NodeEdge>(),
         num_out_edges ? absl::MakeConstSpan(&*inserted_out_edges, num_out_edges)
                       : absl::Span<const NodeEdge>(),
-        b.priority,
-    });
+        b.priority);
   }
 
   return std::make_tuple(std::move(nodes_in_edges), std::move(nodes_out_edges),
@@ -296,114 +403,69 @@ std::string ExecutionGraph::ToString() const {
   for (NodeId i = 0; i < nodes_defs_.size(); ++i) {
     const NodeDef& def = nodes_defs_[i];
     absl::StrAppendFormat(&out, "node %d (priority=%d): in=[%s] out=[%s]\n", i,
-                          def.priority, edges_to_string(def.in_edges),
-                          edges_to_string(def.out_edges));
+                          def.priority(), edges_to_string(def.in_edges()),
+                          edges_to_string(def.out_edges()));
   }
 
   return out;
 }
 
-namespace {
-
-// A state of a DFS traversal for transitive reduction.
-class TransitiveReductionDfsState {
- public:
-  void PushToStack(ExecutionGraph::NodeEdge edge) {
-    if (!visited_[edge.id]) {
-      ++(edge.kind == kExecution ? num_execution_edges_
-                                 : num_scheduling_edges_);
-      stack_.push_back(edge);
-      visited_[edge.id] = true;
-    }
-  }
-
-  void PushToStack(absl::Span<const ExecutionGraph::NodeEdge> edges) {
-    for (const ExecutionGraph::NodeEdge& edge : edges) {
-      PushToStack(edge);
-    }
-  }
-
-  ExecutionGraph::NodeEdge PopFromStack() {
-    ExecutionGraph::NodeEdge edge = stack_.back();
-    --(edge.kind == kExecution ? num_execution_edges_ : num_scheduling_edges_);
-    stack_.pop_back();
-    return edge;
-  }
-
-  bool Empty() const { return stack_.empty(); }
-
-  void Visited(ExecutionGraph::NodeId id) { visited_[id] = true; }
-  size_t NumVisited() const { return absl::c_count(visited_, true); }
-
-  void Clear(size_t num_nodes) {
-    stack_.clear();
-    visited_.assign(num_nodes, false);
-  }
-
-  bool num_execution_edges() const { return num_execution_edges_; }
-  bool num_scheduling_edges() const { return num_scheduling_edges_; }
-
- private:
-  std::vector<ExecutionGraph::NodeEdge> stack_;
-  std::vector<bool> visited_;
-
-  // The number of execution and scheduling edges currently in the stack.
-  size_t num_execution_edges_ = 0;
-  size_t num_scheduling_edges_ = 0;
-};
-
-}  // namespace
-
 int64_t ExecutionGraph::RunTransitiveReductionAndUpdatePriorities(
     absl::Span<NodeDefBuilder> builders) {
-  int64_t num_erased_edges = 0;
+  constexpr int64_t kBlockSize = 1024;
+  using Mask = std::bitset<kBlockSize>;
 
-  // Keep workspace for DFS traversal between iterations.
-  TransitiveReductionDfsState state;
-
-  // For each node we do a DFS traversal and delete redundant edges that
-  // connect source node with the node reachable via DFS. We do traversal in
-  // reverse order as we end up traversing fewer edges this way.
-  for (int64_t i = builders.size() - 1; i >= 0; --i) {
-    NodeDefBuilder& source_node = builders[i];
-
-    // Clear DFS state from previous iteration.
-    state.Clear(builders.size());
-
-    // Make a copy of out edges to avoid invalidating iterators.
-    for (NodeEdge out_edge : std::vector<NodeEdge>(source_node.out_edges)) {
-      DCHECK(state.Empty()) << "Stack must be empty at the start of the DFS";
-
-      // Initialize state with nodes reachable via `out_edge`. We mark immediate
-      // out nodes as visited to correctly compute node priority below.
-      NodeDefBuilder& out_node = builders[out_edge.id];
-      state.Visited(out_edge.id);
-      state.PushToStack(out_node.out_edges);
-
-      // Do a round of DFS traversal and delete redundant edges from the
-      // `source_node` to the nodes reachable via DFS.
-      while (!state.Empty()) {
-        NodeEdge node_edge = state.PopFromStack();
-        NodeDefBuilder& node = builders[node_edge.id];
-
-        // If we reached `node` via a scheduling edge, then we can't remove an
-        // execution edge from the `source_node`, as we might weaker the
-        // execution order and introduce a data race.
-        bool has_scheduling_edge = out_edge.kind == kScheduling ||
-                                   node_edge.kind == kScheduling ||
-                                   state.num_scheduling_edges();
-        NodeEdge::Kind kind = has_scheduling_edge ? kScheduling : kExecution;
-        num_erased_edges += EraseEdge(source_node, node, kind);
-
-        // Keep following nodes reachable via `node` out edges.
-        state.PushToStack(node.out_edges);
-      }
-    }
-
-    // Set node priority to the number of visited nodes in the DFS traversal.
-    source_node.priority = state.NumVisited();
+  const int64_t num_nodes = static_cast<int64_t>(builders.size());
+  for (NodeDefBuilder& builder : builders) {
+    builder.priority = 0;
   }
 
+  // `reachable[i]` holds the nodes of the current block that node i reaches.
+  // Node ids are a topological order, so it follows from the masks of the
+  // successors of i. Working on one block of 1024 nodes at a time keeps memory
+  // at 128 bytes per node.
+  std::vector<Mask> reachable(num_nodes);
+  std::vector<std::pair<NodeId, NodeId>> redundant_edges;
+
+  for (int64_t block_begin = 0; block_begin < num_nodes;
+       block_begin += kBlockSize) {
+    const int64_t block_end = std::min(block_begin + kBlockSize, num_nodes);
+    for (int64_t i = block_end - 1; i >= 0; --i) {
+      Mask successors;
+      Mask via_execution;
+      Mask via_scheduling;
+      // An edge i -> n is redundant if n is also reachable through another
+      // out-edge of i. A scheduling out-edge can't replace an execution edge
+      // because its target does not wait for node i to finish. Out-edges are
+      // sorted by id and a node only reaches higher ids, so the out-edges
+      // before i -> n are the only ones that can reach n.
+      for (const NodeEdge& edge : builders[i].out_edges) {
+        if (edge.id >= block_end) {
+          break;
+        }
+        if (edge.id >= block_begin) {
+          const int64_t bit = edge.id - block_begin;
+          if (via_execution.test(bit) ||
+              (edge.kind == kScheduling && via_scheduling.test(bit))) {
+            redundant_edges.emplace_back(static_cast<NodeId>(i), edge.id);
+          }
+          successors.set(bit);
+        }
+        if (edge.kind == kExecution) {
+          via_execution |= reachable[edge.id];
+        } else {
+          via_scheduling |= reachable[edge.id];
+        }
+      }
+      reachable[i] = successors | via_execution | via_scheduling;
+      builders[i].priority += static_cast<int64_t>(reachable[i].count());
+    }
+  }
+
+  int64_t num_erased_edges = 0;
+  for (const auto& [from, to] : redundant_edges) {
+    num_erased_edges += EraseEdge(builders[from], builders[to], kExecution);
+  }
   return num_erased_edges;
 }
 

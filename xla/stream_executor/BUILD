@@ -1,9 +1,10 @@
 load("@bazel_skylib//:bzl_library.bzl", "bzl_library")
 load("@local_config_cuda//cuda:build_defs.bzl", "if_cuda")
-load("@local_config_rocm//rocm:build_defs.bzl", "if_rocm")
+load("@local_config_rocm//rocm:build_defs.bzl", "if_rocm", "if_rocm_is_configured")
 load("//xla:xla.default.bzl", "xla_cc_test")
 load("//xla/stream_executor:build_defs.bzl", "if_cuda_or_rocm", "stream_executor_build_defs_bzl_deps", "stream_executor_friends", "stream_executor_internal")
 load("//xla/tsl:tsl.bzl", "if_google", "if_oss", "internal_visibility")
+load("//xla/tsl:tsl.default.bzl", "get_compatible_with_portable")
 load("//xla/tsl/platform:build_config.bzl", "tf_proto_library")
 load("//xla/tsl/platform:rules_cc.bzl", "cc_library")
 
@@ -37,12 +38,24 @@ bzl_library(
 #===--------------------------------------------------------------------------------------------===#
 
 tf_proto_library(
+    name = "gpu_compute_capability_proto",
+    srcs = ["gpu_compute_capability.proto"],
+    deps = [
+        "//xla/stream_executor/cuda:cuda_compute_capability_proto",
+        "//xla/stream_executor/rocm:rocm_compute_capability_proto",
+        "//xla/stream_executor/sycl:oneapi_compute_capability_proto",
+    ],
+)
+
+tf_proto_library(
     name = "device_description_proto",
     srcs = ["device_description.proto"],
     make_default_target_header_only = True,
     deps = [
+        ":gpu_compute_capability_proto",
         "//xla:autotune_results_proto",
         "//xla/stream_executor/cuda:cuda_compute_capability_proto",
+        "//xla/stream_executor/rocm:rocm_compute_capability_proto",
         "//xla/stream_executor/sycl:oneapi_compute_capability_proto",
     ],
 )
@@ -50,6 +63,93 @@ tf_proto_library(
 cc_library(
     name = "activate_context",
     hdrs = ["activate_context.h"],
+)
+
+cc_library(
+    name = "gpu_device_info_for_tests",
+    # This is *not* a test library because it is used in a cc_binary which is used for testing but
+    # test_only libraries are not allowed in cc_binaries.
+    testonly = 0,
+    srcs = ["gpu_device_info_for_tests.cc"],
+    hdrs = ["gpu_device_info_for_tests.h"],
+    compatible_with = get_compatible_with_portable(),
+    local_defines = if_rocm_is_configured(["TENSORFLOW_USE_ROCM=1"]),
+    deps = [
+        ":device_description",
+        ":semantic_version",
+        "//xla:xla_data_proto_cc",
+        "//xla/stream_executor/cuda:cuda_compute_capability",
+        "//xla/stream_executor/gpu:core_info",
+        "//xla/stream_executor/rocm:rocm_compute_capability",
+    ],
+)
+
+cc_library(
+    name = "gpu_compute_capability",
+    srcs = ["gpu_compute_capability.cc"],
+    hdrs = ["gpu_compute_capability.h"],
+    visibility = internal_visibility([
+        "//third_party/py/jax:__subpackages__",
+        ":friends",
+    ]),
+    deps = [
+        ":gpu_compute_capability_proto_cc",
+        "//xla/stream_executor/cuda:cuda_compute_capability",
+        "//xla/stream_executor/rocm:rocm_compute_capability",
+        "//xla/stream_executor/sycl:oneapi_compute_capability",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+    ],
+)
+
+xla_cc_test(
+    name = "gpu_compute_capability_test",
+    srcs = ["gpu_compute_capability_test.cc"],
+    deps = [
+        ":gpu_compute_capability",
+        "//xla/stream_executor/cuda:cuda_compute_capability",
+        "//xla/stream_executor/rocm:rocm_compute_capability",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "target_gpu_compute_capability",
+    srcs = ["target_gpu_compute_capability.cc"],
+    hdrs = ["target_gpu_compute_capability.h"],
+    visibility = internal_visibility([
+        "//third_party/py/jax:__subpackages__",
+        ":friends",
+    ]),
+    deps = [
+        ":gpu_compute_capability",
+        ":gpu_compute_capability_proto_cc",
+        "//xla/stream_executor/cuda:cuda_compute_capability",
+        "//xla/stream_executor/rocm:rocm_compute_capability",
+        "//xla/stream_executor/sycl:oneapi_compute_capability",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+    ],
+)
+
+xla_cc_test(
+    name = "target_gpu_compute_capability_test",
+    srcs = ["target_gpu_compute_capability_test.cc"],
+    deps = [
+        ":gpu_compute_capability",
+        ":gpu_compute_capability_proto_cc",
+        ":target_gpu_compute_capability",
+        "//xla/stream_executor/cuda:cuda_compute_capability",
+        "//xla/stream_executor/rocm:rocm_compute_capability",
+        "//xla/stream_executor/sycl:oneapi_compute_capability",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest_main",
+    ],
 )
 
 cc_library(
@@ -62,6 +162,7 @@ cc_library(
     ]),
     deps = [
         ":device_description_proto_cc",
+        ":gpu_compute_capability",
         ":launch_dim",
         ":semantic_version",
         "//xla:xla_data_proto_cc",
@@ -69,14 +170,12 @@ cc_library(
         "//xla/stream_executor/rocm:rocm_compute_capability",
         "//xla/stream_executor/sycl:oneapi_compute_capability",
         "//xla/tsl/lib/math:math_util",
-        "//xla/tsl/platform:statusor",
         "//xla/tsl/util:sorted_range",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
@@ -978,6 +1077,7 @@ cc_library(
     name = "kernel",
     hdrs = ["kernel.h"],
     deps = [
+        ":event",
         ":kernel_args",
         ":kernel_metadata",
         ":launch_dim",
@@ -1403,7 +1503,6 @@ xla_cc_test(
         ":semantic_version",
         "//xla:xla_data_proto_cc",
         "//xla/backends/gpu/target_config",
-        "//xla/stream_executor/cuda:cuda_compute_capability",
         "//xla/stream_executor/rocm:rocm_compute_capability",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_googletest//:gtest_main",

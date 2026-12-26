@@ -42,16 +42,20 @@ limitations under the License.
 #include "llvm/ADT/STLExtras.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
+#include "xla/backends/gpu/codegen/triton/triton_gemm_config.h"
 #include "xla/backends/gpu/core/autotuner/triton/triton_configs.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/bitcast_utils.h"
 #include "xla/backends/gpu/hlo/transforms/convert_triton_gemm_config.h"
-#include "xla/codegen/tiling/tile.h"
-#include "xla/codegen/tiling/tiled_hlo.h"
-#include "xla/codegen/tiling/tiling_space.h"
+#include "xla/backends/gpu/hlo/utils/dot_utils.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/hlo/analysis/shape_tracker.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
+#include "xla/hlo/analysis/tiling/tile.h"
+#include "xla/hlo/analysis/tiling/tiled_hlo.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/dfs_hlo_visitor_with_default.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -65,9 +69,6 @@ limitations under the License.
 #include "xla/literal.h"
 #include "xla/map_util.h"
 #include "xla/primitive_util.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/matmul_utils.h"
 #include "xla/service/matmul_indexing_utils.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -145,6 +146,33 @@ const HloInstruction* SkipBitcasts(const HloInstruction* hlo) {
   return hlo;
 }
 
+// Number of users of `hlo`, not counting the root tuple of its computation,
+// which only passes the buffer through (loop-carried values in loop bodies).
+int64_t UserCountIgnoringRootTuple(const HloInstruction* hlo) {
+  const HloInstruction* root = hlo->parent()->root_instruction();
+  return absl::c_count_if(hlo->users(), [&](const HloInstruction* user) {
+    return user != root || user->opcode() != HloOpcode::kTuple;
+  });
+}
+
+// Tells if `operand` reads a buffer that already exists (a parameter, a
+// constant, or a tuple element of a parameter, as in loop bodies) through
+// bitcasts, reshapes and dynamic slices, all of which GemmFusion fuses anyway.
+// Every instruction on the way must have a single user.
+bool IsSingleUserBufferRead(const HloInstruction* operand) {
+  while (operand->user_count() == 1 &&
+         HloPredicateIsOp<HloOpcode::kBitcast, HloOpcode::kReshape,
+                          HloOpcode::kDynamicSlice>(operand)) {
+    operand = operand->operand(0);
+  }
+  if (HloPredicateIsOp<HloOpcode::kParameter, HloOpcode::kConstant>(operand)) {
+    return operand->user_count() == 1;
+  }
+  return operand->opcode() == HloOpcode::kGetTupleElement &&
+         operand->operand(0)->opcode() == HloOpcode::kParameter &&
+         UserCountIgnoringRootTuple(operand) == 1;
+}
+
 // Tells that fusing an instruction as an input is efficient.
 bool IsInputWorthFusing(const HloInstruction& hlo) {
   std::optional<int64_t> input_minus_output_bytes = InputMinusOutputBytes(hlo);
@@ -196,7 +224,7 @@ bool IsInputWorthFusing(const HloInstruction& hlo) {
            IsInputWorthFusing(*SkipBitcasts(hlo.operand(0))) &&
            IsInputWorthFusing(*SkipBitcasts(hlo.operand(1)));
   }
-  return hlo_query::AllOperandsAreParametersOrConstantsWithSingleUser(hlo);
+  return absl::c_all_of(hlo.operands(), IsSingleUserBufferRead);
 }
 
 // Tells that fusing an instruction as an output is efficient.
@@ -967,34 +995,65 @@ FusionDecision ShouldFuseConcat(const HloInstruction& concat,
   return FusionDecision::Allow();
 }
 
+// Returns the index of the last non-unit dimension in `dims`, or -1 if all
+// dimensions have size 1.
+int64_t MinorMostNonUnitDim(absl::Span<const int64_t> dims) {
+  return dims.rend() - 1 -
+         std::find_if(dims.rbegin(), dims.rend(),
+                      [](int64_t size) { return size != 1; });
+}
+
 // Returns true if the specified dimensions map to the parameter such that their
 // minor-most physical dimension has stride 1 and a size that is at least 16
 // bytes (128 bits) and 16-byte aligned for vectorized and coalesced memory
-// loads.
-bool HasCoalescedMinorDimension(const ShapeTracker& inverted_tracker,
-                                const Shape& operand_shape,
+// loads. Expects `physical_tracker.output_shape()` to be in physical
+// major-to-minor order.
+bool HasCoalescedMinorDimension(const ShapeTracker& physical_tracker,
                                 absl::Span<const int64_t> dims) {
   std::optional<std::vector<int64_t>> mapped_dims =
-      inverted_tracker.MapInputDimensionsToOutputUnordered(dims);
+      physical_tracker.MapInputDimensionsToOutputUnordered(dims);
   if (!mapped_dims.has_value() || mapped_dims->empty()) {
     return false;
   }
 
-  absl::Span<const int64_t> minor_to_major =
-      operand_shape.layout().minor_to_major();
-  auto minor_dim = absl::c_find_if(minor_to_major, [&](int64_t dim) {
-    return operand_shape.dimensions(dim) != 1;
-  });
-  if (minor_dim == minor_to_major.end()) {
-    return false;
-  }
-  if (!absl::c_linear_search(*mapped_dims, *minor_dim)) {
+  const Shape& physical_shape = physical_tracker.output_shape();
+  int64_t minor_dim = MinorMostNonUnitDim(physical_shape.dimensions());
+  if (minor_dim < 0 || !absl::c_linear_search(*mapped_dims, minor_dim)) {
     return false;
   }
 
-  int64_t minor_bits = operand_shape.dimensions(*minor_dim) *
-                       primitive_util::BitWidth(operand_shape.element_type());
+  int64_t minor_bits = physical_shape.dimensions(minor_dim) *
+                       primitive_util::BitWidth(physical_shape.element_type());
   return minor_bits >= 128 && minor_bits % 128 == 0;
+}
+
+// Checks whether the batch dimensions in `physical_tracker` (whose output shape
+// is in physical major-to-minor order) are compatible with Triton GEMM tiling.
+// Each batch dimension is tiled to size 1, so batch dimensions do not need to
+// be physically adjacent to each other as long as they are not merged with
+// non-batch dimensions and no non-unit batch dimension is the minor-most
+// physical dimension (unless all batch dimensions form a single contiguous
+// block, e.g. for broadcasted scale tensors).
+FusionDecision CheckBatchDimsForTransposeFusion(
+    const ShapeTracker& physical_tracker, absl::Span<const int64_t> batch) {
+  if (batch.empty()) {
+    return FusionDecision::Allow();
+  }
+  std::optional<std::vector<int64_t>> mapped_batch =
+      physical_tracker.MapInputDimensionsToOutputUnordered(batch);
+  if (!mapped_batch.has_value()) {
+    return FusionDecision::Forbid("Batch dimension splits other dimensions.");
+  }
+  int64_t minor_dim =
+      MinorMostNonUnitDim(physical_tracker.output_shape().dimensions());
+  if (minor_dim < 0 || !absl::c_linear_search(*mapped_batch, minor_dim)) {
+    return FusionDecision::Allow();
+  }
+  if (physical_tracker.MapsToOneStride(batch, /*allow_swaps=*/true)) {
+    return FusionDecision::Allow();
+  }
+  return FusionDecision::Forbid(
+      "Minor-most physical dimension is a batch dimension.");
 }
 
 // Returns true if the producer of `transpose` is going to be emitted by a
@@ -1031,6 +1090,12 @@ FusionDecision ShouldFuseTranspose(const HloInstruction& transpose,
         absl::StrCat("Failed to invert shape tracker: ",
                      inverted_tracker.status().message()));
   }
+  if (absl::Status layout_status = inverted_tracker->AppendLogicalToPhysical(
+          transpose.operand(0)->shape());
+      !layout_status.ok()) {
+    return FusionDecision::Forbid(absl::StrCat(
+        "Failed to apply operand layout: ", layout_status.message()));
+  }
 
   absl::Span<const int64_t> contracting =
       tracker.dims.Indices(DotOperandDims::kContracting);
@@ -1042,13 +1107,14 @@ FusionDecision ShouldFuseTranspose(const HloInstruction& transpose,
     return FusionDecision::Forbid(
         "Contracting dimension has non-contiguous section.");
   }
-  if (!inverted_tracker->MapsToOneStride(batch, /*allow_swaps=*/true)) {
-    return FusionDecision::Forbid("Batch dimension splits other dimensions.");
+  if (FusionDecision batch_decision =
+          CheckBatchDimsForTransposeFusion(*inverted_tracker, batch);
+      !batch_decision.IsAllowed()) {
+    return batch_decision;
   }
   if (operand_index == 1 &&
       !inverted_tracker->MapsToOneStride(non_contracting) &&
-      !HasCoalescedMinorDimension(
-          *inverted_tracker, transpose.operand(0)->shape(), non_contracting)) {
+      !HasCoalescedMinorDimension(*inverted_tracker, non_contracting)) {
     return FusionDecision::Forbid(
         "Non-contracting RHS dimension has non-contiguous section.");
   }
@@ -1190,8 +1256,16 @@ FusionDecision ShouldFuseUserTranspose(const HloInstruction& transpose,
   if (!transpose_tracker.AppendInstruction(&transpose).ok()) {
     return FusionDecision::Forbid("Failed to append transpose to tracker.");
   }
+  if (!transpose_tracker.AppendLogicalToPhysical(transpose.shape()).ok()) {
+    return FusionDecision::Forbid("Failed to apply transpose output layout.");
+  }
 
-  for (auto& dim : {batch_dims, lhs_nc_dims, rhs_nc_dims}) {
+  if (FusionDecision batch_decision =
+          CheckBatchDimsForTransposeFusion(transpose_tracker, batch_dims);
+      !batch_decision.IsAllowed()) {
+    return batch_decision;
+  }
+  for (auto& dim : {lhs_nc_dims, rhs_nc_dims}) {
     if (!dim.empty() &&
         !transpose_tracker.MapsToOneStride(dim, /*allow_swaps=*/true)) {
       return FusionDecision::Forbid("Dimension has non-contiguous section.");

@@ -30,7 +30,6 @@ limitations under the License.
 #include <vector>
 
 #include "absl/base/call_once.h"
-#include "absl/base/dynamic_annotations.h"
 #include "absl/base/nullability.h"
 #include "absl/base/optimization.h"
 #include "absl/container/btree_map.h"
@@ -582,9 +581,6 @@ class NanoArray final : public NanoValue<NanoArray, ifrt::Array> {
       return Internal("Failed to allocate memory for NanoArray. Errno: %s",
                       strerror(errno));
     }
-    // Suppress msan warnings for memory that will be initialized by the
-    // jit-compiled code.
-    ABSL_ANNOTATE_MEMORY_IS_INITIALIZED(owned_data.get(), size);
     return owned_data;
   }
 
@@ -981,6 +977,7 @@ class NanoExecutable final
 
     NanoRtExecutable::ExecuteOptions execute_options;
     execute_options.set_intra_op_thread_pool(client_->intra_op_device());
+    execute_options.set_parallel_for_runner(client_->parallel_for_runner());
 
     auto event = executable_->Execute(nano_args, nano_results, temp_buffer,
                                       execute_options);
@@ -1627,7 +1624,8 @@ absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> NanoIfrtClient::ReshardArrays(
 absl::StatusOr<std::vector<xla::ifrt::ArrayRef>>
 NanoIfrtClient::CopyArraySlices(
     absl::Span<const xla::ifrt::ArrayRef> arrays,
-    absl::Span<const xla::ifrt::IndexDomain> index_domains) {
+    absl::Span<const xla::ifrt::IndexDomain> index_domains,
+    std::optional<xla::ifrt::MemoryKind> memory_kind) {
   return absl::UnimplementedError("CopyArraySlices is not implemented.");
 }
 
@@ -1781,7 +1779,8 @@ absl::StatusOr<ifrt::CustomLayoutRef> NanoIfrtClient::GetDefaultLayout(
 NanoIfrtClient::NanoIfrtClient(int32_t num_devices,
                                const NanoIfrtOptions& options)
     : compiler_(std::make_unique<NanoCompiler>(this)),
-      memory_(std::make_unique<NanoMemory>(this)) {
+      memory_(std::make_unique<NanoMemory>(this)),
+      parallel_for_runner_(options.parallel_for_runner) {
   owned_devices_.reserve(num_devices);
   devices_.reserve(num_devices);
   single_device_lists_.reserve(num_devices);

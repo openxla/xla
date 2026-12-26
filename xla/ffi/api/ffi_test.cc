@@ -49,6 +49,9 @@ limitations under the License.
 #include "xla/ffi/invoke.h"
 #include "xla/ffi/type_registry.h"
 #include "xla/primitive_util.h"
+#include "xla/runtime/device_id.h"
+#include "xla/runtime/logical_device_id.h"
+#include "xla/service/device_assignment.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/device_address_allocator.h"
 #include "xla/tsl/concurrency/async_value_ref.h"
@@ -604,6 +607,174 @@ TEST(FfiTest, DeviceOrdinal) {
   TF_ASSERT_OK(status);
 }
 
+namespace {
+
+static_assert(!internal::IsStageCompatibleCtx<
+              LogicalDeviceInfo, ExecutionStage::kInstantiate>::value);
+static_assert(internal::IsStageCompatibleCtx<LogicalDeviceInfo,
+                                             ExecutionStage::kPrepare>::value);
+static_assert(internal::IsStageCompatibleCtx<
+              LogicalDeviceInfo, ExecutionStage::kInitialize>::value);
+static_assert(internal::IsStageCompatibleCtx<LogicalDeviceInfo,
+                                             ExecutionStage::kExecute>::value);
+static_assert(internal::IsStageCompatibleCtx<LogicalDeviceInfo,
+                                             ExecutionStage::kRecord>::value);
+
+TEST(FfiTest, LogicalDeviceInfo) {
+  auto call_frame = CallFrameBuilder(/*num_args=*/0, /*num_rets=*/0).Build();
+  int handler_calls = 0;
+  auto handler = Ffi::Bind().Ctx<LogicalDeviceInfo>().Ctx().To(
+      [&](LogicalDeviceInfo info, Context ctx) {
+        ++handler_calls;
+        EXPECT_EQ(info.replica_id, 1);
+        EXPECT_EQ(info.partition_id, 2);
+        EXPECT_EQ(info.replica_count, 2);
+        EXPECT_EQ(info.partition_count, 3);
+        auto from_context = ctx.get<LogicalDeviceInfo>();
+        EXPECT_TRUE(from_context.has_value());
+        if (from_context.has_value()) {
+          EXPECT_EQ(from_context->replica_id, info.replica_id);
+          EXPECT_EQ(from_context->partition_id, info.partition_id);
+          EXPECT_EQ(from_context->replica_count, info.replica_count);
+          EXPECT_EQ(from_context->partition_count, info.partition_count);
+        }
+        return Error::Success();
+      });
+
+  DeviceAssignment assignment(/*replica_count=*/2, /*computation_count=*/3);
+  assignment(1, 2) = 7;
+  const DevicePlacement placement(assignment, GlobalDeviceId(7),
+                                  LogicalDeviceId{1, 2});
+  InvokeContext context;
+  context.device_placement = &placement;
+  ASSERT_OK(Invoke(Api(), *handler, call_frame, context));
+  EXPECT_EQ(handler_calls, 1);
+}
+
+TEST(FfiTest, LogicalDeviceInfoUnavailableAtInstantiate) {
+  auto call_frame = CallFrameBuilder(/*num_args=*/0, /*num_rets=*/0).Build();
+  auto handler = Ffi::BindInstantiate().Ctx().To([](Context ctx) {
+    auto info = ctx.get<LogicalDeviceInfo>();
+    return info.has_value() ? Error::Success() : info.error();
+  });
+  EXPECT_THAT(
+      Invoke(Api(), *handler, call_frame, {}, ExecutionStage::kInstantiate),
+      StatusIs(absl::StatusCode::kInternal,
+               HasSubstr("requires an execution device assignment")));
+}
+
+TEST(FfiTest, LogicalDeviceInfoNullContext) {
+  XLA_FFI_LogicalDeviceInfo_Get_Args args = {};
+  args.struct_size = XLA_FFI_LogicalDeviceInfo_Get_Args_STRUCT_SIZE;
+  XLA_FFI_Error* error = Api()->XLA_FFI_LogicalDeviceInfo_Get(&args);
+  ASSERT_NE(error, nullptr);
+  Error status = internal::ErrorPolicy::TakeError(Api(), error);
+  EXPECT_EQ(status.errc(), ErrorCode::kInvalidArgument);
+  EXPECT_THAT(status.message(), HasSubstr("invocation context is null"));
+}
+
+XLA_FFI_Error* ExpectLogicalDeviceInfoError(
+    XLA_FFI_CallFrame* frame, XLA_FFI_LogicalDeviceInfo_Get_Args* args,
+    XLA_FFI_Error_Code expected) {
+  args->ctx = frame->ctx;
+  XLA_FFI_Error* error = frame->api->XLA_FFI_LogicalDeviceInfo_Get(args);
+  EXPECT_NE(error, nullptr);
+  if (error != nullptr) {
+    XLA_FFI_Error_GetDetails_Args details = {};
+    details.struct_size = XLA_FFI_Error_GetDetails_Args_STRUCT_SIZE;
+    details.error = error;
+    frame->api->XLA_FFI_Error_GetDetails(&details);
+    EXPECT_EQ(details.errc, expected);
+  }
+  return error;
+}
+
+TEST(FfiTest, LogicalDeviceInfoMissingAssignment) {
+  auto call_frame = CallFrameBuilder(/*num_args=*/0, /*num_rets=*/0).Build();
+  auto handler = [](XLA_FFI_CallFrame* frame) {
+    XLA_FFI_LogicalDeviceInfo_Get_Args args = {};
+    args.struct_size = XLA_FFI_LogicalDeviceInfo_Get_Args_STRUCT_SIZE;
+    return ExpectLogicalDeviceInfoError(frame, &args,
+                                        XLA_FFI_Error_Code_FAILED_PRECONDITION);
+  };
+  EXPECT_THAT(Invoke(Api(), handler, call_frame),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("requires an execution device assignment")));
+}
+
+TEST(FfiTest, LogicalDeviceInfoReportsAssignmentErrors) {
+  auto call_frame = CallFrameBuilder(/*num_args=*/0, /*num_rets=*/0).Build();
+  auto handler = [](XLA_FFI_CallFrame* frame) {
+    XLA_FFI_LogicalDeviceInfo_Get_Args args = {};
+    args.struct_size = XLA_FFI_LogicalDeviceInfo_Get_Args_STRUCT_SIZE;
+    return ExpectLogicalDeviceInfoError(frame, &args,
+                                        XLA_FFI_Error_Code_INTERNAL);
+  };
+  DeviceAssignment assignment(/*replica_count=*/2, /*computation_count=*/1);
+  assignment.Fill(4);
+  const DevicePlacement missing(assignment, GlobalDeviceId(7), std::nullopt);
+  const DevicePlacement duplicate(assignment, GlobalDeviceId(4), std::nullopt);
+  auto query = [&](const DevicePlacement& placement) {
+    InvokeContext context;
+    context.device_placement = &placement;
+    return Invoke(Api(), handler, call_frame, context);
+  };
+  absl::Status missing_status = query(missing);
+  absl::Status duplicate_status = query(duplicate);
+  EXPECT_THAT(missing_status, StatusIs(absl::StatusCode::kInternal,
+                                       HasSubstr("Device 7 doesn't appear")));
+  EXPECT_THAT(duplicate_status, StatusIs(absl::StatusCode::kInternal,
+                                         HasSubstr("Device 4 not unique")));
+
+  // A fresh lookup would now succeed for both devices.
+  assignment(0, 0) = 7;
+  EXPECT_EQ(query(missing), missing_status);
+  EXPECT_EQ(query(duplicate), duplicate_status);
+}
+
+TEST(FfiTest, LogicalDeviceInfoRejectsUndersizedArgs) {
+  auto call_frame = CallFrameBuilder(/*num_args=*/0, /*num_rets=*/0).Build();
+  auto handler = [](XLA_FFI_CallFrame* frame) {
+    XLA_FFI_LogicalDeviceInfo_Get_Args args = {};
+    args.struct_size =
+        XLA_FFI_STRUCT_SIZE(XLA_FFI_LogicalDeviceInfo_Get_Args, replica_count);
+    args.partition_count = -1;  // First field outside the advertised size.
+    XLA_FFI_Error* error = ExpectLogicalDeviceInfoError(
+        frame, &args, XLA_FFI_Error_Code_INVALID_ARGUMENT);
+    EXPECT_EQ(args.partition_count, -1);
+    return error;
+  };
+  DeviceAssignment assignment(/*replica_count=*/1, /*computation_count=*/1);
+  assignment(0, 0) = 0;
+  const DevicePlacement placement(assignment, GlobalDeviceId(0),
+                                  LogicalDeviceId{0, 0});
+  InvokeContext context;
+  context.device_placement = &placement;
+  EXPECT_THAT(Invoke(Api(), handler, call_frame, context),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(FfiTest, LogicalDeviceInfoUnsupportedApi) {
+  auto call_frame = CallFrameBuilder(/*num_args=*/0, /*num_rets=*/0).Build();
+  auto handler = Ffi::Bind().Ctx<LogicalDeviceInfo>().To(
+      [](LogicalDeviceInfo) { return Error::Success(); });
+  for (bool truncated : {false, true}) {
+    SCOPED_TRACE(truncated);
+    XLA_FFI_Api api = *Api();
+    if (truncated) {
+      api.struct_size =
+          XLA_FFI_STRUCT_SIZE(XLA_FFI_Api, XLA_FFI_CustomOptions_Get);
+    } else {
+      api.XLA_FFI_LogicalDeviceInfo_Get = nullptr;
+    }
+    EXPECT_THAT(Invoke(&api, *handler, call_frame),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("not supported by this FFI API")));
+  }
+}
+
+}  // namespace
+
 TEST(FfiTest, AnyBufferArgument) {
   std::vector<float> storage(4, 0.0f);
   se::DeviceAddressBase memory(storage.data(), 4 * sizeof(float));
@@ -1018,6 +1189,152 @@ TEST(FfiTest, TokenArgument) {
   auto handler = Ffi::Bind().Arg<Token>().To(fn);
   auto status = Invoke(Api(), *handler, call_frame);
   TF_ASSERT_OK(status);
+}
+
+TEST(FfiTest, VariantBufferArgument) {
+  using TokenBuffer = std::variant<BufferR2<F32>, BufferR2<BF16>>;
+
+  std::vector<float> storage(4, 0.0f);
+  se::DeviceAddressBase memory(storage.data(), 4 * sizeof(float));
+
+  CallFrameBuilder f32_builder(/*num_args=*/1, /*num_rets=*/0);
+  f32_builder.AddBufferArg(memory, PrimitiveType::F32, /*dims=*/{2, 2});
+  auto f32_call_frame = f32_builder.Build();
+
+  CallFrameBuilder bf16_builder(/*num_args=*/1, /*num_rets=*/0);
+  bf16_builder.AddBufferArg(memory, PrimitiveType::BF16, /*dims=*/{2, 4});
+  auto bf16_call_frame = bf16_builder.Build();
+
+  size_t index = std::variant_npos;
+  auto fn = [&](TokenBuffer buffer) {
+    index = buffer.index();
+    std::visit([&](auto b) { EXPECT_EQ(b.untyped_data(), storage.data()); },
+               buffer);
+    return Error::Success();
+  };
+
+  {  // Test explicit binding signature declaration.
+    auto handler = Ffi::Bind().Arg<TokenBuffer>().To(fn);
+
+    ASSERT_OK(Invoke(Api(), *handler, f32_call_frame));
+    EXPECT_EQ(index, 0);
+
+    ASSERT_OK(Invoke(Api(), *handler, bf16_call_frame));
+    EXPECT_EQ(index, 1);
+  }
+
+  {  // Test inferring binding signature from a handler type.
+    auto handler = Ffi::BindTo(fn);
+
+    ASSERT_OK(Invoke(Api(), *handler, f32_call_frame));
+    EXPECT_EQ(index, 0);
+
+    ASSERT_OK(Invoke(Api(), *handler, bf16_call_frame));
+    EXPECT_EQ(index, 1);
+  }
+}
+
+TEST(FfiTest, VariantBufferArgumentFallback) {
+  using TokenBuffer = std::variant<BufferR2<F32>, BufferR2<BF16>, AnyBuffer>;
+
+  std::vector<float> storage(4, 0.0f);
+  se::DeviceAddressBase memory(storage.data(), 4 * sizeof(float));
+
+  CallFrameBuilder f32_builder(/*num_args=*/1, /*num_rets=*/0);
+  f32_builder.AddBufferArg(memory, PrimitiveType::F32, /*dims=*/{2, 2});
+  auto f32_call_frame = f32_builder.Build();
+
+  // Buffers that do not match typed alternatives fall back to `AnyBuffer`.
+  CallFrameBuilder s32_builder(/*num_args=*/1, /*num_rets=*/0);
+  s32_builder.AddBufferArg(memory, PrimitiveType::S32, /*dims=*/{2, 2});
+  auto s32_call_frame = s32_builder.Build();
+
+  CallFrameBuilder f32_r1_builder(/*num_args=*/1, /*num_rets=*/0);
+  f32_r1_builder.AddBufferArg(memory, PrimitiveType::F32, /*dims=*/{4});
+  auto f32_r1_call_frame = f32_r1_builder.Build();
+
+  size_t index = std::variant_npos;
+  auto handler = Ffi::Bind().Arg<TokenBuffer>().To([&](TokenBuffer buffer) {
+    index = buffer.index();
+    return Error::Success();
+  });
+
+  ASSERT_OK(Invoke(Api(), *handler, f32_call_frame));
+  EXPECT_EQ(index, 0);
+
+  ASSERT_OK(Invoke(Api(), *handler, s32_call_frame));
+  EXPECT_EQ(index, 2);
+
+  ASSERT_OK(Invoke(Api(), *handler, f32_r1_call_frame));
+  EXPECT_EQ(index, 2);
+}
+
+TEST(FfiTest, WrongVariantBufferArgument) {
+  using TokenBuffer = std::variant<BufferR2<F32>, BufferR2<BF16>>;
+
+  std::vector<float> storage(4, 0.0f);
+  se::DeviceAddressBase memory(storage.data(), 4 * sizeof(float));
+
+  CallFrameBuilder s32_builder(/*num_args=*/1, /*num_rets=*/0);
+  s32_builder.AddBufferArg(memory, PrimitiveType::S32, /*dims=*/{2, 2});
+  auto s32_call_frame = s32_builder.Build();
+
+  CallFrameBuilder f32_r1_builder(/*num_args=*/1, /*num_rets=*/0);
+  f32_r1_builder.AddBufferArg(memory, PrimitiveType::F32, /*dims=*/{4});
+  auto f32_r1_call_frame = f32_r1_builder.Build();
+
+  auto handler =
+      Ffi::Bind().Arg<TokenBuffer>().To([](auto) { return Error::Success(); });
+
+  auto no_match = StatusIs(
+      absl::StatusCode::kInvalidArgument,
+      HasSubstr(
+          "Wrong argument type: it doesn't match any of the variant types"));
+  EXPECT_THAT(Invoke(Api(), *handler, s32_call_frame), no_match);
+  EXPECT_THAT(Invoke(Api(), *handler, f32_r1_call_frame), no_match);
+}
+
+TEST(FfiTest, VariantBufferResult) {
+  using OutputBuffer = std::variant<BufferR2<F32>, BufferR2<BF16>>;
+
+  std::vector<float> storage(4, 0.0f);
+  se::DeviceAddressBase memory(storage.data(), 4 * sizeof(float));
+
+  CallFrameBuilder bf16_builder(/*num_args=*/0, /*num_rets=*/1);
+  bf16_builder.AddBufferRet(memory, PrimitiveType::BF16, /*dims=*/{2, 4});
+  auto bf16_call_frame = bf16_builder.Build();
+
+  CallFrameBuilder s32_builder(/*num_args=*/0, /*num_rets=*/1);
+  s32_builder.AddBufferRet(memory, PrimitiveType::S32, /*dims=*/{2, 2});
+  auto s32_call_frame = s32_builder.Build();
+
+  size_t index = std::variant_npos;
+  auto fn = [&](Result<OutputBuffer> buffer) {
+    index = buffer->index();
+    std::visit([&](auto b) { EXPECT_EQ(b.untyped_data(), storage.data()); },
+               *buffer);
+    return Error::Success();
+  };
+
+  {  // Test explicit binding signature declaration.
+    auto handler = Ffi::Bind().Ret<OutputBuffer>().To(fn);
+
+    ASSERT_OK(Invoke(Api(), *handler, bf16_call_frame));
+    EXPECT_EQ(index, 1);
+
+    EXPECT_THAT(
+        Invoke(Api(), *handler, s32_call_frame),
+        StatusIs(absl::StatusCode::kInvalidArgument,
+                 HasSubstr("Wrong result type: it doesn't match any of the "
+                           "variant types")));
+  }
+
+  {  // Test inferring binding signature from a handler type.
+    auto handler = Ffi::BindTo(fn);
+
+    ASSERT_OK(Invoke(Api(), *handler, bf16_call_frame));
+    EXPECT_EQ(index, 1);
+  }
 }
 
 TEST(FfiTest, RemainingArgs) {
@@ -2158,6 +2475,28 @@ void BM_BufferArgX8(benchmark::State& state) {
 }
 
 BENCHMARK(BM_BufferArgX8);
+
+//===----------------------------------------------------------------------===//
+// BM_VariantBufferArgX1
+//===----------------------------------------------------------------------===//
+
+void BM_VariantBufferArgX1(benchmark::State& state) {
+  auto call_frame = WithBufferArgs(1).Build();
+
+  // F32 buffer matches the last variant type, so all types are checked.
+  using Variant = std::variant<BufferR4<BF16>, BufferR4<F32>>;
+
+  auto handler = Ffi::Bind().Arg<Variant>().To([](auto buffer) {
+    benchmark::DoNotOptimize(buffer);
+    return Error::Success();
+  });
+
+  for (auto _ : state) {
+    CHECK_OK(Invoke(Api(), *handler, call_frame));
+  }
+}
+
+BENCHMARK(BM_VariantBufferArgX1);
 
 //===----------------------------------------------------------------------===//
 // BM_TupleOfI32Attrs

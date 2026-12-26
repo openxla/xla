@@ -24,18 +24,27 @@ limitations under the License.
 
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/log.h"
+#include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_computation.h"
+#include "xla/hlo/ir/hlo_input_output_alias_config.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_print_options.h"
 #include "xla/hlo/parallel/hlo_linking_manifest.h"
 #include "xla/hlo/parallel/hlo_module_splitting.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
+#include "xla/service/compilation_environments.h"
 #include "xla/service/compiler.h"
+#include "xla/service/computation_layout.h"
 #include "xla/service/hlo_verifier.h"
 #include "xla/service/platform_util.h"
+#include "xla/shape_util.h"
 #include "xla/stream_executor/platform.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla::parallel {
 namespace {
@@ -340,6 +349,633 @@ TEST_F(LinkingTest, LinkedNamesDoNotCollideWithClonedComputations) {
 
   EXPECT_OK(
       linked_module->CheckUniqueNamesAndIdsForComputationsAndInstructions());
+}
+
+TEST_F(LinkingTest, LinkNonEntryComputationDoesNotCopyParentEntryConfigs) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule non_entry_link, input_output_alias={ {}: (0, {}, may-alias) }
+
+%helper (x: s32[]) -> s32[] {
+  %x = s32[] parameter(0)
+  ROOT %neg = s32[] negate(s32[] %x)
+}
+
+ENTRY %main (p0: f32[4], p1: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  %p1 = f32[4] parameter(1)
+  ROOT %add = f32[4] add(f32[4] %p0, f32[4] %p1)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  const HloComputation* helper = FindComputation(module.get(), "helper");
+  ASSERT_NE(helper, nullptr);
+
+  HloLinkingManifest manifest;
+  manifest.module_config = module->shared_config();
+  manifest.compilation_environment =
+      std::make_unique<CompilationEnvironments>(module->comp_envs());
+
+  ASSERT_OK_AND_ASSIGN(auto linked_module, LinkComputation(manifest, helper));
+  HloVerifier verifier(HloVerifierOpts{});
+  EXPECT_OK(verifier.Run(linked_module.get()));
+  EXPECT_FALSE(linked_module->input_output_alias_config().OutputHasAlias({}));
+  EXPECT_EQ(linked_module->entry_computation_layout().parameter_count(), 1);
+  EXPECT_EQ(
+      linked_module->entry_computation_layout().result_shape().element_type(),
+      S32);
+}
+
+TEST_F(LinkingTest, LinksComputationFromModuleWithoutEntryComputation) {
+  auto source_module =
+      std::make_unique<HloModule>("source", GetModuleConfigForTest());
+  HloComputation::Builder builder("comp");
+  builder.AddInstruction(
+      HloInstruction::CreateParameter(0, ShapeUtil::MakeShape(F32, {4}), "p0"));
+  HloComputation* comp = source_module->AddEmbeddedComputation(builder.Build());
+
+  HloLinkingManifest manifest;
+  manifest.module_config = source_module->shared_config();
+  manifest.compilation_environment =
+      std::make_unique<CompilationEnvironments>(source_module->comp_envs());
+
+  ASSERT_OK_AND_ASSIGN(auto linked_module, LinkComputation(manifest, comp));
+  EXPECT_EQ(linked_module->entry_computation()->num_parameters(), 1);
+}
+
+TEST_F(LinkingTest, LinkComputationRejectsCallGraphCycle) {
+  constexpr absl::string_view kModHlo = R"hlo(
+HloModule cycle_mod
+
+%stub (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %cc = f32[4] custom-call(f32[4] %p0), custom_call_target="stub"
+}
+
+ENTRY %main (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %c = f32[4] call(f32[4] %p0), to_apply=%stub
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto mod_a, ParseAndReturnVerifiedModule(kModHlo));
+  ASSERT_OK_AND_ASSIGN(auto mod_b, ParseAndReturnVerifiedModule(kModHlo));
+
+  HloLinkingManifest manifest;
+  manifest.module_config = mod_a->shared_config();
+  manifest.compilation_environment =
+      std::make_unique<CompilationEnvironments>(mod_a->comp_envs());
+  manifest.stub_links[mod_a->GetComputationWithName("stub")] =
+      mod_b->entry_computation();
+  manifest.stub_links[mod_b->GetComputationWithName("stub")] =
+      mod_a->entry_computation();
+
+  EXPECT_THAT(LinkComputation(manifest, mod_a->entry_computation()),
+              absl_testing::StatusIs(absl::StatusCode::kInternal));
+}
+
+TEST_F(LinkingTest, LinkComputationIntoPreservesTargetCanonicalModuleId) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule metadata_test
+
+ENTRY %main (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %neg = f32[4] negate(f32[4] %p0)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto source_module, ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(auto target_module, ParseAndReturnVerifiedModule(kHlo));
+  source_module->metadata()->set_module_group_name("source_group");
+  source_module->metadata()->set_canonical_module_id(1111);
+  target_module->metadata()->set_canonical_module_id(2222);
+
+  HloLinkingManifest manifest;
+  manifest.module_config = source_module->shared_config();
+  manifest.compilation_environment =
+      std::make_unique<CompilationEnvironments>(source_module->comp_envs());
+
+  ASSERT_OK(LinkComputationInto(target_module.get(), manifest,
+                                source_module->entry_computation())
+                .status());
+  EXPECT_EQ(target_module->metadata()->proto().module_group_name(),
+            "source_group");
+  EXPECT_EQ(target_module->metadata()->proto().canonical_module_id(), 2222);
+
+  ASSERT_OK_AND_ASSIGN(
+      auto linked_module,
+      LinkComputation(manifest, source_module->entry_computation()));
+  EXPECT_EQ(linked_module->metadata()->proto().module_group_name(),
+            "source_group");
+  EXPECT_EQ(linked_module->metadata()->proto().canonical_module_id(),
+            linked_module->unique_id());
+}
+
+TEST_F(LinkingTest, LinkComputationIntoRejectsSameModuleRootOrPrincipal) {
+  constexpr absl::string_view kRootHlo = R"hlo(
+HloModule root_mod
+
+%stub (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %cc = f32[4] custom-call(f32[4] %p0), custom_call_target="stub"
+}
+
+ENTRY %main (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %c = f32[4] call(f32[4] %p0), to_apply=%stub
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto root_mod, ParseAndReturnVerifiedModule(kRootHlo));
+  ASSERT_OK_AND_ASSIGN(auto target_mod, ParseAndReturnVerifiedModule(kRootHlo));
+
+  HloLinkingManifest empty_manifest;
+  EXPECT_THAT(LinkComputationInto(target_mod.get(), empty_manifest,
+                                  target_mod->entry_computation()),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+
+  HloLinkingManifest same_module_principal_manifest;
+  same_module_principal_manifest
+      .stub_links[root_mod->GetComputationWithName("stub")] =
+      target_mod->GetComputationWithName("stub");
+  EXPECT_THAT(
+      LinkComputationInto(target_mod.get(), same_module_principal_manifest,
+                          root_mod->entry_computation()),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_F(LinkingTest, LinkComputationIntoLinksChainOfSplits) {
+  constexpr absl::string_view kTargetHlo = R"hlo(
+HloModule target_mod
+
+ENTRY %old_main (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %old = f32[4] abs(f32[4] %p0)
+}
+)hlo";
+  constexpr absl::string_view kSplit0Hlo = R"hlo(
+HloModule split0
+
+%stub1 (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %cc = f32[4] custom-call(f32[4] %p0), custom_call_target="stub"
+}
+
+ENTRY %main (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %c0 = f32[4] call(f32[4] %p0), to_apply=%stub1
+}
+)hlo";
+  constexpr absl::string_view kSplit1Hlo = R"hlo(
+HloModule split1
+
+%stub2 (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %cc = f32[4] custom-call(f32[4] %p0), custom_call_target="stub"
+}
+
+ENTRY %mid (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %c1 = f32[4] call(f32[4] %p0), to_apply=%stub2
+}
+)hlo";
+  constexpr absl::string_view kSplit2Hlo = R"hlo(
+HloModule split2
+
+ENTRY %leaf (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %neg = f32[4] negate(f32[4] %p0)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto target_mod,
+                       ParseAndReturnVerifiedModule(kTargetHlo));
+  ASSERT_OK_AND_ASSIGN(auto split0, ParseAndReturnVerifiedModule(kSplit0Hlo));
+  ASSERT_OK_AND_ASSIGN(auto split1, ParseAndReturnVerifiedModule(kSplit1Hlo));
+  ASSERT_OK_AND_ASSIGN(auto split2, ParseAndReturnVerifiedModule(kSplit2Hlo));
+  HloLinkingManifest manifest;
+  manifest.stub_links[split0->GetComputationWithName("stub1")] =
+      split1->entry_computation();
+  manifest.stub_links[split1->GetComputationWithName("stub2")] =
+      split2->entry_computation();
+
+  ASSERT_OK_AND_ASSIGN(HloComputation * linked_entry,
+                       LinkComputationInto(target_mod.get(), manifest,
+                                           split0->entry_computation()));
+
+  HloVerifier verifier(HloVerifierOpts{});
+  EXPECT_OK(verifier.Run(target_mod.get()));
+  EXPECT_EQ(target_mod->entry_computation(), linked_entry);
+  EXPECT_EQ(target_mod->computation_count(), 3);
+  const HloComputation* mid = linked_entry->root_instruction()->to_apply();
+  const HloComputation* leaf = mid->root_instruction()->to_apply();
+  EXPECT_EQ(leaf->root_instruction()->opcode(), HloOpcode::kNegate);
+}
+
+TEST_F(LinkingTest, LinkComputationIntoPreservesNonFlatDiamondCallGraph) {
+  constexpr absl::string_view kTargetHlo = R"hlo(
+HloModule target_mod
+
+ENTRY %old_main (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %old = f32[4] abs(f32[4] %p0)
+}
+)hlo";
+  constexpr absl::string_view kSplit0Hlo = R"hlo(
+HloModule split0
+
+%stub_a (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %cc = f32[4] custom-call(f32[4] %p0), custom_call_target="stub"
+}
+
+%stub_b (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %cc = f32[4] custom-call(f32[4] %p0), custom_call_target="stub"
+}
+
+ENTRY %main (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  %ca = f32[4] call(f32[4] %p0), to_apply=%stub_a
+  %cb = f32[4] call(f32[4] %p0), to_apply=%stub_b
+  ROOT %sum = f32[4] add(f32[4] %ca, f32[4] %cb)
+}
+)hlo";
+  constexpr absl::string_view kBranchHlo = R"hlo(
+HloModule branch
+
+%stub_shared (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %cc = f32[4] custom-call(f32[4] %p0), custom_call_target="stub"
+}
+
+ENTRY %branch_entry (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %cs = f32[4] call(f32[4] %p0), to_apply=%stub_shared
+}
+)hlo";
+  constexpr absl::string_view kSharedHlo = R"hlo(
+HloModule shared_mod
+
+ENTRY %shared (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %exp = f32[4] exponential(f32[4] %p0)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto target_mod,
+                       ParseAndReturnVerifiedModule(kTargetHlo));
+  ASSERT_OK_AND_ASSIGN(auto split0, ParseAndReturnVerifiedModule(kSplit0Hlo));
+  ASSERT_OK_AND_ASSIGN(auto split_a, ParseAndReturnVerifiedModule(kBranchHlo));
+  ASSERT_OK_AND_ASSIGN(auto split_b, ParseAndReturnVerifiedModule(kBranchHlo));
+  ASSERT_OK_AND_ASSIGN(auto split_shared,
+                       ParseAndReturnVerifiedModule(kSharedHlo));
+  HloLinkingManifest manifest;
+  manifest.stub_links[split0->GetComputationWithName("stub_a")] =
+      split_a->entry_computation();
+  manifest.stub_links[split0->GetComputationWithName("stub_b")] =
+      split_b->entry_computation();
+  manifest.stub_links[split_a->GetComputationWithName("stub_shared")] =
+      split_shared->entry_computation();
+  manifest.stub_links[split_b->GetComputationWithName("stub_shared")] =
+      split_shared->entry_computation();
+
+  ASSERT_OK_AND_ASSIGN(HloComputation * linked_entry,
+                       LinkComputationInto(target_mod.get(), manifest,
+                                           split0->entry_computation()));
+
+  HloVerifier verifier(HloVerifierOpts{});
+  EXPECT_OK(verifier.Run(target_mod.get()));
+  EXPECT_EQ(target_mod->computation_count(), 4);
+  const HloInstruction* sum = linked_entry->root_instruction();
+  const HloComputation* callee_a = sum->operand(0)->to_apply();
+  const HloComputation* callee_b = sum->operand(1)->to_apply();
+  const HloComputation* shared_from_a =
+      callee_a->root_instruction()->to_apply();
+  const HloComputation* shared_from_b =
+      callee_b->root_instruction()->to_apply();
+  EXPECT_EQ(shared_from_a, shared_from_b);
+  EXPECT_EQ(shared_from_a->root_instruction()->opcode(), HloOpcode::kExp);
+}
+
+TEST_F(LinkingTest, LinkComputationIntoPreservesSharedNonStubWithinSplit) {
+  constexpr absl::string_view kTargetHlo = R"hlo(
+HloModule target_mod
+
+ENTRY %old_main (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %old = f32[4] abs(f32[4] %p0)
+}
+)hlo";
+  constexpr absl::string_view kSplit0Hlo = R"hlo(
+HloModule split0
+
+%helper (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %neg = f32[4] negate(f32[4] %p0)
+}
+
+ENTRY %main (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  %c0 = f32[4] call(f32[4] %p0), to_apply=%helper
+  %c1 = f32[4] call(f32[4] %c0), to_apply=%helper
+  ROOT %sum = f32[4] add(f32[4] %c0, f32[4] %c1)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto target_mod,
+                       ParseAndReturnVerifiedModule(kTargetHlo));
+  ASSERT_OK_AND_ASSIGN(auto split0, ParseAndReturnVerifiedModule(kSplit0Hlo));
+  HloLinkingManifest manifest;
+
+  ASSERT_OK_AND_ASSIGN(HloComputation * linked_entry,
+                       LinkComputationInto(target_mod.get(), manifest,
+                                           split0->entry_computation()));
+
+  HloVerifier verifier(HloVerifierOpts{});
+  EXPECT_OK(verifier.Run(target_mod.get()));
+  EXPECT_EQ(target_mod->computation_count(), 2);
+  const HloInstruction* sum = linked_entry->root_instruction();
+  EXPECT_EQ(sum->operand(0)->to_apply(), sum->operand(1)->to_apply());
+  EXPECT_EQ(sum->operand(0)->to_apply()->root_instruction()->opcode(),
+            HloOpcode::kNegate);
+}
+
+TEST_F(LinkingTest, LinkComputationIntoClonesNonStubIndependentlyAcrossSplits) {
+  constexpr absl::string_view kTargetHlo = R"hlo(
+HloModule target_mod
+
+ENTRY %old_main (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %old = f32[4] abs(f32[4] %p0)
+}
+)hlo";
+  constexpr absl::string_view kSplit0Hlo = R"hlo(
+HloModule split0
+
+%helper (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %neg = f32[4] negate(f32[4] %p0)
+}
+
+%stub1 (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %cc = f32[4] custom-call(f32[4] %p0), custom_call_target="stub"
+}
+
+ENTRY %main (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  %h0 = f32[4] call(f32[4] %p0), to_apply=%helper
+  %c1 = f32[4] call(f32[4] %p0), to_apply=%stub1
+  ROOT %sum = f32[4] add(f32[4] %h0, f32[4] %c1)
+}
+)hlo";
+  constexpr absl::string_view kSplit1Hlo = R"hlo(
+HloModule split1
+
+%helper (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %exp = f32[4] exponential(f32[4] %p0)
+}
+
+ENTRY %callee (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %h1 = f32[4] call(f32[4] %p0), to_apply=%helper
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto target_mod,
+                       ParseAndReturnVerifiedModule(kTargetHlo));
+  ASSERT_OK_AND_ASSIGN(auto split0, ParseAndReturnVerifiedModule(kSplit0Hlo));
+  ASSERT_OK_AND_ASSIGN(auto split1, ParseAndReturnVerifiedModule(kSplit1Hlo));
+  HloLinkingManifest manifest;
+  manifest.stub_links[split0->GetComputationWithName("stub1")] =
+      split1->entry_computation();
+
+  ASSERT_OK_AND_ASSIGN(HloComputation * linked_entry,
+                       LinkComputationInto(target_mod.get(), manifest,
+                                           split0->entry_computation()));
+
+  HloVerifier verifier(HloVerifierOpts{});
+  EXPECT_OK(verifier.Run(target_mod.get()));
+  EXPECT_EQ(target_mod->computation_count(), 4);
+  const HloInstruction* sum = linked_entry->root_instruction();
+  const HloComputation* helper0 = sum->operand(0)->to_apply();
+  const HloComputation* callee1 = sum->operand(1)->to_apply();
+  const HloComputation* helper1 = callee1->root_instruction()->to_apply();
+  EXPECT_NE(helper0, helper1);
+  EXPECT_EQ(helper0->root_instruction()->opcode(), HloOpcode::kNegate);
+  EXPECT_EQ(helper1->root_instruction()->opcode(), HloOpcode::kExp);
+}
+
+TEST_F(LinkingTest, LinksStubNestedInsideNonStubSubcomputation) {
+  constexpr absl::string_view kRootHlo = R"hlo(
+HloModule root_mod
+
+%stub (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %cc = f32[4] custom-call(f32[4] %p0), custom_call_target="stub"
+}
+
+%wrapper (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %c = f32[4] call(f32[4] %p0), to_apply=%stub
+}
+
+ENTRY %main (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %w = f32[4] call(f32[4] %p0), to_apply=%wrapper
+}
+)hlo";
+  constexpr absl::string_view kPrincipalHlo = R"hlo(
+HloModule principal_mod
+
+ENTRY %impl (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %neg = f32[4] negate(f32[4] %p0)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto root_mod, ParseAndReturnVerifiedModule(kRootHlo));
+  ASSERT_OK_AND_ASSIGN(auto principal_mod,
+                       ParseAndReturnVerifiedModule(kPrincipalHlo));
+
+  HloLinkingManifest manifest;
+  manifest.module_config = root_mod->shared_config();
+  manifest.compilation_environment =
+      std::make_unique<CompilationEnvironments>(root_mod->comp_envs());
+  manifest.stub_links[root_mod->GetComputationWithName("stub")] =
+      principal_mod->entry_computation();
+
+  ASSERT_OK_AND_ASSIGN(
+      auto linked_module,
+      LinkComputation(manifest, root_mod->entry_computation()));
+  const HloComputation* wrapper =
+      linked_module->entry_computation()->root_instruction()->to_apply();
+  const HloComputation* linked_callee = wrapper->root_instruction()->to_apply();
+  EXPECT_EQ(linked_callee->root_instruction()->opcode(), HloOpcode::kNegate);
+}
+
+TEST_F(LinkingTest, LinksStubInMultiLevelNestedNonStubDiamond) {
+  constexpr absl::string_view kRootHlo = R"hlo(
+HloModule root_mod
+
+%stub (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %cc = f32[4] custom-call(f32[4] %p0), custom_call_target="stub"
+}
+
+%shared (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %c = f32[4] call(f32[4] %p0), to_apply=%stub
+}
+
+%left (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %c = f32[4] call(f32[4] %p0), to_apply=%shared
+}
+
+%right (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %c = f32[4] call(f32[4] %p0), to_apply=%shared
+}
+
+ENTRY %main (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  %l = f32[4] call(f32[4] %p0), to_apply=%left
+  %r = f32[4] call(f32[4] %p0), to_apply=%right
+  ROOT %sum = f32[4] add(f32[4] %l, f32[4] %r)
+}
+)hlo";
+  constexpr absl::string_view kPrincipalHlo = R"hlo(
+HloModule principal_mod
+
+ENTRY %impl (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %neg = f32[4] negate(f32[4] %p0)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto root_mod, ParseAndReturnVerifiedModule(kRootHlo));
+  ASSERT_OK_AND_ASSIGN(auto principal_mod,
+                       ParseAndReturnVerifiedModule(kPrincipalHlo));
+
+  HloLinkingManifest manifest;
+  manifest.module_config = root_mod->shared_config();
+  manifest.compilation_environment =
+      std::make_unique<CompilationEnvironments>(root_mod->comp_envs());
+  manifest.stub_links[root_mod->GetComputationWithName("stub")] =
+      principal_mod->entry_computation();
+
+  ASSERT_OK_AND_ASSIGN(
+      auto linked_module,
+      LinkComputation(manifest, root_mod->entry_computation()));
+  const HloInstruction* sum =
+      linked_module->entry_computation()->root_instruction();
+  const HloComputation* left = sum->operand(0)->to_apply();
+  const HloComputation* right = sum->operand(1)->to_apply();
+  const HloComputation* left_shared = left->root_instruction()->to_apply();
+  const HloComputation* right_shared = right->root_instruction()->to_apply();
+  EXPECT_EQ(left_shared, right_shared);
+  const HloComputation* linked_callee =
+      left_shared->root_instruction()->to_apply();
+  EXPECT_EQ(linked_callee->root_instruction()->opcode(), HloOpcode::kNegate);
+}
+
+TEST_F(LinkingTest, LinksStubInNonFirstConditionalBranch) {
+  constexpr absl::string_view kRootHlo = R"hlo(
+HloModule root_mod
+
+%stub (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %cc = f32[4] custom-call(f32[4] %p0), custom_call_target="stub"
+}
+
+%true_branch (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %exp = f32[4] exponential(f32[4] %p0)
+}
+
+%false_branch (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %c = f32[4] call(f32[4] %p0), to_apply=%stub
+}
+
+ENTRY %main (cond_pred: pred[], p0: f32[4]) -> f32[4] {
+  %cond_pred = pred[] parameter(0)
+  %p0 = f32[4] parameter(1)
+  ROOT %cond = f32[4] conditional(pred[] %cond_pred, f32[4] %p0, f32[4] %p0),
+      true_computation=%true_branch, false_computation=%false_branch
+}
+)hlo";
+  constexpr absl::string_view kPrincipalHlo = R"hlo(
+HloModule principal_mod
+
+ENTRY %impl (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %neg = f32[4] negate(f32[4] %p0)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto root_mod, ParseAndReturnVerifiedModule(kRootHlo));
+  ASSERT_OK_AND_ASSIGN(auto principal_mod,
+                       ParseAndReturnVerifiedModule(kPrincipalHlo));
+
+  HloLinkingManifest manifest;
+  manifest.module_config = root_mod->shared_config();
+  manifest.compilation_environment =
+      std::make_unique<CompilationEnvironments>(root_mod->comp_envs());
+  manifest.stub_links[root_mod->GetComputationWithName("stub")] =
+      principal_mod->entry_computation();
+
+  ASSERT_OK_AND_ASSIGN(
+      auto linked_module,
+      LinkComputation(manifest, root_mod->entry_computation()));
+  const HloInstruction* cond =
+      linked_module->entry_computation()->root_instruction();
+  const HloComputation* false_branch = cond->false_computation();
+  const HloComputation* linked_callee =
+      false_branch->root_instruction()->to_apply();
+  EXPECT_EQ(linked_callee->root_instruction()->opcode(), HloOpcode::kNegate);
+}
+
+TEST_F(LinkingTest, LinksStubNestedInsideAsyncStart) {
+  constexpr absl::string_view kRootHlo = R"hlo(
+HloModule root_mod
+
+%stub (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %cc = f32[4] custom-call(f32[4] %p0), custom_call_target="stub"
+}
+
+%async_body (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %c = f32[4] call(f32[4] %p0), to_apply=%stub
+}
+
+ENTRY %main (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  %start = ((f32[4]), f32[4]) async-start(f32[4] %p0), calls=%async_body
+  ROOT %done = f32[4] async-done(((f32[4]), f32[4]) %start)
+}
+)hlo";
+  constexpr absl::string_view kPrincipalHlo = R"hlo(
+HloModule principal_mod
+
+ENTRY %impl (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %neg = f32[4] negate(f32[4] %p0)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto root_mod, ParseAndReturnVerifiedModule(kRootHlo));
+  ASSERT_OK_AND_ASSIGN(auto principal_mod,
+                       ParseAndReturnVerifiedModule(kPrincipalHlo));
+
+  HloLinkingManifest manifest;
+  manifest.module_config = root_mod->shared_config();
+  manifest.compilation_environment =
+      std::make_unique<CompilationEnvironments>(root_mod->comp_envs());
+  manifest.stub_links[root_mod->GetComputationWithName("stub")] =
+      principal_mod->entry_computation();
+
+  ASSERT_OK_AND_ASSIGN(
+      auto linked_module,
+      LinkComputation(manifest, root_mod->entry_computation()));
+  const HloInstruction* done =
+      linked_module->entry_computation()->root_instruction();
+  const HloComputation* async_body = done->async_wrapped_computation();
+  const HloComputation* linked_callee =
+      async_body->root_instruction()->to_apply();
+  EXPECT_EQ(linked_callee->root_instruction()->opcode(), HloOpcode::kNegate);
 }
 
 }  // namespace

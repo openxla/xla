@@ -30,8 +30,11 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/STLExtras.h"
+#include "xla/backends/gpu/codegen/triton/triton_build_config.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
+#include "xla/hlo/analysis/tiling/tiling_util.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -39,12 +42,11 @@ limitations under the License.
 #include "xla/layout.h"
 #include "xla/primitive_util.h"
 #include "xla/service/algorithm_util.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
@@ -119,6 +121,7 @@ CodegenDecision IsTritonSupportedDataTypeForOpcode(
       case HloOpcode::kConstant:
       case HloOpcode::kCopy:
       case HloOpcode::kDynamicSlice:
+      case HloOpcode::kDynamicUpdateSlice:
       case HloOpcode::kPad:
       case HloOpcode::kParameter:
       case HloOpcode::kReshape:
@@ -426,42 +429,30 @@ CodegenDecision CanTritonHandleScan(
 CodegenDecision CanTritonHandleReduce(
     const HloReduceInstruction& reduce,
     const se::GpuComputeCapability& gpu_version) {
-  if (reduce.shape().element_type() == PrimitiveType::F8E4M3FN ||
-      reduce.shape().element_type() == PrimitiveType::F8E5M2 ||
-      (gpu_version.IsRocm() &&
-       reduce.shape().element_type() == PrimitiveType::F8E5M2FNUZ) ||
-      (gpu_version.IsRocm() &&
-       reduce.shape().element_type() == PrimitiveType::F8E4M3FNUZ)) {
-    return CodegenDecision::Forbid(
-        "F8E4M3FN and F8E5M2 are not supported for reductions.");
+  for (const HloInstruction* input : reduce.inputs()) {
+    PrimitiveType element_type = input->shape().element_type();
+    if (element_type == PrimitiveType::F8E4M3FN ||
+        element_type == PrimitiveType::F8E5M2 ||
+        (gpu_version.IsRocm() && element_type == PrimitiveType::F8E5M2FNUZ) ||
+        (gpu_version.IsRocm() && element_type == PrimitiveType::F8E4M3FNUZ)) {
+      return CodegenDecision::Forbid(
+          "F8E4M3FN and F8E5M2 are not supported for reductions.");
+    }
   }
 
-  // A reduction computation that just returns one of its parameters, e.g. the
-  // `(a, b) -> b` combiner of a "take last" reduction, has no neutral value.
-  // Emitting it requires masking the lanes past the end of a tile, and those
-  // lanes are masked with the init value, which such a combiner returns as-is:
-  // any padding would silently become the result. Whether a tile is padded is
-  // not known here, so always fall back to the native emitter.
-  if (reduce.to_apply()->root_instruction()->opcode() ==
-      HloOpcode::kParameter) {
+  // A combiner that ignores its accumulators or its inputs has no neutral
+  // value to mask the padding of a tile with, see
+  // `CombinerResultsUseAccumulatorAndInput`. Whether a tile is padded is not
+  // known here, so always fall back to the native emitter.
+  if (!xtile::CombinerResultsUseAccumulatorAndInput(*reduce.to_apply())) {
     return CodegenDecision::Forbid(
-        "Reduction computation that just returns a parameter is not "
-        "supported.");
+        "Each result of the reduction computation has to depend on an "
+        "accumulator and an input.");
   }
 
-  bool is_triton_supported_reduction_computation = absl::c_all_of(
-      reduce.to_apply()->instructions(), [&](const HloInstruction* instr) {
-        return IsTritonSupportedInstructionImpl(*instr, gpu_version)
-            .IsAllowed();
-      });
-  if (!is_triton_supported_reduction_computation) {
+  if (!IsTritonSupportedComputation(*reduce.to_apply(), gpu_version)) {
     return CodegenDecision::Forbid(
         "Unsupported reduction computation by Triton.");
-  }
-
-  if (reduce.operand_count() != 2) {
-    return CodegenDecision::Forbid(
-        "Reduction is not a reduction of a single operand.");
   }
 
   if (reduce.dimensions().empty()) {
@@ -822,6 +813,17 @@ CodegenDecision IsTritonSupportedScaledDot(
         "Scaled dot is only supported on CUDA and ROCm.");
   }
   CHECK_GE(dot.operand_count(), 4);
+  const DotDimensionNumbers& dnums = dot.dot_dimension_numbers();
+  int64_t lhs_rank = dot.operand(0)->shape().dimensions().size();
+  int64_t rhs_rank = dot.operand(1)->shape().dimensions().size();
+  if (lhs_rank <= dnums.lhs_batch_dimensions_size() +
+                      dnums.lhs_contracting_dimensions_size() ||
+      rhs_rank <= dnums.rhs_batch_dimensions_size() +
+                      dnums.rhs_contracting_dimensions_size()) {
+    return CodegenDecision::Forbid(
+        "Scaled dot requires at least one non-contracting dimension on both "
+        "operands in Triton.");
+  }
   PrimitiveType lhs_type = dot.operand(0)->shape().element_type();
   PrimitiveType rhs_type = dot.operand(1)->shape().element_type();
   std::vector<PrimitiveType> supported_types = {F8E4M3FN, F4E2M1FN, F8E5M2,
@@ -886,8 +888,8 @@ CodegenDecision IsTritonSupportedConcatenate(
   return CodegenDecision::Allow();
 }
 
-CodegenDecision IsTritonSupportedDynamicSlice(
-    const HloDynamicSliceInstruction& instr) {
+CodegenDecision IsTritonSupportedDynamicIndex(
+    const HloDynamicIndexInstruction& instr) {
   for (const HloInstruction* index_operand : instr.index_operands()) {
     switch (index_operand->shape().element_type()) {
       case S8:
@@ -901,8 +903,8 @@ CodegenDecision IsTritonSupportedDynamicSlice(
         break;  // supported
       default:
         return CodegenDecision::Forbid(
-            "Dynamic slice is only supported with S8, S16, S32, S64, U8, U16, "
-            "U32, or U64 offsets.");
+            "Dynamic slice/update-slice is only supported with S8, S16, S32, "
+            "S64, U8, U16, U32, or U64 offsets.");
     }
   }
   return CodegenDecision(instr.shape().element_type() != S4,
@@ -965,17 +967,27 @@ CodegenDecision IsTritonSupportedInstructionImpl(
     return IsTritonSupportedConcatenate(*concat);
   }
 
-  // Special handling for the kPad instruction. Right now we only support "high"
-  // padding. "Interior" and "low" padding are not supported.
+  // Special handling for the kPad instruction. High edge padding is always
+  // supported; low edge padding requires
+  // xla_experimental_tiling_options=low_padding (or all); interior padding is
+  // not supported.
   if (instr.opcode() == HloOpcode::kPad) {
     auto pad = Cast<HloPadInstruction>(&instr);
+    bool allow_low_padding = IsExperimentalTilingOptionEnabled(
+        instr, DebugOptions::EXPERIMENTAL_TILING_OPTION_LOW_PADDING);
     bool no_op = true;
     for (const auto& dim_config : pad->padding_config().dimensions()) {
-      if (dim_config.edge_padding_low() != 0 ||
-          dim_config.interior_padding() != 0) {
-        return CodegenDecision::Forbid("Only high padding is supported.");
+      if (dim_config.interior_padding() != 0) {
+        return CodegenDecision::Forbid(
+            "Only low and high edge padding are supported.");
       }
-      no_op = no_op && dim_config.edge_padding_high() == 0;
+      if (!allow_low_padding && dim_config.edge_padding_low() != 0) {
+        return CodegenDecision::Forbid(
+            "Low padding requires "
+            "xla_experimental_tiling_options=low_padding.");
+      }
+      no_op = no_op && dim_config.edge_padding_low() == 0 &&
+              dim_config.edge_padding_high() == 0;
     }
     if (no_op) {
       return CodegenDecision::Forbid("No-op pad ops are not allowed.");
@@ -1017,8 +1029,9 @@ CodegenDecision IsTritonSupportedInstructionImpl(
     case HloOpcode::kParameter:
       return CodegenDecision::Allow();
     case HloOpcode::kDynamicSlice:
-      return IsTritonSupportedDynamicSlice(
-          *Cast<HloDynamicSliceInstruction>(&instr));
+    case HloOpcode::kDynamicUpdateSlice:
+      return IsTritonSupportedDynamicIndex(
+          *Cast<HloDynamicIndexInstruction>(&instr));
     case HloOpcode::kBitcast:
       if (ShapeUtil::ElementsIn(instr.operand(0)->shape()) !=
           ShapeUtil::ElementsIn(instr.shape())) {
@@ -1093,7 +1106,6 @@ bool IsTritonUnsupportedOpcode(HloOpcode opcode) {
   switch (opcode) {
     case HloOpcode::kDotGeneral:
     case HloOpcode::kDynamicReshape:
-    case HloOpcode::kDynamicUpdateSlice:
     case HloOpcode::kExp2:
     case HloOpcode::kGather:
     case HloOpcode::kLog2:
@@ -1114,6 +1126,10 @@ bool IsTritonUnsupportedOpcode(HloOpcode opcode) {
 
 absl::Status EnsureTritonSupportsComputeCapability(
     const se::GpuComputeCapability& gpu_compute_capability) {
+  if (!IsTritonEnabledInBuild()) {
+    return absl::FailedPreconditionError(
+        "XLA was built without Triton support.");
+  }
   auto cuda_compute_capability =
       gpu_compute_capability.cuda_compute_capability();
   auto rocm_compute_capability =
@@ -1136,6 +1152,9 @@ absl::Status EnsureTritonSupportsComputeCapability(
 
 CodegenDecision IsTritonSupportedInstruction(
     const HloInstruction& instr, const se::GpuComputeCapability& gpu_version) {
+  if (!IsTritonEnabledInBuild()) {
+    return CodegenDecision::Forbid("XLA was built without Triton support.");
+  }
   CodegenDecision decision =
       IsTritonSupportedInstructionImpl(instr, gpu_version);
   VLOG(2) << absl::StrCat("IsTritonSupportedInstruction: ", instr.ToString(),
@@ -1157,12 +1176,24 @@ CodegenDecision IsTritonSupportedInstructionForFusion(
         "Shift ops are temporarily disallowed during Triton fusion due to "
         "PriorityFusion compile-time regressions.");
   }
+  // TODO(b/538565333): Remove this filter once PriorityFusion handles
+  // dynamic-update-slice fusions without regressing existing schedules/compile
+  // time. DynamicUpdateSlice remains supported by
+  // `IsTritonSupportedInstruction` so block-level autotuning can evaluate
+  // fusions containing it.
+  if (instr.opcode() == HloOpcode::kDynamicUpdateSlice) {
+    return CodegenDecision::Forbid(
+        "DynamicUpdateSlice is temporarily disallowed during Triton fusion.");
+  }
   return IsTritonSupportedInstruction(instr, gpu_version);
 }
 
 CodegenDecision IsTritonSupportedComputation(
     const HloComputation& computation,
     const se::GpuComputeCapability& gpu_compute_capability) {
+  if (!IsTritonEnabledInBuild()) {
+    return CodegenDecision::Forbid("XLA was built without Triton support.");
+  }
   VLOG(3) << "IsTritonSupportedComputation: " << computation.ToString();
   for (const auto* instruction : computation.instructions()) {
     // TODO(b/452478982): This check can be removed if we support Tuple ops
@@ -1174,10 +1205,11 @@ CodegenDecision IsTritonSupportedComputation(
       continue;
     }
     if (instruction->opcode() == HloOpcode::kGetTupleElement &&
-        instruction->operand(0)->opcode() == HloOpcode::kScan &&
-        instruction->tuple_index() == 0) {
+        ((instruction->operand(0)->opcode() == HloOpcode::kScan &&
+          instruction->tuple_index() == 0) ||
+         instruction->operand(0)->opcode() == HloOpcode::kReduce)) {
       // While GetTupleElement is not generally supported by Triton codegen, it
-      // is supported for scan results.
+      // is supported for scan and variadic reduce results.
       continue;
     }
     if (CodegenDecision can_codegen =

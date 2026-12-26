@@ -89,6 +89,7 @@ py_test(
     main = "status_casters_test.py",
     strict_deps = True,
     tags = ["no_oss"],
+    type_checking = False,
     deps = [
         ":status_casters_ext",
         "@absl_py//absl/testing:absltest",
@@ -165,6 +166,7 @@ py_test(
     main = "bytes_dtype_test.py",
     strict_deps = True,
     tags = ["no_oss"],
+    type_checking = False,
     deps = [
         ":bytes_dtype_test_ext",
         "//third_party/py/numpy",
@@ -630,6 +632,7 @@ py_test(
         "no_oss",
         "optonly",
     ],
+    type_checking = False,
     deps =
         if_google([
             "//third_party/py/jax",
@@ -680,6 +683,8 @@ cc_library(
     hdrs = ["xplane_to_profile_instructions.h"],
     deps = [
         "//xla:xla_proto_cc",
+        "//xla/backends/profiler/gpu:gpu_kernel_launch_proto_cc",
+        "//xla/backends/profiler/gpu:kernel_details_parser",
         "//xla/service:hlo_profiling_utils",
         "//xla/service:hlo_proto_cc",
         "//xla/tsl/platform:env",
@@ -690,11 +695,14 @@ cc_library(
         "//xla/tsl/profiler/utils:xplane_schema",
         "//xla/tsl/profiler/utils:xplane_utils",
         "//xla/tsl/profiler/utils:xplane_visitor",
+        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:btree",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
         "@tsl//tsl/platform:protobuf",
         "@tsl//tsl/profiler/protobuf:profiled_instructions_proto_cc",
         "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
@@ -706,6 +714,7 @@ xla_cc_test(
     srcs = ["xplane_to_profile_instructions_test.cc"],
     deps = [
         ":xplane_to_profile_instructions",
+        "//xla/backends/profiler/gpu:gpu_kernel_launch_proto_cc",
         "//xla/hlo/testlib:verified_hlo_module",
         "//xla/service:hlo_profiling_utils",
         "//xla/service:hlo_proto_cc",
@@ -716,6 +725,7 @@ xla_cc_test(
         "//xla/tsl/profiler/utils:file_system_utils",
         "//xla/tsl/profiler/utils:xplane_builder",
         "//xla/tsl/profiler/utils:xplane_schema",
+        "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:status_matchers",
@@ -832,8 +842,12 @@ cc_library(
     hdrs = ["aggregate_profile.h"],
     deps = [
         ":xplane_to_profile_instructions",
+        "//xla/backends/profiler/gpu:gpu_kernel_launch_proto_cc",
+        "//xla/backends/profiler/gpu:kernel_details_parser",
+        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/types:span",
+        "@com_google_protobuf//:any_cc_proto",
         "@tsl//tsl/profiler/protobuf:profiled_instructions_proto_cc",
     ],
 )
@@ -843,9 +857,12 @@ xla_cc_test(
     srcs = ["aggregate_profile_test.cc"],
     deps = [
         ":aggregate_profile",
+        "//xla/backends/profiler/gpu:gpu_kernel_launch_proto_cc",
         "//xla/tsl/platform:test",
         "//xla/tsl/platform:test_main",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
+        "@com_google_protobuf//:wrappers_cc_proto",
         "@tsl//tsl/profiler/protobuf:profiled_instructions_proto_cc",
         "@tsl//tsl/profiler/protobuf:profiled_instructions_proto_cc_impl",
     ],
@@ -857,6 +874,7 @@ py_test(
     main = "xla_compiler_test.py",
     strict_deps = True,
     tags = ["no_oss"],
+    type_checking = False,
     deps = [
         ":xla_extension",
         "//third_party/py/numpy",
@@ -887,6 +905,7 @@ py_test(
     name = "xla_transform_test",
     srcs = ["xla_transform_test.py"],
     tags = ["no_oss"],
+    type_checking = False,
     deps = [
         ":xla_extension",
         ":xla_transform",
@@ -901,6 +920,7 @@ py_test(
     main = "xla_hlo_test.py",
     strict_deps = True,
     tags = ["no_oss"],
+    type_checking = False,
     deps = [
         ":_hlo",
         ":xla_client",

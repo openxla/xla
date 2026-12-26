@@ -22,6 +22,7 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
@@ -41,6 +42,11 @@ namespace xla {
 
 // Callback to return shape size, in bytes.
 using ShapeSizeFn = std::function<int64_t(const Shape&)>;
+
+// Callback to verify whether a kCopy instruction can change memory space.
+using CopyCanChangeMemorySpaceFn = std::function<absl::Status(
+    const HloInstruction* copy, int64_t operand_memory_space,
+    int64_t result_memory_space)>;
 
 struct HloVerifierOpts {
   HloVerifierOpts&& MakeLayoutSensitive() && {
@@ -86,6 +92,12 @@ struct HloVerifierOpts {
   HloVerifierOpts&& WithInstructionCanChangeLayout(
       const HloPredicate& instruction_can_change_layout_p) && {
     instruction_can_change_layout = instruction_can_change_layout_p;
+    return std::move(*this);
+  }
+
+  HloVerifierOpts&& WithCopyCanChangeMemorySpace(
+      CopyCanChangeMemorySpaceFn fn) && {
+    copy_can_change_memory_space = std::move(fn);
     return std::move(*this);
   }
 
@@ -188,6 +200,8 @@ struct HloVerifierOpts {
   bool check_replica_groups = true;
 
   HloPredicate instruction_can_change_layout;
+
+  CopyCanChangeMemorySpaceFn copy_can_change_memory_space;
 
   // Returns a target-specific shape size.
   ShapeSizeFn shape_size = [](const Shape& shape) {
@@ -329,6 +343,17 @@ class ShapeVerifier : public DfsHloVisitor {
       const HloComputation* computation, int expected);
   static absl::Status CheckCompositeCall(const HloInstruction* call);
 
+  // Computes the effective scale extent along each data operand dimension.
+  // When `scale_subdimensions` is empty, the scale must have the same rank as
+  // the data operand and extents are its dimensions directly. Otherwise,
+  // `scale_subdimensions` must have one entry per data dimension and form a
+  // permutation of [0, rank(scale)), with each extent equal to the product of
+  // the corresponding scale dimensions (1 for an empty list).
+  static absl::StatusOr<std::vector<int64_t>> ComputeBlockScaleExtents(
+      const HloInstruction* hlo, int64_t values_idx, const Shape& values,
+      const Shape& scale,
+      const BlockScalingConfig::TensorBlockScalingConfig& config);
+
   // Check a unary (binary, etc) instruction's shape against the inferred shape.
   absl::Status CheckUnaryShape(const HloInstruction* instruction);
   absl::Status CheckBinaryShape(const HloInstruction* instruction);
@@ -361,6 +386,13 @@ class ShapeVerifier : public DfsHloVisitor {
                                         int64_t operand_number,
                                         const HloComputation* computation,
                                         int64_t parameter_number);
+
+  // Checks that the block scale of operand `values_idx` matches its shape and
+  // config.
+  static absl::Status VerifyBlockScaleShape(
+      const HloInstruction* hlo, int64_t values_idx,
+      const BlockScalingConfig::TensorBlockScalingConfig& config);
+  static absl::Status VerifySparsityAndBlockScaling(const HloInstruction* hlo);
 
   absl::Status CheckAsyncOp(const HloInstruction* async_op);
   // Checks that the shape of the output of the given async instruction
@@ -419,6 +451,7 @@ class InstructionVerifier : public DfsHloVisitorWithDefault {
   absl::Status HandleTranspose(HloInstruction* transpose) override;
   absl::Status HandleAllReduce(HloInstruction* crs) override;
   absl::Status HandleReshape(HloInstruction* hlo) override;
+  absl::Status HandleConvolution(HloInstruction* hlo) override;
   absl::Status HandleCustomCall(HloInstruction* hlo) override;
   absl::Status HandleScatter(HloInstruction* scatter) override;
   absl::Status Preprocess(HloInstruction* instruction) override;
@@ -433,9 +466,9 @@ class InstructionVerifier : public DfsHloVisitorWithDefault {
   // memory space from `operand_memory_space` to `result_memory_space`.
   // Returns absl::OkStatus() if the instruction's layout changes are valid;
   // otherwise, returns an appropriate error status.
-  static absl::Status HostOffloadInstructionCanChangeMemorySpace(
+  absl::Status HostOffloadInstructionCanChangeMemorySpace(
       const HloInstruction* instruction, int64_t operand_memory_space,
-      int64_t result_memory_space);
+      int64_t result_memory_space) const;
 
   // Returns an error status if an instruction or any operand contains host
   // memory space.

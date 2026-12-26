@@ -21,10 +21,13 @@ limitations under the License.
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -35,16 +38,21 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
+#include "absl/types/span.h"
 #include "riegeli/base/any.h"
 #include "riegeli/bytes/reader.h"
+#include "riegeli/bytes/string_reader.h"
 #include "tsl/platform/casts.h"
 #include "tsl/platform/path.h"
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/client/client_library.h"
+#include "xla/client/executable_build_options.h"
 #include "xla/client/local_client.h"
 #include "xla/debug_options_flags.h"
 #include "xla/future.h"
@@ -53,15 +61,21 @@ limitations under the License.
 #include "xla/literal.h"
 #include "xla/literal_comparison.h"
 #include "xla/literal_util.h"
+#include "xla/parse_flags_from_env.h"
 #include "xla/pjrt/abstract_tracked_device_buffer.h"
 #include "xla/pjrt/common_pjrt_client.h"
+#include "xla/pjrt/device_event.h"
 #include "xla/pjrt/host_memory_allocator.h"
+#include "xla/pjrt/host_memory_spaces.h"
 #include "xla/pjrt/linearize_throttler.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_topology.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_topology_description.h"
+#include "xla/pjrt/proto/compile_options.pb.h"
+#include "xla/pjrt/raw_buffer.h"
+#include "xla/pjrt/raw_pjrt_client.h"
 #include "xla/pjrt/se/local_device_state.h"
 #include "xla/pjrt/se/stream_executor_executable.h"
 #include "xla/pjrt/se/stream_executor_platform_id_mapping.h"
@@ -75,11 +89,15 @@ limitations under the License.
 #include "xla/stream_executor/host/host_platform_id.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/platform/initialize.h"
+#include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/tsl/concurrency/async_value.h"
+#include "xla/tsl/concurrency/ref_count.h"
 #include "xla/tsl/lib/core/status_test_util.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/statusor.h"
+#include "xla/tsl/util/proto/proto_matchers.h"
+#include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
@@ -145,7 +163,10 @@ STREAM_EXECUTOR_REGISTER_MODULE_INITIALIZER(
 namespace {
 
 using ::absl_testing::StatusIs;
+using ::testing::ElementsAre;
 using ::testing::HasSubstr;
+using ::testing::Optional;
+using ::tsl::proto_testing::EqualsProto;
 
 std::shared_ptr<const xla::PjRtTopologyDescription>
 CreateCpuTopologyDescription(size_t cpu_device_count) {
@@ -190,8 +211,8 @@ MakeTestPjRtStreamExecutorClient(
     bool should_stage_host_to_device_transfers,
     std::unique_ptr<gpu::GpuExecutableRunOptions> gpu_run_options = nullptr,
     std::shared_ptr<KeyValueStoreInterface> kv_store = nullptr,
-    std::optional<LinearizeThrottler::Options> throttler_options =
-        std::nullopt) {
+    std::optional<LinearizeThrottler::Options> throttler_options = std::nullopt,
+    bool include_pinned_host = false) {
   se::StreamExecutor* first_executor = nullptr;
   for (const auto& state : local_device_states) {
     if (state != nullptr && state->compute_stream() != nullptr) {
@@ -215,14 +236,27 @@ MakeTestPjRtStreamExecutorClient(
   attrs.attributes["dump_on_deserialize"] = true;
   attrs.attributes["should_stage_host_to_device_transfers"] =
       should_stage_host_to_device_transfers;
-  auto result = std::make_unique<CommonPjRtClient>(
-      platform_id, std::move(platform_name), "<unknown>", process_index,
-      std::move(topology), std::move(raw_client), std::move(kv_store),
-      std::move(attrs), std::move(throttler_options));
+  auto result = std::make_unique<CommonPjRtClient>(CommonPjRtClientArgs{
+      .platform_id = platform_id,
+      .platform_name = std::move(platform_name),
+      .platform_version = "<unknown>",
+      .process_index = process_index,
+      .topology = std::move(topology),
+      .raw_client = std::move(raw_client),
+      .kv_store = std::move(kv_store),
+      .plugin_attributes = std::move(attrs),
+      .throttler_options = std::move(throttler_options),
+  });
   std::vector<std::unique_ptr<PjRtDevice>> devices_copy;
   devices_copy.reserve(devices.size());
   for (auto& device : devices) {
     device->SetClient(result.get());
+    if (include_pinned_host && device->IsAddressable()) {
+      memory_spaces.emplace_back(std::make_unique<PinnedHostMemorySpace>(
+          memory_spaces.size(), device.get()));
+      device->AttachMemorySpace(memory_spaces.back().get(),
+                                /*is_default=*/false);
+    }
     devices_copy.push_back(std::move(device));
   }
   result->AttachDevices(std::move(devices_copy), std::move(memory_spaces));
@@ -233,8 +267,8 @@ absl::StatusOr<std::unique_ptr<CommonPjRtClient>> GetClient(
     PjRtPlatformId platform_id = CpuId(), std::string platform_name = CpuName(),
     bool should_stage_host_to_device_transfers = false,
     std::unique_ptr<HostMemoryAllocator> host_memory_allocator = nullptr,
-    std::optional<LinearizeThrottler::Options> throttler_options =
-        std::nullopt) {
+    std::optional<LinearizeThrottler::Options> throttler_options = std::nullopt,
+    bool include_pinned_host = false) {
   LocalClient* local_client = xla::ClientLibrary::LocalClientOrDie();
   ABSL_ASSIGN_OR_RETURN(se::Platform * platform,
                         PlatformUtil::GetPlatform("Host"));
@@ -263,7 +297,15 @@ absl::StatusOr<std::unique_ptr<CommonPjRtClient>> GetClient(
       /*topology=*/std::move(topology), /*allocator=*/nullptr,
       std::move(host_memory_allocator), should_stage_host_to_device_transfers,
       /*gpu_run_options=*/nullptr, /*kv_store=*/nullptr,
-      std::move(throttler_options));
+      std::move(throttler_options), include_pinned_host);
+}
+
+absl::StatusOr<std::unique_ptr<CommonPjRtClient>> GetClientWithPinnedHost() {
+  return GetClient(CpuId(), CpuName(),
+                   /*should_stage_host_to_device_transfers=*/false,
+                   /*host_memory_allocator=*/nullptr,
+                   /*throttler_options=*/std::nullopt,
+                   /*include_pinned_host=*/true);
 }
 
 // Variant of GetClient() that creates `num_addressable_devices` Host-platform
@@ -539,6 +581,268 @@ TEST(PjRtStreamExecutorClientTest, DeserializeAndDump) {
                                        &deserialize_dump_contents));
   }
   EXPECT_EQ(compile_dump_contents, deserialize_dump_contents);
+}
+
+// Appends extra flags to any pre-existing `XLA_FLAGS` (such as
+// `--xla_force_host_platform_device_count=2`) and restores the previous value
+// on scope exit.
+class ScopedXlaFlags {
+ public:
+  explicit ScopedXlaFlags(absl::string_view extra_flags) {
+    if (const char* existing = std::getenv("XLA_FLAGS"); existing != nullptr) {
+      previous_ = existing;
+    }
+    std::string combined = absl::StrCat(
+        previous_.value_or(""), previous_.has_value() ? " " : "", extra_flags);
+    Apply(combined);
+  }
+
+  ~ScopedXlaFlags() { Apply(previous_); }
+
+  ScopedXlaFlags(const ScopedXlaFlags&) = delete;
+  ScopedXlaFlags& operator=(const ScopedXlaFlags&) = delete;
+  ScopedXlaFlags(ScopedXlaFlags&&) = delete;
+  ScopedXlaFlags& operator=(ScopedXlaFlags&&) = delete;
+
+ private:
+  static void Apply(std::optional<absl::string_view> value) {
+    ResetFlagValues();
+    if (value.has_value()) {
+      tsl::setenv("XLA_FLAGS", std::string(*value).c_str(), /*overwrite=*/1);
+    } else {
+      tsl::unsetenv("XLA_FLAGS");
+    }
+    int* pargc = nullptr;
+    std::vector<char*>* pargv = nullptr;
+    ResetFlagsFromEnvForTesting("XLA_FLAGS", &pargc, &pargv);
+    ParseDebugOptionFlagsFromEnv(/*reset_envvar=*/true);
+  }
+
+  std::optional<std::string> previous_;
+};
+
+TEST(PjRtStreamExecutorClientTest,
+     DeserializeAndGetOrLoadExecutableAppliesRuntimeFlags) {
+  tsl::Env* env = tsl::Env::Default();
+  std::string compile_dump_dir;
+  std::string compile_env_dump_dir;
+  std::string serve_dump_dir;
+  ASSERT_TRUE(env->LocalTempFilename(&compile_dump_dir));
+  ASSERT_TRUE(env->LocalTempFilename(&compile_env_dump_dir));
+  ASSERT_TRUE(env->LocalTempFilename(&serve_dump_dir));
+
+  Shape shape = xla::ShapeUtil::MakeScalarShape(F32);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client, GetClient());
+  ASSERT_OK_AND_ASSIGN(const PjRtTopologyDescription* topology,
+                       client->GetTopologyDescription());
+
+  CompileOptions compile_options;
+  DebugOptions* build_debug_options =
+      compile_options.executable_build_options.mutable_debug_options();
+  build_debug_options->set_xla_dump_to(compile_dump_dir);
+  build_debug_options->set_xla_gpu_experimental_nccl_window_symmetric(false);
+  build_debug_options->set_xla_gpu_experimental_explicit_launch_ordering(false);
+  build_debug_options->set_xla_gpu_execution_warn_stuck_timeout("45s");
+  build_debug_options->set_xla_gpu_execution_terminate_timeout("123s");
+  build_debug_options->set_xla_gpu_device_execution_warn_stuck_timeout("90s");
+  build_debug_options->set_xla_gpu_device_execution_terminate_timeout("456s");
+  build_debug_options->set_xla_gpu_execution_progress_tracking(7);
+  build_debug_options->set_xla_gpu_executable_warn_stuck_timeout_seconds(99);
+  build_debug_options->set_xla_gpu_executable_terminate_timeout_seconds(199);
+  // Mirror real AOT compilation where `env_option_overrides` remain serialized
+  // alongside `debug_options`.
+  compile_options.env_option_overrides = {
+      {"xla_llvm_enable_alias_scope_metadata", false},
+      {"xla_dump_to", compile_env_dump_dir},
+      {"xla_gpu_experimental_nccl_window_symmetric", false},
+      {"xla_gpu_experimental_explicit_launch_ordering", false},
+      {"xla_gpu_execution_warn_stuck_timeout", std::string("65s")},
+      {"xla_gpu_execution_terminate_timeout", std::string("789s")},
+      {"xla_gpu_device_execution_warn_stuck_timeout", std::string("110s")},
+      {"xla_gpu_device_execution_terminate_timeout", std::string("890s")},
+      {"xla_gpu_execution_progress_tracking", int64_t{42}},
+      {"xla_gpu_executable_warn_stuck_timeout_seconds", int64_t{77}},
+      {"xla_gpu_executable_terminate_timeout_seconds", int64_t{177}},
+  };
+  ASSERT_THAT(compile_options.ApplyAllOptionOverrides(), absl_testing::IsOk());
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtLoadedExecutable> executable,
+      ToyExecutable(
+          *client, shape, [](XlaBuilder& builder) {}, compile_options));
+  ASSERT_OK_AND_ASSIGN(std::string serialized,
+                       executable->SerializeExecutable());
+
+  // Overlay serving flags, enabling sticky-enable flags and omitting
+  // `xla_gpu_device_execution_terminate_timeout` so it takes the serving
+  // default (`"inf"`).
+  ScopedXlaFlags scoped_flags(
+      absl::StrCat("--xla_dump_to=", serve_dump_dir,
+                   " --xla_gpu_experimental_nccl_window_symmetric=true"
+                   " --xla_gpu_experimental_explicit_launch_ordering=true"
+                   " --xla_gpu_execution_warn_stuck_timeout=150s"
+                   " --xla_gpu_execution_terminate_timeout=300s"
+                   " --xla_gpu_device_execution_warn_stuck_timeout=250s"
+                   " --xla_gpu_execution_progress_tracking=5"
+                   " --xla_gpu_executable_warn_stuck_timeout=15"
+                   " --xla_gpu_executable_terminate_timeout=45"));
+
+  ASSERT_OK_AND_ASSIGN(tsl::RCReference<StreamExecutorExecutable> deserialized,
+                       StreamExecutorExecutable::Deserialize(
+                           riegeli::StringReader<>(serialized), *topology,
+                           /*options=*/std::nullopt));
+
+  // Serialize -> Deserialize(std::nullopt) -> Serialize preserves the
+  // serialized compile options and `env_option_overrides` unchanged.
+  ASSERT_OK_AND_ASSIGN(std::string reserialized,
+                       deserialized->SerializeExecutable());
+  ASSERT_OK_AND_ASSIGN(ExecutableAndOptionsProto serialized_proto,
+                       SerializedGpuExecutableFromString(serialized));
+  ASSERT_OK_AND_ASSIGN(ExecutableAndOptionsProto reserialized_proto,
+                       SerializedGpuExecutableFromString(reserialized));
+  EXPECT_THAT(reserialized_proto.compile_options(),
+              EqualsProto(serialized_proto.compile_options()));
+
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<LocalExecutable> local_executable,
+                       deserialized->GetOrLoadExecutable(
+                           xla::ClientLibrary::LocalClientOrDie()));
+  // Stored `compile_options_` retain the serialized compile-time values.
+  EXPECT_EQ(deserialized->compile_options()
+                .executable_build_options.debug_options()
+                .xla_gpu_execution_terminate_timeout(),
+            "789s");
+
+  // Loaded build options apply serving flags while preserving non-runtime
+  // compile-time overrides.
+  const DebugOptions& load_debug_options =
+      local_executable->build_options().debug_options();
+  EXPECT_FALSE(load_debug_options.xla_llvm_enable_alias_scope_metadata());
+  EXPECT_EQ(load_debug_options.xla_dump_to(), serve_dump_dir);
+  EXPECT_TRUE(load_debug_options.xla_gpu_experimental_nccl_window_symmetric());
+  EXPECT_TRUE(
+      load_debug_options.xla_gpu_experimental_explicit_launch_ordering());
+  EXPECT_EQ(load_debug_options.xla_gpu_execution_warn_stuck_timeout(), "150s");
+  EXPECT_EQ(load_debug_options.xla_gpu_execution_terminate_timeout(), "300s");
+  EXPECT_EQ(load_debug_options.xla_gpu_device_execution_warn_stuck_timeout(),
+            "250s");
+  EXPECT_EQ(load_debug_options.xla_gpu_device_execution_terminate_timeout(),
+            "inf");
+  EXPECT_EQ(load_debug_options.xla_gpu_execution_progress_tracking(), 5);
+  EXPECT_EQ(load_debug_options.xla_gpu_executable_warn_stuck_timeout_seconds(),
+            15);
+  EXPECT_EQ(load_debug_options.xla_gpu_executable_terminate_timeout_seconds(),
+            45);
+}
+
+TEST(PjRtStreamExecutorClientTest,
+     DeserializeWithoutBuildDebugOptionsAppliesRuntimeFlags) {
+  Shape shape = xla::ShapeUtil::MakeScalarShape(F32);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client, GetClient());
+  ASSERT_OK_AND_ASSIGN(const PjRtTopologyDescription* topology,
+                       client->GetTopologyDescription());
+
+  // 1) Neither `debug_options` nor `env_option_overrides` serialized: stored
+  // `debug_options` stays unset and `LocalClient::Load` reads serving flags.
+  CompileOptions empty_options;
+  ASSERT_FALSE(empty_options.executable_build_options.has_debug_options());
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtLoadedExecutable> empty_exec,
+      ToyExecutable(*client, shape, [](XlaBuilder& builder) {}, empty_options));
+  ASSERT_OK_AND_ASSIGN(std::string serialized_empty,
+                       empty_exec->SerializeExecutable());
+
+  // 2) Only `env_option_overrides` serialized (no `debug_options`): non-runtime
+  // overrides stay intact while timeout/progress fields come from serving
+  // flags.
+  CompileOptions env_only_options;
+  env_only_options.env_option_overrides = {
+      {"xla_llvm_enable_alias_scope_metadata", false},
+      {"xla_gpu_execution_terminate_timeout", std::string("789s")},
+      {"xla_gpu_execution_progress_tracking", int64_t{42}},
+  };
+  ASSERT_FALSE(env_only_options.executable_build_options.has_debug_options());
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtLoadedExecutable> env_only_exec,
+      ToyExecutable(
+          *client, shape, [](XlaBuilder& builder) {}, env_only_options));
+  ASSERT_OK_AND_ASSIGN(std::string serialized_env_only,
+                       env_only_exec->SerializeExecutable());
+
+  ScopedXlaFlags scoped_flags("--xla_gpu_execution_terminate_timeout=240s");
+
+  ASSERT_OK_AND_ASSIGN(
+      tsl::RCReference<StreamExecutorExecutable> deserialized_empty,
+      StreamExecutorExecutable::Deserialize(
+          riegeli::StringReader<>(serialized_empty), *topology,
+          /*options=*/std::nullopt));
+  EXPECT_FALSE(deserialized_empty->compile_options()
+                   .executable_build_options.has_debug_options());
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<LocalExecutable> loaded_empty,
+                       deserialized_empty->GetOrLoadExecutable(
+                           xla::ClientLibrary::LocalClientOrDie()));
+  EXPECT_FALSE(loaded_empty->build_options().has_debug_options());
+
+  ASSERT_OK_AND_ASSIGN(
+      tsl::RCReference<StreamExecutorExecutable> deserialized_env_only,
+      StreamExecutorExecutable::Deserialize(
+          riegeli::StringReader<>(serialized_env_only), *topology,
+          /*options=*/std::nullopt));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<LocalExecutable> loaded_env_only,
+                       deserialized_env_only->GetOrLoadExecutable(
+                           xla::ClientLibrary::LocalClientOrDie()));
+  ASSERT_TRUE(loaded_env_only->build_options().has_debug_options());
+  const DebugOptions& loaded_env_debug_options =
+      loaded_env_only->build_options().debug_options();
+  EXPECT_FALSE(loaded_env_debug_options.xla_llvm_enable_alias_scope_metadata());
+  EXPECT_EQ(loaded_env_debug_options.xla_gpu_execution_terminate_timeout(),
+            "240s");
+  EXPECT_EQ(loaded_env_debug_options.xla_gpu_execution_progress_tracking(), 0);
+}
+
+TEST(PjRtStreamExecutorClientTest,
+     DeserializeWithExplicitOptionsAppliesRuntimeFlags) {
+  Shape shape = xla::ShapeUtil::MakeScalarShape(F32);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client, GetClient());
+  ASSERT_OK_AND_ASSIGN(const PjRtTopologyDescription* topology,
+                       client->GetTopologyDescription());
+
+  CompileOptions compile_options;
+  compile_options.executable_build_options.mutable_debug_options()
+      ->set_xla_gpu_execution_terminate_timeout("123s");
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtLoadedExecutable> executable,
+      ToyExecutable(
+          *client, shape, [](XlaBuilder& builder) {}, compile_options));
+  ASSERT_OK_AND_ASSIGN(std::string serialized,
+                       executable->SerializeExecutable());
+
+  ScopedXlaFlags scoped_flags(
+      "--xla_gpu_execution_terminate_timeout=999s "
+      "--xla_gpu_execution_progress_tracking=9");
+
+  CompileOptions load_options;
+  load_options.env_option_overrides = {
+      {"xla_llvm_enable_alias_scope_metadata", false},
+      {"xla_gpu_execution_terminate_timeout", std::string("300s")},
+      {"xla_gpu_execution_progress_tracking", int64_t{5}},
+  };
+  ASSERT_OK_AND_ASSIGN(tsl::RCReference<StreamExecutorExecutable> deserialized,
+                       StreamExecutorExecutable::Deserialize(
+                           riegeli::StringReader<>(serialized), *topology,
+                           std::move(load_options)));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<LocalExecutable> local_executable,
+                       deserialized->GetOrLoadExecutable(
+                           xla::ClientLibrary::LocalClientOrDie()));
+  // Stored `compile_options_` retain the passed-in values while loaded build
+  // options uniformly overlay runtime flags.
+  EXPECT_EQ(deserialized->compile_options()
+                .executable_build_options.debug_options()
+                .xla_gpu_execution_terminate_timeout(),
+            "300s");
+  const DebugOptions& load_debug_options =
+      local_executable->build_options().debug_options();
+  EXPECT_FALSE(load_debug_options.xla_llvm_enable_alias_scope_metadata());
+  EXPECT_EQ(load_debug_options.xla_gpu_execution_terminate_timeout(), "999s");
+  EXPECT_EQ(load_debug_options.xla_gpu_execution_progress_tracking(), 9);
 }
 
 TEST(PjRtStreamExecutorClientTest, ExecutePortableRemoteDevice) {
@@ -898,17 +1202,15 @@ TEST(
   PjRtMemorySpace* memory_space = client->memory_spaces()[0];
 
   std::vector<int32_t> data(256, 1);
-  absl::Notification done;
-  ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<PjRtBuffer> buf,
+  bool on_done_called = false;
+  EXPECT_THAT(
       client->BufferFromHostBuffer(
           data.data(), S32, {256}, /*byte_strides=*/std::nullopt,
           PjRtClient::HostBufferSemantics::kImmutableUntilTransferCompletes,
-          [&]() { done.Notify(); }, memory_space,
-          /*device_layout=*/nullptr));
-  done.WaitForNotification();
-  EXPECT_THAT(buf->GetReadyFuture().Await(),
-              StatusIs(absl::StatusCode::kResourceExhausted));
+          [&]() { on_done_called = true; }, memory_space,
+          /*device_layout=*/nullptr),
+      StatusIs(absl::StatusCode::kResourceExhausted));
+  EXPECT_FALSE(on_done_called);
 }
 
 TEST(PjRtStreamExecutorClientTest,
@@ -973,6 +1275,416 @@ TEST(PjRtStreamExecutorClientTest,
       src_buf->CopyToMemorySpace(dst_client->memory_spaces()[0]));
   EXPECT_THAT(copied_buf->GetReadyFuture().Await(),
               StatusIs(absl::StatusCode::kResourceExhausted));
+}
+
+struct ReadyD2dStreamSplitCase {
+  int num_d2d_streams;
+  double fraction;
+  int expected_ready;
+};
+
+class ReadyD2dStreamSplitTest
+    : public ::testing::TestWithParam<ReadyD2dStreamSplitCase> {};
+
+TEST_P(ReadyD2dStreamSplitTest, SplitsStreams) {
+  const ReadyD2dStreamSplitCase& tc = GetParam();
+  SCOPED_TRACE(
+      absl::StrFormat("n=%d fraction=%v", tc.num_d2d_streams, tc.fraction));
+  LocalClient* local_client = ClientLibrary::LocalClientOrDie();
+  ASSERT_OK_AND_ASSIGN(se::Platform * platform,
+                       PlatformUtil::GetPlatform("Host"));
+  ASSERT_OK_AND_ASSIGN(se::StreamExecutor * executor,
+                       platform->ExecutorForDevice(0));
+
+  EXPECT_EQ(LocalDeviceState::ComputeNumReadyD2dStreams(tc.num_d2d_streams,
+                                                        tc.fraction),
+            tc.expected_ready);
+
+  LocalDeviceState::StreamOptions stream_options{
+      .priority = std::nullopt,
+      .num_device_to_host_streams = 1,
+      .num_device_to_device_streams = tc.num_d2d_streams,
+      .ready_d2d_stream_fraction = tc.fraction,
+  };
+  LocalDeviceState state(executor, local_client, LocalDeviceState::kSynchronous,
+                         /*max_inflight_computations=*/1,
+                         /*allow_event_reuse=*/false,
+                         /*use_callback_stream=*/false,
+                         /*device_ordinal=*/0, stream_options);
+
+  ASSERT_EQ(state.num_ready_d2d_streams(), tc.expected_ready);
+  std::vector<se::Stream*> all_streams = state.GetDeviceToDeviceStreams();
+  ASSERT_EQ(all_streams.size(), tc.num_d2d_streams);
+
+  const int num_waiting = tc.num_d2d_streams - tc.expected_ready;
+  for (int i = 0; i < 2 * num_waiting; ++i) {
+    EXPECT_EQ(state.GetDeviceToDeviceStream(),
+              all_streams[tc.expected_ready + (i % num_waiting)]);
+  }
+  if (tc.expected_ready == 0) {
+    EXPECT_THAT(all_streams, ::testing::Contains(state.GetReadyCopyStream()));
+  } else {
+    for (int i = 0; i < 2 * tc.expected_ready; ++i) {
+      EXPECT_EQ(state.GetReadyCopyStream(), all_streams[i % tc.expected_ready]);
+    }
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Cases, ReadyD2dStreamSplitTest,
+    ::testing::Values(
+        ReadyD2dStreamSplitCase{4, 0.0, 0}, ReadyD2dStreamSplitCase{4, 0.1, 1},
+        ReadyD2dStreamSplitCase{4, 0.25, 1}, ReadyD2dStreamSplitCase{4, 0.5, 2},
+        ReadyD2dStreamSplitCase{4, 1.0, 3}, ReadyD2dStreamSplitCase{1, 0.25, 0},
+        ReadyD2dStreamSplitCase{1, 1.0, 0}, ReadyD2dStreamSplitCase{4, -0.5, 0},
+        ReadyD2dStreamSplitCase{4, std::numeric_limits<double>::quiet_NaN(),
+                                0}));
+
+absl::StatusOr<PjRtRawBufferRef> MakeRawBufferWithValues(
+    CommonPjRtClient& client, PjRtMemorySpace* memory_space,
+    absl::Span<const int32_t> values) {
+  const int64_t num_elements = values.size();
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<PjRtBuffer> buffer,
+      client.BufferFromHostBuffer(
+          values.data(), S32, {num_elements}, /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr, memory_space,
+          /*device_layout=*/nullptr));
+  ABSL_RETURN_IF_ERROR(buffer->GetReadyFuture().Await());
+  return PjRtRawBuffer::CreateRawAliasOfBuffer(buffer.get());
+}
+
+TEST(PjRtStreamExecutorClientTest,
+     SlicedDeviceRawBufferCopyRawDeviceToHostReadsSlice) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client, GetClient());
+  PjRtMemorySpace* memory_space = client->memory_spaces()[0];
+  ASSERT_OK_AND_ASSIGN(
+      PjRtRawBufferRef raw_buffer,
+      MakeRawBufferWithValues(*client, memory_space, {10, 20, 30, 40}));
+  ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef slice,
+                       raw_buffer->Slice(sizeof(int32_t), 2 * sizeof(int32_t)));
+
+  std::vector<int32_t> slice_read(2, 0);
+  EXPECT_OK(slice
+                ->CopyRawDeviceToHost(slice_read.data(), /*offset=*/0,
+                                      2 * sizeof(int32_t))
+                .Await());
+
+  EXPECT_THAT(slice_read, ElementsAre(20, 30));
+}
+
+TEST(PjRtStreamExecutorClientTest,
+     SlicedDeviceRawBufferCopyRawHostToDeviceWritesOnlySubslice) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client, GetClient());
+  PjRtMemorySpace* memory_space = client->memory_spaces()[0];
+  ASSERT_OK_AND_ASSIGN(
+      PjRtRawBufferRef raw_buffer,
+      MakeRawBufferWithValues(*client, memory_space, {10, 20, 30, 40}));
+  ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef slice,
+                       raw_buffer->Slice(sizeof(int32_t), 2 * sizeof(int32_t)));
+
+  int32_t replacement = 99;
+  EXPECT_OK(slice
+                ->CopyRawHostToDevice(&replacement, /*offset=*/sizeof(int32_t),
+                                      sizeof(int32_t))
+                .Await());
+
+  std::vector<int32_t> parent_read(4, 0);
+  EXPECT_OK(raw_buffer
+                ->CopyRawDeviceToHost(parent_read.data(), /*offset=*/0,
+                                      4 * sizeof(int32_t))
+                .Await());
+  EXPECT_THAT(parent_read, ElementsAre(10, 20, 99, 40));
+}
+
+TEST(PjRtStreamExecutorClientTest,
+     SlicedDeviceRawBufferCopyRawHostToDeviceRejectsOutOfBounds) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client, GetClient());
+  PjRtMemorySpace* memory_space = client->memory_spaces()[0];
+  ASSERT_OK_AND_ASSIGN(
+      PjRtRawBufferRef raw_buffer,
+      MakeRawBufferWithValues(*client, memory_space, {10, 20, 30, 40}));
+  constexpr int64_t kSliceSize = 2 * sizeof(int32_t);
+  ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef slice,
+                       raw_buffer->Slice(sizeof(int32_t), kSliceSize));
+
+  std::vector<int32_t> payload = {100, 200, 300};
+  EXPECT_THAT(slice->CopyRawHostToDeviceAndReturnEvent(
+                  payload.data(), /*offset=*/sizeof(int32_t), kSliceSize),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(slice->CopyRawHostToDeviceAndReturnEvent(
+                  payload.data(), /*offset=*/0, 3 * sizeof(int32_t)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(slice->CopyRawHostToDeviceAndReturnEvent(
+                  payload.data(), /*offset=*/kSliceSize, sizeof(int32_t)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(slice->CopyRawHostToDeviceAndReturnEvent(
+                  payload.data(), /*offset=*/-1, sizeof(int32_t)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(slice->CopyRawHostToDeviceAndReturnEvent(
+                  payload.data(), /*offset=*/0, /*transfer_size=*/-1),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  std::vector<int32_t> parent_read(4, 0);
+  EXPECT_OK(raw_buffer
+                ->CopyRawDeviceToHost(parent_read.data(), /*offset=*/0,
+                                      4 * sizeof(int32_t))
+                .Await());
+  EXPECT_THAT(parent_read, ElementsAre(10, 20, 30, 40));
+}
+
+TEST(PjRtStreamExecutorClientTest,
+     SlicedDeviceRawBufferCopyRawDeviceToHostRejectsOutOfBounds) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client, GetClient());
+  PjRtMemorySpace* memory_space = client->memory_spaces()[0];
+  ASSERT_OK_AND_ASSIGN(
+      PjRtRawBufferRef raw_buffer,
+      client->AllocateRawBuffer(memory_space, 4 * sizeof(int32_t),
+                                /*retry_on_oom=*/false, {}));
+  constexpr int64_t kSliceSize = 2 * sizeof(int32_t);
+  ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef slice,
+                       raw_buffer->Slice(sizeof(int32_t), kSliceSize));
+
+  std::vector<int32_t> dst(3, 0);
+  EXPECT_THAT(slice->CopyRawDeviceToHostAndReturnEvent(
+                  dst.data(), /*offset=*/sizeof(int32_t), kSliceSize),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(slice->CopyRawDeviceToHostAndReturnEvent(dst.data(), /*offset=*/0,
+                                                       3 * sizeof(int32_t)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(slice->CopyRawDeviceToHostAndReturnEvent(
+                  dst.data(), /*offset=*/kSliceSize, sizeof(int32_t)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(slice->CopyRawDeviceToHostAndReturnEvent(
+                  dst.data(), /*offset=*/-1, sizeof(int32_t)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(slice->CopyRawDeviceToHostAndReturnEvent(dst.data(), /*offset=*/0,
+                                                       /*transfer_size=*/-1),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(dst, ElementsAre(0, 0, 0));
+}
+
+TEST(PjRtStreamExecutorClientTest,
+     DelayedSlicedDeviceRawBufferCopyRawDeviceToHostWaitsForFulfillment) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client, GetClient());
+  PjRtMemorySpace* memory_space = client->memory_spaces()[0];
+  ASSERT_OK_AND_ASSIGN(
+      PjRtRawBufferRef backing_raw,
+      MakeRawBufferWithValues(*client, memory_space, {10, 20, 30, 40}));
+
+  PjRtRawBufferRef channel_raw;
+  PjRtFulfillAliasRawBufferCallbackRef fulfill_cb;
+  ASSERT_OK_AND_ASSIGN(std::tie(channel_raw, fulfill_cb),
+                       client->raw_client()->CreateRawBufferChannel(
+                           memory_space->ToCApiPtr(), 4 * sizeof(int32_t)));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtRawBufferRef slice,
+      channel_raw->Slice(sizeof(int32_t), 2 * sizeof(int32_t)));
+
+  std::vector<int32_t> dst(2, 0);
+  Future<> read_future =
+      slice->CopyRawDeviceToHost(dst.data(), /*offset=*/0, 2 * sizeof(int32_t));
+  EXPECT_FALSE(read_future.IsReady());
+
+  ASSERT_OK(PjRtFulfillAliasRawBufferCallbackInterface::FulfillBuffer(
+      std::move(fulfill_cb), std::move(backing_raw)));
+  EXPECT_OK(read_future.Await());
+  EXPECT_THAT(dst, ElementsAre(20, 30));
+}
+
+TEST(PjRtStreamExecutorClientTest,
+     DelayedSlicedDeviceRawBufferCopyRawHostToDeviceWaitsForFulfillment) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client, GetClient());
+  PjRtMemorySpace* memory_space = client->memory_spaces()[0];
+  ASSERT_OK_AND_ASSIGN(
+      PjRtRawBufferRef backing_raw,
+      MakeRawBufferWithValues(*client, memory_space, {10, 20, 30, 40}));
+
+  PjRtRawBufferRef channel_raw;
+  PjRtFulfillAliasRawBufferCallbackRef fulfill_cb;
+  ASSERT_OK_AND_ASSIGN(std::tie(channel_raw, fulfill_cb),
+                       client->raw_client()->CreateRawBufferChannel(
+                           memory_space->ToCApiPtr(), 4 * sizeof(int32_t)));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtRawBufferRef slice,
+      channel_raw->Slice(sizeof(int32_t), 2 * sizeof(int32_t)));
+
+  std::vector<int32_t> src = {77, 88};
+  Future<> write_future =
+      slice->CopyRawHostToDevice(src.data(), /*offset=*/0, 2 * sizeof(int32_t));
+  EXPECT_FALSE(write_future.IsReady());
+
+  ASSERT_OK(PjRtFulfillAliasRawBufferCallbackInterface::FulfillBuffer(
+      std::move(fulfill_cb), backing_raw));
+  EXPECT_OK(write_future.Await());
+
+  std::vector<int32_t> parent_read(4, 0);
+  EXPECT_OK(backing_raw
+                ->CopyRawDeviceToHost(parent_read.data(), /*offset=*/0,
+                                      4 * sizeof(int32_t))
+                .Await());
+  EXPECT_THAT(parent_read, ElementsAre(10, 77, 88, 40));
+}
+
+TEST(PjRtStreamExecutorClientTest,
+     DelayedSlicedDeviceRawBufferCopyRawPropagatesChannelError) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client, GetClient());
+  PjRtMemorySpace* memory_space = client->memory_spaces()[0];
+
+  PjRtRawBufferRef channel_raw;
+  PjRtFulfillAliasRawBufferCallbackRef fulfill_cb;
+  ASSERT_OK_AND_ASSIGN(std::tie(channel_raw, fulfill_cb),
+                       client->raw_client()->CreateRawBufferChannel(
+                           memory_space->ToCApiPtr(), 4 * sizeof(int32_t)));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtRawBufferRef slice,
+      channel_raw->Slice(sizeof(int32_t), 2 * sizeof(int32_t)));
+
+  std::vector<int32_t> pending_dst(2, 0);
+  Future<> pending_d2h = slice->CopyRawDeviceToHost(
+      pending_dst.data(), /*offset=*/0, 2 * sizeof(int32_t));
+  std::vector<int32_t> pending_src = {1, 2};
+  Future<> pending_h2d = slice->CopyRawHostToDevice(
+      pending_src.data(), /*offset=*/0, 2 * sizeof(int32_t));
+  EXPECT_FALSE(pending_d2h.IsReady());
+  EXPECT_FALSE(pending_h2d.IsReady());
+
+  PjRtFulfillAliasRawBufferCallbackInterface::FulfillError(
+      std::move(fulfill_cb), absl::InternalError("channel failed"));
+
+  EXPECT_THAT(pending_d2h.Await(), StatusIs(absl::StatusCode::kInternal,
+                                            HasSubstr("channel failed")));
+  EXPECT_THAT(pending_h2d.Await(), StatusIs(absl::StatusCode::kInternal,
+                                            HasSubstr("channel failed")));
+}
+
+TEST(PjRtStreamExecutorClientTest,
+     DelayedSlicedDeviceRawBufferCopyRawPropagatesDependencyError) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client, GetClient());
+  PjRtMemorySpace* memory_space = client->memory_spaces()[0];
+
+  // Leave the channel unfulfilled to mirror a failed execution whose delayed
+  // output allocation is never constructed.
+  PjRtRawBufferRef channel_raw;
+  PjRtFulfillAliasRawBufferCallbackRef fulfill_cb;
+  ASSERT_OK_AND_ASSIGN(std::tie(channel_raw, fulfill_cb),
+                       client->raw_client()->CreateRawBufferChannel(
+                           memory_space->ToCApiPtr(), 4 * sizeof(int32_t)));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtRawBufferRef slice,
+      channel_raw->Slice(sizeof(int32_t), 2 * sizeof(int32_t)));
+
+  PjRtDeviceEventPromiseRef dep_promise;
+  PjRtDeviceEventRef dep_event;
+  ASSERT_OK_AND_ASSIGN(
+      std::tie(dep_promise, dep_event),
+      client->CreateLinkedEventPromise(memory_space, "test_dep"));
+
+  std::vector<int32_t> buf(2, 0);
+  ASSERT_OK_AND_ASSIGN(
+      PjRtDeviceEventRef d2h_event,
+      slice->CopyRawDeviceToHostAndReturnEvent(
+          buf.data(), /*offset=*/0, 2 * sizeof(int32_t), {dep_event}));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtDeviceEventRef h2d_event,
+      slice->CopyRawHostToDeviceAndReturnEvent(
+          buf.data(), /*offset=*/0, 2 * sizeof(int32_t), {dep_event}));
+
+  dep_promise.SetError(absl::InternalError("exec failed"));
+
+  tsl::BlockUntilReady(d2h_event.async_value());
+  tsl::BlockUntilReady(h2d_event.async_value());
+  EXPECT_THAT(d2h_event.GetErrorIfPresent(),
+              Optional(StatusIs(absl::StatusCode::kInternal,
+                                HasSubstr("exec failed"))));
+  EXPECT_THAT(h2d_event.GetErrorIfPresent(),
+              Optional(StatusIs(absl::StatusCode::kInternal,
+                                HasSubstr("exec failed"))));
+
+  // Clean up the channel after verifying neither transfer waited on it, since
+  // RawSEDeviceMemory::CreateSlice holds a ref to the parent in AndThen.
+  PjRtFulfillAliasRawBufferCallbackInterface::FulfillError(
+      std::move(fulfill_cb), absl::CancelledError("test teardown"));
+}
+
+TEST(PjRtStreamExecutorClientTest,
+     DelayedSlicedPinnedHostRawBufferCopyRawPropagatesDependencyError) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client,
+                       GetClientWithPinnedHost());
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * pinned_space,
+                       client->addressable_devices()[0]->memory_space_by_kind(
+                           PinnedHostMemorySpace::kKind));
+
+  PjRtRawBufferRef channel_raw;
+  PjRtFulfillAliasRawBufferCallbackRef fulfill_cb;
+  ASSERT_OK_AND_ASSIGN(std::tie(channel_raw, fulfill_cb),
+                       client->raw_client()->CreateRawBufferChannel(
+                           pinned_space->ToCApiPtr(), 4 * sizeof(int32_t)));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtRawBufferRef slice,
+      channel_raw->Slice(sizeof(int32_t), 2 * sizeof(int32_t)));
+
+  PjRtDeviceEventPromiseRef dep_promise;
+  PjRtDeviceEventRef dep_event;
+  ASSERT_OK_AND_ASSIGN(
+      std::tie(dep_promise, dep_event),
+      client->CreateLinkedEventPromise(pinned_space, "test_dep"));
+
+  std::vector<int32_t> buf(2, 0);
+  ASSERT_OK_AND_ASSIGN(
+      PjRtDeviceEventRef d2h_event,
+      slice->CopyRawDeviceToHostAndReturnEvent(
+          buf.data(), /*offset=*/0, 2 * sizeof(int32_t), {dep_event}));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtDeviceEventRef h2d_event,
+      slice->CopyRawHostToDeviceAndReturnEvent(
+          buf.data(), /*offset=*/0, 2 * sizeof(int32_t), {dep_event}));
+
+  dep_promise.SetError(absl::InternalError("pinned exec failed"));
+
+  tsl::BlockUntilReady(d2h_event.async_value());
+  tsl::BlockUntilReady(h2d_event.async_value());
+  EXPECT_THAT(d2h_event.GetErrorIfPresent(),
+              Optional(StatusIs(absl::StatusCode::kInternal,
+                                HasSubstr("pinned exec failed"))));
+  EXPECT_THAT(h2d_event.GetErrorIfPresent(),
+              Optional(StatusIs(absl::StatusCode::kInternal,
+                                HasSubstr("pinned exec failed"))));
+
+  PjRtFulfillAliasRawBufferCallbackInterface::FulfillError(
+      std::move(fulfill_cb), absl::CancelledError("test teardown"));
+}
+
+TEST(PjRtStreamExecutorClientTest,
+     DelayedSlicedPinnedHostRawBufferCopyRawDeviceToHostWaitsForFulfillment) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client,
+                       GetClientWithPinnedHost());
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * pinned_space,
+                       client->addressable_devices()[0]->memory_space_by_kind(
+                           PinnedHostMemorySpace::kKind));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtRawBufferRef backing_raw,
+      MakeRawBufferWithValues(*client, pinned_space, {10, 20, 30, 40}));
+
+  PjRtRawBufferRef channel_raw;
+  PjRtFulfillAliasRawBufferCallbackRef fulfill_cb;
+  ASSERT_OK_AND_ASSIGN(std::tie(channel_raw, fulfill_cb),
+                       client->raw_client()->CreateRawBufferChannel(
+                           pinned_space->ToCApiPtr(), 4 * sizeof(int32_t)));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtRawBufferRef slice,
+      channel_raw->Slice(sizeof(int32_t), 2 * sizeof(int32_t)));
+
+  std::vector<int32_t> dst(2, 0);
+  Future<> read_future =
+      slice->CopyRawDeviceToHost(dst.data(), /*offset=*/0, 2 * sizeof(int32_t));
+  EXPECT_FALSE(read_future.IsReady());
+
+  ASSERT_OK(PjRtFulfillAliasRawBufferCallbackInterface::FulfillBuffer(
+      std::move(fulfill_cb), std::move(backing_raw)));
+  EXPECT_OK(read_future.Await());
+  EXPECT_THAT(dst, ElementsAre(20, 30));
 }
 
 }  // namespace

@@ -15,7 +15,6 @@ limitations under the License.
 
 #include "xla/service/spmd/shardy/extensions/custom_call_extensions.h"
 
-#include <cassert>
 #include <cstdint>
 #include <optional>
 
@@ -58,6 +57,7 @@ namespace sdy {
 namespace {
 
 constexpr char kInspectShardingTargetName[] = "InspectSharding";
+constexpr llvm::StringLiteral kDceSinkTargetName = "dce_sink";
 
 // Resolves the input sharding of an `@InspectSharding` custom call and converts
 // it to an `xla::HloSharding`. If `operand(0)` is a `BlockArgument` whose
@@ -345,14 +345,29 @@ struct CustomCallShardingRuleOpInterface
           .build();
     }
     if (callTargetName == "TopK") {
-      assert(customCall.getNumOperands() == 1 &&
-             customCall.getNumResults() == 2);
+      if (customCall.getNumOperands() != 1 || customCall.getNumResults() != 2) {
+        return mlir::sdy::OpShardingRuleAttr();
+      }
+      mlir::ShapedType inType = mlir::sdy::dynCastStaticShapedType(
+          customCall.getOperand(0).getType());
+      mlir::ShapedType valType =
+          mlir::sdy::dynCastStaticShapedType(customCall.getResult(0).getType());
+      mlir::ShapedType idxType =
+          mlir::sdy::dynCastStaticShapedType(customCall.getResult(1).getType());
+      if (!inType || !valType || !idxType) {
+        return mlir::sdy::OpShardingRuleAttr();
+      }
+      llvm::ArrayRef<int64_t> inShape = inType.getShape();
+      if (inShape.empty() || valType.getShape() != idxType.getShape() ||
+          valType.getRank() != inType.getRank() ||
+          valType.getShape().drop_back() != inShape.drop_back()) {
+        return mlir::sdy::OpShardingRuleAttr();
+      }
       return mlir::sdy::OpShardingRuleBuilder(customCall)
-          .addPointwiseWithDiffTypeForMismatch(
-              mlir::sdy::getTensorShape(customCall.getOperand(0)),
-              mlir::sdy::getTensorShape(customCall.getResult(0)),
-              mlir::sdy::FactorType::kNeedReplication,
-              /*mismatchFactorIsBlocked=*/true)
+          .addPointwise(inShape.drop_back())
+          .addFactor(inShape.size() - 1, inShape.back(),
+                     mlir::sdy::FactorType::kNeedReplication,
+                     /*isBlocked=*/true)
           .build();
     }
     if (callTargetName == kPartialReduceTargetName) {
@@ -362,10 +377,12 @@ struct CustomCallShardingRuleOpInterface
         xla::GetCustomCallPartitioner(
             absl::string_view(callTargetName.data(), callTargetName.size()));
     if (callTargetName == kCustomSPMDPartitioningTargetName ||
+        callTargetName == kDceSinkTargetName ||
         (partitioner != nullptr && partitioner->SupportsMlirPartitioning())) {
       // Return no static rule without warning: JAX attaches
-      // `sdy.sharding_rule` directly when provided, and MLIR-capable custom
-      // call partitioners lower during export.
+      // `sdy.sharding_rule` directly when provided, MLIR-capable custom call
+      // partitioners lower during export, and `dce_sink` preserves operand
+      // shardings without explicit reshards.
       return mlir::sdy::OpShardingRuleAttr();
     }
     // TODO(b/327191011): output unregistered op stats instead.

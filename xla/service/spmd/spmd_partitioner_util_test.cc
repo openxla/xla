@@ -26,23 +26,29 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "xla/array.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_sharding.h"
 #include "xla/hlo/ir/mesh_and_axis.h"
 #include "xla/hlo/ir/named_sharding.h"
 #include "xla/hlo/ir/replica_group.h"
 #include "xla/hlo/ir/tile_assignment.h"
+#include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/utils/hlo_sharding_util.h"
+#include "xla/service/spmd/spmd_partitioner.h"
 #include "xla/service/spmd/spmd_partitioner_util_internal.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/shuffle.h"
 #include "xla/util.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla {
 namespace spmd {
@@ -1265,6 +1271,198 @@ TEST(SPMDPartitionerUtilTest, PopRotateDimensionRelaysControlDependencies) {
   EXPECT_EQ(result, p0);
   EXPECT_THAT(p0->control_predecessors(), ElementsAre(p1));
   EXPECT_THAT(p0->control_successors(), ElementsAre(neg));
+}
+
+TEST_F(HloHardwareIndependentTestBase, GetKValueInTopKRejectsRootAndDeadGte) {
+  constexpr absl::string_view kHeader = R"hlo(
+HloModule module
+%compare (lhs: s32[], rhs: s32[], idx_lhs: s32[], idx_rhs: s32[]) -> pred[] {
+  %idx_lhs = s32[] parameter(2)
+  %idx_rhs = s32[] parameter(3)
+  %lhs = s32[] parameter(0)
+  %rhs = s32[] parameter(1)
+  ROOT %cmp = pred[] compare(%lhs, %rhs), direction=GT
+}
+ENTRY entry {
+  %arg = s32[2,32] parameter(0), sharding={devices=[1,4]<=[4]}
+  %iota = s32[2,32] iota(), iota_dimension=1, sharding={devices=[1,4]<=[4]}
+)hlo";
+
+  struct Case {
+    absl::string_view body;
+    std::optional<int64_t> expected_k;
+  };
+  for (const Case& test_case : {
+           // Positive control: single prefix slice user on each GTE.
+           Case{R"hlo(
+  %sort = (s32[2,32], s32[2,32]) sort(%arg, %iota), dimensions={1}, to_apply=%compare
+  %gte.0 = s32[2,32] get-tuple-element(%sort), index=0
+  ROOT %s0 = s32[2,2] slice(%gte.0), slice={[0:2], [0:2]}
+})hlo",
+                2},
+           // Dead GTE with zero users must not read users()[0] out of bounds.
+           Case{R"hlo(
+  %sort = (s32[2,32], s32[2,32]) sort(%arg, %iota), dimensions={1}, to_apply=%compare
+  %gte.0 = s32[2,32] get-tuple-element(%sort), index=0
+  %gte.1 = s32[2,32] get-tuple-element(%sort), index=1
+  ROOT %s0 = s32[2,2] slice(%gte.0), slice={[0:2], [0:2]}
+})hlo",
+                std::nullopt},
+           // GTE is computation root in addition to feeding a prefix slice.
+           Case{R"hlo(
+  %sort = (s32[2,32], s32[2,32]) sort(%arg, %iota), dimensions={1}, to_apply=%compare
+  ROOT %gte.0 = s32[2,32] get-tuple-element(%sort), index=0
+  %s0 = s32[2,2] slice(%gte.0), slice={[0:2], [0:2]}
+})hlo",
+                std::nullopt},
+           // Sort is computation root in addition to feeding GTE -> slice.
+           Case{R"hlo(
+  ROOT %sort = (s32[2,32], s32[2,32]) sort(%arg, %iota), dimensions={1}, to_apply=%compare
+  %gte.0 = s32[2,32] get-tuple-element(%sort), index=0
+  %s0 = s32[2,2] slice(%gte.0), slice={[0:2], [0:2]}
+})hlo",
+                std::nullopt},
+       }) {
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> module,
+        ParseAndReturnVerifiedModule(absl::StrCat(kHeader, test_case.body)));
+    HloInstruction* sort =
+        module->entry_computation()->GetInstructionWithName("sort");
+    ASSERT_NE(sort, nullptr);
+    EXPECT_EQ(GetKValueInTopKWhenPartitionSortDim(sort), test_case.expected_k);
+  }
+}
+
+TEST(SPMDPartitionerUtilTest,
+     CreatePerGroupPartitioningStateCachesInGroupPartitionId) {
+  SpmdBuilder b("test", /*hlo=*/nullptr);
+  HloInstruction* partition_id =
+      b.AddInstruction(HloInstruction::CreatePartitionId());
+  HloInstruction* other_partition_id =
+      b.AddInstruction(HloInstruction::CreatePartitionId());
+
+  PartitionedHlo::ReshardCache reshard_cache;
+  PartitionedHlo::PartitioningState state;
+  state.b = &b;
+  state.partition_id = partition_id;
+  state.reshard_cache = &reshard_cache;
+
+  // Transposed 2x4 iota: devices = {{0, 2, 4, 6}, {1, 3, 5, 7}}, so
+  // in_group_ids[d] = d / 2 = {0, 0, 1, 1, 2, 2, 3, 3}.
+  const hlo_sharding_util::DeviceGroupTileAssignment device_groups(
+      /*num_groups=*/2, /*num_devices_per_group=*/4,
+      /*reshape_dims=*/{4, 2}, /*transpose_perm=*/{1, 0});
+
+  PartitionedHlo::PartitioningState grouped_state_1 =
+      CreatePerGroupPartitioningState(state, device_groups, &b);
+  PartitionedHlo::PartitioningState grouped_state_2 =
+      CreatePerGroupPartitioningState(state, device_groups, &b);
+
+  EXPECT_EQ(grouped_state_1.partition_id, grouped_state_2.partition_id);
+  EXPECT_EQ(grouped_state_1.reshard_cache, grouped_state_2.reshard_cache);
+  ASSERT_EQ(grouped_state_1.partition_id->opcode(), HloOpcode::kReshape);
+  const HloInstruction* dynamic_slice =
+      grouped_state_1.partition_id->operand(0);
+  ASSERT_EQ(dynamic_slice->opcode(), HloOpcode::kDynamicSlice);
+  const HloInstruction* table = dynamic_slice->operand(0);
+  ASSERT_EQ(table->opcode(), HloOpcode::kConstant);
+  EXPECT_THAT(table->literal().data<uint32_t>(),
+              ElementsAre(0, 0, 1, 1, 2, 2, 3, 3));
+
+  // A different SpmdBuilder must not reuse an instruction built in `b`.
+  SpmdBuilder other_b("other", /*hlo=*/nullptr);
+  HloInstruction* other_b_partition_id =
+      other_b.AddInstruction(HloInstruction::CreatePartitionId());
+  PartitionedHlo::PartitioningState other_b_state = state;
+  other_b_state.b = &other_b;
+  other_b_state.partition_id = other_b_partition_id;
+  PartitionedHlo::PartitioningState grouped_other_b =
+      CreatePerGroupPartitioningState(other_b_state, device_groups, &other_b);
+  EXPECT_NE(grouped_other_b.partition_id, grouped_state_1.partition_id);
+  EXPECT_EQ(grouped_other_b.reshard_cache, grouped_state_1.reshard_cache);
+
+  // A different input partition_id on the same builder gets its own entry.
+  PartitionedHlo::PartitioningState other_pid_state = state;
+  other_pid_state.partition_id = other_partition_id;
+  PartitionedHlo::PartitioningState grouped_other_pid =
+      CreatePerGroupPartitioningState(other_pid_state, device_groups, &b);
+  EXPECT_NE(grouped_other_pid.partition_id, grouped_state_1.partition_id);
+
+  // A different device grouping gets its own cache and partition_id.
+  const hlo_sharding_util::DeviceGroupTileAssignment other_device_groups(
+      /*num_groups=*/4, /*num_devices_per_group=*/2);
+  PartitionedHlo::PartitioningState grouped_other_groups =
+      CreatePerGroupPartitioningState(state, other_device_groups, &b);
+  EXPECT_NE(grouped_other_groups.partition_id, grouped_state_1.partition_id);
+  EXPECT_NE(grouped_other_groups.reshard_cache, grouped_state_1.reshard_cache);
+
+  // Nested per-group partitioning caches independently under the child cache.
+  const hlo_sharding_util::DeviceGroupTileAssignment nested_groups(
+      /*num_groups=*/2, /*num_devices_per_group=*/2);
+  PartitionedHlo::PartitioningState nested_state_1 =
+      CreatePerGroupPartitioningState(grouped_state_1, nested_groups, &b);
+  PartitionedHlo::PartitioningState nested_state_2 =
+      CreatePerGroupPartitioningState(grouped_state_1, nested_groups, &b);
+  EXPECT_EQ(nested_state_1.partition_id, nested_state_2.partition_id);
+  EXPECT_NE(nested_state_1.partition_id, grouped_state_1.partition_id);
+
+  // Verify the built computation only contains the expected constant tables
+  // (1 for grouped_state_1/2, 1 for grouped_other_pid, 1 for
+  // grouped_other_groups, 1 for nested_state_1/2 = 4 total).
+  std::unique_ptr<HloComputation> computation = b.Build();
+  int64_t constant_count = absl::c_count_if(
+      computation->instructions(), [](const HloInstruction* inst) {
+        return inst->opcode() == HloOpcode::kConstant;
+      });
+  EXPECT_EQ(constant_count, 4);
+
+  std::unique_ptr<HloComputation> other_computation = other_b.Build();
+  EXPECT_EQ(grouped_other_b.partition_id->parent(), other_computation.get());
+}
+
+TEST(SPMDPartitionerUtilTest, GetInGroupPartitionIdFastPathsAndExplicitArray) {
+  SpmdBuilder b("test", /*hlo=*/nullptr);
+  HloInstruction* partition_id =
+      b.AddInstruction(HloInstruction::CreatePartitionId());
+
+  // Group size 1 always yields scalar constant 0 without a lookup table.
+  const hlo_sharding_util::DeviceGroupTileAssignment singleton_groups(
+      /*num_groups=*/4, /*num_devices_per_group=*/1);
+  HloInstruction* singleton_id =
+      GetInGroupPartitionId(partition_id, singleton_groups, &b);
+  EXPECT_EQ(singleton_id->opcode(), HloOpcode::kConstant);
+  EXPECT_EQ(singleton_id->shape(), ShapeUtil::MakeShape(U32, {}));
+  EXPECT_EQ(singleton_id->literal().GetFirstElement<uint32_t>(), 0);
+
+  // Single identity iota group returns partition_id directly.
+  const hlo_sharding_util::DeviceGroupTileAssignment single_identity_group(
+      /*num_groups=*/1, /*num_devices_per_group=*/4);
+  EXPECT_EQ(GetInGroupPartitionId(partition_id, single_identity_group, &b),
+            partition_id);
+
+  // Single group with a non-identity transpose must still permute IDs:
+  // devices = {{0, 2, 1, 3}} -> in_group_ids = {0, 2, 1, 3}.
+  const hlo_sharding_util::DeviceGroupTileAssignment single_transposed_group(
+      /*num_groups=*/1, /*num_devices_per_group=*/4,
+      /*reshape_dims=*/{2, 2}, /*transpose_perm=*/{1, 0});
+  HloInstruction* transposed_id =
+      GetInGroupPartitionId(partition_id, single_transposed_group, &b);
+  ASSERT_EQ(transposed_id->opcode(), HloOpcode::kReshape);
+  ASSERT_EQ(transposed_id->operand(0)->opcode(), HloOpcode::kDynamicSlice);
+  EXPECT_THAT(transposed_id->operand(0)->operand(0)->literal().data<uint32_t>(),
+              ElementsAre(0, 2, 1, 3));
+
+  // Explicit non-iota array: devices = {{3, 1}, {2, 0}} ->
+  // in_group_ids = {1, 1, 0, 0}.
+  const hlo_sharding_util::DeviceGroupTileAssignment explicit_groups(
+      TileAssignment(std::make_shared<const Array<int64_t>>(
+          Array<int64_t>({{3, 1}, {2, 0}}))));
+  HloInstruction* explicit_id =
+      GetInGroupPartitionId(partition_id, explicit_groups, &b);
+  ASSERT_EQ(explicit_id->opcode(), HloOpcode::kReshape);
+  ASSERT_EQ(explicit_id->operand(0)->opcode(), HloOpcode::kDynamicSlice);
+  EXPECT_THAT(explicit_id->operand(0)->operand(0)->literal().data<uint32_t>(),
+              ElementsAre(1, 1, 0, 0));
 }
 
 }  // namespace

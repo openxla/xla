@@ -41,7 +41,6 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_device_event.h"
 #include "xla/pjrt/c/pjrt_c_api_helpers.h"
-#include "xla/pjrt/c/pjrt_c_api_multi_slice_internal_types.h"
 #include "xla/pjrt/c/pjrt_c_api_raw_buffer_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_raw_client.h"
 #include "xla/pjrt/c/pjrt_c_api_raw_client_cross_host_transfers_extension.h"
@@ -53,6 +52,7 @@ limitations under the License.
 #include "xla/pjrt/pjrt_common.h"
 #include "xla/pjrt/pjrt_device_dimensions.h"
 #include "xla/pjrt/pjrt_executable.h"
+#include "xla/pjrt/proto/pjrt_abi_version.pb.h"
 #include "xla/pjrt/raw_buffer.h"
 #include "xla/pjrt/scoped_async_tracking_event.h"
 #include "xla/runtime/device_id.h"
@@ -79,6 +79,123 @@ PjRtExecutableLoadStateRef LoadStateFromC(
   return tsl::TakeRef(
       static_cast<PjRtExecutableLoadStateInterface*>(c_load_state));
 }
+
+struct WrappedRuntimeAbiVersion : PJRT_RawRuntimeAbiVersion {
+  explicit WrappedRuntimeAbiVersion(
+      std::unique_ptr<PjRtRuntimeAbiVersion> version)
+      : abi_version(std::move(version)) {}
+  std::unique_ptr<PjRtRuntimeAbiVersion> abi_version;
+};
+
+const PJRT_RawRuntimeAbiVersion_FunctionTable kWrappedRuntimeAbiVersionVtable =
+    {
+        /*struct_size=*/PJRT_RawRuntimeAbiVersion_FunctionTable_STRUCT_SIZE,
+        /*instance_size=*/sizeof(WrappedRuntimeAbiVersion),
+        /*extension_start=*/nullptr,
+        /*destroy=*/
+        +[](PJRT_RawRuntimeAbiVersion* abi_version) {
+          delete static_cast<WrappedRuntimeAbiVersion*>(abi_version);
+        },
+        /*platform_id=*/
+        +[](const PJRT_RawRuntimeAbiVersion* abi_version) -> uint64_t {
+          return static_cast<const WrappedRuntimeAbiVersion*>(abi_version)
+              ->abi_version->platform_id();
+        },
+        /*to_proto=*/
+        +[](const PJRT_RawRuntimeAbiVersion* abi_version,
+            const char** out_serialized_proto,
+            size_t* out_serialized_proto_size, void** out_holder,
+            void (** out_deleter)(void* holder)) -> PJRT_Error* {
+          absl::StatusOr<PjRtRuntimeAbiVersionProto> proto =
+              static_cast<const WrappedRuntimeAbiVersion*>(abi_version)
+                  ->abi_version->ToProto();
+          if (!proto.ok()) {
+            return pjrt::StatusToPjRtError(proto.status());
+          }
+          auto* serialized = new std::string(proto->SerializeAsString());
+          *out_serialized_proto = serialized->data();
+          *out_serialized_proto_size = serialized->size();
+          *out_holder = serialized;
+          *out_deleter =
+              +[](void* holder) { delete static_cast<std::string*>(holder); };
+          return nullptr;
+        },
+        /*is_compatible_with_runtime=*/
+        +[](const PJRT_RawRuntimeAbiVersion* abi_version,
+            const PJRT_RawRuntimeAbiVersion* other_abi_version) -> PJRT_Error* {
+          if (other_abi_version == nullptr ||
+              other_abi_version->vtable != &kWrappedRuntimeAbiVersionVtable) {
+            return pjrt::StatusToPjRtError(absl::InvalidArgumentError(
+                "Incompatible PJRT_RawRuntimeAbiVersion implementation."));
+          }
+          return pjrt::StatusToPjRtError(
+              static_cast<const WrappedRuntimeAbiVersion*>(abi_version)
+                  ->abi_version->IsCompatibleWith(
+                      *static_cast<const WrappedRuntimeAbiVersion*>(
+                           other_abi_version)
+                           ->abi_version));
+        },
+};
+
+class CApiRuntimeAbiVersion : public PjRtRuntimeAbiVersion {
+ public:
+  explicit CApiRuntimeAbiVersion(PJRT_RawRuntimeAbiVersion* c_version)
+      : c_version_(c_version) {}
+  ~CApiRuntimeAbiVersion() override {
+    if (c_version_ != nullptr) {
+      c_version_->vtable->destroy(c_version_);
+    }
+  }
+
+  absl::Status IsCompatibleWith(
+      const PjRtRuntimeAbiVersion& runtime_abi_version) const override {
+    const auto* other =
+        dynamic_cast<const CApiRuntimeAbiVersion*>(&runtime_abi_version);
+    if (other == nullptr) {
+      return absl::InvalidArgumentError(
+          "Incompatible PjRtRuntimeAbiVersion implementation.");
+    }
+    return pjrt::PjrtErrorToStatus(
+        c_version_->vtable->is_compatible_with_runtime(c_version_,
+                                                       other->c_version_));
+  }
+
+  absl::Status IsCompatibleWith(
+      const PjRtExecutableAbiVersion& executable_abi_version) const override {
+    return absl::UnimplementedError(
+        "IsCompatibleWith(PjRtExecutableAbiVersion) is not supported.");
+  }
+
+  absl::StatusOr<PjRtRuntimeAbiVersionProto> ToProto() const override {
+    const char* data = nullptr;
+    size_t size = 0;
+    void* holder = nullptr;
+    void (*deleter)(void*) = nullptr;
+    PJRT_Error* error = c_version_->vtable->to_proto(c_version_, &data, &size,
+                                                     &holder, &deleter);
+    if (error != nullptr) {
+      return pjrt::PjrtErrorToStatus(error);
+    }
+    PjRtRuntimeAbiVersionProto proto;
+    bool parsed =
+        size == 0 || (data != nullptr &&
+                      proto.ParseFromString(absl::string_view(data, size)));
+    if (deleter != nullptr) {
+      deleter(holder);
+    }
+    if (!parsed) {
+      return absl::InternalError("Failed to parse PjRtRuntimeAbiVersionProto.");
+    }
+    return proto;
+  }
+
+  PjRtPlatformId platform_id() const override {
+    return c_version_->vtable->platform_id(c_version_);
+  }
+
+ private:
+  PJRT_RawRuntimeAbiVersion* c_version_;
+};
 
 PJRT_CrossHostSendCancelNotifier* MakeCrossHostSendCancelNotifier(
     PjRtCrossHostSendCancelNotifier cb) {
@@ -296,6 +413,23 @@ const PJRT_ExecutableLoadState_FunctionTable
               static_cast<PjRtExecutableLoadState*>(load_state)
                   ->ClearExecutionState());
         },
+        /*preload=*/
+        +[](PJRT_ExecutableLoadState* load_state,
+            PJRT_Executable* executable) -> PJRT_Error* {
+          return pjrt::StatusToPjRtError(
+              static_cast<PjRtExecutableLoadState*>(load_state)
+                  ->Preload(PjRtExecutableInterface::FromC(executable)));
+        },
+        /*setup_multi_slice_config=*/
+        +[](const PJRT_ExecutableLoadState* load_state,
+            PJRT_Executable* executable,
+            const PJRT_MultiSlice_Config* multi_slice_config) -> PJRT_Error* {
+          return pjrt::StatusToPjRtError(
+              static_cast<const PjRtExecutableLoadState*>(load_state)
+                  ->SetupMultiSliceConfig(
+                      PjRtExecutableInterface::FromC(executable),
+                      MultiSliceConfigInterface::FromC(multi_slice_config)));
+        },
 };
 
 PjRtExecutableLoadState::PjRtExecutableLoadState() {
@@ -319,20 +453,15 @@ absl::Status PjRtExecutableLoadStateInterface::ClearExecutionState() {
 }
 
 absl::Status PjRtExecutableLoadStateInterface::Preload(
-    PjRtExecutable* executable) {
-  if (auto* cpp = down_cast<PjRtExecutableLoadState>()) {
-    return cpp->Preload(executable);
-  }
-  return absl::UnimplementedError("Preload is not supported.");
+    PjRtExecutableInterface* executable) {
+  return pjrt::PjrtErrorToStatus(vtable->preload(this, executable));
 }
 
 absl::Status PjRtExecutableLoadStateInterface::SetupMultiSliceConfig(
-    PjRtExecutable* executable,
-    const MultiSliceConfig* multi_slice_config) const {
-  if (const auto* cpp = down_cast<PjRtExecutableLoadState>()) {
-    return cpp->SetupMultiSliceConfig(executable, multi_slice_config);
-  }
-  return absl::UnimplementedError("SetupMultiSliceConfig is not supported.");
+    PjRtExecutableInterface* executable,
+    const MultiSliceConfigInterface* multi_slice_config) const {
+  return pjrt::PjrtErrorToStatus(
+      vtable->setup_multi_slice_config(this, executable, multi_slice_config));
 }
 
 absl::StatusOr<std::unique_ptr<PjRtRawLoadedExecutable>>
@@ -477,6 +606,164 @@ void PjRtFulfillAliasRawBufferCallbackInterface::FulfillError(
     }
     raw->vtable->fulfill_error(raw, pjrt::StatusToPjRtError(error));
   }
+}
+
+namespace {
+
+struct WrappedAsyncWorkRunner : PjRtAsyncWorkRunnerInterface {
+  explicit WrappedAsyncWorkRunner(AsyncWorkRunner* runner) : runner(runner) {}
+  AsyncWorkRunner* runner;
+};
+
+struct WrappedHostMemoryAllocator : PjRtHostMemoryAllocatorInterface {
+  explicit WrappedHostMemoryAllocator(HostMemoryAllocator* allocator)
+      : allocator(allocator) {}
+  HostMemoryAllocator* allocator;
+};
+
+const PJRT_AsyncWorkRunner_FunctionTable kWrappedAsyncWorkRunnerVtable = {
+    /*struct_size=*/PJRT_AsyncWorkRunner_FunctionTable_STRUCT_SIZE,
+    /*instance_size=*/sizeof(WrappedAsyncWorkRunner),
+    /*extension_start=*/nullptr,
+    /*destroy=*/
+    +[](PJRT_AsyncWorkRunner* runner) {
+      delete static_cast<WrappedAsyncWorkRunner*>(runner);
+    },
+    /*execute=*/
+    +[](PJRT_AsyncWorkRunner* runner, PJRT_OnceCallback* task) {
+      if (task == nullptr) {
+        return;
+      }
+      static_cast<WrappedAsyncWorkRunner*>(runner)->runner->Execute(
+          ToAnyInvocable(PjRtOnceCallbackRef(
+              static_cast<PjRtOnceCallbackInterface*>(task))));
+    },
+};
+
+const PJRT_HostMemoryAllocator_FunctionTable kWrappedHostMemoryAllocatorVtable =
+    {
+        /*struct_size=*/PJRT_HostMemoryAllocator_FunctionTable_STRUCT_SIZE,
+        /*instance_size=*/sizeof(WrappedHostMemoryAllocator),
+        /*extension_start=*/nullptr,
+        /*destroy=*/
+        +[](PJRT_HostMemoryAllocator* allocator) {
+          delete static_cast<WrappedHostMemoryAllocator*>(allocator);
+        },
+        /*allocate=*/
+        +[](PJRT_HostMemoryAllocator* allocator, size_t size,
+            const PJRT_HostMemoryAllocateOptions* c_options,
+            void (** out_deleter)(void* ptr, void* arg),
+            void** out_deleter_arg) -> void* {
+          if (out_deleter == nullptr || out_deleter_arg == nullptr) {
+            return nullptr;
+          }
+          HostMemoryAllocator* cpp_alloc =
+              static_cast<WrappedHostMemoryAllocator*>(allocator)->allocator;
+          if (cpp_alloc == nullptr) {
+            return nullptr;
+          }
+          HostMemoryAllocator::AllocateOptions options;
+          if (c_options != nullptr) {
+            if (c_options->struct_size >=
+                PJRT_STRUCT_SIZE(PJRT_HostMemoryAllocateOptions, numa_node)) {
+              options.numa_node = c_options->numa_node;
+            }
+            if (c_options->struct_size >=
+                    PJRT_STRUCT_SIZE(PJRT_HostMemoryAllocateOptions,
+                                     local_device_id) &&
+                c_options->has_local_device_id) {
+              options.local_device_id =
+                  LocalDeviceId(c_options->local_device_id);
+            }
+          }
+          HostMemoryAllocator::OwnedPtr ptr =
+              cpp_alloc->Allocate(size, options);
+          if (ptr == nullptr) {
+            return nullptr;
+          }
+          HostMemoryAllocator::Deleter deleter = ptr.get_deleter();
+          *out_deleter = deleter.deleter;
+          *out_deleter_arg = deleter.arg;
+          return ptr.release();
+        },
+};
+
+}  // namespace
+
+void PjRtAsyncWorkRunnerDeleter::operator()(
+    PjRtAsyncWorkRunnerInterface* runner) const {
+  if (runner != nullptr) {
+    runner->vtable->destroy(runner);
+  }
+}
+
+void PjRtHostMemoryAllocatorDeleter::operator()(
+    PjRtHostMemoryAllocatorInterface* allocator) const {
+  if (allocator != nullptr) {
+    allocator->vtable->destroy(allocator);
+  }
+}
+
+void PjRtAsyncWorkRunnerInterface::Execute(PjRtOnceCallbackRef task) {
+  vtable->execute(this, task.release());
+}
+
+AsyncWorkRunner* PjRtAsyncWorkRunnerInterface::AsAsyncWorkRunner() const {
+  if (vtable != &kWrappedAsyncWorkRunnerVtable) {
+    return nullptr;
+  }
+  return static_cast<const WrappedAsyncWorkRunner*>(this)->runner;
+}
+
+PjRtAsyncWorkRunnerRef WrapAsyncWorkRunner(AsyncWorkRunner* runner) {
+  if (runner == nullptr) {
+    return nullptr;
+  }
+  auto wrapped = std::make_unique<WrappedAsyncWorkRunner>(runner);
+  wrapped->vtable = &kWrappedAsyncWorkRunnerVtable;
+  return wrapped;
+}
+
+HostMemoryAllocator::OwnedPtr PjRtHostMemoryAllocatorInterface::Allocate(
+    size_t size, const HostMemoryAllocator::AllocateOptions& options) {
+  PJRT_HostMemoryAllocateOptions c_options{};
+  c_options.struct_size = PJRT_HostMemoryAllocateOptions_STRUCT_SIZE;
+  c_options.numa_node = options.numa_node;
+  if (options.local_device_id.has_value()) {
+    c_options.has_local_device_id = true;
+    c_options.local_device_id = options.local_device_id->value();
+  }
+  void (*deleter)(void*, void*) = nullptr;
+  void* deleter_arg = nullptr;
+  void* ptr = vtable->allocate(this, size, &c_options, &deleter, &deleter_arg);
+  if (ptr == nullptr) {
+    return nullptr;
+  }
+  if (deleter == nullptr) {
+    LOG(FATAL) << "PJRT_HostMemoryAllocator::allocate returned non-null "
+                  "pointer with null deleter.";
+  }
+  return HostMemoryAllocator::OwnedPtr(
+      static_cast<uint8_t*>(ptr),
+      HostMemoryAllocator::Deleter{deleter, deleter_arg});
+}
+
+HostMemoryAllocator* PjRtHostMemoryAllocatorInterface::AsHostMemoryAllocator()
+    const {
+  if (vtable != &kWrappedHostMemoryAllocatorVtable) {
+    return nullptr;
+  }
+  return static_cast<const WrappedHostMemoryAllocator*>(this)->allocator;
+}
+
+PjRtHostMemoryAllocatorRef WrapHostMemoryAllocator(
+    HostMemoryAllocator* allocator) {
+  if (allocator == nullptr) {
+    return nullptr;
+  }
+  auto wrapped = std::make_unique<WrappedHostMemoryAllocator>(allocator);
+  wrapped->vtable = &kWrappedHostMemoryAllocatorVtable;
+  return wrapped;
 }
 
 void PjRtRawClientDeleter::operator()(PjRtRawClientInterface* client) const {
@@ -830,7 +1117,7 @@ const PJRT_RawClient_FunctionTable PjRtRawClient::kRawClientVtable = {
         }
         if (c_options->multi_slice_config != nullptr) {
           load_options.multi_slice_config =
-              c_options->multi_slice_config->config.get();
+              MultiSliceConfigInterface::FromC(c_options->multi_slice_config);
         }
       }
       auto result =
@@ -839,6 +1126,60 @@ const PJRT_RawClient_FunctionTable PjRtRawClient::kRawClientVtable = {
         return pjrt::StatusToPjRtError(result.status());
       }
       *out_load_state = std::move(*result).release();
+      return nullptr;
+    },
+    /*should_retry_on_oom=*/
+    +[](PJRT_RawClient* client, int attempts, int32_t local_device_id,
+        PJRT_ExecutableLoadState* load_state,
+        PJRT_Error* prepare_status) -> bool {
+      return static_cast<PjRtRawClient*>(client)->ShouldRetryOnOom(
+          attempts, LocalDeviceId(local_device_id),
+          static_cast<PjRtExecutableLoadStateInterface*>(load_state),
+          pjrt::PjrtErrorToStatus(prepare_status));
+    },
+    /*get_async_work_runner=*/
+    +[](const PJRT_RawClient* client) -> PJRT_AsyncWorkRunner* {
+      return static_cast<const PjRtRawClient*>(client)->c_async_work_runner();
+    },
+    /*get_host_memory_allocator=*/
+    +[](const PJRT_RawClient* client) -> PJRT_HostMemoryAllocator* {
+      return static_cast<const PjRtRawClient*>(client)
+          ->c_host_memory_allocator();
+    },
+    /*runtime_abi_version=*/
+    +[](const PJRT_RawClient* client,
+        PJRT_RawRuntimeAbiVersion** out_version) -> PJRT_Error* {
+      absl::StatusOr<std::unique_ptr<PjRtRuntimeAbiVersion>> result =
+          static_cast<const PjRtRawClient*>(client)->RuntimeAbiVersion();
+      if (!result.ok()) {
+        return pjrt::StatusToPjRtError(result.status());
+      }
+      if (*result == nullptr) {
+        *out_version = nullptr;
+        return nullptr;
+      }
+      auto* wrapped = new WrappedRuntimeAbiVersion(std::move(*result));
+      wrapped->vtable = &kWrappedRuntimeAbiVersionVtable;
+      *out_version = wrapped;
+      return nullptr;
+    },
+    /*translate_subslice_device_id=*/
+    +[](const PJRT_RawClient* client, int64_t subslice_device_id,
+        const PJRT_Executable* executable, const int32_t* computation_origin,
+        size_t computation_origin_size,
+        int32_t* out_global_device_id) -> PJRT_Error* {
+      PjRtDeviceDimensions origin(
+          computation_origin_size > 0
+              ? absl::MakeConstSpan(computation_origin, computation_origin_size)
+              : absl::Span<const int32_t>());
+      absl::StatusOr<GlobalDeviceId> result =
+          static_cast<const PjRtRawClient*>(client)->TranslateSubsliceDeviceId(
+              subslice_device_id, PjRtExecutableInterface::FromC(executable),
+              origin);
+      if (!result.ok()) {
+        return pjrt::StatusToPjRtError(result.status());
+      }
+      *out_global_device_id = result->value();
       return nullptr;
     },
 };
@@ -885,13 +1226,11 @@ void PjRtRawClient::ScheduleRemoteSend(
 
 void PjRtRawClientInterface::Quiesce() { vtable->quiesce(this); }
 
-AsyncWorkRunner* PjRtRawClientInterface::async_work_runner() const {
-  if (const auto* cpp = down_cast<PjRtRawClient>()) {
-    return cpp->async_work_runner();
-  }
-  return nullptr;
+PjRtAsyncWorkRunnerInterface* PjRtRawClientInterface::async_work_runner()
+    const {
+  return static_cast<PjRtAsyncWorkRunnerInterface*>(
+      vtable->get_async_work_runner(this));
 }
-
 PjRtEventTracker* PjRtRawClientInterface::event_tracker() const {
   if (const auto* cpp = down_cast<PjRtRawClient>()) {
     return cpp->event_tracker();
@@ -992,7 +1331,19 @@ absl::StatusOr<PjRtDeviceEventRef> PjRtRawClientInterface::CreateDeviceEvent(
     return cpp->CreateDeviceEvent(local_device_id, memory_kind_id,
                                   std::move(dependency));
   }
-  return absl::UnimplementedError("CreateDeviceEvent is not supported");
+  ABSL_ASSIGN_OR_RETURN(
+      (auto [promise, event]),
+      CreateLinkedEventPromise(local_device_id, memory_kind_id,
+                               "CreateDeviceEvent"));
+  dependency.OnReady(
+      [promise = std::move(promise)](absl::Status status) mutable {
+        if (status.ok()) {
+          promise.SetReady();
+        } else {
+          promise.SetError(std::move(status));
+        }
+      });
+  return std::move(event);
 }
 
 absl::StatusOr<PjRtDeviceEventRef>
@@ -1020,13 +1371,11 @@ bool PjRtRawClientInterface::IsDmaMapped(const void* data,
   return vtable->is_dma_mapped(this, data, transfer_size);
 }
 
-HostMemoryAllocator* PjRtRawClientInterface::GetHostMemoryAllocator() const {
-  if (const auto* cpp = down_cast<PjRtRawClient>()) {
-    return cpp->GetHostMemoryAllocator();
-  }
-  return nullptr;
+PjRtHostMemoryAllocatorInterface*
+PjRtRawClientInterface::GetHostMemoryAllocator() const {
+  return static_cast<PjRtHostMemoryAllocatorInterface*>(
+      vtable->get_host_memory_allocator(this));
 }
-
 int PjRtRawClientInterface::GetNumaNode(LocalDeviceId local_device_id) const {
   return vtable->get_numa_node(this, local_device_id.value());
 }
@@ -1065,11 +1414,9 @@ void PjRtRawClientInterface::CallOomHandlers() const {
 bool PjRtRawClientInterface::ShouldRetryOnOom(
     int attempts, LocalDeviceId local_device_id,
     PjRtExecutableLoadStateInterface* load_state, absl::Status prepare_status) {
-  if (auto* cpp = down_cast<PjRtRawClient>()) {
-    return cpp->ShouldRetryOnOom(attempts, local_device_id, load_state,
-                                 std::move(prepare_status));
-  }
-  return false;
+  return vtable->should_retry_on_oom(
+      this, attempts, local_device_id.value(), load_state,
+      pjrt::StatusToPjRtError(std::move(prepare_status)));
 }
 
 void PjRtRawClientInterface::UpdateGlobalProcessInfo(
@@ -1113,14 +1460,24 @@ absl::StatusOr<PjRtRawBufferRef> PjRtRawClientInterface::ImportForeignMemory(
 
 absl::StatusOr<std::unique_ptr<PjRtRuntimeAbiVersion>>
 PjRtRawClientInterface::RuntimeAbiVersion() const {
-  if (const auto* cpp = down_cast<PjRtRawClient>()) {
-    return cpp->RuntimeAbiVersion();
+  PJRT_RawRuntimeAbiVersion* out_version = nullptr;
+  PJRT_Error* error = vtable->runtime_abi_version(this, &out_version);
+  if (error != nullptr) {
+    return pjrt::PjrtErrorToStatus(error);
   }
-  return absl::UnimplementedError("RuntimeAbiVersion is not supported.");
+  if (out_version == nullptr) {
+    return nullptr;
+  }
+  if (out_version->vtable == &kWrappedRuntimeAbiVersionVtable) {
+    std::unique_ptr<WrappedRuntimeAbiVersion> wrapped(
+        static_cast<WrappedRuntimeAbiVersion*>(out_version));
+    return std::move(wrapped->abi_version);
+  }
+  return std::make_unique<CApiRuntimeAbiVersion>(out_version);
 }
 
 tsl::AsyncValueRef<PjRtExecutable> PjRtRawClientInterface::ToAsyncExecutable(
-    std::shared_ptr<PjRtExecutable> executable) const {
+    PjRtExecutableRef executable) const {
   if (const auto* cpp = down_cast<PjRtRawClient>()) {
     return cpp->ToAsyncExecutable(std::move(executable));
   }
@@ -1147,10 +1504,8 @@ PjRtRawClientInterface::MakeLoadState(const LoadOptions& load_options) {
     c_options.computation_origin = load_options.computation_origin->data();
     c_options.computation_origin_size = load_options.computation_origin->size();
   }
-  PJRT_MultiSlice_Config c_multi_slice_config;
   if (load_options.multi_slice_config != nullptr) {
-    c_multi_slice_config.config = tsl::FormRef(load_options.multi_slice_config);
-    c_options.multi_slice_config = &c_multi_slice_config;
+    c_options.multi_slice_config = load_options.multi_slice_config->ToCApiPtr();
   }
   PJRT_ExecutableLoadState* out_load_state = nullptr;
   PJRT_Error* error =
@@ -1163,14 +1518,16 @@ PjRtRawClientInterface::MakeLoadState(const LoadOptions& load_options) {
 
 absl::StatusOr<GlobalDeviceId>
 PjRtRawClientInterface::TranslateSubsliceDeviceId(
-    int64_t subslice_device_id, const PjRtExecutable* executable,
+    int64_t subslice_device_id, const PjRtExecutableInterface* executable,
     const PjRtDeviceDimensions& computation_origin) const {
-  if (const auto* cpp = down_cast<PjRtRawClient>()) {
-    return cpp->TranslateSubsliceDeviceId(subslice_device_id, executable,
-                                          computation_origin);
+  int32_t out_global_device_id = 0;
+  PJRT_Error* error = vtable->translate_subslice_device_id(
+      this, subslice_device_id, executable, computation_origin.data(),
+      computation_origin.size(), &out_global_device_id);
+  if (error != nullptr) {
+    return pjrt::PjrtErrorToStatus(error);
   }
-  return absl::UnimplementedError(
-      "Subslice computation_origin is not supported.");
+  return GlobalDeviceId(out_global_device_id);
 }
 
 std::unique_ptr<ScopedAsyncTrackingEvent>

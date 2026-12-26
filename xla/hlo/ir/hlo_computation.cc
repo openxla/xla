@@ -25,6 +25,7 @@ limitations under the License.
 #include <queue>
 #include <stack>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -61,7 +62,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_schedule.h"
 #include "xla/hlo/ir/ptrvec.h"
 #include "xla/hlo/parser/hlo_lexer.h"
-#include "xla/literal.h"
 #include "xla/printer.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_module_config.h"
@@ -89,7 +89,7 @@ namespace {
 // To avoid allocating a heap hash map for the common case where a computation
 // has at most one caller instruction, `callers_` stores either a direct
 // `HloInstruction*` (tagged with `kHloInstruction`) or a heap-allocated
-// `absl::flat_hash_map<const HloInstruction*, int>*` (tagged with
+// `absl::flat_hash_map<HloInstruction*, int>*` (tagged with
 // `kCallerCountHashMap`) in the pointer bits, using the lowest bit as tag.
 enum class CallersType : uint8_t {
   kHloInstruction = 0,
@@ -380,17 +380,15 @@ void HloComputation::AddCallee(HloInstruction* caller, HloComputation* callee) {
 
   if (auto* map = callee->GetCallersMap()) {
     ++(*map)[caller];
-  } else if (callee->callers_ == 0) {
-    callee->callers_ = reinterpret_cast<uintptr_t>(caller);
-  } else {
+  } else if (HloInstruction* current_caller = callee->GetInlineCaller()) {
     // Convert the single instruction to a map.
-    auto* current_caller = reinterpret_cast<const HloInstruction*>(
-        callee->callers_ & ~kCallerTypeMask);
-    auto* map = new absl::flat_hash_map<const HloInstruction*, int>();
+    auto* map = new absl::flat_hash_map<HloInstruction*, int>();
     (*map)[current_caller] = 1;
     ++(*map)[caller];
     callee->callers_ = reinterpret_cast<uintptr_t>(map) |
                        static_cast<uintptr_t>(CallersType::kCallerCountHashMap);
+  } else {
+    callee->callers_ = reinterpret_cast<uintptr_t>(caller);
   }
 
   if (parent() != nullptr && callee->parent() == parent()) {
@@ -417,7 +415,11 @@ void HloComputation::RemoveCallee(HloInstruction* caller,
     CHECK(it != map->end())
         << "Attempted to remove a caller " << caller->name()
         << " that did not call the computation " << name() << ".";
+    CHECK_GT(it->second, 0);
     --it->second;
+    if (it->second == 0) {
+      map->erase(it);
+    }
     // We don't convert back to the inline representation, since this case
     // should be rare.
   }
@@ -438,6 +440,14 @@ const absl::flat_hash_map<HloInstruction*, int>* HloComputation::GetCallersMap()
       CallersType::kCallerCountHashMap) {
     return reinterpret_cast<const absl::flat_hash_map<HloInstruction*, int>*>(
         callers_ & ~kCallerTypeMask);
+  }
+  return nullptr;
+}
+
+HloInstruction* HloComputation::GetInlineCaller() const {
+  if (static_cast<CallersType>(callers_ & kCallerTypeMask) ==
+      CallersType::kHloInstruction) {
+    return reinterpret_cast<HloInstruction*>(callers_ & ~kCallerTypeMask);
   }
   return nullptr;
 }
@@ -894,11 +904,11 @@ absl::Status HloComputation::RemoveInstructionImpl(HloInstruction* instruction,
   instruction->MarkAsDead();
   instruction->set_parent(nullptr);
 
-  // If this instruction is a constant, clear the literal eagerly instead of
+  // If this instruction is a constant, drop the literal eagerly instead of
   // waiting for the instruction to be deleted in Cleanup(). This greatly
   // reduces the peak heap memory during constant folding.
   if (auto constant = DynCast<HloConstantInstruction>(instruction)) {
-    *constant->mutable_literal() = Literal();
+    constant->DropLiteral();
   }
   // Leave a hole: this is no longer part of "instructions()"
   info->inst_ = nullptr;
@@ -2591,8 +2601,26 @@ bool HloComputation::IsRestrictedAsyncComputation() const {
          !IsCollectivesGroupComputation(this);
 }
 
+bool HloComputation::HasCallerWithOpcode(
+    absl::Span<const HloOpcode> opcodes) const {
+  if (const absl::flat_hash_map<HloInstruction*, int>* map = GetCallersMap()) {
+    // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+    for (const auto [instr, count] : *map) {
+      CHECK_GT(count, 0);
+      if (absl::c_linear_search(opcodes, instr->opcode())) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (HloInstruction* instr = GetInlineCaller()) {
+    return absl::c_linear_search(opcodes, instr->opcode());
+  }
+  return false;
+}
+
 bool HloComputation::IsFusionComputation() const {
-  return !caller_instructions(HloOpcode::kFusion).empty();
+  return HasCallerWithOpcode({HloOpcode::kFusion});
 }
 
 HloInstruction* HloComputation::FusionInstruction() const {
@@ -2601,9 +2629,8 @@ HloInstruction* HloComputation::FusionInstruction() const {
 }
 
 bool HloComputation::IsAsyncComputation() const {
-  return !caller_instructions(HloOpcode::kAsyncStart).empty() ||
-         !caller_instructions(HloOpcode::kAsyncDone).empty() ||
-         !caller_instructions(HloOpcode::kAsyncUpdate).empty();
+  return HasCallerWithOpcode(
+      {HloOpcode::kAsyncStart, HloOpcode::kAsyncDone, HloOpcode::kAsyncUpdate});
 }
 
 bool HloComputation::OnlyContainsSendRecv() const {
@@ -2614,33 +2641,47 @@ bool HloComputation::OnlyContainsSendRecv() const {
   });
 }
 
-// The returned callers are in no particular order.
 absl::InlinedVector<HloInstruction*, 1> HloComputation::caller_instructions(
     std::optional<HloOpcode> caller_opcode) const {
   if (const absl::flat_hash_map<HloInstruction*, int>* map = GetCallersMap()) {
     absl::InlinedVector<HloInstruction*, 1> result;
+    if (!caller_opcode.has_value()) {
+      result.reserve(map->size());
+    }
     // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
     for (const auto [instr, count] : *map) {
-      if (count == 0) {
-        continue;
-      }
+      CHECK_GT(count, 0);
       if (!caller_opcode.has_value() || instr->opcode() == *caller_opcode) {
         result.push_back(instr);
       }
     }
+    if (result.size() > 1) {
+      absl::c_sort(result, [](const HloInstruction* lhs,
+                              const HloInstruction* rhs) {
+        return std::tuple(lhs->parent()->unique_id(), lhs->local_id(), lhs) <
+               std::tuple(rhs->parent()->unique_id(), rhs->local_id(), rhs);
+      });
+    }
     return result;
   }
 
-  if (callers_ == 0) {
-    return {};
-  }
-
-  auto* instr = reinterpret_cast<HloInstruction*>(callers_ & ~kCallerTypeMask);
-  if (!caller_opcode.has_value() || instr->opcode() == *caller_opcode) {
-    return {instr};
+  if (HloInstruction* instr = GetInlineCaller()) {
+    if (!caller_opcode.has_value() || instr->opcode() == *caller_opcode) {
+      return {instr};
+    }
   }
 
   return {};
+}
+
+int64_t HloComputation::caller_instruction_count() const {
+  if (const absl::flat_hash_map<HloInstruction*, int>* map = GetCallersMap()) {
+    return map->size();
+  }
+  if (GetInlineCaller()) {
+    return 1;
+  }
+  return 0;
 }
 
 std::optional<HloInstruction*> HloComputation::GetUniqueCaller(

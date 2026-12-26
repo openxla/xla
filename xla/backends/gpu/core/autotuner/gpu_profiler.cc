@@ -40,13 +40,15 @@ limitations under the License.
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
-#include "xla/backends/core/autotuner/profiler.h"
 #include "xla/backends/gpu/core/autotuner/redzone_buffers.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/runtime/buffer_comparator.h"
 #include "xla/backends/gpu/runtime/gpu_executable.h"
 #include "xla/backends/gpu/runtime/gpu_executable_run_options.h"
+#include "xla/backends/gpu/runtime/stream_executor_util.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk_executor.h"
+#include "xla/core/autotuner/profiler.h"
 #include "xla/executable_run_options.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -57,8 +59,6 @@ limitations under the License.
 #include "xla/runtime/buffer_use.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/executable.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/stream_executor_util.h"
 #include "xla/service/maybe_owning_device_address.h"
 #include "xla/service/service_executable_run_options.h"
 #include "xla/service/shaped_buffer.h"
@@ -703,6 +703,24 @@ absl::Status GpuProfiler::CheckOutputBuffer(ScopedShapedBuffer& output,
             "Output buffer does not match reference buffer at leaf index %s.",
             index.ToString()));
       });
+}
+
+void GpuProfiler::DestroyExecutable(std::unique_ptr<Executable> executable) {
+  // There is nothing to destroy, so do not wait for the GPU lock.
+  if (executable == nullptr) {
+    return;
+  }
+  // Destroying an executable that has run unloads its device modules. While a
+  // timed run on another thread is in progress, the unload blocks inside the
+  // driver, and it blocks the timed run in turn until the delay kernel of that
+  // run times out. Timed runs hold the GPU mutex exclusively, so a shared lock
+  // keeps the unload out of them.
+  //
+  // Buffers that are released while profiling (outputs of the warm-up and
+  // timed runs, input buffers) are not handled here. They go back to
+  // `allocator_` without the GPU lock.
+  absl::ReaderMutexLock gpu_lock(GetGpuMutex(stream_executor_));
+  executable.reset();
 }
 
 }  // namespace gpu

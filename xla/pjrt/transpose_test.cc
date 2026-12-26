@@ -44,6 +44,7 @@ limitations under the License.
 #include "absl/numeric/int128.h"
 #include "absl/random/random.h"
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
@@ -1162,12 +1163,15 @@ struct RandomTransposeTestCase {
   bool use_execute_chunk;
   std::optional<int> src_bits_per_element;
   std::optional<int> dest_bits_per_element;
+  bool chunk_leading_dim_as_planes;
+  int64_t chunk_alignment_bytes;
 
   RandomTransposeTestCase(TransposeTestCase tc, int es, int p,
                           TransposePlan::Transformation t,
                           TransposePlan::ChunkContiguity c, bool u,
                           std::optional<int> src_bits = std::nullopt,
-                          std::optional<int> dst_bits = std::nullopt)
+                          std::optional<int> dst_bits = std::nullopt,
+                          bool planes = false, int64_t chunk_align = 1)
       : test_case(std::move(tc)),
         elem_size(es),
         parallelism(p),
@@ -1175,7 +1179,9 @@ struct RandomTransposeTestCase {
         chunk_contiguity(c),
         use_execute_chunk(u),
         src_bits_per_element(src_bits),
-        dest_bits_per_element(dst_bits) {}
+        dest_bits_per_element(dst_bits),
+        chunk_leading_dim_as_planes(planes),
+        chunk_alignment_bytes(chunk_align) {}
 
   std::string ToString() const {
     std::string s = absl::StrFormat(
@@ -1188,6 +1194,12 @@ struct RandomTransposeTestCase {
     }
     if (dest_bits_per_element.has_value()) {
       absl::StrAppendFormat(&s, ",dst_bits=%d", *dest_bits_per_element);
+    }
+    if (chunk_leading_dim_as_planes) {
+      absl::StrAppend(&s, ",planes=1");
+    }
+    if (chunk_alignment_bytes > 1) {
+      absl::StrAppendFormat(&s, ",align=%d", chunk_alignment_bytes);
     }
     return s;
   }
@@ -1517,16 +1529,58 @@ std::vector<RandomTransposeTestCase> GetRandomTransposeTestCases() {
       auto chunk_contiguity = static_cast<TransposePlan::ChunkContiguity>(
           absl::Uniform<int>(bitgen, 0, 3));
       bool use_execute_chunk = absl::Bernoulli(bitgen, 0.5);
+      bool chunk_leading_dim_as_planes = false;
+      if (rank >= 1 &&
+          chunk_contiguity != TransposePlan::ChunkContiguity::kNone &&
+          !src_bits.has_value() && !dst_bits.has_value() &&
+          !(chunk_contiguity == TransposePlan::ChunkContiguity::kInput &&
+            !striding.empty()) &&
+          absl::Bernoulli(bitgen, 0.35)) {
+        const bool out_planes =
+            chunk_contiguity == TransposePlan::ChunkContiguity::kOutput;
+        const int a_dim = out_planes ? static_cast<int>(permutation[0]) : 0;
+        const int b_dim =
+            out_planes ? 0
+                       : static_cast<int>(InversePermutation(permutation)[0]);
+        auto is_tiled = [&](absl::Span<const int64_t> shape,
+                            const std::vector<std::vector<int64_t>>& tilings,
+                            int d) {
+          if (tilings.empty()) {
+            return false;
+          }
+          return absl::c_any_of(ExpandTiling(shape, tilings, elem_size),
+                                [d](const ExpandedAxis& a) {
+                                  return a.dim == d && a.is_inner &&
+                                         a.extent > 1;
+                                });
+        };
+        if (!is_tiled(dims, input_tilings, a_dim) &&
+            !is_tiled(output_dims, output_tilings, b_dim)) {
+          chunk_leading_dim_as_planes = true;
+          use_execute_chunk = true;
+        }
+      }
       std::optional<uint8_t> tile_padding;
       if (absl::Bernoulli(bitgen, 0.5)) {
         tile_padding = absl::Uniform<uint8_t>(bitgen);
+      }
+      int64_t chunk_alignment_bytes = 1;
+      if (chunk_contiguity != TransposePlan::ChunkContiguity::kNone &&
+          !(chunk_contiguity == TransposePlan::ChunkContiguity::kInput &&
+            !striding.empty()) &&
+          absl::Bernoulli(bitgen, 0.35)) {
+        static constexpr int64_t kAlignments[] = {16, 32, 64, 512, 1024};
+        chunk_alignment_bytes =
+            kAlignments[absl::Uniform<int>(bitgen, 0, std::size(kAlignments))];
+        use_execute_chunk = true;
       }
 
       cases.push_back(RandomTransposeTestCase(
           TransposeTestCase::MultiLevel(dims, permutation, input_tilings,
                                         output_tilings, striding, tile_padding),
           elem_size, parallelism, transformation, chunk_contiguity,
-          use_execute_chunk, src_bits, dst_bits));
+          use_execute_chunk, src_bits, dst_bits, chunk_leading_dim_as_planes,
+          chunk_alignment_bytes));
       valid = true;
     }
   }
@@ -1540,7 +1594,9 @@ void ExecuteTestWithT(const TransposeTestCase& test, int parallelism,
                       bool use_execute_chunk,
                       std::optional<int> src_bits_per_element = std::nullopt,
                       std::optional<int> dest_bits_per_element = std::nullopt,
-                      std::optional<int> expected_parallelism = std::nullopt) {
+                      std::optional<int> expected_parallelism = std::nullopt,
+                      bool chunk_leading_dim_as_planes = false,
+                      int64_t chunk_alignment_bytes = 1) {
   const std::optional<int> dest_bits = dest_bits_per_element.has_value()
                                            ? dest_bits_per_element
                                            : test.dest_bits_per_element;
@@ -1573,6 +1629,8 @@ void ExecuteTestWithT(const TransposeTestCase& test, int parallelism,
   options.dest_bits_per_element = dest_bits;
   options.num_threads = parallelism;
   options.chunk_contiguity = chunk_contiguity;
+  options.chunk_leading_dim_as_planes = chunk_leading_dim_as_planes;
+  options.chunk_alignment_bytes = chunk_alignment_bytes;
   options.tile_padding = test.tile_padding;
   TF_ASSERT_OK_AND_ASSIGN(auto plan, TransposePlan::Create(options));
   if (expected_parallelism.has_value()) {
@@ -1761,6 +1819,8 @@ void ExecuteTestWithT(const TransposeTestCase& test, int parallelism,
 
   if (use_execute_chunk) {
     int num_chunks = plan->Parallelism();
+    const int num_planes = plan->NumChunkPlanes();
+    const int64_t plane_stride = plan->ChunkPlaneStrideBytes();
     int64_t input_total = raw_input_total;
     int64_t output_total = raw_output_elems * static_cast<int64_t>(sizeof(T));
 
@@ -1768,19 +1828,45 @@ void ExecuteTestWithT(const TransposeTestCase& test, int parallelism,
     bool has_non_default_striding = !test.input_striding.empty();
     if (chunk_contiguity == TransposePlan::ChunkContiguity::kInput &&
         !has_non_default_striding) {
+      if (chunk_leading_dim_as_planes) {
+        EXPECT_EQ(num_planes, test.dims[0]);
+        EXPECT_EQ(num_planes * plane_stride, input_total);
+      }
+      const int64_t expected_total =
+          chunk_leading_dim_as_planes ? plane_stride : input_total;
       int64_t sum = 0;
       for (int i = 0; i < num_chunks; ++i) {
+        if (chunk_alignment_bytes > 1) {
+          EXPECT_EQ(plan->InputChunkOffsetBytes(i) % chunk_alignment_bytes, 0);
+          if (i + 1 < num_chunks ||
+              expected_total % chunk_alignment_bytes == 0) {
+            EXPECT_EQ(plan->InputChunkSizeBytes(i) % chunk_alignment_bytes, 0);
+          }
+        }
         sum += plan->InputChunkSizeBytes(i);
       }
-      EXPECT_EQ(sum, input_total);
+      EXPECT_EQ(sum, expected_total);
     }
     if (chunk_contiguity == TransposePlan::ChunkContiguity::kOutput) {
+      if (chunk_leading_dim_as_planes) {
+        EXPECT_EQ(num_planes, output_dims[0]);
+        EXPECT_EQ(num_planes * plane_stride, output_total);
+      }
+      const int64_t expected_total =
+          chunk_leading_dim_as_planes ? plane_stride : output_total;
       int64_t sum = 0;
       for (int i = 0; i < num_chunks; ++i) {
         EXPECT_EQ(plan->OutputChunkOffsetBytes(i), sum);
+        if (chunk_alignment_bytes > 1) {
+          EXPECT_EQ(plan->OutputChunkOffsetBytes(i) % chunk_alignment_bytes, 0);
+          if (i + 1 < num_chunks ||
+              expected_total % chunk_alignment_bytes == 0) {
+            EXPECT_EQ(plan->OutputChunkSizeBytes(i) % chunk_alignment_bytes, 0);
+          }
+        }
         sum += plan->OutputChunkSizeBytes(i);
       }
-      EXPECT_EQ(sum, output_total);
+      EXPECT_EQ(sum, expected_total);
     }
 
     int64_t max_input_chunk_bytes = 0;
@@ -1794,27 +1880,39 @@ void ExecuteTestWithT(const TransposeTestCase& test, int parallelism,
       max_input_chunk_bytes = std::max(max_input_chunk_bytes, input_bytes);
       max_output_chunk_bytes = std::max(max_output_chunk_bytes, output_bytes);
 
-      std::vector<char> input_temp(input_bytes);
+      const bool input_planes =
+          chunk_leading_dim_as_planes &&
+          chunk_contiguity == TransposePlan::ChunkContiguity::kInput;
+      const int in_planes = input_planes ? num_planes : 1;
+      std::vector<char> input_temp(in_planes * input_bytes);
       if (input_bytes > 0) {
-        std::memcpy(input_temp.data(),
-                    raw_input_data + raw_input_base_offset + input_offset,
-                    input_bytes);
+        for (int p = 0; p < in_planes; ++p) {
+          std::memcpy(input_temp.data() + p * input_bytes,
+                      raw_input_data + raw_input_base_offset +
+                          p * plane_stride + input_offset,
+                      input_bytes);
+        }
       }
 
       if (chunk_contiguity == TransposePlan::ChunkContiguity::kOutput) {
-        std::vector<char> output_temp(output_bytes + 2 * kChunkGuardBytes,
+        const int out_planes = chunk_leading_dim_as_planes ? num_planes : 1;
+        const int64_t slot_bytes = out_planes * output_bytes;
+        std::vector<char> output_temp(slot_bytes + 2 * kChunkGuardBytes,
                                       static_cast<char>(guard_byte));
         std::memset(output_temp.data() + kChunkGuardBytes, init_byte,
-                    output_bytes);
+                    slot_bytes);
         plan->ExecuteChunk(chunk, input_temp.data(),
                            output_temp.data() + kChunkGuardBytes,
                            /*input_is_global=*/false,
                            /*output_is_global=*/false);
         check_guard_bytes(output_temp.data(), kChunkGuardBytes, guard_byte);
-        check_guard_bytes(output_temp.data() + kChunkGuardBytes + output_bytes,
+        check_guard_bytes(output_temp.data() + kChunkGuardBytes + slot_bytes,
                           kChunkGuardBytes, guard_byte);
-        std::memcpy(output_ptr + output_offset,
-                    output_temp.data() + kChunkGuardBytes, output_bytes);
+        for (int p = 0; p < out_planes; ++p) {
+          std::memcpy(output_ptr + p * plane_stride + output_offset,
+                      output_temp.data() + kChunkGuardBytes + p * output_bytes,
+                      output_bytes);
+        }
       } else {
         plan->ExecuteChunk(chunk, input_temp.data(), output_ptr,
                            /*input_is_global=*/false,
@@ -1861,32 +1959,53 @@ void ExecuteTest(const TransposeTestCase& test, int elem_size, int parallelism,
                  TransposePlan::ChunkContiguity chunk_contiguity,
                  bool use_execute_chunk,
                  std::optional<int> src_bits_per_element = std::nullopt,
-                 std::optional<int> dest_bits_per_element = std::nullopt) {
+                 std::optional<int> dest_bits_per_element = std::nullopt,
+                 bool chunk_leading_dim_as_planes = false,
+                 int64_t chunk_alignment_bytes = 1,
+                 std::optional<int> expected_parallelism = std::nullopt) {
   switch (elem_size) {
     case 1:
-      ExecuteTestWithT<int8_t>(test, parallelism, transformation,
-                               chunk_contiguity, use_execute_chunk,
-                               src_bits_per_element, dest_bits_per_element);
+      ExecuteTestWithT<int8_t>(
+          test, parallelism, transformation, chunk_contiguity,
+          use_execute_chunk, src_bits_per_element, dest_bits_per_element,
+          expected_parallelism, chunk_leading_dim_as_planes,
+          chunk_alignment_bytes);
       break;
     case 2:
       CHECK(!src_bits_per_element && !dest_bits_per_element);
-      ExecuteTestWithT<int16_t>(test, parallelism, transformation,
-                                chunk_contiguity, use_execute_chunk);
+      ExecuteTestWithT<int16_t>(
+          test, parallelism, transformation, chunk_contiguity,
+          use_execute_chunk,
+          /*src_bits_per_element=*/std::nullopt,
+          /*dest_bits_per_element=*/std::nullopt, expected_parallelism,
+          chunk_leading_dim_as_planes, chunk_alignment_bytes);
       break;
     case 4:
       CHECK(!src_bits_per_element && !dest_bits_per_element);
-      ExecuteTestWithT<int32_t>(test, parallelism, transformation,
-                                chunk_contiguity, use_execute_chunk);
+      ExecuteTestWithT<int32_t>(
+          test, parallelism, transformation, chunk_contiguity,
+          use_execute_chunk,
+          /*src_bits_per_element=*/std::nullopt,
+          /*dest_bits_per_element=*/std::nullopt, expected_parallelism,
+          chunk_leading_dim_as_planes, chunk_alignment_bytes);
       break;
     case 8:
       CHECK(!src_bits_per_element && !dest_bits_per_element);
-      ExecuteTestWithT<int64_t>(test, parallelism, transformation,
-                                chunk_contiguity, use_execute_chunk);
+      ExecuteTestWithT<int64_t>(
+          test, parallelism, transformation, chunk_contiguity,
+          use_execute_chunk,
+          /*src_bits_per_element=*/std::nullopt,
+          /*dest_bits_per_element=*/std::nullopt, expected_parallelism,
+          chunk_leading_dim_as_planes, chunk_alignment_bytes);
       break;
     case 16:
       CHECK(!src_bits_per_element && !dest_bits_per_element);
-      ExecuteTestWithT<absl::int128>(test, parallelism, transformation,
-                                     chunk_contiguity, use_execute_chunk);
+      ExecuteTestWithT<absl::int128>(
+          test, parallelism, transformation, chunk_contiguity,
+          use_execute_chunk,
+          /*src_bits_per_element=*/std::nullopt,
+          /*dest_bits_per_element=*/std::nullopt, expected_parallelism,
+          chunk_leading_dim_as_planes, chunk_alignment_bytes);
       break;
     default:
       LOG(FATAL) << "Unsupported elem_size: " << elem_size;
@@ -2086,7 +2205,8 @@ TEST_P(RandomTransposeTest, RandomTranspose) {
   ExecuteTest(test.test_case, test.elem_size, test.parallelism,
               test.transformation, test.chunk_contiguity,
               test.use_execute_chunk, test.src_bits_per_element,
-              test.dest_bits_per_element);
+              test.dest_bits_per_element, test.chunk_leading_dim_as_planes,
+              test.chunk_alignment_bytes);
 }
 
 INSTANTIATE_TEST_SUITE_P(RandomTransposeTestInstance, RandomTransposeTest,
@@ -2746,6 +2866,112 @@ TEST(TransposePlanCache, Basics) {
   EXPECT_EQ(p_pad_ff, p_pad_ff_again);
 }
 
+class ThreadSafeTransposePlanCacheTest : public testing::TestWithParam<int> {};
+
+TEST_P(ThreadSafeTransposePlanCacheTest, ConcurrentGetOrCreate) {
+  const int num_shards = GetParam();
+  constexpr int kNumThreads = 8;
+  constexpr int kIterations = 100;
+
+  // High-capacity cache: concurrent callers racing on misses and subsequent
+  // hits for the same keys should converge on identical cached plan instances.
+  {
+    ThreadSafeTransposePlanCache cache(/*capacity=*/128, num_shards);
+    const std::vector<int64_t> dims = {4, 5, 6};
+    const std::array<std::array<int64_t, 3>, 4> perms = {
+        std::array<int64_t, 3>{2, 1, 0},
+        std::array<int64_t, 3>{1, 2, 0},
+        std::array<int64_t, 3>{0, 2, 1},
+        std::array<int64_t, 3>{2, 0, 1},
+    };
+    std::vector<std::array<std::shared_ptr<TransposePlan>, 4>> observed(
+        kNumThreads);
+    std::vector<std::unique_ptr<tsl::Thread>> threads;
+    threads.reserve(kNumThreads);
+    for (int t = 0; t < kNumThreads; ++t) {
+      threads.emplace_back(tsl::Env::Default()->StartThread(
+          {}, "transpose_cache_hit_worker", [&, t]() {
+            for (int iter = 0; iter < kIterations; ++iter) {
+              for (int p = 0; p < static_cast<int>(perms.size()); ++p) {
+                TransposePlan::Options o;
+                o.elem_size_in_bytes = 4;
+                o.dims = dims;
+                o.permutation = perms[p];
+                ASSERT_OK_AND_ASSIGN(std::shared_ptr<TransposePlan> plan,
+                                     cache.GetOrCreate(o));
+                if (iter == 0) {
+                  observed[t][p] = plan;
+                } else {
+                  EXPECT_EQ(observed[t][p].get(), plan.get());
+                }
+              }
+            }
+          }));
+    }
+    threads.clear();
+
+    for (int p = 0; p < static_cast<int>(perms.size()); ++p) {
+      ASSERT_NE(observed[0][p], nullptr);
+      for (int t = 1; t < kNumThreads; ++t) {
+        EXPECT_EQ(observed[0][p].get(), observed[t][p].get());
+      }
+    }
+  }
+
+  // Distinct-key misses + small-capacity eviction stress.
+  {
+    ThreadSafeTransposePlanCache cache(/*capacity=*/std::max(2, num_shards * 2),
+                                       num_shards);
+    const std::array<int64_t, 3> perm = {2, 1, 0};
+    std::vector<std::unique_ptr<tsl::Thread>> threads;
+    threads.reserve(kNumThreads);
+    for (int t = 0; t < kNumThreads; ++t) {
+      threads.emplace_back(tsl::Env::Default()->StartThread(
+          {}, "transpose_cache_evict_worker", [&, t]() {
+            for (int iter = 0; iter < kIterations; ++iter) {
+              const std::array<int64_t, 3> dims = {2 + ((t + iter) % 6),
+                                                   3 + (iter % 4), 4 + (t % 3)};
+              TransposePlan::Options o;
+              o.elem_size_in_bytes = 4;
+              o.dims = dims;
+              o.permutation = perm;
+              ASSERT_OK_AND_ASSIGN(std::shared_ptr<TransposePlan> plan,
+                                   cache.GetOrCreate(o));
+              EXPECT_EQ(plan->ElemSizeInBytes(), 4);
+              EXPECT_EQ(plan->InputNumElems(), dims[0] * dims[1] * dims[2]);
+            }
+          }));
+    }
+    threads.clear();
+  }
+}
+
+TEST_P(ThreadSafeTransposePlanCacheTest, ConcurrentGetOrCreateError) {
+  const int num_shards = GetParam();
+  constexpr int kNumThreads = 8;
+  ThreadSafeTransposePlanCache cache(/*capacity=*/16, num_shards);
+  const std::vector<int64_t> dims = {4, 5, 6};
+  const std::vector<int64_t> invalid_perm = {0, 0, 1};
+  std::vector<std::unique_ptr<tsl::Thread>> threads;
+  threads.reserve(kNumThreads);
+  for (int t = 0; t < kNumThreads; ++t) {
+    threads.emplace_back(tsl::Env::Default()->StartThread(
+        {}, "transpose_cache_error_worker", [&]() {
+          TransposePlan::Options o;
+          o.elem_size_in_bytes = 4;
+          o.dims = dims;
+          o.permutation = invalid_perm;
+          EXPECT_THAT(
+              cache.GetOrCreate(o),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+        }));
+  }
+  threads.clear();
+}
+
+INSTANTIATE_TEST_SUITE_P(ShardCounts, ThreadSafeTransposePlanCacheTest,
+                         testing::Values(1, 16));
+
 void TestPackIntN(int bits_per_element, absl::Span<const int64_t> dims,
                   absl::Span<const int64_t> permutation,
                   absl::Span<const int64_t> input_tiling = {},
@@ -2807,8 +3033,8 @@ TEST(TransposeTest, PackInt4_2D) {
                TransposePlan::ChunkContiguity::kOutput, std::nullopt,
                /*tile_padding=*/uint8_t{0x0a});
   // Innermost output dimension splits only at byte boundaries (multiples of
-  // loop.inc = elements_per_byte on the memcpy path, or macro-block size on the
-  // microkernel path).
+  // loop.chunk_step = elements_per_byte on the memcpy path, or macro-block size
+  // on the microkernel path).
   TestPackIntN(4, /*dims=*/{1, 6}, /*permutation=*/{0, 1},
                /*input_tiling=*/{}, /*output_tiling=*/{},
                /*input_striding=*/{}, /*num_threads=*/6,
@@ -4425,6 +4651,216 @@ TEST(TransposeTest, MultiLevelValidationAndCacheKey) {
   ASSERT_OK_AND_ASSIGN(auto pu1, cache.GetOrCreate(u1));
   ASSERT_OK_AND_ASSIGN(auto pu2, cache.GetOrCreate(u2));
   EXPECT_NE(pu1, pu2);
+
+  // `chunk_leading_dim_as_planes` validation and cache-key distinction.
+  using CC = TransposePlan::ChunkContiguity;
+  const std::vector<int64_t> plane_dims = {2, 8, 16};
+  const std::vector<int64_t> plane_perm = {0, 1, 2};
+  const std::vector<int64_t> plane_strides = {512, 64, 4};
+  auto bad_plane = [&](TransposePlan::Options o) {
+    if (o.elem_size_in_bytes == 0) {
+      o.elem_size_in_bytes = 4;
+    }
+    if (o.dims.empty() && o.permutation.empty()) {
+      o.dims = plane_dims;
+      o.permutation = plane_perm;
+    }
+    o.chunk_leading_dim_as_planes = true;
+    return TransposePlan::Create(o).status().code();
+  };
+  EXPECT_EQ(TransposePlan::Create({.elem_size_in_bytes = 4,
+                                   .chunk_contiguity = CC::kOutput,
+                                   .chunk_leading_dim_as_planes = true})
+                .status()
+                .code(),
+            absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(bad_plane({}), absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(bad_plane({.input_striding = TransposePlan::Striding{plane_strides},
+                       .chunk_contiguity = CC::kInput}),
+            absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(bad_plane({.output_tiling = {TransposePlan::Tiling{plane_dims}},
+                       .chunk_contiguity = CC::kOutput}),
+            absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(bad_plane({.elem_size_in_bytes = 1,
+                       .dest_bits_per_element = 4,
+                       .chunk_contiguity = CC::kOutput}),
+            absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(bad_plane({.elem_size_in_bytes = 1,
+                       .src_bits_per_element = 4,
+                       .chunk_contiguity = CC::kInput}),
+            absl::StatusCode::kInvalidArgument);
+  TransposePlan::Options pl1{.elem_size_in_bytes = 4,
+                             .dims = plane_dims,
+                             .permutation = plane_perm,
+                             .num_threads = 2,
+                             .chunk_contiguity = CC::kOutput,
+                             .chunk_leading_dim_as_planes = false};
+  TransposePlan::Options pl2 = pl1;
+  pl2.chunk_leading_dim_as_planes = true;
+  ASSERT_OK_AND_ASSIGN(auto ppl1, cache.GetOrCreate(pl1));
+  ASSERT_OK_AND_ASSIGN(auto ppl2, cache.GetOrCreate(pl2));
+  EXPECT_NE(ppl1, ppl2);
 }
+
+TEST(TransposeTest, ChunkAlignmentValidationAndCacheKey) {
+  using CC = TransposePlan::ChunkContiguity;
+  const int64_t dims[] = {2, 8, 16};
+  const int64_t perm[] = {0, 1, 2};
+  const std::vector<int64_t> strides = {512, 64, 4};
+  EXPECT_EQ(TransposePlan::Create({.elem_size_in_bytes = 4,
+                                   .dims = dims,
+                                   .permutation = perm,
+                                   .chunk_contiguity = CC::kOutput,
+                                   .chunk_alignment_bytes = 0})
+                .status()
+                .code(),
+            absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(TransposePlan::Create({.elem_size_in_bytes = 4,
+                                   .dims = dims,
+                                   .permutation = perm,
+                                   .chunk_contiguity = CC::kNone,
+                                   .chunk_alignment_bytes = 64})
+                .status()
+                .code(),
+            absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(
+      TransposePlan::Create({.elem_size_in_bytes = 4,
+                             .dims = dims,
+                             .permutation = perm,
+                             .input_striding = TransposePlan::Striding{strides},
+                             .chunk_contiguity = CC::kInput,
+                             .chunk_alignment_bytes = 64})
+          .status()
+          .code(),
+      absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(TransposePlan::Create({.elem_size_in_bytes = 4,
+                                   .dims = dims,
+                                   .permutation = perm,
+                                   .chunk_contiguity = CC::kOutput,
+                                   .chunk_alignment_bytes = 64 * 1024})
+                .status()
+                .code(),
+            absl::StatusCode::kInvalidArgument);
+
+  TransposePlanCache cache(8);
+  TransposePlan::Options al1{.elem_size_in_bytes = 4,
+                             .dims = dims,
+                             .permutation = perm,
+                             .num_threads = 2,
+                             .chunk_contiguity = CC::kOutput,
+                             .chunk_alignment_bytes = 64};
+  TransposePlan::Options al2 = al1;
+  al2.chunk_alignment_bytes = 128;
+  ASSERT_OK_AND_ASSIGN(auto pal1, cache.GetOrCreate(al1));
+  ASSERT_OK_AND_ASSIGN(auto pal2, cache.GetOrCreate(al2));
+  EXPECT_NE(pal1, pal2);
+}
+
+struct ChunkAlignmentCase {
+  TransposeTestCase test_case;
+  int elem_size;
+  int num_threads;
+  TransposePlan::ChunkContiguity chunk_contiguity;
+  int64_t chunk_alignment_bytes;
+  std::optional<int> src_bits_per_element;
+  std::optional<int> dest_bits_per_element;
+  std::optional<int> expected_parallelism;
+};
+
+class ChunkAlignmentTransposeTest
+    : public ::testing::TestWithParam<ChunkAlignmentCase> {};
+
+TEST_P(ChunkAlignmentTransposeTest, ExecuteChunk) {
+  const ChunkAlignmentCase& tc = GetParam();
+  ExecuteTest(tc.test_case, tc.elem_size, tc.num_threads,
+              TransposePlan::Transformation::kNone, tc.chunk_contiguity,
+              /*use_execute_chunk=*/true, tc.src_bits_per_element,
+              tc.dest_bits_per_element, /*chunk_leading_dim_as_planes=*/false,
+              tc.chunk_alignment_bytes, tc.expected_parallelism);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ChunkAlignment, ChunkAlignmentTransposeTest,
+    ::testing::Values(
+        // Coalesced (2, 15) = 30 slices of odd-512 B stride splits 16 + 14.
+        ChunkAlignmentCase{
+            TransposeTestCase::MultiLevel({2, 15, 126, 257}, {0, 1, 2, 3}, {},
+                                          {{2, 128}, {2, 1}}, {}, uint8_t{0}),
+            /*elem_size=*/2, /*num_threads=*/2,
+            TransposePlan::ChunkContiguity::kOutput, 1024, std::nullopt,
+            std::nullopt, /*expected_parallelism=*/2},
+        // Uncoalesceable outer dim of extent 2 with odd-512 B stride degrades
+        // to 1 chunk.
+        ChunkAlignmentCase{
+            TransposeTestCase::MultiLevel({15, 2, 126, 257}, {1, 0, 2, 3}, {},
+                                          {{2, 128}, {2, 1}}, {}, uint8_t{0}),
+            /*elem_size=*/2, /*num_threads=*/2,
+            TransposePlan::ChunkContiguity::kOutput, 1024, std::nullopt,
+            std::nullopt, /*expected_parallelism=*/1},
+        // Sub-byte packed S4 on contiguous output (512 B tiles -> step 2).
+        ChunkAlignmentCase{
+            TransposeTestCase::MultiLevel({10, 128, 384}, {0, 1, 2}, {},
+                                          {{8, 128}, {8, 1}}, {}, uint8_t{0}),
+            /*elem_size=*/1, /*num_threads=*/4,
+            TransposePlan::ChunkContiguity::kOutput, 1024, std::nullopt, 4,
+            /*expected_parallelism=*/std::nullopt},
+        // Sub-byte unpacked S4 on contiguous input with odd-512 B remainder.
+        ChunkAlignmentCase{
+            TransposeTestCase::MultiLevel({9, 8, 128}, {0, 1, 2},
+                                          {{8, 128}, {8, 1}}, {}),
+            /*elem_size=*/1, /*num_threads=*/3,
+            TransposePlan::ChunkContiguity::kInput, 1024, 4, std::nullopt,
+            /*expected_parallelism=*/3}));
+
+struct MultiPlaneCase {
+  TransposeTestCase test_case;
+  TransposePlan::Transformation transformation;
+  TransposePlan::ChunkContiguity chunk_contiguity;
+};
+
+class MultiPlaneChunkedTransposeTest
+    : public ::testing::TestWithParam<MultiPlaneCase> {};
+
+TEST_P(MultiPlaneChunkedTransposeTest, ExecuteChunk) {
+  const MultiPlaneCase& tc = GetParam();
+  ExecuteTest(tc.test_case, sizeof(float), /*parallelism=*/4, tc.transformation,
+              tc.chunk_contiguity, /*use_execute_chunk=*/true,
+              /*src_bits_per_element=*/std::nullopt,
+              /*dest_bits_per_element=*/std::nullopt,
+              /*chunk_leading_dim_as_planes=*/true);
+}
+
+std::vector<MultiPlaneCase> GetMultiPlaneCases() {
+  using CC = TransposePlan::ChunkContiguity;
+  using Xf = TransposePlan::Transformation;
+  return {
+      {TransposeTestCase({12, 13, 130, 2}, {3, 0, 1, 2}, {}, {8, 128}, {},
+                         uint8_t{0}),
+       Xf::kNone, CC::kOutput},
+      {TransposeTestCase({2, 12, 13, 130}, {1, 2, 3, 0}, {8, 128}, {}),
+       Xf::kNone, CC::kInput},
+      {TransposeTestCase({12, 13, 130, 2}, {3, 0, 1, 2}, {}, {8, 128}, {},
+                         uint8_t{0}),
+       Xf::kF64ToEf57, CC::kOutput},
+      {TransposeTestCase({2, 12, 13, 130}, {1, 2, 3, 0}, {8, 128}, {}),
+       Xf::kEf57ToF64, CC::kInput},
+      {TransposeTestCase({12, 13, 130, 4}, {3, 0, 1, 2}, {}, {8, 128}, {},
+                         uint8_t{0}),
+       Xf::kF64ToEf57, CC::kOutput},
+      {TransposeTestCase({4, 12, 13, 130}, {1, 2, 3, 0}, {8, 128}, {}),
+       Xf::kEf57ToF64, CC::kInput},
+      {TransposeTestCase({2061, 2}, {1, 0}, {}, {1024}, {}, uint8_t{0}),
+       Xf::kNone, CC::kOutput},
+      {TransposeTestCase({2, 2061}, {1, 0}, {1024}, {}), Xf::kNone, CC::kInput},
+      {TransposeTestCase({16, 128, 1}, {2, 0, 1}, {}, {8, 128}, {}, uint8_t{0}),
+       Xf::kNone, CC::kOutput},
+      {TransposeTestCase({1, 16, 128}, {1, 2, 0}, {8, 128}, {}), Xf::kNone,
+       CC::kInput},
+  };
+}
+
+INSTANTIATE_TEST_SUITE_P(MultiPlaneChunkedTransposeTestInstance,
+                         MultiPlaneChunkedTransposeTest,
+                         ::testing::ValuesIn(GetMultiPlaneCases()));
 
 }  // namespace xla

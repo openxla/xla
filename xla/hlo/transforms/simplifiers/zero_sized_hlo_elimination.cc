@@ -19,7 +19,6 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "tsl/platform/errors.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -80,9 +79,9 @@ absl::StatusOr<bool> ZeroSizedHloElimination::RunImpl(
       } else if (instruction->opcode() == HloOpcode::kParameter &&
                  !instruction->HasControlDependencies() &&
                  !instruction->IsDead()) {
-        HloInstruction* constant =
-            comp->AddInstruction(HloInstruction::CreateConstant(
-                Literal::CreateFromShape(instruction->shape())));
+        HloInstruction* constant = comp->AddInstruction(
+            HloInstruction::CreateConstant(Literal::CreateFromShape(shape)));
+        constant->copy_sharding(instruction);
         ABSL_RETURN_IF_ERROR(instruction->ReplaceAllUsesWith(constant));
         changed = true;
       }

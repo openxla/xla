@@ -53,6 +53,7 @@ limitations under the License.
 #include "xla/hlo/ir/mesh_and_axis.h"
 #include "xla/hlo/ir/named_sharding.h"
 #include "xla/hlo/ir/tile_assignment.h"
+#include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/testlib/filecheck.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
@@ -189,6 +190,62 @@ TEST_F(ShardyXLATestV2Only,
           "{devices=[2,2,1,2]<=[2,2,2]T(0,2,1) last_tile_dim_replicate}"));
   EXPECT_THAT(module->entry_computation()->root_instruction(),
               op::Sharding("{devices=[2,2,2]<=[8]}"));
+}
+
+TEST_F(ShardyXLATestV2Only, RejectsInvalidCrossProgramPrefetch) {
+  const char* const hloString = R"(
+    HloModule module
+    ENTRY %main {
+      %p0 = f32[8,256] parameter(0)
+      ROOT %neg = f32[8,256] negate(%p0)
+    })";
+
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnUnverifiedModule(hloString));
+    module->AddCrossProgramPrefetch(1337, ShapeIndex{}, 0);
+    EXPECT_THAT(verifier().Run(module.get()),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("out of bounds")));
+    EXPECT_THAT(ShardyXLA(/*runSdyShardingPropagation=*/true).Run(module.get()),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("out of bounds")));
+  }
+
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnUnverifiedModule(hloString));
+    module->AddCrossProgramPrefetch(-1, ShapeIndex{}, 0);
+    EXPECT_THAT(verifier().Run(module.get()),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("out of bounds")));
+    EXPECT_THAT(ShardyXLA(/*runSdyShardingPropagation=*/true).Run(module.get()),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("out of bounds")));
+  }
+
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnUnverifiedModule(hloString));
+    module->AddCrossProgramPrefetch(1, ShapeIndex{}, 0);
+    EXPECT_THAT(verifier().Run(module.get()),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("out of bounds")));
+    EXPECT_THAT(ShardyXLA(/*runSdyShardingPropagation=*/true).Run(module.get()),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("out of bounds")));
+  }
+
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnUnverifiedModule(hloString));
+    module->AddCrossProgramPrefetch(0, ShapeIndex{0}, 0);
+    EXPECT_THAT(verifier().Run(module.get()),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+    EXPECT_THAT(ShardyXLA(/*runSdyShardingPropagation=*/true).Run(module.get()),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("not a valid leaf shape index")));
+  }
 }
 
 namespace {
@@ -941,6 +998,146 @@ TEST_P(ShardyXLATest, ShardMap) {
               op::Sharding("{devices=[4,1,2]<=[8] last_tile_dim_replicate}"));
 }
 
+TEST_P(ShardyXLATest, DeduplicateManualComputations) {
+  const char* const hloString = R"(
+    HloModule sdy_dedup_manual_comp,
+      frontend_attributes={xla.sdy.meshes={mesh = #sdy.mesh<["a"=2, "b"=2]>}}
+
+    xla.sdy.manual_computation_body {
+      %arg0 = f32[4,8] parameter(0)
+      ROOT %add = f32[4,8] add(%arg0, %arg0)
+    }
+
+    xla.sdy.manual_computation_body.1 {
+      %arg0 = f32[4,8] parameter(0)
+      ROOT %mul = f32[4,8] multiply(%arg0, %arg0)
+    }
+
+    ENTRY %main {
+      %p0 = f32[8,8] parameter(0),
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding<@mesh, [{\"a\"}, {\"b\"}]>"}
+      %p1 = f32[8,8] parameter(1),
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding<@mesh, [{\"a\"}, {\"b\"}]>"}
+      %p2 = f32[4,8] parameter(2),
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding<@mesh, [{}, {}]>"}
+      %p3 = f32[4,8] parameter(3),
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding<@mesh, [{}, {}]>"}
+      %p4 = f32[8,8] parameter(4),
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding<@mesh, [{\"a\"}, {\"b\"}]>"}
+
+      // Call 0: manual_axes={"a"}, propagated sharding=[{"a"}, {"b"}].
+      %g2l.0 = (f32[4,8]) custom-call(%p0), custom_call_target="xla.sdy.GlobalToLocalShape",
+        frontend_attributes={
+          xla.sdy.in_shardings="#sdy.sharding_per_value<[<@mesh, [{\"a\"}, {?}]>]>",
+          xla.sdy.manual_axes="#sdy<manual_axes{\"a\"}>"
+        }
+      %local.0 = f32[4,8] get-tuple-element(%g2l.0), index=0
+      %call.0 = f32[4,8] call(%local.0), to_apply=xla.sdy.manual_computation_body
+      %l2g.0 = f32[8,8] custom-call(%call.0), custom_call_target="xla.sdy.LocalToGlobalShape",
+        frontend_attributes={
+          xla.sdy.manual_axes="#sdy<manual_axes{\"a\"}>",
+          xla.sdy.out_shardings="#sdy.sharding_per_value<[<@mesh, [{\"a\"}, {?}]>]>"
+        }
+
+      // Call 1: same manual_axes={"a"} and propagated sharding as Call 0 ->
+      // deduplicated with Call 0.
+      %g2l.1 = (f32[4,8]) custom-call(%p1), custom_call_target="xla.sdy.GlobalToLocalShape",
+        frontend_attributes={
+          xla.sdy.in_shardings="#sdy.sharding_per_value<[<@mesh, [{\"a\"}, {?}]>]>",
+          xla.sdy.manual_axes="#sdy<manual_axes{\"a\"}>"
+        }
+      %local.1 = f32[4,8] get-tuple-element(%g2l.1), index=0
+      %call.1 = f32[4,8] call(%local.1), to_apply=xla.sdy.manual_computation_body
+      %l2g.1 = f32[8,8] custom-call(%call.1), custom_call_target="xla.sdy.LocalToGlobalShape",
+        frontend_attributes={
+          xla.sdy.manual_axes="#sdy<manual_axes{\"a\"}>",
+          xla.sdy.out_shardings="#sdy.sharding_per_value<[<@mesh, [{\"a\"}, {?}]>]>"
+        }
+
+      // Call 2: same manual_axes={"a"}, different propagated sharding=[{}, {}]
+      // -> not deduplicated.
+      %g2l.2 = (f32[4,8]) custom-call(%p2), custom_call_target="xla.sdy.GlobalToLocalShape",
+        frontend_attributes={
+          xla.sdy.in_shardings="#sdy.sharding_per_value<[<@mesh, [{}, {?}]>]>",
+          xla.sdy.manual_axes="#sdy<manual_axes{\"a\"}>"
+        }
+      %local.2 = f32[4,8] get-tuple-element(%g2l.2), index=0
+      %call.2 = f32[4,8] call(%local.2), to_apply=xla.sdy.manual_computation_body
+      %l2g.2 = f32[4,8] custom-call(%call.2), custom_call_target="xla.sdy.LocalToGlobalShape",
+        frontend_attributes={
+          xla.sdy.manual_axes="#sdy<manual_axes{\"a\"}>",
+          xla.sdy.out_shardings="#sdy.sharding_per_value<[<@mesh, [{}, {?}]>]>"
+        }
+
+      // Call 3: different manual_axes={"b"} with same sharding=[{}, {}] as
+      // Call 2 -> not deduplicated.
+      %g2l.3 = (f32[4,8]) custom-call(%p3), custom_call_target="xla.sdy.GlobalToLocalShape",
+        frontend_attributes={
+          xla.sdy.in_shardings="#sdy.sharding_per_value<[<@mesh, [{}, {?}]>]>",
+          xla.sdy.manual_axes="#sdy<manual_axes{\"b\"}>"
+        }
+      %local.3 = f32[4,8] get-tuple-element(%g2l.3), index=0
+      %call.3 = f32[4,8] call(%local.3), to_apply=xla.sdy.manual_computation_body
+      %l2g.3 = f32[4,8] custom-call(%call.3), custom_call_target="xla.sdy.LocalToGlobalShape",
+        frontend_attributes={
+          xla.sdy.manual_axes="#sdy<manual_axes{\"b\"}>",
+          xla.sdy.out_shardings="#sdy.sharding_per_value<[<@mesh, [{}, {?}]>]>"
+        }
+
+      // Call 4: different original body with same signature, manual_axes={"a"},
+      // and propagated sharding as Call 0 -> not deduplicated.
+      %g2l.4 = (f32[4,8]) custom-call(%p4), custom_call_target="xla.sdy.GlobalToLocalShape",
+        frontend_attributes={
+          xla.sdy.in_shardings="#sdy.sharding_per_value<[<@mesh, [{\"a\"}, {?}]>]>",
+          xla.sdy.manual_axes="#sdy<manual_axes{\"a\"}>"
+        }
+      %local.4 = f32[4,8] get-tuple-element(%g2l.4), index=0
+      %call.4 = f32[4,8] call(%local.4), to_apply=xla.sdy.manual_computation_body.1
+      %l2g.4 = f32[8,8] custom-call(%call.4), custom_call_target="xla.sdy.LocalToGlobalShape",
+        frontend_attributes={
+          xla.sdy.manual_axes="#sdy<manual_axes{\"a\"}>",
+          xla.sdy.out_shardings="#sdy.sharding_per_value<[<@mesh, [{\"a\"}, {?}]>]>"
+        }
+
+      ROOT %out = (f32[8,8], f32[8,8], f32[4,8], f32[4,8], f32[8,8]) tuple(%l2g.0, %l2g.1, %l2g.2, %l2g.3, %l2g.4)
+    })";
+  const char* const expected = R"(
+  // CHECK: %[[BODY0:xla\.sdy\.inlinable_manual_computation_body[^ ]*]] (
+  // CHECK-NEXT: %{{.*}} = f32[4,8] parameter(0), sharding={devices=[1,2,2]<=[2,2]T(1,0) last_tile_dims={manual}}
+  // CHECK-NEXT: ROOT %{{.*}} = f32[4,8] add({{.*}}), sharding={devices=[1,2,2]<=[2,2]T(1,0) last_tile_dims={manual}}
+  //
+  // CHECK: %[[BODY1:xla\.sdy\.inlinable_manual_computation_body[^ ]*]] (
+  // CHECK-NEXT: %{{.*}} = f32[4,8] parameter(0), sharding={devices=[1,1,2,2]<=[4] last_tile_dims={manual, replicated}}
+  // CHECK-NEXT: ROOT %{{.*}} = f32[4,8] add({{.*}}), sharding={devices=[1,1,2,2]<=[4] last_tile_dims={manual, replicated}}
+  //
+  // CHECK: %[[BODY2:xla\.sdy\.inlinable_manual_computation_body[^ ]*]] (
+  // CHECK-NEXT: %{{.*}} = f32[4,8] parameter(0), sharding={devices=[1,1,2,2]<=[2,2]T(1,0) last_tile_dims={manual, replicated}}
+  // CHECK-NEXT: ROOT %{{.*}} = f32[4,8] add({{.*}}), sharding={devices=[1,1,2,2]<=[2,2]T(1,0) last_tile_dims={manual, replicated}}
+  //
+  // CHECK: %[[BODY3:xla\.sdy\.inlinable_manual_computation_body[^ ]*]] (
+  // CHECK-NEXT: %{{.*}} = f32[4,8] parameter(0), sharding={devices=[1,2,2]<=[2,2]T(1,0) last_tile_dims={manual}}
+  // CHECK-NEXT: ROOT %{{.*}} = f32[4,8] multiply({{.*}}), sharding={devices=[1,2,2]<=[2,2]T(1,0) last_tile_dims={manual}}
+  //
+  // CHECK-NOT: xla.sdy.inlinable_manual_computation_body
+  // CHECK: ENTRY %main
+  // CHECK: call({{.*}}), to_apply=%[[BODY0]]
+  // CHECK: call({{.*}}), to_apply=%[[BODY0]]
+  // CHECK: call({{.*}}), to_apply=%[[BODY1]]
+  // CHECK: call({{.*}}), to_apply=%[[BODY2]]
+  // CHECK: call({{.*}}), to_apply=%[[BODY3]]
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+  runShardyWithSdyImport(module.get());
+  // Computations: 4 deduplicated bodies (Call 0 & 1 share one) + ENTRY.
+  EXPECT_EQ(module->computation_count(), 5);
+  EXPECT_THAT(
+      RunFileCheck(module->ToString(
+                       HloPrintOptions{}.set_include_layout_in_shapes(false)),
+                   expected),
+      IsOkAndHolds(true));
+}
+
 // Be able to handle an empty computation layout and input_output_alias_config.
 TEST_P(ShardyXLATest, EmptyModule) {
   const char* const hloString = R"(
@@ -1530,6 +1727,59 @@ TEST_P(ShardyXLATest, ManualComputationInlineableXlaLateErasedAndRenamed) {
   EXPECT_EQ(root->opcode(), HloOpcode::kCall);
   EXPECT_FALSE(root->has_frontend_attributes());
   EXPECT_EQ(root->to_apply()->name(), "inlineable_callee");
+}
+
+TEST_F(ShardyXLATestBase,
+       ManualComputationSharedCalleeInlineableErasedAndRenamed) {
+  const char* const hloString = R"(
+    HloModule module
+
+    xla.sdy.manual_computation_body {
+      constant.0 = f32[1] constant({0})
+      ROOT tuple.1 = () tuple()
+    }
+
+    ENTRY entry {
+      call.1 = () call(), to_apply=xla.sdy.manual_computation_body, frontend_attributes={inlineable="false"}
+      call.2 = () call(), to_apply=xla.sdy.manual_computation_body, frontend_attributes={inlineable="xla_late"}
+      ROOT tuple.2 = ((), ()) tuple(call.1, call.2)
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+  EXPECT_THAT(ShardyXLA(/*runSdyShardingPropagation=*/false).Run(module.get()),
+              IsOkAndHolds(true));
+
+  HloInstruction* call1 = FindInstruction(module.get(), "call.1");
+  HloInstruction* call2 = FindInstruction(module.get(), "call.2");
+  ASSERT_NE(call1, nullptr);
+  ASSERT_NE(call2, nullptr);
+  EXPECT_FALSE(call1->has_frontend_attributes());
+  EXPECT_FALSE(call2->has_frontend_attributes());
+  EXPECT_EQ(call1->to_apply(), call2->to_apply());
+  EXPECT_EQ(call1->to_apply()->name(), "inlineable_callee");
+}
+
+TEST_F(ShardyXLATestBase,
+       ManualComputationSharedCalleeRejectsUnexpectedInlineable) {
+  const char* const hloString = R"(
+    HloModule module
+
+    xla.sdy.manual_computation_body {
+      constant.0 = f32[1] constant({0})
+      ROOT tuple.1 = () tuple()
+    }
+
+    ENTRY entry {
+      call.1 = () call(), to_apply=xla.sdy.manual_computation_body, frontend_attributes={inlineable="false"}
+      call.2 = () call(), to_apply=xla.sdy.manual_computation_body, frontend_attributes={inlineable="true"}
+      ROOT tuple.2 = ((), ()) tuple(call.1, call.2)
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+  EXPECT_THAT(
+      ShardyXLA(/*runSdyShardingPropagation=*/false).Run(module.get()),
+      StatusIs(absl::StatusCode::kInternal,
+               HasSubstr("Unexpected inlineable attribute value: true")));
 }
 
 TEST_P(ShardyXLATest, ManualComputationCallOpWithToken) {
@@ -2191,11 +2441,102 @@ TEST_P(ShardyXLATest, PartialReduceConvertGlobalToLocal) {
   EXPECT_THAT(stageOneCall->raw_backend_config_string(),
               HasSubstr("\"log2_reduction\":5"));
   EXPECT_NE(FindInstruction(module.get(), xla::HloOpcode::kAllGather), nullptr);
-  EXPECT_NE(FindInstruction(module.get(), xla::HloOpcode::kReduce), nullptr);
+  const HloInstruction* reduce =
+      FindInstruction(module.get(), xla::HloOpcode::kReduce);
+  ASSERT_NE(reduce, nullptr);
+  const auto isPickLhs =
+      op::And(op::Not(op::And(op::Eq(op::Parameter(0), op::Constant()),
+                              op::Eq(op::Parameter(1), op::Constant()))),
+              op::Or(op::And(op::Eq(op::Parameter(2), op::Constant()),
+                             op::Eq(op::Parameter(3), op::Constant())),
+                     op::Gt(op::Parameter(0), op::Parameter(2))));
+  EXPECT_THAT(
+      reduce->to_apply()->root_instruction(),
+      op::Tuple(op::Select(isPickLhs, op::Parameter(0), op::Parameter(2)),
+                op::Select(isPickLhs, op::Parameter(1), op::Parameter(3))));
   EXPECT_TRUE(ShapeUtil::Compatible(
       module->entry_computation()->root_instruction()->shape(),
       ShapeUtil::MakeTupleShape({ShapeUtil::MakeShape(F32, {4, 384}),
                                  ShapeUtil::MakeShape(S32, {4, 384})})));
+}
+
+TEST_P(ShardyXLATest, PartialReduceComparatorNanAndNonConstInit) {
+  mlir::sdy::PropagationOptions propagationOptions;
+  propagationOptions.partitionerStage =
+      mlir::sdy::PartitionerStage::kConvertGlobalToLocal;
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> nanModule,
+                       ParseAndReturnVerifiedModule(R"(
+    HloModule main, num_partitions=8, allow_spmd_sharding_propagation_to_output={true}
+
+    %gt_comparator (lv: f32[], rv: f32[], li: s32[], ri: s32[]) -> pred[] {
+      %lv = f32[] parameter(0)
+      %rv = f32[] parameter(1)
+      %li = s32[] parameter(2)
+      %ri = s32[] parameter(3)
+      ROOT %cmp = pred[] compare(%lv, %rv), direction=GT
+    }
+
+    ENTRY %main {
+      %scores = f32[4,1000] parameter(0), sharding={devices=[1,8]<=[8]}
+      %iota = s32[4,1000] iota(), iota_dimension=1, sharding={devices=[1,8]<=[8]}
+      %init_val = f32[] constant(nan)
+      %init_idx = s32[] constant(-1)
+      ROOT %pr = (f32[4,256]{1,0:T(4,128)}, s32[4,256]{1,0:T(4,128)}) custom-call(%scores, %iota, %init_val, %init_idx),
+        custom_call_target="PartialReduce",
+        called_computations={%gt_comparator},
+        backend_config="{\"log2_reduction\": 2, \"reduction_dim\": 1, \"to_apply_type\": \"comparator\", \"top_k\": 10, \"recall_target\": 0.95}"
+    })"));
+  runShardyWithStablehloImport(nanModule.get(),
+                               /*runSdyShardingPropagation=*/true,
+                               /*expectChanged=*/true, propagationOptions);
+  const HloInstruction* nanReduce =
+      FindInstruction(nanModule.get(), xla::HloOpcode::kReduce);
+  ASSERT_NE(nanReduce, nullptr);
+  const auto isNanPickLhs =
+      op::And(op::Not(op::And(op::Ne(op::Parameter(0), op::Parameter(0)),
+                              op::Eq(op::Parameter(1), op::Constant()))),
+              op::Or(op::And(op::Ne(op::Parameter(2), op::Parameter(2)),
+                             op::Eq(op::Parameter(3), op::Constant())),
+                     op::Gt(op::Parameter(0), op::Parameter(2))));
+  EXPECT_THAT(
+      nanReduce->to_apply()->root_instruction(),
+      op::Tuple(op::Select(isNanPickLhs, op::Parameter(0), op::Parameter(2)),
+                op::Select(isNanPickLhs, op::Parameter(1), op::Parameter(3))));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> nonConstModule,
+                       ParseAndReturnVerifiedModule(R"(
+    HloModule main, num_partitions=8, allow_spmd_sharding_propagation_to_output={true}
+
+    %gt_comparator (lv: f32[], rv: f32[], li: s32[], ri: s32[]) -> pred[] {
+      %lv = f32[] parameter(0)
+      %rv = f32[] parameter(1)
+      %li = s32[] parameter(2)
+      %ri = s32[] parameter(3)
+      ROOT %cmp = pred[] compare(%lv, %rv), direction=GT
+    }
+
+    ENTRY %main {
+      %scores = f32[4,1000] parameter(0), sharding={devices=[1,8]<=[8]}
+      %init_val = f32[] parameter(1), sharding={replicated}
+      %iota = s32[4,1000] iota(), iota_dimension=1, sharding={devices=[1,8]<=[8]}
+      %init_idx = s32[] constant(-1)
+      ROOT %pr = (f32[4,256]{1,0:T(4,128)}, s32[4,256]{1,0:T(4,128)}) custom-call(%scores, %iota, %init_val, %init_idx),
+        custom_call_target="PartialReduce",
+        called_computations={%gt_comparator},
+        backend_config="{\"log2_reduction\": 2, \"reduction_dim\": 1, \"to_apply_type\": \"comparator\", \"top_k\": 10, \"recall_target\": 0.95}"
+    })"));
+  runShardyWithStablehloImport(nonConstModule.get(),
+                               /*runSdyShardingPropagation=*/true,
+                               /*expectChanged=*/true, propagationOptions);
+  const HloInstruction* fallbackReduce =
+      FindInstruction(nonConstModule.get(), xla::HloOpcode::kReduce);
+  ASSERT_NE(fallbackReduce, nullptr);
+  const auto rawCmp = op::Gt(op::Parameter(0), op::Parameter(2));
+  EXPECT_THAT(
+      fallbackReduce->to_apply()->root_instruction(),
+      op::Tuple(op::Select(rawCmp, op::Parameter(0), op::Parameter(2)),
+                op::Select(rawCmp, op::Parameter(1), op::Parameter(3))));
 }
 
 TEST_P(ShardyXLATest, InvertDiagBlocksAndCompactWyConvertGlobalToLocal) {
@@ -3367,6 +3708,46 @@ TEST_P(ShardyXLATest, ConvertGlobalToLocalComplexReduceScatterAndPredConvert) {
   EXPECT_EQ(root->shape().tuple_shapes(1), ShapeUtil::MakeShape(PRED, {2, 8}));
   EXPECT_THAT(root->operand(0), op::ReduceScatter());
   EXPECT_THAT(root->operand(1), op::Compare());
+}
+
+TEST_P(ShardyXLATest, DceSinkPreservesOperandShardingAndAttributes) {
+  const char* const hloString = R"(
+    HloModule dce_sink_module, num_partitions=4,
+      frontend_attributes={xla.sdy.meshes={mesh = #sdy.mesh<["x"=2, "y"=2]>}}
+
+    ENTRY %main {
+      %p0 = f32[8,4]{1,0} parameter(0),
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding<@mesh, [{\"x\"}, {\"y\"}]>"}
+      %add = f32[8,4]{1,0} add(%p0, %p0),
+        frontend_attributes={_xla_other_attribute="keep_me"}
+      %sink = () custom-call(%add), custom_call_target="dce_sink",
+        operand_layout_constraints={f32[8,4]{0,1}},
+        custom_call_has_side_effect=true,
+        api_version=API_VERSION_TYPED_FFI
+      ROOT %out = f32[8,4]{1,0} copy(%p0),
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding<@mesh, [{\"x\"}, {\"y\"}]>"}
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+  runShardyWithSdyImport(module.get());
+
+  const HloInstruction* sink = nullptr;
+  for (const HloInstruction* inst :
+       module->entry_computation()->instructions()) {
+    if (inst->IsCustomCall("dce_sink")) {
+      sink = inst;
+    } else {
+      EXPECT_FALSE(inst->IsCustomCall("Sharding")) << inst->ToString();
+    }
+  }
+  ASSERT_NE(sink, nullptr);
+  const HloInstruction* add = sink->operand(0);
+  EXPECT_EQ(add->opcode(), HloOpcode::kAdd);
+  EXPECT_TRUE(add->has_sharding());
+  const HloInstruction* out = module->entry_computation()->root_instruction();
+  EXPECT_TRUE(out->has_sharding());
+  EXPECT_EQ(add->sharding(), out->sharding());
+  EXPECT_EQ(add->get_frontend_attribute("_xla_other_attribute"), "keep_me");
 }
 
 // NOLINTEND(misc-override-with-different-visibility)

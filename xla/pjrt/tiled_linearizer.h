@@ -47,12 +47,18 @@ class TiledLinearizer {
 
   // Returns a cached multi-chunk TransposePlan with contiguous
   // `~target_chunk_bytes` device chunks, or nullptr to fall back to the
-  // unchunked path.
+  // unchunked path. Supports tiled and untiled array layouts with
+  // power-of-two element bit widths from 1 through 128 bits (including
+  // sub-byte packing/unpacking when rows are byte-aligned). When
+  // `split_wide_elements_into_32bit_planes` is true (TPU), 64-bit and `C128`
+  // elements are split into 2 or 4 32-bit planes (with EF57 conversion for
+  // `F64` and `C128`); otherwise elements up to 128 bits are kept contiguous.
   static std::shared_ptr<TransposePlan> CreateChunkedTransposePlan(
       bool is_h2d, const Shape& host_shape,
       std::optional<absl::Span<int64_t const>> host_byte_strides,
       const Shape& device_shape, int64_t target_chunk_bytes,
-      int64_t offset_alignment = 1, int64_t size_alignment = 1);
+      int64_t offset_alignment = 1, int64_t size_alignment = 1,
+      bool split_wide_elements_into_32bit_planes = false);
 
   // Linearizes `data` (with shape `host_shape` and `byte_strides`) into the
   // pre-allocated `dest` buffer according to the resolved `device_layout`.
@@ -72,17 +78,24 @@ class TiledLinearizer {
       const ParallelismOptions& parallelism_options);
 
  private:
-  // Converts `device_layout.tiles()` into `TransposePlan::Tiling` spans in
-  // `tilings`, replacing any `Tile::kMatchDimension` (`*`, a single tile
-  // spanning the whole dimension) with that logical dimension's extent rounded
-  // up to the next finer tile size (and at least 1) so sub-tiles still divide
-  // it -- for example, `bf16[5, 128]{1,0}:T(*,128)(2,1)` resolves to
-  // `{(6, 128), (2, 1)}`. Concrete tiles borrow directly from `device_layout`;
-  // rewritten tiles are backed by caller-owned `storage`.
-  static void ResolveDeviceTilings(absl::Span<int64_t const> host_dims,
-                                   const Layout& device_layout,
-                                   absl::InlinedVector<int64_t, 6>& storage,
-                                   std::vector<TransposePlan::Tiling>& tilings);
+  // Resolves `device_layout.tiles()` into `TransposePlan::Tiling` spans in
+  // `tilings`: expands `Tile::kMatchDimension` (`*`, rounding up to the next
+  // finer tile size so sub-tiles still divide it -- e.g.
+  // `bf16[5, 128]{1,0}:T(*,128)(2,1)` becomes `{(6, 128), (2, 1)}`), infers an
+  // omitted `(packing_factor, 1)` subtile on packed layouts, checks that
+  // `TransposePlan` supports the element bit width and sub-byte word packing,
+  // and strips stray `(k, 1)` subtiles on 32-bit layouts. Concrete tiles borrow
+  // directly from `device_layout`; rewritten tiles and any inferred subtile are
+  // backed by caller-owned `storage`.
+  //
+  // When `plan_rank == 1` with no subtile packing, `tilings` is left empty
+  // unless `keep_single_1d_tile` is true (unchunked callers may omit trailing
+  // 1D tile padding).
+  static absl::Status ResolveDeviceTilings(
+      absl::Span<int64_t const> host_dims, int plan_rank,
+      int64_t elem_byte_width, const Layout& device_layout, int bits_per_pack,
+      bool keep_single_1d_tile, absl::InlinedVector<int64_t, 6>& storage,
+      std::vector<TransposePlan::Tiling>& tilings);
 };
 
 }  // namespace xla

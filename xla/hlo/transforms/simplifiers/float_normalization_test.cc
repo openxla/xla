@@ -46,6 +46,7 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/tsl/platform/statusor.h"
+#include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
@@ -181,7 +182,8 @@ class FloatNormalizationF8Test
 INSTANTIATE_TEST_SUITE_P(FloatNormalizationF8Suite, FloatNormalizationF8Test,
                          ::testing::Values(F4E2M1FN, F8E3M4, F8E4M3,
                                            F8E4M3B11FNUZ, F8E4M3FN, F8E4M3FNUZ,
-                                           F8E5M2, F8E5M2FNUZ, F8E8M0FNU));
+                                           F8E5M2, F8E5M2FNUZ, F8E5M3FNU,
+                                           F8E8M0FNU));
 
 TEST_F(FloatNormalizationTest, NoopIfSupported) {
   auto builder = HloComputation::Builder(TestName());
@@ -1097,5 +1099,95 @@ TEST_F(FloatNormalizationTest, S4PopulationCountNotNormalized) {
       S4);
 }
 
+TEST_F(FloatNormalizationTest, ConvertCalledComputationsDeterministicOrder) {
+  constexpr absl::string_view kHlo = R"(
+    HloModule select_and_scatter_normalization
+
+    ge_select {
+      lhs = bf16[] parameter(0)
+      rhs = bf16[] parameter(1)
+      diff = bf16[] subtract(lhs, rhs)
+      diff_f32 = f32[] convert(diff)
+      zero = f32[] constant(0)
+      ROOT cmp = pred[] compare(diff_f32, zero), direction=GE
+    }
+
+    add_scatter {
+      lhs = bf16[] parameter(0)
+      rhs = bf16[] parameter(1)
+      ROOT add = bf16[] add(lhs, rhs)
+    }
+
+    ENTRY main {
+      operand = bf16[4] parameter(0)
+      source = bf16[2] parameter(1)
+      init = bf16[] parameter(2)
+      ROOT sas = bf16[4] select-and-scatter(operand, source, init),
+          window={size=2 stride=2}, select=ge_select, scatter=add_scatter
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  EXPECT_TRUE(Normalize(module.get(), BF16, F32));
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_EQ(root->opcode(), HloOpcode::kConvert);
+  const HloInstruction* sas = root->operand(0);
+  ASSERT_EQ(sas->opcode(), HloOpcode::kSelectAndScatter);
+
+  const HloComputation* select_comp = sas->select();
+  const HloComputation* scatter_comp = sas->scatter();
+  EXPECT_EQ(select_comp->name(), "ge_select.clone");
+  EXPECT_EQ(scatter_comp->name(), "add_scatter.clone");
+
+  // Converts are inserted into ge_select.clone before add_scatter.clone in
+  // called_computations() order, producing deterministic uniquified names.
+  ASSERT_EQ(select_comp->parameter_instruction(0)->user_count(), 1);
+  ASSERT_EQ(select_comp->parameter_instruction(1)->user_count(), 1);
+  EXPECT_EQ(select_comp->parameter_instruction(0)->users()[0]->name(),
+            "convert.4");
+  EXPECT_EQ(select_comp->parameter_instruction(1)->users()[0]->name(),
+            "convert.5");
+  EXPECT_EQ(scatter_comp->root_instruction()->name(), "convert.6");
+  ASSERT_EQ(scatter_comp->parameter_instruction(0)->user_count(), 1);
+  ASSERT_EQ(scatter_comp->parameter_instruction(1)->user_count(), 1);
+  EXPECT_EQ(scatter_comp->parameter_instruction(0)->users()[0]->name(),
+            "convert.7");
+  EXPECT_EQ(scatter_comp->parameter_instruction(1)->users()[0]->name(),
+            "convert.8");
+}
+
+TEST_F(FloatNormalizationTest, SkipsBlockQuantizedConvolution) {
+  constexpr absl::string_view kHlo = R"(
+    HloModule block_quant_conv
+    %scale_fn (amax: bf16[]) -> bf16[] {
+      %amax = bf16[] parameter(0)
+      %two = bf16[] constant(2.0)
+      ROOT %scaled = bf16[] multiply(%amax, %two)
+    }
+    ENTRY main {
+      p0 = bf16[16,256] parameter(0)
+      p1 = f8e4m3fn[256,16] parameter(1)
+      %mapped = bf16[16,256] map(p0), dimensions={0,1}, to_apply=%scale_fn
+      %conv = f32[16,16] convolution(p0, p1),
+        dim_labels=bf_io->bf,
+        block_scaling_config={lhs={block_sizes=1x256 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_fn}}}
+      ROOT %out = (f32[16,16], bf16[16,256]) tuple(%conv, %mapped)
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  FloatSupport bf16_support(BF16, F32);
+  FloatNormalization normalization(&bf16_support);
+  ASSERT_OK(normalization.Run(module.get()).status());
+  const HloInstruction* conv =
+      module->entry_computation()->GetInstructionWithName("conv");
+  ASSERT_NE(conv, nullptr);
+  EXPECT_EQ(conv->operand(0)->shape().element_type(), BF16);
+  const HloComputation* conv_scale_fn = conv->called_computations()[0];
+  EXPECT_EQ(conv_scale_fn->parameter_instruction(0)->shape().element_type(),
+            BF16);
+  EXPECT_EQ(conv_scale_fn->root_instruction()->shape().element_type(), BF16);
+  EXPECT_EQ(conv_scale_fn->root_instruction()->opcode(), HloOpcode::kMultiply);
+  EXPECT_OK(verifier().Run(module.get()).status());
+}
 }  // namespace
 }  // namespace xla

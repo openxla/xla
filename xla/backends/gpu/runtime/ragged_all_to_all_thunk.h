@@ -40,10 +40,11 @@ limitations under the License.
 #include "xla/core/collectives/rank_id.h"
 #include "xla/core/collectives/symmetric_memory.h"
 #include "xla/hlo/ir/hlo_instructions.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/device_address_allocator.h"
+#include "xla/stream_executor/event.h"
 #include "xla/stream_executor/memory_allocation.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/xla.pb.h"
@@ -124,7 +125,9 @@ enum class RaggedAllToAllKernelStrategy {
 struct RaggedAllToAllStreamState {
   int device_ordinal = 0;
   RankId rank = RankId(0);
-  std::optional<int64_t> lsa_size;
+  // Whether all ranks in `clique_key` belong to the same LSA domain (or fast
+  // interconnect slice when overridden), or nullopt if unknown or not queried.
+  std::optional<bool> is_single_lsa_domain;
   GpuCliqueKey clique_key{{}, 0};
 
   // Kernel strategy selected during Initialize.
@@ -226,6 +229,9 @@ class RaggedAllToAllThunk : public CollectiveThunk {
     return config_.use_device_kernel && config_.config.use_symmetric_buffer;
   }
 
+  absl::StatusOr<bool> SupportsLaunchCompletion(
+      const ExecuteParams& params) const override;
+
   // Number of per-CTA barrier/signal slots reserved when creating the device
   // communicator. The kernel indexes its cooperative barrier by blockIdx.x, so
   // registration must cover the largest grid we might launch, which is
@@ -306,7 +312,7 @@ class RaggedAllToAllThunk : public CollectiveThunk {
   bool is_local(int device_count) const;
 
   // Selects the kernel strategy for the given device state. Must be called
-  // after `state.lsa_size` is set.
+  // after `state.is_single_lsa_domain` is set.
   RaggedAllToAllKernelStrategy SelectKernelStrategy(
       const RaggedAllToAllStreamState& state, int local_device_count,
       bool peer_access_enabled) const;
@@ -345,7 +351,8 @@ absl::Status RunOneShotRaggedAllToAll(
     const se::DeviceAddressBase& barrier_signal_value,
     int64_t num_total_updates, int64_t num_input_rows, int64_t num_row_elements,
     absl::Span<DeviceBufferPair const> buffers,
-    const std::vector<RaggedAllToAllRendezvousValue>& participants);
+    const std::vector<RaggedAllToAllRendezvousValue>& participants,
+    se::Event* launch_event = nullptr);
 
 // It utilizes `MultiGpuBarrierWithNcclKernel` to enforce device-side
 // synchronization. This ensures input/output buffers are safe to access without
@@ -355,7 +362,8 @@ absl::Status RunOneShotRaggedAllToAllWithNccl(
     GpuCommunicator* comm, RaggedAllToAllWithSymmetricMemoryKernelType& kernel,
     SymmetricMemory* output_sym_mem, size_t output_sym_offset,
     int64_t num_total_updates, int64_t num_input_rows, int64_t num_row_elements,
-    absl::Span<DeviceBufferPair const> buffers);
+    absl::Span<DeviceBufferPair const> buffers,
+    se::Event* launch_event = nullptr);
 
 }  // namespace gpu
 }  // namespace xla

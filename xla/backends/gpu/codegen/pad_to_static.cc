@@ -48,6 +48,7 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/codegen/gpu_kernel_spec.h"
 #include "xla/backends/gpu/codegen/kernel_compiler.h"
+#include "xla/backends/gpu/codegen/pdl_utils.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/backends/gpu/runtime/thunk.h"
@@ -63,7 +64,6 @@ limitations under the License.
 #include "xla/layout_util.h"
 #include "xla/primitive_util.h"
 #include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/llvm_ir/llvm_util.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -97,7 +97,8 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> CreatePadToStaticMlirModule(
     mlir::MLIRContext& mlir_context, const HloCustomCallInstruction* instr,
     const BufferAssignment* buffer_assignment,
     absl::string_view entry_function_name,
-    const LaunchDimensions& launch_dimensions) {
+    const LaunchDimensions& launch_dimensions,
+    emitters::KernelArguments::Options arg_options) {
   TF_RET_CHECK(instr != nullptr);
   TF_RET_CHECK(instr->opcode() == HloOpcode::kCustomCall &&
                instr->custom_call_target() == "PadToStatic")
@@ -144,10 +145,11 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> CreatePadToStaticMlirModule(
       launch_dimensions.launch_bound() > std::numeric_limits<int32_t>::max();
   emitters::SetIndexDataLayout(*module, *instr, force_64_bit);
 
-  ABSL_ASSIGN_OR_RETURN(mlir::func::FuncOp entry_func,
-                        emitters::EmitKernelApi(
-                            *module, *instr, buffer_assignment,
-                            GetDefaultBufferAlignment(), entry_function_name));
+  ABSL_ASSIGN_OR_RETURN(
+      mlir::func::FuncOp entry_func,
+      emitters::EmitKernelApi(*module, *instr, buffer_assignment,
+                              GetDefaultBufferAlignment(), entry_function_name,
+                              arg_options));
   SetBackendKind(&mlir_context, entry_func, BackendKind::kGpu);
 
   mlir::ImplicitLocOpBuilder b(loc, &mlir_context);
@@ -300,10 +302,18 @@ AsyncThunkSequence EmitPadToStatic(const HloCustomCallInstruction* instr,
       instr->operand(0)->shape(), thunk_emitter_context->gpu_device_info(),
       kUnrollFactor);
 
+  const bool use_pdl = IsPdlEnabled(
+      instr->GetModule()->config().debug_options(),
+      thunk_emitter_context->gpu_device_info().gpu_compute_capability());
+  // Under PDL, CUDA can launch this kernel before a predecessor's global stores
+  // finish draining even without explicit `launch_dependents`, so non-read-only
+  // operands cannot use non-coherent (`ld.global.nc`) loads.
+  const emitters::KernelArguments::Options arg_options{
+      .require_readonly_for_invariance = use_pdl};
   ABSL_ASSIGN_OR_RETURN(emitters::KernelArguments kernel_arguments,
                         emitters::KernelArguments::Create(
                             thunk_emitter_context->buffer_assignment(),
-                            GetDefaultBufferAlignment(), instr));
+                            GetDefaultBufferAlignment(), instr, arg_options));
 
   std::string sanitized_kernel_name =
       thunk_emitter_context->GetSanitizedUniqueName(std::string(instr->name()));
@@ -318,13 +328,10 @@ AsyncThunkSequence EmitPadToStatic(const HloCustomCallInstruction* instr,
 
   ABSL_ASSIGN_OR_RETURN(
       mlir::OwningOpRef<mlir::ModuleOp> mlir_module,
-      CreatePadToStaticMlirModule(*mlir_context, instr,
-                                  &thunk_emitter_context->buffer_assignment(),
-                                  sanitized_kernel_name, launch_dimensions));
+      CreatePadToStaticMlirModule(
+          *mlir_context, instr, &thunk_emitter_context->buffer_assignment(),
+          sanitized_kernel_name, launch_dimensions, arg_options));
 
-  bool use_pdl = IsPdlEnabled(
-      instr->GetModule()->config().debug_options(),
-      thunk_emitter_context->gpu_device_info().gpu_compute_capability());
   GpuKernelSpec spec(std::move(sanitized_kernel_name), launch_dimensions,
                      std::move(kernel_arguments), std::nullopt, use_pdl);
   MlirKernelDefinition kernel_def(

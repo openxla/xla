@@ -34,6 +34,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/codegen/emitters/computation_partitioner.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
+#include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/codegen/emitters/loop_kernel_emitter.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/hlo/analysis/indexing_map.h"
@@ -98,21 +99,10 @@ LoopFusion::ComputeThreadIdToInputIndexing(int64_t root_index,
 LaunchDimensions LoopFusion::launch_dimensions() const {
   Shape indexing_shape = emitters::LoopFusionKernelEmitter::GetIndexingShape(
       analysis_.fusion_spec());
-  auto dims = CalculateLaunchDimensions(indexing_shape, analysis_.device_info(),
-                                        unroll_factor_, max_threads_per_block_);
-  const auto& blocks = dims.block_counts();
-  auto split_x = MaybeSplitGridDimensionX(dims.thread_counts_per_block().x,
-                                          blocks.x, analysis_.device_info());
-  if (split_x[0] != blocks.x) {  // dim X has been split
-    if (blocks.z != 1) {
-      LOG(FATAL) << "Unable to split launch dimensions since block.z ("
-                 << blocks.z << ") != 1";
-    }
-    // split blocks.x into x and y, move blocks.y -> blocks.z
-    return LaunchDimensions(se::BlockDim(split_x[0], split_x[1], blocks.y),
-                            dims.thread_counts_per_block());
-  }
-  return dims;
+  return MaybeSplitLaunchDimensionsX(
+      CalculateLaunchDimensions(indexing_shape, analysis_.device_info(),
+                                unroll_factor_, max_threads_per_block_),
+      analysis_.device_info());
 }
 
 WorkDimensions LoopFusion::GetWorkDimensions() const {
@@ -124,11 +114,12 @@ WorkDimensions LoopFusion::GetWorkDimensions() const {
 absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> LoopFusion::CreateMLIRModule(
     mlir::MLIRContext& mlir_context, const HloFusionInstruction& fusion,
     const std::string& entry_function_name,
-    const BufferAssignment* buffer_assignment) const {
+    const BufferAssignment* buffer_assignment,
+    emitters::KernelArguments::Options kernel_arguments_options) const {
   emitters::LoopFusionKernelEmitter emitter(
       mlir_context, fusion, analysis_.fusion_spec(), buffer_assignment,
       GetDefaultBufferAlignment(), GetWorkDimensions(), entry_function_name,
-      BackendKind::kGpu);
+      BackendKind::kGpu, kernel_arguments_options);
 
   ABSL_ASSIGN_OR_RETURN(auto kernel_definition, emitter.EmitKernelDefinition());
   return std::move(kernel_definition).TakeSource().TakeModule();

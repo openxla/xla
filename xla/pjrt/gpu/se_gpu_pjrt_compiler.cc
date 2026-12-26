@@ -50,6 +50,7 @@ limitations under the License.
 #include "xla/pjrt/pjrt_common.h"
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_executable.h"
+#include "xla/pjrt/proto/topology_description.pb.h"
 #include "xla/pjrt/se/pjrt_stream_executor_client.h"
 #include "xla/pjrt/se/stream_executor_executable.h"
 #include "xla/pjrt/utils.h"
@@ -68,8 +69,10 @@ limitations under the License.
 #include "xla/stream_executor/abi/runtime_abi_version.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/platform_manager.h"
+#include "xla/tsl/concurrency/ref_count.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
+#include "xla/xla.pb.h"
 
 namespace xla {
 namespace {
@@ -269,8 +272,8 @@ absl::StatusOr<PjRtExecutableRef> StreamExecutorGpuCompiler::Compile(
                           GetStreamExecutor(client));
     gpu::GpuTargetConfig local_gpu_target_config(stream_executor);
 
-    if (local_gpu_target_config ==
-        topology_with_target_config->gpu_target_config()) {
+    if (local_gpu_target_config.MatchesTargetConfig(
+            topology_with_target_config->gpu_target_config())) {
       LOG_EVERY_N(INFO, 60)
           << "Found GPU target config and a PjRtClient with matching "
              "configuration. Performing a JIT compilation.";
@@ -313,7 +316,9 @@ absl::StatusOr<PjRtExecutableRef> StreamExecutorGpuCompiler::Compile(
   HloModuleProto hlo_module_proto = computation.proto();
   ABSL_ASSIGN_OR_RETURN(
       std::unique_ptr<HloModule> hlo_module,
-      HloModule::CreateFromProto(hlo_module_proto, *hlo_config));
+      CreateModuleFromProto(
+          hlo_module_proto, *hlo_config,
+          options.executable_build_options.run_backend_only()));
   hlo_module->mutable_config()
       .mutable_debug_options()
       .set_xla_pjrt_allow_auto_layout_in_hlo(true);
@@ -374,7 +379,7 @@ absl::StatusOr<PjRtExecutableRef> StreamExecutorGpuCompiler::Compile(
         "CompileAheadOfTime returned multiple results, which is not supported "
         "by StreamExecutorExecutable.");
   }
-  return std::make_unique<StreamExecutorExecutable>(
+  return tsl::MakeRef<StreamExecutorExecutable>(
       pjrt_platform_id_, std::move(input_options),
       aot_results.empty() ? nullptr : std::move(aot_results[0]), num_replicas,
       num_partitions, name, fingerprint,
@@ -411,8 +416,8 @@ absl::StatusOr<PjRtExecutableRef> StreamExecutorGpuCompiler::Compile(
     ABSL_ASSIGN_OR_RETURN(stream_executor::StreamExecutor * stream_executor,
                           GetStreamExecutor(client));
     gpu::GpuTargetConfig local_gpu_target_config(stream_executor);
-    if (local_gpu_target_config ==
-        topology_with_target_config->gpu_target_config()) {
+    if (local_gpu_target_config.MatchesTargetConfig(
+            topology_with_target_config->gpu_target_config())) {
       LOG_EVERY_N(INFO, 60)
           << "Found GPU target config and a PjRtClient with matching "
              "configuration. Performing a JIT compilation.";

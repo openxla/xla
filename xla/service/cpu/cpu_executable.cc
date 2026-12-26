@@ -28,8 +28,8 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "absl/base/dynamic_annotations.h"
 #include "absl/base/optimization.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -46,6 +46,7 @@ limitations under the License.
 #include "xla/backends/cpu/constant_allocation.h"
 #include "xla/backends/cpu/runtime/buffer_allocations.h"
 #include "xla/backends/cpu/runtime/function_library.h"
+#include "xla/backends/cpu/runtime/parallel_for_runner.h"
 #include "xla/backends/cpu/runtime/thread_pool_task_runner.h"
 #include "xla/backends/cpu/runtime/thunk.h"
 #include "xla/backends/cpu/runtime/thunk_executor.h"
@@ -57,10 +58,10 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_module_metadata.h"
 #include "xla/service/buffer_assignment.h"
+#include "xla/service/cpu/cpu_executable_run_options.h"
 #include "xla/service/custom_call_status.h"
 #include "xla/service/custom_call_status_internal.h"
 #include "xla/service/executable.h"
-#include "xla/service/hlo_execution_profile.h"
 #include "xla/service/hlo_module_executable.h"
 #include "xla/service/hlo_profile_printer_data.pb.h"
 #include "xla/service/hlo_value.h"
@@ -247,11 +248,6 @@ static absl::StatusOr<MaybeOwningDeviceAddress> MemoryForAllocation(
   VLOG(3) << "buffer allocated " << buffer_size << " bytes [" << out->opaque()
           << "]";
 
-  // Since the output buffer and all the temporary buffers were written into
-  // by the JITed code, memory sanitizer has no way of knowing their memory was
-  // initialized. Mark them initialized so that memory sanitizer doesn't flag
-  // loads from these buffers.
-  ABSL_ANNOTATE_MEMORY_IS_INITIALIZED(out->opaque(), buffer_size);
   return MaybeOwningDeviceAddress{std::move(out)};
 }
 
@@ -341,6 +337,17 @@ absl::Status CpuExecutable::ExecuteThunks(
   // threads flush denormals, so wrap it when xla_cpu_ftz is disabled.
   const Eigen::ThreadPoolDevice* intra_op_thread_pool =
       run_options ? run_options->intra_op_thread_pool() : nullptr;
+  ParallelForRunner* parallel_for_runner =
+      run_options && run_options->cpu_executable_run_options()
+          ? run_options->cpu_executable_run_options()->parallel_for_runner()
+          : nullptr;
+  std::optional<DontFlushDenormalParallelForRunner>
+      dont_flush_parallel_for_runner;
+  if (!flush_denormals && parallel_for_runner != nullptr) {
+    dont_flush_parallel_for_runner.emplace(parallel_for_runner);
+    parallel_for_runner = &*dont_flush_parallel_for_runner;
+  }
+
   std::shared_ptr<DontFlushDenormalThreadPool> dont_flush_pool;
   if (!flush_denormals && intra_op_thread_pool != nullptr &&
       intra_op_thread_pool->getPool() != nullptr) {
@@ -355,7 +362,8 @@ absl::Status CpuExecutable::ExecuteThunks(
   Thunk::ExecuteParams execute_params = {
       &*function_library_, &allocations,
       GetXfeedManager(GetDeviceOrdinal(run_options)), intra_op_thread_pool,
-      &task_runner, &collective_execute_params, &custom_call_execute_params,
+      parallel_for_runner != nullptr ? nullptr : &task_runner,
+      &collective_execute_params, &custom_call_execute_params,
       /*run_id=*/-1,
       /*device_ordinal=*/GetDeviceOrdinal(run_options),
       /*session=*/
@@ -364,6 +372,7 @@ absl::Status CpuExecutable::ExecuteThunks(
       /*rng_seed=*/
       run_options ? static_cast<uint64_t>(run_options->rng_seed()) : 0,
       /*custom_options=*/run_options ? run_options->custom_options() : nullptr};
+  execute_params.parallel_for_runner = parallel_for_runner;
 
   auto executed_event = thunks_->Execute(execute_params);
 

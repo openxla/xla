@@ -43,18 +43,19 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/triton/test_utils.h"
 #include "xla/backends/gpu/codegen/triton/triton_wrapper_result.h"
 #include "xla/backends/gpu/codegen/triton/xtile_compiler.h"
+#include "xla/backends/gpu/target_lowering/target_constants.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/primitive_util.h"
-#include "xla/service/gpu/gpu_device_info_for_tests.h"
-#include "xla/service/gpu/target_constants.h"
 #include "xla/shape.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
@@ -204,6 +205,11 @@ class SupportTest : public HloHardwareIndependentTestBase,
       ASSERT_EQ(
           output_tile_sizes[0].size(),
           GetExpectedTileRank(root_instruction, root_instruction->shape()));
+    } else if (root_instruction->opcode() == HloOpcode::kReduce) {
+      // The outputs of a variadic reduce have equal tiles.
+      ASSERT_EQ(output_tile_sizes.size(), 1);
+      ASSERT_EQ(output_tile_sizes[0].size(),
+                root_instruction->shape().tuple_shapes(0).dimensions().size());
     } else if (root_instruction->shape().IsTuple()) {
       ASSERT_EQ(output_tile_sizes.size(),
                 root_instruction->shape().tuple_shapes().size());
@@ -320,6 +326,62 @@ TEST_F(SupportTest, IsTritonSupportedInstructionForFusionDisallowsShiftOps) {
   EXPECT_TRUE(IsTritonSupportedInstructionForFusion(*add, cc));
 }
 
+TEST_F(SupportTest,
+       IsTritonSupportedInstructionForFusionDisallowsDynamicUpdateSlice) {
+  constexpr absl::string_view kHlo = R"(
+  HloModule m
+  ENTRY main {
+    base = f32[16] parameter(0)
+    update = f32[4] parameter(1)
+    offset = s32[] parameter(2)
+    ROOT dus = f32[16] dynamic-update-slice(base, update, offset)
+  })";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  const HloInstruction* dus = module->entry_computation()->root_instruction();
+  const se::GpuComputeCapability cc = se::CudaComputeCapability::Hopper();
+  EXPECT_TRUE(IsTritonSupportedInstruction(*dus, cc));
+  EXPECT_FALSE(IsTritonSupportedInstructionForFusion(*dus, cc));
+}
+
+TEST_F(SupportTest, IsTritonSupportedComputationAllowsGetTupleElementOfReduce) {
+  constexpr absl::string_view kHlo = R"(
+  HloModule m
+  argmax {
+    acc_v = f32[] parameter(0)
+    acc_i = s32[] parameter(1)
+    v = f32[] parameter(2)
+    i = s32[] parameter(3)
+    ge = pred[] compare(acc_v, v), direction=GE
+    best_v = f32[] select(ge, acc_v, v)
+    best_i = s32[] select(ge, acc_i, i)
+    ROOT res = (f32[], s32[]) tuple(best_v, best_i)
+  }
+  ENTRY main {
+    p0 = f32[8,16] parameter(0)
+    idx = s32[8,16] iota(), iota_dimension=1
+    lowest = f32[] constant(-inf)
+    zero = s32[] constant(0)
+    reduce = (f32[8], s32[8]) reduce(p0, idx, lowest, zero), dimensions={1}, to_apply=argmax
+    ROOT index = s32[8] get-tuple-element(reduce), index=1
+  })";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  EXPECT_TRUE(IsTritonSupportedComputation(
+      *module->entry_computation(), se::CudaComputeCapability::Hopper()));
+}
+
+TEST_F(SupportTest,
+       IsTritonSupportedComputationDisallowsGetTupleElementOfParameter) {
+  constexpr absl::string_view kHlo = R"(
+  HloModule m
+  ENTRY main {
+    p0 = (f32[8], s32[8]) parameter(0)
+    ROOT gte = f32[8] get-tuple-element(p0), index=0
+  })";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  EXPECT_FALSE(IsTritonSupportedComputation(
+      *module->entry_computation(), se::CudaComputeCapability::Hopper()));
+}
+
 class SupportTestWithTypeAndOpcodeAndDeviceParam
     : public SupportTest,
       public ::testing::WithParamInterface<
@@ -405,6 +467,25 @@ ENTRY triton_computation {
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{4}, cc);
 }
 
+TEST_P(PadTest, IsTritonSupportedLowPadWhenEnabled) {
+  auto [data_type, opcode, cc] = GetParam();
+  const std::string kHloTestTemplate = R"(
+ENTRY triton_computation {
+  p0 = $0[4] parameter(0)
+  p1 = $0[] parameter(1)
+  ROOT pad = $0[8] $1(p0, p1), padding=4_0_0
+})";
+  ASSERT_OK_AND_ASSIGN(
+      TestedInstruction ti,
+      ParseTemplateAndGetInstruction(kHloTestTemplate, data_type, opcode));
+  ti.Module()
+      ->mutable_config()
+      .mutable_debug_options()
+      .add_xla_experimental_tiling_options(
+          DebugOptions::EXPERIMENTAL_TILING_OPTION_LOW_PADDING);
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{4}, cc);
+}
+
 constexpr std::array kTestedOpsPad = {HloOpcode::kPad};
 
 INSTANTIATE_TEST_SUITE_P(PadTestSuite, PadTest,
@@ -426,6 +507,53 @@ ENTRY main {
   auto decision = IsTritonSupportedInstruction(
       *pad, se::GpuComputeCapability(se::CudaComputeCapability::Ampere()));
   EXPECT_TRUE(decision) << decision.Explain();
+}
+
+TEST_F(HloHardwareIndependentTestBase, NoOpPadIsForbidden) {
+  const std::string kHlo = R"(
+HloModule NoOpPad
+
+ENTRY main {
+  p0 = f32[4] parameter(0)
+  p1 = f32[] parameter(1)
+  ROOT pad = f32[4] pad(p0, p1), padding=0_0_0
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  const HloInstruction* pad = module->entry_computation()->root_instruction();
+  CodegenDecision decision = IsTritonSupportedInstruction(
+      *pad, se::GpuComputeCapability(se::CudaComputeCapability::Ampere()));
+  EXPECT_FALSE(decision);
+  EXPECT_THAT(decision.Explain(), HasSubstr("No-op pad ops are not allowed."));
+}
+
+TEST_F(HloHardwareIndependentTestBase, LowPadIsAllowedWhenEnabled) {
+  const std::string kHlo = R"(
+HloModule LowPad
+
+ENTRY main {
+  p0 = f32[4] parameter(0)
+  p1 = f32[] parameter(1)
+  ROOT pad = f32[8] pad(p0, p1), padding=4_0_0
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  const HloInstruction* pad = module->entry_computation()->root_instruction();
+  se::GpuComputeCapability cc(se::CudaComputeCapability::Ampere());
+
+  CodegenDecision disabled_decision = IsTritonSupportedInstruction(*pad, cc);
+  EXPECT_FALSE(disabled_decision);
+  EXPECT_THAT(disabled_decision.Explain(),
+              HasSubstr("xla_experimental_tiling_options=low_padding"));
+
+  module->mutable_config()
+      .mutable_debug_options()
+      .add_xla_experimental_tiling_options(
+          DebugOptions::EXPERIMENTAL_TILING_OPTION_LOW_PADDING);
+  CodegenDecision enabled_decision = IsTritonSupportedInstruction(*pad, cc);
+  EXPECT_TRUE(enabled_decision) << enabled_decision.Explain();
 }
 
 TEST_F(HloHardwareIndependentTestBase, PadInsideGenericTritonFusionIsAllowed) {
@@ -880,8 +1008,7 @@ ENTRY triton_computation {
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1}, cc);
 }
 
-TEST_P(ReduceTest,
-       UnsupportedReduceWithMoreThanOneOperandsFailsGracefullyWithTriton) {
+TEST_P(ReduceTest, IsTritonSupportedVariadicReduce) {
   auto [data_type, opcode, cc] = GetParam();
   const std::string kHloTestTemplate = absl::Substitute(R"(
 add {
@@ -905,8 +1032,7 @@ ENTRY triton_computation {
   ASSERT_OK_AND_ASSIGN(
       TestedInstruction ti,
       ParseTemplateAndGetInstruction(kHloTestTemplate, data_type, opcode));
-  RunSupportTestMultipleOutputTiles(std::move(ti),
-                                    /*output_tile_sizes=*/{{1}, {1}}, cc);
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1}, cc);
 }
 
 TEST_P(ReduceTest, ReduceWithNonConstReduceValueIsSupportedWithTriton) {
@@ -970,12 +1096,94 @@ ENTRY triton_computation {
   const se::GpuComputeCapability cc = DefaultDeviceForTesting();
   CodegenDecision decision = IsTritonSupportedInstruction(ti.Instruction(), cc);
   EXPECT_FALSE(decision);
-  EXPECT_THAT(decision.Explain(),
-              ::testing::HasSubstr(
-                  "Reduction computation that just returns a parameter is not "
-                  "supported"));
+  EXPECT_THAT(
+      decision.Explain(),
+      ::testing::HasSubstr("has to depend on an accumulator and an input"));
   // The emitter has to reject the computation as well: a padded tile must not
   // silently reduce to the init value.
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1}, cc);
+}
+
+TEST_F(SupportTest, InputOnlyReducerNotSupported) {
+  constexpr absl::string_view kHloTestTemplate = R"(
+negate_last {
+  p0 = f32[] parameter(0)
+  p1 = f32[] parameter(1)
+  ROOT negate = f32[] negate(p1)
+}
+
+ENTRY triton_computation {
+  p0 = f32[4, 8] parameter(0)
+  p1 = f32[] parameter(1)
+  ROOT reduce = f32[4] reduce(p0, p1), dimensions={1}, to_apply=negate_last
+})";
+  ASSERT_OK_AND_ASSIGN(TestedInstruction ti,
+                       ParseTemplateAndGetInstruction(kHloTestTemplate, F32,
+                                                      HloOpcode::kReduce));
+  const se::GpuComputeCapability cc = DefaultDeviceForTesting();
+  CodegenDecision decision = IsTritonSupportedInstruction(ti.Instruction(), cc);
+  EXPECT_FALSE(decision);
+  EXPECT_THAT(decision.Explain(),
+              HasSubstr("has to depend on an accumulator and an input"));
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1}, cc);
+}
+
+TEST_F(SupportTest, VariadicParameterOnlyReducerNotSupported) {
+  constexpr absl::string_view kHloTestTemplate = R"(
+max_and_take_last {
+  p0 = f32[] parameter(0)
+  p1 = s32[] parameter(1)
+  p2 = f32[] parameter(2)
+  p3 = s32[] parameter(3)
+  max = f32[] maximum(p0, p2)
+  ROOT t = (f32[], s32[]) tuple(max, p3)
+}
+
+ENTRY triton_computation {
+  p0 = f32[4, 8] parameter(0)
+  p1 = s32[4, 8] parameter(1)
+  init0 = f32[] parameter(2)
+  init1 = s32[] parameter(3)
+  ROOT reduce = (f32[4], s32[4]) reduce(p0, p1, init0, init1), dimensions={1}, to_apply=max_and_take_last
+})";
+  ASSERT_OK_AND_ASSIGN(TestedInstruction ti,
+                       ParseTemplateAndGetInstruction(kHloTestTemplate, F32,
+                                                      HloOpcode::kReduce));
+  const se::GpuComputeCapability cc = DefaultDeviceForTesting();
+  CodegenDecision decision = IsTritonSupportedInstruction(ti.Instruction(), cc);
+  EXPECT_FALSE(decision);
+  EXPECT_THAT(decision.Explain(),
+              HasSubstr("has to depend on an accumulator and an input"));
+  // The emitter has to reject the computation as well.
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1}, cc);
+}
+
+TEST_F(SupportTest, VariadicReduceWithFp8SecondInputNotSupported) {
+  constexpr absl::string_view kHloTestTemplate = R"(
+add_pair {
+  acc0 = f32[] parameter(0)
+  acc1 = $0[] parameter(1)
+  x0 = f32[] parameter(2)
+  x1 = $0[] parameter(3)
+  sum0 = f32[] add(acc0, x0)
+  sum1 = $0[] add(acc1, x1)
+  ROOT t = (f32[], $0[]) tuple(sum0, sum1)
+}
+
+ENTRY triton_computation {
+  p0 = f32[4,8] parameter(0)
+  p1 = $0[4,8] parameter(1)
+  c0 = f32[] constant(0)
+  c1 = $0[] constant(0)
+  ROOT reduce = (f32[4], $0[4]) reduce(p0, p1, c0, c1), dimensions={1}, to_apply=add_pair
+})";
+  ASSERT_OK_AND_ASSIGN(TestedInstruction ti,
+                       ParseTemplateAndGetInstruction(
+                           kHloTestTemplate, F8E4M3FN, HloOpcode::kReduce));
+  const se::GpuComputeCapability cc = DefaultDeviceForTesting();
+  CodegenDecision decision = IsTritonSupportedInstruction(ti.Instruction(), cc);
+  EXPECT_FALSE(decision);
+  EXPECT_THAT(decision.Explain(), HasSubstr("not supported for reductions"));
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1}, cc);
 }
 
@@ -1068,15 +1276,7 @@ ENTRY triton_computation {
   ASSERT_OK_AND_ASSIGN(
       TestedInstruction ti,
       ParseTemplateAndGetInstruction(kHloTestTemplate, data_type, opcode));
-  bool crashes_on_failure = data_type == PrimitiveType::F8E4M3FN ||
-                            data_type == PrimitiveType::F8E5M2;
-  if (cc.IsRocm()) {
-    crashes_on_failure |= data_type == PrimitiveType::F8E5M2FNUZ ||
-                          data_type == PrimitiveType::F8E4M3FNUZ;
-  }
-  RunSupportTest(
-      std::move(ti), /*output_tile_sizes=*/{1}, cc,
-      crashes_on_failure ? ExpectedFailMode::kCrash : ExpectedFailMode::kFail);
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1}, cc);
 }
 
 constexpr std::array kTestedOpsScan = {HloOpcode::kScan};
@@ -1591,6 +1791,59 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::Combine(::testing::Values(S8, S16, S32, S64, U8, U16, U32, U64),
                        ::testing::ValuesIn(AllDevicesToTest())),
     SupportTestTypeAndDeviceToString);
+
+using DynamicUpdateSliceTest = SupportTestWithTypeAndDeviceParam;
+
+TEST_P(DynamicUpdateSliceTest, DynamicUpdateSlice2D) {
+  auto [data_type, cc] = GetParam();
+  constexpr absl::string_view kHloTestTemplate = R"(
+ENTRY triton_computation {
+  base = $0[256,256] parameter(0)
+  update = $0[32,256] parameter(1)
+  start_1 = s32[] parameter(2)
+  start_2 = s32[] constant(0)
+  ROOT dus_op = $0[256,256] dynamic-update-slice(base, update, start_1, start_2)
+})";
+  ASSERT_OK_AND_ASSIGN(
+      TestedInstruction ti,
+      ParseTemplateAndGetInstruction(kHloTestTemplate, data_type,
+                                     HloOpcode::kDynamicUpdateSlice));
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{2, 4}, cc);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    DynamicUpdateSliceTestSuite, DynamicUpdateSliceTest,
+    ::testing::Combine(::testing::ValuesIn(AllXlaDataTypes()),
+                       ::testing::ValuesIn(AllDevicesToTest())),
+    SupportTestTypeAndDeviceToString);
+
+using DynamicUpdateSliceOffsetTypesTest = SupportTestWithTypeAndDeviceParam;
+
+TEST_P(DynamicUpdateSliceOffsetTypesTest, DynamicUpdateSlice2D) {
+  auto [data_type, cc] = GetParam();
+  constexpr absl::string_view kHloTestTemplate = R"(
+ENTRY triton_computation {
+  base = f32[256,256] parameter(0)
+  update = f32[32,64] parameter(1)
+  start_1 = $0[] parameter(2)
+  start_2 = $0[] parameter(3)
+  ROOT dus_op = f32[256,256] dynamic-update-slice(base, update, start_1, start_2)
+})";
+  ASSERT_OK_AND_ASSIGN(
+      TestedInstruction ti,
+      ParseTemplateAndGetInstruction(kHloTestTemplate, data_type,
+                                     HloOpcode::kDynamicUpdateSlice));
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{2, 4}, cc);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    DynamicUpdateSliceOffsetTypesTestSuite, DynamicUpdateSliceOffsetTypesTest,
+    ::testing::Combine(::testing::Values(S8, S16, S32, S64, U8, U16, U32, U64),
+                       ::testing::ValuesIn(AllDevicesToTest())),
+    SupportTestTypeAndDeviceToString);
+
+constexpr std::array kTestedOpsDynamicUpdateSlice = {
+    HloOpcode::kDynamicUpdateSlice};
 
 using CollectiveTest = SupportTestWithTypeAndDeviceParam;
 
@@ -2755,6 +3008,40 @@ TEST_F(HloHardwareIndependentTestBase, ScaledDotBlock16IsRejectedOnBlackwell) {
   }
 }
 
+TEST_F(HloHardwareIndependentTestBase,
+       ScaledDotRequiresAtLeastOneNonContractingDimension) {
+  constexpr absl::string_view kCases[] = {
+      R"hlo(
+        ENTRY e {
+          lhs = f8e4m3fn[3,128] parameter(0)
+          rhs = f8e4m3fn[3,128,64] parameter(1)
+          lhs_scale = f8e8m0fnu[3,4] parameter(2)
+          rhs_scale = f8e8m0fnu[3,4,64] parameter(3)
+          ROOT dot = f32[3,64] scaled-dot(lhs, rhs, lhs_scale, rhs_scale),
+              lhs_batch_dims={0}, rhs_batch_dims={0},
+              lhs_contracting_dims={1}, rhs_contracting_dims={1}
+        })hlo",
+      R"hlo(
+        ENTRY e {
+          lhs = f8e4m3fn[64,128] parameter(0)
+          rhs = f8e4m3fn[128] parameter(1)
+          lhs_scale = f8e8m0fnu[64,4] parameter(2)
+          rhs_scale = f8e8m0fnu[4] parameter(3)
+          ROOT dot = f32[64] scaled-dot(lhs, rhs, lhs_scale, rhs_scale),
+              lhs_contracting_dims={1}, rhs_contracting_dims={0}
+        })hlo",
+  };
+  se::GpuComputeCapability hopper(se::CudaComputeCapability::Hopper());
+  for (absl::string_view hlo : kCases) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                         ParseAndReturnVerifiedModule(hlo));
+    const HloInstruction* dot = module->entry_computation()->root_instruction();
+    CodegenDecision decision = IsTritonSupportedInstruction(*dot, hopper);
+    EXPECT_TRUE(decision.IsForbidden()) << hlo;
+    EXPECT_THAT(decision.Explain(), HasSubstr("non-contracting dimension"));
+  }
+}
+
 // Triton cannot lower F8E4M3FN conversions before sm89.
 class ScaledDotF8E4M3FNTest
     : public SupportTest,
@@ -3804,7 +4091,6 @@ constexpr std::array kUnsupportedOps = {
     // go/keep-sorted start
     HloOpcode::kDotGeneral,
     HloOpcode::kDynamicReshape,
-    HloOpcode::kDynamicUpdateSlice,
     HloOpcode::kExp2,
     HloOpcode::kGather,
     HloOpcode::kLog2,
@@ -3841,6 +4127,8 @@ absl::flat_hash_set<HloOpcode> AllTestedOpcodes() {
   ret.insert(kTestedOpsSlice.begin(), kTestedOpsSlice.end());
   ret.insert(kTestedOpsConcatenate.begin(), kTestedOpsConcatenate.end());
   ret.insert(kTestedOpsDynamicSlice.begin(), kTestedOpsDynamicSlice.end());
+  ret.insert(kTestedOpsDynamicUpdateSlice.begin(),
+             kTestedOpsDynamicUpdateSlice.end());
   ret.insert(kTestedOpsTranspose.begin(), kTestedOpsTranspose.end());
   ret.insert(kTestedOpsCollectives.begin(), kTestedOpsCollectives.end());
   ret.insert(kTestedOpsBroadcast.begin(), kTestedOpsBroadcast.end());

@@ -32,15 +32,15 @@ limitations under the License.
 #include "absl/strings/str_format.h"
 #include "oneapi/dnnl/dnnl_common.hpp"
 #include "oneapi/dnnl/dnnl_threadpool.hpp"
+#include "xla/backends/cpu/libraries/onednn/onednn_config.pb.h"
+#include "xla/backends/cpu/libraries/onednn/onednn_convolution.h"
+#include "xla/backends/cpu/libraries/onednn/onednn_layer_norm.h"
+#include "xla/backends/cpu/libraries/onednn/onednn_matmul.h"
+#include "xla/backends/cpu/libraries/onednn/onednn_memory_util.h"
+#include "xla/backends/cpu/libraries/onednn/onednn_softmax.h"
 #include "xla/backends/cpu/runtime/onednn/onednn_threadpool.h"
 #include "xla/backends/cpu/runtime/thunk.h"
 #include "xla/runtime/buffer_use.h"
-#include "xla/service/cpu/onednn_config.pb.h"
-#include "xla/service/cpu/onednn_convolution.h"
-#include "xla/service/cpu/onednn_layer_norm.h"
-#include "xla/service/cpu/onednn_matmul.h"
-#include "xla/service/cpu/onednn_memory_util.h"
-#include "xla/service/cpu/onednn_softmax.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/tsl/concurrency/async_value_ref.h"
 #include "xla/tsl/platform/logging.h"
@@ -188,7 +188,6 @@ tsl::AsyncValueRef<OneDnnOpThunk::ExecuteEvent> OneDnnOpThunk::Execute(
                           params.buffer_allocations->GetDeviceAddress(
                               op_buffers_.arguments_buffers[i]));
 
-    ABSL_ANNOTATE_MEMORY_IS_INITIALIZED(arg.opaque(), arg.size());
     VLOG(3) << absl::StreamFormat(
         "  arg: %s (%p)", op_buffers_.arguments_shapes[i].ToString(true),
         arg.opaque());
@@ -206,7 +205,9 @@ tsl::AsyncValueRef<OneDnnOpThunk::ExecuteEvent> OneDnnOpThunk::Execute(
                           params.buffer_allocations->GetDeviceAddress(
                               op_buffers_.results_buffers[i]));
 
+    // oneDNN emits uninstrumented assembly via Xbyak.
     ABSL_ANNOTATE_MEMORY_IS_INITIALIZED(res.opaque(), res.size());
+
     VLOG(3) << absl::StreamFormat("  res: %s (%p)",
                                   op_buffers_.results_shapes[i].ToString(true),
                                   res.opaque());

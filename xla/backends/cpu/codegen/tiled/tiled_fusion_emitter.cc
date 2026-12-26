@@ -49,14 +49,14 @@ limitations under the License.
 #include "xla/codegen/kernel_definition.h"
 #include "xla/codegen/kernel_spec.h"
 #include "xla/codegen/mlir_kernel_source.h"
-#include "xla/codegen/tiling/tile.h"
-#include "xla/codegen/tiling/tiled_hlo.h"
-#include "xla/codegen/tiling/tiling_space.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
-#include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/codegen/xtile/codegen/fusion_emitter.h"
 #include "xla/codegen/xtile/tiling_from_block_parameters.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
+#include "xla/hlo/analysis/tiling/tile.h"
+#include "xla/hlo/analysis/tiling/tiled_hlo.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
+#include "xla/hlo/analysis/tiling/tiling_util.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -78,8 +78,6 @@ namespace {
 using llvm::SmallVector;
 using ::xla::xtile::BlockLevelParameters;
 
-namespace ge = ::xla::gpu;
-
 constexpr int64_t kCacheLineSize = 64;
 
 // Super simple cost model that calculates the total number of cache line hits
@@ -89,32 +87,42 @@ constexpr int64_t kCacheLineSize = 64;
 // TODO(willfroom): Implement a cost model similar to
 // GpuPerformanceModelWithIndexingAnalysis.
 int64_t EvaluateSymbolicCost(
-    const ge::TiledHloComputation& symbolic_computation,
+    const TiledHloComputation& symbolic_computation,
     llvm::ArrayRef<int64_t> candidate_tile_sizes,
     const absl::flat_hash_set<const HloInstruction*>& operands) {
-  const ge::TilingSpace& space = symbolic_computation.tiling_space();
+  const TilingSpace& space = symbolic_computation.tiling_space();
   int64_t num_dims = space.num_dimensions();
 
   // Prepare variable values for SymbolicExpr::Evaluate.
   // The first `num_dims` are dimensions (we can default to 0 as they are not
   // used in tile size expressions).
   // The next `num_dims` are symbols representing the tile sizes.
+  llvm::SmallVector<int64_t, 4> expanded_tile_sizes =
+      space.ExpandTileSizes(candidate_tile_sizes);
   std::vector<int64_t> var_values(2 * num_dims, 0);
   for (int i = 0; i < num_dims; ++i) {
-    var_values[num_dims + i] = candidate_tile_sizes[i];
+    var_values[num_dims + i] = expanded_tile_sizes[i];
   }
 
   int64_t per_tile_cost = 0;
 
-  auto cost_inst = [&](const ge::TiledHloInstruction& inst) {
+  auto cost_inst = [&](const TiledHloInstruction& inst) {
     const Shape& shape = inst.hlo()->shape();
     if (ShapeUtil::IsEffectiveScalar(shape)) {
       per_tile_cost += 1;
       return;
     }
 
-    const ge::Tile& tile = inst.tile();
-    int64_t minor_dim_idx = LayoutUtil::Minor(shape.layout(), 0);
+    const OpTile& tile = inst.tile();
+    // A size-one dimension does not affect the memory stride of the next
+    // dimension in layout order. Estimate contiguous accesses along the first
+    // non-unit dimension so column vectors get the same cost as flat vectors.
+    auto minor_to_major = LayoutUtil::MinorToMajor(shape.layout());
+    auto contiguous = absl::c_find_if(minor_to_major, [&](int64_t dim) {
+      return shape.dimensions(dim) != 1;
+    });
+    // Effective scalars have already returned above.
+    int64_t minor_dim_idx = *contiguous;
 
     // Estimate cost based on cache line hits (touched cache lines).
     // We calculate the number of cache lines needed for the minor dimension,
@@ -170,8 +178,8 @@ int64_t EvaluateSymbolicCost(
   }
   int64_t num_output_tiles = 1;
   for (auto [index, dim] : llvm::enumerate(space.dimensions())) {
-    if (dim.type == ge::TilingSpace::DimensionSemantics::kParallel) {
-      int64_t val = candidate_tile_sizes[index];
+    if (dim.type == TilingSpace::DimensionSemantics::kParallel) {
+      int64_t val = expanded_tile_sizes[index];
       num_output_tiles *= CeilOfRatio(dim.dimension_size, val);
     }
   }
@@ -243,7 +251,7 @@ int64_t ComputeFreeDimSize(const Shape& shape,
 //    (rounding `DotOpEmitter`'s `(11, 9, 1 vector)` down to powers of two).
 SmallVector<int64_t, 4> GetDotTileSizes(const HloFusionInstruction& fusion,
                                         const HloInstruction& dot,
-                                        const ge::TilingSpace& tiling_space,
+                                        const TilingSpace& tiling_space,
                                         int64_t vector_width_bits) {
   const Shape& lhs_shape = dot.operand(0)->shape();
   const Shape& rhs_shape = dot.operand(1)->shape();
@@ -302,7 +310,7 @@ SmallVector<int64_t, 4> GetDotTileSizes(const HloFusionInstruction& fusion,
   for (const auto& dim : tiling_space.dimensions()) {
     int64_t dim_pow2 =
         std::max<int64_t>(1, llvm::PowerOf2Ceil(dim.dimension_size));
-    if (dim.type == ge::TilingSpace::DimensionSemantics::kSequential) {
+    if (dim.type == TilingSpace::DimensionSemantics::kSequential) {
       tile_sizes.push_back(std::min<int64_t>(tile_k, dim_pow2));
     } else if (dim.dimension_size == 1 ||
                (root_matches_dot && dim.dim_position < num_batch)) {
@@ -316,36 +324,38 @@ SmallVector<int64_t, 4> GetDotTileSizes(const HloFusionInstruction& fusion,
   return tile_sizes;
 }
 
-absl::StatusOr<ge::TiledHloComputation> GetTiledHloComputation(
+absl::StatusOr<TiledHloComputation> GetTiledHloComputation(
     mlir::MLIRContext& context, const HloFusionInstruction& fusion,
     std::optional<BlockLevelParameters> block_level_parameters) {
   ABSL_RETURN_IF_ERROR(VerifyTensorRanks(fusion));
 
   std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
       HloFusionAdaptor::ForInstruction(&fusion);
-  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<ge::TilingSpace> tiling_space,
-                        ge::TilingSpace::Create(*fusion_adaptor, &context));
+  const DebugOptions& debug_options =
+      fusion.GetModule()->config().debug_options();
+  if (block_level_parameters.has_value()) {
+    ABSL_ASSIGN_OR_RETURN(
+        TiledHloComputation tiled_computation,
+        xtile::TileFusionFromBlockParameters(
+            *fusion_adaptor, *block_level_parameters,
+            debug_options
+                .xla_gpu_experimental_enable_same_shape_multi_output_fusion(),
+            &context));
+    tiled_computation.Simplify();
+    tiled_computation.SortInstructionsPostOrder();
+    return tiled_computation;
+  }
+
+  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> tiling_space,
+                        TilingSpace::Create(*fusion_adaptor, &context));
   using ValidTilings = std::vector<SmallVector<int64_t, 4>>;
   ValidTilings candidates;
 
-  const DebugOptions& debug_options =
-      fusion.GetModule()->config().debug_options();
   int64_t vector_width = GetVectorWidthBits(debug_options);
 
-  const bool enable_same_shape_multi_output_fusion =
-      debug_options
-          .xla_gpu_experimental_enable_same_shape_multi_output_fusion();
   const HloInstruction* tiled_dot = FindSingleTiledDot(fusion);
-  const bool bypass_tile_filter =
-      block_level_parameters.has_value() || tiled_dot != nullptr;
-  if (block_level_parameters.has_value()) {
-    ABSL_ASSIGN_OR_RETURN(llvm::SmallVector<int64_t> tile_sizes,
-                          xtile::GetTilingSpaceConcreteSizes(
-                              *tiling_space, *block_level_parameters,
-                              enable_same_shape_multi_output_fusion));
-    candidates.push_back(
-        SmallVector<int64_t, 4>(tile_sizes.begin(), tile_sizes.end()));
-  } else if (tiled_dot != nullptr) {
+  const bool bypass_tile_filter = tiled_dot != nullptr;
+  if (tiled_dot != nullptr) {
     // Intentionally try only the dot-specific register tile sizes (falling back
     // to the loop emitter if fused ops reject them) rather than enumerating
     // generic `GetCandidateTilings()` candidates whose cost model is
@@ -357,10 +367,10 @@ absl::StatusOr<ge::TiledHloComputation> GetTiledHloComputation(
   }
 
   // 1. Construct the Symbolic Graph EXACTLY ONCE on the stack/heap.
-  std::unique_ptr<ge::TilingSpace> base_tiling_space = tiling_space->Clone();
+  std::unique_ptr<TilingSpace> base_tiling_space = tiling_space->Clone();
   ABSL_ASSIGN_OR_RETURN(
-      ge::TiledHloComputation symbolic_computation,
-      ge::TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space)));
+      TiledHloComputation symbolic_computation,
+      TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space)));
 
   absl::flat_hash_set<const HloInstruction*> operands(fusion.operands().begin(),
                                                       fusion.operands().end());
@@ -376,7 +386,7 @@ absl::StatusOr<ge::TiledHloComputation> GetTiledHloComputation(
   std::vector<Candidate> evaluated_candidates;
   evaluated_candidates.reserve(candidates.size());
   for (const auto& tile_sizes : candidates) {
-    auto padded_tile_sizes = xla::xtile::GetPaddedTileSizes(tile_sizes);
+    auto padded_tile_sizes = GetPaddedTileSizes(tile_sizes);
     // Skip large tiles, because we tile to the vector level.
     if (!bypass_tile_filter &&
         (Product(padded_tile_sizes) > 512 ||
@@ -406,7 +416,7 @@ absl::StatusOr<ge::TiledHloComputation> GetTiledHloComputation(
     VLOG(2) << "Trying candidate " << i << ": {"
             << absl::StrJoin(candidate.padded_tile_sizes, ", ")
             << "} cost: " << candidate.cost;
-    std::unique_ptr<ge::TilingSpace> winning_tiling_space =
+    std::unique_ptr<TilingSpace> winning_tiling_space =
         base_tiling_space->Clone();
     if (const absl::Status status =
             winning_tiling_space->AssignTileSizes(candidate.padded_tile_sizes);
@@ -414,7 +424,7 @@ absl::StatusOr<ge::TiledHloComputation> GetTiledHloComputation(
       VLOG(2) << "  AssignTileSizes failed: " << status;
       continue;
     }
-    auto tiled_computation = ge::TiledHloComputation::Tile(
+    auto tiled_computation = TiledHloComputation::Tile(
         *fusion_adaptor, std::move(winning_tiling_space));
     if (tiled_computation.ok()) {
       tiled_computation->Simplify();
@@ -432,11 +442,11 @@ absl::StatusOr<ge::TiledHloComputation> GetTiledHloComputation(
 absl::StatusOr<KernelDefinition<MlirKernelSource>> EmitTiledFusionKernelImpl(
     mlir::MLIRContext& context, const HloFusionInstruction& fusion,
     const BufferAssignment* buffer_assignment, absl::string_view name,
-    int64_t num_work_groups, const ge::TiledHloComputation& tiled_computation) {
-  const ge::TilingSpace& tiling_space = tiled_computation.tiling_space();
+    int64_t num_work_groups, const TiledHloComputation& tiled_computation) {
+  const TilingSpace& tiling_space = tiled_computation.tiling_space();
   int64_t num_parallel_tiles = 1;
   for (const auto& dim : tiling_space.dimensions()) {
-    if (dim.type == ge::TilingSpace::DimensionSemantics::kParallel) {
+    if (dim.type == TilingSpace::DimensionSemantics::kParallel) {
       CHECK(dim.tile_size.has_value());
       num_parallel_tiles *= CeilOfRatio(dim.dimension_size, *dim.tile_size);
     }
@@ -455,7 +465,7 @@ absl::StatusOr<KernelDefinition<MlirKernelSource>> EmitTiledFusionKernelImpl(
                              /*collective_spec=*/{},
                              /*gpu_cc=*/std::nullopt,
                              /*num_tiles_per_pid=*/num_tiles_per_pid,
-                             /*is_cpu=*/true));
+                             /*is_cpu=*/true, /*num_pids=*/nullptr));
   return CreateTiledKernelDefinition(context, fusion, buffer_assignment, name,
                                      num_used_work_groups, std::move(module));
 }
@@ -479,7 +489,7 @@ TiledEmissionResult EmitTiledFusionKernel(
               /*tiling_succeeded=*/false};
     }
   }
-  absl::StatusOr<ge::TiledHloComputation> tiled_computation =
+  absl::StatusOr<TiledHloComputation> tiled_computation =
       GetTiledHloComputation(context, fusion, block_level_parameters);
   if (!tiled_computation.ok()) {
     return {tiled_computation.status(), /*tiling_succeeded=*/false};

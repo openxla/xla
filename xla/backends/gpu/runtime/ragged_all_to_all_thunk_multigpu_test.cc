@@ -20,6 +20,7 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -50,7 +51,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/runtime/device_id.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/device_assignment.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/service_executable_run_options.h"
@@ -541,34 +542,13 @@ TEST(RaggedAllToAllThunkMultiGpuTest,
   }));
 }
 
-TEST(RaggedAllToAllThunkMultiGpuTest,
-     SingletonRaggedAllToAllDoesNotRequestBarrierOrSymmetricMemory) {
-  if (!HasEnoughGpus(kNumDevices)) {
-    GTEST_SKIP() << "Test requires at least " << kNumDevices << " GPUs";
-  }
-
-  constexpr absl::string_view kModuleStr = R"hlo(
-HloModule module, replica_count=2
-
-ENTRY entry {
-  input = bf16[4,16] parameter(0)
-  output = bf16[4,16] parameter(1)
-  input_offsets = s64[1] parameter(2)
-  send_sizes = s64[1] parameter(3)
-  output_offsets = s64[1] parameter(4)
-  recv_sizes = s64[1] parameter(5)
-  ROOT ra2a = bf16[4,16] ragged-all-to-all(
-      input, output, input_offsets, send_sizes, output_offsets, recv_sizes),
-      replica_groups={{0},{1}}
-}
-)hlo";
-
+absl::Status VerifyPrepareRequests(absl::string_view module_str,
+                                   const DebugOptions& debug_options,
+                                   absl::string_view run_name,
+                                   int64_t expected_num_devices,
+                                   bool expected_use_gxl,
+                                   bool expect_barrier_and_symmetric_memory) {
   HloModuleConfig config;
-  DebugOptions debug_options = config.debug_options();
-  debug_options.set_xla_gpu_unsupported_use_ragged_all_to_all_one_shot_kernel(
-      true);
-  debug_options
-      .set_xla_gpu_experimental_ragged_all_to_all_use_barrier_with_nccl(true);
   config.set_debug_options(debug_options);
   config.set_replica_count(kNumDevices);
 
@@ -576,10 +556,14 @@ ENTRY entry {
                            /*verifier_layout_sensitive=*/false,
                            /*allow_mixed_precision_in_hlo_verifier=*/false,
                            ShapeUtil::ByteSizeOfElements);
-  ASSERT_OK(module.ParseHloStringAndVerifyModule(kModuleStr));
+  ABSL_RETURN_IF_ERROR(module.ParseHloStringAndVerifyModule(module_str));
 
   const HloInstruction* root = module.entry_computation()->root_instruction();
-  ASSERT_EQ(root->opcode(), HloOpcode::kRaggedAllToAll);
+  if (root->opcode() != HloOpcode::kRaggedAllToAll) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("expected kRaggedAllToAll root, got %s",
+                        HloOpcodeString(root->opcode())));
+  }
   const auto* ra2a_instr =
       absl::down_cast<const HloRaggedAllToAllInstruction*>(root);
 
@@ -617,48 +601,198 @@ ENTRY entry {
     id_map[LocalDeviceId(i)] = GlobalDeviceId(i);
   }
 
-  ASSERT_OK(RunOnDevices(
-      kNumDevices, "singleton_ra2a_prepare", [&](int d) -> absl::Status {
-        se::StreamExecutor* executor = GetGpuExecutor(d);
-        ABSL_ASSIGN_OR_RETURN(std::unique_ptr<se::Stream> stream,
-                              executor->CreateStream());
-        se::StreamExecutorAddressAllocator allocator(executor);
+  return RunOnDevices(kNumDevices, run_name, [&](int d) -> absl::Status {
+    se::StreamExecutor* executor = GetGpuExecutor(d);
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<se::Stream> stream,
+                          executor->CreateStream());
+    se::StreamExecutorAddressAllocator allocator(executor);
 
-        GpuExecutableRunOptions gpu_options;
-        gpu_options.set_gpu_global_device_ids(id_map);
+    GpuExecutableRunOptions gpu_options;
+    gpu_options.set_gpu_global_device_ids(id_map);
 
-        ServiceExecutableRunOptions run_options;
-        run_options.mutable_run_options()->set_stream(stream.get());
-        run_options.mutable_run_options()->set_device_assignment(
-            &device_assignment);
-        run_options.mutable_run_options()->set_gpu_executable_run_options(
-            &gpu_options);
-        run_options.mutable_run_options()->set_local_device_count(kNumDevices);
+    ServiceExecutableRunOptions run_options;
+    run_options.mutable_run_options()->set_stream(stream.get());
+    run_options.mutable_run_options()->set_device_assignment(
+        &device_assignment);
+    run_options.mutable_run_options()->set_gpu_executable_run_options(
+        &gpu_options);
+    run_options.mutable_run_options()->set_local_device_count(kNumDevices);
 
-        ABSL_ASSIGN_OR_RETURN(
-            CollectiveParams collective_params,
-            CollectiveParams::Create(run_options, /*async_streams=*/{},
-                                     LocalDeviceId(d)));
+    ABSL_ASSIGN_OR_RETURN(
+        CollectiveParams collective_params,
+        CollectiveParams::Create(run_options, /*async_streams=*/{},
+                                 LocalDeviceId(d)));
 
-        std::vector<se::DeviceAddressBase> allocated_buffers(
-            allocations.size());
-        BufferAllocations buffer_allocs(allocated_buffers, d, &allocator);
-        TestThunkParams thunk_params(executor, &buffer_allocs);
-        thunk_params.WithCollectiveParams(&collective_params);
+    std::vector<se::DeviceAddressBase> allocated_buffers(allocations.size());
+    BufferAllocations buffer_allocs(allocated_buffers, d, &allocator);
+    TestThunkParams thunk_params(executor, &buffer_allocs);
+    thunk_params.WithCollectiveParams(&collective_params);
 
-        ABSL_RETURN_IF_ERROR(thunk.Prepare(thunk_params.PrepareParams()));
+    ABSL_RETURN_IF_ERROR(thunk.Prepare(thunk_params.PrepareParams()));
 
-        std::vector<CollectiveCliqueRequests::CliqueRequest> requested_cliques =
-            thunk_params.collective_clique_requests().OrderedRequestedCliques();
-        EXPECT_EQ(requested_cliques.size(), 1);
-        if (!requested_cliques.empty()) {
-          EXPECT_EQ(requested_cliques[0].key.num_devices(), 1);
-          EXPECT_FALSE(requested_cliques[0].use_cross_device_barrier_requested);
-        }
-        EXPECT_EQ(thunk_params.collective_memory_requests().symmetric_size(),
-                  0);
-        return absl::OkStatus();
-      }));
+    std::vector<CollectiveCliqueRequests::CliqueRequest> requested_cliques =
+        thunk_params.collective_clique_requests().OrderedRequestedCliques();
+    if (requested_cliques.size() != 1) {
+      return absl::InternalError(
+          absl::StrFormat("device %d requested %d cliques, expected 1", d,
+                          requested_cliques.size()));
+    }
+    const auto& first_clique = requested_cliques[0];
+    if (first_clique.key.num_devices() != expected_num_devices) {
+      return absl::InternalError(absl::StrFormat(
+          "device %d clique num_devices = %d, expected %d", d,
+          first_clique.key.num_devices(), expected_num_devices));
+    }
+    if (first_clique.use_gxl_requested != expected_use_gxl) {
+      return absl::InternalError(
+          absl::StrFormat("device %d use_gxl_requested = %v, expected %v", d,
+                          first_clique.use_gxl_requested, expected_use_gxl));
+    }
+    if (first_clique.use_cross_device_barrier_requested !=
+        expect_barrier_and_symmetric_memory) {
+      return absl::InternalError(absl::StrFormat(
+          "device %d use_cross_device_barrier_requested = %v, expected %v", d,
+          first_clique.use_cross_device_barrier_requested,
+          expect_barrier_and_symmetric_memory));
+    }
+    const size_t expected_symmetric_size =
+        expect_barrier_and_symmetric_memory ? 1 : 0;
+    if (thunk_params.collective_memory_requests().symmetric_size() !=
+        expected_symmetric_size) {
+      return absl::InternalError(absl::StrFormat(
+          "device %d symmetric_size = %d, expected %d", d,
+          thunk_params.collective_memory_requests().symmetric_size(),
+          expected_symmetric_size));
+    }
+    return absl::OkStatus();
+  });
+}
+
+constexpr absl::string_view kTwoDeviceRaggedAllToAllHlo = R"hlo(
+  HloModule module, replica_count=2
+
+  ENTRY entry {
+    input = bf16[4,16] parameter(0)
+    output = bf16[4,16] parameter(1)
+    input_offsets = s64[2] parameter(2)
+    send_sizes = s64[2] parameter(3)
+    output_offsets = s64[2] parameter(4)
+    recv_sizes = s64[2] parameter(5)
+    ROOT ra2a = bf16[4,16] ragged-all-to-all(
+        input, output, input_offsets, send_sizes, output_offsets, recv_sizes),
+        replica_groups={{0,1}}
+  }
+)hlo";
+
+TEST(RaggedAllToAllThunkMultiGpuTest,
+     SingletonRaggedAllToAllDoesNotRequestBarrierOrSymmetricMemory) {
+  if (!HasEnoughGpus(kNumDevices)) {
+    GTEST_SKIP() << "Test requires at least " << kNumDevices << " GPUs";
+  }
+
+  constexpr absl::string_view kModuleStr = R"hlo(
+    HloModule module, replica_count=2
+
+    ENTRY entry {
+      input = bf16[4,16] parameter(0)
+      output = bf16[4,16] parameter(1)
+      input_offsets = s64[1] parameter(2)
+      send_sizes = s64[1] parameter(3)
+      output_offsets = s64[1] parameter(4)
+      recv_sizes = s64[1] parameter(5)
+      ROOT ra2a = bf16[4,16] ragged-all-to-all(
+          input, output, input_offsets, send_sizes, output_offsets, recv_sizes),
+          replica_groups={{0},{1}}
+    }
+  )hlo";
+
+  DebugOptions debug_options = HloModuleConfig().debug_options();
+  debug_options.set_xla_gpu_unsupported_use_ragged_all_to_all_one_shot_kernel(
+      true);
+  debug_options
+      .set_xla_gpu_experimental_ragged_all_to_all_use_barrier_with_nccl(true);
+  ASSERT_OK(VerifyPrepareRequests(
+      kModuleStr, debug_options, "singleton_ra2a_prepare",
+      /*expected_num_devices=*/1, /*expected_use_gxl=*/false,
+      /*expect_barrier_and_symmetric_memory=*/false));
+}
+
+TEST(RaggedAllToAllThunkMultiGpuTest,
+     GxlRaggedAllToAllDoesNotRequestBarrierOrSymmetricMemory) {
+  if (!HasEnoughGpus(kNumDevices)) {
+    GTEST_SKIP() << "Test requires at least " << kNumDevices << " GPUs";
+  }
+
+  DebugOptions debug_options = HloModuleConfig().debug_options();
+  debug_options.set_xla_gpu_unsupported_use_ragged_all_to_all_one_shot_kernel(
+      true);
+  debug_options
+      .set_xla_gpu_experimental_ragged_all_to_all_use_barrier_with_nccl(true);
+  debug_options.set_xla_gpu_enable_gxl_ragged_all_to_all(true);
+  ASSERT_OK(VerifyPrepareRequests(
+      kTwoDeviceRaggedAllToAllHlo, debug_options, "gxl_ra2a_prepare",
+      /*expected_num_devices=*/2, /*expected_use_gxl=*/true,
+      /*expect_barrier_and_symmetric_memory=*/false));
+}
+
+TEST(RaggedAllToAllThunkMultiGpuTest,
+     SliceSizeOverrideMismatchDoesNotRequestBarrierOrSymmetricMemory) {
+  if (!HasEnoughGpus(kNumDevices)) {
+    GTEST_SKIP() << "Test requires at least " << kNumDevices << " GPUs";
+  }
+
+  DebugOptions debug_options = HloModuleConfig().debug_options();
+  debug_options.set_xla_gpu_unsupported_use_ragged_all_to_all_one_shot_kernel(
+      true);
+  debug_options
+      .set_xla_gpu_experimental_ragged_all_to_all_use_barrier_with_nccl(true);
+  debug_options.set_xla_gpu_unsupported_override_fast_interconnect_slice_size(
+      1);
+  ASSERT_OK(VerifyPrepareRequests(
+      kTwoDeviceRaggedAllToAllHlo, debug_options,
+      "slice_size_override_mismatch_ra2a_prepare",
+      /*expected_num_devices=*/2, /*expected_use_gxl=*/false,
+      /*expect_barrier_and_symmetric_memory=*/false));
+}
+
+TEST(RaggedAllToAllThunkMultiGpuTest,
+     SliceSizeOverrideMatchRequestsBarrierAndSymmetricMemory) {
+  if (!HasEnoughGpus(kNumDevices)) {
+    GTEST_SKIP() << "Test requires at least " << kNumDevices << " GPUs";
+  }
+
+  DebugOptions debug_options = HloModuleConfig().debug_options();
+  debug_options.set_xla_gpu_unsupported_use_ragged_all_to_all_one_shot_kernel(
+      true);
+  debug_options
+      .set_xla_gpu_experimental_ragged_all_to_all_use_barrier_with_nccl(true);
+  debug_options.set_xla_gpu_unsupported_override_fast_interconnect_slice_size(
+      2);
+  ASSERT_OK(VerifyPrepareRequests(
+      kTwoDeviceRaggedAllToAllHlo, debug_options,
+      "slice_size_override_match_ra2a_prepare",
+      /*expected_num_devices=*/2, /*expected_use_gxl=*/false,
+      /*expect_barrier_and_symmetric_memory=*/true));
+}
+
+TEST(RaggedAllToAllThunkMultiGpuTest,
+     SliceSizeOverrideSubSliceRequestsBarrierAndSymmetricMemory) {
+  if (!HasEnoughGpus(kNumDevices)) {
+    GTEST_SKIP() << "Test requires at least " << kNumDevices << " GPUs";
+  }
+
+  DebugOptions debug_options = HloModuleConfig().debug_options();
+  debug_options.set_xla_gpu_unsupported_use_ragged_all_to_all_one_shot_kernel(
+      true);
+  debug_options
+      .set_xla_gpu_experimental_ragged_all_to_all_use_barrier_with_nccl(true);
+  debug_options.set_xla_gpu_unsupported_override_fast_interconnect_slice_size(
+      8);
+  ASSERT_OK(VerifyPrepareRequests(
+      kTwoDeviceRaggedAllToAllHlo, debug_options,
+      "slice_size_override_sub_slice_ra2a_prepare",
+      /*expected_num_devices=*/2, /*expected_use_gxl=*/false,
+      /*expect_barrier_and_symmetric_memory=*/true));
 }
 
 }  // namespace

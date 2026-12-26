@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/backends/gpu/hlo/transforms/fusion/horizontal_fusion.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -24,6 +25,7 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -35,8 +37,10 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/fusions.h"
 #include "xla/backends/gpu/codegen/thread_block_specialized.h"
 #include "xla/backends/gpu/codegen/triton/fusion.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
+#include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/codegen/ir_emission_utils.h"
 #include "xla/hlo/analysis/hlo_reachability.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -46,13 +50,12 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_schedule.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/tuple_util.h"
 #include "xla/shape.h"
 #include "xla/shape_tree.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/util.h"
 
 namespace xla::gpu {
 namespace {
@@ -64,6 +67,7 @@ struct FusionBatch {
   std::vector<HloInstruction*> instructions;
   absl::flat_hash_set<const HloInstruction*> unique_operands;
   int64_t total_blocks = 0;
+  int64_t max_effective_threads_per_block = 0;
   int64_t total_outputs = 0;
 };
 
@@ -109,17 +113,23 @@ std::optional<LaunchDimensions> GetLaunchDimensions(
     launch_dims = ThreadBlockSpecializedFusion(analysis).launch_dimensions();
   } else if (analysis.emitter_fusion_kind() ==
              HloFusionAnalysis::EmitterFusionKind::kTriton) {
-    std::optional<TritonFusion::LaunchConfig> launch_config =
+    absl::StatusOr<std::optional<TritonFusion::LaunchConfig>> launch_config =
         TritonFusion::GetLaunchConfig(&analysis);
-    if (!launch_config.has_value()) {
+    if (!launch_config.ok()) {
+      VLOG(2) << "Failed to compute launch config for Triton fusion: "
+              << launch_config.status();
       return std::nullopt;
     }
-    if (launch_config->block_level_parameters.is_tma_allowed ||
-        launch_config->block_level_parameters.is_warp_specialization_allowed ||
-        launch_config->launch_dimensions.cluster_dims().has_value()) {
+    if (!launch_config->has_value()) {
       return std::nullopt;
     }
-    launch_dims = launch_config->launch_dimensions;
+    const TritonFusion::LaunchConfig& config = **launch_config;
+    if (config.block_level_parameters.is_tma_allowed ||
+        config.block_level_parameters.is_warp_specialization_allowed ||
+        config.launch_dimensions.cluster_dims().has_value()) {
+      return std::nullopt;
+    }
+    launch_dims = config.launch_dimensions;
   } else if (std::unique_ptr<MlirKernelEmitter> emitter =
                  ThreadBlockSpecializedFusion::CreateNativeNestedEmitter(
                      analysis)) {
@@ -165,9 +175,15 @@ bool TryAddToBatch(FusionBatch& batch, HloInstruction* candidate,
 
   const int64_t total_blocks =
       batch.total_blocks + candidate_dims->num_blocks();
-  if (options.max_blocks_per_sm_factor > 0 && device_info.core_count() > 0 &&
-      total_blocks >
-          options.max_blocks_per_sm_factor * device_info.core_count()) {
+  const int64_t candidate_effective_threads = RoundUpTo<int64_t>(
+      candidate_dims->num_threads_per_block(), WarpSize(device_info));
+  const int64_t max_effective_threads = std::max(
+      batch.max_effective_threads_per_block, candidate_effective_threads);
+
+  const int64_t max_total_threads = static_cast<int64_t>(
+      options.max_waves * device_info.threads_per_core_limit() *
+      device_info.core_count());
+  if (total_blocks > max_total_threads / max_effective_threads) {
     return false;
   }
 
@@ -186,6 +202,7 @@ bool TryAddToBatch(FusionBatch& batch, HloInstruction* candidate,
   batch.instructions.push_back(candidate);
   batch.unique_operands = std::move(unique_operands);
   batch.total_blocks = total_blocks;
+  batch.max_effective_threads_per_block = max_effective_threads;
   batch.total_outputs = num_outputs;
   return true;
 }

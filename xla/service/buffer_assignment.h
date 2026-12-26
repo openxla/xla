@@ -150,6 +150,11 @@ class BufferAssignment {
         interferes;
   };
 
+  // Returns the number of pages spanned by `allocation` under this module's
+  // `page_size_kib` (returns 1 when paging is disabled or `allocation` is not
+  // in `kPagingColor`).
+  int64_t AllocationNumPages(const BufferAllocation& allocation) const;
+
   // Returns the vector containing all buffer allocations in this assignment.
   const std::vector<BufferAllocation>& Allocations() const {
     return allocations_;
@@ -368,7 +373,9 @@ class BufferAssignment {
     int64_t parameter_allocation_bytes = 0;
     int64_t constant_allocation_count = 0;
     int64_t constant_allocation_bytes = 0;
+    [[deprecated("Retained only for GPU AOT backward compatibility.")]]
     int64_t persistent_allocation_count = 0;
+    [[deprecated("Retained only for GPU AOT backward compatibility.")]]
     int64_t persistent_allocation_bytes = 0;
     int64_t maybe_live_out_allocation_count = 0;
     int64_t maybe_live_out_allocation_bytes = 0;
@@ -454,19 +461,6 @@ class BufferAssignment {
   // LogicalBuffers. Ownership is maintained internally.
   BufferAllocation* NewEmptyAllocation(int64_t size,
                                        LogicalBuffer::Color color);
-
-  // Creates and appends an executable scoped persistent BufferAllocation of
-  // `size` bytes in the default memory space, initialized with `initial_data`
-  // (or zero initialized when empty). Because `allocations_` is a
-  // `std::vector`, every call to `AddPersistentAllocation` must complete before
-  // retaining any `BufferAllocation*` or `BufferAllocation::Slice` from
-  // `Allocations()` or an earlier `AddPersistentAllocation` call.
-  //
-  // REQUIRES:
-  // - `size > 0`
-  // - `initial_data.empty() || initial_data.size() == size`
-  absl::StatusOr<BufferAllocation*> AddPersistentAllocation(
-      int64_t size, std::vector<uint8_t> initial_data = {});
 
   int64_t HloBufferSize(const HloBuffer& buffer) {
     DCHECK_GE(buffer.id(), 0);

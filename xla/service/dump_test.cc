@@ -60,6 +60,7 @@ namespace {
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
+using ::testing::SizeIs;
 using ::tsl::proto_testing::EqualsProto;
 
 TEST(DumpHloIfEnabled, LargeConstantElided) {
@@ -432,6 +433,20 @@ TEST(DumpTest, GetNonDefaultDebugOptionsKeepsExplicitValueOfUnsetDefault) {
       GetNonDefaultDebugOptions(explicit_false),
       testing::HasSubstr(
           "xla_gpu_command_buffer_keep_collectives_out_of_outputs: false"));
+}
+
+TEST(DumpTest, DotReduceScatterRewriteHasExplicitDisabledDefault) {
+  DebugOptions options = DefaultDebugOptionsIgnoringFlags();
+  EXPECT_TRUE(options.has_xla_gpu_experimental_dot_reduce_scatter_rewrite());
+  EXPECT_FALSE(options.xla_gpu_experimental_dot_reduce_scatter_rewrite());
+  options.set_xla_gpu_experimental_dot_reduce_scatter_rewrite(false);
+  EXPECT_THAT(GetNonDefaultDebugOptions(options),
+              testing::Not(HasSubstr(
+                  "xla_gpu_experimental_dot_reduce_scatter_rewrite")));
+  options.set_xla_gpu_experimental_dot_reduce_scatter_rewrite(true);
+  EXPECT_THAT(
+      GetNonDefaultDebugOptions(options),
+      HasSubstr("xla_gpu_experimental_dot_reduce_scatter_rewrite: true"));
 }
 
 TEST(DumpTest, GetNonDefaultDebugOptions) {
@@ -880,6 +895,72 @@ TEST(DumpEmitterFilterTest, EmitterFilterControlsDumping) {
   EXPECT_TRUE(DumpingEnabledForEmitter("llvm", options));
   EXPECT_TRUE(DumpingEnabledForEmitter("ptx", options));
   EXPECT_TRUE(DumpingEnabledForEmitter("triton-fusion", options));
+}
+
+TEST(DumpTest, FilenameForSanitizesPathComponents) {
+  std::string filename =
+      FilenameFor(1, "/../../evil_module", "pre/fix", "suf\\fix[0] ");
+  EXPECT_FALSE(absl::StrContains(filename, "/"));
+  EXPECT_FALSE(absl::StrContains(filename, "\\"));
+  EXPECT_FALSE(absl::StrContains(filename, "["));
+  EXPECT_FALSE(absl::StrContains(filename, "]"));
+  EXPECT_FALSE(absl::StrContains(filename, " "));
+  EXPECT_THAT(filename, HasSubstr("pre_fix."));
+  EXPECT_THAT(filename, HasSubstr("._.._.._evil_module"));
+  EXPECT_THAT(filename, HasSubstr(".suf_fix_0__"));
+
+  std::string truncated =
+      FilenameFor(1, std::string(300, '/'), "pre/fix", "suf/fix");
+  EXPECT_FALSE(absl::StrContains(truncated, "/"));
+  EXPECT_THAT(truncated, HasSubstr("pre_fix.module_0001"));
+  EXPECT_THAT(truncated, HasSubstr(".suf_fix"));
+}
+
+TEST(DumpTest, DumpToFileInDirUsesDebugOptionsOverride) {
+  ASSERT_OK_AND_ASSIGN(
+      tsl::testing::TemporaryDirectory temp_dir,
+      tsl::testing::TemporaryDirectory::CreateForCurrentTestcase());
+  tsl::Env* env = tsl::Env::Default();
+  std::string compile_dir = tsl::io::JoinPath(temp_dir.path(), "compile");
+  std::string override_dir = tsl::io::JoinPath(temp_dir.path(), "override");
+  ASSERT_OK(env->CreateDir(compile_dir));
+  ASSERT_OK(env->CreateDir(override_dir));
+
+  HloModuleConfig config;
+  DebugOptions compile_options = GetDebugOptionsFromFlags();
+  compile_options.set_xla_dump_to(compile_dir);
+  compile_options.set_xla_dump_hlo_to_subfolder(false);
+  config.set_debug_options(compile_options);
+  constexpr absl::string_view kModuleStr = R"(
+    HloModule my_module
+    ENTRY main {
+      p0 = s32[4] parameter(0)
+      ROOT x = s32[4] negate(p0)
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kModuleStr, config));
+
+  DebugOptions override_options = GetDebugOptionsFromFlags();
+  override_options.set_xla_dump_to(override_dir);
+  override_options.set_xla_dump_hlo_to_subfolder(true);
+
+  DumpToFileInDir(*module, /*file_prefix=*/"", "snapshot.1.pb", "payload",
+                  &override_options);
+
+  std::vector<std::string> compile_paths;
+  ASSERT_OK(env->GetMatchingPaths(tsl::io::JoinPath(compile_dir, "*"),
+                                  &compile_paths));
+  EXPECT_THAT(compile_paths, IsEmpty());
+
+  std::vector<std::string> override_paths;
+  ASSERT_OK(env->GetMatchingPaths(
+      tsl::io::JoinPath(override_dir, "my_module", "*", "*.snapshot.1.pb"),
+      &override_paths));
+  ASSERT_THAT(override_paths, SizeIs(1));
+  std::string contents;
+  ASSERT_OK(tsl::ReadFileToString(env, override_paths[0], &contents));
+  EXPECT_EQ(contents, "payload");
 }
 
 }  // namespace

@@ -22,14 +22,23 @@ limitations under the License.
 #include <string>
 #include <utility>
 
+#include "absl/functional/function_ref.h"
+#include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
+#include "mlir/IR/MLIRContext.h"
+#include "xla/backends/cpu/codegen/device_spec.h"
 #include "xla/backends/cpu/codegen/fusion_compiler.h"
-#include "xla/codegen/tiling/tiling_space.h"
+#include "xla/backends/cpu/codegen/fusion_emitter.h"
+#include "xla/codegen/kernel_definition.h"
+#include "xla/codegen/mlir_kernel_source.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_ordering.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -39,13 +48,18 @@ limitations under the License.
 #include "xla/service/buffer_value.h"
 #include "xla/service/cpu/cpu_executable.h"
 #include "xla/service/logical_buffer.h"
+#include "xla/xla.pb.h"
 
 namespace xla {
 namespace cpu {
 namespace {
 
+using ::absl_testing::StatusIs;
+using ::testing::ContainsRegex;
 using ::testing::HasSubstr;
 using ::testing::Not;
+using ::testing::Values;
+using ::testing::WithParamInterface;
 
 class TiledFusionEmitterTest : public HloHardwareIndependentTestBase {
  protected:
@@ -58,6 +72,38 @@ class TiledFusionEmitterTest : public HloHardwareIndependentTestBase {
         },
         &alias_info_, [](LogicalBuffer::Color) { return /*alignment=*/1; },
         BufferAssigner::Options{});
+  }
+
+  absl::StatusOr<MlirKernelSource> EmitFusionKernelSource(
+      mlir::MLIRContext& mlir_context, absl::string_view hlo_text,
+      absl::FunctionRef<void(DebugOptions&)> configure_debug_options) {
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> hlo_module,
+                          ParseAndReturnVerifiedModule(hlo_text));
+    configure_debug_options(
+        hlo_module->mutable_config().mutable_debug_options());
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<BufferAssignment> buffer_assignment,
+                          RunBufferAssignment(*hlo_module));
+    const auto* fusion = Cast<HloFusionInstruction>(
+        hlo_module->entry_computation()->root_instruction());
+    ABSL_ASSIGN_OR_RETURN(
+        KernelDefinition<MlirKernelSource> kernel,
+        EmitFusionKernel(mlir_context, *fusion, buffer_assignment.get(),
+                         /*use_unique_c_name=*/false,
+                         /*enable_tiled_emitter=*/true, DeviceSpec{}));
+    return std::move(kernel).TakeSource();
+  }
+
+  absl::Status EmitFusionKernelStatus(
+      absl::string_view hlo_text,
+      absl::FunctionRef<void(DebugOptions&)> configure_debug_options) {
+    auto mlir_context = FusionCompiler::CreateContext();
+    return EmitFusionKernelSource(*mlir_context, hlo_text,
+                                  configure_debug_options)
+        .status();
+  }
+
+  absl::Status EmitFusionKernelStatus(absl::string_view hlo_text) {
+    return EmitFusionKernelStatus(hlo_text, [](DebugOptions&) {});
   }
 
   AliasInfo alias_info_;
@@ -97,8 +143,8 @@ TEST_F(TiledFusionEmitterTest, EvaluatesMultipleCandidates) {
   // Assert that this fusion has multiple tiling candidates.
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
   ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<gpu::TilingSpace> tiling_space,
-      gpu::TilingSpace::Create(*fusion_adaptor, mlir_context.get()));
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, mlir_context.get()));
   ASSERT_OK_AND_ASSIGN(auto candidates, tiling_space->GetCandidateTilings());
   EXPECT_GT(candidates.size(), 1);
 }
@@ -706,90 +752,214 @@ TEST_F(TiledFusionEmitterTest, CompilesUnsignedGemvDotFusions) {
   }
 }
 
-TEST_F(TiledFusionEmitterTest, StackAllocaModulesDisableMemcpyBuiltins) {
-  // Non-K-minor GEMV triggers InterchangeReductionLoopPass (stack alloca),
-  // which must suppress memcpy/memmove libcall synthesis only when MSan is
-  // enabled.
-  constexpr absl::string_view kColMajorGemv = R"(
-    gemv_comp {
-      p0 = f32[64]{0} parameter(0)
-      p1 = f32[64,128]{1,0} parameter(1)
-      ROOT dot = f32[128]{0} dot(p0, p1),
-        lhs_contracting_dims={0}, rhs_contracting_dims={0}
-    }
-    ENTRY main {
-      p0 = f32[64]{0} parameter(0)
-      p1 = f32[64,128]{1,0} parameter(1)
-      ROOT wrapped = f32[128]{0} fusion(p0, p1), kind=kLoop, calls=gemv_comp
-    }
-  )";
-  for (bool enable_msan : {false, true}) {
-    ASSERT_OK_AND_ASSIGN(auto hlo_module,
-                         ParseAndReturnVerifiedModule(kColMajorGemv));
-    ASSERT_OK_AND_ASSIGN(auto buffer_assignment,
-                         RunBufferAssignment(*hlo_module));
-    auto fusion = Cast<HloFusionInstruction>(
-        hlo_module->entry_computation()->root_instruction());
-    auto mlir_context = FusionCompiler::CreateContext();
-    TiledEmissionResult result =
-        EmitTiledFusionKernel(*mlir_context, *fusion, buffer_assignment.get(),
-                              "col_major_gemv", /*num_work_groups=*/1);
-    ASSERT_TRUE(result.tiling_succeeded);
-    ASSERT_OK_AND_ASSIGN(auto kernel_def, std::move(result.kernel));
-    FusionCompiler::Options options{/*vector_width=*/256,
-                                    /*verification_level=*/1,
-                                    /*fast_min_max=*/false};
-    options.enable_msan = enable_msan;
-    FusionCompiler compiler(mlir_context.get(), std::move(options));
-    ASSERT_OK_AND_ASSIGN(auto llvm_source,
-                         compiler.Compile(std::move(kernel_def).TakeSource()));
-    std::string ir = llvm_source.ToString();
-    if (enable_msan) {
-      EXPECT_THAT(ir, HasSubstr("no-builtin-memcpy"));
-      EXPECT_THAT(ir, HasSubstr("no-builtin-memmove"));
-    } else {
-      EXPECT_THAT(ir, Not(HasSubstr("no-builtin-memcpy")));
-      EXPECT_THAT(ir, Not(HasSubstr("no-builtin-memmove")));
-    }
-  }
+struct PackedArithmeticCase {
+  absl::string_view shape;
+  absl::string_view llvm_type;
+};
 
-  // Row-major GEMV uses no stack alloca, so memcpy builtins remain enabled even
-  // under MSan.
-  constexpr absl::string_view kRowMajorGemv = R"(
-    gemv_comp {
-      p0 = f32[64,32]{1,0} parameter(0)
-      p1 = f32[32,1]{1,0} parameter(1)
-      ROOT dot = f32[64,1]{1,0} dot(p0, p1),
+class PackedArithmeticTest : public TiledFusionEmitterTest,
+                             public WithParamInterface<PackedArithmeticCase> {};
+
+TEST_P(PackedArithmeticTest, PreservesContiguousLanesThroughLowering) {
+  const auto& [shape, llvm_type] = GetParam();
+  std::string hlo = absl::Substitute(R"hlo(
+    fused_computation {
+      p = $0 parameter(0)
+      ROOT square = $0 multiply(p, p)
+    }
+
+    ENTRY main {
+      p = $0 parameter(0)
+      ROOT f = $0 fusion(p), kind=kLoop, calls=fused_computation
+    }
+  )hlo",
+                                     shape);
+  ASSERT_OK_AND_ASSIGN(auto hlo_module, ParseAndReturnVerifiedModule(hlo));
+  hlo_module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_cpu_prefer_vector_width(256);
+  ASSERT_OK_AND_ASSIGN(auto buffer_assignment,
+                       RunBufferAssignment(*hlo_module));
+  auto fusion = Cast<HloFusionInstruction>(
+      hlo_module->entry_computation()->root_instruction());
+  auto mlir_context = FusionCompiler::CreateContext();
+  TiledEmissionResult result = EmitTiledFusionKernel(
+      *mlir_context, *fusion, buffer_assignment.get(), "f",
+      /*num_work_groups=*/1);
+  ASSERT_OK(result.kernel.status());
+  FusionCompiler compiler(
+      mlir_context.get(),
+      FusionCompiler::Options{/*vector_width=*/256, /*verification_level=*/1,
+                              /*fast_min_max=*/false});
+  ASSERT_OK_AND_ASSIGN(
+      auto kernel, compiler.Compile(std::move(*result.kernel).TakeSource()));
+  EXPECT_THAT(kernel.ToString(),
+              ContainsRegex(absl::StrCat("fmul ", llvm_type)));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TileShapes, PackedArithmeticTest,
+    Values(PackedArithmeticCase{"f32[1025,1]{1,0}", "<8 x float>"},
+           PackedArithmeticCase{"f64[1025,1]{1,0}", "<(4|8) x double>"},
+           PackedArithmeticCase{"f32[1025,1,1]{2,1,0}", "<8 x float>"},
+           PackedArithmeticCase{"f32[1,1025]{1,0}", "<8 x float>"},
+           PackedArithmeticCase{"f32[1,1025]{0,1}", "<8 x float>"},
+           PackedArithmeticCase{"f32[1,1]{1,0}", "float"}));
+
+TEST_F(TiledFusionEmitterTest, TilingConfigMatchesLegacyMlirAndLlvmIr) {
+  struct EmittedIr {
+    std::string mlir;
+    std::string llvm;
+  };
+  auto emit_and_compile =
+      [this](absl::string_view hlo_text,
+             bool enable_new_config) -> absl::StatusOr<EmittedIr> {
+    auto mlir_context = FusionCompiler::CreateContext();
+    ABSL_ASSIGN_OR_RETURN(
+        MlirKernelSource mlir_source,
+        EmitFusionKernelSource(
+            *mlir_context, hlo_text, [enable_new_config](DebugOptions& opts) {
+              if (enable_new_config) {
+                opts.add_xla_experimental_tiling_options(
+                    DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG);
+              }
+            }));
+    std::string xtile_mlir = mlir_source.ToString();
+    FusionCompiler compiler(
+        mlir_context.get(),
+        FusionCompiler::Options{/*vector_width=*/256, /*verification_level=*/1,
+                                /*fast_min_max=*/false});
+    ABSL_ASSIGN_OR_RETURN(auto llvm_kernel,
+                          compiler.Compile(std::move(mlir_source)));
+    return EmittedIr{std::move(xtile_mlir), llvm_kernel.ToString()};
+  };
+
+  constexpr absl::string_view kHloTemplate = R"hlo(
+    dot_comp {
+      p0 = f32[32,64] parameter(0)
+      p1 = f32[64,32] parameter(1)
+      ROOT dot = f32[32,32] dot(p0, p1),
         lhs_contracting_dims={1}, rhs_contracting_dims={0}
     }
+
     ENTRY main {
-      p0 = f32[64,32]{1,0} parameter(0)
-      p1 = f32[32,1]{1,0} parameter(1)
-      ROOT wrapped = f32[64,1]{1,0} fusion(p0, p1), kind=kLoop, calls=gemv_comp
+      p0 = f32[32,64] parameter(0)
+      p1 = f32[64,32] parameter(1)
+      ROOT wrapped_dot = f32[32,32] fusion(p0, p1), kind=kLoop, calls=dot_comp,
+        backend_config={
+          "fusion_backend_config":{
+            "block_level_fusion_config":{
+              $0,
+              "num_ctas":"1"}}}
     }
-  )";
-  {
-    ASSERT_OK_AND_ASSIGN(auto hlo_module,
-                         ParseAndReturnVerifiedModule(kRowMajorGemv));
-    ASSERT_OK_AND_ASSIGN(auto buffer_assignment,
-                         RunBufferAssignment(*hlo_module));
-    auto fusion = Cast<HloFusionInstruction>(
-        hlo_module->entry_computation()->root_instruction());
-    auto mlir_context = FusionCompiler::CreateContext();
-    TiledEmissionResult result =
-        EmitTiledFusionKernel(*mlir_context, *fusion, buffer_assignment.get(),
-                              "row_major_gemv", /*num_work_groups=*/1);
-    ASSERT_TRUE(result.tiling_succeeded);
-    ASSERT_OK_AND_ASSIGN(auto kernel_def, std::move(result.kernel));
-    FusionCompiler::Options options{/*vector_width=*/256,
-                                    /*verification_level=*/1,
-                                    /*fast_min_max=*/false};
-    options.enable_msan = true;
-    FusionCompiler compiler(mlir_context.get(), std::move(options));
-    ASSERT_OK_AND_ASSIGN(auto llvm_source,
-                         compiler.Compile(std::move(kernel_def).TakeSource()));
-    EXPECT_THAT(llvm_source.ToString(), Not(HasSubstr("no-builtin-memcpy")));
-  }
+  )hlo";
+
+  const std::string legacy_hlo = absl::Substitute(
+      kHloTemplate,
+      R"("output_tiles":[{"sizes":["8","8"]}],"sequential_tile_sizes":["8"])");
+  const std::string tiling_config_hlo = absl::Substitute(
+      kHloTemplate,
+      R"("tiling":{"anchors":[)"
+      R"({"instruction":"root","output":["8","8"],"extra":["8"]}]})");
+
+  ASSERT_OK_AND_ASSIGN(
+      EmittedIr legacy,
+      emit_and_compile(legacy_hlo, /*enable_new_config=*/false));
+  ASSERT_OK_AND_ASSIGN(
+      EmittedIr tiling,
+      emit_and_compile(tiling_config_hlo, /*enable_new_config=*/true));
+  EXPECT_EQ(tiling.mlir, legacy.mlir);
+  EXPECT_EQ(tiling.llvm, legacy.llvm);
+}
+
+TEST_F(TiledFusionEmitterTest,
+       EmitFusionKernelRejectsMixedProtoWithoutLoopFallback) {
+  constexpr absl::string_view kMixedHlo = R"hlo(
+    fusion_comp {
+      p0 = f32[64] parameter(0)
+      ROOT neg = f32[64] negate(p0)
+    }
+
+    ENTRY main {
+      p0 = f32[64] parameter(0)
+      ROOT fusion = f32[64] fusion(p0), kind=kLoop, calls=fusion_comp,
+        backend_config={
+          "fusion_backend_config":{
+            "block_level_fusion_config":{
+              "output_tiles":[{"sizes":["8"]}],
+              "tiling":{"anchors":[{"instruction":"root","output":["8"]}]},
+              "num_ctas":"1"}}}
+    }
+  )hlo";
+  EXPECT_THAT(EmitFusionKernelStatus(
+                  kMixedHlo,
+                  [](DebugOptions& debug_options) {
+                    debug_options.add_xla_experimental_tiling_options(
+                        DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG);
+                  }),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Cannot combine tiling")));
+}
+
+TEST_F(
+    TiledFusionEmitterTest,
+    EmitFusionKernelRejectsTilingConfigWhenNewConfigDisabledWithoutFallback) {
+  constexpr absl::string_view kTilingHlo = R"hlo(
+    fusion_comp {
+      p0 = f32[64] parameter(0)
+      ROOT neg = f32[64] negate(p0)
+    }
+
+    ENTRY main {
+      p0 = f32[64] parameter(0)
+      ROOT fusion = f32[64] fusion(p0), kind=kLoop, calls=fusion_comp,
+        backend_config={
+          "fusion_backend_config":{
+            "block_level_fusion_config":{
+              "tiling":{"anchors":[{"instruction":"root","output":["8"]}]},
+              "num_ctas":"1"}}}
+    }
+  )hlo";
+  EXPECT_THAT(
+      EmitFusionKernelStatus(kTilingHlo),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("xla_experimental_tiling_options=new_config")));
+}
+
+TEST_F(TiledFusionEmitterTest,
+       EmitFusionKernelReturnsTilingErrorForTilingConfigWithoutFallback) {
+  constexpr absl::string_view kMultiOutputHlo = R"hlo(
+    fusion_comp {
+      p0 = f32[64] parameter(0)
+      p1 = f32[64] parameter(1)
+      add = f32[64] add(p0, p1)
+      mul = f32[64] multiply(p0, p1)
+      ROOT t = (f32[64], f32[64]) tuple(add, mul)
+    }
+
+    ENTRY main {
+      p0 = f32[64] parameter(0)
+      p1 = f32[64] parameter(1)
+      ROOT fusion = (f32[64], f32[64]) fusion(p0, p1), kind=kLoop,
+        calls=fusion_comp,
+        backend_config={
+          "fusion_backend_config":{
+            "block_level_fusion_config":{
+              "tiling":{"anchors":[{"instruction":"root@0","output":["8"]}]},
+              "num_ctas":"1"}}}
+    }
+  )hlo";
+  EXPECT_THAT(
+      EmitFusionKernelStatus(
+          kMultiOutputHlo,
+          [](DebugOptions& debug_options) {
+            debug_options.add_xla_experimental_tiling_options(
+                DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG);
+            debug_options
+                .set_xla_gpu_experimental_enable_same_shape_multi_output_fusion(
+                    false);
+          }),
+      StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("multiple roots")));
 }
 
 }  // namespace

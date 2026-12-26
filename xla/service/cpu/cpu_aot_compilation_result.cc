@@ -24,11 +24,14 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/base/config.h"  // IWYU pragma: keep
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/memory/memory.h"
+#include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "xla/backends/cpu/alias_info.h"
 #include "xla/backends/cpu/buffer_allocation_info.h"
@@ -41,6 +44,7 @@ limitations under the License.
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_schedule.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/buffer_value.h"
 #include "xla/service/compiler.h"
@@ -48,14 +52,76 @@ limitations under the License.
 #include "xla/service/cpu/executable.pb.h"
 #include "xla/service/executable.h"
 #include "xla/service/hlo.pb.h"
-#include "xla/service/hlo_cost_analysis.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/stream_executor/host/host_platform_id.h"
 #include "xla/stream_executor/platform.h"
-#include "xla/tsl/platform/statusor.h"
 #include "xla/util.h"
 
+#ifdef ABSL_HAVE_MEMORY_SANITIZER
+#include <sanitizer/msan_interface.h>
+#endif
+
 namespace xla::cpu {
+namespace {
+
+// Kept local instead of calling IrCompiler::HostMsan* so this target does not
+// pull in LLVM codegen dependencies.
+#ifdef ABSL_HAVE_MEMORY_SANITIZER
+constexpr bool kHostMsanEnabled = true;
+int HostMsanTrackOrigins() { return __msan_get_track_origins(); }
+#else
+constexpr bool kHostMsanEnabled = false;
+int HostMsanTrackOrigins() { return 0; }
+#endif
+
+bool IsMsanEnabled(
+    const CompilationResultProto::SanitizerOptions& sanitizer_options) {
+  return sanitizer_options.msan_enabled() ||
+         sanitizer_options.msan_track_origins() > 0;
+}
+
+}  // namespace
+
+absl::Status ValidateSanitizerOptionsForHost(
+    const CompilationResultProto::SanitizerOptions& sanitizer_options) {
+  return ValidateSanitizerOptionsForHost(
+      sanitizer_options, {.msan_enabled = kHostMsanEnabled,
+                          .msan_track_origins = HostMsanTrackOrigins()});
+}
+
+absl::Status ValidateSanitizerOptionsForHost(
+    const CompilationResultProto::SanitizerOptions& sanitizer_options,
+    const HostSanitizerOptions& host_options) {
+  DCHECK_GE(host_options.msan_track_origins, 0);
+  const int artifact_track_origins = sanitizer_options.msan_track_origins();
+  if (artifact_track_origins < 0) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Invalid msan_track_origins value %d in AOT compilation result; must "
+        "be non-negative.",
+        artifact_track_origins));
+  }
+  // Values > 2 are accepted for forward compatibility with future LLVM origin
+  // tracking levels.
+  if (!IsMsanEnabled(sanitizer_options)) {
+    return absl::OkStatus();
+  }
+  if (!host_options.msan_enabled) {
+    return absl::FailedPreconditionError(
+        "Cannot load an MSan-instrumented AOT compilation result into a host "
+        "process built without MemorySanitizer.");
+  }
+  if (host_options.msan_track_origins <= 0 && artifact_track_origins > 0) {
+    return absl::FailedPreconditionError(absl::StrFormat(
+        "Cannot load an AOT compilation result built with "
+        "msan_track_origins=%d into a host process built with "
+        "msan_track_origins=0 (origin shadow memory is unmapped).",
+        artifact_track_origins));
+  }
+  // Note: artifact_track_origins == 0 on a host with msan_track_origins > 0 is
+  // safe (shadow propagates normally, though origin traces through the kernel
+  // are not updated).
+  return absl::OkStatus();
+}
 
 CpuAotCompilationOptions::CpuAotCompilationOptions(
     std::string triple, std::string cpu_name, std::string features,
@@ -93,7 +159,8 @@ CpuAotCompilationResult::Create(
     absl::string_view function_name, std::vector<ObjFileProto> obj_files,
     std::vector<SymbolProto> symbols, const ThunkSequence& thunks,
     std::unique_ptr<FunctionLibrary> function_library,
-    TargetMachineOptionsProto target_machine_options, std::string data_layout) {
+    TargetMachineOptionsProto target_machine_options, std::string data_layout,
+    std::optional<CompilationResultProto::SanitizerOptions> sanitizer_options) {
   ThunkSequenceSerDesProtobuf thunk_sequence_serdes(
       hlo_module, &buffer_assignment->Allocations());
   ABSL_ASSIGN_OR_RETURN(ThunkSequenceProto thunk_proto,
@@ -122,7 +189,8 @@ CpuAotCompilationResult::Create(
       hlo_module, buffer_assignment, function_name, std::move(obj_files),
       std::move(symbols), thunk_proto, std::move(temp_allocation_index),
       std::move(buffer_allocation_infos), std::move(function_library),
-      std::move(target_machine_options), std::move(data_layout)));
+      std::move(target_machine_options), std::move(data_layout),
+      std::move(sanitizer_options)));
 }
 
 CpuAotCompilationResult::CpuAotCompilationResult(
@@ -132,7 +200,8 @@ CpuAotCompilationResult::CpuAotCompilationResult(
     std::optional<size_t> temp_allocation_index,
     std::vector<BufferAllocationInfo> buffer_allocation_infos,
     std::unique_ptr<FunctionLibrary> function_library,
-    TargetMachineOptionsProto target_machine_options, std::string data_layout)
+    TargetMachineOptionsProto target_machine_options, std::string data_layout,
+    std::optional<CompilationResultProto::SanitizerOptions> sanitizer_options)
     : temp_allocation_index_(temp_allocation_index),
       buffer_allocation_infos_(std::move(buffer_allocation_infos)),
       function_library_(std::move(function_library)) {
@@ -143,6 +212,9 @@ CpuAotCompilationResult::CpuAotCompilationResult(
   proto_.set_entry_function_name(function_name);
   *proto_.mutable_target_machine_options() = std::move(target_machine_options);
   proto_.set_data_layout(std::move(data_layout));
+  if (sanitizer_options.has_value()) {
+    *proto_.mutable_sanitizer_options() = std::move(*sanitizer_options);
+  }
   for (ObjFileProto& obj_file : obj_files) {
     *proto_.add_object_files() = std::move(obj_file);
   }
@@ -177,6 +249,11 @@ CpuAotCompilationResult::LoadExecutable(
 
 absl::StatusOr<std::unique_ptr<Executable>>
 CpuAotCompilationResult::LoadExecutableImpl(bool embed_ir_in_executable) && {
+  if (function_library_ != nullptr) {
+    ABSL_RETURN_IF_ERROR(
+        ValidateSanitizerOptionsForHost(proto_.sanitizer_options()));
+  }
+
   ABSL_ASSIGN_OR_RETURN(
       std::unique_ptr<HloModule> module,
       HloModule::CreateFromProtoWithConfig(proto_.hlo_module()));
@@ -218,12 +295,21 @@ CpuAotCompilationResult::LoadExecutableImpl(bool embed_ir_in_executable) && {
       TargetMachineOptions target_machine_options,
       TargetMachineOptions::FromProto(proto_.target_machine_options()));
 
+  if (function_library_ != nullptr) {
+    function_library_->set_is_msan_instrumented(
+        IsMsanEnabled(proto_.sanitizer_options()));
+  }
+
   ABSL_ASSIGN_OR_RETURN(
       cpu_executable,
       CpuExecutable::Create(std::move(function_library_),
                             std::move(buffer_assignment), std::move(module),
                             std::move(*thunks), std::move(constants),
                             target_machine_options, proto_.data_layout()));
+
+  if (proto_.has_sanitizer_options()) {
+    cpu_executable->set_sanitizer_options(proto_.sanitizer_options());
+  }
 
   // Match CpuCompiler: embed the HloProto only when requested. Snapshot
   // dumping also dereferences hlo_proto(), so attach it then as well.

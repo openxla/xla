@@ -38,12 +38,13 @@ limitations under the License.
 #include "mlir/IR/Value.h"
 #include "mlir/IR/ValueRange.h"
 #include "xla/backends/cpu/alignment.h"
+#include "xla/backends/cpu/codegen/device_spec.h"
 #include "xla/backends/cpu/codegen/emitters/cpu_scatter_emitter.h"
 #include "xla/backends/cpu/codegen/kernel_api_ir_builder.h"
 #include "xla/backends/cpu/codegen/symbol_name_util.h"
 #include "xla/backends/cpu/codegen/tiled/tiled_fusion_emitter.h"
 #include "xla/backends/cpu/codegen/work_dimensions_util.h"
-#include "xla/codegen/device_spec.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/codegen/emitters/computation_partitioner.h"
 #include "xla/codegen/emitters/concatenate_kernel_emitter.h"
 #include "xla/codegen/emitters/dynamic_update_slice_kernel_emitter.h"
@@ -57,6 +58,7 @@ limitations under the License.
 #include "xla/codegen/kernel_definition.h"
 #include "xla/codegen/mlir_kernel_source.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
+#include "xla/codegen/xtile/tiling_from_block_parameters.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -64,7 +66,6 @@ limitations under the License.
 #include "xla/primitive_util.h"
 #include "xla/runtime/work_dimensions.h"
 #include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/llvm_ir/llvm_util.h"
 #include "xla/status_macros.h"
 #include "xla/util.h"
@@ -187,7 +188,7 @@ static absl::Status CheckSupportedCpuFmaOps(const HloComputation& computation) {
 absl::StatusOr<KernelDefinition<MlirKernelSource>> EmitFusionKernel(
     MLIRContext& mlir_context, const HloFusionInstruction& fusion,
     const BufferAssignment* buffer_assignment, bool use_unique_c_name,
-    bool enable_tiled_emitter, const CpuDeviceSpec& cpu_device_spec) {
+    bool enable_tiled_emitter, const DeviceSpec& device_spec) {
   ABSL_RETURN_IF_ERROR(
       CheckSupportedCpuFmaOps(*fusion.fused_instructions_computation()));
   ABSL_ASSIGN_OR_RETURN(std::string name, GetName(fusion, use_unique_c_name));
@@ -196,8 +197,11 @@ absl::StatusOr<KernelDefinition<MlirKernelSource>> EmitFusionKernel(
   auto gpu_config_or = fusion.backend_config<gpu::GpuBackendConfig>();
   if (gpu_config_or.ok() && gpu_config_or->has_fusion_backend_config() &&
       gpu_config_or->fusion_backend_config().has_block_level_fusion_config()) {
-    block_level_parameters = BlockLevelParameters::FromBlockLevelFusionConfig(
-        gpu_config_or->fusion_backend_config().block_level_fusion_config());
+    ABSL_ASSIGN_OR_RETURN(block_level_parameters,
+                          xtile::ParseAndVerifyBlockLevelParameters(
+                              *fusion.fused_instructions_computation(),
+                              gpu_config_or->fusion_backend_config()
+                                  .block_level_fusion_config()));
   }
 
   if (enable_tiled_emitter || block_level_parameters.has_value()) {
@@ -208,7 +212,9 @@ absl::StatusOr<KernelDefinition<MlirKernelSource>> EmitFusionKernel(
       return std::move(*result.kernel);
     }
 
-    if (result.tiling_succeeded) {
+    if (result.tiling_succeeded ||
+        (block_level_parameters.has_value() &&
+         block_level_parameters->tiling.has_value())) {
       return result.kernel.status();
     }
 
@@ -219,7 +225,7 @@ absl::StatusOr<KernelDefinition<MlirKernelSource>> EmitFusionKernel(
   if (fusion.fused_expression_root()->opcode() == HloOpcode::kScatter) {
     TF_RET_CHECK(buffer_assignment != nullptr);
     CpuScatterFusion kernel_emitter(*buffer_assignment, &fusion, &mlir_context,
-                                    cpu_device_spec);
+                                    device_spec);
     return kernel_emitter.EmitKernelDefinition();
   }
 

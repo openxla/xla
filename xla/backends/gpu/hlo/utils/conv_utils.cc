@@ -105,12 +105,18 @@ bool LooksLikeForwardConvolution(const HloInstruction* conv) {
   return true;
 }
 
+// GPU DNN backends support at most 3 spatial dimensions.
+bool HasSupportedSpatialDimensions(const HloInstruction* conv) {
+  return conv->convolution_dimension_numbers()
+             .input_spatial_dimensions_size() <= 3;
+}
+
 }  // namespace
 
 bool CanImplementAsGpuForwardConv(HloInstruction* conv) {
   const ConvolutionDimensionNumbers& dnums =
       conv->convolution_dimension_numbers();
-  if (dnums.input_spatial_dimensions_size() > 3) {
+  if (!HasSupportedSpatialDimensions(conv)) {
     return false;
   }
 
@@ -169,6 +175,9 @@ std::optional<ConvolutionMatch> MatchBackwardFilter(HloInstruction* conv) {
   //              Convolution
   //                 conv
   CHECK_EQ(HloOpcode::kConvolution, conv->opcode());
+  if (!HasSupportedSpatialDimensions(conv)) {
+    return std::nullopt;
+  }
   if (LooksLikeForwardConvolution(conv)) {
     VLOG(1) << "Convolution " << conv->ToString()
             << " looks like a forward convolution; skipping backward filter "
@@ -297,8 +306,20 @@ std::optional<ConvolutionMatch> MatchBackwardInput(HloInstruction* conv) {
     return std::nullopt;
   }
 
+  // A batch-grouped convolution shrinks the batch by `batch_group_count`, so it
+  // cannot be expressed as a backward input convolution, where the gradient and
+  // the input gradient must have the same batch size. These convolutions show
+  // up as weight gradients; they are lowered to forward convolutions by
+  // ConvertBatchGroupedToFeatureGroupedConvolution instead.
+  if (conv->batch_group_count() > 1) {
+    return std::nullopt;
+  }
+
   // Match instruction pattern.
   CHECK_EQ(HloOpcode::kConvolution, conv->opcode());
+  if (!HasSupportedSpatialDimensions(conv)) {
+    return std::nullopt;
+  }
   HloInstruction* reverse_filter = conv->mutable_operand(1);
   ConvolutionDimensionNumbers dnums = conv->convolution_dimension_numbers();
 

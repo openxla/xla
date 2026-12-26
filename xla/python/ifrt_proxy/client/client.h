@@ -17,6 +17,7 @@
 #ifndef XLA_PYTHON_IFRT_PROXY_CLIENT_CLIENT_H_
 #define XLA_PYTHON_IFRT_PROXY_CLIENT_CLIENT_H_
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -124,7 +125,8 @@ class Client final : public RTTIExtends<Client, xla::ifrt::Client> {
 
   absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> CopyArraySlices(
       absl::Span<const xla::ifrt::ArrayRef> arrays,
-      absl::Span<const xla::ifrt::IndexDomain> index_domains) override {
+      absl::Span<const xla::ifrt::IndexDomain> index_domains,
+      std::optional<xla::ifrt::MemoryKind> memory_kind) override {
     return absl::UnimplementedError(
         "CopyArraySlices is not supported for the IFRT proxy client.");
   }
@@ -282,6 +284,14 @@ class Client final : public RTTIExtends<Client, xla::ifrt::Client> {
   mutable absl::Mutex mu_;
   mutable absl::flat_hash_map<LayoutKey, std::shared_ptr<const xla::PjRtLayout>>
       layout_cache_ ABSL_GUARDED_BY(mu_);
+
+  enum class ReshardArraysSupport : uint8_t {
+    kUnknown,
+    kSupported,
+    kUnsupported,
+  };
+  std::atomic<ReshardArraysSupport> reshard_arrays_support_{
+      ReshardArraysSupport::kUnknown};
 };
 
 }  // namespace proxy

@@ -45,23 +45,27 @@ limitations under the License.
 #include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Dialect/NVVM/NVVMToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Dialect/ROCDL/ROCDLToLLVMIRTranslation.h"
-#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/backends/gpu/codegen/emitters/concatenate.h"
 #include "xla/backends/gpu/codegen/emitters/loop.h"
 #include "xla/backends/gpu/codegen/gpu_kernel_spec.h"
 #include "xla/backends/gpu/codegen/kernel_compiler.h"
+#include "xla/backends/gpu/codegen/tensor_ir/tensor_ir_kernel.h"
 #include "xla/backends/gpu/codegen/triton/triton_kernel_source.h"
 #include "xla/backends/gpu/codegen/triton/triton_wrapper_result.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/target_config/target_config.h"
+#include "xla/backends/gpu/thunk_emitter/kernel_reuse_cache.h"
 #include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
 #include "xla/codegen/emitters/computation_partitioner.h"
+#include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/codegen/llvm_kernel_source.h"
 #include "xla/codegen/mlir_kernel_source.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
+#include "xla/core/mlir_context_pool.h"
 #include "xla/future.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_ordering.h"
@@ -75,13 +79,13 @@ limitations under the License.
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/buffer_value.h"
-#include "xla/service/gpu/gpu_device_info_for_tests.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/logical_buffer.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/device_description.pb.h"
+#include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/xla.pb.h"
 
 namespace xla {
@@ -165,13 +169,14 @@ constexpr absl::string_view kModule = R"(
 TEST_F(MlirKernelFusionTest, CreateMlirModule) {
   auto module = ParseAndReturnVerifiedModule(kModule).value();
   DummyCopyEmitter emitter;
-  ASSERT_OK_AND_ASSIGN(auto mlir_module,
-                       emitter.CreateMLIRModule(
-                           *mlir_context_,
-                           *Cast<HloFusionInstruction>(
-                               module->entry_computation()->root_instruction()),
-                           "fusion",
-                           /*buffer_assignment=*/nullptr));
+  ASSERT_OK_AND_ASSIGN(
+      auto mlir_module,
+      emitter.CreateMLIRModule(
+          *mlir_context_,
+          *Cast<HloFusionInstruction>(
+              module->entry_computation()->root_instruction()),
+          "fusion",
+          /*buffer_assignment=*/nullptr, emitters::KernelArguments::Options{}));
 
   std::string out;
   llvm::raw_string_ostream stream(out);
@@ -214,9 +219,10 @@ TEST_F(MlirKernelFusionTest, CreateLLVMModule) {
                    R"(
     // CHECK: define void @fusion(ptr noalias %[[IN:.*]], ptr noalias %[[OUT:.*]])
     // CHECK:   %[[TID:.*]] = call i32 TIDX()
-    // CHECK:   %[[IN_PTR:.*]] = getelementptr inbounds [100 x float], ptr %[[IN]], i32 0, i32 %[[TID]]
+    // CHECK:   %[[TID_EXT:.*]] = sext i32 %[[TID]] to i64
+    // CHECK:   %[[IN_PTR:.*]] = getelementptr inbounds [4 x i8], ptr %[[IN]], i64 %[[TID_EXT]]
     // CHECK:   %[[VAL:.*]] = load float, ptr %[[IN_PTR]], align 4
-    // CHECK:   %[[OUT_PTR:.*]] = getelementptr inbounds [100 x float], ptr %[[OUT]], i32 0, i32 %[[TID]]
+    // CHECK:   %[[OUT_PTR:.*]] = getelementptr inbounds [4 x i8], ptr %[[OUT]], i64 %{{.*}}
     // CHECK:   store float %[[VAL]], ptr %[[OUT_PTR]], align 4
     // CHECK:   ret void
   )",
@@ -618,6 +624,31 @@ TEST_F(MlirKernelFusionTest,
               absl_testing::IsOkAndHolds(true));
 }
 
+TEST_F(MlirKernelFusionTest, ConcatenateUsesSplitGridOnMI300) {
+  // ROCm limits blocks.x * threads.x to uint32_t, so the grid gets a y dim.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+    fused_computation {
+      %p0 = bf16[4,64,4096,4096] parameter(0)
+      %p1 = bf16[4,64,4096,1] parameter(1)
+      ROOT %concat = bf16[4,64,4096,4097] concatenate(%p0, %p1), dimensions={3}
+    }
+
+    ENTRY main {
+      %p0 = bf16[4,64,4096,4096] parameter(0)
+      %p1 = bf16[4,64,4096,1] parameter(1)
+      ROOT fusion = bf16[4,64,4096,4097] fusion(%p0, %p1), kind=kInput,
+        calls=fused_computation
+    })"));
+  ASSERT_OK_AND_ASSIGN(std::string llvm_ir,
+                       EmitFusion<ConcatenateFusion>(
+                           *module, TestGpuDeviceInfo::AMDMI300DeviceInfo()));
+  EXPECT_THAT(RunFileCheck(llvm_ir, R"(
+    // CHECK: call {{.*}} @llvm.amdgcn.workgroup.id.y()
+  )"),
+              absl_testing::IsOkAndHolds(true));
+}
+
 TEST_F(MlirKernelFusionTest, NoNontemporalHintsBelow32xL2OnMI350) {
   // About 76 MiB: above 16x L2 but below 32x L2.
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
@@ -678,6 +709,13 @@ class CountingKernelCompiler : public KernelCompiler {
     return absl::UnimplementedError("CompileTritonToLlvm");
   }
 
+  Future<TensorIrKernel> CompileTensorIrFusion(const HloFusionInstruction&,
+                                               const TensorIrFusionConfig&,
+                                               const emitters::KernelArguments&,
+                                               BorrowedMlirContext) override {
+    return absl::UnimplementedError("CompileTensorIrFusion");
+  }
+
   Future<std::vector<uint8_t>> CompileToTargetBinary(MlirKernelDefinition,
                                                      absl::string_view,
                                                      BorrowedMlirContext,
@@ -716,11 +754,13 @@ absl::StatusOr<int> CountCompiledKernelsOnMI300(HloModule& module) {
   std::unique_ptr<mlir::MLIRContext> mlir_context = CreateMlirContext();
   MlirContextPool mlir_context_pool([]() { return CreateMlirContext(); });
   CountingKernelCompiler kernel_compiler;
+  KernelReuseCache kernel_cache;
   ThunkEmitterContext thunk_emitter_context(
       &module, assignment.get(), /*execution_stream_assignment=*/nullptr,
       /*platform_name=*/"ROCM", gpu_topology, mlir_context.get(),
       llvm::Triple("amdgcn-amd-amdhsa"), /*data_layout=*/"", &kernel_compiler,
-      xla::cpu::TargetMachineOptions{}, &mlir_context_pool);
+      xla::cpu::TargetMachineOptions{}, &mlir_context_pool,
+      KernelCacheView(&kernel_cache));
   MlirKernelFusion emitter(std::make_unique<DummyCopyEmitter>());
   for (const HloInstruction* instruction :
        module.entry_computation()->instructions()) {
@@ -778,6 +818,35 @@ TEST_F(MlirKernelFusionTest, OtherReadersShareKernelWhenHintsDisabled) {
       .set_xla_gpu_enable_nontemporal_hints(false);
   EXPECT_THAT(CountCompiledKernelsOnMI300(*module),
               absl_testing::IsOkAndHolds(1));
+}
+
+TEST_F(MlirKernelFusionTest, PdlLaunchFusionsGetDistinctKernel) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+    fused_computation0 {
+      ROOT %p0 = f32[100] parameter(0)
+    }
+    fused_computation1 {
+      ROOT %p0 = f32[100] parameter(0)
+    }
+    fused_computation2 {
+      ROOT %p0 = f32[100] parameter(0)
+    }
+    ENTRY main {
+      %p0 = f32[100] parameter(0)
+      %p1 = f32[100] parameter(1)
+      %p2 = f32[100] parameter(2)
+      %fusion0 = f32[100] fusion(%p0), kind=kLoop, calls=fused_computation0
+      %fusion1 = f32[100] fusion(%p1), kind=kLoop, calls=fused_computation1,
+        frontend_attributes={xla.pdl_launch="true"}
+      %fusion2 = f32[100] fusion(%p2), kind=kLoop, calls=fused_computation2,
+        frontend_attributes={xla.pdl_launch="true"}
+      ROOT %tuple = (f32[100], f32[100], f32[100])
+        tuple(%fusion0, %fusion1, %fusion2)
+    })"));
+  // %fusion1 and %fusion2 share a kernel; %fusion0 gets its own.
+  EXPECT_THAT(CountCompiledKernelsOnMI300(*module),
+              absl_testing::IsOkAndHolds(2));
 }
 
 }  // namespace

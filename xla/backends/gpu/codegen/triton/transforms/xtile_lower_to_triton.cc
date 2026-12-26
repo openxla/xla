@@ -140,11 +140,13 @@ LogicalResult CanonicalDotScaled(::xla::xtile::DotScaledOp op,
   if (lhs_scale &&
       mlir::failed(CanonicalizeOperand(
           builder, lhs_scale, dims_attr.getLhsContractingDimensions()[0],
-          DotOperandSide::kLhs))) {
+          DotOperandSide::kLhs, op.getLhs()))) {
     return rewriter.notifyMatchFailure(op_loc,
                                        "Failed to canonicalize LHS scale.");
   }
 
+  // TODO(b/595879943): Pass op.getRhs() once rhs_scale is in rhs dimension
+  // order.
   Value rhs_scale = op.getRhsScale();
   if (rhs_scale &&
       mlir::failed(CanonicalizeOperand(
@@ -421,7 +423,8 @@ class LowerScan : public mlir::OpRewritePattern<::xla::xtile::ScanOp> {
             ? int_type
             : mlir::RankedTensorType::get(reduced_shape, int_type);
     auto reduce_op =
-        ttir::ReduceOp::create(rewriter, loc, reduced_type, masked, axis);
+        ttir::ReduceOp::create(rewriter, loc, reduced_type, masked, axis,
+                               ttir::InThreadReductionAttr{});
     {
       mlir::OpBuilder::InsertionGuard guard(rewriter);
       mlir::Block* block = rewriter.createBlock(

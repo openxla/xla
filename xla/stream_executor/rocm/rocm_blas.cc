@@ -79,12 +79,12 @@ namespace {
 
 // clang-format off
 #define FOREACH_ROCBLAS_API(__macro)            \
-  __macro(rocblas_sscal)                        \
-  __macro(rocblas_dscal)                        \
-  __macro(rocblas_cscal)                        \
-  __macro(rocblas_csscal)                       \
-  __macro(rocblas_zscal)                        \
-  __macro(rocblas_zdscal)                       \
+  __macro(rocblas_sscal_64)                     \
+  __macro(rocblas_dscal_64)                     \
+  __macro(rocblas_cscal_64)                     \
+  __macro(rocblas_csscal_64)                    \
+  __macro(rocblas_zscal_64)                     \
+  __macro(rocblas_zdscal_64)                    \
   __macro(rocblas_strsm)                        \
   __macro(rocblas_dtrsm)                        \
   __macro(rocblas_ctrsm)                        \
@@ -452,22 +452,22 @@ absl::Status ROCMBlas::DoBlasInternalImpl(FuncT rocblas_func, Stream* stream,
   return absl::OkStatus();
 }
 
-#define Impl_DoBlasScal(Fun, T, Ta)                                         \
-  bool ROCMBlas::DoBlasScal(Stream* stream, uint64_t elem_count, Ta alpha,  \
-                            DeviceAddress<T>* x, int incx) {                \
-    return DoBlasInternal(Fun, stream, /* pointer_mode_host = */ true,      \
-                          elem_count, complex_cast(alpha), complex_cast(x), \
-                          incx);                                            \
+#define Impl_DoBlasScal(Fun, T, Ta)                                        \
+  bool ROCMBlas::DoBlasScal(Stream* stream, uint64_t elem_count, Ta alpha, \
+                            DeviceAddress<T>* x, int incx) {               \
+    return DoBlasInternal(Fun, stream, /* pointer_mode_host = */ true,     \
+                          static_cast<int64_t>(elem_count),                \
+                          complex_cast(alpha), complex_cast(x), incx);     \
   }
 
-Impl_DoBlasScal(wrap::rocblas_sscal, float, float)
-    Impl_DoBlasScal(wrap::rocblas_dscal, double, double)
-        Impl_DoBlasScal(wrap::rocblas_csscal, std::complex<float>, float)
-            Impl_DoBlasScal(wrap::rocblas_zdscal, std::complex<double>, double)
-                Impl_DoBlasScal(wrap::rocblas_cscal, std::complex<float>,
-                                std::complex<float>)
-                    Impl_DoBlasScal(wrap::rocblas_zscal, std::complex<double>,
-                                    std::complex<double>)
+Impl_DoBlasScal(wrap::rocblas_sscal_64, float,
+                float) Impl_DoBlasScal(wrap::rocblas_dscal_64, double, double)
+    Impl_DoBlasScal(wrap::rocblas_csscal_64, std::complex<float>, float)
+        Impl_DoBlasScal(wrap::rocblas_zdscal_64, std::complex<double>, double)
+            Impl_DoBlasScal(wrap::rocblas_cscal_64, std::complex<float>,
+                            std::complex<float>)
+                Impl_DoBlasScal(wrap::rocblas_zscal_64, std::complex<double>,
+                                std::complex<double>)
 #define Impl_DoBlasGemv(fun, T)                                                \
   bool ROCMBlas::DoBlasGemv(Stream* stream, blas::Transpose trans, uint64_t m, \
                             uint64_t n, T alpha, const DeviceAddress<T>& a,    \
@@ -479,12 +479,12 @@ Impl_DoBlasScal(wrap::rocblas_sscal, float, float)
                           complex_cast(beta), complex_cast(y), incy);          \
   }
 
-                        Impl_DoBlasGemv(wrap::rocblas_sgemv, float)
-                            Impl_DoBlasGemv(wrap::rocblas_dgemv, double)
-                                Impl_DoBlasGemv(wrap::rocblas_cgemv,
-                                                std::complex<float>)
-                                    Impl_DoBlasGemv(wrap::rocblas_zgemv,
-                                                    std::complex<double>)
+                    Impl_DoBlasGemv(wrap::rocblas_sgemv, float)
+                        Impl_DoBlasGemv(wrap::rocblas_dgemv, double)
+                            Impl_DoBlasGemv(wrap::rocblas_cgemv,
+                                            std::complex<float>)
+                                Impl_DoBlasGemv(wrap::rocblas_zgemv,
+                                                std::complex<double>)
 
     /**
      *
@@ -1147,6 +1147,13 @@ bool ROCMBlas::DoBlasGemmBatched(
   return status.ok();
 }
 
+// For small left-side solves, rocBLAS trsm_batched uses substitution kernels
+// that handle batch entries past 65535 in a second pass, and that pass returns
+// wrong results, including for entry 0, not just the entries past 65535. Every
+// batched TRSM call is therefore split into calls of at most 65535 entries.
+// TODO: This chunking strategy can be removed when rocBLAS is fixed.
+constexpr int kMaxTrsmBatchCount = 65535;
+
 #define IMPL_DoBlasGemmBatched(T, Fun)                                       \
   bool ROCMBlas::DoBlasGemmBatched(                                          \
       Stream* stream, blas::Transpose transa, blas::Transpose transb,        \
@@ -1188,11 +1195,23 @@ IMPL_DoBlasGemmBatched(float, wrap::rocblas_sgemm_strided_batched)
       blas::Transpose transa, blas::Diagonal diag, uint64_t m, uint64_t n,   \
       T alpha, const DeviceAddress<T*>& as, int lda, DeviceAddress<T*>* bs,  \
       int ldb, int batch_count) {                                            \
-    return DoBlasInternal(Fun2, stream, true /* = pointer_mode_host */,      \
+    if (batch_count < 0) {                                                   \
+      LOG(ERROR) << "DoBlasTrsmBatched called with negative batch_count: "   \
+                 << batch_count;                                             \
+      return false;                                                          \
+    }                                                                        \
+    for (int i = 0; i < batch_count;) {                                      \
+      const int count = std::min(batch_count - i, kMaxTrsmBatchCount);       \
+      if (!DoBlasInternal(Fun2, stream, true /* = pointer_mode_host */,      \
                           ROCMBlasSide(side), ROCMBlasUpperLower(uplo),      \
                           ROCMBlasTranspose(transa), ROCMBlasDiagonal(diag), \
-                          m, n, complex_cast(alpha), complex_cast(as), lda,  \
-                          complex_cast(*bs), ldb, batch_count);              \
+                          m, n, complex_cast(alpha), complex_cast(as) + i,   \
+                          lda, complex_cast(*bs) + i, ldb, count)) {         \
+        return false;                                                        \
+      }                                                                      \
+      i += count;                                                            \
+    }                                                                        \
+    return true;                                                             \
   }
 
                 IMPL_DoBlasTrsm(float, wrap::rocblas_strsm,

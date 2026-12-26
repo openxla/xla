@@ -18,6 +18,7 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -29,14 +30,17 @@ limitations under the License.
 #include "absl/strings/substitute.h"
 #include "third_party/cudnn_frontend/include/cudnn_frontend.h"
 #include "xla/backends/gpu/hlo/transforms/compiled_cudnn_graph_cache.h"
+#include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 #include "xla/backends/gpu/tests/hlo_pjrt_gpu_test_base.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/primitive_util.h"
-#include "xla/service/gpu/ir_emission_utils.h"
+#include "xla/stream_executor/cuda/cuda_compute_capability.h"
+#include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/platform_manager.h"
+#include "xla/stream_executor/semantic_version.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
@@ -47,6 +51,7 @@ namespace {
 
 using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
+using ::testing::HasSubstr;
 
 // Runs CuDnnFusionCompiler on the module's single cuDNN fusion and returns the
 // serialized cuDNN graph as JSON.
@@ -71,6 +76,25 @@ bool ContainsPointwiseNode(const nlohmann::json& graph,
     }
   }
   return false;
+}
+
+const nlohmann::json* FindTensorByName(const nlohmann::json& graph,
+                                       absl::string_view name) {
+  for (const auto& [key, tensor] : graph["tensors"].items()) {
+    if (tensor.value("name", "") == name) {
+      return &tensor;
+    }
+  }
+  return nullptr;
+}
+
+void ExpectTensorLayout(const nlohmann::json& graph, absl::string_view name,
+                        const std::vector<int64_t>& dims,
+                        const std::vector<int64_t>& strides) {
+  const nlohmann::json* tensor = FindTensorByName(graph, name);
+  ASSERT_NE(tensor, nullptr) << "Tensor not found: " << name;
+  EXPECT_EQ((*tensor)["dim"].get<std::vector<int64_t>>(), dims) << name;
+  EXPECT_EQ((*tensor)["stride"].get<std::vector<int64_t>>(), strides) << name;
 }
 
 class CudnnFusionCompilerConstTest
@@ -493,6 +517,33 @@ TEST_F(CudnnFusionCompilerConstTest,
               StatusIs(absl::StatusCode::kUnimplemented));
 }
 
+TEST_F(CudnnFusionCompilerConstTest,
+       GetAvailablePlanCountRejectsUnsetConvKind) {
+  constexpr absl::string_view kHlo = R"(
+  fusion1 {
+    p0 = f32[4,48,48,64] parameter(0)
+    p1 = f32[64,3,3,64] parameter(1)
+    ROOT conv = f32[4,48,48,64] convolution(p0, p1),
+      window={size=3x3 pad=1_1x1_1}, dim_labels=b01f_o01i->b01f
+  }
+
+  ENTRY e {
+    p0 = f32[4,48,48,64] parameter(0)
+    p1 = f32[64,3,3,64] parameter(1)
+    ROOT _ = f32[4,48,48,64] fusion(p0, p1), kind=kCustom, calls=fusion1,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  auto* fusion = Cast<HloFusionInstruction>(
+      hlo_module->entry_computation()->root_instruction());
+  EXPECT_THAT(CuDnnFusionCompiler::GetAvailablePlanCount(
+                  stream_executor()->AsDnn(),
+                  stream_executor()->GetDeviceDescription(), *fusion),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("Conv kind is not set")));
+}
+
 TEST_F(CudnnFusionCompilerConstTest, ReusesGraphsFromCache) {
   constexpr absl::string_view kHlo = R"(
   fusion1 {
@@ -692,6 +743,463 @@ TEST_F(CudnnFusionCompilerConstTest,
   EXPECT_GT(plan_ids.size(), 1);
 }
 
+TEST_F(CudnnFusionCompilerConstTest,
+       PredToFloatConvertLowersToCmpNeqAndIdentity) {
+  constexpr absl::string_view kHlo = R"(
+  fusion1 {
+    p0 = f32[32,32] parameter(0)
+    p1 = pred[32,32] parameter(1)
+    c = f32[32,32] convert(p1)
+    ROOT d = f32[32,32] dot(p0, c),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  }
+
+  ENTRY e {
+    p0 = f32[32,32] parameter(0)
+    p1 = pred[32,32] parameter(1)
+    ROOT _ = f32[32,32] fusion(p0, p1), kind=kCustom, calls=fusion1,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(nlohmann::json graph,
+                       CompileAndGetCudnnGraph(stream_executor(), *hlo_module));
+  EXPECT_TRUE(ContainsPointwiseNode(graph, "CMP_NEQ"));
+  EXPECT_TRUE(ContainsPointwiseNode(graph, "IDENTITY"));
+}
+
+TEST_F(CudnnFusionCompilerConstTest,
+       FloatToPredConvertLowersToCmpNeqWithoutIdentity) {
+  constexpr absl::string_view kHlo = R"(
+  fusion1 {
+    p0 = f32[32,32] parameter(0)
+    p1 = f32[32,32] parameter(1)
+    d = f32[32,32] dot(p0, p1),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    ROOT c = pred[32,32] convert(d)
+  }
+
+  ENTRY e {
+    p0 = f32[32,32] parameter(0)
+    p1 = f32[32,32] parameter(1)
+    ROOT _ = pred[32,32] fusion(p0, p1), kind=kCustom, calls=fusion1,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(nlohmann::json graph,
+                       CompileAndGetCudnnGraph(stream_executor(), *hlo_module));
+  EXPECT_TRUE(ContainsPointwiseNode(graph, "CMP_NEQ"));
+  EXPECT_FALSE(ContainsPointwiseNode(graph, "IDENTITY"));
+}
+
+TEST_F(CudnnFusionCompilerConstTest, Fp8ToPredConvertReturnsUnimplemented) {
+  constexpr absl::string_view kHlo = R"(
+  fusion1 {
+    p0 = f32[32,32] parameter(0)
+    p1 = f8e4m3fn[32,32] parameter(1)
+    p = pred[32,32] convert(p1)
+    c = f32[32,32] convert(p)
+    ROOT d = f32[32,32] dot(p0, c),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  }
+
+  ENTRY e {
+    p0 = f32[32,32] parameter(0)
+    p1 = f8e4m3fn[32,32] parameter(1)
+    ROOT _ = f32[32,32] fusion(p0, p1), kind=kCustom, calls=fusion1,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  auto* fusion = Cast<HloFusionInstruction>(
+      hlo_module->entry_computation()->root_instruction());
+  EXPECT_THAT(CuDnnFusionCompiler::GetAvailablePlanCount(
+                  stream_executor()->AsDnn(),
+                  stream_executor()->GetDeviceDescription(), *fusion),
+              StatusIs(absl::StatusCode::kUnimplemented));
+}
+
+TEST_F(CudnnFusionCompilerConstTest,
+       CompilesConvolutionWithUnnormalizedDnumsAndLayouts) {
+  constexpr absl::string_view kHlo = R"(
+  fusion_unnormalized {
+    p0 = f32[2,4,5,5]{1,3,2,0} parameter(0)
+    p1 = f32[3,3,4,8]{2,1,0,3} parameter(1)
+    p2 = f32[2,5,5,8]{3,2,1,0} parameter(2)
+    conv = f32[2,5,5,8]{3,2,1,0} convolution(p0, p1),
+      window={size=3x3 pad=1_1x1_1}, dim_labels=bf01_01io->b01f,
+      convolution_kind=fprop
+    ROOT add = f32[2,5,5,8]{3,2,1,0} add(conv, p2)
+  }
+
+  ENTRY e {
+    p0 = f32[2,4,5,5]{1,3,2,0} parameter(0)
+    p1 = f32[3,3,4,8]{2,1,0,3} parameter(1)
+    p2 = f32[2,5,5,8]{3,2,1,0} parameter(2)
+    ROOT _ = f32[2,5,5,8]{3,2,1,0} fusion(p0, p1, p2),
+      kind=kCustom, calls=fusion_unnormalized,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(nlohmann::json graph,
+                       CompileAndGetCudnnGraph(stream_executor(), *hlo_module));
+  // Sizes and strides in cuDNN order: N, C, H, W (K, C, R, S for the kernel).
+  ExpectTensorLayout(graph, "p0", {2, 4, 5, 5}, {100, 1, 20, 4});
+  ExpectTensorLayout(graph, "p1", {8, 4, 3, 3}, {36, 1, 12, 4});
+  ExpectTensorLayout(graph, "p2", {2, 8, 5, 5}, {200, 1, 40, 8});
+  ExpectTensorLayout(graph, "add", {2, 8, 5, 5}, {200, 1, 40, 8});
+}
+
+TEST_F(CudnnFusionCompilerConstTest,
+       CompilesConvolutionPrologueConvertsWithUnnormalizedDnums) {
+  constexpr absl::string_view kHlo = R"(
+  fusion_convert {
+    p0 = f16[2,4,5,5]{1,3,2,0} parameter(0)
+    p1 = f16[3,3,4,8]{2,1,0,3} parameter(1)
+    c0 = f32[2,4,5,5]{1,3,2,0} convert(p0)
+    c1 = f32[3,3,4,8]{2,1,0,3} convert(p1)
+    conv = f32[2,5,5,8]{3,2,1,0} convolution(c0, c1),
+      window={size=3x3 pad=1_1x1_1}, dim_labels=bf01_01io->b01f,
+      convolution_kind=fprop
+    ROOT out = f16[2,5,5,8]{3,2,1,0} convert(conv)
+  }
+
+  ENTRY e {
+    p0 = f16[2,4,5,5]{1,3,2,0} parameter(0)
+    p1 = f16[3,3,4,8]{2,1,0,3} parameter(1)
+    ROOT _ = f16[2,5,5,8]{3,2,1,0} fusion(p0, p1),
+      kind=kCustom, calls=fusion_convert,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(nlohmann::json graph,
+                       CompileAndGetCudnnGraph(stream_executor(), *hlo_module));
+  ExpectTensorLayout(graph, "p0", {2, 4, 5, 5}, {100, 1, 20, 4});
+  ExpectTensorLayout(graph, "p1", {8, 4, 3, 3}, {36, 1, 12, 4});
+}
+
+TEST_F(CudnnFusionCompilerConstTest,
+       RejectsSharedOperandWithDifferingDimNumbers) {
+  constexpr absl::string_view kHlo = R"(
+  fusion_shared {
+    p0 = f32[2,4,4,4]{1,3,2,0} parameter(0)
+    p1 = f32[3,3,4,4]{2,1,0,3} parameter(1)
+    conv = f32[2,4,4,4]{3,2,1,0} convolution(p0, p1),
+      window={size=3x3 pad=1_1x1_1}, dim_labels=bf01_01io->b01f,
+      convolution_kind=fprop
+    ROOT add = f32[2,4,4,4]{3,2,1,0} add(conv, p0)
+  }
+
+  ENTRY e {
+    p0 = f32[2,4,4,4]{1,3,2,0} parameter(0)
+    p1 = f32[3,3,4,4]{2,1,0,3} parameter(1)
+    ROOT _ = f32[2,4,4,4]{3,2,1,0} fusion(p0, p1),
+      kind=kCustom, calls=fusion_shared,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  EXPECT_THAT(CompileAndGetCudnnGraph(stream_executor(), *hlo_module),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("unshared parameter")));
+}
+
+TEST_F(CudnnFusionCompilerConstTest,
+       RejectsSameParameterAsBothConvOperandsWithDifferingDimNumbers) {
+  constexpr absl::string_view kHlo = R"(
+  fusion_same_param {
+    p0 = f32[3,3,3,3]{1,3,2,0} parameter(0)
+    ROOT conv = f32[3,3,3,3]{3,2,1,0} convolution(p0, p0),
+      window={size=3x3 pad=1_1x1_1}, dim_labels=bf01_01io->b01f,
+      convolution_kind=fprop
+  }
+
+  ENTRY e {
+    p0 = f32[3,3,3,3]{1,3,2,0} parameter(0)
+    ROOT _ = f32[3,3,3,3]{3,2,1,0} fusion(p0),
+      kind=kCustom, calls=fusion_same_param,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  EXPECT_THAT(CompileAndGetCudnnGraph(stream_executor(), *hlo_module),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("unshared parameter")));
+}
+
+class CudnnFusionCompilerNonGemmTest : public CudnnFusionCompilerConstTest {
+ protected:
+  void SetUp() override {
+    if (device_description().dnn_version() < se::SemanticVersion(9, 26, 0) ||
+        !device_description().cuda_compute_capability().IsAtLeastBlackwell()) {
+      GTEST_SKIP() << "cuDNN non-GEMM fusion requires cuDNN 9.26+ on "
+                      "Blackwell+ GPUs.";
+    }
+  }
+};
+
+TEST_F(CudnnFusionCompilerNonGemmTest,
+       PredToFloatConvertLowersToCmpNeqAndIdentity) {
+  constexpr absl::string_view kHlo = R"(
+  fusion1 {
+    p0 = pred[5] parameter(0)
+    ROOT c = f32[5] convert(p0)
+  }
+
+  ENTRY e {
+    p0 = pred[5] parameter(0)
+    ROOT _ = f32[5] fusion(p0), kind=kLoop, calls=fusion1,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(nlohmann::json graph,
+                       CompileAndGetCudnnGraph(stream_executor(), *hlo_module));
+  EXPECT_TRUE(ContainsPointwiseNode(graph, "CMP_NEQ"));
+  EXPECT_TRUE(ContainsPointwiseNode(graph, "IDENTITY"));
+}
+
+TEST_F(CudnnFusionCompilerNonGemmTest,
+       FloatToPredConvertLowersToCmpNeqWithoutIdentity) {
+  constexpr absl::string_view kHlo = R"(
+  fusion1 {
+    p0 = f32[5] parameter(0)
+    ROOT c = pred[5] convert(p0)
+  }
+
+  ENTRY e {
+    p0 = f32[5] parameter(0)
+    ROOT _ = pred[5] fusion(p0), kind=kLoop, calls=fusion1,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(nlohmann::json graph,
+                       CompileAndGetCudnnGraph(stream_executor(), *hlo_module));
+  EXPECT_TRUE(ContainsPointwiseNode(graph, "CMP_NEQ"));
+  EXPECT_FALSE(ContainsPointwiseNode(graph, "IDENTITY"));
+}
+
+std::vector<const nlohmann::json*> FindNodesByTag(const nlohmann::json& graph,
+                                                  absl::string_view tag) {
+  std::vector<const nlohmann::json*> result;
+  for (const auto& node : graph["nodes"]) {
+    if (node.value("tag", "") == tag) {
+      result.push_back(&node);
+    }
+  }
+  return result;
+}
+
+TEST_F(CudnnFusionCompilerNonGemmTest,
+       BitcastOnNonDefaultLayoutIntermediatePurePermutation) {
+  constexpr absl::string_view kHlo = R"(
+  fusion_bitcast {
+    p0 = f32[4,8]{0,1} parameter(0)
+    p1 = f32[4,8]{0,1} parameter(1)
+    sum = f32[4,8]{0,1} add(p0, p1)
+    bc = f32[8,4]{1,0} bitcast(sum)
+    ROOT neg = f32[8,4]{1,0} negate(bc)
+  }
+
+  ENTRY e {
+    p0 = f32[4,8]{0,1} parameter(0)
+    p1 = f32[4,8]{0,1} parameter(1)
+    ROOT _ = f32[8,4]{1,0} fusion(p0, p1), kind=kCustom, calls=fusion_bitcast,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(nlohmann::json graph,
+                       CompileAndGetCudnnGraph(stream_executor(), *hlo_module));
+  std::vector<const nlohmann::json*> transposes =
+      FindNodesByTag(graph, "TRANSPOSE");
+  ASSERT_EQ(transposes.size(), 1);
+  EXPECT_THAT((*transposes[0])["permutation"].get<std::vector<int64_t>>(),
+              ElementsAre(1, 0));
+  EXPECT_TRUE(FindNodesByTag(graph, "RESHAPE").empty());
+
+  const nlohmann::json* bc = FindTensorByName(graph, "bc");
+  ASSERT_NE(bc, nullptr);
+  EXPECT_THAT((*bc)["dim"].get<std::vector<int64_t>>(), ElementsAre(8, 4));
+  EXPECT_THAT((*bc)["stride"].get<std::vector<int64_t>>(), ElementsAre(4, 1));
+}
+
+TEST_F(CudnnFusionCompilerNonGemmTest,
+       BitcastOnNonDefaultLayoutIntermediateWithReshape) {
+  constexpr absl::string_view kHlo = R"(
+  fusion_bitcast {
+    p0 = f32[4,8]{0,1} parameter(0)
+    p1 = f32[4,8]{0,1} parameter(1)
+    sum = f32[4,8]{0,1} add(p0, p1)
+    bc = f32[2,4,4]{2,1,0} bitcast(sum)
+    ROOT neg = f32[2,4,4]{2,1,0} negate(bc)
+  }
+
+  ENTRY e {
+    p0 = f32[4,8]{0,1} parameter(0)
+    p1 = f32[4,8]{0,1} parameter(1)
+    ROOT _ = f32[2,4,4]{2,1,0} fusion(p0, p1), kind=kCustom,
+      calls=fusion_bitcast,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(nlohmann::json graph,
+                       CompileAndGetCudnnGraph(stream_executor(), *hlo_module));
+  std::vector<const nlohmann::json*> transposes =
+      FindNodesByTag(graph, "TRANSPOSE");
+  ASSERT_EQ(transposes.size(), 1);
+  EXPECT_THAT((*transposes[0])["permutation"].get<std::vector<int64_t>>(),
+              ElementsAre(1, 0));
+  std::vector<const nlohmann::json*> reshapes =
+      FindNodesByTag(graph, "RESHAPE");
+  ASSERT_EQ(reshapes.size(), 1);
+  EXPECT_EQ((*reshapes[0])["reshape_mode"], "LOGICAL");
+
+  const nlohmann::json* in_phys = FindTensorByName(graph, "bc_in_phys");
+  ASSERT_NE(in_phys, nullptr);
+  EXPECT_THAT((*in_phys)["dim"].get<std::vector<int64_t>>(), ElementsAre(8, 4));
+  EXPECT_THAT((*in_phys)["stride"].get<std::vector<int64_t>>(),
+              ElementsAre(4, 1));
+
+  const nlohmann::json* bc = FindTensorByName(graph, "bc");
+  ASSERT_NE(bc, nullptr);
+  EXPECT_THAT((*bc)["dim"].get<std::vector<int64_t>>(), ElementsAre(2, 4, 4));
+  EXPECT_THAT((*bc)["stride"].get<std::vector<int64_t>>(),
+              ElementsAre(16, 4, 1));
+}
+
+TEST_F(CudnnFusionCompilerNonGemmTest,
+       BitcastDefaultToNonDefaultLayoutIntermediate) {
+  constexpr absl::string_view kHlo = R"(
+  fusion_bitcast {
+    p0 = f32[2,4,4]{2,1,0} parameter(0)
+    p1 = f32[2,4,4]{2,1,0} parameter(1)
+    sum = f32[2,4,4]{2,1,0} add(p0, p1)
+    bc = f32[4,8]{0,1} bitcast(sum)
+    ROOT neg = f32[4,8]{0,1} negate(bc)
+  }
+
+  ENTRY e {
+    p0 = f32[2,4,4]{2,1,0} parameter(0)
+    p1 = f32[2,4,4]{2,1,0} parameter(1)
+    ROOT _ = f32[4,8]{0,1} fusion(p0, p1), kind=kCustom, calls=fusion_bitcast,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(nlohmann::json graph,
+                       CompileAndGetCudnnGraph(stream_executor(), *hlo_module));
+  std::vector<const nlohmann::json*> reshapes =
+      FindNodesByTag(graph, "RESHAPE");
+  ASSERT_EQ(reshapes.size(), 1);
+  EXPECT_EQ((*reshapes[0])["reshape_mode"], "LOGICAL");
+  std::vector<const nlohmann::json*> transposes =
+      FindNodesByTag(graph, "TRANSPOSE");
+  ASSERT_EQ(transposes.size(), 1);
+  EXPECT_THAT((*transposes[0])["permutation"].get<std::vector<int64_t>>(),
+              ElementsAre(1, 0));
+
+  const nlohmann::json* out_phys = FindTensorByName(graph, "bc_out_phys");
+  ASSERT_NE(out_phys, nullptr);
+  EXPECT_THAT((*out_phys)["dim"].get<std::vector<int64_t>>(),
+              ElementsAre(8, 4));
+  EXPECT_THAT((*out_phys)["stride"].get<std::vector<int64_t>>(),
+              ElementsAre(4, 1));
+
+  const nlohmann::json* bc = FindTensorByName(graph, "bc");
+  ASSERT_NE(bc, nullptr);
+  EXPECT_THAT((*bc)["dim"].get<std::vector<int64_t>>(), ElementsAre(4, 8));
+  EXPECT_THAT((*bc)["stride"].get<std::vector<int64_t>>(), ElementsAre(1, 4));
+}
+
+TEST_F(CudnnFusionCompilerNonGemmTest,
+       BitcastNonDefaultToNonDefaultLayoutIntermediate) {
+  constexpr absl::string_view kHlo = R"(
+  fusion_bitcast {
+    p0 = f32[3,8]{0,1} parameter(0)
+    p1 = f32[3,8]{0,1} parameter(1)
+    sum = f32[3,8]{0,1} add(p0, p1)
+    bc = f32[2,3,4]{1,0,2} bitcast(sum)
+    ROOT neg = f32[2,3,4]{1,0,2} negate(bc)
+  }
+
+  ENTRY e {
+    p0 = f32[3,8]{0,1} parameter(0)
+    p1 = f32[3,8]{0,1} parameter(1)
+    ROOT _ = f32[2,3,4]{1,0,2} fusion(p0, p1), kind=kCustom,
+      calls=fusion_bitcast,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(nlohmann::json graph,
+                       CompileAndGetCudnnGraph(stream_executor(), *hlo_module));
+  std::vector<const nlohmann::json*> transposes =
+      FindNodesByTag(graph, "TRANSPOSE");
+  ASSERT_EQ(transposes.size(), 2);
+  EXPECT_THAT((*transposes[0])["permutation"].get<std::vector<int64_t>>(),
+              ElementsAre(1, 0));
+  EXPECT_THAT((*transposes[1])["permutation"].get<std::vector<int64_t>>(),
+              ElementsAre(1, 2, 0));
+  ASSERT_EQ(FindNodesByTag(graph, "RESHAPE").size(), 1);
+
+  const nlohmann::json* out_phys = FindTensorByName(graph, "bc_out_phys");
+  ASSERT_NE(out_phys, nullptr);
+  EXPECT_THAT((*out_phys)["dim"].get<std::vector<int64_t>>(),
+              ElementsAre(4, 2, 3));
+  EXPECT_THAT((*out_phys)["stride"].get<std::vector<int64_t>>(),
+              ElementsAre(6, 3, 1));
+
+  const nlohmann::json* bc = FindTensorByName(graph, "bc");
+  ASSERT_NE(bc, nullptr);
+  EXPECT_THAT((*bc)["dim"].get<std::vector<int64_t>>(), ElementsAre(2, 3, 4));
+  EXPECT_THAT((*bc)["stride"].get<std::vector<int64_t>>(),
+              ElementsAre(3, 1, 6));
+}
+
+TEST_F(CudnnFusionCompilerNonGemmTest,
+       BitcastOnNonDefaultLayoutParameterWithMultipleUsers) {
+  constexpr absl::string_view kHlo = R"(
+  fusion_bitcast {
+    p0 = f32[4,8]{0,1} parameter(0)
+    p1 = f32[4,8]{0,1} parameter(1)
+    sum = f32[4,8]{0,1} add(p0, p1)
+    bc_sum = f32[8,4]{1,0} bitcast(sum)
+    bc_p0 = f32[8,4]{1,0} bitcast(p0)
+    ROOT prod = f32[8,4]{1,0} multiply(bc_p0, bc_sum)
+  }
+
+  ENTRY e {
+    p0 = f32[4,8]{0,1} parameter(0)
+    p1 = f32[4,8]{0,1} parameter(1)
+    ROOT _ = f32[8,4]{1,0} fusion(p0, p1), kind=kCustom, calls=fusion_bitcast,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(nlohmann::json graph,
+                       CompileAndGetCudnnGraph(stream_executor(), *hlo_module));
+  // Parameter p0 must retain its original non-default layout since it is also
+  // consumed by `sum`.
+  const nlohmann::json* p0 = FindTensorByName(graph, "p0");
+  ASSERT_NE(p0, nullptr);
+  EXPECT_THAT((*p0)["dim"].get<std::vector<int64_t>>(), ElementsAre(4, 8));
+  EXPECT_THAT((*p0)["stride"].get<std::vector<int64_t>>(), ElementsAre(1, 4));
+
+  std::vector<const nlohmann::json*> transposes =
+      FindNodesByTag(graph, "TRANSPOSE");
+  EXPECT_EQ(transposes.size(), 2);
+}
 }  // namespace
 }  // namespace gpu
 }  // namespace xla

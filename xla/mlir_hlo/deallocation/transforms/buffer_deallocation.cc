@@ -123,7 +123,6 @@ using mlir::WalkResult;
 using mlir::bufferization::AllocationOpInterface;
 using mlir::bufferization::BufferPlacementAllocs;
 using mlir::bufferization::BufferPlacementTransformationBase;
-using mlir::bufferization::CloneOp;
 using mlir::func::FuncOp;
 using mlir::memref::DeallocOp;
 
@@ -672,25 +671,23 @@ class BufferDeallocation : public BufferPlacementTransformationBase {
 
   /// Builds a clone operation compatible with the given allocation value. If
   /// there is no registered AllocationOpInterface implementation for the given
-  /// value (e.g. in the case of a function parameter), this method builds a
-  /// bufferization::CloneOp.
+  /// value (e.g. in the case of a function parameter), this method returns an
+  /// error rather than synthesizing an allocation with a potentially
+  /// mismatched allocator.
   FailureOr<Value> buildClone(Operation* op, Value alloc) {
     OpBuilder builder(op);
     auto it = aliasToAllocations.find(alloc);
-    if (it != aliasToAllocations.end()) {
+    if (it != aliasToAllocations.end() && it->second) {
       // Call the allocation op interface to build a supported and
       // compatible clone operation.
       auto clone = it->second.buildClone(builder, alloc);
       if (clone) {
         return *clone;
       }
-      return (LogicalResult)(op->emitError()
-                             << "allocations without compatible clone ops "
-                                "are not supported");
     }
-    // Build a "default" CloneOp for unknown allocation sources.
-    return mlir::bufferization::CloneOp::create(builder, alloc.getLoc(), alloc)
-        .getResult();
+    return (LogicalResult)(op->emitError()
+                           << "allocations without compatible clone ops "
+                              "are not supported");
   }
 
   /// The dominator info to find the appropriate start operation to move the

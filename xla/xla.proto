@@ -18,7 +18,7 @@ syntax = "proto3";
 package xla;
 
 import "google/protobuf/any.proto";
-import "xla/backends/core/autotuner/backends.proto";
+import "xla/core/autotuner/backends.proto";
 import "xla/service/hlo.proto";
 import "xla/xla_data.proto";
 
@@ -165,6 +165,21 @@ message DebugOptions {
     WHILE_LOOP_UNROLLING_MANUAL_UNROLL = 4;
   }
 
+  // Experimental options for XLA's tiling.
+  // Used with xla_experimental_tiling_options.
+  enum ExperimentalTilingOption {
+    EXPERIMENTAL_TILING_OPTION_UNSPECIFIED = 0;
+    EXPERIMENTAL_TILING_OPTION_ALL = 1;
+    // Enables low padding support in Triton/XTile codegen.
+    EXPERIMENTAL_TILING_OPTION_LOW_PADDING = 2;
+    // Enables reading anchor-based TilingConfig in tiled emitters.
+    EXPERIMENTAL_TILING_OPTION_NEW_CONFIG = 3;
+    // Enables gather support in Triton/XTile codegen.
+    EXPERIMENTAL_TILING_OPTION_GATHER = 4;
+    // Enables reduce-window support in Triton/XTile codegen.
+    EXPERIMENTAL_TILING_OPTION_REDUCE_WINDOW = 5;
+  }
+
   //--------------------------------------------------------------------------//
   // XLA backend-agnostic options.
   //--------------------------------------------------------------------------//
@@ -206,6 +221,13 @@ message DebugOptions {
   // Maximum size (in bytes) of an all-reduce that the while-loop all-reduce
   // code motion pass is allowed to hoist out of a loop.
   optional int64 xla_while_loop_all_reduce_dus_code_motion_max_size_bytes = 528;
+  // Experimental options for XLA's tiling.
+  //
+  // CLI flag syntax: comma-separated list of `ExperimentalTilingOption` names
+  // (without the `EXPERIMENTAL_TILING_OPTION_` prefix, e.g., `all`) to replace
+  // existing options, or incremental `+`/`-` modifiers to add/remove from
+  // existing options. An empty value clears all options.
+  repeated ExperimentalTilingOption xla_experimental_tiling_options = 603;
 
   // go/keep-sorted end
 
@@ -220,7 +242,7 @@ message DebugOptions {
   }
 
   // clang-format off
-  // go/keep-sorted start newline_separated=yes skip_lines=1 ignore_prefixes=["optional bool","optional int32","optional string", "optional XnnGraphFusionMode", "repeated LibraryFusionType", "optional CpuSchedulerType"]
+  // go/keep-sorted start newline_separated=yes skip_lines=1 ignore_prefixes=["optional bool","optional int32","optional int64","optional string", "optional XnnGraphFusionMode", "repeated LibraryFusionType", "optional CpuSchedulerType"]
   // clang-format on
   enum CpuSchedulerType {
     // Balances memory consumption and concurrency.
@@ -249,6 +271,10 @@ message DebugOptions {
 
   // XLA:CPU optimization preset.
   optional CpuOptPreset xla_cpu_opt_preset = 467;
+
+  // Maximum result bytes in an opt-in CPU all-gather combination.
+  // Zero disables combining.
+  optional int64 xla_cpu_all_gather_combine_threshold_bytes = 598;
 
   // When true, XLA:CPU bundles all compiled kernels into a single shared
   // object.
@@ -439,6 +465,34 @@ message DebugOptions {
     COLLECTIVES_PEER_MEMORY = 3;
   }
 
+  // Implementation of ragged-all-to-all. The default is the one-shot kernel
+  // and the passes that go with it. The device kernel, the NCCL fallback, and
+  // GXL are opt-in.
+  enum RaggedAllToAllImpl {
+    // One-shot kernel, NCCL barrier for the symmetric-memory variant, and the
+    // multi-host decomposer. NCCL Send/Recv is not used.
+    RAGGED_ALL_TO_ALL_IMPL_ONE_SHOT = 0;
+
+    // NCCL device kernel (LSA for local peers, GIN for remote peers). The
+    // multi-host decomposer is not run, so it cannot rewrite inter-slice
+    // traffic before GIN sees it.
+    RAGGED_ALL_TO_ALL_IMPL_DEVICE_KERNEL = 1;
+
+    // Host-driven NCCL Send/Recv (or Put/Signal when symmetric memory is
+    // selected). Opt-in; not a silent fallback from the other implementations.
+    // The multi-host decomposer stays enabled.
+    RAGGED_ALL_TO_ALL_IMPL_NCCL_FALLBACK = 2;
+
+    // Debug only. HLO rewrite to a dense all-to-all plus dynamic-update-slice.
+    // Zero-pads to the full operand shape.
+    RAGGED_ALL_TO_ALL_IMPL_REFERENCE_DECOMPOSER = 3;
+
+    // GXL vendor backend, for testing. Requires a GxlCommunicator; a missing
+    // communicator is an error. The multi-host decomposer is not run, because
+    // GXL provides a GIN-like interface where NCCL GIN is unavailable.
+    RAGGED_ALL_TO_ALL_IMPL_GXL = 4;
+  }
+
   // Command buffer scheduling mode.
   //
   // SERIALIZE: Serialize all commands in a command buffer.
@@ -574,11 +628,14 @@ message DebugOptions {
   optional ThunkBufferDebugFilter
       xla_gpu_experimental_thunk_buffer_debug_filter = 424;
 
+  // Deprecated, use xla_gpu_use_symmetric_memory_for_collectives.
+  repeated CollectiveFilter xla_enable_nccl_symmetric_buffers_for_collectives =
+      503 [deprecated = true];
+
   // Enable NCCL symmetric buffers for specific collectives and sizes.
   // Example:
-  // --xla_enable_nccl_symmetric_buffers_for_collectives=allreduce:1024:0,alltoall:1024,allgather
-  repeated CollectiveFilter xla_enable_nccl_symmetric_buffers_for_collectives =
-      503;
+  // --xla_gpu_use_symmetric_memory_for_collectives=allreduce:1024:0,alltoall:1024,allgather
+  repeated CollectiveFilter xla_gpu_use_symmetric_memory_for_collectives = 602;
 
   // Preferred autotuner backend. If set and the preferred backend generates
   // valid configs for an instruction, the autotuner will pick a config from
@@ -1058,6 +1115,10 @@ message DebugOptions {
   // Specifies the distance threshold in ScheduleAwareCollectiveOpsCSE
   optional int64 xla_gpu_experimental_collective_cse_distance_threshold = 374;
 
+  // Experimental: rewrite supported Triton collective fusions into generic peer
+  // ops. Temporary; removed once the chain lands.
+  optional bool xla_gpu_experimental_collective_peer_op_rewrites = 596;
+
   // Path to experimental collective perf tables.
   optional string xla_gpu_experimental_collective_perf_table_path = 377;
 
@@ -1138,8 +1199,9 @@ message DebugOptions {
   optional bool xla_gpu_experimental_enable_heuristic_collective_combining =
       366;
 
-  // Enable NCCL symmetric buffers.
-  optional bool xla_gpu_experimental_enable_nccl_symmetric_buffers = 406;
+  // Deprecated, use xla_gpu_use_symmetric_memory_for_collectives with all.
+  optional bool xla_gpu_experimental_enable_nccl_symmetric_buffers = 406
+      [deprecated = true];
 
   // If true, XLA:GPU emits a CollectiveReduceThunk for kCollectiveReduce HLO
   // instructions. This is guarded behind a flag to preserve the 2-week
@@ -1323,6 +1385,11 @@ message DebugOptions {
   optional bool xla_gpu_graph_enable_concurrent_region = 215
       [deprecated = true];
 
+  // This number determines how many moved instructions like fusion kernels a
+  // region captured as a GPU graph can contain before it is split. 0 means no
+  // limit; otherwise it must be at least `xla_gpu_graph_min_graph_size`.
+  optional int32 xla_gpu_graph_max_graph_size = 600;
+
   // This number determines how many moved instructions like fusion kernels are
   // required for a region to be captured as a function to be launched as a GPU
   // graph.
@@ -1420,9 +1487,16 @@ message DebugOptions {
   // Paths to files with ptx code.
   repeated string xla_gpu_ptx_file = 127;
 
-  // Memory mode for the ragged-all-to-all operation. In symmetric mode,
+  // Deprecated: use xla_gpu_ragged_all_to_all_impl. Still honored until July
+  // 2027. Memory mode for the ragged-all-to-all operation. In symmetric mode,
   // the put/signal path is used. See CollectivesMode for details.
   optional CollectivesMode xla_gpu_ragged_all_to_all_mode = 482;
+
+  // Selects the ragged-all-to-all implementation. Default is one_shot.
+  // device_kernel, nccl_fallback, and gxl are opt-in. When this is left at
+  // one_shot, deprecated per-kernel flags that differ from their historical
+  // defaults are still honored. Any other value overrides those flags.
+  optional RaggedAllToAllImpl xla_gpu_ragged_all_to_all_impl = 604;
 
   // Size threshold (in bytes) for the GPU reduce-scatter combiner.
   optional int64 xla_gpu_reduce_scatter_combine_threshold_bytes = 213;
@@ -1510,9 +1584,13 @@ message DebugOptions {
   // Internal testing flag to switch AllReduceDecomposer on or off.
   optional bool xla_gpu_unsupported_enable_all_reduce_decomposer = 384;
 
+  // Deprecated: use xla_gpu_ragged_all_to_all_impl=reference_decomposer.
   // Internal testing flag to switch RaggedAllToAllDecomposer on or off.
   optional bool xla_gpu_unsupported_enable_ragged_all_to_all_decomposer = 350;
 
+  // Deprecated: chosen by xla_gpu_ragged_all_to_all_impl. Off for
+  // device_kernel and gxl so inter-slice traffic stays on GIN. On for
+  // one_shot and nccl_fallback.
   // Internal testing flag to switch RaggedAllToAllMultiHostDecomposer on or
   // off.
   optional bool
@@ -1536,6 +1614,7 @@ message DebugOptions {
   optional bool xla_gpu_unsupported_use_all_reduce_one_shot_kernel = 387
       [deprecated = true];
 
+  // Deprecated: use xla_gpu_ragged_all_to_all_impl=one_shot.
   // Internal testing flag to enable one-shot kernel for single-host
   // ragged-all-to-all operations.
   optional bool xla_gpu_unsupported_use_ragged_all_to_all_one_shot_kernel = 375;
@@ -1932,23 +2011,33 @@ message DebugOptions {
   // We need this to enable triton scaled dot emitter for testing.
   optional bool xla_gpu_experimental_scaled_dot_with_triton = 410;
 
+  // Deprecated: the one_shot implementation enables this for the
+  // symmetric-memory variant.
   // If true, use MultiGpuBarrierWithNcclKernel in one-shot RaggedAllToAll
   // thunk.
   optional bool xla_gpu_experimental_ragged_all_to_all_use_barrier_with_nccl =
       462;
 
+  // Deprecated for ragged-all-to-all: use xla_gpu_ragged_all_to_all_impl=gxl.
   // If true, enable the GXL (GPU Collective Library) backend for collectives.
+  // For ragged-all-to-all, this flag is honored only while
+  // xla_gpu_ragged_all_to_all_impl is left at its default (one_shot); any
+  // other impl value ignores it.
   optional bool xla_gpu_enable_gxl_ragged_all_to_all = 513;
 
   // Scratch buffer size (in bytes) for GXL collectives.
   optional int64 xla_gpu_gxl_scratch_size_bytes = 514;
 
+  // Deprecated: use xla_gpu_ragged_all_to_all_impl=device_kernel.
   // If true, use the device-initiated (NCCL GIN + LSA) kernel for
-  // ragged-all-to-all. Requires NCCL >= 2.29.
+  // ragged-all-to-all. Requires NCCL >= 2.29. Selecting the device kernel
+  // disables the multi-host decomposer so inter-slice traffic stays on GIN.
   optional bool xla_gpu_experimental_ragged_all_to_all_use_device_kernel = 521;
 
+  // Deprecated: use xla_gpu_ragged_all_to_all_impl=nccl_fallback.
   // If true, allow fallback to NCCL (Send/Recv or Put/Signal) path for
-  // ragged-all-to-all.
+  // ragged-all-to-all. Opt-in; the other implementations do not fall through
+  // to this path.
   optional bool xla_gpu_allow_ragged_all_to_all_nccl_send_recv_fallback = 532;
 
   // Minimum transfer size (in bytes) for a device-to-device copy to be
@@ -2157,7 +2246,28 @@ message DebugOptions {
   }
   optional TempBufferMode xla_gpu_experimental_temp_buffer_mode = 593;
 
-  // Next id: 595
+  // Permit moving a sum reduce-scatter into a BF16, F16, F32, or F64 batched
+  // dot. Reassociation can change floating-point rounding and overflow.
+  optional bool xla_gpu_experimental_dot_reduce_scatter_rewrite = 597;
+
+  // Kernels issued after a collective wait until the collective kernel is
+  // dispatched, so no device runs compute ahead of a collective its peers wait
+  // for. Covers NCCL, ragged all-to-all and XLA collective kernels and needs
+  // NCCL 2.32 and driver 12.3. Not collective permute, send, recv or command
+  // buffers.
+  optional bool xla_gpu_experimental_explicit_launch_ordering = 595;
+
+  optional bool xla_gpu_enable_miopen_fused_convs = 599;
+
+  // If true, WhileLoopConstantSinking in the GPU optimization pipeline
+  // (RunOptimizationPasses) also sinks loop-invariant broadcasts of constants,
+  // such as zero buffers hoisted out of a scan body, into while loops, so the
+  // loops stop carrying them as state buffers. A broadcast stays in the loop
+  // state when no use of it in the body can fuse it (every use is an operand
+  // updated in place, or an operand of a custom call, dot or convolution).
+  optional bool xla_gpu_experimental_while_loop_sink_broadcast_constants = 601;
+
+  // Next id: 605
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.

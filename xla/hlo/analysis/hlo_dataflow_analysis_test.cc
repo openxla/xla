@@ -19,6 +19,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <optional>
@@ -28,6 +29,7 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -2746,6 +2748,91 @@ TEST_F(HloDataflowAnalysisTest, OptimizePhiInNonSingletonValueSets) {
   EXPECT_THAT(param_set.values(), UnorderedElementsAre(&val1, &val2));
 }
 
+TEST_F(HloDataflowAnalysisTest, PhiValueIdsDoNotDependOnAddresses) {
+  // Instructions in a computation reached only through a custom call are not
+  // visited by CalculatePostOrderSchedule and all get priority 0. The phi
+  // value IDs for two while loops in that computation must follow unique_id
+  // order rather than pointer address order.
+  constexpr absl::string_view kModule = R"hlo(
+    HloModule PhiValueIdsDoNotDependOnAddresses
+
+    body_a {
+      body_a_param = s32[] parameter(0)
+      body_a_one = s32[] constant(1)
+      ROOT body_a_root = s32[] add(body_a_param, body_a_one)
+    }
+
+    condition_a {
+      condition_a_param = s32[] parameter(0)
+      ROOT condition_a_root = pred[] constant(false)
+    }
+
+    body_b {
+      body_b_param = s32[] parameter(0)
+      body_b_one = s32[] constant(1)
+      ROOT body_b_root = s32[] add(body_b_param, body_b_one)
+    }
+
+    condition_b {
+      condition_b_param = s32[] parameter(0)
+      ROOT condition_b_root = pred[] constant(false)
+    }
+
+    embedded {
+      embedded_param = s32[] parameter(0)
+      ROOT embedded_root = s32[] negate(embedded_param)
+    }
+
+    ENTRY entry {
+      param = s32[] parameter(0)
+      ROOT custom_call = s32[] custom-call(param), custom_call_target="foo", called_computations={embedded}
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kModule));
+
+  // Add the two while loops programmatically so the instruction at the higher
+  // address receives the lower unique_id, forcing address order and unique_id
+  // order to disagree.
+  HloComputation* embedded = FindComputation(module.get(), "embedded");
+  ASSERT_NE(embedded, nullptr);
+  HloInstruction* init = embedded->parameter_instruction(0);
+  HloComputation* condition_a = FindComputation(module.get(), "condition_a");
+  HloComputation* body_a = FindComputation(module.get(), "body_a");
+  HloComputation* condition_b = FindComputation(module.get(), "condition_b");
+  HloComputation* body_b = FindComputation(module.get(), "body_b");
+  ASSERT_NE(condition_a, nullptr);
+  ASSERT_NE(body_a, nullptr);
+  ASSERT_NE(condition_b, nullptr);
+  ASSERT_NE(body_b, nullptr);
+
+  std::unique_ptr<HloInstruction> while_a =
+      HloInstruction::CreateWhile(init->shape(), condition_a, body_a, init);
+  std::unique_ptr<HloInstruction> while_b =
+      HloInstruction::CreateWhile(init->shape(), condition_b, body_b, init);
+  if (std::less<HloInstruction*>()(while_a.get(), while_b.get())) {
+    std::swap(while_a, while_b);
+  }
+  HloInstruction* first = embedded->AddInstruction(std::move(while_a));
+  HloInstruction* second = embedded->AddInstruction(std::move(while_b));
+  embedded->set_root_instruction(
+      embedded->AddInstruction(HloInstruction::CreateBinary(
+          init->shape(), HloOpcode::kAdd, first, second)));
+  ASSERT_LT(first->unique_id(), second->unique_id());
+  ASSERT_TRUE(std::less<HloInstruction*>()(second, first));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloDataflowAnalysis> analysis,
+                       HloDataflowAnalysis::Run(*module, /*ssa_form=*/true));
+
+  ASSERT_TRUE(analysis->ValueIsDefinedAt(first));
+  ASSERT_TRUE(analysis->ValueIsDefinedAt(second));
+  const HloValue& first_value = analysis->GetValueDefinedAt(first);
+  const HloValue& second_value = analysis->GetValueDefinedAt(second);
+  EXPECT_TRUE(first_value.is_phi());
+  EXPECT_TRUE(second_value.is_phi());
+  EXPECT_LT(first_value.id(), second_value.id());
+}
+
 // Values flow through a while loop whose state tuple is wider than the operand
 // table threshold of the use precomputation and whose while instruction has
 // more users than the shared list threshold, so the values nested in the
@@ -5174,6 +5261,68 @@ ENTRY main {
             &analysis->GetValueDefinedAt(add));
 }
 
+class TagPropagation final : public HloDataflowPropagation {
+ public:
+  explicit TagPropagation(const HloDataflowAnalysis* analysis)
+      : HloDataflowPropagation(analysis) {}
+
+  void SetTag(const HloInstruction* inst, const ShapeIndex& index, int tag) {
+    for (const HloValue* val :
+         dataflow_analysis().GetValueSet(inst, index).values()) {
+      tags_[val->id()] = tag;
+    }
+  }
+
+  std::optional<int> GetTag(const HloInstruction* inst,
+                            const ShapeIndex& index = {}) const {
+    std::optional<int> result;
+    for (const HloValue* val :
+         dataflow_analysis().GetValueSet(inst, index).values()) {
+      auto it = tags_.find(val->id());
+      if (it == tags_.end()) {
+        return std::nullopt;
+      }
+      if (result.has_value() && *result != it->second) {
+        return std::nullopt;
+      }
+      result = it->second;
+    }
+    return result;
+  }
+
+ protected:
+  bool HasValueAt(const HloInstruction* instruction,
+                  const ShapeIndex& index) const override {
+    return GetTag(instruction, index).has_value();
+  }
+
+  absl::Status PropagateAcrossEdge(const HloInstruction* src_instruction,
+                                   const ShapeIndex& src_index,
+                                   const HloInstruction* dst_instruction,
+                                   const ShapeIndex& dst_index,
+                                   bool allow_override,
+                                   bool* changed) override {
+    std::optional<int> src_tag = GetTag(src_instruction, src_index);
+    if (!src_tag.has_value()) {
+      return absl::OkStatus();
+    }
+    for (const HloValue* val :
+         dataflow_analysis().GetValueSet(dst_instruction, dst_index).values()) {
+      auto it = tags_.find(val->id());
+      if (it == tags_.end() || (allow_override && it->second != *src_tag)) {
+        tags_[val->id()] = *src_tag;
+        if (changed != nullptr) {
+          *changed = true;
+        }
+      }
+    }
+    return absl::OkStatus();
+  }
+
+ private:
+  absl::flat_hash_map<HloValue::Id, int> tags_;
+};
+
 TEST_F(HloDataflowAnalysisTest, DataflowPropagationCallBoundaries) {
   const char* hlo_text = R"hlo(
 HloModule module
@@ -5291,69 +5440,6 @@ ENTRY main {
       });
   EXPECT_EQ(while_boundary_insts.size(), 5);
 
-  class TagPropagation final : public HloDataflowPropagation {
-   public:
-    explicit TagPropagation(const HloDataflowAnalysis* analysis)
-        : HloDataflowPropagation(analysis) {}
-
-    void SetTag(const HloInstruction* inst, const ShapeIndex& index, int tag) {
-      for (const HloValue* val :
-           dataflow_analysis().GetValueSet(inst, index).values()) {
-        tags_[val->id()] = tag;
-      }
-    }
-
-    std::optional<int> GetTag(const HloInstruction* inst,
-                              const ShapeIndex& index = {}) const {
-      std::optional<int> result;
-      for (const HloValue* val :
-           dataflow_analysis().GetValueSet(inst, index).values()) {
-        auto it = tags_.find(val->id());
-        if (it == tags_.end()) {
-          return std::nullopt;
-        }
-        if (result.has_value() && *result != it->second) {
-          return std::nullopt;
-        }
-        result = it->second;
-      }
-      return result;
-    }
-
-   protected:
-    bool HasValueAt(const HloInstruction* instruction,
-                    const ShapeIndex& index) const override {
-      return GetTag(instruction, index).has_value();
-    }
-
-    absl::Status PropagateAcrossEdge(const HloInstruction* src_instruction,
-                                     const ShapeIndex& src_index,
-                                     const HloInstruction* dst_instruction,
-                                     const ShapeIndex& dst_index,
-                                     bool allow_override,
-                                     bool* changed) override {
-      std::optional<int> src_tag = GetTag(src_instruction, src_index);
-      if (!src_tag.has_value()) {
-        return absl::OkStatus();
-      }
-      for (const HloValue* val : dataflow_analysis()
-                                     .GetValueSet(dst_instruction, dst_index)
-                                     .values()) {
-        auto it = tags_.find(val->id());
-        if (it == tags_.end() || (allow_override && it->second != *src_tag)) {
-          tags_[val->id()] = *src_tag;
-          if (changed != nullptr) {
-            *changed = true;
-          }
-        }
-      }
-      return absl::OkStatus();
-    }
-
-   private:
-    absl::flat_hash_map<HloValue::Id, int> tags_;
-  };
-
   HloInstruction* x = FindInstruction(module_.get(), "x");
   std::vector<HloComputation*> computations =
       module_->MakeComputationPostOrder();
@@ -5375,6 +5461,167 @@ ENTRY main {
                 42);
     }
   }
+}
+
+TEST_F(HloDataflowAnalysisTest, PropagateForValueCachesHighFanoutUsers) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule wide_tuple_prop
+
+callee {
+  p = (f32[], f32[], f32[]) parameter(0)
+  ROOT g0 = f32[] get-tuple-element(p), index=0
+}
+
+while_cond {
+  p = (f32[], f32[], f32[]) parameter(0)
+  ROOT c = pred[] constant(false)
+}
+
+while_body {
+  ROOT p = (f32[], f32[], f32[]) parameter(0)
+}
+
+ENTRY main {
+  p0 = f32[] parameter(0)
+  p1 = f32[] parameter(1)
+  p2 = f32[] parameter(2)
+  wide = (f32[], f32[], f32[]) tuple(p0, p1, p2)
+  call_inst = f32[] call(wide), to_apply=callee
+  while_inst = (f32[], f32[], f32[]) while(wide),
+      condition=while_cond, body=while_body
+  local_wide = (f32[], f32[], f32[]) tuple(p0, p1, p2)
+  ROOT out = (f32[], (f32[], f32[], f32[]), (f32[], f32[], f32[]))
+      tuple(call_inst, while_inst, local_wide)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(
+      module_, ParseAndReturnVerifiedModule(kHlo, GetModuleConfigForTest()));
+
+  HloComputation* entry = module_->entry_computation();
+  HloInstruction* wide = FindInstruction(module_.get(), "wide");
+  HloInstruction* local_wide = FindInstruction(module_.get(), "local_wide");
+  // Add >8 non-call users so both tuples exercise the user-list cache.
+  for (int i = 0; i < 9; ++i) {
+    entry->AddInstruction(HloInstruction::CreateGetTupleElement(wide, i % 3));
+    entry->AddInstruction(
+        HloInstruction::CreateGetTupleElement(local_wide, i % 3));
+  }
+
+  auto run_analysis = [&]() {
+    return HloDataflowAnalysis::Run(*module_, /*ssa_form=*/false,
+                                    /*bitcast_defines_value=*/false,
+                                    /*execution_threads=*/{},
+                                    /*propagate_through_calls=*/false,
+                                    /*precompute_uses=*/std::nullopt,
+                                    /*propagate_through_control_flow=*/false);
+  };
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloDataflowAnalysis> analysis,
+                       run_analysis());
+  TagPropagation prop(analysis.get());
+  HloInstruction* callee_param =
+      module_->GetComputationWithName("callee")->parameter_instruction(0);
+  HloInstruction* while_body_param =
+      module_->GetComputationWithName("while_body")->parameter_instruction(0);
+  HloInstruction* while_inst = FindInstruction(module_.get(), "while_inst");
+
+  // Two values populate and then hit the cache on `wide` and `local_wide`.
+  for (int64_t i = 0; i < 2; ++i) {
+    HloInstruction* param = entry->parameter_instruction(i);
+    const int tag = 100 + static_cast<int>(i);
+    prop.SetTag(param, {}, tag);
+    ASSERT_OK(prop.PropagateForValue(analysis->GetUniqueValueAt(param)));
+    EXPECT_EQ(prop.GetTag(callee_param, {i}), tag);
+    EXPECT_EQ(prop.GetTag(while_body_param, {i}), tag);
+    EXPECT_EQ(prop.GetTag(while_inst, {i}), tag);
+  }
+
+  // Re-binding a fresh analysis invalidates cached call-boundary user lists.
+  HloInstruction* p2 = entry->parameter_instruction(2);
+  HloComputation* extra_callee = module_->AddEmbeddedComputation(
+      module_->GetComputationWithName("callee")->Clone("extra_callee"));
+  entry->AddInstruction(
+      HloInstruction::CreateCall(p2->shape(), {wide}, extra_callee));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloDataflowAnalysis> analysis2,
+                       run_analysis());
+  prop.set_dataflow_analysis(analysis2.get());
+  prop.SetTag(p2, {}, 200);
+  ASSERT_OK(prop.PropagateForValue(analysis2->GetUniqueValueAt(p2)));
+  EXPECT_EQ(prop.GetTag(callee_param, {2}), 200);
+  EXPECT_EQ(prop.GetTag(extra_callee->parameter_instruction(0), {2}), 200);
+  EXPECT_EQ(prop.GetTag(while_body_param, {2}), 200);
+  EXPECT_EQ(prop.GetTag(while_inst, {2}), 200);
+}
+
+TEST_F(HloDataflowAnalysisTest,
+       ForEachCallBoundaryRespectsOptionsAndExecutionThreads) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule boundary_options_threads
+
+callee_main {
+  ROOT p = f32[4] parameter(0)
+}
+
+async_aux {
+  ROOT p = f32[4] parameter(0)
+}, execution_thread="aux"
+
+ENTRY main {
+  x = f32[4] parameter(0)
+  called = f32[4] call(x), to_apply=callee_main
+  async_start = ((f32[4]), f32[4], u32[]) async-start(called),
+      async_execution_thread="aux", calls=async_aux
+  async_done = f32[4] async-done(async_start)
+  ROOT out = f32[4] add(called, async_done)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(
+      module_, ParseAndReturnVerifiedModule(kHlo, GetModuleConfigForTest()));
+
+  HloInstruction* called = FindInstruction(module_.get(), "called");
+  HloInstruction* async_start = FindInstruction(module_.get(), "async_start");
+  HloInstruction* out = FindInstruction(module_.get(), "out");
+
+  auto count_boundaries = [](const HloInstruction* inst,
+                             const HloCallBoundaryOptions& options) {
+    int count = 0;
+    HloDataflowPropagation::ForEachCallBoundary(
+        inst, [&](const HloCallBoundary&) { ++count; }, options);
+    return count;
+  };
+
+  EXPECT_EQ(count_boundaries(out, HloCallBoundaryOptions()), 0);
+  EXPECT_EQ(count_boundaries(called, HloCallBoundaryOptions(
+                                         /*include_calls_in=*/false,
+                                         /*include_control_flow_in=*/true,
+                                         /*include_fusions_in=*/true)),
+            0);
+  EXPECT_EQ(count_boundaries(async_start, HloCallBoundaryOptions(
+                                              /*include_calls_in=*/true,
+                                              /*include_control_flow_in=*/false,
+                                              /*include_fusions_in=*/true)),
+            0);
+
+  auto with_threads =
+      [](const absl::flat_hash_set<absl::string_view>& threads) {
+        return HloCallBoundaryOptions(/*include_calls_in=*/true,
+                                      /*include_control_flow_in=*/true,
+                                      /*include_fusions_in=*/true,
+                                      /*include_associative_scans_in=*/true,
+                                      /*execution_threads_in=*/&threads);
+      };
+
+  absl::flat_hash_set<absl::string_view> empty_threads;
+  EXPECT_EQ(count_boundaries(async_start, with_threads(empty_threads)), 1);
+
+  absl::flat_hash_set<absl::string_view> main_only = {"main"};
+  EXPECT_EQ(count_boundaries(called, with_threads(main_only)), 1);
+  EXPECT_EQ(count_boundaries(async_start, with_threads(main_only)), 0);
+
+  absl::flat_hash_set<absl::string_view> aux_only = {"aux"};
+  EXPECT_EQ(count_boundaries(called, with_threads(aux_only)), 0);
+
+  absl::flat_hash_set<absl::string_view> main_and_aux = {"main", "aux"};
+  EXPECT_EQ(count_boundaries(async_start, with_threads(main_and_aux)), 1);
 }
 
 TEST_P(HloDataflowAnalysisTest, LateBoundAsyncStartWrappingDynamicUpdateSlice) {
@@ -6054,7 +6301,20 @@ ENTRY main {
   p0_gte = f32[4] get-tuple-element(tuple0_gte), index=0
   p1_gte = f32[4] get-tuple-element(barrier), index=1
 
-  ROOT sum = f32[4] add(p0_gte, p1_gte)
+  tok = token[] after-all()
+  dep = f32[4] add-dependency(p1_gte, tok)
+  before = (f32[4], f32[4]) custom-call(p0_gte, dep),
+    custom_call_target="__xla_internal_call_marker_before",
+    custom_call_has_side_effect=true,
+    frontend_attributes={xla_call_marked_computation="marked_add"}
+  before_gte0 = f32[4] get-tuple-element(before), index=0
+  before_gte1 = f32[4] get-tuple-element(before), index=1
+  marked = f32[4] add(before_gte0, before_gte1)
+  ROOT after = f32[4] custom-call(marked),
+    custom_call_target="__xla_internal_call_marker_after",
+    custom_call_has_side_effect=true,
+    frontend_attributes={xla_call_marked_computation="marked_add",
+                         xla_call_marked_instruction_name="call"}
 }
 )hlo";
   ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(
@@ -6096,8 +6356,311 @@ ENTRY main {
   EXPECT_THAT(GetForwardedInputOutputPairs(p1_gte),
               ElementsAre(Pair(HloOperandIndex{0, {1}}, ShapeIndex{})));
 
-  const HloInstruction* sum = FindInstruction(module_.get(), "sum");
-  EXPECT_THAT(GetForwardedInputOutputPairs(sum), IsEmpty());
+  const HloInstruction* dep = FindInstruction(module_.get(), "dep");
+  EXPECT_THAT(GetForwardedInputOutputPairs(dep),
+              ElementsAre(Pair(HloOperandIndex{0, {}}, ShapeIndex{})));
+
+  const HloInstruction* before = FindInstruction(module_.get(), "before");
+  EXPECT_THAT(GetForwardedInputOutputPairs(before),
+              ElementsAre(Pair(HloOperandIndex{0, {}}, ShapeIndex{0}),
+                          Pair(HloOperandIndex{1, {}}, ShapeIndex{1})));
+
+  const HloInstruction* marked = FindInstruction(module_.get(), "marked");
+  EXPECT_THAT(GetForwardedInputOutputPairs(marked), IsEmpty());
+
+  const HloInstruction* after = FindInstruction(module_.get(), "after");
+  EXPECT_THAT(GetForwardedInputOutputPairs(after),
+              ElementsAre(Pair(HloOperandIndex{0, {}}, ShapeIndex{})));
+}
+
+TEST_P(HloDataflowAnalysisTest, GetForwardedInputOutputPairsSendRecv) {
+  const char* hlo_text = R"hlo(
+HloModule module
+
+ENTRY main {
+  p0 = f32[4] parameter(0)
+  tok = token[] after-all()
+
+  recv = (f32[4], u32[], token[]) recv(tok), channel_id=1,
+    frontend_attributes={_xla_send_recv_source_target_pairs={{0,1}}}
+  send = (f32[4], u32[], token[]) send(p0, tok), channel_id=1,
+    control-predecessors={recv},
+    frontend_attributes={_xla_send_recv_source_target_pairs={{0,1}}}
+  recv_done = (f32[4], token[]) recv-done(recv), channel_id=1
+  send_done = token[] send-done(send), channel_id=1,
+    control-predecessors={recv_done}
+  ROOT recv_data = f32[4] get-tuple-element(recv_done), index=0
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(
+      module_, ParseAndReturnVerifiedModule(
+                   hlo_text, GetModuleConfigForTest(/*replica_count=*/2)));
+
+  // For all instructions, the analysis respects forwarding rules.
+  const HloDataflowAnalysis& analysis =
+      RunAnalysis(GetParam(), /*bitcast_defines_value=*/false,
+                  /*run_dce=*/false);
+  for (const HloComputation* computation : module_->computations()) {
+    for (const HloInstruction* instruction : computation->instructions()) {
+      ExpectForwardedPairsMatchAnalysis(analysis, instruction);
+    }
+  }
+
+  // Check specific instructions' forwarded (operand, output) pairs.
+  const HloInstruction* send = FindInstruction(module_.get(), "send");
+  EXPECT_THAT(GetForwardedInputOutputPairs(send),
+              ElementsAre(Pair(HloOperandIndex{0, {}}, ShapeIndex{0})));
+
+  const HloInstruction* send_done = FindInstruction(module_.get(), "send_done");
+  EXPECT_THAT(GetForwardedInputOutputPairs(send_done), IsEmpty());
+
+  const HloInstruction* recv = FindInstruction(module_.get(), "recv");
+  EXPECT_THAT(GetForwardedInputOutputPairs(recv), IsEmpty());
+
+  const HloInstruction* recv_done = FindInstruction(module_.get(), "recv_done");
+  EXPECT_THAT(GetForwardedInputOutputPairs(recv_done),
+              ElementsAre(Pair(HloOperandIndex{0, {0}}, ShapeIndex{0})));
+}
+
+TEST_P(HloDataflowAnalysisTest, GetForwardedInputOutputPairsCopy) {
+  const char* hlo_text = R"hlo(
+HloModule module
+
+ENTRY main {
+  p0 = f32[4] parameter(0)
+  p1 = f32[2] parameter(1)
+  array_copy = f32[4] copy(p0)
+
+  inner = (f32[4], f32[2]) tuple(p0, p1)
+  outer = (f32[4], (f32[4], f32[2])) tuple(array_copy, inner)
+  ROOT tuple_copy = (f32[4], (f32[4], f32[2])) copy(outer)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(
+                                    hlo_text, GetModuleConfigForTest()));
+  const HloDataflowAnalysis& analysis =
+      RunAnalysis(GetParam(), /*bitcast_defines_value=*/false,
+                  /*run_dce=*/false);
+
+  // For all instructions, the analysis respects forwarding rules.
+  for (const HloComputation* computation : module_->computations()) {
+    for (const HloInstruction* instruction : computation->instructions()) {
+      ExpectForwardedPairsMatchAnalysis(analysis, instruction);
+    }
+  }
+
+  // An array copy defines a new value and forwards nothing.
+  const HloInstruction* array_copy =
+      FindInstruction(module_.get(), "array_copy");
+  EXPECT_TRUE(analysis.ValueIsDefinedAt(array_copy));
+  EXPECT_THAT(GetForwardedInputOutputPairs(array_copy), IsEmpty());
+
+  // A tuple copy defines only its top-level tuple and forwards each element,
+  // including nested tuples.
+  const HloInstruction* tuple_copy =
+      FindInstruction(module_.get(), "tuple_copy");
+  EXPECT_TRUE(analysis.ValueIsDefinedAt(tuple_copy, {}));
+  EXPECT_FALSE(analysis.ValueIsDefinedAt(tuple_copy, {1}));
+  EXPECT_THAT(GetForwardedInputOutputPairs(tuple_copy),
+              ElementsAre(Pair(HloOperandIndex{0, {0}}, ShapeIndex{0}),
+                          Pair(HloOperandIndex{0, {1}}, ShapeIndex{1})));
+}
+
+TEST_P(HloDataflowAnalysisTest, GetForwardedInputOutputPairsAsyncCollectives) {
+  const char* hlo_text = R"hlo(
+HloModule module
+
+add {
+  x = f32[] parameter(0)
+  y = f32[] parameter(1)
+  ROOT add = f32[] add(x, y)
+}
+
+ENTRY main {
+  p0 = f32[2] parameter(0)
+  p1 = bf16[2] parameter(1)
+  p2 = f32[2] parameter(2)
+
+  ag_start = (f32[2], f32[4]) all-gather-start(p0), dimensions={0}
+  ag_done = f32[4] all-gather-done(ag_start)
+
+  ag_tuple_start = ((f32[2], bf16[2]), (f32[4], bf16[4]))
+    all-gather-start(p0, p1), dimensions={0}
+  ag_tuple_done = (f32[4], bf16[4]) all-gather-done(ag_tuple_start)
+
+  ar_start = f32[2] all-reduce-start(p0), to_apply=add
+  ar_done = f32[2] all-reduce-done(ar_start)
+  ar_tuple_start = (f32[2], f32[2]) all-reduce-start(p0, p2), to_apply=add
+  ar_tuple_done = (f32[2], f32[2]) all-reduce-done(ar_tuple_start)
+
+  copy_start = (f32[2], f32[2], u32[]) copy-start(p0)
+  ROOT copy_done = f32[2] copy-done(copy_start)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(
+      module_, ParseAndReturnVerifiedModule(
+                   hlo_text, GetModuleConfigForTest(/*replica_count=*/2)));
+  const HloDataflowAnalysis& analysis =
+      RunAnalysis(GetParam(), /*bitcast_defines_value=*/false,
+                  /*run_dce=*/false);
+
+  // For all instructions, the analysis respects forwarding rules.
+  for (const HloComputation* computation : module_->computations()) {
+    for (const HloInstruction* instruction : computation->instructions()) {
+      ExpectForwardedPairsMatchAnalysis(analysis, instruction);
+    }
+  }
+
+  // Check specific instructions' forwarded (operand, output) pairs.
+  const HloInstruction* ag_start = FindInstruction(module_.get(), "ag_start");
+  EXPECT_THAT(GetForwardedInputOutputPairs(ag_start),
+              ElementsAre(Pair(HloOperandIndex{0, {}}, ShapeIndex{0})));
+
+  const HloInstruction* ag_done = FindInstruction(module_.get(), "ag_done");
+  EXPECT_THAT(GetForwardedInputOutputPairs(ag_done),
+              ElementsAre(Pair(HloOperandIndex{0, {1}}, ShapeIndex{})));
+
+  const HloInstruction* ag_tuple_start =
+      FindInstruction(module_.get(), "ag_tuple_start");
+  EXPECT_THAT(GetForwardedInputOutputPairs(ag_tuple_start),
+              ElementsAre(Pair(HloOperandIndex{0, {}}, ShapeIndex{0, 0}),
+                          Pair(HloOperandIndex{1, {}}, ShapeIndex{0, 1})));
+
+  const HloInstruction* ag_tuple_done =
+      FindInstruction(module_.get(), "ag_tuple_done");
+  EXPECT_THAT(GetForwardedInputOutputPairs(ag_tuple_done),
+              ElementsAre(Pair(HloOperandIndex{0, {1}}, ShapeIndex{})));
+
+  // All-reduce-start defines its output instead of forwarding its operands.
+  const HloInstruction* ar_start = FindInstruction(module_.get(), "ar_start");
+  EXPECT_THAT(GetForwardedInputOutputPairs(ar_start), IsEmpty());
+
+  const HloInstruction* ar_done = FindInstruction(module_.get(), "ar_done");
+  EXPECT_THAT(GetForwardedInputOutputPairs(ar_done),
+              ElementsAre(Pair(HloOperandIndex{0, {}}, ShapeIndex{})));
+
+  const HloInstruction* ar_tuple_start =
+      FindInstruction(module_.get(), "ar_tuple_start");
+  EXPECT_THAT(GetForwardedInputOutputPairs(ar_tuple_start), IsEmpty());
+
+  const HloInstruction* ar_tuple_done =
+      FindInstruction(module_.get(), "ar_tuple_done");
+  EXPECT_THAT(GetForwardedInputOutputPairs(ar_tuple_done),
+              ElementsAre(Pair(HloOperandIndex{0, {}}, ShapeIndex{})));
+
+  const HloInstruction* copy_start =
+      FindInstruction(module_.get(), "copy_start");
+  EXPECT_THAT(GetForwardedInputOutputPairs(copy_start),
+              ElementsAre(Pair(HloOperandIndex{0, {}}, ShapeIndex{1})));
+
+  const HloInstruction* copy_done = FindInstruction(module_.get(), "copy_done");
+  EXPECT_THAT(GetForwardedInputOutputPairs(copy_done),
+              ElementsAre(Pair(HloOperandIndex{0, {0}}, ShapeIndex{})));
+}
+
+TEST_P(HloDataflowAnalysisTest,
+       GetForwardedInputOutputPairsCollectivePermuteStartDone) {
+  const char* hlo_text = R"hlo(
+HloModule module
+
+ENTRY main {
+  p0 = f32[2] parameter(0)
+  p1 = f32[2] parameter(1)
+
+  cp_start = (f32[2], f32[2], u32[], u32[]) collective-permute-start(p0),
+    source_target_pairs={{0,1},{1,0}}
+  cp_done = f32[2] collective-permute-done(cp_start)
+
+  cp_combined_start = ((f32[2], f32[2]), (f32[2], f32[2]))
+    collective-permute-start(p0, p1), source_target_pairs={{0,1},{1,0}}
+  cp_combined_done = (f32[2], f32[2]) collective-permute-done(cp_combined_start)
+
+  buf_in = f32[8,8] parameter(2)
+  buf_out = f32[8,8] parameter(3)
+  zero = s32[] constant(0)
+  four = s32[] constant(4)
+  read_offset = (s32[], s32[]) tuple(zero, zero)
+  write_offset = (s32[], s32[]) tuple(four, zero)
+  cp_inplace_start = (f32[8,8], f32[8,8], u32[], u32[])
+    collective-permute-start(buf_in, buf_out, read_offset, write_offset),
+    channel_id=1, source_target_pairs={{0,1}}, slice_sizes={{4,8}}
+  cp_inplace_done = f32[8,8] collective-permute-done(cp_inplace_start)
+
+  bufs_in = (f32[8,8], f32[8,8]) tuple(buf_in, buf_in)
+  bufs_out = (f32[8,8], f32[8,8]) tuple(buf_out, buf_out)
+  read_offsets = ((s32[], s32[]), (s32[], s32[]))
+    tuple(read_offset, read_offset)
+  write_offsets = ((s32[], s32[]), (s32[], s32[]))
+    tuple(write_offset, write_offset)
+  cp_inplace_tuple_start = ((f32[8,8], f32[8,8]), (f32[8,8], f32[8,8]),
+                            u32[], u32[])
+    collective-permute-start(bufs_in, bufs_out, read_offsets, write_offsets),
+    channel_id=2, source_target_pairs={{0,1}}, slice_sizes={{4,8},{4,8}}
+  ROOT cp_inplace_tuple_done = (f32[8,8], f32[8,8])
+    collective-permute-done(cp_inplace_tuple_start)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(
+      module_, ParseAndReturnVerifiedModule(
+                   hlo_text, GetModuleConfigForTest(/*replica_count=*/2)));
+  const HloDataflowAnalysis& analysis =
+      RunAnalysis(GetParam(), /*bitcast_defines_value=*/false,
+                  /*run_dce=*/false);
+
+  // For all instructions, the analysis respects forwarding rules.
+  for (const HloComputation* computation : module_->computations()) {
+    for (const HloInstruction* instruction : computation->instructions()) {
+      ExpectForwardedPairsMatchAnalysis(analysis, instruction);
+    }
+  }
+
+  // One operand, not in-place: the operand is forwarded to {0}.
+  const HloInstruction* cp_start = FindInstruction(module_.get(), "cp_start");
+  EXPECT_THAT(GetForwardedInputOutputPairs(cp_start),
+              ElementsAre(Pair(HloOperandIndex{0, {}}, ShapeIndex{0})));
+
+  const HloInstruction* cp_done = FindInstruction(module_.get(), "cp_done");
+  EXPECT_THAT(GetForwardedInputOutputPairs(cp_done),
+              ElementsAre(Pair(HloOperandIndex{0, {1}}, ShapeIndex{})));
+
+  // Several operands, not in-place: operand i is forwarded to {0, i}.
+  const HloInstruction* cp_combined_start =
+      FindInstruction(module_.get(), "cp_combined_start");
+  EXPECT_THAT(GetForwardedInputOutputPairs(cp_combined_start),
+              ElementsAre(Pair(HloOperandIndex{0, {}}, ShapeIndex{0, 0}),
+                          Pair(HloOperandIndex{1, {}}, ShapeIndex{0, 1})));
+
+  const HloInstruction* cp_combined_done =
+      FindInstruction(module_.get(), "cp_combined_done");
+  EXPECT_THAT(GetForwardedInputOutputPairs(cp_combined_done),
+              ElementsAre(Pair(HloOperandIndex{0, {1}}, ShapeIndex{})));
+
+  // In-place: only the source operand is forwarded. The output buffer
+  // (operand 1) must alias {1}, but {1} is a new value since it is written.
+  const HloInstruction* cp_inplace_start =
+      FindInstruction(module_.get(), "cp_inplace_start");
+  EXPECT_THAT(GetForwardedInputOutputPairs(cp_inplace_start),
+              ElementsAre(Pair(HloOperandIndex{0, {}}, ShapeIndex{0})));
+  EXPECT_TRUE(analysis.ValueIsDefinedAt(cp_inplace_start, {1}));
+
+  const HloInstruction* cp_inplace_done =
+      FindInstruction(module_.get(), "cp_inplace_done");
+  EXPECT_THAT(GetForwardedInputOutputPairs(cp_inplace_done),
+              ElementsAre(Pair(HloOperandIndex{0, {1}}, ShapeIndex{})));
+
+  // In-place with tuple buffers: the source tuple is forwarded to {0}, and
+  // each element of the output buffers tuple is a new value.
+  const HloInstruction* cp_inplace_tuple_start =
+      FindInstruction(module_.get(), "cp_inplace_tuple_start");
+  EXPECT_THAT(GetForwardedInputOutputPairs(cp_inplace_tuple_start),
+              ElementsAre(Pair(HloOperandIndex{0, {}}, ShapeIndex{0})));
+  EXPECT_TRUE(analysis.ValueIsDefinedAt(cp_inplace_tuple_start, {1, 0}));
+  EXPECT_TRUE(analysis.ValueIsDefinedAt(cp_inplace_tuple_start, {1, 1}));
+
+  const HloInstruction* cp_inplace_tuple_done =
+      FindInstruction(module_.get(), "cp_inplace_tuple_done");
+  EXPECT_THAT(GetForwardedInputOutputPairs(cp_inplace_tuple_done),
+              ElementsAre(Pair(HloOperandIndex{0, {1}}, ShapeIndex{})));
 }
 
 TEST_P(HloDataflowAnalysisTest,

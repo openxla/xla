@@ -50,6 +50,7 @@ limitations under the License.
 #include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
+#include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/codegen/emitters/computation_partitioner.h"
 #include "xla/codegen/emitters/elemental_hlo_to_mlir.h"
 #include "xla/codegen/emitters/type_util.h"
@@ -62,9 +63,8 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
-#include "xla/hlo/transforms/expanders/scatter_simplifier.h"
+#include "xla/hlo/utils/hlo_invariants.h"
 #include "xla/primitive_util.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
@@ -409,7 +409,7 @@ ScatterFusion::ScatterFusion(const HloFusionAnalysis& analysis,
 std::optional<std::vector<IndexingMap>>
 ScatterFusion::ComputeThreadIdToInputIndexing(int64_t root_index,
                                               MLIRContext* ctx) const {
-  CHECK(ScatterSimplifier::IsSimplifiedScatter(description_.scatter))
+  CHECK(IsSimplifiedScatter(description_.scatter))
       << "Non-simplified HLO Scatter is not supported.";
 
   int64_t scatter_operand_count = description_.scatter->scatter_operand_count();

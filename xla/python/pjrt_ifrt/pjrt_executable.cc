@@ -114,7 +114,7 @@ namespace {
 static const MemoryKind kDefaultMemoryKind("device");
 
 absl::StatusOr<std::unique_ptr<XlaExecutableVersion>> GetXlaExecutableVersion(
-    xla::PjRtExecutable* pjrt_executable) {
+    xla::PjRtExecutableInterface* pjrt_executable) {
   if (pjrt_executable == nullptr) {
     return absl::InvalidArgumentError("pjrt_executable must not be null.");
   }
@@ -662,9 +662,8 @@ absl::StatusOr<ExecutableRef> PjRtExecutable::Create(
                                           std::move(common_metadata)));
 }
 
-PjRtExecutable::PjRtExecutable(
-    std::shared_ptr<xla::PjRtExecutable> pjrt_executable,
-    CommonMetadata common_metadata)
+PjRtExecutable::PjRtExecutable(xla::PjRtExecutableRef pjrt_executable,
+                               CommonMetadata common_metadata)
     : pjrt_executable_(std::move(pjrt_executable)),
       common_metadata_(std::move(common_metadata)) {
   pjrt_output_memory_kinds_.emplace_back();
@@ -678,7 +677,12 @@ absl::StatusOr<std::optional<std::string>> PjRtExecutable::Fingerprint() const {
 }
 
 absl::StatusOr<std::string> PjRtExecutable::CommonMetadata::Serialize(
-    xla::PjRtExecutable* pjrt_executable) const {
+    xla::PjRtExecutableInterface* pjrt_executable) const {
+  if (pjrt_executable != nullptr &&
+      pjrt_executable->down_cast<xla::PjRtExecutable>() == nullptr) {
+    return absl::UnimplementedError(
+        "Serializing a non-C++ PjRtExecutableInterface is not supported.");
+  }
   const SerDesVersion serdes_version = SerDesWeek4OldVersionAccessor::Get();
 
   SerializedXlaExecutableMetadata metadata;

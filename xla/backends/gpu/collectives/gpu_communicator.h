@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_COLLECTIVES_GPU_COMMUNICATOR_H_
 #define XLA_BACKENDS_GPU_COLLECTIVES_GPU_COMMUNICATOR_H_
 
+#include <atomic>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
@@ -177,6 +178,18 @@ class GpuCommunicator : public Communicator {
   // communicator. GIN enables device-side threads to directly initiate
   // network transfers to remote (non-LSA) peers.
   virtual bool SupportsGin() const { return false; }
+
+  // Returns true if the communicator records the launch-completion event it
+  // is handed. A backend that ignores the event must answer false, or callers
+  // will order work against a record that never happens.
+  virtual bool SupportsLaunchCompletion() const { return false; }
+
+  // Returns true if LaunchAllToAll records the launch event for these buffers.
+  virtual bool AllToAllSupportsLaunchCompletion(
+      absl::Span<const se::DeviceAddressBase> send_buffers,
+      absl::Span<const se::DeviceAddressBase> recv_buffers) const {
+    return false;
+  }
 
   // Returns the size of the load/store accessible communication domain (LSA).
   // If LSA is not supported, returns std::nullopt.
@@ -377,10 +390,23 @@ class GpuCommunicator : public Communicator {
 
   virtual bool IsCliqueSemaphoreInitialized() const { return false; }
 
+  // Returns a process-unique id of this communicator. Unlike the object
+  // address, ids are never reused, so they can be used to detect that a
+  // communicator was destroyed and re-created.
+  uint64_t id() const { return id_; }
+
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const GpuCommunicator& comm) {
     absl::Format(&sink, "%s", comm.ToString());
   }
+
+ private:
+  static uint64_t NextId() {
+    static std::atomic<uint64_t> next_id{1};
+    return next_id.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  const uint64_t id_ = NextId();
 };
 
 }  // namespace xla::gpu

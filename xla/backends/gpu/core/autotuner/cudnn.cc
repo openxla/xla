@@ -26,10 +26,15 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "xla/autotuning.pb.h"
-#include "xla/backends/core/autotuner/codegen_backend.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/block_scaling_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/cudnn_fusion_compiler.h"
+#include "xla/backends/gpu/hlo/utils/determinism.h"
+#include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
+#include "xla/backends/gpu/runtime/gpu_conv_runner.h"
 #include "xla/backends/gpu/target_config/target_config.h"
+#include "xla/core/autotuner/codegen_backend.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -38,12 +43,6 @@ limitations under the License.
 #include "xla/literal_util.h"
 #include "xla/service/algorithm_util.h"
 #include "xla/service/compiler.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/cublas_cudnn.h"
-#include "xla/service/gpu/cudnn_support_utils.h"
-#include "xla/service/gpu/gpu_conv_runner.h"
-#include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/stream_executor_util.h"
 #include "xla/shape.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
@@ -178,7 +177,8 @@ bool IsSupportedCudnnFusion(const HloInstruction& instr,
   }
 
   if (hero->opcode() == HloOpcode::kConvolution) {
-    return true;
+    // Only fusions built by ConvFusionRewriter are supported.
+    return IsCudnnFusion(instr);
   }
 
   if (hero->opcode() == HloOpcode::kRaggedDot) {

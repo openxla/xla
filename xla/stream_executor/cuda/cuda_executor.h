@@ -201,6 +201,12 @@ class CudaExecutor : public GpuExecutor {
   // associated with this executor. Otherwise a NotFound error is returned.
   absl::StatusOr<const CudaKernel*> GetCudaKernel(const Kernel* kernel);
 
+  // Returns the byte offset of kernel parameter `param_index` inside `func`'s
+  // device parameter buffer via `cuFuncGetParamInfo`. Requires CUDA driver
+  // >= 12.4.
+  absl::StatusOr<size_t> GetKernelParamOffset(CUfunction func,
+                                              uint32_t param_index);
+
   // Creates, allocates, and copies a CUtensorMap object for the given TMA
   // descriptor. Returns a TensorMap, which is 128 bytes of storage, to be
   // passed by value to the kernel.
@@ -249,7 +255,8 @@ class CudaExecutor : public GpuExecutor {
   class CudaMulticastMemory : public MulticastMemory {
    public:
     CudaMulticastMemory()
-        : handle_(0),
+        : context_(nullptr),
+          handle_(0),
           padded_size_(0),
           granularity_(0),
           num_devices_(0),
@@ -265,6 +272,7 @@ class CudaExecutor : public GpuExecutor {
     friend class CudaExecutor;
     absl::Status Initialize(uint64_t size, int num_devices,
                             const GpuExecutor* gpu_executor);
+    CudaContext* context_;
     CUmemGenericAllocationHandle handle_;
     uint64_t padded_size_;
     uint64_t granularity_;

@@ -35,6 +35,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_clique_requests.h"
 #include "xla/backends/gpu/runtime/collective_cliques.h"
@@ -44,6 +45,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/command_buffer_requests.h"
 #include "xla/backends/gpu/runtime/execution_stream_id.h"
 #include "xla/backends/gpu/runtime/ffi_kernel_registry.h"
+#include "xla/backends/gpu/runtime/launch_ordering.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/runtime/thunk_id.h"
 #include "xla/backends/gpu/runtime/thunk_kind.pb.h"
@@ -52,9 +54,9 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/runtime/buffer_use.h"
 #include "xla/runtime/resource_use.h"
-#include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/ir_emission_utils.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/service_executable_run_options.h"
+#include "xla/stream_executor/event.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/tsl/concurrency/future.h"
@@ -160,9 +162,14 @@ class Thunk {
   // clear what else should become a part of "executable source", we likely
   // need to keep some information about available symbols and signatures.
   struct ExecutableSource {
+    static const BinaryMap& EmptyDnnCompiledGraphs();
+
     absl::string_view text;            // PTX for NVIDIA backend
     absl::Span<const uint8_t> binary;  // CUBIN for NVIDIA backends
-    BinaryMap dnn_compiled_graphs;
+    // Serialized cuDNN graphs keyed by fingerprint. Not owned; defaults to an
+    // empty map.
+    const BinaryMap* absl_nonnull dnn_compiled_graphs =
+        &EmptyDnnCompiledGraphs();
   };
 
   // Metadata associated with a Thunk,
@@ -461,6 +468,12 @@ class Thunk {
 
     // Execution scoped state shared between prepare, initialize and execute.
     ExecutionScopedState* execution_scoped_state = nullptr;
+
+    LaunchOrdering* launch_ordering = nullptr;
+
+    // Event the thunk records on its launch on stream, null without ordering.
+    absl::StatusOr<stream_executor::Event*> TakeLaunchEvent(
+        const Thunk* thunk, stream_executor::Stream* stream) const;
 
     bool mock_collectives = false;
     int64_t execution_id = 0;

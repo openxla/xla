@@ -27,16 +27,26 @@ limitations under the License.
 #include <vector>
 
 #include "absl/base/casts.h"
+#include "absl/container/btree_map.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "tsl/platform/casts.h"
+#include "xla/backends/gpu/collectives/cancellation_token.h"
+#include "xla/backends/gpu/collectives/gpu_clique.h"
+#include "xla/backends/gpu/collectives/gpu_clique_key.h"
+#include "xla/backends/gpu/collectives/gpu_cliques.h"
+#include "xla/backends/gpu/collectives/gpu_communicator.h"
+#include "xla/backends/gpu/collectives/gxl_communicator.h"
+#include "xla/backends/gpu/collectives/mock_gpu_communicator.h"
 #include "xla/backends/gpu/runtime/async_thunk.h"
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
+#include "xla/backends/gpu/runtime/collective_clique_requests.h"
 #include "xla/backends/gpu/runtime/collective_cliques.h"
+#include "xla/backends/gpu/runtime/collective_memory_requests.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/backends/gpu/runtime/collective_thunk.h"
 #include "xla/backends/gpu/runtime/command.h"
@@ -52,13 +62,15 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/runtime/thunk_executor.h"
 #include "xla/backends/gpu/runtime/thunk_test_utils.h"
+#include "xla/core/collectives/communicator.h"
+#include "xla/core/collectives/rank_id.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/runtime/device_id.h"
 #include "xla/service/backend.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/device_assignment.h"
 #include "xla/service/executable.h"
 #include "xla/service/hlo_module_config.h"
@@ -68,6 +80,7 @@ limitations under the License.
 #include "xla/shape_util.h"
 #include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/device_address.h"
+#include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/gpu/gpu_init.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/platform_manager.h"
@@ -87,7 +100,11 @@ limitations under the License.
 namespace xla::gpu {
 namespace {
 
+using ::absl_testing::IsOkAndHolds;
 using ::testing::ElementsAre;
+using ::testing::NiceMock;
+using ::testing::Return;
+using ::testing::StrictMock;
 using Kind = Thunk::Kind;
 using ::tsl::proto_testing::EqualsProto;
 
@@ -116,7 +133,9 @@ static se::StreamExecutor* GpuExecutor() {
   return platform->ExecutorForDevice(0).value();
 }
 
-static RaggedAllToAllConfig MakeOneRankConfig() {
+static RaggedAllToAllConfig MakeOneRankConfig(
+    bool enable_gxl = false, bool allow_fallback_to_nccl = false,
+    bool use_device_kernel = false) {
   ReplicaGroup replica_group;
   replica_group.add_replica_ids(0);
 
@@ -124,10 +143,14 @@ static RaggedAllToAllConfig MakeOneRankConfig() {
   config.config.operand_element_type = {F32, F32, S64, S64, S64, S64};
   config.config.replica_groups = {replica_group};
   config.config.group_mode = COLLECTIVE_OP_GROUP_MODE_CROSS_REPLICA;
+  config.config.use_symmetric_buffer = use_device_kernel;
   config.num_total_updates = kNumOneRankUpdates;
   config.num_input_rows = kNumOneRankInputRows;
   config.num_row_elements = kNumOneRankRowElements;
   config.one_shot_kernel_enabled = true;
+  config.enable_gxl = enable_gxl;
+  config.allow_fallback_to_nccl = allow_fallback_to_nccl;
+  config.use_device_kernel = use_device_kernel;
   return config;
 }
 
@@ -160,7 +183,8 @@ static std::vector<BufferAllocation> MakeOneRankBufferAllocations() {
 }
 
 static RaggedAllToAllThunk MakeOneRankThunk(
-    const std::vector<BufferAllocation>& allocations) {
+    const std::vector<BufferAllocation>& allocations,
+    RaggedAllToAllConfig config = MakeOneRankConfig()) {
   std::vector<CollectiveThunk::Buffer> buffers;
   buffers.reserve(kNumRaggedBuffers);
   buffers.push_back(MakeBuffer(allocations[0], F32, kNumOneRankElements));
@@ -168,8 +192,57 @@ static RaggedAllToAllThunk MakeOneRankThunk(
   for (int i = 2; i < kNumRaggedBuffers; ++i) {
     buffers.push_back(MakeBuffer(allocations[i], S64, kNumOneRankUpdates));
   }
-  return RaggedAllToAllThunk(Thunk::ThunkInfo(), MakeOneRankConfig(),
+  return RaggedAllToAllThunk(Thunk::ThunkInfo(), std::move(config),
                              std::move(buffers), /*devices_per_host=*/1);
+}
+
+// A GxlCommunicator stub that records how many times each GXL entry point is
+// invoked, so tests can assert that the thunk delegated to the GXL path.
+class CountingGxlCommunicator : public GxlCommunicator {
+ public:
+  absl::Status RunAllGatherGxl(se::Stream* stream, PrimitiveType element_type,
+                               se::DeviceAddressBase input_buffer,
+                               se::DeviceAddressBase output_buffer,
+                               int64_t element_count, int64_t rank) override {
+    ++all_gather_calls;
+    return absl::OkStatus();
+  }
+
+  absl::Status RunRaggedAllToAllGxl(
+      se::Stream* stream, PrimitiveType element_type,
+      se::DeviceAddressBase input_buffer, se::DeviceAddressBase output_buffer,
+      se::DeviceAddressBase input_offsets_buffer,
+      se::DeviceAddressBase send_sizes_buffer,
+      se::DeviceAddressBase output_offsets_buffer,
+      se::DeviceAddressBase recv_sizes_buffer, int64_t num_row_elements,
+      int64_t num_total_updates, int64_t rank) override {
+    ++ragged_calls;
+    // Record at least one op on the trace stream so the nested command buffer
+    // built by CollectiveThunk::Record is not empty.
+    return stream->MemZero(&output_buffer, output_buffer.size());
+  }
+
+  int ragged_calls = 0;
+  int all_gather_calls = 0;
+};
+
+// Builds a single-rank CollectiveCliques whose rank-0 communicator is `comm`,
+// bypassing AcquireCollectiveCliques so tests can inject a MockGpuCommunicator.
+// `lockable_out` must outlive the returned CollectiveCliques, which holds the
+// clique lock; declare it before the CollectiveCliques in the caller so the
+// lock is released before ~LockableGpuClique runs.
+static CollectiveCliques MakeMockGxlCliques(
+    const GpuCliqueKey& clique_key, std::unique_ptr<Communicator> comm,
+    std::shared_ptr<LockableGpuClique>& lockable_out) {
+  absl::btree_map<RankId, std::unique_ptr<Communicator>> comms;
+  comms[RankId(0)] = std::move(comm);
+  lockable_out = std::make_shared<LockableGpuClique>(
+      clique_key, /*clique_ids=*/std::nullopt, std::move(comms),
+      /*peer_access_enabled=*/true, std::make_shared<CancellationToken>());
+  AcquiredCliquesMap cliques_map;
+  cliques_map[clique_key] =
+      std::make_shared<LockableGpuClique::Lock>(lockable_out->Acquire());
+  return CollectiveCliques(std::move(cliques_map));
 }
 
 static std::vector<se::DeviceAddressBase> AllocateOneRankDeviceBuffers(
@@ -358,6 +431,170 @@ TEST(RaggedAllToAllThunkTest, RecordCommandBufferCreateAndUpdate) {
   ASSERT_OK(command_buffer->Submit(stream.get()));
   ASSERT_OK(stream->BlockHostUntilDone());
   ASSERT_OK(VerifyOneRankOutput(*stream, phase2_buffers[1], /*phase=*/2));
+}
+
+// When enable_gxl is set and the clique's communicator exposes a GXL
+// communicator, Initialize must return early without allocating any
+// fallback/kernel state (kernel_strategy stays kNone). We assert this with a
+// StrictMock communicator that only permits gxl_communicator(): the config also
+// requests the NCCL fallback and the device kernel, so if the early return did
+// not fire, Initialize would reach the fallback/kernel setup and call
+// comm->LsaSize(), failing the StrictMock.
+TEST(RaggedAllToAllThunkTest,
+     InitializeReturnsEarlyWhenGxlCommunicatorPresent) {
+  se::StreamExecutor* executor = GpuExecutor();
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<se::Stream> stream,
+                       executor->CreateStream());
+  auto allocator =
+      std::make_unique<se::StreamExecutorAddressAllocator>(executor);
+
+  DeviceAssignment device_assignment(/*replica_count=*/1,
+                                     /*computation_count=*/1);
+  device_assignment(0, 0) = 0;
+
+  GpuExecutableRunOptions::DeviceIdMap id_map;
+  id_map[LocalDeviceId(0)] = GlobalDeviceId(0);
+  GpuExecutableRunOptions gpu_run_options;
+  gpu_run_options.set_gpu_global_device_ids(std::move(id_map));
+
+  ServiceExecutableRunOptions run_options;
+  run_options.mutable_run_options()->set_stream(stream.get());
+  run_options.mutable_run_options()->set_device_assignment(&device_assignment);
+  run_options.mutable_run_options()->set_local_device_count(1);
+  run_options.mutable_run_options()->set_gpu_executable_run_options(
+      &gpu_run_options);
+
+  ASSERT_OK_AND_ASSIGN(
+      CollectiveParams collective_params,
+      CollectiveParams::Create(run_options, /*async_streams=*/{},
+                               LocalDeviceId(0)));
+
+  RaggedAllToAllConfig config =
+      MakeOneRankConfig(/*enable_gxl=*/true, /*allow_fallback_to_nccl=*/true,
+                        /*use_device_kernel=*/true);
+
+  std::vector<BufferAllocation> buffer_allocations =
+      MakeOneRankBufferAllocations();
+  RaggedAllToAllThunk thunk = MakeOneRankThunk(buffer_allocations, config);
+
+  std::vector<se::DeviceAddressBase> device_buffers =
+      AllocateOneRankDeviceBuffers(executor);
+  BufferAllocations allocations(device_buffers, /*device_ordinal=*/0,
+                                allocator.get());
+
+  ASSERT_OK_AND_ASSIGN(
+      GpuCliqueKey clique_key,
+      GetCollectiveGpuCliqueKey(collective_params, config.config));
+
+  CountingGxlCommunicator gxl_comm;
+  auto mock_comm = std::make_unique<StrictMock<MockGpuCommunicator>>();
+  EXPECT_CALL(*mock_comm, gxl_communicator()).WillRepeatedly(Return(&gxl_comm));
+
+  // `lockable` must outlive `collective_cliques` (which holds the clique lock),
+  // so it is declared first and destroyed last.
+  std::shared_ptr<LockableGpuClique> lockable;
+  CollectiveCliques collective_cliques =
+      MakeMockGxlCliques(clique_key, std::move(mock_comm), lockable);
+
+  TestThunkParams thunk_params(executor, &allocations, stream.get());
+  thunk_params.WithRunOptions(&run_options)
+      .WithCollectiveParams(&collective_params)
+      .WithCollectiveCliques(&collective_cliques)
+      .WithLocalDeviceCount(1);
+
+  EXPECT_OK(thunk.Initialize(thunk_params.InitializeParams()));
+}
+
+// When enable_gxl is set and the clique's communicator exposes a GXL
+// communicator, Record must delegate to CollectiveThunk::Record, which traces
+// RunCollective and dispatches to the GXL communicator. We assert that the GXL
+// communicator's RunRaggedAllToAllGxl was invoked exactly once.
+TEST(RaggedAllToAllThunkTest, RecordDelegatesToGxlWhenGxlCommunicatorPresent) {
+  se::StreamExecutor* executor = GpuExecutor();
+  if (!executor->GetDeviceDescription()
+           .cuda_compute_capability()
+           .IsAtLeastHopper() &&
+      !executor->GetDeviceDescription().gpu_compute_capability().IsRocm()) {
+    GTEST_SKIP()
+        << "Child command nodes require Hopper or newer, or a ROCm device";
+  }
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<se::Stream> stream,
+                       executor->CreateStream());
+  auto allocator =
+      std::make_unique<se::StreamExecutorAddressAllocator>(executor);
+
+  DeviceAssignment device_assignment(/*replica_count=*/1,
+                                     /*computation_count=*/1);
+  device_assignment(0, 0) = 0;
+
+  GpuExecutableRunOptions::DeviceIdMap id_map;
+  id_map[LocalDeviceId(0)] = GlobalDeviceId(0);
+  GpuExecutableRunOptions gpu_run_options;
+  gpu_run_options.set_gpu_global_device_ids(std::move(id_map));
+
+  ServiceExecutableRunOptions run_options;
+  run_options.mutable_run_options()->set_stream(stream.get());
+  run_options.mutable_run_options()->set_device_assignment(&device_assignment);
+  run_options.mutable_run_options()->set_local_device_count(1);
+  run_options.mutable_run_options()->set_gpu_executable_run_options(
+      &gpu_run_options);
+
+  ASSERT_OK_AND_ASSIGN(
+      CollectiveParams collective_params,
+      CollectiveParams::Create(run_options, /*async_streams=*/{},
+                               LocalDeviceId(0)));
+
+  RaggedAllToAllConfig config = MakeOneRankConfig(/*enable_gxl=*/true);
+
+  std::vector<BufferAllocation> buffer_allocations =
+      MakeOneRankBufferAllocations();
+  RaggedAllToAllThunk thunk = MakeOneRankThunk(buffer_allocations, config);
+
+  std::vector<se::DeviceAddressBase> device_buffers =
+      AllocateOneRankDeviceBuffers(executor);
+  BufferAllocations allocations(device_buffers, /*device_ordinal=*/0,
+                                allocator.get());
+
+  ASSERT_OK_AND_ASSIGN(
+      GpuCliqueKey clique_key,
+      GetCollectiveGpuCliqueKey(collective_params, config.config));
+
+  CountingGxlCommunicator gxl_comm;
+  auto mock_comm = std::make_unique<NiceMock<MockGpuCommunicator>>();
+  ON_CALL(*mock_comm, gxl_communicator()).WillByDefault(Return(&gxl_comm));
+
+  // `lockable` must outlive `collective_cliques` (which holds the clique lock),
+  // so it is declared first and destroyed last.
+  std::shared_ptr<LockableGpuClique> lockable;
+  CollectiveCliques collective_cliques =
+      MakeMockGxlCliques(clique_key, std::move(mock_comm), lockable);
+
+  TestThunkParams thunk_params(executor, &allocations, stream.get());
+  thunk_params.WithRunOptions(&run_options)
+      .WithCommandBufferTraceStream(stream.get())
+      .WithCollectiveParams(&collective_params)
+      .WithCollectiveCliques(&collective_cliques)
+      .WithLocalDeviceCount(1);
+
+  // The GXL Initialize path still creates the per-device state, so the later
+  // state != nullptr invariant in RunCollective holds.
+  ASSERT_OK(thunk.Initialize(thunk_params.InitializeParams()));
+
+  Thunk::ExecuteParams execute_params = thunk_params.ExecuteParams();
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<se::CommandBuffer> command_buffer,
+      executor->CreateCommandBuffer(se::CommandBuffer::Mode::kPrimary));
+  CommandStateManager state_manager;
+  Command::RecordParams record_params = {state_manager};
+  ASSERT_OK_AND_ASSIGN(const se::CommandBuffer::Command* command,
+                       thunk.Record(execute_params, record_params,
+                                    Command::RecordCreate{/*dependencies=*/{}},
+                                    command_buffer.get()));
+  EXPECT_NE(command, nullptr);
+  EXPECT_EQ(gxl_comm.ragged_calls, 1);
 }
 
 TEST_F(GpuRaggedAllToAllTest, TestConvertToCommands) {
@@ -562,6 +799,114 @@ TEST(CollectiveThunkTest, ProtoRoundTrip) {
 
   EXPECT_THAT(round_trip_proto, EqualsProto(proto));
 }
+
+struct SliceSizeOverrideCase {
+  std::string name;
+  std::vector<int64_t> replica_ids;
+  int64_t slice_size;
+  bool expected_symmetric_memory;
+};
+
+class RaggedAllToAllThunkSliceSizeOverrideTest
+    : public ::testing::TestWithParam<SliceSizeOverrideCase> {};
+
+TEST_P(RaggedAllToAllThunkSliceSizeOverrideTest,
+       PrepareAndInitializeHandleSubSliceAndCrossSliceCliques) {
+  const SliceSizeOverrideCase& test_case = GetParam();
+  se::StreamExecutor* executor = GpuExecutor();
+  if (!executor->GetDeviceDescription().gpu_compute_capability().IsCuda()) {
+    GTEST_SKIP() << "Symmetric memory kernel requires CUDA";
+  }
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<se::Stream> stream,
+                       executor->CreateStream());
+  auto allocator =
+      std::make_unique<se::StreamExecutorAddressAllocator>(executor);
+
+  constexpr int64_t kTotalReplicas = 16;
+  DeviceAssignment device_assignment(kTotalReplicas, /*computation_count=*/1);
+  for (int64_t r = 0; r < kTotalReplicas; ++r) {
+    device_assignment(r, 0) = r;
+  }
+
+  GpuExecutableRunOptions::DeviceIdMap id_map;
+  id_map[LocalDeviceId(0)] = GlobalDeviceId(0);
+  GpuExecutableRunOptions gpu_run_options;
+  gpu_run_options.set_gpu_global_device_ids(std::move(id_map));
+
+  ServiceExecutableRunOptions run_options;
+  run_options.mutable_run_options()->set_stream(stream.get());
+  run_options.mutable_run_options()->set_device_assignment(&device_assignment);
+  run_options.mutable_run_options()->set_local_device_count(1);
+  run_options.mutable_run_options()->set_gpu_executable_run_options(
+      &gpu_run_options);
+
+  ASSERT_OK_AND_ASSIGN(
+      CollectiveParams collective_params,
+      CollectiveParams::Create(run_options, /*async_streams=*/{},
+                               LocalDeviceId(0)));
+
+  ReplicaGroup replica_group;
+  for (int64_t id : test_case.replica_ids) {
+    replica_group.add_replica_ids(id);
+  }
+  RaggedAllToAllConfig config = MakeOneRankConfig();
+  config.config.replica_groups = {replica_group};
+  config.use_multi_gpu_barrier_with_nccl_in_one_shot_kernel = true;
+  config.fast_interconnect_slice_size_override = test_case.slice_size;
+
+  std::vector<BufferAllocation> buffer_allocations =
+      MakeOneRankBufferAllocations();
+  RaggedAllToAllThunk thunk = MakeOneRankThunk(buffer_allocations, config);
+
+  std::vector<se::DeviceAddressBase> device_buffers =
+      AllocateOneRankDeviceBuffers(executor);
+  BufferAllocations allocations(device_buffers, /*device_ordinal=*/0,
+                                allocator.get());
+
+  TestThunkParams thunk_params(executor, &allocations, stream.get());
+  thunk_params.WithRunOptions(&run_options)
+      .WithCollectiveParams(&collective_params)
+      .WithLocalDeviceCount(1);
+
+  ASSERT_OK(thunk.Prepare(thunk_params.PrepareParams()));
+  std::vector<CollectiveCliqueRequests::CliqueRequest> requested_cliques =
+      thunk_params.collective_clique_requests().OrderedRequestedCliques();
+  ASSERT_EQ(requested_cliques.size(), 1);
+  const auto& first_clique = requested_cliques[0];
+  EXPECT_EQ(first_clique.use_cross_device_barrier_requested,
+            test_case.expected_symmetric_memory);
+  EXPECT_EQ(thunk_params.collective_memory_requests().symmetric_size(),
+            test_case.expected_symmetric_memory ? 1 : 0);
+
+  auto mock_comm = std::make_unique<NiceMock<MockGpuCommunicator>>();
+  std::shared_ptr<LockableGpuClique> lockable;
+  CollectiveCliques collective_cliques =
+      MakeMockGxlCliques(first_clique.key, std::move(mock_comm), lockable);
+
+  thunk_params.WithCollectiveCliques(&collective_cliques);
+  ASSERT_OK(thunk.Initialize(thunk_params.InitializeParams()));
+  EXPECT_THAT(thunk.SupportsLaunchCompletion(thunk_params.ExecuteParams()),
+              IsOkAndHolds(test_case.expected_symmetric_memory));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SliceSizeOverrideCases, RaggedAllToAllThunkSliceSizeOverrideTest,
+    ::testing::Values(SliceSizeOverrideCase{
+                          /*name=*/"SubSliceWithinSingleSlice",
+                          /*replica_ids=*/{0, 1, 2, 3},
+                          /*slice_size=*/8,
+                          /*expected_symmetric_memory=*/true,
+                      },
+                      SliceSizeOverrideCase{
+                          /*name=*/"StridedCrossSliceMatchingSliceSize",
+                          /*replica_ids=*/{0, 2, 4, 6, 8, 10, 12, 14},
+                          /*slice_size=*/8,
+                          /*expected_symmetric_memory=*/false,
+                      }),
+    [](const ::testing::TestParamInfo<SliceSizeOverrideCase>& info) {
+      return info.param.name;
+    });
 
 }  // namespace
 }  // namespace xla::gpu

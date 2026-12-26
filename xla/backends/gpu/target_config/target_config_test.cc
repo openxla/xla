@@ -18,13 +18,20 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <optional>
 #include <string>
 
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "google/protobuf/text_format.h"
 #include "tsl/platform/path.h"
+#include "xla/stream_executor/cuda/cuda_compute_capability.h"
+#include "xla/stream_executor/cuda/cuda_compute_capability.pb.h"
+#include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/device_description.pb.h"
 #include "xla/stream_executor/semantic_version.h"
+#include "xla/stream_executor/target_gpu_compute_capability.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/status_matchers.h"
 
@@ -104,6 +111,62 @@ TEST(TargetConfigTest, CompareEqualFromSameProto) {
   ASSERT_OK_AND_ASSIGN(auto config1, GpuTargetConfig::FromProto(config_proto));
   ASSERT_OK_AND_ASSIGN(auto config2, GpuTargetConfig::FromProto(config_proto));
   EXPECT_THAT(config1, ::testing::Eq(config2));
+}
+
+TEST(TargetConfigTest, MatchesTargetConfigMemoryBusWidth) {
+  const struct {
+    std::optional<int64_t> local_width;
+    std::optional<int64_t> target_width;
+    bool matches;
+  } cases[] = {
+      {std::nullopt, std::nullopt, true},
+      {5120, std::nullopt, true},
+      {0, std::nullopt, true},
+      {std::nullopt, 5120, false},
+      {std::nullopt, 0, false},
+      {5120, 5120, true},
+      {5120, 4096, false},
+      {5120, 0, false},
+      {0, 5120, false},
+      {0, 0, true},
+  };
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(::testing::Message()
+                 << "local=" << ::testing::PrintToString(test_case.local_width)
+                 << ", target="
+                 << ::testing::PrintToString(test_case.target_width));
+    ASSERT_OK_AND_ASSIGN(auto local, GpuTargetConfig::FromProto({}));
+    local.device_description.set_memory_bus_width(test_case.local_width);
+    auto target = local;
+    target.device_description.set_memory_bus_width(test_case.target_width);
+    const auto local_before = local;
+    const auto target_before = target;
+
+    EXPECT_EQ(local.MatchesTargetConfig(target), test_case.matches);
+    EXPECT_EQ(local, local_before);
+    EXPECT_EQ(target, target_before);
+    EXPECT_EQ(local == target, test_case.local_width == test_case.target_width);
+  }
+}
+
+TEST(TargetConfigTest, LegacyTargetStillRequiresOtherFieldsToMatch) {
+  ASSERT_OK_AND_ASSIGN(auto local, GpuTargetConfig::FromProto({}));
+  local.device_description.set_memory_bus_width(5120);
+  local.device_description.set_core_count(80);
+  local.platform_name = "CUDA";
+  local.device_description_str = "test GPU";
+  auto target = local;
+  target.device_description.set_memory_bus_width(std::nullopt);
+  ASSERT_TRUE(local.MatchesTargetConfig(target));
+
+  target.device_description.set_core_count(81);
+  EXPECT_FALSE(local.MatchesTargetConfig(target));
+  target.device_description.set_core_count(80);
+  target.platform_name = "ROCM";
+  EXPECT_FALSE(local.MatchesTargetConfig(target));
+  target.platform_name = "CUDA";
+  target.device_description_str = "different GPU";
+  EXPECT_FALSE(local.MatchesTargetConfig(target));
 }
 
 TEST(TargetConfigTest, GetTargetConfigFromFile) {
@@ -187,6 +250,147 @@ TEST(TargetConfigTest,
                        GpuTargetConfig::FromProto(config_proto));
   EXPECT_EQ(config.device_description.name(), "NVIDIA H100 80GB HBM3");
   EXPECT_EQ(config.device_description_str, "NVIDIA H100 80GB HBM3");
+}
+
+TEST(TargetConfigTest, ExplicitTargetComputeCapabilityAndDualWrite) {
+  stream_executor::GpuTargetConfigProto config_proto;
+  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
+      R"pb(
+        platform_name: "CUDA"
+        gpu_device_info { cuda_compute_capability { major: 10 minor: 3 } }
+        target_compute_capability {
+          cuda_compute_capability {
+            major: 10
+            minor: 0
+            feature_extension: FAMILY_COMPATIBLE_FEATURES
+          }
+        }
+      )pb",
+      &config_proto));
+
+  ASSERT_OK_AND_ASSIGN(GpuTargetConfig config,
+                       GpuTargetConfig::FromProto(config_proto));
+  EXPECT_EQ(
+      config.target_compute_capability,
+      stream_executor::TargetGpuComputeCapability(
+          stream_executor::TargetCudaComputeCapability::BlackwellFamily()));
+
+  stream_executor::GpuTargetConfigProto round_trip = config.ToProto();
+  EXPECT_EQ(
+      round_trip.target_compute_capability()
+          .cuda_compute_capability()
+          .feature_extension(),
+      stream_executor::CudaComputeCapabilityProto::FAMILY_COMPATIBLE_FEATURES);
+  // Verify 2-week forward-compat dual-write onto gpu_device_info.
+  EXPECT_EQ(
+      round_trip.gpu_device_info()
+          .cuda_compute_capability()
+          .feature_extension(),
+      stream_executor::CudaComputeCapabilityProto::FAMILY_COMPATIBLE_FEATURES);
+}
+
+TEST(TargetConfigTest, LegacyFallbackReadsDeviceFeatureExtension) {
+  ASSERT_OK_AND_ASSIGN(stream_executor::GpuTargetConfigProto h100_proto,
+                       GetGpuTargetConfig(GpuModel::H100_SXM));
+  ASSERT_FALSE(h100_proto.has_target_compute_capability());
+  ASSERT_OK_AND_ASSIGN(GpuTargetConfig h100_config,
+                       GpuTargetConfig::FromProto(h100_proto));
+  EXPECT_EQ(
+      h100_config.target_compute_capability,
+      stream_executor::TargetGpuComputeCapability(
+          stream_executor::TargetCudaComputeCapability::H100Accelerated()));
+
+  ASSERT_OK_AND_ASSIGN(stream_executor::GpuTargetConfigProto rtx_proto,
+                       GetGpuTargetConfig(GpuModel::RTX6000PRO));
+  ASSERT_OK_AND_ASSIGN(GpuTargetConfig rtx_config,
+                       GpuTargetConfig::FromProto(rtx_proto));
+  EXPECT_EQ(rtx_config.target_compute_capability,
+            stream_executor::TargetGpuComputeCapability(
+                stream_executor::TargetCudaComputeCapability::Create<12, 0>()));
+
+  // Legacy UNSPECIFIED on SM 9 defaults to accelerated features.
+  stream_executor::GpuTargetConfigProto legacy_unspecified;
+  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
+      R"pb(
+        platform_name: "CUDA"
+        gpu_device_info { cuda_compute_capability { major: 9 minor: 0 } }
+      )pb",
+      &legacy_unspecified));
+  ASSERT_OK_AND_ASSIGN(GpuTargetConfig legacy_config,
+                       GpuTargetConfig::FromProto(legacy_unspecified));
+  EXPECT_EQ(
+      legacy_config.target_compute_capability,
+      stream_executor::TargetGpuComputeCapability(
+          stream_executor::TargetCudaComputeCapability::H100Accelerated()));
+}
+
+TEST(TargetConfigTest, RejectsIncompatibleOrMismatchedTargetComputeCapability) {
+  // Cross-major SASS target (sm_80 on sm_100 device) must be rejected.
+  stream_executor::GpuTargetConfigProto cross_major;
+  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
+      R"pb(
+        platform_name: "CUDA"
+        gpu_device_info { cuda_compute_capability { major: 10 minor: 0 } }
+        target_compute_capability {
+          cuda_compute_capability { major: 8 minor: 0 feature_extension: NONE }
+        }
+      )pb",
+      &cross_major));
+  EXPECT_THAT(GpuTargetConfig::FromProto(cross_major),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Accelerated target for a different minor (sm_100a on sm_103 device).
+  stream_executor::GpuTargetConfigProto wrong_minor_accel;
+  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
+      R"pb(
+        platform_name: "CUDA"
+        gpu_device_info { cuda_compute_capability { major: 10 minor: 3 } }
+        target_compute_capability {
+          cuda_compute_capability {
+            major: 10
+            minor: 0
+            feature_extension: ACCELERATED_FEATURES
+          }
+        }
+      )pb",
+      &wrong_minor_accel));
+  EXPECT_THAT(GpuTargetConfig::FromProto(wrong_minor_accel),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Vendor mismatch (CUDA target on ROCm device).
+  stream_executor::GpuTargetConfigProto vendor_mismatch;
+  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
+      R"pb(
+        platform_name: "ROCM"
+        gpu_device_info { rocm_compute_capability { gcn_arch_name: "gfx942" } }
+        target_compute_capability {
+          cuda_compute_capability {
+            major: 9
+            minor: 0
+            feature_extension: ACCELERATED_FEATURES
+          }
+        }
+      )pb",
+      &vendor_mismatch));
+  EXPECT_THAT(GpuTargetConfig::FromProto(vendor_mismatch),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Target compute capability set without gpu_device_info compute capability.
+  stream_executor::GpuTargetConfigProto unset_device;
+  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
+      R"pb(
+        platform_name: "CUDA"
+        target_compute_capability {
+          cuda_compute_capability {
+            major: 9
+            minor: 0
+            feature_extension: ACCELERATED_FEATURES
+          }
+        }
+      )pb",
+      &unset_device));
+  EXPECT_THAT(GpuTargetConfig::FromProto(unset_device),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 }  // namespace

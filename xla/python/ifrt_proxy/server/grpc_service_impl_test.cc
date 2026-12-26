@@ -196,7 +196,7 @@ TEST_P(GrpcIfrtServiceImplHostBufferTest, StoreAndLookupStringView) {
 
   auto store = std::make_shared<HostBufferStore>();
   ASSERT_TRUE(impl_.Test_InsertHostBufferStore(kSessionId, store));
-  GrpcClientHostBufferStore client(stub_, Version(), kSessionId);
+  GrpcClientHostBufferStore client(stub_, kSessionId);
 
   constexpr uint64_t kHandle = 2;
   const std::string data = GetTestData();
@@ -213,7 +213,7 @@ TEST_P(GrpcIfrtServiceImplHostBufferTest, StoreAndLookupCord) {
 
   auto store = std::make_shared<HostBufferStore>();
   ASSERT_TRUE(impl_.Test_InsertHostBufferStore(kSessionId, store));
-  GrpcClientHostBufferStore client(stub_, Version(), kSessionId);
+  GrpcClientHostBufferStore client(stub_, kSessionId);
 
   constexpr uint64_t kHandle = 2;
   const std::string data = GetTestData();
@@ -230,7 +230,7 @@ TEST_P(GrpcIfrtServiceImplHostBufferTest, Lookup) {
 
   auto store = std::make_shared<HostBufferStore>();
   ASSERT_TRUE(impl_.Test_InsertHostBufferStore(kSessionId, store));
-  GrpcClientHostBufferStore client(stub_, Version(), kSessionId);
+  GrpcClientHostBufferStore client(stub_, kSessionId);
 
   constexpr uint64_t kHandle = 2;
   const std::string data = GetTestData();
@@ -246,7 +246,7 @@ TEST_P(GrpcIfrtServiceImplHostBufferTest, Delete) {
 
   auto store = std::make_shared<HostBufferStore>();
   ASSERT_TRUE(impl_.Test_InsertHostBufferStore(kSessionId, store));
-  GrpcClientHostBufferStore client(stub_, Version(), kSessionId);
+  GrpcClientHostBufferStore client(stub_, kSessionId);
 
   constexpr uint64_t kHandle = 2;
   const std::string data = GetTestData();

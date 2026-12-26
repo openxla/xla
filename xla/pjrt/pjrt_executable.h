@@ -26,12 +26,14 @@ limitations under the License.
 #include <variant>
 #include <vector>
 
+#include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "google/protobuf/descriptor.h"
 #include "xla/backends/gpu/target_config/target_config.h"
@@ -40,6 +42,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/layout.h"
 #include "xla/literal.h"
+#include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/compiled_memory_stats.h"
 #include "xla/pjrt/pjrt_abi_version.h"
 #include "xla/pjrt/pjrt_common.h"
@@ -69,8 +72,53 @@ class PjRtClient;
 // environment specific information to enable communication between devices on
 // different slices. Passed as options during compile and execute.
 // Implementations that do not support this are allowed to pass nullptr.
-class MultiSliceConfig : public tsl::ReferenceCounted<MultiSliceConfig> {
+class MultiSliceConfig;
+
+class MultiSliceConfigInterface : public PJRT_MultiSlice_Config {
  public:
+  void AddRef() const;
+  void DropRef() const;
+  bool IsUnique() const;
+
+  static MultiSliceConfigInterface* FromC(PJRT_MultiSlice_Config* c_config) {
+    return static_cast<MultiSliceConfigInterface*>(c_config);
+  }
+  static const MultiSliceConfigInterface* FromC(
+      const PJRT_MultiSlice_Config* c_config) {
+    return static_cast<const MultiSliceConfigInterface*>(c_config);
+  }
+  PJRT_MultiSlice_Config* ToCApiPtr() { return this; }
+  const PJRT_MultiSlice_Config* ToCApiPtr() const { return this; }
+
+  int32_t NumSlices() const;
+  int32_t SliceId() const;
+  absl::flat_hash_map<int32_t, int32_t> NumDevicesPerSlice() const;
+  std::string Serialize() const;
+  absl::StatusOr<std::optional<GlobalDeviceId>> GetSliceLocalDeviceId(
+      int64_t multi_slice_device_id) const;
+
+  template <typename T>
+  T* down_cast();
+
+  template <typename T>
+  const T* down_cast() const;
+
+ protected:
+  MultiSliceConfigInterface() = default;
+  ~MultiSliceConfigInterface() = default;
+  MultiSliceConfigInterface(const MultiSliceConfigInterface&) = delete;
+  MultiSliceConfigInterface& operator=(const MultiSliceConfigInterface&) =
+      delete;
+};
+
+class MultiSliceConfig : public MultiSliceConfigInterface,
+                         public tsl::ReferenceCounted<MultiSliceConfig> {
+ public:
+  using tsl::ReferenceCounted<MultiSliceConfig>::AddRef;
+  using tsl::ReferenceCounted<MultiSliceConfig>::DropRef;
+  using tsl::ReferenceCounted<MultiSliceConfig>::IsUnique;
+
+  MultiSliceConfig();
   virtual ~MultiSliceConfig();
 
   // Returns the total number of slices.
@@ -92,9 +140,33 @@ class MultiSliceConfig : public tsl::ReferenceCounted<MultiSliceConfig> {
       int64_t multi_slice_device_id) const {
     return absl::UnimplementedError("GetSliceLocalDeviceId is not supported.");
   }
+
+ private:
+  friend class MultiSliceConfigInterface;
+  static const PJRT_MultiSlice_Config_FunctionTable kMultiSliceConfigVtable;
 };
 
-using MultiSliceConfigRef = tsl::RCReference<const MultiSliceConfig>;
+template <typename T>
+T* MultiSliceConfigInterface::down_cast() {
+  if (vtable != &MultiSliceConfig::kMultiSliceConfigVtable) {
+    return nullptr;
+  }
+  auto* cpp_config = static_cast<MultiSliceConfig*>(
+      static_cast<PJRT_MultiSlice_Config*>(this));
+  return dynamic_cast<T*>(cpp_config);
+}
+
+template <typename T>
+const T* MultiSliceConfigInterface::down_cast() const {
+  if (vtable != &MultiSliceConfig::kMultiSliceConfigVtable) {
+    return nullptr;
+  }
+  auto* cpp_config = static_cast<const MultiSliceConfig*>(
+      static_cast<const PJRT_MultiSlice_Config*>(this));
+  return dynamic_cast<const T*>(cpp_config);
+}
+
+using MultiSliceConfigRef = tsl::RCReference<const MultiSliceConfigInterface>;
 
 struct CompileOptions {
   // The layouts of the arguments that the computation should expect.
@@ -129,7 +201,7 @@ struct CompileOptions {
     multi_slice_config = std::move(config);
   }
 
-  const MultiSliceConfig* get_multi_slice_config() const {
+  const MultiSliceConfigInterface* get_multi_slice_config() const {
     return multi_slice_config.get();
   }
 
@@ -182,7 +254,7 @@ struct LoadOptions {
 
   // multi_slice_config to associate with the executable during load of a multi
   // slice operation.
-  const MultiSliceConfig* multi_slice_config = nullptr;
+  const MultiSliceConfigInterface* multi_slice_config = nullptr;
 };
 
 class ExecuteContext {
@@ -279,7 +351,7 @@ struct ExecuteOptions {
   // Set multi_slice_config when the computation spans multiple slices. The
   // config should match what was used during compilation to generate this
   // executable.
-  const MultiSliceConfig* multi_slice_config = nullptr;
+  const MultiSliceConfigInterface* multi_slice_config = nullptr;
 
   // The send/recv callbacks for PjRt execution. The first level span is for
   // multi-device parallel execution, the second level vector contains the
@@ -379,11 +451,76 @@ struct ExecuteOptions {
 };
 
 class PjRtExecutable;
-using PjRtExecutableRef = std::unique_ptr<PjRtExecutable>;
+class PjRtExecutableInterface;
+using PjRtExecutableRef = tsl::RCReference<PjRtExecutableInterface>;
 
-class PjRtExecutable {
+class PjRtExecutableInterface : public PJRT_Executable {
  public:
-  virtual ~PjRtExecutable() = default;
+  void AddRef();
+  void DropRef();
+
+  static PjRtExecutableInterface* FromC(PJRT_Executable* c_executable) {
+    return static_cast<PjRtExecutableInterface*>(c_executable);
+  }
+  static const PjRtExecutableInterface* FromC(
+      const PJRT_Executable* c_executable) {
+    return static_cast<const PjRtExecutableInterface*>(c_executable);
+  }
+  PJRT_Executable* ToCApiPtr() { return this; }
+  const PJRT_Executable* ToCApiPtr() const { return this; }
+
+  int num_replicas() const;
+  int num_partitions() const;
+  int64_t SizeOfGeneratedCodeInBytes() const;
+  absl::string_view name() const;
+  absl::StatusOr<std::shared_ptr<HloModule>> GetHloModule() const;
+  absl::StatusOr<std::vector<std::shared_ptr<HloModule>>> GetHloModules() const;
+  std::optional<HloModuleProto> GetUnoptimizedHloModule() const;
+  absl::StatusOr<std::vector<Shape>> GetOutputShapes() const;
+  absl::StatusOr<std::vector<std::vector<PrimitiveType>>>
+  GetOutputElementTypes() const;
+  absl::StatusOr<std::vector<std::vector<DimensionVector>>>
+  GetOutputDimensions() const;
+  absl::StatusOr<std::vector<std::shared_ptr<const PjRtLayout>>>
+  GetParameterLayouts() const;
+  absl::StatusOr<std::vector<std::shared_ptr<const PjRtLayout>>>
+  GetOutputLayouts() const;
+  absl::StatusOr<std::vector<std::vector<absl::string_view>>>
+  GetParameterMemoryKinds() const;
+  absl::StatusOr<std::vector<std::vector<absl::string_view>>>
+  GetOutputMemoryKinds() const;
+  std::optional<std::vector<OpSharding>> GetParameterShardings() const;
+  std::optional<std::vector<OpSharding>> GetOutputShardings() const;
+  absl::StatusOr<CompiledMemoryStats> GetCompiledMemoryStats() const;
+  absl::StatusOr<absl::flat_hash_map<std::string, PjRtValueType>>
+  GetCostAnalysis() const;
+  absl::StatusOr<std::string> SerializeExecutable() const;
+  absl::StatusOr<std::unique_ptr<PjRtExecutableAbiVersion>> GetAbiVersion()
+      const;
+  absl::StatusOr<std::string> FingerprintExecutable() const;
+  absl::StatusOr<struct CompileOptions> GetCompileOptions() const;
+
+  template <typename T>
+  T* down_cast();
+
+  template <typename T>
+  const T* down_cast() const;
+
+ protected:
+  PjRtExecutableInterface() = default;
+  ~PjRtExecutableInterface() = default;
+  PjRtExecutableInterface(const PjRtExecutableInterface&) = delete;
+  PjRtExecutableInterface& operator=(const PjRtExecutableInterface&) = delete;
+};
+
+class PjRtExecutable : public PjRtExecutableInterface,
+                       public tsl::ReferenceCounted<PjRtExecutable> {
+ public:
+  using tsl::ReferenceCounted<PjRtExecutable>::AddRef;
+  using tsl::ReferenceCounted<PjRtExecutable>::DropRef;
+
+  PjRtExecutable();
+  virtual ~PjRtExecutable();
 
   virtual int num_replicas() const = 0;
 
@@ -485,16 +622,43 @@ class PjRtExecutable {
     return absl::UnimplementedError("GetCompileOptions is not implemented.");
   }
 
-  template <typename T>
-  T* down_cast() {
-    return dynamic_cast<T*>(this);
-  }
+ private:
+  friend class PjRtExecutableInterface;
+  using CApiDtor = void (*)(void*);
+  struct UserData {
+    void* data;
+    CApiDtor dtor;
+  };
+  static void* GetOrCreateUserDataImpl(PJRT_Executable* executable,
+                                       const void* key,
+                                       void* (*create)(PJRT_Executable*),
+                                       CApiDtor dtor);
+  static const PJRT_Executable_FunctionTable kExecutableVtable;
 
-  template <typename T>
-  const T* down_cast() const {
-    return dynamic_cast<const T*>(this);
-  }
+  mutable absl::Mutex user_data_mu_;
+  std::vector<std::pair<const void*, UserData>> user_data_
+      ABSL_GUARDED_BY(user_data_mu_);
 };
+
+template <typename T>
+T* PjRtExecutableInterface::down_cast() {
+  if (vtable != &PjRtExecutable::kExecutableVtable) {
+    return nullptr;
+  }
+  auto* cpp_exec =
+      static_cast<PjRtExecutable*>(static_cast<PJRT_Executable*>(this));
+  return dynamic_cast<T*>(cpp_exec);
+}
+
+template <typename T>
+const T* PjRtExecutableInterface::down_cast() const {
+  if (vtable != &PjRtExecutable::kExecutableVtable) {
+    return nullptr;
+  }
+  auto* cpp_exec = static_cast<const PjRtExecutable*>(
+      static_cast<const PJRT_Executable*>(this));
+  return dynamic_cast<const T*>(cpp_exec);
+}
 
 class PjRtExecutableUtil {
  public:

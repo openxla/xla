@@ -1765,6 +1765,41 @@ TEST_F(AlgebraicSimplifierTest, ReduceOfNegate) {
       GmockMatch(m::Negate(m::Reduce(m::Parameter(0), m::ConstantScalar(0)))));
 }
 
+TEST_F(AlgebraicSimplifierTest, ReduceOfNegateDerivesShardingFromReduce) {
+  static constexpr absl::string_view kHlo = R"(
+    HloModule m
+    add_f32 {
+      p0 = f32[] parameter(0)
+      p1 = f32[] parameter(1)
+      ROOT r = f32[] add(p0, p1)
+    }
+    ENTRY test {
+      p = f32[4,8,6] parameter(0), sharding={devices=[2,1,1]<=[2]}
+      n = negate(p)$N
+      ROOT r = f32[4,8] reduce(n, f32[] constant(0)), dimensions={2}, to_apply=add_f32$R
+    })";
+  static constexpr absl::string_view kExpected[] = {"{devices=[2,1]<=[2]}",
+                                                    "{replicated}", ""};
+  for (absl::string_view expected : kExpected) {
+    // Shard negate only when reduce is unsharded to cover both dropping
+    // reduce's sharding and copying negate's sharding.
+    const absl::string_view negate_attr =
+        expected.empty() ? ", sharding={devices=[2,1,1]<=[2]}" : "";
+    const std::string reduce_attr =
+        expected.empty() ? "" : absl::StrCat(", sharding=", expected);
+    ASSERT_OK_AND_ASSIGN(
+        auto m,
+        RunAndCheckHloRewrite(kHlo, AlgebraicSimplifier(default_options_),
+                              /*expect_change=*/true,
+                              {{"$N", negate_attr}, {"$R", reduce_attr}}));
+    EXPECT_THAT(
+        m->entry_computation()->root_instruction(),
+        AllOf(GmockMatch(
+                  m::Negate(m::Reduce(m::Parameter(0), m::ConstantScalar(0)))),
+              expected.empty() ? op::NoSharding() : op::Sharding(expected)));
+  }
+}
+
 TEST_F(AlgebraicSimplifierTest, ReduceBroadcastOfScalar) {
   // Test Reduce(Broadcast(x), a, Max)
   constexpr absl::string_view kModuleStrForMax = R"(
@@ -2864,8 +2899,13 @@ TEST_F(AlgebraicSimplifierTest, LhsDivOfDiv) {
               GmockMatch(m::Divide(m::Divide(m::Parameter(0), m::Parameter(1)),
                                    m::Parameter(2))));
 
-  AlgebraicSimplifier simplifier(default_options_);
-  ASSERT_TRUE(simplifier.Run(m.get()).value());
+  EXPECT_THAT(AlgebraicSimplifier(default_options_).Run(m.get()),
+              absl_testing::IsOkAndHolds(false));
+
+  AlgebraicSimplifierOptions options = default_options_;
+  options.set_enable_fast_math(true);
+  ASSERT_THAT(AlgebraicSimplifier(options).Run(m.get()),
+              absl_testing::IsOkAndHolds(true));
 
   EXPECT_THAT(
       computation->root_instruction(),
@@ -2896,8 +2936,13 @@ TEST_F(AlgebraicSimplifierTest, RhsDivOfDiv) {
       GmockMatch(m::Divide(m::Parameter(0),
                            m::Divide(m::Parameter(1), m::Parameter(2)))));
 
-  AlgebraicSimplifier simplifier(default_options_);
-  ASSERT_TRUE(simplifier.Run(m.get()).value());
+  EXPECT_THAT(AlgebraicSimplifier(default_options_).Run(m.get()),
+              absl_testing::IsOkAndHolds(false));
+
+  AlgebraicSimplifierOptions options = default_options_;
+  options.set_enable_fast_math(true);
+  ASSERT_THAT(AlgebraicSimplifier(options).Run(m.get()),
+              absl_testing::IsOkAndHolds(true));
 
   EXPECT_THAT(
       computation->root_instruction(),
@@ -2932,8 +2977,13 @@ TEST_F(AlgebraicSimplifierTest, DivOfDivAndDiv) {
       GmockMatch(m::Divide(m::Divide(m::Parameter(0), m::Parameter(1)),
                            m::Divide(m::Parameter(2), m::Parameter(3)))));
 
-  AlgebraicSimplifier simplifier(default_options_);
-  ASSERT_TRUE(simplifier.Run(m.get()).value());
+  EXPECT_THAT(AlgebraicSimplifier(default_options_).Run(m.get()),
+              absl_testing::IsOkAndHolds(false));
+
+  AlgebraicSimplifierOptions options = default_options_;
+  options.set_enable_fast_math(true);
+  ASSERT_THAT(AlgebraicSimplifier(options).Run(m.get()),
+              absl_testing::IsOkAndHolds(true));
 
   EXPECT_THAT(
       computation->root_instruction(),
@@ -2977,42 +3027,44 @@ TEST_F(AlgebraicSimplifierTest, DivOfExp) {
                                      m::Exp(m::Negate(m::Parameter(1))))));
 }
 
-// Test that A/pow(B,C) is simplified to A*pow(B,-C).
+// Test that A/pow(B,C) is simplified to A*pow(B,-C) only with fast math.
 TEST_F(AlgebraicSimplifierTest, DivOfPower) {
-  auto m = CreateNewVerifiedModule();
-  Shape r0f32 = ShapeUtil::MakeShape(F32, {});
-  HloComputation::Builder builder(TestName());
-  HloInstruction* param0 = builder.AddInstruction(
-      HloInstruction::CreateParameter(0, r0f32, "param0"));
-  HloInstruction* param1 = builder.AddInstruction(
-      HloInstruction::CreateParameter(1, r0f32, "param1"));
-  HloInstruction* param2 = builder.AddInstruction(
-      HloInstruction::CreateParameter(2, r0f32, "param2"));
-  HloInstruction* power = builder.AddInstruction(
-      HloInstruction::CreateBinary(r0f32, HloOpcode::kPower, param1, param2));
-  builder.AddInstruction(
-      HloInstruction::CreateBinary(r0f32, HloOpcode::kDivide, param0, power));
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(R"hlo(
+    HloModule m
+    ENTRY test {
+      a = f32[] parameter(0)
+      b = f32[] parameter(1)
+      c = f32[] parameter(2)
+      p = f32[] power(b, c)
+      ROOT d = f32[] divide(a, p)
+    }
+  )hlo"));
 
-  auto computation = m->AddEntryComputationWithLayouts(builder.Build());
-
+  ASSERT_THAT(RunHloPass(AlgebraicSimplifier(default_options_), m.get()),
+              absl_testing::IsOkAndHolds(false));
   EXPECT_THAT(
-      computation->root_instruction(),
+      m->entry_computation()->root_instruction(),
       GmockMatch(m::Divide(m::Parameter(0),
                            m::Power(m::Parameter(1), m::Parameter(2)))));
 
-  AlgebraicSimplifier simplifier(default_options_);
-  ASSERT_TRUE(simplifier.Run(m.get()).value());
+  AlgebraicSimplifierOptions options = default_options_;
+  options.set_enable_fast_math(true);
+  ASSERT_THAT(RunHloPass(AlgebraicSimplifier(options), m.get()),
+              absl_testing::IsOkAndHolds(true));
 
-  EXPECT_THAT(computation->root_instruction(),
+  EXPECT_THAT(m->entry_computation()->root_instruction(),
               GmockMatch(m::Multiply(
                   m::Parameter(0),
                   m::Power(m::Parameter(1), m::Negate(m::Parameter(2))))));
 }
 
 // Test that an integer A/pow(B,C) is kept: pow(B,-C) is not a reciprocal for
-// integers.
-TEST_F(AlgebraicSimplifierTest, IntegerDivOfPower) {
-  const char* kModuleStr = R"(
+// integers. The parameter is whether fast math is enabled.
+class IntegerDivOfPowerTest : public AlgebraicSimplifierTest,
+                              public ::testing::WithParamInterface<bool> {};
+
+TEST_P(IntegerDivOfPowerTest, IsKept) {
+  const char* kModuleStr = R"hlo(
     HloModule m
     test {
       a = s32[] parameter(0)
@@ -3021,45 +3073,50 @@ TEST_F(AlgebraicSimplifierTest, IntegerDivOfPower) {
       p = s32[] power(b, c)
       ROOT d = s32[] divide(a, p)
     }
-  )";
+  )hlo";
   ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kModuleStr));
-  ASSERT_OK_AND_ASSIGN(bool changed,
-                       AlgebraicSimplifier(default_options_).Run(m.get()));
-  EXPECT_FALSE(changed);
+  AlgebraicSimplifierOptions options = default_options_;
+  options.set_enable_fast_math(GetParam());
+  ASSERT_THAT(RunHloPass(AlgebraicSimplifier(options), m.get()),
+              absl_testing::IsOkAndHolds(false));
   EXPECT_THAT(
       m->entry_computation()->root_instruction(),
       GmockMatch(m::Divide(m::Parameter(0),
                            m::Power(m::Parameter(1), m::Parameter(2)))));
 }
 
+INSTANTIATE_TEST_SUITE_P(All, IntegerDivOfPowerTest, ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return info.param ? "FastMath" : "NoFastMath";
+                         });
+
 // Test that broadcasting is done on the right step when simplifying A/pow(B,C)
 // to A*pow(B,-C).
 TEST_F(AlgebraicSimplifierTest, DivOfBroadcastingPower) {
-  auto m = CreateNewVerifiedModule();
-  Shape r1f32 = ShapeUtil::MakeShape(F32, {7});
-  HloComputation::Builder builder(TestName());
-  HloInstruction* param0 = builder.AddInstruction(
-      HloInstruction::CreateParameter(0, r1f32, "param0"));
-  HloInstruction* param1 = builder.AddInstruction(
-      HloInstruction::CreateParameter(1, r1f32, "param1"));
-  HloInstruction* param2 = builder.AddInstruction(
-      HloInstruction::CreateParameter(2, r1f32, "param2"));
-  HloInstruction* power = builder.AddInstruction(
-      HloInstruction::CreateBinary(r1f32, HloOpcode::kPower, param1, param2));
-  builder.AddInstruction(
-      HloInstruction::CreateBinary(r1f32, HloOpcode::kDivide, param0, power));
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(R"hlo(
+    HloModule m
+    ENTRY test {
+      a = f32[7] parameter(0)
+      b = f32[7] parameter(1)
+      c = f32[7] parameter(2)
+      p = f32[7] power(b, c)
+      ROOT d = f32[7] divide(a, p)
+    }
+  )hlo"));
 
-  auto computation = m->AddEntryComputationWithLayouts(builder.Build());
-
+  ASSERT_THAT(RunHloPass(AlgebraicSimplifier(default_options_), m.get()),
+              absl_testing::IsOkAndHolds(false));
   EXPECT_THAT(
-      computation->root_instruction(),
+      m->entry_computation()->root_instruction(),
       GmockMatch(m::Divide(m::Parameter(0),
                            m::Power(m::Parameter(1), m::Parameter(2)))));
 
-  AlgebraicSimplifier simplifier(default_options_);
-  ASSERT_TRUE(simplifier.Run(m.get()).value());
+  AlgebraicSimplifierOptions options = default_options_;
+  options.set_enable_fast_math(true);
+  ASSERT_THAT(RunHloPass(AlgebraicSimplifier(options), m.get()),
+              absl_testing::IsOkAndHolds(true));
 
-  ASSERT_THAT(computation->root_instruction(),
+  EXPECT_THAT(m->entry_computation()->root_instruction(),
               GmockMatch(m::Multiply(
                   m::Parameter(0),
                   m::Power(m::Parameter(1), m::Negate(m::Parameter(2))))));
@@ -7895,8 +7952,127 @@ TEST_F(ConvTestBase, KernelConvert) {
 TEST_F(ConvTestBase, OutputConvert) {
   ExpectSimplifyMatch(
       ConvTestOptions{.output_type = F16},
-      m::Multiply(m::Convert(m::Parameter(0)),
-                  m::Broadcast(m::Reshape(m::Convert(m::Parameter(1))))));
+      m::Convert(m::Multiply(m::Parameter(0),
+                             m::Broadcast(m::Reshape(m::Parameter(1))))));
+}
+
+TEST_F(ConvTestBase, NarrowAndMixedPrecisionSimplifyConvToMultiply) {
+  struct TestCase {
+    absl::string_view name;
+    PrimitiveType out_type;
+    PrimitiveType lhs_type;
+    PrimitiveType rhs_type;
+    PrimitiveType mul_type;
+    PrimitiveType reduce_type;
+    int width = 1;
+    int feature_groups = 1;
+    absl::string_view suffix = "";
+  };
+  constexpr PrimitiveType kNone = PRIMITIVE_TYPE_INVALID;
+  constexpr absl::string_view kHi = ", operand_precision={highest,highest}";
+  static constexpr TestCase kCases[] = {
+      {"f32_f16_w1", F16, F32, F32, F32, kNone},
+      {"f32_bf16_hi_w1", BF16, F32, F32, F32, kNone, 1, 1, kHi},
+      {"bf16_f32_out_w1", F32, BF16, BF16, F32, kNone},
+      {"bf16_f16_w1", F16, BF16, BF16, F32, kNone},
+      {"f16_bf16_w1", BF16, F16, F16, F32, kNone},
+      {"e5m2_e4m3_w1", F8E4M3FN, F8E5M2, F8E5M2, F32, kNone},
+      {"e8m0_bf16_w1", F8E8M0FNU, F8E8M0FNU, BF16, F32, kNone},
+      {"f32_f4_w1", F4E2M1FN, F32, F4E2M1FN, F32, kNone},
+      {"bf16_same_w1", BF16, BF16, BF16, BF16, kNone},
+      {"e8m0_same_w1", F8E8M0FNU, F8E8M0FNU, F8E8M0FNU, F8E8M0FNU, kNone},
+      {"f64_f32_f16", F16, F64, F32, F64, kNone},
+      {"s16_bf16_w1", BF16, S16, S16, F32, kNone},
+      {"s32_s8_w1", S8, S32, S32, S32, kNone},
+      {"u8_s8_s16_w1", S16, U8, S8, S16, kNone},
+      {"pred_same_w1", PRED, PRED, PRED, PRED, kNone},
+      {"pred_u1_w1", U1, PRED, PRED, S8, kNone},
+      {"u8_pred_w1", PRED, U8, U8, PRED, kNone},
+      {"f32_bf16_hi_w4", BF16, F32, F32, F32, F32, 4, 1, kHi},
+      {"bf16_f32_out_w4", F32, BF16, BF16, F32, F32, 4},
+      {"f16_same_w4", F16, F16, F16, F32, F32, 4},
+      {"bf16_dw_w4", BF16, BF16, BF16, F32, F32, 4, 8,
+       ", feature_group_count=8"},
+      {"e4m3_same_w4", F8E4M3FN, F8E4M3FN, F8E4M3FN, F32, F32, 4},
+      {"e5m2_e4m3_w4", F8E4M3FN, F8E5M2, F8E5M2, F32, F32, 4},
+      {"e8m0_same_w4", F8E8M0FNU, F8E8M0FNU, F8E8M0FNU, F32, F32, 4},
+      {"f4_same_w4", F4E2M1FN, F4E2M1FN, F4E2M1FN, F32, F32, 4},
+      {"f64_same_w4", F64, F64, F64, F64, F64, 4},
+      {"s32_s8_w4", S8, S32, S32, S32, S32, 4},
+      {"pred_same_w4", PRED, PRED, PRED, PRED, PRED, 4},
+      {"u1_pred_w4", PRED, U1, U1, PRED, PRED, 4},
+      {"u1_pred_w256", PRED, U1, U1, PRED, PRED, 256},
+      {"alg_tf32_skip", F32, F32, F32, kNone, kNone, 4, 1,
+       ", algorithm=dot_tf32_tf32_f32"},
+      {"alg_bf16x3_skip", F32, F32, F32, kNone, kNone, 4, 1,
+       ", algorithm=dot_bf16_bf16_f32_x3"},
+      {"alg_f32_ok", F32, F32, F32, F32, F32, 4, 1,
+       ", algorithm=dot_f32_f32_f32"},
+  };
+  for (const TestCase& tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    const bool should_simplify = tc.mul_type != kNone;
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> module,
+        ParseAndReturnVerifiedModule(absl::StrCat(
+            "HloModule m\nENTRY e {\n  p0 = ",
+            primitive_util::LowercasePrimitiveTypeName(tc.lhs_type), "[2,",
+            tc.feature_groups, ",", tc.width, "] parameter(0)\n  p1 = ",
+            primitive_util::LowercasePrimitiveTypeName(tc.rhs_type), "[",
+            tc.feature_groups, ",1,", tc.width, "] parameter(1)\n  ROOT c = ",
+            primitive_util::LowercasePrimitiveTypeName(tc.out_type), "[2,",
+            tc.feature_groups, ",1] convolution(p0, p1), window={size=",
+            tc.width, "}, dim_labels=bf0_oi0->bf0", tc.suffix, "\n}")));
+    AlgebraicSimplifierOptions opts;
+    opts.set_run_to_fixed_point(false);
+    ASSERT_THAT(AlgebraicSimplifier(opts).Run(module.get()),
+                absl_testing::IsOkAndHolds(should_simplify));
+    const HloInstruction* root =
+        module->entry_computation()->root_instruction();
+    if (!should_simplify) {
+      EXPECT_THAT(root, GmockMatch(m::Convolution()));
+      continue;
+    }
+    auto expect_root = [&](auto inner, PrimitiveType inner_type) {
+      if (inner_type == tc.out_type) {
+        EXPECT_THAT(root, GmockMatch(std::move(inner)));
+      } else {
+        EXPECT_THAT(root,
+                    GmockMatch(m::Convert(inner).WithElementType(tc.out_type)));
+      }
+    };
+    auto mul = m::Multiply(m::Op(), m::Op()).WithElementType(tc.mul_type);
+    if (tc.reduce_type == kNone) {
+      expect_root(std::move(mul), tc.mul_type);
+    } else {
+      auto red = m::Reduce(mul, m::Op().WithElementType(tc.reduce_type))
+                     .WithElementType(tc.reduce_type);
+      expect_root(m::Reshape(red).WithElementType(tc.reduce_type),
+                  tc.reduce_type);
+    }
+  }
+}
+
+TEST_F(ConvTestBase, PreservesNarrowOutputConvertBeforeUpcast) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule m
+ENTRY e {
+  p0 = f32[2,1,4] parameter(0)
+  p1 = f32[1,1,4] parameter(1)
+  c = bf16[2,1,1] convolution(p0, p1), window={size=4}, dim_labels=bf0_oi0->bf0
+  ROOT u = f32[2,1,1] convert(c)
+}
+)hlo"));
+  ASSERT_THAT(
+      AlgebraicSimplifier(AlgebraicSimplifierOptions{}).Run(module.get()),
+      absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(
+          m::Convert(m::Convert(m::Reshape(m::Reduce().WithElementType(F32)))
+                         .WithElementType(BF16))
+              .WithElementType(F32)));
 }
 
 class ConvTestTranspose : public ConvTestBase,
@@ -12069,34 +12245,60 @@ TEST_F(AlgebraicSimplifierTest, CompareGtBMin) {
 }
 
 TEST_F(AlgebraicSimplifierTest, CompareIota) {
-  constexpr absl::string_view kModuleStr = R"(
+  constexpr absl::string_view kModuleStr = R"hlo(
     HloModule m
-    test {
+    ENTRY test {
       zero = s32[] constant(0)
       iota = s32[128] iota(), iota_dimension=0
       broad = s32[128] broadcast(zero), dimensions={}
-      ROOT compare = pred[128] compare(iota, broad), direction=LT
-    })";
-  TF_ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kModuleStr));
-  ASSERT_TRUE(AlgebraicSimplifier(default_options_).Run(m.get()).value());
+      ge = pred[128] compare(iota, broad), direction=GE
+      le = pred[128] compare(broad, iota), direction=LE
+      lt = pred[128] compare(iota, broad), direction=LT
+      gt = pred[128] compare(broad, iota), direction=GT
+      ROOT result = (pred[128], pred[128], pred[128], pred[128]) tuple(ge, le, lt, gt)
+    })hlo";
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kModuleStr));
+  ASSERT_THAT(RunHloPass(AlgebraicSimplifier(default_options_), m.get()),
+              absl_testing::IsOkAndHolds(true));
   EXPECT_THAT(m->entry_computation()->root_instruction(),
-              GmockMatch(m::Broadcast(m::ConstantScalar(false))));
+              GmockMatch(m::Tuple(m::Broadcast(m::ConstantScalar(true)),
+                                  m::Broadcast(m::ConstantScalar(true)),
+                                  m::Broadcast(m::ConstantScalar(false)),
+                                  m::Broadcast(m::ConstantScalar(false)))));
 }
 
-TEST_F(AlgebraicSimplifierTest, CompareAbsLtZeroBecomesFalse) {
-  // Floating-point |x| < 0  ->  false.
-  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(R"(
-m {
-  p = f32[5] parameter(0)
-  a = f32[5] abs(p)
-  z = f32[] constant(0)
-  b = f32[5] broadcast(z)
-  ROOT r = pred[5] compare(a, b), direction=LT
-})"));
-  ASSERT_TRUE(AlgebraicSimplifier(default_options_).Run(m.get()).value());
+// The parameter is the opcode of the non-negative operand.
+class CompareNonNegativeFloatWithZeroTest
+    : public AlgebraicSimplifierTest,
+      public ::testing::WithParamInterface<const char*> {};
+
+TEST_P(CompareNonNegativeFloatWithZeroTest, IsKept) {
+  const std::string hlo = absl::StrFormat(R"hlo(
+    HloModule m
+    ENTRY test {
+      p = f32[5] parameter(0)
+      nonnegative = f32[5] %s(p)
+      zero = f32[] constant(0)
+      broad = f32[5] broadcast(zero), dimensions={}
+      ge = pred[5] compare(nonnegative, broad), direction=GE
+      le = pred[5] compare(broad, nonnegative), direction=LE
+      lt = pred[5] compare(nonnegative, broad), direction=LT
+      gt = pred[5] compare(broad, nonnegative), direction=GT
+      ROOT result = (pred[5], pred[5], pred[5], pred[5]) tuple(ge, le, lt, gt)
+    })hlo",
+                                          GetParam());
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(hlo));
+  ASSERT_THAT(RunHloPass(AlgebraicSimplifier(default_options_), m.get()),
+              absl_testing::IsOkAndHolds(false));
   EXPECT_THAT(m->entry_computation()->root_instruction(),
-              GmockMatch(m::Broadcast(m::ConstantScalar(false))));
+              GmockMatch(m::Tuple(m::Ge(), m::Le(), m::Lt(), m::Gt())));
 }
+
+INSTANTIATE_TEST_SUITE_P(All, CompareNonNegativeFloatWithZeroTest,
+                         ::testing::Values("abs", "exponential"),
+                         [](const ::testing::TestParamInfo<const char*>& info) {
+                           return std::string(info.param);
+                         });
 
 TEST_F(AlgebraicSimplifierTest, DoesNotFoldSignedIntegerAbsLtZero) {
   ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(R"(
@@ -16447,41 +16649,41 @@ TEST_F(AlgebraicSimplifierTest, PathologicalComplexity) {
       a = s32[4,4] parameter(0)
       b = s32[4,4] parameter(1)
       %cmp0 = pred[4,4] compare(a, b), direction=GE
-      %c1 = f32[] constant(1)
-      %ones = f32[4,4] broadcast(f32[] %c1)
-      %c0 = f32[] constant(0)
-      %zeros = f32[4,4] broadcast(f32[] %c0)
-      %min = f32[4,4] minimum(%ones, %zeros)
-      %min0 = f32[4,4] minimum(%min, %min)
-      %min1 = f32[4,4] minimum(%min0, %min0)
-      %min2 = f32[4,4] minimum(%min1, %min1)
-      %min3 = f32[4,4] minimum(%min2, %min2)
-      %min4 = f32[4,4] minimum(%min3, %min3)
-      %min5 = f32[4,4] minimum(%min4, %min4)
-      %min6 = f32[4,4] minimum(%min5, %min5)
-      %min7 = f32[4,4] minimum(%min6, %min6)
-      %min8 = f32[4,4] minimum(%min7, %min7)
-      %min9 = f32[4,4] minimum(%min8, %min8)
-      %min10 = f32[4,4] minimum(%min9, %min9)
-      %min11 = f32[4,4] minimum(%min10, %min10)
-      %min12 = f32[4,4] minimum(%min11, %min11)
-      %min13 = f32[4,4] minimum(%min12, %min12)
-      %min14 = f32[4,4] minimum(%min13, %min13)
-      %min15 = f32[4,4] minimum(%min14, %min14)
-      %min16 = f32[4,4] minimum(%min15, %min15)
-      %min17 = f32[4,4] minimum(%min16, %min16)
-      %min18 = f32[4,4] minimum(%min17, %min17)
-      %min19 = f32[4,4] minimum(%min18, %min18)
-      %min20 = f32[4,4] minimum(%min19, %min19)
-      %min21 = f32[4,4] minimum(%min20, %min20)
-      %min22 = f32[4,4] minimum(%min21, %min21)
-      %min23 = f32[4,4] minimum(%min22, %min22)
-      %min24 = f32[4,4] minimum(%min23, %min23)
-      %min25 = f32[4,4] minimum(%min24, %min24)
-      %min26 = f32[4,4] minimum(%min25, %min25)
-      %min27 = f32[4,4] minimum(%min26, %min26)
-      %min28 = f32[4,4] minimum(%min27, %min27)
-      %min29 = f32[4,4] minimum(%min28, %min28)
+      %c1 = s32[] constant(1)
+      %ones = s32[4,4] broadcast(s32[] %c1)
+      %c0 = s32[] constant(0)
+      %zeros = s32[4,4] broadcast(s32[] %c0)
+      %min = s32[4,4] minimum(%ones, %zeros)
+      %min0 = s32[4,4] minimum(%min, %min)
+      %min1 = s32[4,4] minimum(%min0, %min0)
+      %min2 = s32[4,4] minimum(%min1, %min1)
+      %min3 = s32[4,4] minimum(%min2, %min2)
+      %min4 = s32[4,4] minimum(%min3, %min3)
+      %min5 = s32[4,4] minimum(%min4, %min4)
+      %min6 = s32[4,4] minimum(%min5, %min5)
+      %min7 = s32[4,4] minimum(%min6, %min6)
+      %min8 = s32[4,4] minimum(%min7, %min7)
+      %min9 = s32[4,4] minimum(%min8, %min8)
+      %min10 = s32[4,4] minimum(%min9, %min9)
+      %min11 = s32[4,4] minimum(%min10, %min10)
+      %min12 = s32[4,4] minimum(%min11, %min11)
+      %min13 = s32[4,4] minimum(%min12, %min12)
+      %min14 = s32[4,4] minimum(%min13, %min13)
+      %min15 = s32[4,4] minimum(%min14, %min14)
+      %min16 = s32[4,4] minimum(%min15, %min15)
+      %min17 = s32[4,4] minimum(%min16, %min16)
+      %min18 = s32[4,4] minimum(%min17, %min17)
+      %min19 = s32[4,4] minimum(%min18, %min18)
+      %min20 = s32[4,4] minimum(%min19, %min19)
+      %min21 = s32[4,4] minimum(%min20, %min20)
+      %min22 = s32[4,4] minimum(%min21, %min21)
+      %min23 = s32[4,4] minimum(%min22, %min22)
+      %min24 = s32[4,4] minimum(%min23, %min23)
+      %min25 = s32[4,4] minimum(%min24, %min24)
+      %min26 = s32[4,4] minimum(%min25, %min25)
+      %min27 = s32[4,4] minimum(%min26, %min26)
+      %min28 = s32[4,4] minimum(%min27, %min27)
+      %min29 = s32[4,4] minimum(%min28, %min28)
       ROOT %cmp1 = pred[4,4] compare(%min29, %zeros), direction=LT
     })";
   TF_ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kModuleStr));
@@ -17458,6 +17660,110 @@ TEST_F(AlgebraicSimplifierTest,
   EXPECT_THAT(zero1, op::Metadata(OpMetadata{}));
 }
 
+TEST_F(AlgebraicSimplifierTest,
+       DoNotSimplifyOrFoldPadIntoBlockQuantizedConvolution) {
+  constexpr absl::string_view kModuleStr = R"(
+    HloModule block_quant_conv
+
+    %scale_fn (amax: bf16[]) -> bf16[] {
+      ROOT %amax = bf16[] parameter(0)
+    }
+
+    ENTRY main {
+      p0 = bf16[16,256]{1,0} parameter(0)
+      p1 = f8e4m3fn[256,16]{1,0} parameter(1)
+      ROOT conv = f32[16,16]{1,0} convolution(p0, p1),
+        dim_labels=bf_io->bf,
+        block_scaling_config={lhs={block_sizes=1x256 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_fn}}}
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModuleStr));
+  AlgebraicSimplifierOptions options = default_options_;
+  options.set_is_layout_sensitive(true);
+  options.set_enable_conv_simplification(true);
+  EXPECT_THAT(AlgebraicSimplifier(options).Run(module.get()),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
+            HloOpcode::kConvolution);
+}
+
+TEST_F(AlgebraicSimplifierTest,
+       DoNotFoldPadOrHoistScalarIntoBlockQuantizedConvolution) {
+  constexpr absl::string_view kModuleStr = R"(
+    HloModule block_quant_conv_pad_and_scalar
+
+    %scale_fn (amax: bf16[]) -> bf16[] {
+      ROOT %amax = bf16[] parameter(0)
+    }
+
+    ENTRY main {
+      p0 = bf16[2,4,256]{2,1,0} parameter(0)
+      c2 = bf16[] constant(2.0)
+      b2 = bf16[2,4,256]{2,1,0} broadcast(c2), dimensions={}
+      scaled = bf16[2,4,256]{2,1,0} multiply(p0, b2)
+      zero = bf16[] constant(0.0)
+      padded = bf16[2,6,256]{2,1,0} pad(scaled, zero), padding=0_0x1_1x0_0
+      filter = f8e4m3fn[1,256,16]{2,1,0} constant({...})
+      conv = f32[2,6,16]{2,1,0} convolution(padded, filter),
+        window={size=1}, dim_labels=b0f_0io->b0f,
+        block_scaling_config={lhs={block_sizes=1x1x256 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_fn}}}
+      bias = f32[2,6,16]{2,1,0} parameter(1)
+      added = f32[2,6,16]{2,1,0} add(conv, bias)
+      c3 = f32[16]{0} constant({...})
+      b3 = f32[2,6,16]{2,1,0} broadcast(c3), dimensions={2}
+      ROOT out = f32[2,6,16]{2,1,0} multiply(added, b3)
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModuleStr));
+  AlgebraicSimplifierOptions options = default_options_;
+  options.set_is_layout_sensitive(true);
+  options.set_enable_conv_simplification(true);
+  options.set_enable_scalar_multiply_reduction(true);
+  options.set_enable_conv_add_multiply_reorder(true);
+  EXPECT_THAT(AlgebraicSimplifier(options).Run(module.get()),
+              absl_testing::IsOkAndHolds(false));
+  const HloInstruction* conv =
+      module->entry_computation()->GetInstructionWithName("conv");
+  ASSERT_NE(conv, nullptr);
+  EXPECT_EQ(conv->operand(0)->opcode(), HloOpcode::kPad);
+  EXPECT_EQ(conv->operand(0)->operand(0)->opcode(), HloOpcode::kMultiply);
+  EXPECT_EQ(conv->operand(1)->opcode(), HloOpcode::kConstant);
+}
+
+TEST_F(AlgebraicSimplifierTest, DoNotHoistScalarIntoBlockQuantizedConvolution) {
+  constexpr absl::string_view kModuleStr = R"(
+    HloModule block_quant_conv_scalar_hoist
+
+    %scale_fn (amax: bf16[]) -> bf16[] {
+      ROOT %amax = bf16[] parameter(0)
+    }
+
+    ENTRY main {
+      p0 = bf16[2,4,256]{2,1,0} parameter(0)
+      c2 = bf16[] constant(2.0)
+      b2 = bf16[2,4,256]{2,1,0} broadcast(c2), dimensions={}
+      scaled = bf16[2,4,256]{2,1,0} multiply(p0, b2)
+      filter = f8e4m3fn[1,256,16]{2,1,0} parameter(1)
+      ROOT conv = f32[2,4,16]{2,1,0} convolution(scaled, filter),
+        window={size=1}, dim_labels=b0f_0io->b0f,
+        block_scaling_config={lhs={block_sizes=1x1x256 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_fn}}}
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModuleStr));
+  AlgebraicSimplifierOptions options = default_options_;
+  options.set_is_layout_sensitive(true);
+  options.set_enable_conv_simplification(true);
+  options.set_enable_scalar_multiply_reduction(true);
+  EXPECT_THAT(AlgebraicSimplifier(options).Run(module.get()),
+              absl_testing::IsOkAndHolds(false));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_EQ(root->opcode(), HloOpcode::kConvolution);
+  EXPECT_EQ(root->operand(0)->opcode(), HloOpcode::kMultiply);
+}
+
 TEST_F(AlgebraicSimplifierTest, NonBitcastDegenerateTranspose) {
   // Reshape in logical dimensions, layouts require a physical transpose.
   constexpr absl::string_view kHlo = R"(
@@ -17571,6 +17877,187 @@ ENTRY e {
               absl_testing::IsOkAndHolds(true));
   EXPECT_THAT(module->entry_computation()->root_instruction(),
               GmockMatch(m::Bitcast(m::Parameter(0))));
+}
+
+TEST_F(AlgebraicSimplifierTest, FoldNoOpDynamicUpdateSliceOfDynamicSlice) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule m
+
+    ENTRY test {
+      xs = f32[32,128] parameter(0)
+      i0 = s32[] parameter(1)
+      i1 = s32[] parameter(2)
+      ds = f32[1,128] dynamic-slice(xs, i0, i1), dynamic_slice_sizes={1,128}
+      ROOT dus = f32[32,128] dynamic-update-slice(xs, ds, i0, i1)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  AlgebraicSimplifier simplifier(default_options_);
+  ASSERT_THAT(simplifier.Run(module.get()), absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Parameter(0)));
+}
+
+TEST_F(AlgebraicSimplifierTest,
+       FoldNoOpDynamicUpdateSliceOfDynamicSliceConstantIndices) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule m
+
+    ENTRY test {
+      xs = f32[32,128] parameter(0)
+      c3 = s32[] constant(3)
+      c0 = s32[] constant(0)
+      ds = f32[1,128] dynamic-slice(xs, c3, c0), dynamic_slice_sizes={1,128}
+      ROOT dus = f32[32,128] dynamic-update-slice(xs, ds, c3, c0)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  AlgebraicSimplifier simplifier(default_options_);
+  ASSERT_THAT(simplifier.Run(module.get()), absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Parameter(0)));
+}
+
+TEST_F(AlgebraicSimplifierTest,
+       FoldNoOpDynamicUpdateSliceOfDynamicSliceClampedConstants) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule m
+
+    ENTRY test {
+      xs = f32[8,32,128] parameter(0)
+      i0 = s32[] parameter(1)
+      c_neg = s32[] constant(-5)
+      c0 = s32[] constant(0)
+      c_oob1 = s32[] constant(150)
+      c_oob2 = s32[] constant(200)
+      ds = f32[2,4,16] dynamic-slice(xs, i0, c_neg, c_oob1), dynamic_slice_sizes={2,4,16}
+      ROOT dus = f32[8,32,128] dynamic-update-slice(xs, ds, i0, c0, c_oob2)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  AlgebraicSimplifier simplifier(default_options_);
+  ASSERT_THAT(simplifier.Run(module.get()), absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Parameter(0)));
+}
+
+TEST_F(AlgebraicSimplifierTest,
+       NoFoldDynamicUpdateSliceOfDynamicSliceMismatchedIndices) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule m
+
+    ENTRY test {
+      xs = f32[32,128] parameter(0)
+      i0 = s32[] parameter(1)
+      j0 = s32[] parameter(2)
+      c0 = s32[] constant(0)
+      ds = f32[1,128] dynamic-slice(xs, i0, c0), dynamic_slice_sizes={1,128}
+      ROOT dus = f32[32,128] dynamic-update-slice(xs, ds, j0, c0)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  AlgebraicSimplifier simplifier(default_options_);
+  EXPECT_THAT(simplifier.Run(module.get()), absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::DynamicUpdateSlice()));
+}
+
+TEST_F(AlgebraicSimplifierTest,
+       NoFoldDynamicUpdateSliceOfDynamicSliceDifferentBase) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule m
+
+    ENTRY test {
+      xs = f32[32,128] parameter(0)
+      ys = f32[32,128] parameter(1)
+      i0 = s32[] parameter(2)
+      c0 = s32[] constant(0)
+      ds = f32[1,128] dynamic-slice(ys, i0, c0), dynamic_slice_sizes={1,128}
+      ROOT dus = f32[32,128] dynamic-update-slice(xs, ds, i0, c0)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  AlgebraicSimplifier simplifier(default_options_);
+  EXPECT_THAT(simplifier.Run(module.get()), absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::DynamicUpdateSlice()));
+}
+
+TEST_F(AlgebraicSimplifierTest,
+       NoFoldDynamicUpdateSliceOfDynamicSliceDynamicShape) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule m
+
+    ENTRY test {
+      xs = f32[<=32,128] parameter(0)
+      i0 = s32[] parameter(1)
+      c0 = s32[] constant(0)
+      ds = f32[1,128] dynamic-slice(xs, i0, c0), dynamic_slice_sizes={1,128}
+      ROOT dus = f32[<=32,128] dynamic-update-slice(xs, ds, i0, c0)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  AlgebraicSimplifier simplifier(default_options_);
+  EXPECT_THAT(simplifier.Run(module.get()), absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::DynamicUpdateSlice()));
+}
+
+TEST_F(AlgebraicSimplifierTest, NoFoldDynamicUpdateSliceOfStridedSlice) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule m
+
+    ENTRY test {
+      xs = f32[8] parameter(0)
+      c0 = s32[] constant(0)
+      s = f32[4] slice(xs), slice={[0:8:2]}
+      ROOT dus = f32[8] dynamic-update-slice(xs, s, c0)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  AlgebraicSimplifier simplifier(default_options_);
+  EXPECT_THAT(simplifier.Run(module.get()), absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::DynamicUpdateSlice()));
+}
+
+TEST_F(AlgebraicSimplifierTest,
+       NoFoldDynamicUpdateSliceOfSliceMismatchedStart) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule m
+
+    ENTRY test {
+      xs = f32[8] parameter(0)
+      c0 = s32[] constant(0)
+      s = f32[4] slice(xs), slice={[1:5]}
+      ROOT dus = f32[8] dynamic-update-slice(xs, s, c0)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  AlgebraicSimplifier simplifier(default_options_);
+  EXPECT_THAT(simplifier.Run(module.get()), absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::DynamicUpdateSlice()));
+}
+
+TEST_F(AlgebraicSimplifierTest,
+       NoFoldDynamicUpdateSliceOfDynamicSliceMixedPrecision) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule m
+
+    ENTRY test {
+      xs = f32[32,128] parameter(0)
+      i0 = s32[] parameter(1)
+      c0 = s32[] constant(0)
+      ds = bf16[1,128] dynamic-slice(xs, i0, c0), dynamic_slice_sizes={1,128}
+      ROOT dus = f32[32,128] dynamic-update-slice(xs, ds, i0, c0)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  AlgebraicSimplifier simplifier(default_options_);
+  EXPECT_THAT(simplifier.Run(module.get()), absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::DynamicUpdateSlice()));
 }
 
 }  // namespace

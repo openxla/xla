@@ -25,12 +25,12 @@ limitations under the License.
 #include "absl/strings/str_join.h"
 #include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_traversal.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 
 namespace xla {
 namespace gpu {
@@ -61,14 +61,39 @@ std::string MakeFusionHeroNames(const HloInstruction* instruction) {
   return absl::StrReplaceAll(absl::StrJoin(heroes, "_"), {{"-", "_"}});
 }
 
+// Returns true if the fusion has a single root instruction that is not a
+// parameter.
+bool IsWrappedFusion(HloInstruction* instruction) {
+  HloComputation* fused_computation =
+      instruction->fused_instructions_computation();
+  return fused_computation->instruction_count() -
+                 fused_computation->num_parameters() ==
+             1 &&
+         fused_computation->root_instruction()->opcode() !=
+             HloOpcode::kParameter;
+}
+
 void RenameFusion(HloModule* module, HloInstruction* instruction) {
-  std::string hero_names = MakeFusionHeroNames(instruction);
-  module->SetAndUniquifyInstrName(
-      instruction, absl::StrCat(FusionKindToString(instruction->fusion_kind()),
-                                "_", hero_names, "_fusion"));
-  module->SetAndUniquifyComputationName(
-      instruction->fused_instructions_computation(),
-      absl::StrCat("fused_", hero_names));
+  HloComputation* fused_computation =
+      instruction->fused_instructions_computation();
+
+  std::string instruction_name = "";
+  std::string computation_name = "";
+  if (IsWrappedFusion(instruction)) {
+    const std::string wrapped_opcode = absl::StrReplaceAll(
+        HloOpcodeString(fused_computation->root_instruction()->opcode()),
+        {{"-", "_"}});
+    instruction_name = absl::StrCat("wrapped_", wrapped_opcode);
+    computation_name = absl::StrCat("wrapped_", wrapped_opcode, "_computation");
+  } else {
+    std::string hero_names = MakeFusionHeroNames(instruction);
+    instruction_name =
+        absl::StrCat(FusionKindToString(instruction->fusion_kind()), "_",
+                     hero_names, "_fusion");
+    computation_name = absl::StrCat("fused_", hero_names);
+  }
+  module->SetAndUniquifyInstrName(instruction, instruction_name);
+  module->SetAndUniquifyComputationName(fused_computation, computation_name);
 }
 
 }  // namespace

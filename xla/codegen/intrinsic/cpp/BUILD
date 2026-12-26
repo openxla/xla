@@ -174,17 +174,34 @@ cc_ir_header(
     name = "ynnpack_unary_ll",
     src = "ynnpack_unary.cc",
     copts = ["-fbuiltin"],
-    # YNNPACK's gnu_vector backend implements fma as a per-lane std::fma loop,
-    # which clang only vectorizes when the target has FMA. Without -mfma on
-    # x86_64 the bitcode keeps scalar llvm.fma calls, and nothing re-vectorizes
-    # them after inlining. Target features are stripped from the bitcode, so this
-    # does not require FMA at runtime. Not needed once YNNPACK uses
-    # __builtin_elementwise_fma.
-    x86_64_copts = ["-mfma"],
     deps = [
         ":cpp_context_provider",
         ":vector_ops",
         ":ynnpack_unary_lib",
+        "@XNNPACK//ynnpack/base/simd",
+    ],
+)
+
+cc_library(
+    name = "ynnpack_binary_lib",
+    srcs = ["ynnpack_binary.cc"],
+    hdrs = ["ynnpack_binary.h"],
+    copts = ["-Wno-psabi"],
+    deps = [
+        ":vector_ops",
+        "@XNNPACK//ynnpack/base/simd",
+    ],
+)
+
+cc_ir_header(
+    name = "ynnpack_binary_ll",
+    src = "ynnpack_binary.cc",
+    copts = ["-fbuiltin"],
+    x86_64_copts = ["-mfma"],
+    deps = [
+        ":cpp_context_provider",
+        ":vector_ops",
+        ":ynnpack_binary_lib",
         "@XNNPACK//ynnpack/base/simd",
     ],
 )
@@ -196,6 +213,9 @@ xla_cc_test(
         ":_cpp_gen_intrinsics",
         ":atan_ll",
         ":custom_cpp_intrinsics_ll",
+        ":exp2_ll",
+        ":trig_ll",
+        ":ynnpack_unary_ll",
         "//xla/codegen/intrinsic:intrinsic_compiler_lib",
         "//xla/codegen/intrinsic:simple_jit_runner",
         "//xla/codegen/intrinsic:test_matchers",
@@ -205,7 +225,6 @@ xla_cc_test(
         "@com_google_googletest//:gtest_main",
         "@llvm-project//llvm:BitWriter",
         "@llvm-project//llvm:Support",
-        "@llvm-project//llvm:TargetParser",
         "@llvm-project//llvm:ir_headers",
         "@tsl//tsl/platform:denormal",
     ],
@@ -271,60 +290,39 @@ xla_cc_test(
     ],
 )
 
-cc_library(
-    name = "expm1",
-    srcs = ["expm1.cc"],
-    hdrs = ["expm1.h"],
-    copts = [
-        "-Wno-psabi",
-    ],
-    deps = [
-        ":vector_ops",
-    ],
-)
-
-cc_ir_header(
-    name = "expm1_ll",
-    src = "expm1.cc",
-    deps = [
-        ":cpp_context_provider",
-        ":expm1",
-        ":vector_ops",
-    ],
-)
-
-xla_cc_test(
-    name = "expm1_test",
-    srcs = ["expm1_test.cc"],
-    copts = [
-        "-Wno-psabi",
-    ],
-    deps = [
-        ":_cpp_gen_intrinsics",
-        ":expm1",
-        ":expm1_ll",
-        ":vector_ops",
-        "//xla:types",
-        "@com_google_absl//absl/base",
-        "@com_google_absl//absl/strings",
-        "@com_google_googletest//:gtest_main",
-        "@llvm-project//llvm:Core",
-        "@llvm-project//llvm:Support",
-    ],
-)
-
 xla_cc_test(
     name = "ynnpack_unary_test",
     srcs = ["ynnpack_unary_test.cc"],
     deps = [
         ":_cpp_gen_intrinsics",
+        ":vector_ops",
         ":ynnpack_unary_lib",
         ":ynnpack_unary_ll",
+        "//xla:types",
         "//xla/codegen/intrinsic:test_matchers",
         "@com_google_absl//absl/base",
         "@com_google_googletest//:gtest_main",
         "@llvm-project//llvm:Core",
         "@llvm-project//llvm:Support",
+        "@tsl//tsl/platform:denormal",
+    ],
+)
+
+xla_cc_test(
+    name = "ynnpack_binary_test",
+    srcs = ["ynnpack_binary_test.cc"],
+    deps = [
+        ":_cpp_gen_intrinsics",
+        ":ynnpack_binary_ll",
+        "//xla/codegen/intrinsic:simple_jit_runner",
+        "//xla/codegen/intrinsic:test_matchers",
+        "@com_google_absl//absl/base",
+        "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:Core",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//llvm:Target",
+        "@tsl//tsl/platform:denormal",
     ],
 )
 
@@ -430,19 +428,24 @@ cc_library(
         ":atan_ll",
         ":custom_cpp_intrinsics_ll",
         ":exp2_ll",
-        ":expm1_ll",
         ":trig_ll",
+        ":ynnpack_binary_ll",
         ":ynnpack_unary_ll",
+        "//xla:shape_util",
         "//xla/codegen/intrinsic",
+        "//xla/codegen/intrinsic:type",
+        "//xla/codegen/intrinsic:vec_name_mangler",
         "//xla/service/llvm_ir:llvm_util",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
+        "@llvm-project//llvm:Analysis",
+        "@llvm-project//llvm:AsmParser",
         "@llvm-project//llvm:BinaryFormat",
         "@llvm-project//llvm:BitReader",
-        "@llvm-project//llvm:IRReader",
         "@llvm-project//llvm:Linker",
         "@llvm-project//llvm:Support",
         "@llvm-project//llvm:Target",

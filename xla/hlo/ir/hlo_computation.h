@@ -273,14 +273,14 @@ class HloComputation {
   // Remove an instruction from the computation. The instruction must have no
   // users. This call does not yet deallocate the instruction, but marks it as
   // deleted, so that the next call to Cleanup() will deallocate it. If the
-  // instruction is a constant, its literal is cleared.
+  // instruction is a constant, its literal is dropped.
   absl::Status RemoveInstruction(HloInstruction* instruction);
 
   // Removes an instruction from the computation. The instruction must have no
   // users. The instruction will be removed even if it is marked as not
   // removable. This call does not yet deallocate the instruction, but marks it
   // as deleted, so that the next call to Cleanup() will deallocate it. If the
-  // instruction is a constant, its literal is cleared.
+  // instruction is a constant, its literal is dropped.
   absl::Status ForceRemoveInstruction(HloInstruction* instruction);
 
   // Remove an instruction (including side effecting ones) from the computation
@@ -288,7 +288,7 @@ class HloComputation {
   // removing an instruction. The instruction must have no users. This call does
   // not yet deallocate the instruction, but marks it as deleted, so that the
   // next call to Cleanup() will deallocate it. If the instruction is a
-  // constant, its literal is cleared. If given, the cleanup routine is executed
+  // constant, its literal is dropped. If given, the cleanup routine is executed
   // on a removed instruction before its marked as deleted. If
   // ignore_control_dependencies is set to true, if will remove the unused
   // operands even when they have control dependencies, and transitively pass
@@ -954,9 +954,17 @@ class HloComputation {
     return caller_computations_;
   }
 
-  // The returned callers are in no particular order.
+  // Returns the instructions that call this computation, optionally filtered by
+  // opcode. The returned callers are ordered deterministically by
+  // (parent computation unique ID, instruction local ID), matching
+  // `HloPtrComparator` for in-module instructions, with pointer order used only
+  // as a fallback tie-breaker for detached computations.
   absl::InlinedVector<HloInstruction*, 1> caller_instructions(
       std::optional<HloOpcode> caller_opcode = std::nullopt) const;
+
+  // Returns the number of distinct instructions that call this computation in
+  // O(1) time.
+  int64_t caller_instruction_count() const;
 
   // Returns the only caller with the given opcode, if there is exactly one.
   std::optional<HloInstruction*> GetUniqueCaller(HloOpcode opcode) const;
@@ -1085,6 +1093,13 @@ class HloComputation {
   // `callers_` is empty or stores a single caller inline without a map.
   absl::flat_hash_map<HloInstruction*, int>* GetCallersMap();
   const absl::flat_hash_map<HloInstruction*, int>* GetCallersMap() const;
+
+  // Returns the single inline calling instruction, or nullptr if `callers_` is
+  // empty or backed by a map.
+  HloInstruction* GetInlineCaller() const;
+
+  // Returns true if any live caller instruction has one of `opcodes`.
+  bool HasCallerWithOpcode(absl::Span<const HloOpcode> opcodes) const;
 
   // Unique ID of this computation.
   // This is set to -1 if the computation is not in a module. Should only be

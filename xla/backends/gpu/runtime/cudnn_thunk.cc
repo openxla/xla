@@ -34,7 +34,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/runtime/traced_command.h"
 #include "xla/backends/gpu/runtime/zeroed_outputs.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/buffer_assignment.pb.h"
 #include "xla/service/shaped_slice.h"
 #include "xla/stream_executor/command_buffer.h"
@@ -81,8 +81,8 @@ absl::StatusOr<std::unique_ptr<se::dnn::DnnGraph>> CuDnnThunk::CreateGraph(
     return absl::InternalError(
         "Failed to initialize DNN support for CuDnnThunk");
   }
-  auto serialized = params.src.dnn_compiled_graphs.find(fingerprint_);
-  if (serialized == params.src.dnn_compiled_graphs.end()) {
+  auto serialized = params.src.dnn_compiled_graphs->find(fingerprint_);
+  if (serialized == params.src.dnn_compiled_graphs->end()) {
     return Internal("No serialized cuDNN graph with fingerprint '%s'",
                     fingerprint_);
   }

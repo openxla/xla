@@ -29,6 +29,7 @@ limitations under the License.
 
 #include "absl/base/log_severity.h"
 #include "absl/cleanup/cleanup.h"
+#include "absl/functional/any_invocable.h"
 #include "absl/log/scoped_mock_log.h"
 #include "absl/numeric/int128.h"
 #include "absl/status/status.h"
@@ -50,14 +51,21 @@ limitations under the License.
 #include "xla/backends/gpu/collectives/gpu_cliques.h"
 #include "xla/backends/gpu/collectives/loopback_collectives.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
+#include "xla/backends/gpu/executable/dense_data_intermediate.h"
+#include "xla/backends/gpu/executable/gpu_executable.pb.h"
+#include "xla/backends/gpu/hlo/transforms/dynamic_slice_fusion.h"
+#include "xla/backends/gpu/runtime/all_reduce_thunk.h"
 #include "xla/backends/gpu/runtime/async_thunk.h"
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_clique_requests.h"
+#include "xla/backends/gpu/runtime/collective_thunk.h"
+#include "xla/backends/gpu/runtime/command.h"
 #include "xla/backends/gpu/runtime/command_buffer_cmd_emitter.h"
 #include "xla/backends/gpu/runtime/command_buffer_thunk.h"
 #include "xla/backends/gpu/runtime/command_executor.h"
 #include "xla/backends/gpu/runtime/custom_kernel_thunk.h"
 #include "xla/backends/gpu/runtime/device_to_device_copy_thunk.h"
+#include "xla/backends/gpu/runtime/dynamic_slice_fusion_v2_thunk.h"
 #include "xla/backends/gpu/runtime/gpu_executable_buffer_allocator.h"
 #include "xla/backends/gpu/runtime/gpu_executable_run_options.h"
 #include "xla/backends/gpu/runtime/gpu_module_globals.h"
@@ -87,8 +95,6 @@ limitations under the License.
 #include "xla/service/buffer_value.h"
 #include "xla/service/device_assignment.h"
 #include "xla/service/executable.h"
-#include "xla/service/gpu/dense_data_intermediate.h"
-#include "xla/service/gpu/gpu_executable.pb.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/logical_buffer.h"
@@ -116,6 +122,7 @@ limitations under the License.
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/stream_executor/stream_executor_address_allocator.h"
 #include "xla/stream_executor/sycl/oneapi_compute_capability.h"
+#include "xla/stream_executor/target_gpu_compute_capability.h"
 #include "xla/tsl/lib/core/status_test_util.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/threadpool.h"
@@ -128,10 +135,12 @@ limitations under the License.
 
 namespace xla::gpu {
 namespace {
+using ::testing::_;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 using ::testing::Field;
 using ::testing::FieldsAre;
+using ::testing::HasSubstr;
 using ::testing::Optional;
 using ::testing::Pair;
 using ::testing::Pointee;
@@ -1859,6 +1868,11 @@ TEST_F(GpuExecutableTest, LogsErrorForNonIotaStaticDeviceAssignment) {
       EXPECT_CALL(stream, GetRocmComputeCapability())
           .WillRepeatedly(Return(*rocm_cc));
     }
+    if (const se::OneAPIComputeCapability* oneapi_cc =
+            compute_capability.oneapi_compute_capability()) {
+      EXPECT_CALL(stream, GetOneAPIComputeCapability())
+          .WillRepeatedly(Return(*oneapi_cc));
+    }
 
     FakeDeviceAddressAllocator allocator(platform);
     ExecutableRunOptions exec_run_options;
@@ -2245,6 +2259,123 @@ TEST_P(GpuExecutableCacheNcclWindowFlagTest, PropagatesToCollectiveParams) {
 
 INSTANTIATE_TEST_SUITE_P(CacheEnabled, GpuExecutableCacheNcclWindowFlagTest,
                          ::testing::Bool());
+
+class CollectivesWithVersions : public LoopbackCollectives {
+ public:
+  CollectivesWithVersions(int linked_version, int compiler_version)
+      : linked_version_(linked_version), compiler_version_(compiler_version) {}
+  int LinkedVersion() const override { return linked_version_; }
+  int CompilerVersion() const override { return compiler_version_; }
+
+ private:
+  int linked_version_;
+  int compiler_version_;
+};
+
+class WindowTypeThunk : public Thunk {
+ public:
+  explicit WindowTypeThunk(bool* symmetric_windows)
+      : Thunk(Kind::kKernel, ThunkInfo()),
+        symmetric_windows_(symmetric_windows) {}
+
+  absl::Status ExecuteOnStream(const ExecuteParams& params) override {
+    *symmetric_windows_ = params.collective_params->nccl_window_symmetric;
+    return absl::OkStatus();
+  }
+
+  BufferUses buffer_uses() const override { return {}; }
+
+  absl::StatusOr<ThunkProto> ToProto() const override { return ThunkProto(); }
+
+ private:
+  bool* symmetric_windows_;
+};
+
+TEST_F(GpuExecutableTest,
+       SymmetricMemoryOptionsGiveSymmetricWindowsFromNccl2326) {
+  ASSERT_OK_AND_ASSIGN(
+      se::Platform * platform,
+      se::PlatformManager::PlatformWithId(stream_executor_platform_id()));
+  ASSERT_OK_AND_ASSIGN(se::StreamExecutor * executor,
+                       platform->ExecutorForDevice(0));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<se::Stream> stream,
+                       executor->CreateStream());
+  FakeDeviceAddressAllocator allocator(platform);
+  DeviceAssignment device_assn(/*replica_count=*/1, /*computation_count=*/1);
+  device_assn(0, 0) = 0;
+
+  DebugOptions window_flag, global_flag, deprecated_list, list, kind_list;
+  window_flag.set_xla_gpu_experimental_nccl_window_symmetric(true);
+  // NOLINTNEXTLINE(clang-diagnostic-deprecated-declarations)
+  global_flag.set_xla_gpu_experimental_enable_nccl_symmetric_buffers(true);
+  // NOLINTNEXTLINE(clang-diagnostic-deprecated-declarations)
+  deprecated_list.add_xla_enable_nccl_symmetric_buffers_for_collectives()
+      ->set_collective(DebugOptions::ALLCOLLECTIVES);
+  list.add_xla_gpu_use_symmetric_memory_for_collectives()->set_collective(
+      DebugOptions::ALLCOLLECTIVES);
+  kind_list.add_xla_gpu_use_symmetric_memory_for_collectives()->set_collective(
+      DebugOptions::ALLGATHER);
+  DebugOptions size_limit_list = list, operand_type_list = list;
+  size_limit_list.mutable_xla_gpu_use_symmetric_memory_for_collectives(0)
+      ->set_max_size_bytes(1024);
+  operand_type_list.mutable_xla_gpu_use_symmetric_memory_for_collectives(0)
+      ->set_op_type(F32);
+  DebugOptions list_window_flag_false = list, list_window_flag_true = list;
+  list_window_flag_false.set_xla_gpu_experimental_nccl_window_symmetric(false);
+  list_window_flag_true.set_xla_gpu_experimental_nccl_window_symmetric(true);
+  struct Case {
+    DebugOptions options;
+    int linked_version;
+    int compiler_version;
+    bool symmetric_windows;
+  };
+  const Case cases[] = {{DebugOptions(), 23206, 23206, false},
+                        {window_flag, 0, 0, true},
+                        {global_flag, 23205, 23205, false},
+                        {global_flag, 23206, 23206, true},
+                        {deprecated_list, 23206, 23206, true},
+                        {list, 0, 0, false},
+                        {list, 23205, 23205, false},
+                        {list, 23206, 23205, false},
+                        {list, 23205, 23206, false},
+                        {list, 23206, 23206, true},
+                        {list, 23300, 23300, true},
+                        {kind_list, 23206, 23206, false},
+                        {size_limit_list, 23206, 23206, false},
+                        {operand_type_list, 23206, 23206, false},
+                        {list_window_flag_false, 23206, 23206, false},
+                        {list_window_flag_true, 23205, 23205, true}};
+  for (const Case& c : cases) {
+    SCOPED_TRACE(absl::StrCat(c.options.ShortDebugString(), " with versions ",
+                              c.linked_version, " and ", c.compiler_version));
+    bool symmetric_windows = !c.symmetric_windows;
+    ThunkSequence thunks;
+    thunks.Emplace<WindowTypeThunk>(&symmetric_windows);
+    GpuExecutable::Params params;
+    params.module_name = "symmetric_windows_test";
+    params.executable = std::make_unique<ThunkExecutor>(std::move(thunks));
+    params.debug_options = c.options;
+    params.device_description = device_description();
+    params.enable_debug_info_manager = false;
+    SetDummyBufferAssignment(params);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<GpuExecutable> exec,
+                         GpuExecutable::Create(std::move(params)));
+
+    CollectivesWithVersions collectives(c.linked_version, c.compiler_version);
+    GpuExecutableRunOptions gpu_opts;
+    gpu_opts.set_collectives(&collectives);
+    ExecutableRunOptions exec_run_options;
+    exec_run_options.set_stream(stream.get());
+    exec_run_options.set_allocator(&allocator);
+    exec_run_options.set_device_assignment(&device_assn);
+    exec_run_options.set_gpu_executable_run_options(&gpu_opts);
+    ServiceExecutableRunOptions run_opts(exec_run_options);
+    ASSERT_OK(
+        exec->ExecuteAsyncOnStream(&run_opts, std::vector<ExecutionInput>{}));
+    ASSERT_OK(stream->BlockHostUntilDone());
+    EXPECT_EQ(symmetric_windows, c.symmetric_windows);
+  }
+}
 
 constexpr absl::Duration kTestTimeout = absl::Seconds(10);
 
@@ -2844,6 +2975,488 @@ TEST_F(GpuExecutableTest,
                                           /*include_gpu_topology=*/false);
 }
 
+TEST_F(GpuExecutableTest,
+       ExplicitLaunchOrderingExcludesCollectiveKernelInFromProto) {
+  const auto proto = ParseTextProtoOrDie<GpuExecutableProto>(R"pb(
+    module_name: "test_module"
+    buffer_assignment {}
+    buffer_allocations_debug_summary: "dummy"
+    gpu_compute_capability: {
+      cuda_compute_capability: { major: 9 minor: 0 feature_extension: NONE }
+    }
+    hlo_module_with_config {
+      config {
+        debug_options { xla_gpu_experimental_explicit_launch_ordering: true }
+      }
+    }
+    thunks {
+      thunk_info { thunk_id: 1 }
+      collective_kernel_thunk {
+        collective_config {}
+        kernel_spec {}
+        launch_dimensions {
+          block_counts { coordinates { x: 1 y: 1 z: 1 } }
+          thread_counts_per_block { coordinates { x: 1 y: 1 z: 1 } }
+        }
+        collective_kernel_enabled: true
+        kernel_name: "k"
+      }
+    }
+  )pb");
+
+  se::DeviceDescription device_desc;
+  device_desc.set_gpu_compute_capability(
+      se::GpuComputeCapability{se::CudaComputeCapability::Hopper()});
+  device_desc.set_driver_version({12, 3, 0});
+  device_desc.set_runtime_version({12, 3, 0});
+
+  DebugOptions load_time_debug_options = GetDebugOptionsFromFlags();
+  load_time_debug_options.set_xla_gpu_graph_min_graph_size(1);
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<GpuExecutable> executable,
+      GpuExecutable::FromProto(proto, device_desc, "CUDA",
+                               load_time_debug_options, std::nullopt));
+  for (const std::unique_ptr<Thunk>& thunk :
+       executable->thunk_executor().thunks()) {
+    EXPECT_NE(thunk->kind(), Thunk::kCommandBuffer);
+  }
+}
+
+TEST_F(GpuExecutableTest,
+       ExplicitLaunchOrderingRejectsDynamicSliceCollectiveInCommandBuffer) {
+  using ::testing::HasSubstr;
+  DebugOptions debug_options = GetDebugOptionsFromFlags();
+  debug_options.set_xla_gpu_experimental_explicit_launch_ordering(true);
+
+  BufferAllocation alloc(0, 1024, 0);
+  ThunkSequence embedded_thunks;
+  embedded_thunks.Emplace<AllReduceThunk>(
+      Thunk::ThunkInfo(), AllReduceConfig{},
+      std::vector<CollectiveThunk::Buffer>{});
+  ThunkSequence cmd_thunks;
+  cmd_thunks.Emplace<DynamicSliceFusionV2Thunk>(
+      Thunk::ThunkInfo(),
+      /*parameters=*/std::vector<DynamicSliceFusion::Parameter>{},
+      /*results=*/std::vector<DynamicSliceFusion::Result>{},
+      /*parameter_buffers=*/std::vector<BufferAllocation::Slice>{},
+      /*result_buffers=*/std::vector<BufferAllocation::Slice>{},
+      /*embedded_allocations=*/std::vector<BufferAllocation>{},
+      std::move(embedded_thunks));
+
+  ASSERT_OK_AND_ASSIGN(
+      CommandExecutor cmd_executor,
+      CommandExecutor::Create(
+          CommandSequence{}, CommandExecutor::SynchronizationMode::kSerialize));
+  ThunkSequence top_thunks;
+  top_thunks.Emplace<CommandBufferThunk>(
+      std::move(cmd_executor), Thunk::ThunkInfo(),
+      /*devices_in_process=*/1,
+      std::make_unique<SequentialThunk>(Thunk::ThunkInfo(),
+                                        std::move(cmd_thunks)));
+
+  GpuExecutable::Params params;
+  params.executable = std::make_unique<ThunkExecutor>(std::move(top_thunks));
+  params.debug_options = debug_options;
+  SetDummyBufferAssignment(params);
+  params.module_name = "test_dynamic_slice_collective_in_cmd_buffer";
+  se::DeviceDescription device_description;
+  device_description.set_gpu_compute_capability(
+      se::GpuComputeCapability{se::CudaComputeCapability::Hopper()});
+  device_description.set_driver_version({12, 3, 0});
+  device_description.set_runtime_version({12, 3, 0});
+  params.device_description = device_description;
+  params.enable_debug_info_manager = false;
+  params.debug_module =
+      std::make_unique<HloModule>(params.module_name, HloModuleConfig());
+  params.debug_module->mutable_config().set_debug_options(debug_options);
+
+  EXPECT_THAT(GpuExecutable::Create(std::move(params)),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                     HasSubstr("command buffers")));
+}
+
+TEST_F(GpuExecutableTest,
+       FromProtoPropagatesExecutionTimeoutsWithAndWithoutEmbeddedModule) {
+  ASSERT_OK_AND_ASSIGN(
+      se::Platform * platform,
+      se::PlatformManager::PlatformWithId(stream_executor_platform_id()));
+
+  constexpr absl::string_view kHloText = R"hlo(
+    HloModule test_module
+    ENTRY comp {
+      ROOT c = f32[] constant(1.0)
+    })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> compile_time_module,
+                       ParseAndReturnUnverifiedModule(kHloText));
+  DebugOptions& compile_time_options =
+      compile_time_module->mutable_config().mutable_debug_options();
+  compile_time_options.set_xla_dump_to("/compile/dump");
+  compile_time_options.set_xla_gpu_experimental_nccl_window_symmetric(true);
+  compile_time_options.set_xla_gpu_execution_warn_stuck_timeout("inf");
+  compile_time_options.set_xla_gpu_execution_terminate_timeout("inf");
+  compile_time_options.set_xla_gpu_device_execution_warn_stuck_timeout("inf");
+  compile_time_options.set_xla_gpu_device_execution_terminate_timeout("inf");
+  compile_time_options.set_xla_gpu_execution_progress_tracking(0);
+  compile_time_options.set_xla_gpu_executable_warn_stuck_timeout_seconds(10);
+  compile_time_options.set_xla_gpu_executable_terminate_timeout_seconds(30);
+
+  GpuExecutable::Params params;
+  params.module_name = "test_module";
+  params.executable = std::make_unique<ThunkExecutor>(ThunkSequence{});
+  params.device_description = device_description();
+  params.enable_debug_info_manager = false;
+  params.debug_module = std::move(compile_time_module);
+  SetDummyBufferAssignment(params);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<GpuExecutable> reference_executable,
+                       GpuExecutable::Create(std::move(params)));
+  ASSERT_OK_AND_ASSIGN(GpuExecutableProto proto_with_module,
+                       reference_executable->ToProto());
+  ASSERT_TRUE(proto_with_module.has_hlo_module_with_config());
+
+  // Unset load-time options preserve serialized compile-time values.
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<GpuExecutable> exec_with_unset_load_options,
+      GpuExecutable::FromProto(proto_with_module, device_description(),
+                               "TEST_PLATFORM", DebugOptions()));
+  const DebugOptions& preserved_options =
+      exec_with_unset_load_options->runtime_debug_options();
+  EXPECT_EQ(preserved_options.xla_dump_to(), "/compile/dump");
+  EXPECT_TRUE(preserved_options.xla_gpu_experimental_nccl_window_symmetric());
+  EXPECT_EQ(preserved_options.xla_gpu_execution_warn_stuck_timeout(), "inf");
+  EXPECT_EQ(preserved_options.xla_gpu_execution_terminate_timeout(), "inf");
+  EXPECT_EQ(preserved_options.xla_gpu_device_execution_warn_stuck_timeout(),
+            "inf");
+  EXPECT_EQ(preserved_options.xla_gpu_device_execution_terminate_timeout(),
+            "inf");
+  EXPECT_EQ(preserved_options.xla_gpu_execution_progress_tracking(), 0);
+  EXPECT_EQ(preserved_options.xla_gpu_executable_warn_stuck_timeout_seconds(),
+            10);
+  EXPECT_EQ(preserved_options.xla_gpu_executable_terminate_timeout_seconds(),
+            30);
+
+  // Sticky-enable transitions `xla_gpu_experimental_nccl_window_symmetric` from
+  // serialized `false` to load-time `true`.
+  GpuExecutableProto proto_symmetric_false = proto_with_module;
+  proto_symmetric_false.mutable_hlo_module_with_config()
+      ->mutable_config()
+      ->mutable_debug_options()
+      ->set_xla_gpu_experimental_nccl_window_symmetric(false);
+  DebugOptions enable_symmetric = DefaultDebugOptionsIgnoringFlags();
+  enable_symmetric.set_xla_gpu_experimental_nccl_window_symmetric(true);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<GpuExecutable> exec_with_symmetric_enabled,
+      GpuExecutable::FromProto(proto_symmetric_false, device_description(),
+                               "TEST_PLATFORM", enable_symmetric));
+  EXPECT_TRUE(exec_with_symmetric_enabled->runtime_debug_options()
+                  .xla_gpu_experimental_nccl_window_symmetric());
+
+  GpuExecutableProto proto_with_config_only = proto_with_module;
+  proto_with_config_only.mutable_hlo_module_with_config()->clear_hlo_module();
+
+  GpuExecutableProto proto_without_module_or_config = proto_with_module;
+  proto_without_module_or_config.clear_hlo_module_with_config();
+
+  se::MockStreamExecutor executor;
+  se::MockStream stream;
+  const se::GpuComputeCapability& compute_capability =
+      device_description().gpu_compute_capability();
+  EXPECT_CALL(executor, GetPlatform()).WillRepeatedly(Return(platform));
+  EXPECT_CALL(executor, device_ordinal()).WillRepeatedly(Return(0));
+  EXPECT_CALL(executor, SynchronizeAllActivity()).WillRepeatedly(Return(true));
+  EXPECT_CALL(executor, Activate()).WillRepeatedly([]() { return nullptr; });
+  EXPECT_CALL(stream, parent()).WillRepeatedly(Return(&executor));
+  EXPECT_CALL(stream, DoHostCallbackWithStatus(_))
+      .WillRepeatedly([](absl::AnyInvocable<absl::Status() &&> callback) {
+        return std::move(callback)();
+      });
+  if (const se::CudaComputeCapability* cuda_cc =
+          compute_capability.cuda_compute_capability()) {
+    EXPECT_CALL(stream, GetCudaComputeCapability())
+        .WillRepeatedly(Return(*cuda_cc));
+  }
+  if (const se::RocmComputeCapability* rocm_cc =
+          compute_capability.rocm_compute_capability()) {
+    EXPECT_CALL(stream, GetRocmComputeCapability())
+        .WillRepeatedly(Return(*rocm_cc));
+  }
+  if (const se::OneAPIComputeCapability* oneapi_cc =
+          compute_capability.oneapi_compute_capability()) {
+    EXPECT_CALL(stream, GetOneAPIComputeCapability())
+        .WillRepeatedly(Return(*oneapi_cc));
+  }
+
+  DeviceAssignment device_assn(/*replica_count=*/1, /*computation_count=*/1);
+  device_assn.FillIota(0);
+  LoopbackCollectives loopback_collectives;
+  GpuExecutableRunOptions gpu_opts;
+  gpu_opts.set_collectives(&loopback_collectives);
+  FakeDeviceAddressAllocator allocator(platform);
+
+  auto execute_with_options =
+      [&](const GpuExecutableProto& proto,
+          const DebugOptions& load_time_options) -> absl::Status {
+    ABSL_ASSIGN_OR_RETURN(
+        std::unique_ptr<GpuExecutable> exec,
+        GpuExecutable::FromProto(proto, device_description(), "TEST_PLATFORM",
+                                 load_time_options));
+    const DebugOptions& exec_runtime_options = exec->runtime_debug_options();
+    EXPECT_EQ(exec_runtime_options.xla_dump_to(),
+              load_time_options.xla_dump_to());
+    EXPECT_EQ(exec_runtime_options.xla_gpu_execution_warn_stuck_timeout(),
+              load_time_options.xla_gpu_execution_warn_stuck_timeout());
+    EXPECT_EQ(exec_runtime_options.xla_gpu_execution_terminate_timeout(),
+              load_time_options.xla_gpu_execution_terminate_timeout());
+    EXPECT_EQ(
+        exec_runtime_options.xla_gpu_device_execution_warn_stuck_timeout(),
+        load_time_options.xla_gpu_device_execution_warn_stuck_timeout());
+    EXPECT_EQ(exec_runtime_options.xla_gpu_device_execution_terminate_timeout(),
+              load_time_options.xla_gpu_device_execution_terminate_timeout());
+    EXPECT_EQ(exec_runtime_options.xla_gpu_execution_progress_tracking(),
+              load_time_options.xla_gpu_execution_progress_tracking());
+    EXPECT_EQ(
+        exec_runtime_options.xla_gpu_executable_warn_stuck_timeout_seconds(),
+        load_time_options.xla_gpu_executable_warn_stuck_timeout_seconds());
+    EXPECT_EQ(
+        exec_runtime_options.xla_gpu_executable_terminate_timeout_seconds(),
+        load_time_options.xla_gpu_executable_terminate_timeout_seconds());
+
+    if (proto.has_hlo_module_with_config()) {
+      EXPECT_TRUE(
+          exec_runtime_options.xla_gpu_experimental_nccl_window_symmetric());
+      if (proto.hlo_module_with_config().has_hlo_module()) {
+        EXPECT_TRUE(exec->has_module());
+        EXPECT_THAT(exec_runtime_options,
+                    EqualsProto(exec->module_config().debug_options()));
+      } else {
+        EXPECT_FALSE(exec->has_module());
+      }
+    } else {
+      EXPECT_FALSE(exec->has_module());
+    }
+
+    ExecutableRunOptions exec_run_options;
+    exec_run_options.set_stream(&stream);
+    exec_run_options.set_allocator(&allocator);
+    exec_run_options.set_device_assignment(&device_assn);
+    exec_run_options.set_gpu_executable_run_options(&gpu_opts);
+    exec_run_options.set_run_id(RunId(1));
+    ServiceExecutableRunOptions run_opts(exec_run_options);
+    return exec->ExecuteAsyncOnStream(&run_opts, std::vector<ExecutionInput>{})
+        .status();
+  };
+
+  struct ProtoVariant {
+    absl::string_view label;
+    const GpuExecutableProto* proto;
+  };
+  for (const ProtoVariant& variant :
+       {ProtoVariant{"with_module", &proto_with_module},
+        ProtoVariant{"with_config_only", &proto_with_config_only},
+        ProtoVariant{"without_module_or_config",
+                     &proto_without_module_or_config}}) {
+    SCOPED_TRACE(variant.label);
+    DebugOptions valid_options = DefaultDebugOptionsIgnoringFlags();
+    valid_options.set_xla_dump_to("/serve/dump");
+    valid_options.set_xla_gpu_experimental_nccl_window_symmetric(false);
+    valid_options.set_xla_gpu_execution_warn_stuck_timeout("150s");
+    valid_options.set_xla_gpu_execution_terminate_timeout("300s");
+    valid_options.set_xla_gpu_device_execution_warn_stuck_timeout("450s");
+    valid_options.set_xla_gpu_device_execution_terminate_timeout("600s");
+    valid_options.set_xla_gpu_execution_progress_tracking(5);
+    valid_options.set_xla_gpu_executable_warn_stuck_timeout_seconds(15);
+    valid_options.set_xla_gpu_executable_terminate_timeout_seconds(45);
+    EXPECT_THAT(execute_with_options(*variant.proto, valid_options),
+                absl_testing::IsOk());
+
+    DebugOptions invalid_host_warn_options = valid_options;
+    invalid_host_warn_options.set_xla_gpu_execution_warn_stuck_timeout(
+        "not_a_duration");
+    EXPECT_THAT(
+        execute_with_options(*variant.proto, invalid_host_warn_options),
+        absl_testing::StatusIs(
+            absl::StatusCode::kInternal,
+            HasSubstr(
+                "Failed to parse non-negative XLA host execution warn stuck "
+                "timeout")));
+
+    DebugOptions invalid_host_timeout_options = valid_options;
+    invalid_host_timeout_options.set_xla_gpu_execution_terminate_timeout(
+        "not_a_duration");
+    EXPECT_THAT(
+        execute_with_options(*variant.proto, invalid_host_timeout_options),
+        absl_testing::StatusIs(
+            absl::StatusCode::kInternal,
+            HasSubstr(
+                "Failed to parse non-negative XLA host execution terminate "
+                "timeout")));
+
+    DebugOptions invalid_device_warn_options = valid_options;
+    invalid_device_warn_options.set_xla_gpu_device_execution_warn_stuck_timeout(
+        "not_a_duration");
+    EXPECT_THAT(
+        execute_with_options(*variant.proto, invalid_device_warn_options),
+        absl_testing::StatusIs(
+            absl::StatusCode::kInternal,
+            HasSubstr(
+                "Failed to parse non-negative XLA device execution warn stuck "
+                "timeout")));
+
+    DebugOptions invalid_device_timeout_options = valid_options;
+    invalid_device_timeout_options
+        .set_xla_gpu_device_execution_terminate_timeout("not_a_duration");
+    EXPECT_THAT(
+        execute_with_options(*variant.proto, invalid_device_timeout_options),
+        absl_testing::StatusIs(
+            absl::StatusCode::kInternal,
+            HasSubstr(
+                "Failed to parse non-negative XLA device execution terminate "
+                "timeout")));
+  }
+}
+
+TEST_F(GpuExecutableTest,
+       FromProtoValidatesDeviceIdentityAcrossFeatureExtensions) {
+  auto make_cuda_device = [](se::CudaComputeCapability cc) {
+    se::DeviceDescription desc;
+    desc.set_gpu_compute_capability(se::GpuComputeCapability(cc));
+    desc.set_driver_version({12, 8, 0});
+    desc.set_runtime_version({12, 8, 0});
+    return desc;
+  };
+
+  // Serialize an executable targeting sm_100f on a legacy sm_100a device.
+  se::DeviceDescription dev_100_legacy_accel =
+      make_cuda_device(se::CudaComputeCapability::B200Accelerated());
+  se::DeviceDescription dev_100_plain =
+      make_cuda_device(se::CudaComputeCapability(10, 0));
+  se::DeviceDescription dev_103 =
+      make_cuda_device(se::CudaComputeCapability(10, 3));
+  se::DeviceDescription dev_90 =
+      make_cuda_device(se::CudaComputeCapability::Hopper());
+
+  GpuExecutable::Params params;
+  params.executable = std::make_unique<ThunkExecutor>(ThunkSequence{});
+  params.device_description = dev_100_legacy_accel;
+  params.target_compute_capability = se::TargetGpuComputeCapability(
+      se::TargetCudaComputeCapability::BlackwellFamily());
+  params.module_name = "blackwell_family_target";
+  params.enable_debug_info_manager = false;
+  SetDummyBufferAssignment(params);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<GpuExecutable> exec,
+                       GpuExecutable::Create(std::move(params)));
+  ASSERT_OK_AND_ASSIGN(GpuExecutableProto proto, exec->ToProto());
+  EXPECT_THAT(
+      se::TargetGpuComputeCapability::FromProto(proto.gpu_compute_capability()),
+      absl_testing::IsOkAndHolds(se::TargetGpuComputeCapability(
+          se::TargetCudaComputeCapability::BlackwellFamily())));
+
+  // Exact (major, minor) devices match regardless of legacy feature_extension.
+  EXPECT_THAT(GpuExecutable::FromProto(proto, dev_100_plain, "CUDA",
+                                       GetDebugOptionsFromFlags()),
+              absl_testing::IsOk());
+  EXPECT_THAT(GpuExecutable::FromProto(proto, dev_100_legacy_accel, "CUDA",
+                                       GetDebugOptionsFromFlags()),
+              absl_testing::IsOk());
+
+  // Different minor, different major, or different vendor must be rejected.
+  EXPECT_THAT(GpuExecutable::FromProto(proto, dev_103, "CUDA",
+                                       GetDebugOptionsFromFlags()),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(GpuExecutable::FromProto(proto, dev_90, "CUDA",
+                                       GetDebugOptionsFromFlags()),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+
+  se::DeviceDescription rocm_dev;
+  rocm_dev.set_gpu_compute_capability(
+      se::GpuComputeCapability(se::RocmComputeCapability("gfx942")));
+  EXPECT_THAT(GpuExecutable::FromProto(proto, rocm_dev, "ROCM",
+                                       GetDebugOptionsFromFlags()),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Verify SM 12.0 (rtx6000pro-style kNone target) loads on both 12.0 and
+  // legacy 12.0a devices, while rejecting 12.1.
+  se::DeviceDescription dev_120_legacy_accel =
+      make_cuda_device(se::CudaComputeCapability(
+          12, 0,
+          se::CudaComputeCapability::FeatureExtension::kAcceleratedFeatures));
+  se::DeviceDescription dev_120_plain =
+      make_cuda_device(se::CudaComputeCapability(12, 0));
+  se::DeviceDescription dev_121 =
+      make_cuda_device(se::CudaComputeCapability(12, 1));
+
+  GpuExecutable::Params params_120;
+  params_120.executable = std::make_unique<ThunkExecutor>(ThunkSequence{});
+  params_120.device_description = dev_120_legacy_accel;
+  params_120.target_compute_capability = se::TargetGpuComputeCapability(
+      se::TargetCudaComputeCapability::Create<12, 0>());
+  params_120.module_name = "sm120_base_target";
+  params_120.enable_debug_info_manager = false;
+  SetDummyBufferAssignment(params_120);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<GpuExecutable> exec_120,
+                       GpuExecutable::Create(std::move(params_120)));
+  ASSERT_OK_AND_ASSIGN(GpuExecutableProto proto_120, exec_120->ToProto());
+  EXPECT_THAT(GpuExecutable::FromProto(proto_120, dev_120_plain, "CUDA",
+                                       GetDebugOptionsFromFlags()),
+              absl_testing::IsOk());
+  EXPECT_THAT(GpuExecutable::FromProto(proto_120, dev_120_legacy_accel, "CUDA",
+                                       GetDebugOptionsFromFlags()),
+              absl_testing::IsOk());
+  EXPECT_THAT(GpuExecutable::FromProto(proto_120, dev_121, "CUDA",
+                                       GetDebugOptionsFromFlags()),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_F(GpuExecutableTest, ExecuteChecksDeviceIdentityAcrossFeatureExtensions) {
+  if (!device_description().gpu_compute_capability().IsCuda()) {
+    GTEST_SKIP() << "CUDA-specific compute capability test.";
+  }
+  ASSERT_OK_AND_ASSIGN(
+      se::Platform * platform,
+      se::PlatformManager::PlatformWithId(stream_executor_platform_id()));
+
+  se::DeviceDescription dev_100;
+  dev_100.set_gpu_compute_capability(
+      se::GpuComputeCapability(se::CudaComputeCapability(10, 0)));
+
+  GpuExecutable::Params params;
+  params.module_name = "execute_cc_check";
+  params.executable = std::make_unique<ThunkExecutor>(ThunkSequence{});
+  params.device_description = dev_100;
+  params.target_compute_capability = se::TargetGpuComputeCapability(
+      se::TargetCudaComputeCapability::BlackwellFamily());
+  params.enable_debug_info_manager = false;
+  SetDummyBufferAssignment(params);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<GpuExecutable> exec,
+                       GpuExecutable::Create(std::move(params)));
+
+  auto run_on_cc = [&](se::CudaComputeCapability stream_cc) {
+    se::MockStreamExecutor executor;
+    se::MockStream stream;
+    SetUpMockStream(platform, se::GpuComputeCapability(stream_cc), executor,
+                    stream);
+    FakeDeviceAddressAllocator allocator(platform);
+    DeviceAssignment device_assn(/*replica_count=*/1, /*computation_count=*/1);
+    device_assn(0, 0) = 0;
+    ExecutableRunOptions exec_run_options;
+    exec_run_options.set_stream(&stream);
+    exec_run_options.set_allocator(&allocator);
+    exec_run_options.set_device_assignment(&device_assn);
+    exec_run_options.set_run_id(RunId(1));
+    ServiceExecutableRunOptions run_opts(exec_run_options);
+    return exec->ExecuteAsyncOnStream(&run_opts, std::vector<ExecutionInput>{});
+  };
+
+  EXPECT_THAT(run_on_cc(se::CudaComputeCapability(10, 0)),
+              absl_testing::IsOk());
+  EXPECT_THAT(run_on_cc(se::CudaComputeCapability::B200Accelerated()),
+              absl_testing::IsOk());
+  EXPECT_THAT(run_on_cc(se::CudaComputeCapability(10, 3)),
+              absl_testing::StatusIs(absl::StatusCode::kInternal));
+  EXPECT_THAT(run_on_cc(se::CudaComputeCapability::Hopper()),
+              absl_testing::StatusIs(absl::StatusCode::kInternal));
+}
 int64_t BufferSizeBytes(const BufferValue& buffer) {
   return ShapeUtil::ByteSizeOf(buffer.shape(), sizeof(void*));
 }

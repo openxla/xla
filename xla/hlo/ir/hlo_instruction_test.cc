@@ -30,6 +30,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "xla/comparison_util.h"
 #include "xla/frontend_attributes.h"
@@ -254,6 +255,119 @@ TEST_F(HloInstructionTest, DotBlockScalingAndSparsityToString) {
   EXPECT_EQ(
       dot->ToString(),
       R"(%dot = bf16[64,64]{1,0} dot(%lhs, %rhs, %lhs_scale, %lhs_indices), lhs_contracting_dims={1}, rhs_contracting_dims={0}, sparsity_config={lhs={sparsity=2x4 dimension=1 stride=1 idx=3}}, block_scaling_config={lhs={scale_idx=2 strides=1x32 steps=1x1}})");
+}
+
+TEST_F(HloInstructionTest, BlockScalingConfigToStringWithQuantizationConfig) {
+  BlockScalingConfig config;
+  config.mutable_lhs()->add_strides(0);
+  config.mutable_lhs()->add_strides(128);
+  config.mutable_lhs()->add_steps(0);
+  config.mutable_lhs()->add_steps(8);
+  config.mutable_lhs()->add_block_sizes(1);
+  config.mutable_lhs()->add_block_sizes(16);
+  config.mutable_lhs()->mutable_quantization_config()->set_scales_type(
+      F8E8M0FNU);
+  config.mutable_lhs()->mutable_quantization_config()->set_values_type(
+      F8E4M3FN);
+  config.mutable_lhs()->mutable_quantization_config()->set_computation_idx(0);
+  EXPECT_EQ(BlockScalingConfigToString(config),
+            "lhs={strides=0x128 steps=0x8 block_sizes=1x16 "
+            "quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn "
+            "computation_idx=0}}");
+}
+
+TEST_F(HloInstructionTest,
+       BlockQuantizedConvolutionCanonicalFingerprintCloneAndIdentical) {
+  constexpr absl::string_view kHloA = R"(
+HloModule m_a
+%scale_alpha (amax: bf16[]) -> bf16[] {
+  ROOT %amax = bf16[] parameter(0)
+}
+ENTRY %main {
+  %input = bf16[16,256] parameter(0)
+  %filter = f8e4m3fn[256,16] parameter(1)
+  ROOT %conv = f32[16,16] convolution(%input, %filter),
+    dim_labels=bf_io->bf,
+    block_scaling_config={lhs={block_sizes=1x256 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_alpha}}}
+})";
+  constexpr absl::string_view kHloB = R"(
+HloModule m_b
+%scale_beta (amax: bf16[]) -> bf16[] {
+  ROOT %amax = bf16[] parameter(0)
+}
+ENTRY %main {
+  %input = bf16[16,256] parameter(0)
+  %filter = f8e4m3fn[256,16] parameter(1)
+  ROOT %conv = f32[16,16] convolution(%input, %filter),
+    dim_labels=bf_io->bf,
+    block_scaling_config={lhs={block_sizes=1x256 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_beta}}}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module_a,
+                       ParseAndReturnVerifiedModule(kHloA));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module_b,
+                       ParseAndReturnVerifiedModule(kHloB));
+
+  // Canonical() on the entry computation / convolution and module Fingerprint()
+  // must ignore scale_fn computation names.
+  EXPECT_EQ(
+      module_a->entry_computation()->ToString(HloPrintOptions::Canonical()),
+      module_b->entry_computation()->ToString(HloPrintOptions::Canonical()));
+  EXPECT_EQ(module_a->ToString(HloPrintOptions::Fingerprint()),
+            module_b->ToString(HloPrintOptions::Fingerprint()));
+
+  const HloInstruction* conv_a =
+      module_a->entry_computation()->root_instruction();
+  const HloInstruction* conv_b =
+      module_b->entry_computation()->root_instruction();
+  EXPECT_TRUE(conv_a->Identical(
+      *conv_b,
+      [](const HloInstruction* a, const HloInstruction* b) {
+        return ShapeUtil::Equal(a->shape(), b->shape());
+      },
+      [](const HloComputation* a, const HloComputation* b) {
+        return a->Equal(*b, /*is_layout_sensitive=*/true);
+      }));
+
+  // Different scale_fn bodies make Identical() return false.
+  constexpr absl::string_view kHloC = R"(
+HloModule m_c
+%scale_gamma (amax: bf16[]) -> bf16[] {
+  %amax = bf16[] parameter(0)
+  %two = bf16[] constant(2.0)
+  ROOT %out = bf16[] multiply(%amax, %two)
+}
+ENTRY %main {
+  %input = bf16[16,256] parameter(0)
+  %filter = f8e4m3fn[256,16] parameter(1)
+  ROOT %conv = f32[16,16] convolution(%input, %filter),
+    dim_labels=bf_io->bf,
+    block_scaling_config={lhs={block_sizes=1x256 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_gamma}}}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module_c,
+                       ParseAndReturnVerifiedModule(kHloC));
+  const HloInstruction* conv_c =
+      module_c->entry_computation()->root_instruction();
+  EXPECT_FALSE(conv_a->Identical(
+      *conv_c,
+      [](const HloInstruction* a, const HloInstruction* b) {
+        return ShapeUtil::Equal(a->shape(), b->shape());
+      },
+      [](const HloComputation* a, const HloComputation* b) {
+        return a->Equal(*b, /*is_layout_sensitive=*/true);
+      }));
+
+  // Cloning preserves and remaps called_computations into the cloned module.
+  std::unique_ptr<HloModule> cloned = module_a->Clone();
+  const HloInstruction* cloned_conv =
+      cloned->entry_computation()->root_instruction();
+  ASSERT_EQ(cloned_conv->called_computations().size(), 1);
+  EXPECT_EQ(cloned_conv->called_computations()[0]->parent(), cloned.get());
+  EXPECT_NE(cloned_conv->called_computations()[0],
+            conv_a->called_computations()[0]);
+
+  // RemoveUnusedComputations retains the convolution's scale_fn.
+  ASSERT_OK(cloned->RemoveUnusedComputations());
+  EXPECT_EQ(cloned->computation_count(), 2);
 }
 
 TEST_F(HloInstructionTest, GetStackTraceStringFromStackFrameId) {
@@ -612,6 +726,68 @@ TEST_F(HloInstructionTest, DeriveComputeTypeAttribute) {
   HloConstantInstruction instr1(ShapeUtil::MakeShape(U32, {3, 2}));
   instr0.SetupDerivedInstruction(&instr1);
   EXPECT_FALSE(instr1.has_frontend_attributes());
+}
+
+TEST_F(HloInstructionTest, BackendConfigContentIdChangesWithBackendConfig) {
+  auto set_algorithm = [](HloInstruction& instr,
+                          PrecisionConfig::Algorithm algorithm) {
+    return instr.MutateBackendConfig<PrecisionConfig>(
+        [algorithm](PrecisionConfig* config) {
+          config->set_algorithm(algorithm);
+          return absl::OkStatus();
+        });
+  };
+  HloConstantInstruction instr(ShapeUtil::MakeShape(U32, {3, 2}));
+  PrecisionConfig config;
+  config.set_algorithm(PrecisionConfig::ALG_DOT_F16_F16_F32);
+  ASSERT_OK(instr.set_backend_config(config));
+  const uint64_t initial_id = instr.backend_config_content_id();
+  EXPECT_EQ(instr.backend_config_content_id(), initial_id);
+
+  HloConstantInstruction sharing(ShapeUtil::MakeShape(U32, {3, 2}));
+  sharing.CopyBackendConfigFrom(&instr);
+  EXPECT_EQ(sharing.backend_config_content_id(), initial_id);
+
+  // A shared backend config is copied before it is mutated.
+  ASSERT_OK(set_algorithm(instr, PrecisionConfig::ALG_DOT_BF16_BF16_F32));
+  const uint64_t copied_id = instr.backend_config_content_id();
+  EXPECT_NE(copied_id, initial_id);
+  EXPECT_EQ(sharing.backend_config_content_id(), initial_id);
+
+  // An unshared backend config is mutated in place.
+  ASSERT_OK(set_algorithm(instr, PrecisionConfig::ALG_DOT_F16_F16_F16));
+  const uint64_t in_place_id = instr.backend_config_content_id();
+  EXPECT_NE(in_place_id, copied_id);
+
+  instr.set_raw_backend_config_string("{}");
+  EXPECT_NE(instr.backend_config_content_id(), in_place_id);
+}
+
+TEST_F(HloInstructionTest, BackendConfigContentIdsAreUniqueAcrossModules) {
+  constexpr absl::string_view kHlo = R"(
+HloModule m
+ENTRY e {
+  p = f32[2] parameter(0)
+  ROOT c = f32[2] custom-call(p), custom_call_target="t", backend_config="a"
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> other_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  const HloInstruction* call = module->entry_computation()->root_instruction();
+  const HloInstruction* other_call =
+      other_module->entry_computation()->root_instruction();
+  // Ids are not drawn per module: memos keyed by them stay correct when
+  // instructions move between modules.
+  EXPECT_NE(call->backend_config_content_id(),
+            other_call->backend_config_content_id());
+
+  // A clone in another module shares the backend config, and with it the id.
+  std::unique_ptr<HloModule> clone = module->Clone();
+  EXPECT_EQ(clone->entry_computation()
+                ->root_instruction()
+                ->backend_config_content_id(),
+            call->backend_config_content_id());
 }
 
 TEST_F(HloInstructionTest, CloneImplScheduledAsyncOp) {
@@ -1418,6 +1594,367 @@ ENTRY main {
   //    `small` with `small_done` and not get diverted into `w` along `{0, 0}`.
   EXPECT_EQ(small->async_chain_done(), small_done);
   EXPECT_EQ(small_done->async_chain_start(), small);
+}
+
+TEST_F(HloInstructionTest, AsyncChainStartMemoizesDeepWhileDiamond) {
+  // Each while loop branches to its operand twice during backward traversal:
+  // once through `body` root -> parameter -> while operand, and once directly
+  // through the while operand. Chaining `kDepth` loops without permanent
+  // `(instruction, ShapeIndex)` memoization explores 2^kDepth paths before
+  // reaching `start` on operand 0 of the rebuilt context tuple `ctx`.
+  // `async_chain_start()` does not expose a predicate callback for a visit
+  // counter, so keep depth high enough that a memoization regression cannot
+  // silently pass within the test runtime.
+  constexpr int kDepth = 45;
+  std::string hlo = R"(
+HloModule test
+
+async_comp {
+  p0 = f32[] parameter(0)
+  ROOT r = f32[] copy(p0)
+}
+
+cond {
+  p = (s32[], f32[]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  n = s32[] constant(4)
+  ROOT lt = pred[] compare(i, n), direction=LT
+}
+)";
+  for (int i = 0; i < kDepth; ++i) {
+    absl::StrAppend(&hlo, "\nbody_", i, R"( {
+  p = (s32[], f32[]) parameter(0)
+  idx = s32[] get-tuple-element(p), index=0
+  val = f32[] get-tuple-element(p), index=1
+  ROOT r = (s32[], f32[]) tuple(idx, val)
+}
+)");
+  }
+  absl::StrAppend(&hlo, R"(
+ENTRY main {
+  p0 = f32[] parameter(0)
+  zero = s32[] constant(0)
+  start = ((f32[]), f32[], s32[]) async-start(p0), calls=async_comp
+  start_ops = (f32[]) get-tuple-element(start), index=0
+  w_init = (s32[], f32[]) tuple(zero, p0)
+)");
+  for (int i = 0; i < kDepth; ++i) {
+    const std::string prev = (i == 0) ? "w_init" : absl::StrCat("w_", i - 1);
+    absl::StrAppend(&hlo, "  w_", i, " = (s32[], f32[]) while(", prev,
+                    "), condition=cond, body=body_", i, "\n");
+  }
+  absl::StrAppend(&hlo, "  dead_val = f32[] get-tuple-element(w_", kDepth - 1,
+                  R"(), index=1
+  ctx = ((f32[]), f32[], s32[]) tuple(start_ops, dead_val, zero)
+  done = f32[] async-done(ctx)
+  ROOT r = f32[] copy(done)
+}
+)");
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo));
+  auto* start =
+      Cast<HloAsyncInstruction>(FindInstruction(module.get(), "start"));
+  auto* done = Cast<HloAsyncInstruction>(FindInstruction(module.get(), "done"));
+  EXPECT_EQ(done->async_chain_start(), start);
+  EXPECT_EQ(start->async_chain_done(), done);
+}
+
+TEST_F(HloInstructionTest, AsyncChainStartThroughLoopCarriedSlotShift) {
+  // The while body shifts async context slot {1} into slot {0} each iteration.
+  // Backward traversal from `done` visits `(p, {0})`, misses on `dummy` in
+  // `init{0}`, follows the body root backedge to `slot1`, and must re-enter
+  // `p` at `{1}` to resolve `init_start`.
+  constexpr absl::string_view kHlo = R"(
+HloModule test
+
+async_comp {
+  p0 = f32[2,4] parameter(0)
+  ROOT r = f32[2,4] copy(p0)
+}
+
+body {
+  p = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) parameter(0)
+  slot0 = ((f32[2,4]), f32[2,4], s32[]) get-tuple-element(p), index=0
+  slot1 = ((f32[2,4]), f32[2,4], s32[]) get-tuple-element(p), index=1
+  i = s32[] get-tuple-element(p), index=2
+  done = f32[2,4] async-done(slot0)
+  next_start = ((f32[2,4]), f32[2,4], s32[]) async-start(done), calls=async_comp
+  one = s32[] constant(1)
+  next_i = s32[] add(i, one)
+  ROOT t = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) tuple(slot1, next_start, next_i)
+}
+
+cond {
+  p = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) parameter(0)
+  i = s32[] get-tuple-element(p), index=2
+  n = s32[] constant(4)
+  ROOT lt = pred[] compare(i, n), direction=LT
+}
+
+ENTRY main {
+  buf = f32[2,4] parameter(0)
+  dummy = ((f32[2,4]), f32[2,4], s32[]) parameter(1)
+  zero = s32[] constant(0)
+  init_start = ((f32[2,4]), f32[2,4], s32[]) async-start(buf), calls=async_comp
+  init = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) tuple(dummy, init_start, zero)
+  w = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) while(init), condition=cond, body=body
+  epi_slot1 = ((f32[2,4]), f32[2,4], s32[]) get-tuple-element(w), index=1
+  ROOT epi_done = f32[2,4] async-done(epi_slot1)
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  auto* init_start =
+      Cast<HloAsyncInstruction>(FindInstruction(module.get(), "init_start"));
+  auto* next_start =
+      Cast<HloAsyncInstruction>(FindInstruction(module.get(), "next_start"));
+  auto* done = Cast<HloAsyncInstruction>(FindInstruction(module.get(), "done"));
+  auto* epi_done =
+      Cast<HloAsyncInstruction>(FindInstruction(module.get(), "epi_done"));
+  EXPECT_EQ(done->async_chain_start(), init_start);
+  EXPECT_EQ(epi_done->async_chain_start(), next_start);
+  // Forward chain traversal follows users without entering while bodies, so
+  // `init_start` does not pair forward to `done` (leaving `done` out of its
+  // own `GetAsyncChain()`).
+  EXPECT_EQ(init_start->async_chain_done(), nullptr);
+  EXPECT_THAT(done->GetAsyncChain(), ElementsAre(init_start));
+}
+
+TEST_F(HloInstructionTest, AsyncChainStartThroughAsymmetricNestedTuple) {
+  constexpr absl::string_view kHlo = R"(
+HloModule test
+
+async_comp {
+  p0 = f32[] parameter(0)
+  ROOT r = f32[] copy(p0)
+}
+
+ENTRY main {
+  p0 = f32[] parameter(0)
+  zero = s32[] constant(0)
+  start = ((f32[]), f32[], s32[]) async-start(p0), calls=async_comp
+  pair = (((f32[]), f32[], s32[]), s32[]) tuple(start, zero)
+  outer = (f32[], (((f32[]), f32[], s32[]), s32[])) tuple(p0, pair)
+  inner = (((f32[]), f32[], s32[]), s32[]) get-tuple-element(outer), index=1
+  leaf = ((f32[]), f32[], s32[]) get-tuple-element(inner), index=0
+  ROOT done = f32[] async-done(leaf)
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  auto* start =
+      Cast<HloAsyncInstruction>(FindInstruction(module.get(), "start"));
+  auto* done = Cast<HloAsyncInstruction>(FindInstruction(module.get(), "done"));
+  EXPECT_EQ(done->async_chain_start(), start);
+}
+
+TEST_F(HloInstructionTest, AsyncChainStartMemoizesDistinctTupleSlots) {
+  // Failing at `(shared, {1})` via `from_slot1` must not block `(shared, {0})`
+  // via `from_slot0` when tracing `ctx`.
+  constexpr absl::string_view kHlo = R"(
+HloModule test
+
+async_comp {
+  p0 = f32[] parameter(0)
+  ROOT r = f32[] copy(p0)
+}
+
+ENTRY main {
+  p0 = f32[] parameter(0)
+  zero = s32[] constant(0)
+  start = ((f32[]), f32[], s32[]) async-start(p0), calls=async_comp
+  start_ops = (f32[]) get-tuple-element(start), index=0
+  shared = ((f32[]), f32[]) tuple(start_ops, p0)
+  from_slot0 = (f32[]) get-tuple-element(shared), index=0
+  from_slot1 = f32[] get-tuple-element(shared), index=1
+  ctx = ((f32[]), f32[], s32[]) tuple(from_slot0, from_slot1, zero)
+  ROOT done = f32[] async-done(ctx)
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  auto* start =
+      Cast<HloAsyncInstruction>(FindInstruction(module.get(), "start"));
+  auto* done = Cast<HloAsyncInstruction>(FindInstruction(module.get(), "done"));
+  EXPECT_EQ(done->async_chain_start(), start);
+}
+
+TEST_F(HloInstructionTest, AsyncChainStartTerminatesOnMalformedCyclicWhile) {
+  // Guards the IsValidReverseShapeIndex termination bound against unbounded
+  // LIFO ShapeIndex growth under `(instr, ShapeIndex)` memoization on
+  // unverified cyclic while bodies with mismatched tuple depths.
+  constexpr absl::string_view kHlo = R"(
+HloModule test
+
+body {
+  p = ((f32[])) parameter(0)
+  g = (f32[]) get-tuple-element(p), index=0
+  done = f32[] call-done(g)
+  ROOT r = (f32[]) get-tuple-element(p), index=0
+}
+
+cond {
+  p = ((f32[])) parameter(0)
+  ROOT c = pred[] constant(false)
+}
+
+ENTRY main {
+  init = ((f32[])) parameter(0)
+  ROOT w = ((f32[])) while(init), condition=cond, body=body
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kHlo));
+  auto* done = Cast<HloAsyncInstruction>(FindInstruction(module.get(), "done"));
+  EXPECT_EQ(done->async_chain_start(), nullptr);
+}
+
+TEST_F(HloInstructionTest,
+       AsyncChainStartAndWrappedComputationTerminateOnRotatingWhileCycle) {
+  // With explicit `calls=`, HloVerifier accepts a rotating `while` body whose
+  // `async-update` traces back to itself because `IsCarriedAcrossWhileLoop` is
+  // true. `async_chain_start()` must detect the cycle and return nullptr.
+  constexpr absl::string_view kWithCallsHlo = R"(
+HloModule test
+
+async_comp {
+  p0 = f32[2,4] parameter(0)
+  ROOT r = f32[2,4] copy(p0)
+}
+
+body {
+  p = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) parameter(0)
+  slot0 = ((f32[2,4]), f32[2,4], s32[]) get-tuple-element(p), index=0
+  slot1 = ((f32[2,4]), f32[2,4], s32[]) get-tuple-element(p), index=1
+  i = s32[] get-tuple-element(p), index=2
+  u0 = ((f32[2,4]), f32[2,4], s32[]) async-update(slot0), calls=async_comp
+  one = s32[] constant(1)
+  next_i = s32[] add(i, one)
+  ROOT t = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) tuple(slot1, u0, next_i)
+}
+
+cond {
+  p = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) parameter(0)
+  i = s32[] get-tuple-element(p), index=2
+  n = s32[] constant(4)
+  ROOT lt = pred[] compare(i, n), direction=LT
+}
+
+ENTRY main {
+  dummy0 = ((f32[2,4]), f32[2,4], s32[]) parameter(0)
+  dummy1 = ((f32[2,4]), f32[2,4], s32[]) parameter(1)
+  zero = s32[] constant(0)
+  init = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) tuple(dummy0, dummy1, zero)
+  w = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) while(init), condition=cond, body=body
+  ROOT epi_slot0 = ((f32[2,4]), f32[2,4], s32[]) get-tuple-element(w), index=0
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> with_calls_module,
+                       ParseAndReturnVerifiedModule(kWithCallsHlo));
+  auto* u0_with_calls =
+      Cast<HloAsyncInstruction>(FindInstruction(with_calls_module.get(), "u0"));
+  EXPECT_EQ(u0_with_calls->async_chain_start(), nullptr);
+  EXPECT_EQ(u0_with_calls->async_wrapped_computation(),
+            with_calls_module->GetComputationWithName("async_comp"));
+  EXPECT_THAT(u0_with_calls->GetAsyncChain(), IsEmpty());
+
+  // Without `calls=`, `async_wrapped_computation()` walks upstream producers
+  // and must return nullptr instead of hanging (causing HloVerifier to reject).
+  constexpr absl::string_view kNoCallsSelfLoopHlo = R"(
+HloModule test
+
+body {
+  p = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) parameter(0)
+  slot0 = ((f32[2,4]), f32[2,4], s32[]) get-tuple-element(p), index=0
+  slot1 = ((f32[2,4]), f32[2,4], s32[]) get-tuple-element(p), index=1
+  i = s32[] get-tuple-element(p), index=2
+  u0 = ((f32[2,4]), f32[2,4], s32[]) call-update(slot0)
+  one = s32[] constant(1)
+  next_i = s32[] add(i, one)
+  ROOT t = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) tuple(slot1, u0, next_i)
+}
+
+cond {
+  p = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) parameter(0)
+  i = s32[] get-tuple-element(p), index=2
+  n = s32[] constant(4)
+  ROOT lt = pred[] compare(i, n), direction=LT
+}
+
+ENTRY main {
+  dummy0 = ((f32[2,4]), f32[2,4], s32[]) parameter(0)
+  dummy1 = ((f32[2,4]), f32[2,4], s32[]) parameter(1)
+  zero = s32[] constant(0)
+  init = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) tuple(dummy0, dummy1, zero)
+  w = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) while(init), condition=cond, body=body
+  ROOT epi_slot0 = ((f32[2,4]), f32[2,4], s32[]) get-tuple-element(w), index=0
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> no_calls_module,
+                       ParseAndReturnUnverifiedModule(kNoCallsSelfLoopHlo));
+  auto* u0_no_calls =
+      Cast<HloAsyncInstruction>(FindInstruction(no_calls_module.get(), "u0"));
+  ASSERT_THAT(u0_no_calls->called_computations(), IsEmpty());
+  EXPECT_EQ(u0_no_calls->async_chain_start(), nullptr);
+  EXPECT_EQ(u0_no_calls->async_wrapped_computation(), nullptr);
+  EXPECT_THAT(verifier().Run(no_calls_module.get()),
+              absl_testing::StatusIs(absl::StatusCode::kInternal,
+                                     HasSubstr("wrapped async computation")));
+
+  // Two-update rotating cycle (`upd0 -> upd1 -> upd0`) with a downstream
+  // `call-done` lasso exercises the `visited` set guard (not just
+  // `producer == this`).
+  constexpr absl::string_view kNoCallsTwoCycleHlo = R"(
+HloModule test
+
+body {
+  p = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) parameter(0)
+  slot0 = ((f32[2,4]), f32[2,4], s32[]) get-tuple-element(p), index=0
+  slot1 = ((f32[2,4]), f32[2,4], s32[]) get-tuple-element(p), index=1
+  i = s32[] get-tuple-element(p), index=2
+  upd0 = ((f32[2,4]), f32[2,4], s32[]) call-update(slot0)
+  upd1 = ((f32[2,4]), f32[2,4], s32[]) call-update(slot1)
+  done = f32[2,4] call-done(upd0)
+  one = s32[] constant(1)
+  next_i = s32[] add(i, one)
+  ROOT t = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) tuple(upd1, upd0, next_i)
+}
+
+cond {
+  p = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) parameter(0)
+  i = s32[] get-tuple-element(p), index=2
+  n = s32[] constant(4)
+  ROOT lt = pred[] compare(i, n), direction=LT
+}
+
+ENTRY main {
+  dummy0 = ((f32[2,4]), f32[2,4], s32[]) parameter(0)
+  dummy1 = ((f32[2,4]), f32[2,4], s32[]) parameter(1)
+  zero = s32[] constant(0)
+  init = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) tuple(dummy0, dummy1, zero)
+  w = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) while(init), condition=cond, body=body
+  ROOT epi_slot0 = ((f32[2,4]), f32[2,4], s32[]) get-tuple-element(w), index=0
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> two_cycle_module,
+                       ParseAndReturnUnverifiedModule(kNoCallsTwoCycleHlo));
+  auto* cycle_upd0 = Cast<HloAsyncInstruction>(
+      FindInstruction(two_cycle_module.get(), "upd0"));
+  auto* cycle_done = Cast<HloAsyncInstruction>(
+      FindInstruction(two_cycle_module.get(), "done"));
+  ASSERT_THAT(cycle_upd0->called_computations(), IsEmpty());
+  EXPECT_EQ(cycle_upd0->async_chain_start(), nullptr);
+  EXPECT_EQ(cycle_upd0->async_wrapped_computation(), nullptr);
+  EXPECT_EQ(cycle_done->async_chain_start(), nullptr);
+  EXPECT_EQ(cycle_done->async_wrapped_computation(), nullptr);
 }
 
 TEST_F(HloInstructionTest, AsyncPredicates) {

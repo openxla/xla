@@ -27,6 +27,7 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/escaping.h"
@@ -71,31 +72,41 @@ namespace {
 
 using ::mlir::sdy::MeshAttr;
 
+// Returns a null MeshAttr if the mesh cannot be resolved from the
+// parsed xla.sdy.meshes frontend attribute.
 MeshAttr getSdyMeshAttr(mlir::sdy::TensorShardingAttr sharding,
                         std::optional<mlir::DictionaryAttr> sdy_meshes) {
   mlir::Attribute mesh_or_ref = sharding.getMeshOrRef();
   if (auto mesh = mlir::dyn_cast<MeshAttr>(mesh_or_ref); mesh != nullptr) {
     return mesh;
   }
-  if (sdy_meshes.has_value()) {
-    auto mesh_ref = mlir::cast<mlir::FlatSymbolRefAttr>(mesh_or_ref);
-    return mlir::cast<MeshAttr>(sdy_meshes->get(mesh_ref.getValue()));
+  if (sdy_meshes.has_value() && *sdy_meshes != nullptr) {
+    auto mesh_ref = mlir::dyn_cast<mlir::FlatSymbolRefAttr>(mesh_or_ref);
+    if (mesh_ref != nullptr) {
+      return mlir::dyn_cast_or_null<MeshAttr>(
+          sdy_meshes->get(mesh_ref.getValue()));
+    }
   }
 
-  CHECK(false) << "Mesh not found with name: "
-               << mlir::sdy::attributeToString(mesh_or_ref);
+  return nullptr;
 }
 
-OpSharding CreateOpShardingFromSdySharding(
+absl::StatusOr<OpSharding> CreateOpShardingFromSdySharding(
     mlir::sdy::TensorShardingAttr sdy_sharding,
     std::optional<mlir::DictionaryAttr> sdy_meshes,
     mlir::DictionaryAttr frontend_attrs) {
-  std::function<MeshAttr(mlir::sdy::TensorShardingAttr)> get_mesh_attr =
-      [&](mlir::sdy::TensorShardingAttr sharding) {
-        return getSdyMeshAttr(sharding, sdy_meshes);
-      };
-
-  return xla::sdy::convertToHloSharding(sdy_sharding, get_mesh_attr).ToProto();
+  // An unresolvable mesh reference is an InvalidArgument, matching
+  // FindMeshInFrontendAttributes.
+  MeshAttr mesh = getSdyMeshAttr(sdy_sharding, sdy_meshes);
+  if (mesh == nullptr) {
+    return InvalidArgument(
+        "Could not resolve mesh referenced by Shardy sharding: %s",
+        mlir::sdy::attributeToString(sdy_sharding.getMeshOrRef()));
+  }
+  return xla::sdy::convertToHloSharding(
+             sdy_sharding,
+             [mesh](mlir::sdy::TensorShardingAttr) { return mesh; })
+      .ToProto();
 }
 
 // Looks up a mesh in the module's frontend attributes.
@@ -135,13 +146,15 @@ absl::StatusOr<mlir::sdy::MeshAttr> FindMeshInFrontendAttributes(
                            failed_lookup_name);
   }
 
+  // A wrong-typed dictionary value leaves mesh_attr null and falls
+  // through to the InvalidArgument below.
   mlir::sdy::MeshAttr mesh_attr;
   if (auto mesh_val = parsed_dict.get(llvm::StringRef(
           failed_lookup_name.data(), failed_lookup_name.size()))) {
-    mesh_attr = mlir::cast<mlir::sdy::MeshAttr>(mesh_val);
+    mesh_attr = mlir::dyn_cast_or_null<mlir::sdy::MeshAttr>(mesh_val);
   } else if (parsed_dict.size() == 1) {
-    mesh_attr =
-        mlir::cast<mlir::sdy::MeshAttr>(parsed_dict.begin()->getValue());
+    mesh_attr = mlir::dyn_cast_or_null<mlir::sdy::MeshAttr>(
+        parsed_dict.begin()->getValue());
   }
 
   if (!mesh_attr) {
@@ -759,32 +772,69 @@ std::optional<xla::OriginalValueProto> ConvertOriginalValue(
   return original_value;
 }
 
-std::optional<xla::HloInputOutputAliasProto> ConvertInputOutputAlias(
-    llvm::ArrayRef<mlir::Attribute> aliasing) {
+absl::StatusOr<std::optional<xla::HloInputOutputAliasProto>>
+ConvertInputOutputAlias(llvm::ArrayRef<mlir::Attribute> aliasing) {
   if (aliasing.empty()) {
     return std::nullopt;
   }
 
   xla::HloInputOutputAliasProto input_output_alias_proto;
   for (auto attr : aliasing) {
-    auto entry_attr = mlir::cast<mlir::DictionaryAttr>(attr);
-    auto alias_attr = mlir::cast<mlir::DictionaryAttr>(entry_attr.get("alias"));
-    mlir::ArrayRef<int64_t> output_index =
-        mlir::cast<mlir::DenseI64ArrayAttr>(entry_attr.get("output_index"))
-            .asArrayRef();
-    mlir::ArrayRef<int64_t> parameter_index =
-        mlir::cast<mlir::DenseI64ArrayAttr>(alias_attr.get("parameter_index"))
-            .asArrayRef();
+    auto entry_attr = mlir::dyn_cast_or_null<mlir::DictionaryAttr>(attr);
+    if (!entry_attr) {
+      return absl::InvalidArgumentError(
+          "Expected DictionaryAttr entry in mhlo.input_output_alias.");
+    }
+    auto alias_attr =
+        mlir::dyn_cast_or_null<mlir::DictionaryAttr>(entry_attr.get("alias"));
+    if (!alias_attr) {
+      return absl::InvalidArgumentError(
+          "Expected DictionaryAttr for 'alias' in mhlo.input_output_alias.");
+    }
+    auto output_index_attr = mlir::dyn_cast_or_null<mlir::DenseI64ArrayAttr>(
+        entry_attr.get("output_index"));
+    if (!output_index_attr) {
+      return absl::InvalidArgumentError(
+          "Expected DenseI64ArrayAttr for 'output_index' in "
+          "mhlo.input_output_alias.");
+    }
+    auto parameter_index_attr = mlir::dyn_cast_or_null<mlir::DenseI64ArrayAttr>(
+        alias_attr.get("parameter_index"));
+    if (!parameter_index_attr) {
+      return absl::InvalidArgumentError(
+          "Expected DenseI64ArrayAttr for 'parameter_index' in "
+          "mhlo.input_output_alias.");
+    }
+    auto parameter_number_attr = mlir::dyn_cast_or_null<mlir::IntegerAttr>(
+        alias_attr.get("parameter_number"));
+    if (!parameter_number_attr ||
+        !parameter_number_attr.getType().isSignlessInteger(64)) {
+      return absl::InvalidArgumentError(
+          "Expected 64-bit signless IntegerAttr for 'parameter_number' in "
+          "mhlo.input_output_alias.");
+    }
+    int64_t parameter_number = parameter_number_attr.getInt();
+    if (parameter_number < 0) {
+      return absl::InvalidArgumentError(
+          "Expected non-negative 'parameter_number' in "
+          "mhlo.input_output_alias.");
+    }
+    auto kind_attr =
+        mlir::dyn_cast_or_null<mlir::StringAttr>(alias_attr.get("kind"));
+    if (!kind_attr) {
+      return absl::InvalidArgumentError(
+          "Expected StringAttr for 'kind' in mhlo.input_output_alias.");
+    }
+
+    mlir::ArrayRef<int64_t> output_index = output_index_attr.asArrayRef();
+    mlir::ArrayRef<int64_t> parameter_index = parameter_index_attr.asArrayRef();
     HloInputOutputAliasProto::AliasEntryProto entry;
     entry.mutable_output_shape_index()->Add(output_index.begin(),
                                             output_index.end());
-    entry.set_parameter_number(
-        mlir::cast<mlir::IntegerAttr>(alias_attr.get("parameter_number"))
-            .getInt());
+    entry.set_parameter_number(parameter_number);
     entry.mutable_parameter_shape_index()->Add(parameter_index.begin(),
                                                parameter_index.end());
-    mlir::StringRef kind =
-        mlir::cast<mlir::StringAttr>(alias_attr.get("kind")).getValue();
+    mlir::StringRef kind = kind_attr.getValue();
     if (kind == "may_alias") {
       entry.set_kind(xla::Kind::MAY_ALIAS);
     } else if (kind == "must_alias") {
@@ -858,7 +908,8 @@ absl::StatusOr<std::vector<int64_t>> ConvertMlirArrayAttrToInt64Array(
   return converted_array;
 }
 
-std::optional<xla::OpSharding> ExtractShardyArgShardingFromFrontendAttrs(
+absl::StatusOr<std::optional<xla::OpSharding>>
+ExtractShardyArgShardingFromFrontendAttrs(
     mlir::func::FuncOp function, int64_t arg_num,
     std::optional<mlir::DictionaryAttr> sdy_meshes) {
   if (mlir::DictionaryAttr arg_frontend_attrs =
@@ -877,7 +928,8 @@ std::optional<xla::OpSharding> ExtractShardyArgShardingFromFrontendAttrs(
   return std::nullopt;
 }
 
-std::optional<xla::OpSharding> ExtractShardyResultShardingFromFrontendAttrs(
+absl::StatusOr<std::optional<xla::OpSharding>>
+ExtractShardyResultShardingFromFrontendAttrs(
     mlir::func::FuncOp function, int64_t res_num,
     std::optional<mlir::DictionaryAttr> sdy_meshes) {
   // If the result has a sharding, then the result will come from a custom call

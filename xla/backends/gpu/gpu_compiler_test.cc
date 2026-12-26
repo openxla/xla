@@ -13,6 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include "xla/backends/gpu/gpu_compiler.h"
+
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
@@ -50,18 +52,26 @@ limitations under the License.
 #include "tsl/platform/regexp.h"
 #include "xla/autotune_cache.pb.h"
 #include "xla/autotune_results.pb.h"
-#include "xla/backends/core/autotuner/backends.pb.h"
-#include "xla/backends/core/autotuner/in_memory_store.h"
 #include "xla/backends/gpu/core/autotuner/autotuner_cache.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
+#include "xla/backends/gpu/core/metrics.h"
+#include "xla/backends/gpu/executable/gpu_executable.pb.h"
 #include "xla/backends/gpu/export_hlo.h"
 #include "xla/backends/gpu/ffi/ffi.h"
+#include "xla/backends/gpu/gpu_aot_compilation_options.h"
 #include "xla/backends/gpu/runtime/async_thunk.h"
+#include "xla/backends/gpu/runtime/collective_thunk.pb.h"
+#include "xla/backends/gpu/runtime/custom_kernel_thunk.h"
 #include "xla/backends/gpu/runtime/gpu_executable.h"
 #include "xla/backends/gpu/runtime/host_execute_thunk.h"
+#include "xla/backends/gpu/runtime/kernel_thunk.h"
 #include "xla/backends/gpu/runtime/thunk.h"
+#include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/runtime/thunk_executor.h"
 #include "xla/backends/gpu/tests/hlo_pjrt_gpu_test_base.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
+#include "xla/core/autotuner/backends.pb.h"
+#include "xla/core/autotuner/in_memory_store.h"
 #include "xla/error_spec.h"
 #include "xla/executable_run_options.h"
 #include "xla/ffi/api/c_api.h"
@@ -80,23 +90,24 @@ limitations under the License.
 #include "xla/literal.h"
 #include "xla/literal_util.h"
 #include "xla/primitive_util.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/compiled_module.h"
 #include "xla/service/compiler.h"
 #include "xla/service/device_assignment.h"
 #include "xla/service/executable.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/metrics.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/hlo_proto_util.h"
 #include "xla/service/hlo_runner_interface.h"
+#include "xla/service/llvm_compiler.h"
 #include "xla/service/llvm_ir/llvm_command_line_options.h"
 #include "xla/service/maybe_owning_device_address.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/service/service_executable_run_options.h"
 #include "xla/service/xla_debug_info_manager.h"
+#include "xla/service/xla_transform.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
@@ -130,6 +141,7 @@ namespace {
 
 namespace m = ::xla::match;
 
+using ::absl_testing::IsOkAndHolds;
 using ::testing::AssertionResult;
 using ::testing::Contains;
 using ::testing::Each;
@@ -1009,6 +1021,161 @@ ENTRY main {
   EXPECT_EQ(operand_1->operand(0)->opcode(), HloOpcode::kAllGatherDone);
 }
 
+// A scan-like loop whose state holds `zeros`, a loop-invariant broadcast of a
+// constant as JAX produces when it hoists a zero buffer out of a scan body.
+// ZEROS_USE computes `next_acc` from `acc` and `zeros`.
+constexpr absl::string_view kSinkBroadcastTemplate = R"(
+HloModule sink_broadcast
+
+condition {
+  state = (s32[], s32[], f32[128,128], f32[128,128]) parameter(0)
+  i = s32[] get-tuple-element(state), index=0
+  n = s32[] get-tuple-element(state), index=1
+  ROOT lt = pred[] compare(i, n), direction=LT
+}
+
+body {
+  state = (s32[], s32[], f32[128,128], f32[128,128]) parameter(0)
+  i = s32[] get-tuple-element(state), index=0
+  n = s32[] get-tuple-element(state), index=1
+  acc = f32[128,128] get-tuple-element(state), index=2
+  zeros = f32[128,128] get-tuple-element(state), index=3
+  one = s32[] constant(1)
+  next_i = s32[] add(i, one)
+  ZEROS_USE
+  ROOT out = (s32[], s32[], f32[128,128], f32[128,128]) tuple(next_i, n, next_acc, zeros)
+}
+
+ENTRY main {
+  n = s32[] parameter(0)
+  x = f32[128,128] parameter(1)
+  zero_i = s32[] constant(0)
+  zero_f = f32[] constant(0)
+  zeros = f32[128,128] broadcast(zero_f), dimensions={}
+  init = (s32[], s32[], f32[128,128], f32[128,128]) tuple(zero_i, n, x, zeros)
+  loop = (s32[], s32[], f32[128,128], f32[128,128]) while(init), condition=condition, body=body
+  ROOT result = f32[128,128] get-tuple-element(loop), index=2
+}
+)";
+
+class GpuCompilerWhileLoopSinkingTest : public GpuCompilerTest {
+ protected:
+  // Compiles the template with `zeros_use` and returns how many f32[128,128]
+  // buffers the while loop carries in its state.
+  absl::StatusOr<int64_t> CountCarriedBuffers(absl::string_view zeros_use,
+                                              bool sink_broadcasts) {
+    HloModuleConfig config = GetModuleConfigForTest();
+    config.mutable_debug_options()
+        .set_xla_gpu_experimental_while_loop_sink_broadcast_constants(
+            sink_broadcasts);
+    ABSL_ASSIGN_OR_RETURN(
+        std::unique_ptr<HloModule> module,
+        GetOptimizedModule(absl::StrReplaceAll(kSinkBroadcastTemplate,
+                                               {{"ZEROS_USE", zeros_use}}),
+                           config));
+    const HloInstruction* while_op =
+        FindInstruction(module.get(), HloOpcode::kWhile);
+    if (while_op == nullptr) {
+      return absl::NotFoundError("no while loop in the optimized module");
+    }
+    return absl::c_count_if(
+        while_op->shape().tuple_shapes(), [](const Shape& element) {
+          return ShapeUtil::Compatible(element,
+                                       ShapeUtil::MakeShape(F32, {128, 128}));
+        });
+  }
+};
+
+// `zeros` feeds an elementwise op, which can fuse the broadcast.
+constexpr absl::string_view kFusibleUse = R"(
+  t = f32[128,128] tanh(acc)
+  next_acc = f32[128,128] maximum(t, zeros))";
+
+// `zeros` is only the buffer of a dynamic-update-slice, so sinking it would
+// add a broadcast kernel to every iteration.
+constexpr absl::string_view kInPlaceUse = R"(
+  zero = s32[] constant(0)
+  row = f32[1,128] slice(acc), slice={[0:1], [0:128]}
+  dus = f32[128,128] dynamic-update-slice(zeros, row, i, zero)
+  next_acc = f32[128,128] add(acc, dus))";
+
+// As kInPlaceUse, but `zeros` reaches the dynamic-update-slice through a
+// transpose, which the hook looks through.
+constexpr absl::string_view kTransposedInPlaceUse = R"(
+  zero = s32[] constant(0)
+  zeros_t = f32[128,128] transpose(zeros), dimensions={1,0}
+  row = f32[1,128] slice(acc), slice={[0:1], [0:128]}
+  dus = f32[128,128] dynamic-update-slice(zeros_t, row, i, zero)
+  next_acc = f32[128,128] add(acc, dus))";
+
+// `zeros` is only read by a custom call, which takes the carried buffer as is.
+constexpr absl::string_view kCustomCallUse = R"(
+  cc = f32[128,128] custom-call(zeros, acc), custom_call_target="__xla_test_sliced_custom_call", api_version=API_VERSION_TYPED_FFI
+  next_acc = f32[128,128] add(acc, cc))";
+
+// `zeros` is only a dot operand. If the dot becomes a library call (cuBLAS or
+// hipBLASLt), it reads a materialized buffer, so the broadcast is kept.
+constexpr absl::string_view kDotUse = R"(
+  next_acc = f32[128,128] dot(acc, zeros), lhs_contracting_dims={1}, rhs_contracting_dims={0})";
+
+// `zeros` is only the input of a convolution, which becomes a library call
+// (MIOpen or cuDNN) that reads a materialized buffer, so the broadcast is kept.
+constexpr absl::string_view kConvolutionUse = R"(
+  input = f32[1,128,128,1] reshape(zeros)
+  k = f32[3,3] slice(acc), slice={[0:3], [0:3]}
+  kernel = f32[3,3,1,1] reshape(k)
+  conv = f32[1,128,128,1] convolution(input, kernel), window={size=3x3 pad=1_1x1_1}, dim_labels=b01f_01io->b01f
+  c = f32[128,128] reshape(conv)
+  next_acc = f32[128,128] add(acc, c))";
+
+// `zeros` is updated in place, but an add also reads it and can fuse it.
+constexpr absl::string_view kInPlaceAndFusibleUse = R"(
+  zero = s32[] constant(0)
+  row = f32[1,128] slice(acc), slice={[0:1], [0:128]}
+  dus = f32[128,128] dynamic-update-slice(zeros, row, i, zero)
+  sum = f32[128,128] add(acc, zeros)
+  next_acc = f32[128,128] add(sum, dus))";
+
+TEST_F(GpuCompilerWhileLoopSinkingTest, SinksFusibleBroadcastWithFlag) {
+  EXPECT_THAT(CountCarriedBuffers(kFusibleUse, false),
+              absl_testing::IsOkAndHolds(2));
+  EXPECT_THAT(CountCarriedBuffers(kFusibleUse, true),
+              absl_testing::IsOkAndHolds(1));
+}
+
+TEST_F(GpuCompilerWhileLoopSinkingTest, KeepsBroadcastNoUseCanFuse) {
+  for (absl::string_view use : {kInPlaceUse, kTransposedInPlaceUse,
+                                kCustomCallUse, kDotUse, kConvolutionUse}) {
+    SCOPED_TRACE(use);
+    EXPECT_THAT(CountCarriedBuffers(use, true), absl_testing::IsOkAndHolds(2));
+  }
+}
+
+TEST_F(GpuCompilerWhileLoopSinkingTest, SinksBroadcastWithOneFusibleUse) {
+  EXPECT_THAT(CountCarriedBuffers(kInPlaceAndFusibleUse, true),
+              absl_testing::IsOkAndHolds(1));
+}
+
+TEST_F(GpuCompilerWhileLoopSinkingTest, MatchesReferenceWithFlag) {
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_while_loop_sink_broadcast_constants(true);
+  for (absl::string_view use : {kFusibleUse, kInPlaceUse}) {
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> module,
+        ParseAndReturnVerifiedModule(
+            absl::StrReplaceAll(kSinkBroadcastTemplate, {{"ZEROS_USE", use}}),
+            config));
+    Literal n = LiteralUtil::CreateR0<int32_t>(3);
+    ASSERT_OK_AND_ASSIGN(Literal x, LiteralUtil::CreateRandomLiteral<F32>(
+                                        ShapeUtil::MakeShape(F32, {128, 128}),
+                                        /*mean=*/0.0f, /*stddev=*/1.0f));
+    const std::vector<const Literal*> arguments = {&n, &x};
+    EXPECT_TRUE(
+        RunAndCompare(std::move(module), arguments, ErrorSpec{1e-4, 1e-4}));
+  }
+}
+
 TEST_F(GpuCompilerTest,
        CublasF8NumericallySameWithTritonFallbackAndWithoutTriton) {
   if (!get_cuda_cc().IsAtLeastHopper()) {
@@ -1116,6 +1283,61 @@ TEST_F(CublasPaddingTest, PadsBf16DotsFromDotAlgorithmRewriter) {
           algorithm=dot_bf16_bf16_f32
     })",
                              "bf16[64,64]{1,0} pad(", config);
+}
+
+TEST_F(GpuCompilerTest, FissionedSiblingGemmsShareOnePrologueFusion) {
+  if (device_description().gpu_compute_capability().IsCuda() &&
+      !get_cuda_cc().IsAtLeastAmpere()) {
+    GTEST_SKIP() << "GemmFusion requires Ampere+ to run.";
+  }
+  constexpr absl::string_view kHlo = R"(
+    ENTRY e {
+      p0 = f16[128,256]{1,0} parameter(0)
+      scale = f16[256]{0} parameter(1)
+      w0 = f16[256,512]{1,0} parameter(2)
+      w1 = f16[256,512]{1,0} parameter(3)
+      b = f16[128,256]{1,0} broadcast(scale), dimensions={1}
+      m = f16[128,256]{1,0} multiply(p0, b)
+      d0 = f16[128,512]{1,0} dot(m, w0),
+          lhs_contracting_dims={1}, rhs_contracting_dims={0}
+      d1 = f16[128,512]{1,0} dot(m, w1),
+          lhs_contracting_dims={1}, rhs_contracting_dims={0}
+      ROOT t = (f16[128,512]{1,0}, f16[128,512]{1,0}) tuple(d0, d1)
+    })";
+  HloModuleConfig config = GetModuleConfigForTest();
+  DebugOptions& debug_options = config.mutable_debug_options();
+  // Keeps the two dots apart, so that each gets its own GEMM fusion with its
+  // own copy of the multiply.
+  debug_options.set_xla_gpu_dot_merger_threshold_mb(0);
+  debug_options.clear_xla_config_assigner_backends();
+  debug_options.add_xla_config_assigner_backends(
+      device_description().gpu_compute_capability().IsRocm()
+          ? autotuner::Backend::HIPBLASLT_FISSION
+          : autotuner::Backend::CUBLASLT_FISSION);
+  debug_options.add_xla_config_assigner_backends(
+      autotuner::Backend::NATIVE_EMITTER);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> optimized_module,
+                       GetOptimizedModule(kHlo, config));
+  const HloComputation* entry = optimized_module->entry_computation();
+  EXPECT_EQ(absl::c_count_if(entry->instructions(),
+                             [](const HloInstruction* instr) {
+                               return instr->opcode() == HloOpcode::kCustomCall;
+                             }),
+            2)
+      << optimized_module->ToString();
+  EXPECT_EQ(
+      absl::c_count_if(entry->instructions(),
+                       [](const HloInstruction* instr) {
+                         return instr->opcode() == HloOpcode::kFusion &&
+                                instr->fused_expression_root()->opcode() ==
+                                    HloOpcode::kMultiply;
+                       }),
+      1)
+      << optimized_module->ToString();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo, config));
+  EXPECT_TRUE(RunAndCompare(std::move(module), ErrorSpec{1e-2, 1e-2}));
 }
 
 class FloatNormalizationTest : public GpuCompilerTest,
@@ -1711,6 +1933,13 @@ TEST_F(PassOrderTest,
       /*other_pass_regex=*/"comparison-expander");
 }
 
+TEST_F(PassOrderTest, EighExpanderRunsBeforeSortRewriterAndComparisonExpander) {
+  VerifyPassOrder(/*first_pass_regex=*/"eigh_expander",
+                  /*last_pass_regex=*/"sort-rewriter");
+  VerifyPassOrder(/*first_pass_regex=*/"eigh_expander",
+                  /*last_pass_regex=*/"comparison-expander");
+}
+
 TEST_F(PassOrderTest,
        AllGatherDynamicSliceSimplifierRunsAfterAllGatherOptimizer) {
   VerifyPassOrder(
@@ -2216,6 +2445,8 @@ enum class TopKImpl {
   kCustomKernel,           // Custom GPU kernel
   kSelectK,                // raft::select_k
   kSort,                   // Fallback Sort+Slice
+  kSelectKWithU32Adapter,  // pack_to_u32 + raft::select_k(u32) +
+                           // unpack_from_u32
   kSelectKWithU64Adapter,  // pack_to_u64 + raft::select_k(u64) +
                            // unpack_from_u64
   kSortWithS32Adapter      // pack_to_s32 + Sort(s32)+Slice + unpack_from_s32
@@ -2247,6 +2478,7 @@ class GpuCompilerSelectKTest
     bool is_oneapi = device_description().gpu_compute_capability().IsOneAPI();
 
     if (is_rocm && (expected_impl == TopKImpl::kSelectK ||
+                    expected_impl == TopKImpl::kSelectKWithU32Adapter ||
                     expected_impl == TopKImpl::kSelectKWithU64Adapter)) {
       GTEST_SKIP() << "raft::select_k is not supported in ROCm.";
     }
@@ -2274,6 +2506,23 @@ class GpuCompilerSelectKTest
         std::unique_ptr<HloModule> compiled_module,
         compiler()->RunHloPasses(module->Clone(), /*executor=*/nullptr,
                                  compile_options));
+
+    std::optional<PrimitiveType> gpu_topk_element_type;
+    bool has_s32_sort = false;
+    for (const HloInstruction* inst :
+         compiled_module->entry_computation()->instructions()) {
+      if (inst->opcode() == HloOpcode::kCustomCall &&
+          inst->custom_call_target() == "__gpu$TopK") {
+        gpu_topk_element_type = inst->shape().tuple_shapes(0).element_type();
+      } else if ((inst->opcode() == HloOpcode::kSort ||
+                  (inst->opcode() == HloOpcode::kCustomCall &&
+                   inst->custom_call_target() ==
+                       "xla.gpu.ext.cub_sort_keys")) &&
+                 inst->operand_count() == 1 &&
+                 inst->operand(0)->shape().element_type() == S32) {
+        has_s32_sort = true;
+      }
+    }
 
     ASSERT_OK_AND_ASSIGN(
         std::unique_ptr<Executable> executable,
@@ -2347,16 +2596,34 @@ class GpuCompilerSelectKTest
         break;
       }
 
+      case TopKImpl::kSelectKWithU32Adapter:
+        EXPECT_EQ(gpu_topk_element_type, U32);
+        EXPECT_THAT(kinds, ElementsAre(Thunk::Kind::kCustomKernel,
+                                       Thunk::Kind::kCustomCall,
+                                       Thunk::Kind::kCustomKernel));
+        break;
+
       case TopKImpl::kSelectKWithU64Adapter:
+        EXPECT_EQ(gpu_topk_element_type, U64);
         EXPECT_THAT(kinds, ElementsAre(Thunk::Kind::kCustomKernel,
                                        Thunk::Kind::kCustomCall,
                                        Thunk::Kind::kCustomKernel));
         break;
 
       case TopKImpl::kSortWithS32Adapter: {
-        EXPECT_THAT(kinds, ElementsAre(Thunk::Kind::kCustomKernel,
-                                       Thunk::Kind::kCustomKernel,
-                                       Thunk::Kind::kCustomKernel));
+        EXPECT_EQ(gpu_topk_element_type, std::nullopt);
+        EXPECT_TRUE(has_s32_sort);
+        EXPECT_THAT(kinds, AnyOf(ElementsAre(Thunk::Kind::kCommandBuffer),
+                                 ElementsAre(Thunk::Kind::kCustomKernel,
+                                             Thunk::Kind::kCustomKernel,
+                                             Thunk::Kind::kCustomKernel),
+                                 ElementsAre(Thunk::Kind::kCustomKernel,
+                                             Thunk::Kind::kCustomCall,
+                                             Thunk::Kind::kCustomKernel),
+                                 ElementsAre(Thunk::Kind::kCustomKernel,
+                                             Thunk::Kind::kCustomCall,
+                                             Thunk::Kind::kCustomKernel,
+                                             Thunk::Kind::kCustomKernel)));
         break;
       }
 
@@ -3257,19 +3524,72 @@ auto SelectKTestParams() {
                        TopKImpl::kSort},
       SelectKTestParam{"f32", 8, 65540, 1025, true, TopKImpl::kSort,
                        TopKImpl::kSort},
-      // bf16 and size < 2**16 - TopkDecomposer uses sort(s32) + slice.
-      SelectKTestParam{"bf16", 8, 1023, 4, false, TopKImpl::kSortWithS32Adapter,
-                       TopKImpl::kSortWithS32Adapter},
-      SelectKTestParam{"bf16", 8, 1023, 4, true, TopKImpl::kSortWithS32Adapter,
-                       TopKImpl::kSortWithS32Adapter},
-      SelectKTestParam{"bf16", 8, 1024, 4, false, TopKImpl::kSortWithS32Adapter,
-                       TopKImpl::kSortWithS32Adapter},
-      SelectKTestParam{"bf16", 8, 1024, 4, true, TopKImpl::kSortWithS32Adapter,
-                       TopKImpl::kSortWithS32Adapter},
-      SelectKTestParam{"bf16", 8, 1024, 16, false,
+      // bf16 and size < 2**16: unified GPU TopK pipeline using built-in
+      // CustomKernel, RAFT select_k(bf16) for unstable, RAFT select_k(u32) for
+      // stable, or packed sort(s32) fallback.
+      SelectKTestParam{"bf16", 8, 1023, 4, false, TopKImpl::kSelectK,
+                       TopKImpl::kSelectK},
+      SelectKTestParam{"bf16", 8, 1023, 4, true,
+                       TopKImpl::kSelectKWithU32Adapter,
+                       TopKImpl::kSelectKWithU32Adapter},
+      SelectKTestParam{"bf16", 8, 1024, 4, false, TopKImpl::kCustomKernel,
+                       TopKImpl::kCustomKernel},
+      SelectKTestParam{"bf16", 8, 1024, 4, true, TopKImpl::kCustomKernel,
+                       TopKImpl::kCustomKernel},
+      SelectKTestParam{"bf16", 8, 1024, 16, false, TopKImpl::kSelectK,
+                       TopKImpl::kSelectK},
+      SelectKTestParam{"bf16", 8, 1024, 16, true, TopKImpl::kCustomKernel,
+                       TopKImpl::kCustomKernel},
+      // Motivating SeerAttention BF16 shapes (b/589023697): [16, 504, 504] and
+      // [16, 1008, 1008] flattened to 2D with k = 16.
+      SelectKTestParam{"bf16", 8064, 504, 16, true,
+                       TopKImpl::kSelectKWithU32Adapter,
+                       TopKImpl::kSelectKWithU32Adapter},
+      SelectKTestParam{"bf16", 16128, 1008, 16, true,
+                       TopKImpl::kSelectKWithU32Adapter,
+                       TopKImpl::kSelectKWithU32Adapter},
+      // Stable select_k<U32> vs packed sort(s32) boundaries on H100 vs B200.
+      SelectKTestParam{"bf16", 8, 4096, 96, true,
+                       TopKImpl::kSelectKWithU32Adapter,
+                       TopKImpl::kSelectKWithU32Adapter},
+      SelectKTestParam{"bf16", 24, 4096, 128, true,
                        TopKImpl::kSortWithS32Adapter,
                        TopKImpl::kSortWithS32Adapter},
-      SelectKTestParam{"bf16", 8, 1024, 16, true, TopKImpl::kSortWithS32Adapter,
+      SelectKTestParam{"bf16", 256, 4096, 128, true,
+                       TopKImpl::kSortWithS32Adapter,
+                       TopKImpl::kSelectKWithU32Adapter},
+      SelectKTestParam{"bf16", 512, 4096, 128, true,
+                       TopKImpl::kSelectKWithU32Adapter,
+                       TopKImpl::kSelectKWithU32Adapter},
+      // Mutual exclusion: rejected by U32 on both H100 and B200 (would be
+      // accepted by U64 on both), so must fall back to packed sort(s32).
+      SelectKTestParam{"bf16", 64, 32768, 256, true,
+                       TopKImpl::kSortWithS32Adapter,
+                       TopKImpl::kSortWithS32Adapter},
+      SelectKTestParam{"bf16", 64, 8192, 512, true,
+                       TopKImpl::kSelectKWithU32Adapter,
+                       TopKImpl::kSelectKWithU32Adapter},
+      // Max 16-bit boundary (n = 65535) and k > 1024 fallback.
+      SelectKTestParam{"bf16", 64, 65535, 32, true,
+                       TopKImpl::kSelectKWithU32Adapter,
+                       TopKImpl::kSelectKWithU32Adapter},
+      SelectKTestParam{"bf16", 64, 65535, 1025, true,
+                       TopKImpl::kSortWithS32Adapter,
+                       TopKImpl::kSortWithS32Adapter},
+      // Unstable select_k<BF16> vs packed sort(s32) boundaries on H100 vs B200.
+      SelectKTestParam{"bf16", 8, 4096, 96, false, TopKImpl::kSelectK,
+                       TopKImpl::kSelectK},
+      SelectKTestParam{"bf16", 8, 4096, 128, false,
+                       TopKImpl::kSortWithS32Adapter,
+                       TopKImpl::kSortWithS32Adapter},
+      SelectKTestParam{"bf16", 1024, 4096, 128, false, TopKImpl::kSelectK,
+                       TopKImpl::kSortWithS32Adapter},
+      SelectKTestParam{"bf16", 2048, 1024, 128, false,
+                       TopKImpl::kSortWithS32Adapter, TopKImpl::kSelectK},
+      SelectKTestParam{"bf16", 32, 32768, 256, false, TopKImpl::kSelectK,
+                       TopKImpl::kSortWithS32Adapter},
+      SelectKTestParam{"bf16", 64, 65535, 1025, false,
+                       TopKImpl::kSortWithS32Adapter,
                        TopKImpl::kSortWithS32Adapter},
       // bf16 and size >= 2**16: H100 vs B200 boundaries across batch and n.
       SelectKTestParam{"bf16", 2, 65540, 64, true,
@@ -3314,10 +3634,9 @@ INSTANTIATE_TEST_SUITE_P(SelectKOrCustomKernel, GpuCompilerSelectKTest,
                          SelectKTestParams(), SelectKTestParamName);
 
 auto ApproxTopKSelectKTestParams() {
-  // Unlike HloOpcode::kTopK (where TopkDecomposer intercepts bf16 with
-  // N < 2**16 before TopkRewriter), approx_topk is lowered as sort + slice
-  // with a PARTIAL order comparator and rewritten directly into a TopK
-  // CustomCall by TopkRewriter for both f32 and bf16.
+  // approx_topk is lowered as sort + slice with a PARTIAL order comparator and
+  // rewritten directly into a TopK CustomCall by TopkRewriter for both f32 and
+  // bf16 (staying outside the TOTAL-order packed BF16 sort domain).
   return ::testing::Values(
       // dtype, batch, n, k, is_stable, expected_h100_impl, expected_b200_impl
       // Small n / small k (CustomKernel vs RAFT select_k vs Sort).
@@ -5107,6 +5426,254 @@ TEST_F(GpuCompilerTest,
 
 TEST_F(GpuCompilerTest, StreamAnnotatedLoopWithDynamicUpdateSliceIsCorrect) {
   EXPECT_TRUE(RunAndCompare(kStreamAnnotatedDusLoopHlo, ErrorSpec{0, 0}));
+}
+
+TEST_F(GpuCompilerTest, PostSchedulerTransformRejectsLayoutMismatch) {
+  class BreakLayoutTransform : public HloXlaTransform {
+   public:
+    BreakLayoutTransform() : HloXlaTransform("break_layout") {}
+    absl::StatusOr<bool> Transform(HloModule* module) override {
+      for (HloComputation* comp : module->computations()) {
+        for (HloInstruction* inst : comp->instructions()) {
+          if (inst->opcode() == HloOpcode::kAdd) {
+            *inst->mutable_shape()->mutable_layout() = Layout({0, 1});
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+  };
+
+  constexpr absl::string_view kHloText = R"(
+HloModule m
+ENTRY main {
+  p0 = f32[4,8]{1,0} parameter(0)
+  p1 = f32[4,8]{1,0} parameter(1)
+  ROOT add = f32[4,8]{1,0} add(p0, p1)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  RegisterHloXlaTransform(HloXlaTransform::PipelineStage::kPostScheduler,
+                          std::make_shared<BreakLayoutTransform>());
+  absl::Cleanup cleanup = [] { ClearHloXlaTransforms(); };
+
+  Compiler::CompileOptions compile_options;
+  compile_options.gpu_topology =
+      GetSingleDeviceGpuTopology(/*platform_version=*/"", gpu_target_config());
+  EXPECT_THAT(compiler()->RunBackend(std::move(module),
+                                     /*executor=*/nullptr, compile_options),
+              absl_testing::StatusIs(absl::StatusCode::kInternal,
+                                     HasSubstr("Fused computation shape")));
+}
+
+TEST_F(GpuCompilerTest, RunBackendConsolidatesSymmetricMemoryOptions) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule test, replica_count=2, is_scheduled=true
+
+    ENTRY main {
+      p = u32[2]{0} parameter(0)
+      ROOT permute = u32[2]{0} collective-permute(p), source_target_pairs={{0,1},{1,0}}
+    }
+  )hlo";
+  HloModuleConfig config = GetModuleConfigForTest(/*replica_count=*/2);
+  config.mutable_debug_options().set_xla_gpu_collective_permute_mode(
+      DebugOptions::COLLECTIVES_SYMMETRIC_MEMORY);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo, config));
+
+  Compiler::CompileOptions compile_options;
+  compile_options.gpu_topology =
+      GetSingleDeviceGpuTopology(/*platform_version=*/"", gpu_target_config());
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<Executable> executable,
+      compiler()->RunBackend(std::move(module), /*executor=*/nullptr,
+                             compile_options));
+  auto* gpu_exec = absl::down_cast<GpuExecutable*>(executable.get());
+  ASSERT_NE(gpu_exec, nullptr);
+  ASSERT_OK_AND_ASSIGN(GpuExecutableProto proto, gpu_exec->ToProto());
+  const CollectivePermuteThunkProto* permute_thunk = nullptr;
+  for (const ThunkProto& thunk : proto.thunks()) {
+    if (thunk.has_collective_permute_thunk()) {
+      permute_thunk = &thunk.collective_permute_thunk();
+      break;
+    }
+    if (thunk.has_async_start_thunk()) {
+      for (const ThunkProto& nested :
+           thunk.async_start_thunk().thunks().thunks()) {
+        if (nested.has_collective_permute_thunk()) {
+          permute_thunk = &nested.collective_permute_thunk();
+          break;
+        }
+      }
+    }
+  }
+  ASSERT_NE(permute_thunk, nullptr) << proto.ShortDebugString();
+  EXPECT_EQ(permute_thunk->collectives_mode(),
+            DebugOptions::COLLECTIVES_PRIVATE_MEMORY);
+  EXPECT_TRUE(permute_thunk->collective_config().use_symmetric_buffer());
+}
+
+std::string ExtractFirstKernelName(const GpuExecutable& gpu_exec) {
+  std::string name;
+  for (const auto& thunk : gpu_exec.thunk_executor().thunks()) {
+    thunk->Walk([&](const Thunk* nested) {
+      if (!name.empty()) {
+        return;
+      }
+      if (nested->kind() == Thunk::kCustomKernel) {
+        name = std::string(static_cast<const CustomKernelThunk*>(nested)
+                               ->custom_kernel_name());
+      } else if (nested->kind() == Thunk::kKernel) {
+        name = static_cast<const KernelThunk*>(nested)->kernel_name();
+      }
+    });
+    if (!name.empty()) {
+      break;
+    }
+  }
+  return name;
+}
+
+class GpuKernelCacheTest : public GpuCompilerTest {
+ protected:
+  struct CompileArgs {
+    std::optional<bool> enable_cache = std::nullopt;
+    const DebugOptions* debug_options = nullptr;
+    const GpuTargetConfig* target_config = nullptr;
+  };
+
+  absl::StatusOr<std::string> CompileNegate(absl::string_view op_name,
+                                            CompileArgs args) {
+    ABSL_ASSIGN_OR_RETURN(
+        std::unique_ptr<HloModule> module,
+        ParseAndReturnVerifiedModule(absl::Substitute(R"(
+HloModule m_$0, is_scheduled=true
+fused_comp { p0 = f32[4]{0} parameter(0) ROOT neg = f32[4]{0} negate(p0) }
+ENTRY main { p = f32[4]{0} parameter(0) ROOT $0 = f32[4]{0} fusion(p), kind=kLoop, calls=fused_comp }
+)",
+                                                      op_name)));
+    if (args.debug_options != nullptr) {
+      module->mutable_config().set_debug_options(*args.debug_options);
+    }
+    module->mutable_config()
+        .mutable_debug_options()
+        .clear_xla_gpu_enable_command_buffer();
+    DebugOptions debug_options = module->config().debug_options();
+    const GpuTargetConfig& target = args.target_config != nullptr
+                                        ? *args.target_config
+                                        : gpu_target_config();
+    GpuAotCompilationOptions gpu_options(compiler()->PlatformId());
+    gpu_options.set_gpu_topology(GetSingleDeviceGpuTopology("", target));
+    if (args.enable_cache.has_value()) {
+      gpu_options.set_enable_shared_kernel_cache(*args.enable_cache);
+    }
+    AotCompilationOptions plain_options(compiler()->PlatformId());
+    plain_options.set_gpu_topology(GetSingleDeviceGpuTopology("", target));
+    const AotCompilationOptions& aot_options =
+        args.enable_cache.has_value()
+            ? static_cast<const AotCompilationOptions&>(gpu_options)
+            : plain_options;
+    ABSL_ASSIGN_OR_RETURN(
+        std::vector<std::unique_ptr<CompiledModule>> aot_results,
+        compiler()->CompileAheadOfTime(std::move(module), aot_options));
+    if (aot_results.size() != 1) {
+      return absl::InternalError("Expected 1 AOT result");
+    }
+    ABSL_ASSIGN_OR_RETURN(
+        std::unique_ptr<Executable> exec,
+        std::move(*aot_results[0])
+            .LoadExecutable(compiler()->PlatformId(), target.device_description,
+                            debug_options));
+    return ExtractFirstKernelName(*absl::down_cast<GpuExecutable*>(exec.get()));
+  }
+};
+
+TEST_F(GpuKernelCacheTest, ReusesKernelAcrossModulesAndRespectsDebugOptions) {
+  EXPECT_THAT(CompileNegate("first_neg", {}),
+              IsOkAndHolds(HasSubstr("first_neg")));
+  EXPECT_THAT(CompileNegate("second_neg", {}),
+              IsOkAndHolds(HasSubstr("second_neg")));
+
+  ASSERT_OK_AND_ASSIGN(std::string cached_kernel,
+                       CompileNegate("cached_neg", {.enable_cache = true}));
+  EXPECT_THAT(cached_kernel, HasSubstr("cached_neg"));
+  EXPECT_THAT(CompileNegate("default_gpu_opts_neg", {.enable_cache = false}),
+              IsOkAndHolds(HasSubstr("default_gpu_opts_neg")));
+  EXPECT_THAT(CompileNegate("reused_neg", {.enable_cache = true}),
+              IsOkAndHolds(cached_kernel));
+
+  DebugOptions unoptimized_opts = GetDebugOptionsForTest();
+  unoptimized_opts.set_xla_backend_optimization_level(0);
+  ASSERT_OK_AND_ASSIGN(
+      std::string isolated_kernel,
+      CompileNegate("isolated_neg", {.enable_cache = true,
+                                     .debug_options = &unoptimized_opts}));
+  EXPECT_NE(isolated_kernel, cached_kernel);
+
+  auto make_target = [&](auto edit) {
+    se::GpuTargetConfigProto proto = gpu_target_config().ToProto();
+    edit(proto.mutable_gpu_device_info());
+    return GpuTargetConfig::FromProto(proto);
+  };
+  ASSERT_OK_AND_ASSIGN(GpuTargetConfig same_arch,
+                       make_target([](se::GpuDeviceInfoProto* info) {
+                         info->set_pci_bus_id("0000:99:00.0");
+                         info->set_numa_node(7);
+                       }));
+  EXPECT_THAT(CompileNegate("same_arch_neg", {.enable_cache = true,
+                                              .target_config = &same_arch}),
+              IsOkAndHolds(cached_kernel));
+
+  ASSERT_OK_AND_ASSIGN(GpuTargetConfig other_arch,
+                       make_target([](se::GpuDeviceInfoProto* info) {
+                         info->set_core_count(info->core_count() + 1);
+                       }));
+  EXPECT_THAT(CompileNegate("other_arch_neg", {.enable_cache = true,
+                                               .target_config = &other_arch}),
+              IsOkAndHolds(HasSubstr("other_arch_neg")));
+}
+
+TEST_F(GpuKernelCacheTest, UserHooksBypassSharedCache) {
+  ASSERT_OK(CompileNegate("cached_neg", {.enable_cache = true}));
+
+  auto* llvm_compiler = absl::down_cast<LLVMCompiler*>(compiler());
+  auto* gpu_compiler = absl::down_cast<GpuCompiler*>(compiler());
+  auto check_hook = [&](absl::string_view name, auto install, auto remove,
+                        bool require_calls) {
+    SCOPED_TRACE(name);
+    int calls = 0;
+    absl::Cleanup cleanup = remove;
+    install([&](const auto&) { ++calls; });
+    EXPECT_THAT(CompileNegate(name, {.enable_cache = true}),
+                IsOkAndHolds(HasSubstr(name)));
+    if (require_calls) {
+      EXPECT_GT(calls, 0);
+    }
+  };
+  check_hook(
+      "pre_hooked_neg",
+      [&](auto fn) { llvm_compiler->SetPreOptimizationHook(fn); },
+      [&] { llvm_compiler->RemovePreOptimizationHook(); }, true);
+  check_hook(
+      "hooked_neg",
+      [&](auto fn) { llvm_compiler->SetPostOptimizationHook(fn); },
+      [&] { llvm_compiler->RemovePostOptimizationHook(); }, true);
+  check_hook(
+      "asm_hooked_neg", [&](auto fn) { gpu_compiler->SetAsmHook(fn); },
+      [&] { gpu_compiler->RemoveAsmHook(); },
+      device_description().gpu_compute_capability().IsCuda());
+
+  DebugOptions dump_opts = GetDebugOptionsForTest();
+  dump_opts.set_xla_gpu_dump_llvmir(true);
+  dump_opts.set_xla_dump_to(TempDir());
+  EXPECT_THAT(CompileNegate("dump_first_neg", {.enable_cache = true,
+                                               .debug_options = &dump_opts}),
+              IsOkAndHolds(HasSubstr("dump_first_neg")));
+  EXPECT_THAT(CompileNegate("dump_second_neg", {.enable_cache = true,
+                                                .debug_options = &dump_opts}),
+              IsOkAndHolds(HasSubstr("dump_second_neg")));
 }
 
 }  // namespace

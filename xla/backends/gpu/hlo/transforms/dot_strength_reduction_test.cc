@@ -200,6 +200,43 @@ ENTRY entry {
   EXPECT_TRUE(filecheck_result);
 }
 
+class Bf16DotProductPrecisionTest
+    : public DotStrengthReductionTest,
+      public ::testing::WithParamInterface<absl::string_view> {};
+
+TEST_P(Bf16DotProductPrecisionTest, PreservesCancellation) {
+  ASSERT_OK_AND_ASSIGN(
+      auto module, ParseAndReturnVerifiedModule(absl::Substitute(R"hlo(
+HloModule cancellation
+ENTRY main {
+  lhs = f32[2] parameter(0)
+  rhs = f32[2] parameter(1)
+  ROOT dot = f32[] dot(lhs, rhs), lhs_contracting_dims={0}, rhs_contracting_dims={0}, algorithm=$0
+}
+)hlo",
+                                                                 GetParam())));
+  Literal lhs = LiteralUtil::CreateR1<float>({129.0f, -128.0f});
+  Literal rhs = LiteralUtil::CreateR1<float>({129.0f, 130.0f});
+  ASSERT_OK_AND_ASSIGN(Literal expected,
+                       HloEvaluator().Evaluate(*module, {&lhs, &rhs}));
+  ASSERT_EQ(expected.GetFirstElement<float>(), 1.0f);
+
+  DotStrengthReduction pass{
+      se::GpuComputeCapability(se::CudaComputeCapability::Hopper())};
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&pass, module.get()));
+  ASSERT_TRUE(changed);
+  ASSERT_OK(module->Verify());
+  ASSERT_OK_AND_ASSIGN(Literal actual,
+                       HloEvaluator().Evaluate(*module, {&lhs, &rhs}));
+  EXPECT_EQ(actual, expected);
+}
+
+INSTANTIATE_TEST_SUITE_P(Bf16Algorithms, Bf16DotProductPrecisionTest,
+                         ::testing::Values("dot_bf16_bf16_f32",
+                                           "dot_bf16_bf16_f32_x3",
+                                           "dot_bf16_bf16_f32_x6",
+                                           "dot_bf16_bf16_f32_x9"));
+
 TEST_F(DotStrengthReductionTest, MatrixVectorDotShouldNotBeStrengthReduced) {
   const std::string& hlo_string = R"(
 HloModule m
@@ -265,12 +302,12 @@ ENTRY entry {
   CHECK_OK(module->Verify());
 
   const char* filecheck_pattern = R"(
-// CHECK: bf16{{[^ ]*}} multiply
-// CHECK: bf16{{[^ ]*}} multiply
-// CHECK: bf16{{[^ ]*}} multiply
-// CHECK: bf16{{[^ ]*}} multiply
-// CHECK: bf16{{[^ ]*}} multiply
-// CHECK: bf16{{[^ ]*}} multiply
+// CHECK: f32{{[^ ]*}} multiply
+// CHECK: f32{{[^ ]*}} multiply
+// CHECK: f32{{[^ ]*}} multiply
+// CHECK: f32{{[^ ]*}} multiply
+// CHECK: f32{{[^ ]*}} multiply
+// CHECK: f32{{[^ ]*}} multiply
 // CHECK: f32[32,70]{{[^ ]*}} reduce
 )";
 
@@ -297,12 +334,12 @@ ENTRY entry {
   CHECK_OK(module->Verify());
 
   const char* filecheck_pattern = R"(
-// CHECK: bf16{{[^ ]*}} multiply
-// CHECK: bf16{{[^ ]*}} multiply
-// CHECK: bf16{{[^ ]*}} multiply
-// CHECK: bf16{{[^ ]*}} multiply
-// CHECK: bf16{{[^ ]*}} multiply
-// CHECK: bf16{{[^ ]*}} multiply
+// CHECK: f32{{[^ ]*}} multiply
+// CHECK: f32{{[^ ]*}} multiply
+// CHECK: f32{{[^ ]*}} multiply
+// CHECK: f32{{[^ ]*}} multiply
+// CHECK: f32{{[^ ]*}} multiply
+// CHECK: f32{{[^ ]*}} multiply
 // CHECK: f32[3000]{0} reduce
 )";
 
@@ -502,8 +539,9 @@ INSTANTIATE_TEST_SUITE_P(
               // CHECK-DAG: [[IN_BOUNDS:%[^ ]+]] = pred[128]{0} and([[GE]], [[LE]])
               // CHECK-DAG: [[IN_BOUNDS_BCAST:%[^ ]+]] = pred[128,512]{1,0} broadcast([[IN_BOUNDS]]), dimensions={0}
               // CHECK-DAG: [[START_INDICES:%[^ ]+]] = s32[128,1]{1,0} reshape(%indices)
-              // CHECK-DAG: [[GATHER:%[^ ]+]] = bf16[128,512]{1,0} gather(%rhs, [[START_INDICES]]), offset_dims={1}, collapsed_slice_dims={0}, start_index_map={0}, index_vector_dim=1, slice_sizes={1,512}
-              // CHECK: ROOT {{.*}} = bf16[128,512]{1,0} select([[IN_BOUNDS_BCAST]], [[GATHER]], {{.*}})
+              // CHECK-DAG: [[GATHER:%[^ ]+]] = bf16[128,1,512]{2,1,0} gather(%rhs, [[START_INDICES]]), offset_dims={1,2}, collapsed_slice_dims={}, start_index_map={0}, index_vector_dim=1, slice_sizes={1,512}
+              // CHECK: [[RESHAPE:%[^ ]+]] = bf16[128,512]{1,0} reshape([[GATHER]])
+              // CHECK: ROOT {{.*}} = bf16[128,512]{1,0} select([[IN_BOUNDS_BCAST]], [[RESHAPE]], {{.*}})
             )"},
         OneHotDotTestCase{"SunkBroadcastOnRhs",
                           R"(
@@ -525,8 +563,9 @@ INSTANTIATE_TEST_SUITE_P(
                           R"(
               // CHECK-DAG: [[RESHAPED_INDICES:%[^ ]+]] = s32[128]{0} reshape(%indices)
               // CHECK-DAG: [[START_INDICES:%[^ ]+]] = s32[128,1]{1,0} reshape([[RESHAPED_INDICES]])
-              // CHECK-DAG: [[GATHER:%[^ ]+]] = bf16[128,16,512]{2,1,0} gather(%param, [[START_INDICES]]), offset_dims={1,2}, collapsed_slice_dims={0}, start_index_map={0}, index_vector_dim=1, slice_sizes={1,16,512}
-              // CHECK: [[SELECT:%[^ ]+]] = bf16[128,16,512]{2,1,0} select({{.*}}, [[GATHER]], {{.*}})
+              // CHECK-DAG: [[GATHER:%[^ ]+]] = bf16[128,1,16,512]{3,2,1,0} gather(%param, [[START_INDICES]]), offset_dims={1,2,3}, collapsed_slice_dims={}, start_index_map={0}, index_vector_dim=1, slice_sizes={1,16,512}
+              // CHECK: [[RESHAPE:%[^ ]+]] = bf16[128,16,512]{2,1,0} reshape([[GATHER]])
+              // CHECK: [[SELECT:%[^ ]+]] = bf16[128,16,512]{2,1,0} select({{.*}}, [[RESHAPE]], {{.*}})
               // CHECK: [[SUNK_BCAST:%[^ ]+]] = bf16[128,1,16,8,512]{4,3,2,1,0} broadcast([[SELECT]]), dimensions={0,2,4}
               // CHECK: ROOT {{.*}} = bf16[128,65536]{1,0} reshape([[SUNK_BCAST]])
             )"},
@@ -550,8 +589,10 @@ INSTANTIATE_TEST_SUITE_P(
               // CHECK-DAG: [[IN_BOUNDS:%[^ ]+]] = pred[128]{0} and([[GE]], [[LE]])
               // CHECK-DAG: [[IN_BOUNDS_BCAST:%[^ ]+]] = pred[512,128]{1,0} broadcast([[IN_BOUNDS]]), dimensions={1}
               // CHECK-DAG: [[START_INDICES:%[^ ]+]] = s32[128,1]{1,0} reshape(%indices)
-              // CHECK-DAG: [[GATHER:%[^ ]+]] = bf16[512,128]{1,0} gather(%lhs, [[START_INDICES]]), offset_dims={0}, collapsed_slice_dims={1}, start_index_map={1}, index_vector_dim=1, slice_sizes={512,1}
-              // CHECK: ROOT {{.*}} = bf16[512,128]{1,0} select([[IN_BOUNDS_BCAST]], [[GATHER]], {{.*}})
+              // CHECK-DAG: [[GATHER:%[^ ]+]] = bf16[128,512,1]{2,1,0} gather(%lhs, [[START_INDICES]]), offset_dims={1,2}, collapsed_slice_dims={}, start_index_map={1}, index_vector_dim=1, slice_sizes={512,1}
+              // CHECK: [[RESHAPE:%[^ ]+]] = bf16[128,512]{1,0} reshape([[GATHER]])
+              // CHECK: [[TRANSPOSE:%[^ ]+]] = bf16[512,128]{1,0} transpose([[RESHAPE]]), dimensions={1,0}
+              // CHECK: ROOT {{.*}} = bf16[512,128]{1,0} select([[IN_BOUNDS_BCAST]], [[TRANSPOSE]], {{.*}})
             )"},
         OneHotDotTestCase{"SunkBroadcastOnLhs",
                           R"(
@@ -573,8 +614,10 @@ INSTANTIATE_TEST_SUITE_P(
                           R"(
               // CHECK-DAG: [[RESHAPED_INDICES:%[^ ]+]] = s32[128]{0} reshape(%indices)
               // CHECK-DAG: [[START_INDICES:%[^ ]+]] = s32[128,1]{1,0} reshape([[RESHAPED_INDICES]])
-              // CHECK-DAG: [[GATHER:%[^ ]+]] = bf16[16,512,128]{2,1,0} gather(%param, [[START_INDICES]]), offset_dims={0,1}, collapsed_slice_dims={0}, start_index_map={0}, index_vector_dim=1, slice_sizes={1,16,512}
-              // CHECK: [[SELECT:%[^ ]+]] = bf16[16,512,128]{2,1,0} select({{.*}}, [[GATHER]], {{.*}})
+              // CHECK-DAG: [[GATHER:%[^ ]+]] = bf16[128,1,16,512]{3,2,1,0} gather(%param, [[START_INDICES]]), offset_dims={1,2,3}, collapsed_slice_dims={}, start_index_map={0}, index_vector_dim=1, slice_sizes={1,16,512}
+              // CHECK: [[RESHAPE:%[^ ]+]] = bf16[128,16,512]{2,1,0} reshape([[GATHER]])
+              // CHECK: [[TRANSPOSE:%[^ ]+]] = bf16[16,512,128]{2,1,0} transpose([[RESHAPE]]), dimensions={1,2,0}
+              // CHECK: [[SELECT:%[^ ]+]] = bf16[16,512,128]{2,1,0} select({{.*}}, [[TRANSPOSE]], {{.*}})
               // CHECK: [[SUNK_BCAST:%[^ ]+]] = bf16[1,16,8,512,128]{4,3,2,1,0} broadcast([[SELECT]]), dimensions={1,3,4}
               // CHECK: ROOT {{.*}} = bf16[65536,128]{1,0} reshape([[SUNK_BCAST]])
             )"},
@@ -596,8 +639,9 @@ INSTANTIATE_TEST_SUITE_P(
               // CHECK-DAG: [[GE:%[^ ]+]] = pred[128]{0} compare(%indices, {{.*}}), direction=GE
               // CHECK-DAG: [[LE:%[^ ]+]] = pred[128]{0} compare(%indices, {{.*}}), direction=LE
               // CHECK-DAG: [[IN_BOUNDS:%[^ ]+]] = pred[128]{0} and([[GE]], [[LE]])
-              // CHECK-DAG: [[GATHER:%[^ ]+]] = bf16[128]{0} gather(%rhs, {{.*}}), offset_dims={}, collapsed_slice_dims={0}, start_index_map={0}, index_vector_dim=1, slice_sizes={1}
-              // CHECK: ROOT {{.*}} = bf16[128]{0} select([[IN_BOUNDS]], [[GATHER]], {{.*}})
+              // CHECK-DAG: [[GATHER:%[^ ]+]] = bf16[128,1]{1,0} gather(%rhs, {{.*}}), offset_dims={1}, collapsed_slice_dims={}, start_index_map={0}, index_vector_dim=1, slice_sizes={1}
+              // CHECK: [[RESHAPE:%[^ ]+]] = bf16[128]{0} reshape([[GATHER]])
+              // CHECK: ROOT {{.*}} = bf16[128]{0} select([[IN_BOUNDS]], [[RESHAPE]], {{.*}})
             )"},
         OneHotDotTestCase{"MixedTypeConvertsAfterGather",
                           R"(
@@ -615,8 +659,9 @@ INSTANTIATE_TEST_SUITE_P(
                           /*expected_changed=*/true,
                           R"(
               // CHECK-DAG: [[START_INDICES:%[^ ]+]] = s32[128,1]{1,0} reshape(%indices)
-              // CHECK-DAG: [[GATHER:%[^ ]+]] = bf16[128,512]{1,0} gather(%rhs, [[START_INDICES]])
-              // CHECK-DAG: [[CONVERT:%[^ ]+]] = f32[128,512]{1,0} convert([[GATHER]])
+              // CHECK-DAG: [[GATHER:%[^ ]+]] = bf16[128,1,512]{2,1,0} gather(%rhs, [[START_INDICES]])
+              // CHECK: [[RESHAPE:%[^ ]+]] = bf16[128,512]{1,0} reshape([[GATHER]])
+              // CHECK: [[CONVERT:%[^ ]+]] = f32[128,512]{1,0} convert([[RESHAPE]])
               // CHECK: ROOT {{.*}} = f32[128,512]{1,0} select({{.*}}, [[CONVERT]], {{.*}})
             )"},
         OneHotDotTestCase{"U8With256ClassesDoesNotOverflowUpperBound",
@@ -657,8 +702,9 @@ INSTANTIATE_TEST_SUITE_P(
                           /*expected_changed=*/true,
                           R"(
               // CHECK-DAG: [[START_INDICES:%[^ ]+]] = s32[128,1]{1,0} reshape(%indices)
-              // CHECK-DAG: [[GATHER:%[^ ]+]] = bf16[128,512]{1,0} gather(%rhs, [[START_INDICES]])
-              // CHECK: ROOT {{.*}} = bf16[128,512]{1,0} select({{.*}}, [[GATHER]], {{.*}})
+              // CHECK-DAG: [[GATHER:%[^ ]+]] = bf16[128,1,512]{2,1,0} gather(%rhs, [[START_INDICES]])
+              // CHECK: [[RESHAPE:%[^ ]+]] = bf16[128,512]{1,0} reshape([[GATHER]])
+              // CHECK: ROOT {{.*}} = bf16[128,512]{1,0} select({{.*}}, [[RESHAPE]], {{.*}})
             )"},
         OneHotDotTestCase{"NonTrivialLeadingBroadcastDimFallsBackToFullWeights",
                           R"(
@@ -677,8 +723,9 @@ INSTANTIATE_TEST_SUITE_P(
             )",
                           /*expected_changed=*/true,
                           R"(
-              // CHECK: [[GATHER:%[^ ]+]] = bf16[128,512]{1,0} gather(%rhs, {{.*}})
-              // CHECK: ROOT {{.*}} = bf16[128,512]{1,0} select({{.*}}, [[GATHER]], {{.*}})
+              // CHECK: [[GATHER:%[^ ]+]] = bf16[128,1,512]{2,1,0} gather(%rhs, {{.*}})
+              // CHECK: [[RESHAPE:%[^ ]+]] = bf16[128,512]{1,0} reshape([[GATHER]])
+              // CHECK: ROOT {{.*}} = bf16[128,512]{1,0} select({{.*}}, [[RESHAPE]], {{.*}})
             )"},
         OneHotDotTestCase{"Fp8x3Bf16OneHotToGather",
                           R"(
@@ -695,8 +742,9 @@ INSTANTIATE_TEST_SUITE_P(
             )",
                           /*expected_changed=*/true,
                           R"(
-              // CHECK: [[GATHER:%[^ ]+]] = bf16[128,512]{1,0} gather(%rhs, {{.*}})
-              // CHECK: ROOT {{.*}} = bf16[128,512]{1,0} select({{.*}}, [[GATHER]], {{.*}})
+              // CHECK: [[GATHER:%[^ ]+]] = bf16[128,1,512]{2,1,0} gather(%rhs, {{.*}})
+              // CHECK: [[RESHAPE:%[^ ]+]] = bf16[128,512]{1,0} reshape([[GATHER]])
+              // CHECK: ROOT {{.*}} = bf16[128,512]{1,0} select({{.*}}, [[RESHAPE]], {{.*}})
             )"},
         OneHotDotTestCase{"Fp8x4Bf16OneHotToGather",
                           R"(
@@ -713,8 +761,9 @@ INSTANTIATE_TEST_SUITE_P(
             )",
                           /*expected_changed=*/true,
                           R"(
-              // CHECK: [[GATHER:%[^ ]+]] = bf16[128,512]{1,0} gather(%rhs, {{.*}})
-              // CHECK: ROOT {{.*}} = bf16[128,512]{1,0} select({{.*}}, [[GATHER]], {{.*}})
+              // CHECK: [[GATHER:%[^ ]+]] = bf16[128,1,512]{2,1,0} gather(%rhs, {{.*}})
+              // CHECK: [[RESHAPE:%[^ ]+]] = bf16[128,512]{1,0} reshape([[GATHER]])
+              // CHECK: ROOT {{.*}} = bf16[128,512]{1,0} select({{.*}}, [[RESHAPE]], {{.*}})
             )"},
         OneHotDotTestCase{"Negative_S8With256Classes",
                           R"(
@@ -747,9 +796,11 @@ INSTANTIATE_TEST_SUITE_P(
                           R"(
               // CHECK-DAG: [[BATCH_IOTA:%[^ ]+]] = s32[4,128,1]{2,1,0} iota(), iota_dimension=0
               // CHECK-DAG: [[IDX_RESHAPE:%[^ ]+]] = s32[4,128,1]{2,1,0} reshape(%indices)
-              // CHECK-DAG: [[START_INDICES:%[^ ]+]] = s32[4,128,2]{2,1,0} concatenate([[BATCH_IOTA]], [[IDX_RESHAPE]]), dimensions={2}
-              // CHECK-DAG: [[GATHER:%[^ ]+]] = bf16[4,128,512]{2,1,0} gather(%rhs, [[START_INDICES]]), offset_dims={2}, collapsed_slice_dims={0,1}, start_index_map={0,1}, index_vector_dim=2, slice_sizes={1,1,512}
-              // CHECK: ROOT {{.*}} = bf16[4,128,512]{2,1,0} select({{.*}}, [[GATHER]], {{.*}})
+              // CHECK-DAG: [[CONCAT:%[^ ]+]] = s32[4,128,2]{2,1,0} concatenate([[BATCH_IOTA]], [[IDX_RESHAPE]]), dimensions={2}
+              // CHECK-DAG: [[START_INDICES:%[^ ]+]] = s32[512,2]{1,0} reshape([[CONCAT]])
+              // CHECK-DAG: [[GATHER:%[^ ]+]] = bf16[512,1,1,512]{3,2,1,0} gather(%rhs, [[START_INDICES]]), offset_dims={1,2,3}, collapsed_slice_dims={}, start_index_map={0,1}, index_vector_dim=1, slice_sizes={1,1,512}
+              // CHECK: [[RESHAPE:%[^ ]+]] = bf16[4,128,512]{2,1,0} reshape([[GATHER]])
+              // CHECK: ROOT {{.*}} = bf16[4,128,512]{2,1,0} select({{.*}}, [[RESHAPE]], {{.*}})
             )"},
         OneHotDotTestCase{"BatchedRhsOneHotDotToGather",
                           R"(
@@ -766,9 +817,11 @@ INSTANTIATE_TEST_SUITE_P(
             )",
                           /*expected_changed=*/true,
                           R"(
-              // CHECK-DAG: [[GATHER:%[^ ]+]] = bf16[4,512,128]{2,1,0} gather(%lhs, {{.*}}), offset_dims={1}, collapsed_slice_dims={0,2}, start_index_map={0,2}, index_vector_dim=2, slice_sizes={1,512,1}
+              // CHECK-DAG: [[GATHER:%[^ ]+]] = bf16[512,1,512,1]{3,2,1,0} gather(%lhs, {{.*}}), offset_dims={1,2,3}, collapsed_slice_dims={}, start_index_map={0,2}, index_vector_dim=1, slice_sizes={1,512,1}
               // CHECK-DAG: [[MASK:%[^ ]+]] = pred[4,512,128]{2,1,0} broadcast({{.*}}), dimensions={0,2}
-              // CHECK: ROOT {{.*}} = bf16[4,512,128]{2,1,0} select([[MASK]], [[GATHER]], {{.*}})
+              // CHECK: [[RESHAPE:%[^ ]+]] = bf16[4,128,512]{2,1,0} reshape([[GATHER]])
+              // CHECK: [[TRANSPOSE:%[^ ]+]] = bf16[4,512,128]{2,1,0} transpose([[RESHAPE]]), dimensions={0,2,1}
+              // CHECK: ROOT {{.*}} = bf16[4,512,128]{2,1,0} select([[MASK]], [[TRANSPOSE]], {{.*}})
             )"},
         OneHotDotTestCase{"BatchedBroadcastedWeightsPeelsBatchBroadcast",
                           R"(
@@ -786,8 +839,9 @@ INSTANTIATE_TEST_SUITE_P(
             )",
                           /*expected_changed=*/true,
                           R"(
-              // CHECK-DAG: [[GATHER:%[^ ]+]] = bf16[4,8,128,512]{3,2,1,0} gather(%table, {{.*}}), offset_dims={3}, collapsed_slice_dims={0,1}, start_index_map={0,1}, index_vector_dim=3, slice_sizes={1,1,512}
-              // CHECK: ROOT {{.*}} = bf16[4,8,128,512]{3,2,1,0} select({{.*}}, [[GATHER]], {{.*}})
+              // CHECK-DAG: [[GATHER:%[^ ]+]] = bf16[4096,1,1,512]{3,2,1,0} gather(%table, {{.*}}), offset_dims={1,2,3}, collapsed_slice_dims={}, start_index_map={0,1}, index_vector_dim=1, slice_sizes={1,1,512}
+              // CHECK: [[RESHAPE:%[^ ]+]] = bf16[4,8,128,512]{3,2,1,0} reshape([[GATHER]])
+              // CHECK: ROOT {{.*}} = bf16[4,8,128,512]{3,2,1,0} select({{.*}}, [[RESHAPE]], {{.*}})
             )"},
         OneHotDotTestCase{"Negative_BatchedSubByteIndices",
                           R"(
@@ -881,15 +935,17 @@ TEST_P(OneHotDotF32PrecisionTest, RewritesF32WeightsPrecision) {
   const std::string pattern = tc.expected_mantissa_bits.has_value()
                                   ? absl::Substitute(
                                         R"(
-                  // CHECK: [[GATHER:%[^ ]+]] = f32[128,512]{1,0} gather(%rhs, {{.*}})
-                  // CHECK: [[REDUCED:%[^ ]+]] = f32[128,512]{1,0} reduce-precision([[GATHER]]), exponent_bits=8, mantissa_bits=$0
+                  // CHECK: [[GATHER:%[^ ]+]] = f32[128,1,512]{2,1,0} gather(%rhs, {{.*}})
+                  // CHECK: [[RESHAPE:%[^ ]+]] = f32[128,512]{1,0} reshape([[GATHER]])
+                  // CHECK: [[REDUCED:%[^ ]+]] = f32[128,512]{1,0} reduce-precision([[RESHAPE]]), exponent_bits=8, mantissa_bits=$0
                   // CHECK: ROOT {{.*}} = f32[128,512]{1,0} select({{.*}}, [[REDUCED]], {{.*}})
                 )",
                                         *tc.expected_mantissa_bits)
                                   : R"(
-              // CHECK: [[GATHER:%[^ ]+]] = f32[128,512]{1,0} gather(%rhs, {{.*}})
+              // CHECK: [[GATHER:%[^ ]+]] = f32[128,1,512]{2,1,0} gather(%rhs, {{.*}})
+              // CHECK: [[RESHAPE:%[^ ]+]] = f32[128,512]{1,0} reshape([[GATHER]])
               // CHECK-NOT: reduce-precision
-              // CHECK: ROOT {{.*}} = f32[128,512]{1,0} select({{.*}}, [[GATHER]], {{.*}})
+              // CHECK: ROOT {{.*}} = f32[128,512]{1,0} select({{.*}}, [[RESHAPE]], {{.*}})
             )";
   ASSERT_OK_AND_ASSIGN(bool filecheck_result,
                        RunFileCheck(module->ToString(), pattern));

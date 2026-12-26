@@ -21,7 +21,6 @@ limitations under the License.
 #include <string>
 #include <utility>
 
-#include "absl/base/config.h"  // IWYU pragma: keep
 #include "absl/log/log.h"
 #include "absl/log/vlog_is_on.h"
 #include "absl/status/status.h"
@@ -36,7 +35,6 @@ limitations under the License.
 #include "llvm/IR/FMF.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instruction.h"
-#include "llvm/IR/Instructions.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/Casting.h"
@@ -92,12 +90,12 @@ limitations under the License.
 #include "tsl/platform/platform.h"
 #include "tsl/profiler/lib/traceme.h"
 #include "tsl/profiler/lib/traceme_encode.h"
+#include "xla/backends/cpu/codegen/device_spec.h"
 #include "xla/backends/cpu/codegen/emitters/ir/xla_cpu_dialect.h"
 #include "xla/backends/cpu/codegen/emitters/transforms/lower_standard_to_llvm.h"
 #include "xla/backends/cpu/codegen/emitters/transforms/passes.h"
 #include "xla/backends/cpu/codegen/kernel_api_ir_builder.h"
 #include "xla/backends/cpu/codegen/tiled/transforms/passes.h"
-#include "xla/codegen/device_spec.h"
 #include "xla/codegen/emitters/ir/xla_attrs.h.inc"
 #include "xla/codegen/emitters/ir/xla_dialect.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
@@ -168,19 +166,6 @@ void ApplyFastMathFlags(llvm::Module& llvm_module,
   }
 }
 
-bool HasStackAlloca(const llvm::Module& llvm_module) {
-  for (const llvm::Function& function : llvm_module) {
-    for (const llvm::BasicBlock& basic_block : function) {
-      for (const llvm::Instruction& instruction : basic_block) {
-        if (llvm::isa<llvm::AllocaInst>(instruction)) {
-          return true;
-        }
-      }
-    }
-  }
-  return false;
-}
-
 std::unique_ptr<::mlir::Pass> CreateConvertMathToLLVMPass() {
   mlir::ConvertMathToLLVMPassOptions options;
   options.approximateLog1p = false;
@@ -213,7 +198,7 @@ void AddScalarOptimizationPasses(mlir::OpPassManager& pm) {
       emitters::createLowerXlaLoopsToScfPass());
   pm.addPass(mlir::stablehlo::createStablehloConvertToSignlessPass());
   pm.addPass(emitters::createPropagateSliceIndicesPass());
-  pm.addPass(emitters::createFlattenTensorsPass());
+  pm.addPass(cpu::createFlattenTensorsPass());
   // We need LICM before unswitching loops, because our loop unswitcher only
   // detects for loops with a single if inside them.
   pm.addPass(mlir::createLoopInvariantCodeMotionPass());
@@ -272,12 +257,12 @@ void AddGenericLoweringPasses(mlir::OpPassManager& pm, bool fast_min_max,
 static void AddScalarLoweringPasses(mlir::OpPassManager& pm,
                                     int32_t vector_width, bool fast_min_max,
                                     absl::string_view cpu_features,
-                                    const CpuDeviceSpec& cpu_device_spec) {
+                                    const DeviceSpec& device_spec) {
   pm.addNestedPass<mlir::func::FuncOp>(
       emitters::createConvertPureCallOpsPass());
   pm.addPass(cpu::createLowerToLLVMPass(
       cpu::LowerToLLVMPassOptions{/*prefer_vector_width =*/vector_width}));
-  pm.addPass(cpu::createLowerTensorsPass(cpu_device_spec));
+  pm.addPass(cpu::createLowerTensorsPass(device_spec));
   pm.addPass(mlir::createConvertComplexToStandardPass());
   pm.addPass(emitters::createMergePointersToSameSlicePass());
 
@@ -363,6 +348,9 @@ void AddVectorToLLVMPasses(mlir::OpPassManager& pm, bool fast_min_max,
 
   // Get rid of 0d vectors.
   pm.addPass(cpu::createVectorToScalarPass());
+  // Expose packed arithmetic in column tiles before unrolling can split
+  // vector<8x1xf32> into eight single-lane operations.
+  pm.addPass(cpu::createDropVectorUnitDimsPass());
   // Get rid of multi-dimensional vectors.
   pm.addPass(cpu::createUnrollVectorsPass());
   // Get rid of unit dimensions.
@@ -415,7 +403,7 @@ FusionCompiler::FusionCompiler(mlir::MLIRContext* context, Options options,
   }
   AddScalarLoweringPasses(scalar_pass_manager_, options_.vector_width,
                           options_.fast_min_max, options_.cpu_features,
-                          options_.cpu_device_spec);
+                          options_.device_spec);
   scalar_pass_manager_.addInstrumentation(
       std::make_unique<TraceInstrumentation>());
 
@@ -532,22 +520,6 @@ absl::StatusOr<std::unique_ptr<llvm::Module>> FusionCompiler::Compile(
 
   if (options_.fast_math_flags.any()) {
     ApplyFastMathFlags(*llvm_module, options_.fast_math_flags);
-  }
-
-  // Uninstrumented XLA:CPU kernels do not clear stale MSan shadow poison on
-  // stack allocas. If LLVM's LoopIdiomRecognizePass turns a stack-to-output
-  // copy loop (e.g. from InterchangeReductionLoopPass) into `memcpy`/`memmove`,
-  // MSan's interceptor copies stale stack poison onto output/temp buffers in
-  // both JIT and AOT binaries linked with MSan. Suppress libcall synthesis on
-  // MSan-enabled modules with stack allocas until kernels are MSan-instrumented
-  // (b/484088899).
-  if (options_.enable_msan && HasStackAlloca(*llvm_module)) {
-    for (llvm::Function& function : *llvm_module) {
-      if (!function.isDeclaration()) {
-        function.addFnAttr("no-builtin-memcpy");
-        function.addFnAttr("no-builtin-memmove");
-      }
-    }
   }
 
   return llvm_module;

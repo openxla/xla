@@ -15,13 +15,16 @@ limitations under the License.
 
 #include "xla/pjrt/gpu/se_gpu_pjrt_client.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -41,6 +44,7 @@ limitations under the License.
 #include "absl/functional/any_invocable.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/memory/memory.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -67,6 +71,7 @@ limitations under the License.
 #include "xla/backends/gpu/collectives/gpu_cliques.h"
 #include "xla/backends/gpu/collectives/gpu_collectives.h"
 #include "xla/backends/gpu/collectives/gpu_communicator.h"
+#include "xla/backends/gpu/hlo/analysis/gpu_memory_space_assignment.h"
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/client/local_client.h"
 #include "xla/core/collectives/clique_id.h"
@@ -97,6 +102,7 @@ limitations under the License.
 #include "xla/pjrt/host_memory_allocator.h"
 #include "xla/pjrt/host_memory_spaces.h"
 #include "xla/pjrt/host_to_device_transfer_manager.h"
+#include "xla/pjrt/linearize_throttler.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
 #include "xla/pjrt/pjrt_abi_version.h"
 #include "xla/pjrt/pjrt_client.h"
@@ -118,7 +124,6 @@ limitations under the License.
 #include "xla/runtime/process_id.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/compiler.h"
-#include "xla/service/gpu/gpu_memory_space_assignment.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/gpu_topology.pb.h"
 #include "xla/shape.h"
@@ -155,13 +160,13 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/backends/gpu/runtime/gpu_executable.h"
 #include "xla/backends/gpu/runtime/gpu_executable_buffer_allocator.h"
+#include "xla/backends/gpu/runtime/stream_executor_util.h"
 #include "xla/backends/gpu/runtime/thunk_executor.h"
 #include "xla/debug_options_flags.h"
 #include "xla/hlo/ir/hlo_input_output_alias_config.h"
 #include "xla/pjrt/gpu/gpu_metrics.h"
 #include "xla/pjrt/proto/compile_options.pb.h"
 #include "xla/pjrt/se/stream_executor_executable.pb.h"
-#include "xla/service/gpu/stream_executor_util.h"
 #include "xla/tsl/framework/scoped_allocation_trace.h"
 #include "xla/xla.pb.h"
 #endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM || TENSORFLOW_USE_SYCL
@@ -790,6 +795,101 @@ void StreamExecutorGpuRawClient::ScheduleTransfersOnLocalDevice(
       std::move(execute_transfers_fn));
 }
 
+namespace {
+
+absl::Status SignalTransferDone(KeyValueStoreInterface& kv_store,
+                                absl::string_view key, int num_buffers,
+                                int delta) {
+  if (delta < num_buffers) {
+    ABSL_ASSIGN_OR_RETURN(
+        int64_t count, kv_store.Increment(absl::StrCat(key, "/count"), delta));
+    if (count < num_buffers) {
+      return absl::OkStatus();
+    }
+  }
+  return kv_store.Set(absl::StrCat(key, "/done"), "");
+}
+
+}  // namespace
+
+// Coalesces KV store completion signals for cross-host sends sharing the same
+// rendezvous key.
+class StreamExecutorGpuRawClient::RemoteSendBatcher
+    : public std::enable_shared_from_this<RemoteSendBatcher> {
+ public:
+  RemoteSendBatcher(std::shared_ptr<KeyValueStoreInterface> kv_store,
+                    AsyncWorkRunner* async_work_runner)
+      : kv_store_(std::move(kv_store)), async_work_runner_(async_work_runner) {}
+
+  void Shutdown() {
+    absl::MutexLock lock(mu_);
+    async_work_runner_ = nullptr;
+  }
+
+  void Signal(std::string key, int num_buffers,
+              PjRtBuffer::RemoteSendCallback on_done) {
+    {
+      absl::MutexLock lock(mu_);
+
+      if (async_work_runner_ != nullptr) {
+        auto [it, inserted] = pending_.try_emplace(key);
+        it->second.push_back(std::move(on_done));
+        if (inserted) {
+          async_work_runner_->Execute(
+              [self = shared_from_this(), key = std::move(key), num_buffers]() {
+                self->Flush(key, num_buffers);
+              });
+        }
+        return;
+      }
+    }
+    // Client is tearing down; signal inline rather than touching a destroyed
+    // `AsyncWorkRunner`.
+    absl::Status s =
+        SignalTransferDone(*kv_store_, key, num_buffers, /*delta=*/1);
+    on_done(s, /*sends_were_enqueued=*/s.ok());
+  }
+
+ private:
+  void Flush(const std::string& key, int num_buffers) {
+    while (true) {
+      std::vector<PjRtBuffer::RemoteSendCallback> callbacks;
+      {
+        absl::MutexLock lock(mu_);
+        auto it = pending_.find(key);
+        if (it->second.empty()) {
+          pending_.erase(it);
+          return;
+        }
+        callbacks.swap(it->second);
+      }
+
+      absl::Status s =
+          SignalTransferDone(*kv_store_, key, num_buffers, callbacks.size());
+      for (PjRtBuffer::RemoteSendCallback& on_done : callbacks) {
+        on_done(s, /*sends_were_enqueued=*/s.ok());
+      }
+    }
+  }
+
+  std::shared_ptr<KeyValueStoreInterface> kv_store_;
+  absl::Mutex mu_;
+  AsyncWorkRunner* async_work_runner_ ABSL_GUARDED_BY(mu_);
+  absl::flat_hash_map<std::string, std::vector<PjRtBuffer::RemoteSendCallback>>
+      pending_ ABSL_GUARDED_BY(mu_);
+};
+
+StreamExecutorGpuRawClient::~StreamExecutorGpuRawClient() {
+  std::shared_ptr<RemoteSendBatcher> batcher;
+  {
+    absl::MutexLock lock(mu_);
+    batcher = std::move(remote_send_batcher_);
+  }
+  if (batcher != nullptr) {
+    batcher->Shutdown();
+  }
+}
+
 void StreamExecutorGpuRawClient::ScheduleRemoteSend(
     LocalDeviceId local_device_id, int memory_kind_id,
     PjRtRawBufferRef raw_buffer, PjRtDeviceEventRefVector definition_events,
@@ -844,7 +944,9 @@ void StreamExecutorGpuRawClient::ScheduleRemoteSend(
                 auto* local_device = se_raw_buffer->local_device();
                 auto* executor = absl::down_cast<se::gpu::GpuExecutor*>(
                     local_device->executor());
-                auto* stream = local_device->GetDeviceToDeviceStream();
+                auto* stream = local_device->num_ready_d2d_streams() > 0
+                                   ? local_device->GetReadyCopyStream()
+                                   : local_device->GetDeviceToDeviceStream();
 
                 auto mem = se_raw_buffer->device_buffer()->mem();
                 const size_t size = se_raw_buffer->GetOnDeviceSizeInBytes();
@@ -853,6 +955,15 @@ void StreamExecutorGpuRawClient::ScheduleRemoteSend(
                 StreamExecutorGpuCrossHostRecvDescriptor desc;
                 if (!desc.ParseFromString(serialized_descriptor)) {
                   return xla::Internal("Failed to parse serialized descriptor");
+                }
+                if (desc.rendezvous_key().empty()) {
+                  return xla::Internal(
+                      "Empty rendezvous key in serialized descriptor");
+                }
+                if (desc.num_buffers() <= 0) {
+                  return xla::Internal(
+                      "Invalid num_buffers (%d) in serialized descriptor",
+                      desc.num_buffers());
                 }
 
                 // Import the receiver's allocations. Note that the returned
@@ -877,14 +988,20 @@ void StreamExecutorGpuRawClient::ScheduleRemoteSend(
 
                 // Signal transfer completion via key-value store after GPU
                 // execution completes.
+                std::shared_ptr<RemoteSendBatcher> batcher;
+                {
+                  absl::MutexLock lock(mu_);
+                  if (remote_send_batcher_ == nullptr) {
+                    remote_send_batcher_ = std::make_shared<RemoteSendBatcher>(
+                        kv_store_, this->async_work_runner());
+                  }
+                  batcher = remote_send_batcher_;
+                }
                 return stream->DoHostCallback(
-                    [worker = this->async_work_runner(), kv_store = kv_store_,
-                     key = desc.rendezvous_key(), on_done]() {
-                      worker->Execute(
-                          [kv_store, key = std::move(key), on_done]() {
-                            absl::Status s = kv_store->Set(key, "");
-                            on_done(s, /*sends_were_enqueued=*/s.ok());
-                          });
+                    [batcher = std::move(batcher), key = desc.rendezvous_key(),
+                     num_buffers = desc.num_buffers(), on_done]() mutable {
+                      batcher->Signal(std::move(key), num_buffers,
+                                      std::move(on_done));
                     });
               }();
               if (!status.ok()) {
@@ -902,25 +1019,36 @@ namespace {
 // Keeps track of the state of an in-flight cross-host recv.
 class CrossHostRecvState {
  public:
-  CrossHostRecvState(std::vector<std::string> rendezvous_keys,
-                     std::shared_ptr<KeyValueStoreInterface> kv_store)
-      : rendezvous_keys_(std::move(rendezvous_keys)),
-        kv_store_(std::move(kv_store)) {
-    promises_.reserve(rendezvous_keys_.size());
-    futures_.reserve(rendezvous_keys_.size());
-    for (int i = 0; i < rendezvous_keys_.size(); ++i) {
+  CrossHostRecvState(std::string transfer_key, int num_buffers,
+                     std::shared_ptr<KeyValueStoreInterface> kv_store,
+                     AsyncWorkRunner* async_work_runner)
+      : transfer_key_(std::move(transfer_key)), kv_store_(std::move(kv_store)) {
+    promises_.reserve(num_buffers);
+    futures_.reserve(num_buffers);
+    for (int i = 0; i < num_buffers; ++i) {
       std::tie(promises_.emplace_back(), futures_.emplace_back()) =
           tsl::MakePromiseOnce();
     }
 
-    for (int i = 0; i < rendezvous_keys_.size(); ++i) {
-      kv_store_->AsyncGet(
-          rendezvous_keys_[i],
-          [promise = promises_[i]](
-              const absl::StatusOr<std::string>& result) mutable {
+    kv_store_->AsyncGet(
+        absl::StrCat(transfer_key_, "/done"),
+        [promises = promises_, kv_store = kv_store_,
+         transfer_key = transfer_key_,
+         async_work_runner](const absl::StatusOr<std::string>& result) mutable {
+          for (tsl::PromiseOnce<>& promise : promises) {
             promise.Set(result.status());
-          });
-    }
+          }
+          if (result.ok()) {
+            async_work_runner->Execute([kv_store = std::move(kv_store),
+                                        transfer_key =
+                                            std::move(transfer_key)]() {
+              if (absl::Status s = kv_store->Delete(transfer_key); !s.ok()) {
+                LOG(DFATAL) << "Failed to delete rendezvous keys for transfer "
+                            << transfer_key << ": " << s;
+              }
+            });
+          }
+        });
   }
 
   const std::vector<Future<>>& futures() const { return futures_; }
@@ -939,19 +1067,22 @@ class CrossHostRecvState {
       if (!desc.ParseFromString(serialized_descriptor)) {
         return xla::Internal("Failed to parse serialized descriptor");
       }
-      if (desc.buffer_index() < 0 ||
-          desc.buffer_index() >= rendezvous_keys_.size()) {
+      if (desc.buffer_index() < 0 || desc.buffer_index() >= promises_.size()) {
         return xla::Internal("Buffer index out of range: [0, %d, %d)",
-                             desc.buffer_index(), rendezvous_keys_.size());
+                             desc.buffer_index(), promises_.size());
       }
-      if (desc.rendezvous_key().empty()) {
-        return xla::Internal("Empty rendezvous key in serialized descriptor");
+      if (desc.rendezvous_key() != transfer_key_) {
+        return xla::Internal(
+            "Rendezvous key mismatch in serialized descriptor: got %s, "
+            "expected %s",
+            desc.rendezvous_key(), transfer_key_);
       }
       if (!promises_[desc.buffer_index()].Set(reason)) {
         return xla::Internal(
             "Received multiple cancellations for the same cross-host recv");
       }
-      ABSL_RETURN_IF_ERROR(kv_store_->Set(desc.rendezvous_key(), ""));
+      ABSL_RETURN_IF_ERROR(SignalTransferDone(*kv_store_, transfer_key_,
+                                              promises_.size(), /*delta=*/1));
       VLOG(3) << "Received cancellation request for buffer "
               << desc.buffer_index() << " (key=" << desc.rendezvous_key()
               << "): " << reason;
@@ -961,7 +1092,7 @@ class CrossHostRecvState {
   }
 
  private:
-  std::vector<std::string> rendezvous_keys_;
+  std::string transfer_key_;
   std::shared_ptr<KeyValueStoreInterface> kv_store_;
   std::vector<tsl::PromiseOnce<>> promises_;
   std::vector<Future<>> futures_;
@@ -1018,7 +1149,9 @@ StreamExecutorGpuRawClient::CrossHostReceiveBuffersInto(
   // All buffers are on the same device.
   LocalDeviceState* local_device =
       raw_buffers[0]->down_cast<PjRtStreamExecutorRawBuffer>()->local_device();
-  se::Stream* stream = local_device->GetDeviceToDeviceStream();
+  se::Stream* stream = local_device->num_ready_d2d_streams() > 0
+                           ? local_device->GetReadyCopyStream()
+                           : local_device->GetDeviceToDeviceStream();
 
   std::vector<BufferSequencingEventRef> buffer_sequencing_events;
   buffer_sequencing_events.reserve(buffers.size());
@@ -1085,8 +1218,6 @@ StreamExecutorGpuRawClient::CrossHostReceiveBuffersInto(
             StreamExecutorGpuCrossHostRecvDescriptor desc;
             std::vector<PjRtCrossHostRecvDescriptors> serialized_descriptors;
             serialized_descriptors.reserve(raw_buffers.size());
-            std::vector<std::string> rendezvous_keys;
-            rendezvous_keys.reserve(raw_buffers.size());
 
             for (int i = 0; i < raw_buffers.size(); ++i) {
               auto* se_raw_buffer =
@@ -1097,9 +1228,6 @@ StreamExecutorGpuRawClient::CrossHostReceiveBuffersInto(
 
               // Keep mem alive until the Recv has finished executing.
               buffer_sequencing_events[i].AndThen([mem]() {});
-
-              std::string rendezvous_key = absl::StrCat(transfer_key, "/", i);
-              rendezvous_keys.push_back(rendezvous_key);
 
               // Export the buffer fabric handle and use it as a descriptor to
               // be sent to the sender.
@@ -1127,14 +1255,16 @@ StreamExecutorGpuRawClient::CrossHostReceiveBuffersInto(
                     GetOrExportFabricHandle(executor, range.opaque()));
                 desc.set_buffer_offset(buffer_offset);
               }
-              desc.set_rendezvous_key(rendezvous_key);
+              desc.set_rendezvous_key(transfer_key);
+              desc.set_num_buffers(raw_buffers.size());
 
               serialized_descriptors.push_back(
                   PjRtCrossHostRecvDescriptors{{desc.SerializeAsString()}});
             }
 
             auto state = std::make_shared<CrossHostRecvState>(
-                std::move(rendezvous_keys), kv_store_);
+                transfer_key, raw_buffers.size(), kv_store_,
+                async_work_runner());
 
             // Notify the receiver of the descriptors and cancellation callback.
             // The caller is responsible for sending the descriptors to the
@@ -1180,16 +1310,6 @@ StreamExecutorGpuRawClient::CrossHostReceiveBuffersInto(
               }
             });
           }
-
-          JoinFutures(*results).OnReady(
-              *async_work_runner(), [kv_store = kv_store_, transfer_key](
-                                        const absl::Status& /*status*/) {
-                if (absl::Status s = kv_store->Delete(transfer_key); !s.ok()) {
-                  LOG(DFATAL) << "Failed to delete rendezvous keys for "
-                                 "transfer "
-                              << transfer_key << ": " << s;
-                }
-              });
         };
 
         if (allocation_events.empty()) {
@@ -1490,6 +1610,22 @@ void RegisterDistributedDeviceErrorListener(
       });
 }
 
+// Resolves the share of device-to-device copy streams reserved for ready
+// transfers: XLA_PJRT_GPU_READY_D2D_STREAM_FRACTION if it is set, otherwise
+// `option`. Falls back to `option` if the environment variable is invalid.
+double ResolveReadyD2dStreamFraction(double option) {
+  float fraction = static_cast<float>(option);
+  // `ReadFloatFromEnvVar` keeps `option` when the variable is unset.
+  absl::Status status = tsl::ReadFloatFromEnvVar(
+      "XLA_PJRT_GPU_READY_D2D_STREAM_FRACTION", fraction, &fraction);
+  if (!status.ok() || !std::isfinite(fraction)) {
+    LOG(ERROR) << "Invalid XLA_PJRT_GPU_READY_D2D_STREAM_FRACTION (" << status
+               << "); using ready_d2d_stream_fraction=" << option << ".";
+    return option;
+  }
+  return static_cast<double>(fraction);
+}
+
 // Builds a LocalDeviceState for each GPU present. If `compute_stream_priority`
 // is set, each device's compute, host-to-device, and device-to-host streams
 // are created at that priority.
@@ -1499,20 +1635,18 @@ BuildLocalDeviceStates(
     std::optional<int> max_inflight_computations, int node_id, int num_nodes,
     const std::shared_ptr<KeyValueStoreInterface>& kv_store,
     const std::shared_ptr<std::atomic<bool>>& error_already_fired,
-    std::optional<int> compute_stream_priority = std::nullopt) {
+    std::optional<int> compute_stream_priority,
+    double ready_d2d_stream_fraction) {
   std::map<int, std::unique_ptr<LocalDeviceState>> addressable_devices;
-  // Only pass stream options when a priority is requested. The transfer stream
-  // counts stay at the client's defaults (LocalDeviceState::
-  // kNumDeviceToHostStreams and kNumDeviceToDeviceStreams, the counts used when
-  // no options are given. StreamOptions' own defaults are 1).
-  std::optional<LocalDeviceState::StreamOptions> stream_options;
-  if (compute_stream_priority.has_value()) {
-    stream_options = LocalDeviceState::StreamOptions{
-        .priority = *compute_stream_priority,
-        .num_device_to_host_streams = 4,
-        .num_device_to_device_streams = 4,
-    };
-  }
+  // Always pass stream options while keeping transfer stream counts at the GPU
+  // client's defaults (4 D2H and 4 D2D streams; StreamOptions' own defaults
+  // are 1).
+  LocalDeviceState::StreamOptions stream_options{
+      .priority = compute_stream_priority,
+      .num_device_to_host_streams = 4,
+      .num_device_to_device_streams = 4,
+      .ready_d2d_stream_fraction = ready_d2d_stream_fraction,
+  };
   for (se::StreamExecutor* executor :
        xla_client->backend().stream_executors()) {
     int device_ordinal = executor->device_ordinal();
@@ -2167,6 +2301,14 @@ absl::StatusOr<PjRtDevicesAndTopology> BuildDistributedDevices(
           is_addressable);
       absl::flat_hash_map<std::string, PjRtDeviceAttribute> attributes =
           device->description().Attributes();
+      const int raw_locality_domain_count =
+          gpu_target_config->device_description.locality_domain_count();
+      const int64_t usable_locality_domain_count =
+          (platform_name == CudaName() && raw_locality_domain_count > 1)
+              ? std::min(raw_locality_domain_count,
+                         static_cast<int>(se::gpu::kMaxLocalityDomains))
+              : 0;
+      attributes["locality_domain_count"] = usable_locality_domain_count;
       if (device_proto.numa_node() != tsl::port::kNUMANoAffinity) {
         attributes["numa_node"] =
             static_cast<int64_t>(device_proto.numa_node());
@@ -2263,7 +2405,7 @@ std::unique_ptr<PjRtClient> MakeStreamExecutorGpuClient(
     std::unique_ptr<StreamExecutorGpuRawClient> raw_client,
     std::shared_ptr<KeyValueStoreInterface> kv_store,
     std::shared_ptr<xla::StreamExecutorGpuTopologyDescription> topology,
-    std::optional<int> num_processes, bool enable_swap_memory_space) {
+    std::optional<int> num_processes) {
   std::string platform_version =
       GpuPlatformVersionFromDevices(raw_client.get(), devices);
   PjRtPluginAttributes attrs;
@@ -2275,18 +2417,41 @@ std::unique_ptr<PjRtClient> MakeStreamExecutorGpuClient(
   attrs.attributes["allows_execute_recursion"] = true;
   attrs.attributes["use_stream_based_compaction"] = true;
   attrs.attributes["dump_on_deserialize"] = true;
+  const bool should_stage_host_to_device_transfers =
+      raw_client->should_stage_host_to_device_transfers() &&
+      !raw_client->confidential_computing_enabled();
   attrs.attributes["should_stage_host_to_device_transfers"] =
-      raw_client->should_stage_host_to_device_transfers();
-  auto result = std::make_unique<CommonPjRtClient>(
-      tsl::Fingerprint64(platform_name), platform_name, platform_version,
-      process_index, std::move(topology), std::move(raw_client),
-      std::move(kv_store), std::move(attrs));
+      should_stage_host_to_device_transfers;
+  constexpr int64_t kDefaultChunkedTransferTargetBytes = 2LL << 20;
+  attrs.attributes["chunked_transfer_target_bytes"] =
+      PjRtValueType(kDefaultChunkedTransferTargetBytes);
+  std::optional<LinearizeThrottler::Options> throttler_options;
+  if (should_stage_host_to_device_transfers &&
+      raw_client->GetHostMemoryAllocator() != nullptr) {
+    throttler_options.emplace();
+  }
+  StreamExecutorGpuRawClient* gpu_raw_client = raw_client.get();
+  PjRtPlatformId platform_id = tsl::Fingerprint64(platform_name);
+  auto result = std::make_unique<CommonPjRtClient>(CommonPjRtClientArgs{
+      .platform_id = platform_id,
+      .platform_name = std::move(platform_name),
+      .platform_version = std::move(platform_version),
+      .process_index = process_index,
+      .topology = std::move(topology),
+      .raw_client = std::move(raw_client),
+      .kv_store = std::move(kv_store),
+      .plugin_attributes = std::move(attrs),
+      .throttler_options = std::move(throttler_options),
+  });
   std::vector<std::unique_ptr<PjRtDevice>> devices_copy;
   devices_copy.reserve(devices.size());
   std::vector<std::unique_ptr<PjRtMemorySpace>> memory_spaces;
   const int basePinnedId = devices.size();
   const int baseUnpinnedId = 2 * devices.size();
   const int baseSwapId = 3 * devices.size();
+  const int baseLocalityDomainId = 4 * devices.size();
+  auto* allocator_adapter =
+      dynamic_cast<se::MultiDeviceAdapter*>(gpu_raw_client->allocator());
   for (auto& device : devices) {
     device->SetClient(result.get());
     if (device->IsAddressable()) {
@@ -2305,11 +2470,56 @@ std::unique_ptr<PjRtClient> MakeStreamExecutorGpuClient(
           baseUnpinnedId + id, device.get());
       device->AttachMemorySpace(unpinned.get());
       memory_spaces.push_back(std::move(unpinned));
-      if (enable_swap_memory_space) {
-        auto swap =
-            std::make_unique<SwapMemorySpace>(baseSwapId + id, device.get());
-        device->AttachMemorySpace(swap.get());
-        memory_spaces.push_back(std::move(swap));
+      auto swap =
+          std::make_unique<SwapMemorySpace>(baseSwapId + id, device.get());
+      device->AttachMemorySpace(swap.get());
+      memory_spaces.push_back(std::move(swap));
+
+      // Locality-domain memory spaces are exposed only for domains that have a
+      // dedicated pool in the allocator, so a requested kind never silently
+      // falls back to ordinary device memory.
+      LocalDeviceState* local_device_state =
+          gpu_raw_client->device_state(device->local_device_id());
+      if (allocator_adapter != nullptr && local_device_state != nullptr) {
+        se::StreamExecutor* executor = local_device_state->executor();
+        const int domain_count =
+            std::min(executor->GetDeviceDescription().locality_domain_count(),
+                     static_cast<int>(se::gpu::kMaxLocalityDomains));
+        if (domain_count > 1) {
+          CHECK_GE(id, 0);
+          for (int domain = 0; domain < domain_count; ++domain) {
+            absl::StatusOr<int64_t> encoded_memory_space =
+                se::gpu::EncodeLocalityDomainMemorySpace(domain);
+            CHECK_OK(encoded_memory_space);
+            if (!allocator_adapter->HasAllocator(executor->device_ordinal(),
+                                                 *encoded_memory_space)) {
+              continue;
+            }
+            const int64_t memory_space_id64 =
+                baseLocalityDomainId +
+                static_cast<int64_t>(domain) *
+                    static_cast<int64_t>(devices.size()) +
+                id;
+            CHECK_LE(memory_space_id64, std::numeric_limits<int>::max());
+            const int memory_space_id = static_cast<int>(memory_space_id64);
+            auto domain_memory =
+                StreamExecutorGpuLocalityDomainMemorySpace::Create(
+                    memory_space_id, device.get(), domain);
+            CHECK_OK(domain_memory);
+            for (const std::unique_ptr<PjRtMemorySpace>& existing :
+                 memory_spaces) {
+              CHECK_NE(existing->id(), memory_space_id)
+                  << "Duplicate PjRT memory-space object id";
+            }
+            for (PjRtMemorySpace* existing : device->memory_spaces()) {
+              CHECK_NE(existing->kind_id(), (*domain_memory)->kind_id())
+                  << "PjRT memory-space kind-id collision between "
+                  << existing->kind() << " and " << (*domain_memory)->kind();
+            }
+            device->AttachMemorySpace(domain_memory->get());
+            memory_spaces.push_back(std::move(*domain_memory));
+          }
+        }
       }
     }
     devices_copy.push_back(std::move(device));
@@ -2344,6 +2554,25 @@ static gpu::ExecutionTimeoutHandler AbortCollectivesOnTimeout(
   return {scope, abort_timeout, std::move(abort)};
 }
 
+absl::StatusOr<std::unique_ptr<StreamExecutorGpuLocalityDomainMemorySpace>>
+StreamExecutorGpuLocalityDomainMemorySpace::Create(int id, PjRtDevice* device,
+                                                   int locality_domain_id) {
+  ABSL_ASSIGN_OR_RETURN(absl::string_view kind,
+                        se::gpu::LocalityDomainMemoryKind(locality_domain_id));
+  ABSL_ASSIGN_OR_RETURN(
+      int kind_id, se::gpu::LocalityDomainMemoryKindId(locality_domain_id));
+  return absl::WrapUnique(new StreamExecutorGpuLocalityDomainMemorySpace(
+      id, device, locality_domain_id, kind, kind_id));
+}
+
+StreamExecutorGpuLocalityDomainMemorySpace::
+    StreamExecutorGpuLocalityDomainMemorySpace(int id, PjRtDevice* device,
+                                               int locality_domain_id,
+                                               absl::string_view kind,
+                                               int kind_id)
+    : PjRtStreamExecutorMemorySpace(id, device, kind, kind_id),
+      locality_domain_id_(locality_domain_id) {}
+
 absl::StatusOr<std::unique_ptr<PjRtClient>> GetStreamExecutorGpuClient(
     const GpuClientOptions& options) {
 #if TENSORFLOW_USE_ROCM
@@ -2370,18 +2599,27 @@ absl::StatusOr<std::unique_ptr<PjRtClient>> GetStreamExecutorGpuClient(
     kv_store = std::make_shared<InMemoryKeyValueStore>();
   }
 
+  std::unique_ptr<AsyncWorkRunner> async_work_runner;
+  if (options.async_work_runner_factory != nullptr &&
+      *options.async_work_runner_factory != nullptr) {
+    ABSL_ASSIGN_OR_RETURN(async_work_runner,
+                          (*options.async_work_runner_factory)());
+  }
+
   auto error_already_fired = std::make_shared<std::atomic<bool>>(false);
 
   ABSL_ASSIGN_OR_RETURN(
       LocalClient * xla_client,
       GetGpuXlaClient(options.platform_name, options.allowed_devices));
   std::map<int, std::unique_ptr<LocalDeviceState>> local_device_states;
+  const double ready_d2d_stream_fraction =
+      ResolveReadyD2dStreamFraction(options.ready_d2d_stream_fraction);
   ABSL_ASSIGN_OR_RETURN(
       local_device_states,
-      BuildLocalDeviceStates(xla_client, use_async_dispatch,
-                             options.max_inflight_computations, options.node_id,
-                             options.num_nodes, kv_store, error_already_fired,
-                             options.compute_stream_priority));
+      BuildLocalDeviceStates(
+          xla_client, use_async_dispatch, options.max_inflight_computations,
+          options.node_id, options.num_nodes, kv_store, error_already_fired,
+          options.compute_stream_priority, ready_d2d_stream_fraction));
   EnablePeerAccess(xla_client->backend().stream_executors());
 
   GpuAllocatorConfig allocator_config = options.allocator_config;
@@ -2528,10 +2766,10 @@ absl::StatusOr<std::unique_ptr<PjRtClient>> GetStreamExecutorGpuClient(
       std::move(devices_and_topology.local_device_states), std::move(allocator),
       xla_client, std::move(host_memory_allocator),
       options.should_stage_host_to_device_transfers,
-      confidential_computing_enabled,
-      /*async_work_runner=*/nullptr, first_executor, kv_store,
-      preallocate_device_memory, options.abort_collectives_on_failure,
-      std::move(gpu_run_options), std::move(memory_registration),
+      confidential_computing_enabled, std::move(async_work_runner),
+      first_executor, kv_store, preallocate_device_memory,
+      options.abort_collectives_on_failure, std::move(gpu_run_options),
+      std::move(memory_registration),
       std::move(devices_and_topology.multi_slice_config),
       std::move(dma_buf_cache));
   VLOG(1) << absl::StreamFormat(
@@ -2540,8 +2778,7 @@ absl::StatusOr<std::unique_ptr<PjRtClient>> GetStreamExecutorGpuClient(
   return MakeStreamExecutorGpuClient(
       pjrt_platform_name, std::move(devices_and_topology.devices),
       options.node_id, std::move(raw_client), std::move(kv_store),
-      std::move(devices_and_topology.topology), options.num_nodes,
-      options.enable_swap_memory_space);
+      std::move(devices_and_topology.topology), options.num_nodes);
 }
 
 absl::StatusOr<std::unique_ptr<PjRtClient>> GetSharedStreamExecutorGpuClient(
@@ -2588,11 +2825,6 @@ absl::StatusOr<std::unique_ptr<PjRtClient>> GetSharedStreamExecutorGpuClient(
     LOG(INFO)
         << "Confidential computing is enabled. All transfers between host and "
            "device will use bounce buffers.";
-    if (host_memory_allocator != nullptr) {
-      return absl::InvalidArgumentError(
-          "Custom host memory allocator is not supported when confidential "
-          "computing mode is enabled.");
-    }
   }
 
   se::StreamExecutor* first_executor =
@@ -2616,7 +2848,7 @@ absl::StatusOr<std::unique_ptr<PjRtClient>> GetSharedStreamExecutorGpuClient(
       /*process_index=*/options.node_id, std::move(raw_client),
       std::move(kv_store),
       /*topology=*/std::move(devices_and_topology.topology),
-      /*num_processes=*/options.num_nodes, options.enable_swap_memory_space);
+      /*num_processes=*/options.num_nodes);
 }
 
 absl::Status ExchangeEmptyStreamExecutorGpuTopology(

@@ -31,13 +31,14 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
 #include "mlir/IR/MLIRContext.h"
-#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
-#include "xla/backends/gpu/cost_model/gpu_hlo_cost_analysis.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/hoist_fusion_boundary_bitcasts.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
+#include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -48,14 +49,13 @@ limitations under the License.
 #include "xla/hlo/testlib/pattern_matcher_gmock.h"
 #include "xla/hlo/transforms/copy_insertion.h"
 #include "xla/hlo/transforms/simplifiers/hlo_dce.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/gpu_device_info_for_tests.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/threadpool.h"
 #include "xla/xla.pb.h"
@@ -1560,6 +1560,39 @@ ENTRY main {
   EXPECT_TRUE(IsGenericTritonFusion(*root));
 }
 
+TEST_F(HerolessPriorityFusionTest, ProducerIsFusedIntoVariadicReduce) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+argmax {
+  acc_v = f32[] parameter(0)
+  acc_i = s32[] parameter(1)
+  v = f32[] parameter(2)
+  i = s32[] parameter(3)
+  ge = pred[] compare(acc_v, v), direction=GE
+  best_v = f32[] select(ge, acc_v, v)
+  best_i = s32[] select(ge, acc_i, i)
+  ROOT result = (f32[], s32[]) tuple(best_v, best_i)
+}
+
+ENTRY main {
+  p0 = f32[1024,128] parameter(0)
+  exp = f32[1024,128] exponential(p0)
+  idx = s32[1024,128] iota(), iota_dimension=1
+  lowest = f32[] constant(-inf)
+  zero = s32[] constant(0)
+  ROOT reduce = (f32[1024], s32[1024]) reduce(exp, idx, lowest, zero), dimensions={1}, to_apply=argmax
+})"));
+  EXPECT_THAT(priority_fusion_.Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()), absl_testing::IsOk());
+
+  HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(root, GmockMatch(m::Fusion(m::Parameter())));
+  EXPECT_TRUE(IsGenericTritonFusion(*root));
+}
+
 TEST_F(HerolessPriorityFusionTest, DoNotFuseIntoRoot) {
   auto module = *ParseAndReturnVerifiedModule(R"(
     HloModule test_module
@@ -2810,6 +2843,84 @@ ENTRY main {
   const HloInstruction* root = module->entry_computation()->root_instruction();
   ASSERT_TRUE(IsGenericTritonFusion(*root));
   EXPECT_EQ(root->operand(0)->opcode(), HloOpcode::kShiftRightLogical);
+}
+
+TEST_F(PriorityFusionTest, DoNotFuseReductionIntoConcatenate) {
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule test_module
+
+add_f64 {
+  lhs = f64[] parameter(0)
+  rhs = f64[] parameter(1)
+  ROOT out = f64[] add(lhs, rhs)
+}
+
+ENTRY main {
+  p0 = f64[10000]{0} parameter(0)
+  zero = f64[] constant(0)
+  sum = f64[] reduce(p0, zero), dimensions={0}, to_apply=add_f64
+  sum_1d = f64[1]{0} bitcast(sum)
+  ROOT out = f64[10001]{0} concatenate(p0, sum_1d), dimensions={0}
+})hlo";
+
+  using Kind = HloFusionAnalysis::EmitterFusionKind;
+  EXPECT_THAT(RunAndGetFusionKinds(kHloText),
+              UnorderedElementsAre(Kind::kReduction, Kind::kConcatenate));
+}
+
+TEST_F(PriorityFusionTest, DoNotFuseReductionWithEpilogueIntoConcatenate) {
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule test_module
+
+add_f64 {
+  lhs = f64[] parameter(0)
+  rhs = f64[] parameter(1)
+  ROOT out = f64[] add(lhs, rhs)
+}
+
+ENTRY main {
+  p0 = f64[10000]{0} parameter(0)
+  zero = f64[] constant(0)
+  sum = f64[] reduce(p0, zero), dimensions={0}, to_apply=add_f64
+  neg_sum = f64[] negate(sum)
+  sum_1d = f64[1]{0} reshape(neg_sum)
+  ROOT out = f64[10001]{0} concatenate(p0, sum_1d), dimensions={0}
+})hlo";
+
+  RunAndFilecheckHloRewrite(kHloText, std::move(priority_fusion_), R"(
+CHECK: ENTRY %main
+CHECK-DAG: %[[P0:.*]] = f64[10000]{0} parameter(0)
+CHECK: %[[RED:.*]] = f64[1]{0} fusion(%[[P0]]), kind=kInput
+CHECK-NOT: fusion(
+CHECK: ROOT %{{.*}} = f64[10001]{0} concatenate(%[[P0]], %[[RED]]), dimensions={0}
+  )");
+}
+
+TEST_F(PriorityFusionTest, FusesTinyElementalReductionIntoConcatenate) {
+  // Non-power-of-two size `3` uses `EmitterFusionKind::kLoop` rather than
+  // `kReduction`, so fusing it into `concatenate` does not drop the parallel
+  // reduction emitter.
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule test_module
+
+add_f64 {
+  lhs = f64[] parameter(0)
+  rhs = f64[] parameter(1)
+  ROOT out = f64[] add(lhs, rhs)
+}
+
+ENTRY main {
+  p0 = f64[10000]{0} parameter(0)
+  vals = f64[3]{0} parameter(1)
+  zero = f64[] constant(0)
+  sum = f64[] reduce(vals, zero), dimensions={0}, to_apply=add_f64
+  sum_1d = f64[1]{0} bitcast(sum)
+  ROOT out = f64[10001]{0} concatenate(p0, sum_1d), dimensions={0}
+})hlo";
+
+  using Kind = HloFusionAnalysis::EmitterFusionKind;
+  EXPECT_THAT(RunAndGetFusionKinds(kHloText),
+              UnorderedElementsAre(Kind::kConcatenate));
 }
 }  // namespace gpu
 }  // namespace xla

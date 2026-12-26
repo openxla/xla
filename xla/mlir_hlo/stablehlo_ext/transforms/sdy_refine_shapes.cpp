@@ -16,219 +16,117 @@ limitations under the License.
 #include "stablehlo_ext/transforms/sdy_refine_shapes.h"
 
 #include <cstdint>
+#include <optional>
 #include <utility>
 
+#include "llvm/ADT/APInt.h"
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
-#include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/IR/Builders.h"
+#include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/TypeSwitch.h"
+#include "mlir/IR/Block.h"
 #include "mlir/IR/BuiltinAttributes.h"
-#include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
-#include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/OpDefinition.h"
+#include "mlir/IR/Operation.h"
 #include "mlir/IR/PatternMatch.h"
-#include "mlir/IR/Region.h"
-#include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/TypeRange.h"
 #include "mlir/IR/Types.h"
 #include "mlir/IR/Value.h"
 #include "mlir/IR/ValueRange.h"
 #include "mlir/Interfaces/InferTypeOpInterface.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Support/LLVM.h"
-#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "mlir/Support/LogicalResult.h"
+#include "shardy/dialect/sdy/ir/constants.h"
 #include "shardy/dialect/sdy/ir/dialect.h"
 #include "shardy/dialect/sdy/ir/utils.h"
-#include "stablehlo/dialect/Base.h"
-#include "stablehlo/dialect/ChloOps.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "stablehlo/transforms/StablehloRefineShapes.h"
-#include "stablehlo/transforms/optimization/Passes.h"
-#include "stablehlo_ext/transforms/stablehlo_refine_shapes.h"
 
 namespace mlir {
 namespace stablehlo_ext {
 
 namespace {
 
-template <typename OpTy>
-void refineBlockArguments(OpTy regionOp, TypeRange refinedTypes) {
-  Region& body = regionOp.getBody();
-  OpBuilder builder(body);
-  for (int64_t i = 0; i < body.getNumArguments(); ++i) {
-    auto arg = body.getArgument(i);
-    arg.setType(refinedTypes[i]);
+// Refines block argument types in place via `stablehlo::refineValues` and
+// re-enqueues inner users whose operand types changed so the enclosing greedy
+// rewrite driver converges in a single pass without nested
+// `applyPatternsGreedily` invocations.
+bool refineRegionBlockArguments(PatternRewriter& rewriter, Operation* regionOp,
+                                ArrayRef<BlockArgument> blockArguments,
+                                TypeRange targetTypes) {
+  SmallVector<Type> oldTypes = llvm::to_vector(TypeRange(blockArguments));
+  rewriter.startOpModification(regionOp);
+  if (failed(stablehlo::refineValues(rewriter, regionOp, blockArguments,
+                                     targetTypes))) {
+    rewriter.cancelOpModification(regionOp);
+    return false;
   }
-}
+  rewriter.finalizeOpModification(regionOp);
 
-// Refines the values using the given types.
-//
-// This is similar to `stablehlo::refineValues`, but the problem is that
-// `hlo::inferMostSpecificType` doesn't account for the block argument types
-// differing from the operand types due to the body having the local types.
-// So to figure out the more specific type, we transform the refinement of
-// the operand to the local refinement.
-//
-// For example:
-//
-// ```
-// %0 = sdy.manual_computation(%0)
-//   in_shardings=[<@mesh, [{"x"}, {}]>]
-//   out_shardings=[<@mesh, [{"x"}, {}]>]
-//   manual_axes={"x"} (%arg1: tensor<2x?xf32>) {
-//   ...
-// } : (tensor<4x?xf32>) -> tensor<4x?xf32>
-// ```
-//
-// The global and local types differ for the known static dimension of the
-// operand, so we need to convert the global refinement to the local refinement
-// to figure out the more specific type.
-LogicalResult refineValues(PatternRewriter& rewriter,
-                           sdy::ManualComputationOp manualComputation,
-                           ArrayRef<BlockArgument> blockArguments,
-                           TypeRange types, sdy::MeshAttr mesh) {
-  if (blockArguments.size() != types.size()) {
-    return rewriter.notifyMatchFailure(
-        manualComputation, [&](Diagnostic& diag) {
-          diag << "refineValues failed for " << types << ": expected "
-               << blockArguments.size() << " types, got " << types.size();
-        });
-  }
-
-  // Check whether `types` contain any new information with respect to
-  // existing return types. Even if just a single dimension size out of an
-  // entire tensor type got updated, using `inferMostSpecificType` ensures
-  // that we don't miss that.
-  bool needsRefinement = false;
-  SmallVector<Type> refinedTypes;
-  for (auto it : llvm::zip(blockArguments, types)) {
-    // Cannot use structured bindings to simplify this because capturing
-    // structured bindings in a lambda is a C++ 20 extension.
-    BlockArgument blockArg = std::get<0>(it);
-    Type blockArgType = blockArg.getType();
-    auto refinement = cast<RankedTensorType>(std::get<1>(it));
-    // inferMostSpecificType cannot account for the fact that the operand and
-    // block arg types differ for their known static dimensions due to the body
-    // having the local types. So to figure out the more specific type,
-    // transform the refinement of the operand to the local refinement.
-    sdy::TensorShardingAttr inSharding =
-        eraseFreeAxes(manualComputation.getInSharding(blockArg.getArgNumber()),
-                      manualComputation.getManualAxes());
-    auto refinedType = hlo::inferMostSpecificType(
-        /*location=*/{},
-        {blockArgType, inSharding.getLocalTensorType(refinement, mesh)});
-    if (failed(refinedType)) {
-      return rewriter.notifyMatchFailure(
-          manualComputation, [&](Diagnostic& diag) {
-            diag << "inferMostSpecificType failed for " << blockArgType
-                 << " and " << refinement;
-          });
+  llvm::SmallSetVector<Operation*, 8> usersToNotify;
+  for (auto [arg, oldType] : llvm::zip(blockArguments, oldTypes)) {
+    if (arg.getType() == oldType) continue;
+    for (Operation* user : arg.getUsers()) {
+      usersToNotify.insert(user);
     }
-    refinedTypes.push_back(*refinedType);
-    needsRefinement |= (blockArgType != *refinedType);
   }
-  if (!needsRefinement)
-    return rewriter.notifyMatchFailure(manualComputation,
-                                       "doesn't need refinement");
+  for (Operation* user : usersToNotify) {
+    rewriter.modifyOpInPlace(user, [] {});
+  }
+  return true;
+}
 
-  for (auto it : llvm::zip(blockArguments, refinedTypes)) {
-    // Cannot use structured bindings to simplify this because capturing
-    // structured bindings in a lambda is a C++ 20 extension.
-    auto value = std::get<0>(it);
-    auto refinedType = std::get<1>(it);
-    if (value.getType() == refinedType) continue;
-
-    // Check whether the users of this value are ready for the type of the
-    // value to be refined.
-    for (Operation* user : value.getUsers()) {
-      // CHLO and StableHLO ops are designed to support type refinements of
-      // their operands and results. Any operand type in these ops can change
-      // within what's supported by `inferMostSpecificType` without breaking
-      // verification of the op.
-      if (isa<chlo::ChloDialect, stablehlo::StablehloDialect, sdy::SdyDialect>(
-              user->getDialect()))
-        continue;
-
-      // Simply changing operand type of `func.return` won't work because
-      // that won't update the FunctionType of the enclosing `func.func`.
-      if (isa<func::ReturnOp>(user)) continue;
-      if (isa<func::CallOp>(user)) continue;
-
-      // Unlike in TensorFlow's type inference pass, here we work only with
-      // allowlisted ops to focus our support on well-defined semantics of
-      // StableHLO programs.
-      return rewriter.notifyMatchFailure(
-          manualComputation, [&](Diagnostic& diag) {
-            diag << "unsupported refinement: tried to refine "
-                 << value.getType() << " to " << refinedType << " for user "
-                 << user;
-          });
+// Computes local block argument types for `manualComputation` from its global
+// operand types, preserving non-tensor types (such as `!stablehlo.token`).
+// Returns failure if any global tensor dimension is not divisible by its manual
+// sharding (so `getLocalTensorType` returns null).
+FailureOr<SmallVector<Type>> getLocalBlockArgTypes(
+    sdy::ManualComputationOp manualComputation, sdy::MeshAttr mesh) {
+  ArrayRef<sdy::AxisRefAttr> manualAxes = manualComputation.getManualAxes();
+  SmallVector<Type> localBlockArgTypes;
+  localBlockArgTypes.reserve(manualComputation.getNumOperands());
+  for (auto [globalType, inSharding] :
+       llvm::zip_equal(manualComputation->getOperandTypes(),
+                       manualComputation.getInShardings().getShardings())) {
+    if (auto rankedType = dyn_cast<RankedTensorType>(globalType)) {
+      Type localType = sdy::eraseFreeAxes(inSharding, manualAxes)
+                           .getLocalTensorType(rankedType, mesh);
+      if (!localType) return failure();
+      localBlockArgTypes.push_back(localType);
+    } else {
+      localBlockArgTypes.push_back(globalType);
     }
-
-    // Happy path: simply call setType here because most of our users are
-    // fine with that.
-    auto unrefinedType = value.getType();
-    value.setType(refinedType);
-
-    // Special case: for `func.return`, guard the refinement with a cast
-    // and leave propagation of the refined return type to a dedicated pattern.
-    auto isFuncReturn = [](OpOperand& use) -> bool {
-      return isa<func::ReturnOp>(use.getOwner());
-    };
-    if (llvm::none_of(value.getUses(), isFuncReturn)) continue;
-    rewriter.setInsertionPointAfter(manualComputation);
-    auto castToUnrefinedType = UnrealizedConversionCastOp::create(
-        rewriter, manualComputation->getLoc(), unrefinedType, value);
-    value.replaceUsesWithIf(castToUnrefinedType.getOutputs()[0], isFuncReturn);
   }
-
-  return success();
+  return localBlockArgTypes;
 }
 
-LogicalResult refineArguments(sdy::ManualComputationOp manualComputation,
-                              TypeRange refinedTypes, sdy::MeshAttr mesh,
-                              PatternRewriter& rewriter) {
-  // Verify that refinements are valid
-  if (failed(stablehlo::validateRefinedTypes(
-          manualComputation, manualComputation.getBody().getArgumentTypes(),
-          refinedTypes)))
-    return failure();
-
-  if (failed(refineValues(rewriter, manualComputation,
-                          manualComputation.getBody().getArguments(),
-                          manualComputation.getOperandTypes(), mesh))) {
-    return failure();
+// Computes global result types for `manualComputation` from its `sdy.return`
+// terminator operand types, preserving non-tensor types.
+SmallVector<Type> getGlobalResultTypes(
+    sdy::ManualComputationOp manualComputation, sdy::MeshAttr mesh) {
+  ArrayRef<sdy::AxisRefAttr> manualAxes = manualComputation.getManualAxes();
+  SmallVector<Type> globalResultTypes;
+  globalResultTypes.reserve(manualComputation.getNumResults());
+  for (auto [localType, sharding] :
+       llvm::zip_equal(sdy::getBodyTerminatorOpOperandTypes(manualComputation),
+                       manualComputation.getOutShardings().getShardings())) {
+    if (auto rankedType = dyn_cast<RankedTensorType>(localType)) {
+      globalResultTypes.push_back(sdy::eraseFreeAxes(sharding, manualAxes)
+                                      .getGlobalTensorType(rankedType, mesh));
+    } else {
+      globalResultTypes.push_back(localType);
+    }
   }
-
-  // Actually update block argument types.
-  refineBlockArguments(manualComputation, refinedTypes);
-
-  return success();
+  return globalResultTypes;
 }
-
-LogicalResult refineArguments(sdy::NamedComputationOp namedComputation,
-                              TypeRange refinedTypes,
-                              PatternRewriter& rewriter) {
-  // Verify that refinements are valid
-  if (failed(stablehlo::validateRefinedTypes(
-          namedComputation, namedComputation.getBody().getArgumentTypes(),
-          refinedTypes)))
-    return failure();
-
-  if (failed(stablehlo::refineValues(rewriter, namedComputation,
-                                     namedComputation.getBody().getArguments(),
-                                     namedComputation.getOperandTypes()))) {
-    return failure();
-  }
-
-  // Actually update block argument types.
-  refineBlockArguments(namedComputation, refinedTypes);
-
-  return success();
-}
-
-LogicalResult refineManualComputationBody(
-    sdy::ManualComputationOp manualComputation, PatternRewriter& rewriter);
 
 struct RefineManualComputationOpPattern
     : public OpRewritePattern<sdy::ManualComputationOp> {
@@ -236,139 +134,493 @@ struct RefineManualComputationOpPattern
 
   LogicalResult matchAndRewrite(sdy::ManualComputationOp op,
                                 PatternRewriter& rewriter) const override {
-    return refineManualComputationBody(op, rewriter);
+    sdy::MeshAttr mesh =
+        sdy::getCommonMesh(op.getInShardings().getShardings(),
+                           op.getOutShardings().getShardings(), op);
+    FailureOr<SmallVector<Type>> localBlockArgTypes =
+        getLocalBlockArgTypes(op, mesh);
+    if (failed(localBlockArgTypes)) {
+      return rewriter.notifyMatchFailure(op, "non-divisible local tensor type");
+    }
+
+    bool changed = refineRegionBlockArguments(
+        rewriter, op, op.getBody().getArguments(), *localBlockArgTypes);
+
+    SmallVector<Type> globalResultTypes = getGlobalResultTypes(op, mesh);
+    if (succeeded(
+            stablehlo::refineReturnTypes(rewriter, op, globalResultTypes))) {
+      changed = true;
+    }
+    return success(changed);
   }
 };
-
-// Applies shape refinement patterns to `ManualComputationOp`.
-// NOTE: This will only work when the program is inlined. Refining `CallOp`s
-// nested in `ManualComputationOp`s would require keeping track of scope, which
-// requires more refactoring of the base pass. Likely requiring exposing
-// `RefinementState` and a method for invoking all patterns available on
-// the `ManualComputationOp` body.
-template <typename OpTy>
-LogicalResult applyShapeRefinementPatterns(OpTy regionOp) {
-  MLIRContext* context = regionOp.getContext();
-  RewritePatternSet patterns(context);
-  GreedyRewriteConfig config;
-
-  // The algorithm behind this pass consists of a single traversal of the
-  // function. This is sufficient because we only support one function per
-  // program at the moment.
-  // TODO(#1048): Find out why .setMaxIterations(1) no longer works.
-  // There have been recent refactors to applyPatternsGreedily
-  // upstream, and that might be the reason.
-  config.setUseTopDownTraversal(true)
-      .setRegionSimplificationLevel(GreedySimplifyRegionLevel::Aggressive)
-      .setMaxIterations(2)
-      .setMaxNumRewrites(GreedyRewriteConfig::kNoLimit)
-      .setStrictness(GreedyRewriteStrictness::AnyOp);
-
-  populateStablehloExtRefineShapesPatterns(&patterns, context);
-  patterns.add<RefineManualComputationOpPattern>(context);
-
-  // The folding patterns implement partial evaluation of shape computations
-  // which is a critical part of implementing type refinement for ops like
-  // dynamic_broadcast_in_dim, dynamic_iota and dynamic_reshape whose shape
-  // depends on the value of their shape operands.
-  stablehlo::populateStablehloShapeFolderPatterns(context, &patterns);
-
-  if (failed(applyPatternsGreedily(regionOp, std::move(patterns), config)))
-    regionOp.emitError("Failed to converge StablehloRefineShapes in ")
-        << config.getMaxIterations() << " iterations";
-
-  return success();
-}
-
-// Manual computations need to be refined in-order like function calls
-// since the output shape depends on the shape of the return in the
-// ops body region, with some transformation based on the mesh, out shardings,
-// and manual axes.
-//
-// For example, if the result is `tensor<?xf32>`, the op is manual on axis
-// `x=2`, and the resut has sharding `<@mesh, [{"x"}]>`, then if the local type
-// in the body region is `tensor<4xf32>`, the global type is `tensor<8xf32>`.
-// And so we need to update the global result type of the manual computation
-// to be `tensor<8xf32>` to reflect the actual shape of the result.
-LogicalResult refineManualComputationBody(
-    sdy::ManualComputationOp manualComputation, PatternRewriter& rewriter) {
-  rewriter.setInsertionPointToStart(&manualComputation.getRegion().front());
-
-  SymbolTable symbolTable(manualComputation->getParentOfType<ModuleOp>());
-  ArrayRef<sdy::AxisRefAttr> manualAxes = manualComputation.getManualAxes();
-  sdy::MeshAttr mesh = sdy::getCommonMesh(
-      manualComputation.getInShardings().getShardings(),
-      manualComputation.getOutShardings().getShardings(), symbolTable);
-
-  // Convert the global types to local types using the sharding consisting only
-  // of manual axes.
-  SmallVector<Type> localBlockArgTypes;
-  localBlockArgTypes.reserve(manualComputation.getNumOperands());
-  for (auto [arg, globalType, inSharding] :
-       llvm::zip_equal(manualComputation.getBody().getArguments(),
-                       manualComputation->getOperandTypes(),
-                       manualComputation.getInShardings().getShardings())) {
-    localBlockArgTypes.push_back(
-        sdy::eraseFreeAxes(inSharding, manualAxes)
-            .getLocalTensorType(cast<RankedTensorType>(globalType), mesh));
-  }
-
-  if (failed(refineArguments(manualComputation, localBlockArgTypes, mesh,
-                             rewriter)))
-    return failure();
-
-  // Now iterate into the function body and apply refinement patterns.
-  if (failed(applyShapeRefinementPatterns(manualComputation))) return failure();
-
-  // Convert the local types to global types using the sharding consisting only
-  // of manual axes.
-  SmallVector<Type> globalResultTypes;
-  globalResultTypes.reserve(manualComputation.getNumResults());
-  for (auto [localType, sharding] :
-       llvm::zip_equal(sdy::getBodyTerminatorOpOperandTypes(manualComputation),
-                       manualComputation.getOutShardings().getShardings())) {
-    globalResultTypes.push_back(
-        sdy::eraseFreeAxes(sharding, manualAxes)
-            .getGlobalTensorType(cast<RankedTensorType>(localType), mesh));
-  }
-
-  return stablehlo::refineReturnTypes(rewriter, manualComputation,
-                                      globalResultTypes);
-}
-
-LogicalResult refineNamedComputationOpPattern(
-    sdy::NamedComputationOp namedComputation, PatternRewriter& rewriter);
 
 struct RefineNamedComputationOpPattern
     : public OpRewritePattern<sdy::NamedComputationOp> {
   using OpRewritePattern::OpRewritePattern;
+
   LogicalResult matchAndRewrite(sdy::NamedComputationOp op,
                                 PatternRewriter& rewriter) const override {
-    return refineNamedComputationOpPattern(op, rewriter);
+    bool changed = refineRegionBlockArguments(
+        rewriter, op, op.getBody().getArguments(), op.getOperandTypes());
+
+    SmallVector<Type> resultTypes(sdy::getBodyTerminatorOpOperandTypes(op));
+    if (succeeded(stablehlo::refineReturnTypes(rewriter, op, resultTypes))) {
+      changed = true;
+    }
+    return success(changed);
   }
 };
 
-LogicalResult refineNamedComputationOpPattern(
-    sdy::NamedComputationOp namedComputation, PatternRewriter& rewriter) {
-  rewriter.setInsertionPointToStart(&namedComputation.getRegion().front());
+// Propagates refined operand types of `sdy.return` back to the enclosing
+// `sdy.manual_computation` or `sdy.named_computation` results.
+struct UpdateSdyRegionTypePattern : public OpRewritePattern<sdy::ReturnOp> {
+  using OpRewritePattern::OpRewritePattern;
 
-  SymbolTable symbolTable(namedComputation->getParentOfType<ModuleOp>());
+  LogicalResult matchAndRewrite(sdy::ReturnOp op,
+                                PatternRewriter& rewriter) const override {
+    Operation* parentOp = op->getParentOp();
+    if (auto manualComp = dyn_cast<sdy::ManualComputationOp>(parentOp)) {
+      sdy::MeshAttr mesh = sdy::getCommonMesh(
+          manualComp.getInShardings().getShardings(),
+          manualComp.getOutShardings().getShardings(), manualComp);
+      return stablehlo::refineReturnTypes(
+          rewriter, manualComp, getGlobalResultTypes(manualComp, mesh));
+    }
+    if (auto namedComp = dyn_cast<sdy::NamedComputationOp>(parentOp)) {
+      return stablehlo::refineReturnTypes(
+          rewriter, namedComp, llvm::to_vector(op.getOperandTypes()));
+    }
+    return rewriter.notifyMatchFailure(
+        op,
+        "parent op is neither sdy.manual_computation nor "
+        "sdy.named_computation");
+  }
+};
 
-  if (failed(refineArguments(namedComputation,
-                             namedComputation.getOperandTypes(), rewriter)))
-    return failure();
-
-  // Now iterate into the function body and apply refinement patterns.
-  if (failed(applyShapeRefinementPatterns(namedComputation))) return failure();
-
-  // TODO(bartchr): Should be able to call `getBodyTerminatorOpOperandTypes`
-  // but getting a refined template compilation error.
-  return stablehlo::refineReturnTypes(rewriter, namedComputation,
-                                      llvm::to_vector(namedComputation.getBody()
-                                                          .front()
-                                                          .getTerminator()
-                                                          ->getOperandTypes()));
+// Returns true if `type` is a small static rank <= 2 signless integer tensor.
+bool isIntegerShapeType(Type type) {
+  constexpr int64_t kMaxShapeElements = 64;
+  auto tensorType = dyn_cast<RankedTensorType>(type);
+  if (!tensorType || !tensorType.hasStaticShape() || tensorType.getRank() > 2 ||
+      !tensorType.getElementType().isSignlessInteger()) {
+    return false;
+  }
+  std::optional<int64_t> numElements =
+      ShapedType::tryGetNumElements(tensorType.getShape());
+  return numElements.has_value() && *numElements <= kMaxShapeElements;
 }
+
+// Returns true if `sharding` is null (unsharded) or is a multi-device, fully
+// replicated sharding without unreduced axes.
+bool isSafeReplicatedSharding(sdy::TensorShardingAttr sharding, Operation* op) {
+  if (!sharding) return true;
+  return sdy::isFullyReplicatedWithoutUnreducedAxes(sharding) &&
+         !sdy::isSingleDeviceSharding(sharding, op);
+}
+
+// If `regionOp` is a `sdy.manual_computation`, `sdy.named_computation`, or an
+// op recognized by `extraResolver` whose operand `idx` safely forwards a
+// replicated shape constant to a block argument, returns that block argument;
+// otherwise returns null.
+BlockArgument getSafeRegionBlockArg(
+    Operation* regionOp, unsigned idx,
+    const RegionBlockArgResolver& extraResolver) {
+  if (!regionOp || regionOp->hasAttr(sdy::kBlockArgPropagationEdgesAttr)) {
+    return nullptr;
+  }
+  if (auto mc = dyn_cast<sdy::ManualComputationOp>(regionOp)) {
+    if (idx < mc.getNumOperands() &&
+        isSafeReplicatedSharding(mc.getInShardings().getShardings()[idx], mc)) {
+      BlockArgument arg = mc.getBody().getArgument(idx);
+      return mc.getOperand(idx).getType() == arg.getType() ? arg : nullptr;
+    }
+  } else if (auto nc = dyn_cast<sdy::NamedComputationOp>(regionOp)) {
+    std::optional<sdy::TensorShardingPerValueAttr> inShardings =
+        nc.getInShardings();
+    if (idx < nc.getNumOperands() &&
+        (!inShardings.has_value() ||
+         isSafeReplicatedSharding(inShardings->getShardings()[idx], nc))) {
+      BlockArgument arg = nc.getBody().getArgument(idx);
+      return nc.getOperand(idx).getType() == arg.getType() ? arg : nullptr;
+    }
+  } else if (extraResolver && idx < regionOp->getNumOperands() &&
+             regionOp->getNumRegions() == 1) {
+    if (BlockArgument arg = extraResolver(regionOp, idx);
+        arg && arg.getOwner()->getParentOp() == regionOp &&
+        arg.getOwner()->isEntryBlock() && arg.getArgNumber() == idx &&
+        regionOp->getOperand(idx).getType() == arg.getType()) {
+      return arg;
+    }
+  }
+  return nullptr;
+}
+
+bool isShapeCarrier(Value value, const RegionBlockArgResolver& extraResolver) {
+  if (value.getDefiningOp<sdy::ShardingConstraintOp>()) return true;
+  if (auto blockArg = dyn_cast<BlockArgument>(value)) {
+    Operation* parentOp = blockArg.getOwner()->getParentOp();
+    if (isa_and_nonnull<sdy::ManualComputationOp, sdy::NamedComputationOp>(
+            parentOp)) {
+      return true;
+    }
+    if (extraResolver) {
+      return getSafeRegionBlockArg(parentOp, blockArg.getArgNumber(),
+                                   extraResolver) == blockArg;
+    }
+  }
+  return false;
+}
+
+struct ResolvedShapeConstant {
+  stablehlo::ConstantOp constOp;
+  bool crossedRegion = false;
+};
+
+// Resolves `value` backward through safely replicated `sdy.sharding_constraint`
+// ops and SDY/extensible region block arguments to a small replicated integer
+// constant.
+ResolvedShapeConstant resolveShapeConstant(
+    Value value, const RegionBlockArgResolver& extraResolver) {
+  if (!isIntegerShapeType(value.getType())) return {};
+  bool crossedRegion = false;
+  while (true) {
+    if (auto sc = value.getDefiningOp<sdy::ShardingConstraintOp>()) {
+      if (sc->hasAttr(sdy::kPropagationEdgesAttr) ||
+          !isSafeReplicatedSharding(sc.getSharding(), sc)) {
+        return {};
+      }
+      value = sc.getInput();
+      continue;
+    }
+    if (auto blockArg = dyn_cast<BlockArgument>(value)) {
+      Operation* parentOp = blockArg.getOwner()->getParentOp();
+      unsigned idx = blockArg.getArgNumber();
+      if (getSafeRegionBlockArg(parentOp, idx, extraResolver) != blockArg) {
+        return {};
+      }
+      value = parentOp->getOperand(idx);
+      crossedRegion = true;
+      continue;
+    }
+    break;
+  }
+
+  auto constOp = value.getDefiningOp<stablehlo::ConstantOp>();
+  if (!constOp || !isa<DenseIntElementsAttr>(constOp.getValue()) ||
+      !isSafeReplicatedSharding(sdy::getSharding(constOp.getResult()),
+                                constOp)) {
+    return {};
+  }
+  return {constOp, crossedRegion};
+}
+
+// Returns true if `use` is a shape operand matched by `hlo::matchInts`,
+// `StablehloCheckShapeAssertions`, or `stablehlo_ext` shape refinement.
+bool isDirectDynamicShapeOperand(OpOperand& use) {
+  return llvm::TypeSwitch<Operation*, bool>(use.getOwner())
+      .Case([&](stablehlo::DynamicBroadcastInDimOp op) {
+        return &use == &op.getOutputDimensionsMutable();
+      })
+      .Case([&](stablehlo::DynamicConvOp op) {
+        return &use == &op.getPaddingMutable();
+      })
+      .Case<stablehlo::DynamicReshapeOp, stablehlo::DynamicIotaOp>(
+          [&](auto op) { return &use == &op.getOutputShapeMutable(); })
+      .Case([&](stablehlo::DynamicPadOp op) {
+        return &use == &op.getEdgePaddingLowMutable() ||
+               &use == &op.getEdgePaddingHighMutable() ||
+               &use == &op.getInteriorPaddingMutable();
+      })
+      .Case([&](stablehlo::RealDynamicSliceOp op) {
+        return &use == &op.getStartIndicesMutable() ||
+               &use == &op.getLimitIndicesMutable() ||
+               &use == &op.getStridesMutable();
+      })
+      .Case([&](stablehlo::DynamicGatherOp op) {
+        return &use == &op.getSliceSizesMutable();
+      })
+      .Case([&](stablehlo::RngOp op) { return &use == &op.getShapeMutable(); })
+      .Case([&](stablehlo::CustomCallOp op) {
+        StringRef target = op.getCallTargetName();
+        unsigned idx = use.getOperandNumber();
+        if (target == "shape_assertion") return true;
+        if (target == "stablehlo.dynamic_reduce_window") {
+          return op.getNumOperands() >= 5 && idx >= op.getNumOperands() - 5;
+        }
+        if (target == "stablehlo.dynamic_rng_bit_generator" ||
+            target == "stablehlo.dynamic_top_k") {
+          return idx == 1;
+        }
+        if (target == "stablehlo.dynamic_approx_top_k" &&
+            op.getNumResults() > 0 && idx == 2 * op.getNumResults()) {
+          return true;
+        }
+        if (auto indices = op->getAttrOfType<DenseIntElementsAttr>(
+                "indices_of_shape_operands");
+            indices && indices.getType().getRank() == 1 &&
+            indices.getType().getElementType().isSignlessInteger(64)) {
+          if (indices.isSplat()) {
+            return indices.getNumElements() > 0 &&
+                   indices.getSplatValue<int64_t>() ==
+                       static_cast<int64_t>(idx);
+          }
+          return llvm::is_contained(indices.getValues<int64_t>(),
+                                    static_cast<int64_t>(idx));
+        }
+        return false;
+      })
+      .Default(false);
+}
+
+// Returns true if `op` is a pure integer shape-calculation op kind with a
+// rank <= 2 signless integer tensor result (static or dynamic, used for
+// downstream traversal before intermediate types are refined).
+bool isShapeCalculationOpKind(Operation* op) {
+  if (op->getNumResults() != 1) return false;
+  auto tensorType = dyn_cast<RankedTensorType>(op->getResult(0).getType());
+  if (!tensorType || tensorType.getRank() > 2 ||
+      !tensorType.getElementType().isSignlessInteger()) {
+    return false;
+  }
+  return isa<stablehlo::AddOp, stablehlo::AndOp, stablehlo::BroadcastInDimOp,
+             stablehlo::CompareOp, stablehlo::ConcatenateOp,
+             stablehlo::ConvertOp, stablehlo::DivOp, stablehlo::MaxOp,
+             stablehlo::MinOp, stablehlo::MulOp, stablehlo::OrOp,
+             stablehlo::RemOp, stablehlo::ReshapeOp, stablehlo::SelectOp,
+             stablehlo::SignOp, stablehlo::SliceOp, stablehlo::SubtractOp>(op);
+}
+
+// Returns true if `op` is a statically-typed small integer shape-calculation op
+// folded by `populateStablehloShapeFolderPatterns` in `StablehloRefineShapes`.
+bool isShapeCalculationOp(Operation* op) {
+  return isShapeCalculationOpKind(op) &&
+         isIntegerShapeType(op->getResult(0).getType());
+}
+
+// Validates that shape-calculation `op` satisfies
+// `StablehloAggressiveFolder`'s constant-folding preconditions and appends its
+// shape-carrier operands to `replacements` in a single pass.
+bool collectFoldableShapeReplacements(
+    Operation* op, const RegionBlockArgResolver& extraResolver,
+    SmallVectorImpl<std::pair<unsigned, ResolvedShapeConstant>>& replacements) {
+  if (!isSafeReplicatedSharding(sdy::getSharding(op->getResult(0)), op)) {
+    return false;
+  }
+  if (auto compareOp = dyn_cast<stablehlo::CompareOp>(op)) {
+    if (auto compareType = compareOp.getCompareType();
+        compareType.has_value() &&
+        *compareType != stablehlo::ComparisonType::NOTYPE &&
+        *compareType != stablehlo::ComparisonType::SIGNED &&
+        *compareType != stablehlo::ComparisonType::UNSIGNED) {
+      return false;
+    }
+  }
+  for (auto [idx, operand] : llvm::enumerate(op->getOperands())) {
+    ResolvedShapeConstant resolved =
+        resolveShapeConstant(operand, extraResolver);
+    if (!resolved.constOp) return false;
+    if (isa<stablehlo::BroadcastInDimOp>(op) &&
+        !isa<SplatElementsAttr>(resolved.constOp.getValue())) {
+      return false;
+    }
+    if (idx == 1 && isa<stablehlo::DivOp, stablehlo::RemOp>(op)) {
+      auto rhsValues = cast<DenseIntElementsAttr>(resolved.constOp.getValue());
+      if (llvm::any_of(rhsValues.getValues<APInt>(),
+                       [](const APInt& v) { return v.isZero(); })) {
+        return false;
+      }
+    }
+    if (isShapeCarrier(operand, extraResolver)) {
+      replacements.emplace_back(idx, resolved);
+    }
+  }
+  return !replacements.empty();
+}
+
+// Returns true if `rootOp` is a regionless non-terminator pure op whose
+// transitive consumers are all also regionless non-terminator pure ops, so
+// MLIR's greedy driver will DCE the entire subgraph in the same iteration.
+bool isDeadPureSubgraph(Operation* rootOp) {
+  constexpr unsigned kMaxDeadOps = 64;
+  SmallVector<Operation*, 4> worklist{rootOp};
+  llvm::SmallDenseSet<Operation*, 8> visited;
+  visited.insert(rootOp);
+  while (!worklist.empty()) {
+    Operation* op = worklist.pop_back_val();
+    if (op->hasTrait<OpTrait::IsTerminator>() || op->getNumRegions() > 0 ||
+        op->getNumResults() == 0 || !mlir::isMemoryEffectFree(op)) {
+      return false;
+    }
+    for (Operation* user : op->getUsers()) {
+      if (!visited.insert(user).second) continue;
+      if (visited.size() > kMaxDeadOps) return false;
+      worklist.push_back(user);
+    }
+  }
+  return true;
+}
+
+// Bounded forward walk checking that `root` has at least one use and every
+// live forward path terminates at a direct dynamic shape operand.
+bool onlyFeedsShapeSinks(Value root,
+                         const RegionBlockArgResolver& extraResolver) {
+  if (root.use_empty()) return false;
+  constexpr unsigned kMaxVisitedValues = 64;
+  SmallVector<Value, 8> worklist{root};
+  llvm::SmallDenseSet<Value, 16> visited;
+  visited.insert(root);
+
+  bool sawShapeSink = false;
+  while (!worklist.empty()) {
+    Value current = worklist.pop_back_val();
+    if (current.use_empty()) {
+      if (isa<BlockArgument>(current)) continue;
+      return false;
+    }
+    for (OpOperand& use : current.getUses()) {
+      Operation* owner = use.getOwner();
+      if (isDeadPureSubgraph(owner)) continue;
+      if (owner->hasAttr(sdy::kPropagationEdgesAttr)) return false;
+      if (isDirectDynamicShapeOperand(use)) {
+        sawShapeSink = true;
+        continue;
+      }
+      if (auto gds = dyn_cast<stablehlo::GetDimensionSizeOp>(owner)) {
+        if (auto type = dyn_cast<RankedTensorType>(current.getType());
+            type && !type.isDynamicDim(gds.getDimension())) {
+          continue;
+        }
+      }
+
+      Value nextValue;
+      if (auto sc = dyn_cast<sdy::ShardingConstraintOp>(owner)) {
+        if (isSafeReplicatedSharding(sc.getSharding(), sc)) {
+          nextValue = sc.getResult();
+        }
+      } else if (auto sds = dyn_cast<stablehlo::SetDimensionSizeOp>(owner)) {
+        if (&use == &sds.getOperandMutable() &&
+            sds.getOperand().getType() == sds.getType() &&
+            sdy::getSharding(sds.getResult()) ==
+                sdy::getSharding(sds.getOperand())) {
+          nextValue = sds.getResult();
+        }
+      } else if (isShapeCalculationOpKind(owner) &&
+                 isSafeReplicatedSharding(sdy::getSharding(owner->getResult(0)),
+                                          owner)) {
+        nextValue = owner->getResult(0);
+      } else if (BlockArgument arg = getSafeRegionBlockArg(
+                     owner, use.getOperandNumber(), extraResolver)) {
+        nextValue = arg;
+      }
+
+      if (!nextValue) return false;
+      if (!visited.insert(nextValue).second) continue;
+      if (visited.size() > kMaxVisitedValues) return false;
+      worklist.push_back(nextValue);
+    }
+  }
+  return sawShapeSink;
+}
+
+// Consumer-side materialization of replicated integer shape constants across
+// `sdy.sharding_constraint` wrappers and `IsolatedFromAbove` SDY region
+// boundaries (`sdy.manual_computation`, `sdy.named_computation`).
+// Runs at higher benefit than `StablehloRefineShapes` /
+// `StablehloAggressiveFolder` patterns so shape consumers fold in the first
+// top-down pass without modifying data/collective uses or region operand arity.
+struct MaterializeShapeConstantsPattern : public RewritePattern {
+  explicit MaterializeShapeConstantsPattern(
+      MLIRContext* context,
+      RegionBlockArgResolver extraRegionBlockArgResolver = nullptr)
+      : RewritePattern(MatchAnyOpTypeTag(), /*benefit=*/2, context),
+        extraRegionBlockArgResolver_(std::move(extraRegionBlockArgResolver)) {}
+
+  LogicalResult matchAndRewrite(Operation* op,
+                                PatternRewriter& rewriter) const override {
+    if (op->hasAttr(sdy::kPropagationEdgesAttr) ||
+        llvm::none_of(op->getOperands(), [&](Value v) {
+          return isShapeCarrier(v, extraRegionBlockArgResolver_);
+        })) {
+      return failure();
+    }
+
+    SmallVector<std::pair<unsigned, ResolvedShapeConstant>, 4> replacements;
+    if (isShapeCalculationOp(op)) {
+      if (!collectFoldableShapeReplacements(op, extraRegionBlockArgResolver_,
+                                            replacements) ||
+          !onlyFeedsShapeSinks(op->getResult(0),
+                               extraRegionBlockArgResolver_)) {
+        replacements.clear();
+      }
+    } else {
+      for (OpOperand& use : op->getOpOperands()) {
+        if (!isDirectDynamicShapeOperand(use) ||
+            !isShapeCarrier(use.get(), extraRegionBlockArgResolver_)) {
+          continue;
+        }
+        if (auto resolved =
+                resolveShapeConstant(use.get(), extraRegionBlockArgResolver_);
+            resolved.constOp) {
+          replacements.emplace_back(use.getOperandNumber(), resolved);
+        }
+      }
+    }
+
+    if (replacements.empty()) {
+      return rewriter.notifyMatchFailure(op,
+                                         "no shape constants to materialize");
+    }
+
+    // Materialize unsharded local constants for operands resolved across an
+    // SDY region boundary (cached per source constant within this op).
+    llvm::SmallDenseMap<Operation*, Value, 4> localConsts;
+    SmallVector<std::pair<unsigned, Value>, 4> newOperands;
+    newOperands.reserve(replacements.size());
+    rewriter.setInsertionPoint(op);
+    for (auto [idx, resolved] : replacements) {
+      Value replacement = resolved.constOp.getResult();
+      if (resolved.crossedRegion) {
+        Value& cached = localConsts[resolved.constOp];
+        if (!cached) {
+          cached =
+              stablehlo::ConstantOp::create(rewriter, resolved.constOp.getLoc(),
+                                            resolved.constOp.getValue())
+                  .getResult();
+        }
+        replacement = cached;
+      }
+      newOperands.emplace_back(idx, replacement);
+    }
+
+    llvm::SmallSetVector<sdy::ShardingConstraintOp, 4> maybeDeadConstraints;
+    rewriter.modifyOpInPlace(op, [&] {
+      for (auto [idx, replacement] : newOperands) {
+        if (auto sc = op->getOperand(idx)
+                          .getDefiningOp<sdy::ShardingConstraintOp>()) {
+          maybeDeadConstraints.insert(sc);
+        }
+        op->setOperand(idx, replacement);
+      }
+    });
+
+    // `sdy.sharding_constraint` is not `Pure`, so erase unwrapped chains only
+    // when dead (tracking erased ops for nested chains on multi-operand ops).
+    llvm::SmallDenseSet<Operation*, 4> erased;
+    for (sdy::ShardingConstraintOp sc : maybeDeadConstraints) {
+      while (sc && !erased.contains(sc) && sc->use_empty()) {
+        auto next = sc.getInput().getDefiningOp<sdy::ShardingConstraintOp>();
+        erased.insert(sc);
+        rewriter.eraseOp(sc);
+        sc = next;
+      }
+    }
+    return success();
+  }
+
+ private:
+  RegionBlockArgResolver extraRegionBlockArgResolver_;
+};
 
 struct RefineInferTypeOpInterfacePattern
     : public OpInterfaceRewritePattern<InferTypeOpInterface> {
@@ -400,11 +652,15 @@ struct RefineInferTypeOpInterfacePattern
 }  // namespace
 
 /// Patterns for refining shapes of Shardy ops.
-void populateSdyShapeRefinementPatterns(MLIRContext* context,
-                                        RewritePatternSet* patterns) {
-  patterns->add<RefineManualComputationOpPattern>(context);
-  patterns->add<RefineNamedComputationOpPattern>(context);
-  patterns->add<RefineInferTypeOpInterfacePattern>(context);
+void populateSdyShapeRefinementPatterns(
+    MLIRContext* context, RewritePatternSet* patterns,
+    RegionBlockArgResolver extraRegionBlockArgResolver) {
+  patterns
+      ->add<RefineManualComputationOpPattern, RefineNamedComputationOpPattern,
+            UpdateSdyRegionTypePattern, RefineInferTypeOpInterfacePattern>(
+          context);
+  patterns->add<MaterializeShapeConstantsPattern>(
+      context, std::move(extraRegionBlockArgResolver));
 }
 
 }  // namespace stablehlo_ext

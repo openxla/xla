@@ -5847,6 +5847,50 @@ ENTRY main {
   EXPECT_TRUE(LiteralTestUtil::Equal(operand, result));
 }
 
+TEST_F(HloEvaluatorTest, EvaluateGatherUnsigned64BitIndicesClampToUpperBound) {
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule gather_u64
+
+ENTRY main {
+  operand = s32[3,2] parameter(0)
+  indices = u64[8] parameter(1)
+  ROOT gather = s32[8,2] gather(operand, indices),
+      offset_dims={1},
+      collapsed_slice_dims={0},
+      start_index_map={0},
+      index_vector_dim=1,
+      slice_sizes={1,2}
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(kHloText));
+
+  const Literal operand =
+      LiteralUtil::CreateR2<int32_t>({{10, 11}, {20, 21}, {30, 31}});
+  const Literal start_indices = LiteralUtil::CreateR1<uint64_t>({
+      0,
+      1,
+      2,
+      3,
+      std::numeric_limits<uint32_t>::max(),
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
+      uint64_t{1} << 63,
+      std::numeric_limits<uint64_t>::max(),
+  });
+  const Literal expected = LiteralUtil::CreateR2<int32_t>({
+      {10, 11},
+      {20, 21},
+      {30, 31},
+      {30, 31},
+      {30, 31},
+      {30, 31},
+      {30, 31},
+      {30, 31},
+  });
+
+  ASSERT_OK_AND_ASSIGN(Literal result, Evaluate({&operand, &start_indices}));
+  EXPECT_TRUE(LiteralTestUtil::Equal(expected, result));
+}
+
 TEST_F(HloEvaluatorTest, EvaluateScatter_TensorFlowScatterV1_Update) {
   const char* hlo_text = R"(
 HloModule TensorFlowScatterV1
@@ -9982,6 +10026,258 @@ TEST_F(HloEvaluatorTest, IdentityReducePrecisionF8E4M3FN) {
       {float8_e4m3fn(0.001953125f), float8_e4m3fn(1.0f), float8_e4m3fn(256.0f),
        float8_e4m3fn(-448.0f)});
   EXPECT_TRUE(LiteralTestUtil::Equal(expected, result));
+}
+
+// Tests that an error (e.g. an unsupported opcode like partition-id) inside a
+// nested computation is propagated as a status instead of crashing the
+// evaluator.
+
+TEST_F(HloEvaluatorTest, NestedMapPropagatesError) {
+  constexpr absl::string_view kModule = R"(
+HloModule nested_map_error
+child {
+  q = f16[] parameter(0)
+  pid = u32[] partition-id()
+  c = f16[] convert(pid)
+  ROOT s = f16[] add(q, c)
+}
+ENTRY main {
+  p = f16[4] constant({1, 2, 3, 4})
+  ROOT r = f16[4] map(p), dimensions={0}, to_apply=child
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModule));
+  EXPECT_THAT(
+      evaluator_.Evaluate(*module, {}),
+      StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("partition-id")));
+}
+
+TEST_F(HloEvaluatorTest, NestedReduceWindowPropagatesError) {
+  constexpr absl::string_view kModule = R"(
+HloModule nested_reduce_window_error
+reduce_f16 {
+  a = f16[] parameter(0)
+  b = f16[] parameter(1)
+  pid = u32[] partition-id()
+  c = f16[] convert(pid)
+  ROOT s = f16[] add(a, add(b, c))
+}
+ENTRY main {
+  p = f16[4] constant({1, 2, 3, 4})
+  init = f16[] constant(0)
+  ROOT r = f16[4] reduce-window(p, init), window={size=3 pad=1_1}, to_apply=reduce_f16
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModule));
+  EXPECT_THAT(
+      evaluator_.Evaluate(*module, {}),
+      StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("partition-id")));
+}
+
+TEST_F(HloEvaluatorTest, NestedSelectAndScatterSelectPropagatesError) {
+  constexpr absl::string_view kModule = R"(
+HloModule nested_select_and_scatter_select_error
+select_f16 {
+  a = f16[] parameter(0)
+  b = f16[] parameter(1)
+  pid = u32[] partition-id()
+  c = f16[] convert(pid)
+  ROOT ge = pred[] compare(add(a, c), b), direction=GE
+}
+scatter_f16 {
+  s = f16[] parameter(0)
+  d = f16[] parameter(1)
+  ROOT add = f16[] add(s, d)
+}
+ENTRY main {
+  operand = f16[4] constant({1, 2, 3, 4})
+  source = f16[2] constant({10, 20})
+  init = f16[] constant(0)
+  ROOT r = f16[4] select-and-scatter(operand, source, init), window={size=2 stride=2}, select=select_f16, scatter=scatter_f16
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModule));
+  EXPECT_THAT(
+      evaluator_.Evaluate(*module, {}),
+      StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("partition-id")));
+}
+
+TEST_F(HloEvaluatorTest, NestedSelectAndScatterScatterPropagatesError) {
+  constexpr absl::string_view kModule = R"(
+HloModule nested_select_and_scatter_scatter_error
+select_f16 {
+  a = f16[] parameter(0)
+  b = f16[] parameter(1)
+  ROOT ge = pred[] compare(a, b), direction=GE
+}
+scatter_f16 {
+  s = f16[] parameter(0)
+  d = f16[] parameter(1)
+  pid = u32[] partition-id()
+  c = f16[] convert(pid)
+  ROOT add = f16[] add(add(s, d), c)
+}
+ENTRY main {
+  operand = f16[4] constant({1, 2, 3, 4})
+  source = f16[2] constant({10, 20})
+  init = f16[] constant(0)
+  ROOT r = f16[4] select-and-scatter(operand, source, init), window={size=2 stride=2}, select=select_f16, scatter=scatter_f16
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModule));
+  EXPECT_THAT(
+      evaluator_.Evaluate(*module, {}),
+      StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("partition-id")));
+}
+
+// A window that lies entirely in the padding selects nothing, so nothing is
+// scattered for it.
+TEST_F(HloEvaluatorTest, SelectAndScatterAllPaddingWindow) {
+  constexpr absl::string_view kModule = R"(
+HloModule select_and_scatter_all_padding_window
+select_f32 {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT ge = pred[] compare(a, b), direction=GE
+}
+scatter_f32 {
+  s = f32[] parameter(0)
+  d = f32[] parameter(1)
+  ROOT add = f32[] add(s, d)
+}
+ENTRY main {
+  operand = f32[4] constant({10, 20, 30, 40})
+  source = f32[6] constant({1, 2, 3, 4, 5, 6})
+  init = f32[] constant(0)
+  ROOT r = f32[4] select-and-scatter(operand, source, init), window={size=1 pad=1_1}, select=select_f32, scatter=scatter_f32
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModule));
+  ASSERT_OK_AND_ASSIGN(Literal result, evaluator_.Evaluate(*module, {}));
+  // The windows of source[0] and source[5] contain padding only.
+  EXPECT_TRUE(LiteralTestUtil::Equal(LiteralUtil::CreateR1<float>({2, 3, 4, 5}),
+                                     result));
+}
+
+TEST_F(HloEvaluatorTest, NestedReduceWindowParallelPropagatesError) {
+  constexpr absl::string_view kModule = R"(
+HloModule nested_reduce_window_parallel_error
+reduce_f16 {
+  a = f16[] parameter(0)
+  b = f16[] parameter(1)
+  pid = u32[] partition-id()
+  c = f16[] convert(pid)
+  ROOT s = f16[] add(a, add(b, c))
+}
+ENTRY main {
+  p = f16[64] iota(), iota_dimension=0
+  init = f16[] constant(0)
+  ROOT r = f16[64] reduce-window(p, init), window={size=3 pad=1_1}, to_apply=reduce_f16
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModule));
+  EXPECT_THAT(
+      evaluator_.Evaluate(*module, {}),
+      StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("partition-id")));
+}
+
+TEST_F(HloEvaluatorTest, NestedReduceWindowTuplePropagatesError) {
+  constexpr absl::string_view kModule = R"(
+HloModule nested_reduce_window_tuple_error
+reduce_tuple {
+  a0 = f16[] parameter(0)
+  a1 = f16[] parameter(1)
+  b0 = f16[] parameter(2)
+  b1 = f16[] parameter(3)
+  pid = u32[] partition-id()
+  c = f16[] convert(pid)
+  ROOT s = (f16[], f16[]) tuple(add(a0, b0), add(add(a1, b1), c))
+}
+ENTRY main {
+  x = f16[4] constant({1, 2, 3, 4})
+  y = f16[4] constant({5, 6, 7, 8})
+  init0 = f16[] constant(0)
+  init1 = f16[] constant(0)
+  ROOT r = (f16[4], f16[4]) reduce-window(x, y, init0, init1), window={size=3 pad=1_1}, to_apply=reduce_tuple
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModule));
+  EXPECT_THAT(
+      evaluator_.Evaluate(*module, {}),
+      StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("partition-id")));
+}
+
+TEST_F(HloEvaluatorTest, MapC64NoOutputLayout) {
+  constexpr absl::string_view kModule = R"(
+HloModule map_no_layout
+negate {
+  x = c64[] parameter(0)
+  ROOT y = c64[] negate(x)
+}
+ENTRY main {
+  p = c64[4] constant({(1, 2), (3, 4), (5, 6), (7, 8)})
+  ROOT r = c64[4] map(p), dimensions={0}, to_apply=negate
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModule));
+  // Layout assignment may leave the map without a layout when it is nested in
+  // a fusion; evaluation must still work.
+  module->entry_computation()
+      ->root_instruction()
+      ->mutable_shape()
+      ->clear_layout();
+  ASSERT_OK_AND_ASSIGN(Literal result, evaluator_.Evaluate(*module, {}));
+  EXPECT_TRUE(LiteralTestUtil::Equal(
+      LiteralUtil::CreateR1<complex64>(
+          {{-1.0, -2.0}, {-3.0, -4.0}, {-5.0, -6.0}, {-7.0, -8.0}}),
+      result));
+}
+
+TEST_F(HloEvaluatorTest, MapPredNormalizesRawBytes) {
+  constexpr absl::string_view kModule = R"(
+HloModule map_pred_normalize
+child {
+  x = pred[] parameter(0)
+  two = u8[] constant(2)
+  ROOT y = pred[] bitcast-convert(two)
+}
+ENTRY main {
+  p = pred[1] constant({1})
+  ROOT r = pred[1] map(p), dimensions={0}, to_apply=child
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModule));
+  ASSERT_OK_AND_ASSIGN(Literal result, evaluator_.Evaluate(*module, {}));
+  ASSERT_EQ(result.element_count(), 1);
+  EXPECT_EQ(static_cast<const uint8_t*>(result.untyped_data())[0], 1);
+}
+
+TEST_F(HloEvaluatorTest, BlockQuantizedConvolutionReturnsUnimplemented) {
+  constexpr absl::string_view kHlo = R"(
+HloModule block_quant_eval
+%scale_fn (amax: bf16[]) -> bf16[] {
+  ROOT %amax = bf16[] parameter(0)
+}
+ENTRY %main {
+  %lhs = bf16[2,16] constant({...})
+  %rhs = f8e4m3fn[16,2] constant({...})
+  ROOT %conv = f32[2,2] convolution(%lhs, %rhs),
+    dim_labels=bf_io->bf,
+    block_scaling_config={lhs={block_sizes=1x16 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_fn}}}
+})";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(kHlo));
+  EXPECT_THAT(Evaluate(),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented,
+                                     ::testing::HasSubstr("block scaled")));
 }
 
 //===----------------------------------------------------------------------===//

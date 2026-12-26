@@ -54,6 +54,10 @@ bool ParseFlagsFromDebugOptionsFile(absl::string_view filename);
 // Reset the flag values to default debug options ignoring flags.
 void ResetFlagValues();
 
+// Filters of the symmetric memory flag and of the deprecated list field.
+std::vector<DebugOptions::CollectiveFilter> SymmetricMemoryFilters(
+    const DebugOptions& opts);
+
 enum class FlagStatus {
   kStable,        // Can be changed/removed with 6 months deprecation notice.
   kDeprecated,    // Will stop working after 6 months of being deprecated.
@@ -91,6 +95,21 @@ DebugOptions GetDebugOptionsFromFlags();
 
 // Gets a DebugOptions proto that reflects the defaults as if no flags were set.
 DebugOptions DefaultDebugOptionsIgnoringFlags();
+
+// Copies runtime-configurable load-time options from `load_time_debug_options`
+// onto `target_debug_options`:
+//   - `xla_dump_to` is copied when present (unset by
+//     `DefaultDebugOptionsIgnoringFlags()`).
+//   - Sticky-enable flags (`xla_gpu_experimental_nccl_window_symmetric`,
+//     `xla_gpu_experimental_explicit_launch_ordering`) are copied only when
+//     true so a default `false` does not disable an AOT-compiled `true` value.
+//   - GPU execution timeout and progress-tracking fields are copied whenever
+//     present (so flag-derived options from `GetDebugOptionsFromFlags()` /
+//     `DefaultDebugOptionsIgnoringFlags()` replace compile-time values, while a
+//     bare `DebugOptions()` leaves them unchanged).
+void ApplyLoadTimeDebugOptionsOverrides(
+    const DebugOptions& load_time_debug_options,
+    DebugOptions& target_debug_options);
 
 // Processes DebugOptions by starting with options from a proto (if provided) or
 // default options, and then applying overrides from the XLA_FLAGS environment

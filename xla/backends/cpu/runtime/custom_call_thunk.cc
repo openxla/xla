@@ -51,7 +51,7 @@ limitations under the License.
 #include "xla/ffi/invoke.h"
 #include "xla/primitive_util.h"
 #include "xla/runtime/buffer_use.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/custom_call_status.h"
 #include "xla/service/custom_call_status_internal.h"
 #include "xla/service/custom_call_target_registry.h"
@@ -319,8 +319,6 @@ tsl::AsyncValueRef<Thunk::ExecuteEvent> CustomCallThunk::CallTypedFFI(
       arguments.push_back(
           params.buffer_allocations->GetDeviceAddressUnchecked(slice));
     }
-    ABSL_ANNOTATE_MEMORY_IS_INITIALIZED(arguments[i].opaque(),
-                                        arguments[i].size());
     VLOG(3) << absl::StreamFormat(
         "  arg: %s in slice %s (%p)",
         op_buffers_.arguments_shapes[i].ToString(true), slice.ToString(),
@@ -351,6 +349,10 @@ tsl::AsyncValueRef<Thunk::ExecuteEvent> CustomCallThunk::CallTypedFFI(
 
   // Forward ExecutableRunOptions to the FFI handlers via the call options.
   CustomCallExecuteParams* custom_call_params = params.custom_call_params;
+  const auto* device_placement =
+      params.collective_params && params.collective_params->device_placement
+          ? &*params.collective_params->device_placement
+          : nullptr;
   ffi::InvokeContext invoke_context = {
       custom_call_params->run_id,
       custom_call_params->device_ordinal,
@@ -358,7 +360,9 @@ tsl::AsyncValueRef<Thunk::ExecuteEvent> CustomCallThunk::CallTypedFFI(
       ffi::InvokeContext::StateContext{execution_state_.get()},
       /*called_computation=*/nullptr,
       custom_call_params->ffi_execution_context,
-      params.custom_options};
+      params.custom_options,
+      /*extension_start=*/nullptr,
+      device_placement};
 
   ffi::HandlerRegistration& handler = std::get<1>(target_);
   auto future = ffi::InvokeAsync(ffi::GetXlaFfiApi(), handler.bundle.execute,

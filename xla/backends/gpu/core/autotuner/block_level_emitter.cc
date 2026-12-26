@@ -31,20 +31,25 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
-#include "triton/Version.h"
-#include "xla/backends/core/autotuner/codegen_backend.h"
+#include "absl/time/time.h"
+#include "absl/types/span.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
-#include "xla/backends/gpu/cost_model/gpu_indexing_performance_model.h"
-#include "xla/codegen/tiling/tiling_util.h"
+#include "xla/backends/gpu/codegen/triton/triton_build_config.h"
+#include "xla/backends/gpu/codegen/triton/triton_version.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_indexing_performance_model.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
+#include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
+#include "xla/core/autotuner/codegen_backend.h"
+#include "xla/hlo/analysis/tiling/tiling_util.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/transforms/instruction_fusion.h"
 #include "xla/hlo/utils/hlo_traversal.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/shape.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/tsl/concurrency/executor.h"
@@ -160,6 +165,43 @@ BlockLevelEmitterBackend::GetSupportedConfigs(const HloInstruction& instr) {
   return configs;
 }
 
+absl::StatusOr<std::vector<std::optional<absl::Duration>>>
+BlockLevelEmitterBackend::EstimateConfigs(
+    const HloInstruction& instr,
+    absl::Span<const BackendConfig* const> configs) {
+  if (!IsSupported(instr)) {
+    return absl::InvalidArgumentError(
+        "BlockLevelEmitterBackend does not support this instruction.");
+  }
+
+  auto fusion_adaptor =
+      HloFusionAdaptor::ForInstruction(Cast<HloFusionInstruction>(&instr));
+  std::vector<std::optional<absl::Duration>> results;
+  results.reserve(configs.size());
+  for (const BackendConfig* config : configs) {
+    if (!config->has_block_level()) {
+      return absl::InvalidArgumentError(
+          "Expected BlockLevelFusionConfig for BlockLevelEmitterBackend.");
+    }
+    const xla::xtile::BlockLevelParameters params =
+        xla::xtile::BlockLevelParameters::FromBlockLevelFusionConfig(
+            config->block_level());
+    if (params.num_warps <= 0 || params.output_tile_sizes.empty()) {
+      results.push_back(std::nullopt);
+      continue;
+    }
+    absl::StatusOr<EstimateRunTimeData> runtime_data =
+        indexing_performance_model_.EstimateRunTimeForTiledFusion(
+            *fusion_adaptor, params);
+    if (runtime_data.ok()) {
+      results.push_back(runtime_data->exec_time);
+    } else {
+      results.push_back(std::nullopt);
+    }
+  }
+  return results;
+}
+
 absl::StatusOr<BlockLevelFusionConfig>
 BlockLevelEmitterBackend::GetCostModelConfig(const HloInstruction& instr) {
   auto fusion_adaptor =
@@ -233,6 +275,9 @@ absl::Status BlockLevelEmitterBackend::ApplyConfig(
 }
 
 bool BlockLevelEmitterBackend::IsSupported(const HloInstruction& instr) {
+  if (!IsTritonEnabledInBuild()) {
+    return false;
+  }
   if (instr.opcode() != HloOpcode::kFusion) {
     return false;
   }
@@ -268,6 +313,11 @@ bool BlockLevelEmitterBackend::IsSupported(const HloInstruction& instr) {
       .IsAllowed();
 }
 
-std::string BlockLevelEmitterBackend::version() const { return TRITON_VERSION; }
+std::string BlockLevelEmitterBackend::version() const {
+  return absl::StrCat(
+      GetTritonVersion(), ":same_shape_mof=",
+      debug_options()
+          .xla_gpu_experimental_enable_same_shape_multi_output_fusion());
+}
 
 }  // namespace xla::gpu

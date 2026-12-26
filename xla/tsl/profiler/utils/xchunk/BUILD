@@ -81,6 +81,25 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "xchunk_wire_scanner",
+    srcs = ["xchunk_wire_scanner.cc"],
+    hdrs = ["xchunk_wire_scanner.h"],
+    compatible_with = get_compatible_with_portable(),
+    copts = tf_profiler_copts(),
+    deps = [
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/functional:function_ref",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@riegeli//riegeli/bytes:string_reader",
+        "@riegeli//riegeli/varint:varint_reading",
+        "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
+    ],
+)
+
 tsl_cc_test(
     name = "xchunk_test",
     srcs = ["xchunk_test.cc"],
@@ -93,9 +112,23 @@ tsl_cc_test(
         "//xla/tsl/profiler/utils:xplane_builder",
         "//xla/tsl/profiler/utils:xplane_schema",
         "//xla/tsl/profiler/utils:xplane_visitor",
+        "//xla/tsl/util:sorted_range",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+        "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
+    ],
+)
+
+tsl_cc_test(
+    name = "xchunk_wire_scanner_test",
+    srcs = ["xchunk_wire_scanner_test.cc"],
+    deps = [
+        ":xchunk_wire_scanner",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
         "@tsl//tsl/profiler/protobuf:xplane_proto_cc",

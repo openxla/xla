@@ -25,8 +25,10 @@ limitations under the License.
 #include "absl/base/optimization.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/status/status.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "xla/backends/cpu/runtime/kernel_c_api.h"
+#include "xla/backends/cpu/runtime/parallel_for_runner.h"
 #include "xla/backends/cpu/runtime/work_queue.h"
 #include "xla/runtime/work_group.h"
 #include "xla/stream_executor/device_address.h"
@@ -106,7 +108,7 @@ absl::Status Kernel::Task<num_workgroups_x_only>::operator()(
   XLA_CPU_KernelCallFrame call_frame = {&num_workgroups_, &workgroup_id,
                                         args_.size(), args_.data()};
 
-  XLA_CPU_KernelError* error = (*kernel_)(&call_frame);
+  XLA_CPU_KernelError* error = Kernel::InvokeKernel(kernel_, &call_frame);
 
   if (ABSL_PREDICT_TRUE(error == nullptr)) {
     return absl::OkStatus();
@@ -157,7 +159,7 @@ absl::Status Kernel::Launch(const NumWorkGroups& num_workgroups,
       id.y = y;
       for (uint64_t x = 0; x < num_workgroups.x; ++x) {
         id.x = x;
-        XLA_CPU_KernelError* error = (*kernel_)(&call_frame);
+        XLA_CPU_KernelError* error = Kernel::InvokeKernel(kernel_, &call_frame);
 
         if (ABSL_PREDICT_FALSE(error != nullptr)) {
           return absl::InternalError("Failed to call host kernel");
@@ -175,6 +177,29 @@ tsl::AsyncValueRef<LaunchEvent> Kernel::Launch(
     const Eigen::ThreadPoolDevice* device) const {
   return Launch(num_workgroups, ConvertBuffersToKernelArgs(buffers), device);
 }
+
+namespace {
+
+template <typename Task>
+tsl::AsyncValueRef<LaunchEvent> RunParallel(ParallelForRunner* runner,
+                                            size_t num_tasks, Task task) {
+  absl::Mutex error_mu;
+  absl::Status first_error;
+  runner->ParallelFor(num_tasks, [&](size_t i, size_t /*worker_id*/) {
+    absl::Status status = task(i);
+    if (ABSL_PREDICT_FALSE(!status.ok())) {
+      absl::MutexLock lock(error_mu);
+      if (first_error.ok()) {
+        first_error = std::move(status);
+      }
+    }
+  });
+  return ABSL_PREDICT_TRUE(first_error.ok())
+             ? OkLaunchEvent()
+             : tsl::MakeErrorAsyncValueRef(std::move(first_error));
+}
+
+}  // namespace
 
 tsl::AsyncValueRef<LaunchEvent> Kernel::Launch(
     const NumWorkGroups& num_workgroups,
@@ -203,6 +228,29 @@ tsl::AsyncValueRef<LaunchEvent> Kernel::Launch(
 
   return Worker::Parallelize(device->getPool(), num_workers, num_tasks,
                              Task<false>(kernel_, num_workgroups, args));
+}
+
+tsl::AsyncValueRef<LaunchEvent> Kernel::Launch(
+    const NumWorkGroups& num_workgroups,
+    absl::Span<const XLA_CPU_KernelArg> args, ParallelForRunner* runner) const {
+  DCHECK_NE(runner, nullptr);
+  size_t num_tasks = num_workgroups.x * num_workgroups.y * num_workgroups.z;
+  CHECK_GT(num_tasks, 0) << "Number of tasks must be positive";  // Crash Ok
+
+  if (ABSL_PREDICT_TRUE(num_tasks == 1)) {
+    absl::Status launched = Launch(num_workgroups, args);
+    return ABSL_PREDICT_TRUE(launched.ok())
+               ? OkLaunchEvent()
+               : tsl::MakeErrorAsyncValueRef(std::move(launched));
+  }
+
+  if (ABSL_PREDICT_TRUE(num_workgroups.y == 1 && num_workgroups.z == 1)) {
+    return RunParallel(runner, num_tasks,
+                       Task<true>(kernel_, num_workgroups, args));
+  }
+
+  return RunParallel(runner, num_tasks,
+                     Task<false>(kernel_, num_workgroups, args));
 }
 
 }  // namespace xla::cpu

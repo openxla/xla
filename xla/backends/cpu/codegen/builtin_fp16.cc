@@ -55,13 +55,10 @@ class AliasedFloatInt {
 };
 }  // namespace
 
-// __gnu_f2h_ieee and __gnu_h2f_ieee are marked as weak symbols so if XLA is
-// built with compiler-rt (that also defines these symbols) we don't get a
-// duplicate definition linker error.  Making these symbols weak also ensures
-// that the compiler-rt definitions "win", but that isn't essential.
+namespace xla::cpu {
 
 // Algorithm copied from Eigen.
-XlaF16ABIType ABSL_ATTRIBUTE_WEAK __gnu_f2h_ieee(float float_value) {
+XlaF16ABIType BuiltinF32ToF16(float float_value) {
   AliasedFloatInt f = AliasedFloatInt::FromFloat(float_value);
 
   const AliasedFloatInt f32infty = AliasedFloatInt::FromUInt(255 << 23);
@@ -115,7 +112,7 @@ XlaF16ABIType ABSL_ATTRIBUTE_WEAK __gnu_f2h_ieee(float float_value) {
 }
 
 // Algorithm copied from Eigen.
-float ABSL_ATTRIBUTE_WEAK __gnu_h2f_ieee(XlaF16ABIType hf) {
+float BuiltinF16ToF32(XlaF16ABIType hf) {
   const AliasedFloatInt magic = AliasedFloatInt::FromUInt(113 << 23);
   const unsigned int shifted_exp = 0x7c00 << 13;  // exponent mask after shift
   AliasedFloatInt o;
@@ -139,38 +136,22 @@ float ABSL_ATTRIBUTE_WEAK __gnu_h2f_ieee(XlaF16ABIType hf) {
   return o.as_float();
 }
 
-XlaF16ABIType ABSL_ATTRIBUTE_WEAK __truncdfhf2(double d) {
-  // Round the binary64 significand directly. Narrowing to float first can
-  // turn a value beside a binary16 midpoint into an exact tie.
-  uint64_t bits;
-  std::memcpy(&bits, &d, sizeof(bits));
-  const uint16_t sign = (bits >> 48) & 0x8000;
-  const int exponent = static_cast<int>((bits >> 52) & 0x7ff) - 1023;
-  const uint64_t fraction = bits & ((uint64_t{1} << 52) - 1);
-  uint16_t magnitude = 0;
-  if (exponent >= -14 && exponent <= 15) {
-    // Adding half an ulp minus one rounds upward only above a tie. The
-    // retained low bit makes an exact tie round upward when it was odd.
-    constexpr int kShift = 52 - 10;
-    constexpr uint64_t kHalf = uint64_t{1} << (kShift - 1);
-    const uint64_t biased = (static_cast<uint64_t>(exponent + 15) << 52) |
-                            fraction;
-    magnitude = (biased + kHalf - 1 + ((biased >> kShift) & 1)) >> kShift;
-  } else if (exponent == 1024) {
-    magnitude = fraction == 0 ? 0x7c00 : 0x7e00;
-  } else if (exponent > 15) {
-    magnitude = 0x7c00;
-  } else if (exponent >= -25) {
-    const uint64_t significand = (uint64_t{1} << 52) | fraction;
-    // Subnormal halves are integer multiples of 2^-24.
-    const int shift = 28 - exponent;
-    const uint64_t halfway = uint64_t{1} << (shift - 1);
-    magnitude =
-        (significand + halfway - 1 + ((significand >> shift) & 1)) >> shift;
-  }
+}  // namespace xla::cpu
 
-  const uint16_t half = sign | magnitude;
-  XlaF16ABIType result = 0;
-  std::memcpy(&result, &half, sizeof(half));
-  return result;
+// __gnu_f2h_ieee and __gnu_h2f_ieee are marked as weak symbols so if XLA is
+// built with compiler-rt (that also defines these symbols) we don't get a
+// duplicate definition linker error.  Making these symbols weak also ensures
+// that the compiler-rt definitions "win", but that isn't essential.
+XlaF16ABIType ABSL_ATTRIBUTE_WEAK __gnu_f2h_ieee(float float_value) {
+  return xla::cpu::BuiltinF32ToF16(float_value);
+}
+
+float ABSL_ATTRIBUTE_WEAK __gnu_h2f_ieee(XlaF16ABIType hf) {
+  return xla::cpu::BuiltinF16ToF32(hf);
+}
+
+XlaF16ABIType ABSL_ATTRIBUTE_WEAK __truncdfhf2(double d) {
+  // This does a double rounding step, but it's precise enough for our use
+  // cases.
+  return xla::cpu::BuiltinF32ToF16(static_cast<float>(d));
 }
