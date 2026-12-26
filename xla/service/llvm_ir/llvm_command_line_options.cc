@@ -29,6 +29,7 @@ limitations under the License.
 #include "absl/synchronization/mutex.h"
 #include "llvm/CodeGen/MachinePassRegistry.h"
 #include "llvm/CodeGen/RegAllocRegistry.h"
+#include "llvm/IR/LLVMContext.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ManagedStatic.h"
 #include "xla/tsl/platform/logging.h"
@@ -88,6 +89,51 @@ void SyncRegisterAllocatorDefault() {
       static_cast<RegAllocOption*>(it->second)->getValue());
 }
 
+// Resets only LLVM command-line options that have actually been parsed
+// (NumOccurrences > 0), instead of calling
+// llvm::cl::ResetAllOptionOccurrences(). Unconditionally resetting every
+// registered option writes to untouched globals such as llvm::DebugFlag, which
+// races with concurrent LLVM_DEBUG()/LDBG() reads in MLIR/LLVM threads even
+// when -debug was never passed.
+void ResetModifiedOptionOccurrences() {
+  // Collect pointers before resetting because Option::reset() can remove
+  // entries from the options map.
+  std::vector<llvm::cl::Option*> modified_options;
+  for (llvm::cl::SubCommand* subcommand :
+       llvm::cl::getRegisteredSubcommands()) {
+    auto& options = llvm::cl::getRegisteredOptions(*subcommand);
+    auto maybe_add_coupled_option = [&](const char* name) {
+      if (auto it = options.find(name); it != options.end()) {
+        modified_options.push_back(it->second);
+      }
+    };
+    for (const auto& entry : options) {
+      if (entry.second->getNumOccurrences() > 0) {
+        modified_options.push_back(entry.second);
+        // Some options mutate another option's backing global via a callback
+        // while leaving that target option at zero occurrences.
+        if (entry.first == "debug-only") {
+          maybe_add_coupled_option("debug");
+        } else if (entry.first == "time-passes-per-run") {
+          maybe_add_coupled_option("time-passes");
+        }
+      }
+    }
+    for (llvm::cl::Option* option : subcommand->PositionalOpts) {
+      if (option->getNumOccurrences() > 0) {
+        modified_options.push_back(option);
+      }
+    }
+    if (subcommand->ConsumeAfterOpt != nullptr &&
+        subcommand->ConsumeAfterOpt->getNumOccurrences() > 0) {
+      modified_options.push_back(subcommand->ConsumeAfterOpt);
+    }
+  }
+  for (llvm::cl::Option* option : modified_options) {
+    option->reset();
+  }
+}
+
 }  // namespace
 
 LLVMCommandLineOptionsLock::LLVMCommandLineOptionsLock(
@@ -138,7 +184,7 @@ LLVMCommandLineOptionsLock::LLVMCommandLineOptionsLock(
     // library options. Reset the context in place, so that it outlives the
     // TargetMachines that point to it.
     GetActiveLibraryOptions()->assign(llvm::cl::LibraryOptionsContext());
-    llvm::cl::ResetAllOptionOccurrences();
+    ResetModifiedOptionOccurrences();
     llvm::cl::parseCommandLineOptions(*GetActiveLibraryOptions(), fake_argv);
     GetXlaOptionsInitializedSentinel().setValue(true);
     SyncRegisterAllocatorDefault();
