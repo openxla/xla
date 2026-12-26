@@ -442,7 +442,16 @@ static XLA_FFI_Error* XLA_FFI_InvokeContext_Get(
       "XLA_FFI_InvokeContext_Get_Args",
       XLA_FFI_InvokeContext_Get_Args_STRUCT_SIZE, args->struct_size));
 
-  DCHECK(args->ctx->execution_context) << "ExecutionContext must be set";
+  if (ABSL_PREDICT_FALSE(args->ctx == nullptr)) {
+    return new XLA_FFI_Error{
+        InvalidArgument("XLA FFI invocation context is null")};
+  }
+
+  if (ABSL_PREDICT_FALSE(args->ctx->execution_context == nullptr)) {
+    return new XLA_FFI_Error{Internal(
+        "Execution context must be not null to fetch UserData parameter")};
+  }
+
   auto user_data = args->ctx->execution_context->Lookup(
       TypeRegistry::TypeId(args->type_id->type_id));
   if (!user_data.ok()) {
