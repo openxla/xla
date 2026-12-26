@@ -178,6 +178,7 @@ using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::Le;
 using ::testing::Lt;
+using ::testing::Not;
 using ::testing::Pair;
 using ::testing::SizeIs;
 using ::testing::Truly;
@@ -2748,6 +2749,114 @@ TEST(StreamExecutorGpuClientTest, CopyBetweenPinnedAndUnpinnedHostMemorySpace) {
                        pinned_result->ToLiteral().Await());
   EXPECT_TRUE(
       LiteralTestUtil::Equal(LiteralUtil::CreateR1<int32_t>(data), *literal2));
+}
+
+TEST(StreamExecutorGpuClientTest, CopyBetweenPinnedHostBuffers) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(GetTestGpuClientOptions()));
+  std::vector<int32_t> data(1 << 22);
+  absl::c_iota(data, 7);
+  Shape shape = ShapeUtil::MakeShape(S32, {static_cast<int64_t>(data.size())});
+  PjRtDevice* device = client->addressable_devices()[0];
+  auto* raw_client = absl::down_cast<CommonPjRtClient*>(client.get())
+                         ->raw_client()
+                         ->down_cast<PjRtStreamExecutorRawClient>();
+  ASSERT_OK_AND_ASSIGN(
+      LocalDeviceState * local_device_state,
+      raw_client->GetLocalDeviceState(device->local_device_id()));
+  absl::flat_hash_set<intptr_t> d2d_streams;
+  for (se::Stream* stream : local_device_state->GetDeviceToDeviceStreams()) {
+    d2d_streams.insert(
+        reinterpret_cast<intptr_t>(stream->platform_specific_handle().stream));
+  }
+  ASSERT_THAT(d2d_streams, Not(IsEmpty()));
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * device_memory_space,
+                       device->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * pinned_memory_space,
+      device->memory_space_by_kind(PinnedHostMemorySpace::kKind));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> device_source,
+      client->BufferFromHostBuffer(
+          data.data(), shape.element_type(), shape.dimensions(),
+          /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall, nullptr,
+          device_memory_space, /*device_layout=*/nullptr));
+
+  // Each copy is issued before the previous one is known to have finished,
+  // starting with a device-to-host write into `source`. The copies must wait
+  // for their source to be defined.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> source,
+                       device_source->CopyToMemorySpace(pinned_memory_space));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> first_copy,
+                       source->CopyToMemorySpace(pinned_memory_space));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> second_copy,
+                       first_copy->CopyToMemorySpace(pinned_memory_space));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> on_device,
+                       second_copy->CopyToMemorySpace(device_memory_space));
+  EXPECT_EQ(first_copy->memory_space()->kind(), "pinned_host");
+  EXPECT_EQ(second_copy->memory_space()->kind(), "pinned_host");
+  EXPECT_EQ(on_device->memory_space()->kind(), "device");
+
+  // Host-to-host copies stay off the device-to-device streams, while copies
+  // involving device memory still use them.
+  for (PjRtBuffer* buffer : {source.get(), on_device.get()}) {
+    ASSERT_OK_AND_ASSIGN(auto stream_info, GetDefinitionStreamInfo(buffer));
+    EXPECT_THAT(d2d_streams, Contains(stream_info.stream));
+  }
+  for (PjRtBuffer* buffer : {first_copy.get(), second_copy.get()}) {
+    ASSERT_OK_AND_ASSIGN(auto stream_info, GetDefinitionStreamInfo(buffer));
+    EXPECT_THAT(d2d_streams, Not(Contains(stream_info.stream)));
+  }
+
+  Literal expected = LiteralUtil::CreateR1<int32_t>(data);
+  for (PjRtBuffer* buffer :
+       {first_copy.get(), second_copy.get(), on_device.get()}) {
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> literal,
+                         buffer->ToLiteral().Await());
+    EXPECT_TRUE(LiteralTestUtil::Equal(expected, *literal));
+  }
+}
+
+TEST(StreamExecutorGpuClientTest,
+     DeferredPinnedHostCopyMaterializesAllocationEventWhenScheduled) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(GetTestGpuClientOptions()));
+  auto* raw_client = absl::down_cast<CommonPjRtClient*>(client.get())
+                         ->raw_client()
+                         ->down_cast<PjRtStreamExecutorRawClient>();
+  PjRtDevice* device = client->addressable_devices()[0];
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * pinned_space,
+      device->memory_space_by_kind(PinnedHostMemorySpace::kKind));
+  ASSERT_OK_AND_ASSIGN(
+      LocalDeviceState * local_device_state,
+      raw_client->GetLocalDeviceState(device->local_device_id()));
+  ASSERT_EQ(local_device_state->allocation_model(),
+            LocalDeviceState::kComputeSynchronized);
+
+  Literal expected = LiteralUtil::CreateR1<int32_t>({10, 20, 30, 40});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> base,
+                       client->BufferFromHostLiteral(expected, pinned_space));
+  ASSERT_OK(base->GetReadyFuture().Await());
+  auto [gate_promise, gate_future] = MakePromise();
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> pending,
+      base->DonateWithControlDependency(std::move(gate_future)));
+
+  // The copy is deferred until `pending` is defined. The destination's
+  // allocation event is recorded when the copy is scheduled, so it is ahead of
+  // any work enqueued on the compute stream afterwards.
+  size_t sync_point = local_device_state->GetNextComputeStreamSyncPoint();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> copy,
+                       pending->CopyToMemorySpace(pinned_space));
+  EXPECT_EQ(local_device_state->GetNextComputeStreamSyncPoint(),
+            sync_point + 1);
+
+  gate_promise.Set();
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> actual,
+                       copy->ToLiteral().Await());
+  EXPECT_EQ(*actual, expected);
 }
 
 TEST(StreamExecutorGpuClientTest, MutableZeroCopyUnpinnedHostMemorySpace) {

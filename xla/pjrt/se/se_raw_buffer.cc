@@ -736,24 +736,33 @@ PjRtStreamExecutorRawBuffer::AcquireExternalDmaAccess() {
                                            device_buffer_);
 }
 
+bool PjRtStreamExecutorRawBuffer::CopiesOnDeviceStream(
+    const PjRtRawBufferInterface& dst_raw_buffer) const {
+  const auto* dst_se_buffer =
+      dst_raw_buffer.down_cast<const PjRtStreamExecutorRawBuffer>();
+  if (dst_se_buffer == nullptr || dst_se_buffer->client_ != client_) {
+    return false;
+  }
+  return !client_->IsOnCpu(memory_space_) ||
+         !client_->IsOnCpu(dst_se_buffer->memory_space_);
+}
+
 void PjRtStreamExecutorRawBuffer::CopyTo(
     PjRtRawBufferRef dst_raw_buffer,
     PjRtDeviceEventPromiseRef definition_event_promise,
     PjRtDeviceEventPromiseRef src_usage_event_promise,
     absl::AnyInvocable<void(absl::Status) &&> allocation_event) {
-  const auto* dst_se_buffer =
-      dst_raw_buffer->down_cast<const PjRtStreamExecutorRawBuffer>();
-  bool is_intra_client =
-      dst_se_buffer != nullptr && dst_se_buffer->client_ == client_;
-  if (!is_intra_client && allocation_event) {
-    std::move(allocation_event)(absl::OkStatus());
-  }
-  if (is_intra_client) {
+  if (CopiesOnDeviceStream(*dst_raw_buffer)) {
     IntraClientCopyToWithDependencies(
         /*dependencies=*/{}, /*control_deps=*/{}, std::move(dst_raw_buffer),
         std::move(definition_event_promise), std::move(src_usage_event_promise),
         std::move(allocation_event));
-  } else if (auto* src_ptr = GetHostPointer()) {
+    return;
+  }
+  if (allocation_event) {
+    std::move(allocation_event)(absl::OkStatus());
+  }
+  if (auto* src_ptr = GetHostPointer()) {
     auto h2d_event = dst_raw_buffer->CopyRawHostToDeviceAndReturnEvent(
         src_ptr, 0, GetOnDeviceSizeInBytes());
     if (!h2d_event.ok()) {
@@ -848,9 +857,7 @@ void PjRtStreamExecutorRawBuffer::ScheduleCopyTo(
     PjRtDeviceEventPromiseRef definition_event_promise,
     PjRtDeviceEventPromiseRef src_usage_event_promise,
     absl::AnyInvocable<void(absl::Status) &&> allocation_event) {
-  const auto* dst_se_buffer =
-      dst_raw_buffer->down_cast<const PjRtStreamExecutorRawBuffer>();
-  if (dst_se_buffer != nullptr && dst_se_buffer->client_ == client_) {
+  if (CopiesOnDeviceStream(*dst_raw_buffer)) {
     // The copy is deferred to `async_work_runner()`, so record the allocation
     // events now.
     client_->MaterializeAllocationEvent(*this);
@@ -870,6 +877,9 @@ void PjRtStreamExecutorRawBuffer::ScheduleCopyTo(
         });
     return;
   }
+  // The copy is deferred to `async_work_runner()` here as well, so record the
+  // destination's allocation event now.
+  client_->MaterializeAllocationEvent(*dst_raw_buffer);
   CommonPjRtRawBufferImpl::ScheduleCopyTo(
       std::move(transfer_dependency_events), std::move(control_deps),
       std::move(dst_raw_buffer), std::move(definition_event_promise),

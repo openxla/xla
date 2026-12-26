@@ -156,6 +156,13 @@ class PjRtStreamExecutorRawBuffer : public CommonPjRtRawBufferImpl {
   tsl::AsyncValueRef<RawSEDeviceMemory> device_buffer_;
   size_t buffer_size_;
 
+  // Returns true if a copy into `dst_raw_buffer` is issued on a
+  // device-to-device stream: both buffers belong to this client and at least
+  // one of them is device memory. A copy between two host memory buffers moves
+  // no data to or from the device, so its bytes are copied on the CPU like any
+  // other transfer from host memory.
+  bool CopiesOnDeviceStream(const PjRtRawBufferInterface& dst_raw_buffer) const;
+
   void IntraClientCopyToWithDependencies(
       PjRtDeviceEventRefVector dependencies,
       PjRtDeviceEventRefVector control_deps, PjRtRawBufferRef dst_raw_buffer,
