@@ -18,14 +18,19 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
+#include <vector>
 
 #include "absl/strings/string_view.h"
 #include "xla/backends/gpu/hlo/utils/ragged_dot_utils.h"
+#include "xla/hlo/evaluator/hlo_evaluator.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
+#include "xla/literal.h"
+#include "xla/literal_util.h"
 #include "xla/service/decision.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
@@ -683,6 +688,83 @@ TEST_F(RaggedDotRewriterTest, BatchContracting) {
   // CHECK-SAME: p1)
   // CHECK-SAME: lhs_batch_dims={0}, lhs_contracting_dims={2},
   // CHECK-SAME: rhs_batch_dims={0}, rhs_contracting_dims={1}
+  )");
+}
+
+TEST_F(RaggedDotRewriterTest, WidensNarrowGroupSizesTypes) {
+  // Case 1: s8 group_sizes = [100, 100], m = 200 (cumsum and iota overflow s8).
+  const absl::string_view s8_hlo = R"(
+  HloModule module
+  ENTRY main {
+    p0 = f32[200,4]{1,0} parameter(0)
+    p1 = f32[2,4,4]{2,1,0} parameter(1)
+    p2 = s8[2]{0} parameter(2)
+    ROOT ragged-dot = f32[200,4]{1,0} ragged-dot(p0, p1, p2),
+                      lhs_contracting_dims={1}, rhs_contracting_dims={1},
+                      lhs_ragged_dims={0}, rhs_group_dims={0}
+  })";
+  CheckRaggedDotRewrite(s8_hlo, R"(
+  // CHECK: [[GS:%[^ ]+]] = s32[2]{0} convert(%p2)
+  // CHECK: reduce-window([[GS]],
+  // CHECK: s32[200]{0} iota()
+  )");
+
+  ASSERT_OK_AND_ASSIGN(auto s8_mod, ParseAndReturnVerifiedModule(s8_hlo));
+  ASSERT_OK_AND_ASSIGN(bool s8_changed,
+                       RaggedDotRewriter(GetCudaComputeCapability())
+                           .Run(s8_mod.get()));
+  EXPECT_TRUE(s8_changed);
+  Literal lhs_200 = LiteralUtil::CreateFull<float>({200, 4}, 1.0f);
+  Literal rhs = LiteralUtil::CreateFull<float>({2, 4, 4}, 1.0f);
+  Literal gs_s8 = LiteralUtil::CreateR1<int8_t>({100, 100});
+  ASSERT_OK_AND_ASSIGN(
+      Literal s8_result,
+      HloEvaluator().Evaluate(*s8_mod, {&lhs_200, &rhs, &gs_s8}));
+  EXPECT_FLOAT_EQ(s8_result.Get<float>({0, 0}), 4.0f);
+  EXPECT_FLOAT_EQ(s8_result.Get<float>({100, 0}), 4.0f);
+  EXPECT_FLOAT_EQ(s8_result.Get<float>({199, 0}), 4.0f);
+
+  // Case 2: u8 group_sizes = [10, 10], m = 300 (cumsum fits u8, iota wraps).
+  const absl::string_view u8_hlo = R"(
+  HloModule module
+  ENTRY main {
+    p0 = f32[300,4]{1,0} parameter(0)
+    p1 = f32[2,4,4]{2,1,0} parameter(1)
+    p2 = u8[2]{0} parameter(2)
+    ROOT ragged-dot = f32[300,4]{1,0} ragged-dot(p0, p1, p2),
+                      lhs_contracting_dims={1}, rhs_contracting_dims={1},
+                      lhs_ragged_dims={0}, rhs_group_dims={0}
+  })";
+  ASSERT_OK_AND_ASSIGN(auto u8_mod, ParseAndReturnVerifiedModule(u8_hlo));
+  ASSERT_OK_AND_ASSIGN(bool u8_changed,
+                       RaggedDotRewriter(GetCudaComputeCapability())
+                           .Run(u8_mod.get()));
+  EXPECT_TRUE(u8_changed);
+  Literal lhs_300 = LiteralUtil::CreateFull<float>({300, 4}, 1.0f);
+  Literal gs_u8 = LiteralUtil::CreateR1<uint8_t>({10, 10});
+  ASSERT_OK_AND_ASSIGN(
+      Literal u8_result,
+      HloEvaluator().Evaluate(*u8_mod, {&lhs_300, &rhs, &gs_u8}));
+  EXPECT_FLOAT_EQ(u8_result.Get<float>({0, 0}), 4.0f);
+  EXPECT_FLOAT_EQ(u8_result.Get<float>({19, 0}), 4.0f);
+  EXPECT_FLOAT_EQ(u8_result.Get<float>({20, 0}), 0.0f);
+  EXPECT_FLOAT_EQ(u8_result.Get<float>({256, 0}), 0.0f);
+
+  // Case 3: s16 group_sizes on ragged contracting dimension widens once to s32.
+  const absl::string_view s16_contracting_hlo = R"(
+  HloModule module
+  ENTRY main {
+    p0 = f32[4,200]{1,0} parameter(0)
+    p1 = f32[200,4]{1,0} parameter(1)
+    p2 = s16[2]{0} parameter(2)
+    ROOT ragged-dot = f32[2,4,4]{2,1,0} ragged-dot(p0, p1, p2),
+                      lhs_contracting_dims={1}, rhs_contracting_dims={0},
+                      lhs_ragged_dims={1}
+  })";
+  CheckRaggedDotRewrite(s16_contracting_hlo, R"(
+  // CHECK: [[GS:%[^ ]+]] = s32[2]{0} convert(%p2)
+  // CHECK-NOT: convert(%p2)
+  // CHECK: s32[200]{0} iota()
   )");
 }
 
