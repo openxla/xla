@@ -168,6 +168,7 @@ struct ScalarAccessors {
   uint64_t (*read)(const Literal&, absl::Span<const int64_t>) = nullptr;
   uint64_t (*read_linear)(const Literal&, int64_t) = nullptr;
   void (*write)(Literal&, absl::Span<const int64_t>, uint64_t) = nullptr;
+  void (*write_linear)(Literal&, int64_t, uint64_t) = nullptr;
 };
 
 template <typename NativeT>
@@ -181,6 +182,9 @@ ScalarAccessors MakeScalarAccessorsForType() {
       },
       [](Literal& literal, absl::Span<const int64_t> idx, uint64_t bits) {
         literal.Set<NativeT>(idx, UnpackScalar<NativeT>(bits));
+      },
+      [](Literal& literal, int64_t idx, uint64_t bits) {
+        literal.data<NativeT>()[idx] = UnpackScalar<NativeT>(bits);
       },
   };
 }
@@ -4583,6 +4587,17 @@ void IterateThroughWindow(
     const int64_t base_dilation = dim.base_dilation();
     const int64_t start_unscaled =
         window_count_index[i] * dim.stride() - dim.padding_low();
+    if (win_dilation == 1 && base_dilation == 1) {
+      const int64_t lo = std::max<int64_t>(0, start_unscaled);
+      const int64_t hi = std::min(base_limit, start_unscaled + win_size);
+      if (lo >= hi) {
+        return;
+      }
+      first_base[i] = lo;
+      base_step[i] = 1;
+      count[i] = hi - lo;
+      continue;
+    }
 
     int64_t w_min = 0;
     if (start_unscaled < 0) {
@@ -5671,23 +5686,115 @@ absl::Status HloEvaluator::HandleReduceWindow(const HloInstruction* hlo) {
             Literal::Make(is_tuple ? inferred_return_shape.tuple_shapes(i)
                                    : inferred_return_shape));
       }
-      ABSL_RETURN_IF_ERROR(ShapeUtil::ForEachIndexParallelWithStatus(
-          output_shape,
-          [&](absl::Span<const int64_t> output_index,
-              int) -> absl::StatusOr<bool> {
-            compiled_rw->ReduceElement(
-                input_literal_vec, absl::MakeSpan(results), output_index,
-                [&](auto&& visit) {
-                  IterateThroughWindow(
-                      window_shape, window, input_literal_vec[0]->shape(),
-                      output_index,
-                      [&](absl::Span<const int64_t> operand_index) {
-                        visit(operand_index);
-                        return true;
-                      });
-                });
-            return true;
-          }));
+      const Shape& input_shape = input_literal_vec[0]->shape();
+      constexpr int kInlineRank = 8;
+      const int rank = static_cast<int>(input_shape.dimensions().size());
+      const bool all_unit_dilation =
+          absl::c_all_of(window.dimensions(), [](const WindowDimension& d) {
+            return d.window_dilation() == 1 && d.base_dilation() == 1;
+          });
+      if (num_args == 1 && !is_tuple && rank >= 1 && rank <= kInlineRank &&
+          all_unit_dilation && !ShapeUtil::IsZeroElementArray(output_shape) &&
+          !ShapeUtil::IsZeroElementArray(window_shape) &&
+          !ShapeUtil::IsZeroElementArray(input_shape) &&
+          !primitive_util::IsSubByteNonPredType(
+              results[0].shape().element_type()) &&
+          !primitive_util::IsSubByteNonPredType(input_shape.element_type())) {
+        struct DimPlan {
+          int64_t base_limit;
+          int64_t win_size;
+          int64_t stride;
+          int64_t pad_low;
+          int64_t in_stride;
+          int64_t out_stride;
+        };
+        const DimensionVector in_mult = MakeDimMultipliers(input_shape);
+        const DimensionVector out_mult = MakeDimMultipliers(results[0].shape());
+        std::array<DimPlan, kInlineRank> plan;
+        for (int i = 0; i < rank; ++i) {
+          const WindowDimension& dim = window.dimensions(i);
+          plan[i] = {input_shape.dimensions(i),
+                     window_shape.dimensions(i),
+                     dim.stride(),
+                     dim.padding_low(),
+                     in_mult[i],
+                     out_mult[i]};
+        }
+        const Literal& input_literal = *input_literal_vec[0];
+        Literal& result_literal = results[0];
+        const auto read_linear = compiled_rw->input_accessors[0].read_linear;
+        const auto write_linear = compiled_rw->output_accessors[0].write_linear;
+        const uint64_t init_slot = compiled_rw->init_slots[0];
+        ABSL_RETURN_IF_ERROR(ShapeUtil::ForEachIndexParallelWithStatus(
+            output_shape,
+            [&](absl::Span<const int64_t> output_index,
+                int) -> absl::StatusOr<bool> {
+              std::array<int64_t, kInlineRank> count;
+              std::array<int64_t, kInlineRank> idx;
+              int64_t in_linear = 0;
+              int64_t out_linear = 0;
+              bool non_empty = true;
+              for (int i = 0; i < rank; ++i) {
+                const DimPlan& p = plan[i];
+                out_linear += output_index[i] * p.out_stride;
+                if (!non_empty) {
+                  continue;
+                }
+                const int64_t start = output_index[i] * p.stride - p.pad_low;
+                const int64_t lo = std::max<int64_t>(0, start);
+                const int64_t hi = std::min(p.base_limit, start + p.win_size);
+                if (lo >= hi) {
+                  non_empty = false;
+                  continue;
+                }
+                in_linear += lo * p.in_stride;
+                count[i] = hi - lo;
+                idx[i] = 0;
+              }
+              if (!non_empty) {
+                write_linear(result_literal, out_linear, init_slot);
+                return true;
+              }
+              uint64_t args[2] = {init_slot, 0};
+              while (true) {
+                args[1] = read_linear(input_literal, in_linear);
+                compiled_rw->comp.Evaluate(args, absl::MakeSpan(args, 1));
+                int d = rank - 1;
+                while (d >= 0) {
+                  if (++idx[d] < count[d]) {
+                    in_linear += plan[d].in_stride;
+                    break;
+                  }
+                  in_linear -= (count[d] - 1) * plan[d].in_stride;
+                  idx[d] = 0;
+                  --d;
+                }
+                if (d < 0) {
+                  break;
+                }
+              }
+              write_linear(result_literal, out_linear, args[0]);
+              return true;
+            }));
+      } else {
+        ABSL_RETURN_IF_ERROR(ShapeUtil::ForEachIndexParallelWithStatus(
+            output_shape,
+            [&](absl::Span<const int64_t> output_index,
+                int) -> absl::StatusOr<bool> {
+              compiled_rw->ReduceElement(
+                  input_literal_vec, absl::MakeSpan(results), output_index,
+                  [&](auto&& visit) {
+                    IterateThroughWindow(
+                        window_shape, window, input_literal_vec[0]->shape(),
+                        output_index,
+                        [&](absl::Span<const int64_t> operand_index) {
+                          visit(operand_index);
+                          return true;
+                        });
+                  });
+              return true;
+            }));
+      }
       Literal result = is_tuple
                            ? Literal::MoveIntoTuple(absl::MakeSpan(results))
                            : std::move(results[0]);

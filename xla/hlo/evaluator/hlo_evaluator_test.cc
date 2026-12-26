@@ -8021,6 +8021,43 @@ TEST_F(HloEvaluatorTest, ReduceWindowSingleOpReducerIgnoresCompiledOptOut) {
   EXPECT_THAT(parts[1].data<int32_t>(), ElementsAre(1, 1, 2));
 }
 
+TEST_F(HloEvaluatorTest, ReduceWindowUnitDilationLinearFastPath) {
+  // Use a two op reducer so IsSingleBinaryOpReducer is false and
+  // NoCompiledScalarHloEvaluator executes the general reference path.
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule rw_linear_fast
+    combine {
+      acc = f32[] parameter(0)
+      x = f32[] parameter(1)
+      one = f32[] constant(1.0)
+      shifted = f32[] add(x, one)
+      ROOT sum = f32[] add(acc, shifted)
+    }
+    ENTRY main {
+      a = s32[3,4,2] iota(), iota_dimension=1
+      b = s32[3,4,2] iota(), iota_dimension=0
+      c = s32[3,4,2] iota(), iota_dimension=2
+      ab = s32[3,4,2] add(a, b)
+      abc = s32[3,4,2] add(ab, c)
+      in = f32[3,4,2]{1,2,0} convert(abc)
+      init = f32[] constant(7.5)
+      ROOT r = f32[3,3,2]{2,0,1} reduce-window(in, init),
+          window={size=2x2x1 stride=2x1x2 pad=1_2x-1_1x2_0}, to_apply=combine
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(kHlo));
+  CountingHloEvaluator fast_eval;
+  ASSERT_OK_AND_ASSIGN(Literal fast_res, fast_eval.Evaluate(*m_, {}));
+  EXPECT_EQ(fast_eval.embedded_calls, 0);
+  NoCompiledScalarHloEvaluator ref_eval;
+  ASSERT_OK_AND_ASSIGN(Literal ref_res, ref_eval.Evaluate(*m_, {}));
+  EXPECT_GT(ref_eval.embedded_calls, 0);
+  EXPECT_TRUE(LiteralTestUtil::Equal(ref_res, fast_res));
+  // Windows starting at dim 2 = -2 or dim 0 = 3 are fully padded -> init (7.5).
+  EXPECT_EQ(fast_res.Get<float>({0, 0, 0}), 7.5f);
+  EXPECT_EQ(fast_res.Get<float>({2, 1, 1}), 7.5f);
+}
+
 // Ordered comparisons are not defined for complex numbers. The evaluator
 // should return an error instead of crashing (see issue #44936).
 TEST_F(HloEvaluatorTest, OrderedCompareOnComplexReturnsError) {
