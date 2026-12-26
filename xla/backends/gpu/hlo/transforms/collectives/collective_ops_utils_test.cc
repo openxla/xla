@@ -1166,6 +1166,90 @@ TEST(GetCollectiveOutputTilesTest, RejectsNonDivisibleCollectiveDim) {
       Not(IsOk()));
 }
 
+TEST(GetCollectiveOutputTilesTest, TilesNonPowerOfTwoPerRankSize) {
+  // per_rank_size = 10 -> max pow2 divisor = 2, min tiles = 5.
+  // With 32 GPUs and num_blocks = 128 (blocks_per_rank = 4 < 5), tile = [2, 8,
+  // 8192] (5 tiles/rank).
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+      HloModule m, replica_count=32
+      ENTRY e {
+        p0 = bf16[10,8,8192] parameter(0)
+        ROOT ag = bf16[320,8,8192] all-gather(p0),
+            replica_groups={{0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31}},
+            dimensions={0}
+      }
+    )hlo";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnUnverifiedModule(kHlo));
+    const HloInstruction* ag = module->entry_computation()->root_instruction();
+    EXPECT_THAT(
+        GetCollectiveOutputTiles(*ag, /*collective_dim=*/0, /*num_devices=*/32,
+                                 /*num_blocks=*/128),
+        IsOkAndHolds(ElementsAre(ElementsAre(2, 8, 8192))));
+  }
+  // per_rank_size = 40 -> max pow2 divisor = 8, min tiles = 5.
+  // With 8 GPUs and num_blocks = 128 (blocks_per_rank = 16), remaining budget =
+  // 16 / 5 = 3 -> splits dim 0 by 2 to tile [4, 4096] (10 tiles/rank = 80
+  // blocks).
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+      HloModule m, replica_count=8
+      ENTRY e {
+        p0 = bf16[40,4096] parameter(0)
+        ROOT ag = bf16[320,4096] all-gather(p0),
+            replica_groups={{0,1,2,3,4,5,6,7}}, dimensions={0}
+      }
+    )hlo";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnUnverifiedModule(kHlo));
+    const HloInstruction* ag = module->entry_computation()->root_instruction();
+    EXPECT_THAT(
+        GetCollectiveOutputTiles(*ag, /*collective_dim=*/0, /*num_devices=*/8,
+                                 /*num_blocks=*/128),
+        IsOkAndHolds(ElementsAre(ElementsAre(4, 4096))));
+  }
+  // per_rank_size = 10 on minor dim (collective_dim = 1): reserving the odd
+  // factor (5) up front keeps total blocks per rank <= blocks_per_rank (64).
+  // remaining budget = 64 / 5 = 12 -> dim 0 splits by 8 -> tile [512, 2] (8 * 5
+  // = 40 tiles/rank = 80 blocks).
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+      HloModule m, replica_count=2
+      ENTRY e {
+        p0 = f32[4096,10] parameter(0)
+        ROOT ag = f32[4096,20] all-gather(p0),
+            replica_groups={{0,1}}, dimensions={1}
+      }
+    )hlo";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnUnverifiedModule(kHlo));
+    const HloInstruction* ag = module->entry_computation()->root_instruction();
+    EXPECT_THAT(
+        GetCollectiveOutputTiles(*ag, /*collective_dim=*/1, /*num_devices=*/2,
+                                 /*num_blocks=*/128),
+        IsOkAndHolds(ElementsAre(ElementsAre(512, 2))));
+  }
+  // Odd per_rank_size = 7 -> max pow2 divisor = 1 -> tile [1].
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+      HloModule m, replica_count=2
+      ENTRY e {
+        p0 = f32[7] parameter(0)
+        ROOT ag = f32[14] all-gather(p0),
+            replica_groups={{0,1}}, dimensions={0}
+      }
+    )hlo";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnUnverifiedModule(kHlo));
+    const HloInstruction* ag = module->entry_computation()->root_instruction();
+    EXPECT_THAT(
+        GetCollectiveOutputTiles(*ag, /*collective_dim=*/0, /*num_devices=*/2,
+                                 /*num_blocks=*/4),
+        IsOkAndHolds(ElementsAre(ElementsAre(1))));
+  }
+}
+
 TEST(IsCollectiveFusionTest, MatchesSyncAndAsyncCollectiveFusions) {
   constexpr absl::string_view kHlo = R"hlo(
     HloModule m, replica_count=2
