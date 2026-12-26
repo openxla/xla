@@ -40,6 +40,7 @@ limitations under the License.
 #include "stablehlo/dialect/StablehloOps.h"
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/backends/gpu/executable/gpu_executable.pb.h"
+#include "xla/backends/gpu/gpu_aot_compilation_options.h"
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -970,6 +971,40 @@ TEST(StreamExecutorGpuCompilerTest,
   EXPECT_THAT(pjrt_compiler.Compile(run_backend_only_options, computation,
                                     topology_description, /*client=*/nullptr),
               IsOk());
+}
+
+TEST(StreamExecutorGpuCompilerTest, EnablesSharedKernelCacheOnAotOptions) {
+  auto mock_compiler = std::make_unique<MockCompiler>();
+  MockCompiler& mock_compiler_ref = *mock_compiler;
+
+  StreamExecutorGpuCompiler pjrt_compiler(CudaId(), std::move(mock_compiler));
+
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<GpuTopology> gpu_topology,
+                       GetSampleH100basedGpuTopology());
+  StreamExecutorGpuTopologyDescription topology_description(
+      CudaId(), CudaName(), kFakePlatformVersion, std::move(gpu_topology));
+  ASSERT_OK_AND_ASSIGN(XlaComputation computation, GetXlaComputation(kProgram));
+
+  bool cache_enabled = false;
+  EXPECT_CALL(mock_compiler_ref, PlatformId)
+      .WillRepeatedly(Return(stream_executor::cuda::kCudaPlatformId));
+  EXPECT_CALL(mock_compiler_ref, Compile).Times(0);
+  EXPECT_CALL(mock_compiler_ref, CompileAheadOfTime(_, _))
+      .WillOnce([&](std::unique_ptr<HloModule> module,
+                    const AotCompilationOptions& options) {
+        const auto* gpu_opts =
+            dynamic_cast<const gpu::GpuAotCompilationOptions*>(&options);
+        EXPECT_NE(gpu_opts, nullptr);
+        if (gpu_opts != nullptr) {
+          cache_enabled = gpu_opts->enable_shared_kernel_cache();
+        }
+        return MakeMockCompiledModule(std::move(module));
+      });
+
+  EXPECT_THAT(pjrt_compiler.Compile(CompileOptions(), computation,
+                                    topology_description, /*client=*/nullptr),
+              IsOk());
+  EXPECT_TRUE(cache_enabled);
 }
 
 }  // namespace

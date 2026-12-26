@@ -32,6 +32,7 @@ limitations under the License.
 #include "absl/synchronization/mutex.h"
 #include "riegeli/base/any.h"
 #include "riegeli/bytes/reader.h"
+#include "xla/backends/gpu/gpu_aot_compilation_options.h"
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/client/executable_build_options.h"
 #include "xla/hlo/builder/xla_computation.h"
@@ -328,8 +329,9 @@ absl::StatusOr<PjRtExecutableRef> StreamExecutorGpuCompiler::Compile(
                       gpu_compiler));
   DumpHloModuleIfEnabled(*hlo_module, kBeforeOptimizationsDumpName);
 
-  AotCompilationOptions aot_options(gpu_compiler->PlatformId());
+  gpu::GpuAotCompilationOptions aot_options(gpu_compiler->PlatformId());
   aot_options.set_gpu_topology(xla_gpu_topology);
+  aot_options.set_enable_shared_kernel_cache(true);
   aot_options.set_run_backend_only(
       options.executable_build_options.run_backend_only());
   if (se_client != nullptr) {
