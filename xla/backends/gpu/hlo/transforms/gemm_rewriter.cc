@@ -1801,13 +1801,13 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
     }
 
     // The application of the scaling of the output to the input (see previous
-    // comment) is not valid for epilogues other than ReLU or when a matrix bias
-    // has been fused.
+    // comment) is only valid for the default epilogue when no matrix bias has
+    // been fused. In particular, moving a runtime or non-positive scale before
+    // a ReLU epilogue changes s * relu(x) into relu(s * x).
     ABSL_ASSIGN_OR_RETURN(auto gpu_backend_config,
                           existing_gemm->backend_config<GpuBackendConfig>());
     const GemmBackendConfig& config = gpu_backend_config.gemm_backend_config();
-    if ((config.epilogue() != GemmBackendConfig::DEFAULT &&
-         config.epilogue() != GemmBackendConfig::RELU) ||
+    if (config.epilogue() != GemmBackendConfig::DEFAULT ||
         config.beta() != 0.) {
       return absl::OkStatus();
     }
