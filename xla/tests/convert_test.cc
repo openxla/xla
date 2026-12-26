@@ -179,6 +179,33 @@ TEST_F(ConvertTest, ConvertR1F32ToR1F32) {
   ComputeAndCompareR1<float>(&builder, expected, {});
 }
 
+TEST_F(ConvertTest, CpuF64ToBF16RoundsOnce) {
+  if (!test::DeviceIs(test::kCpu)) {
+    GTEST_SKIP() << "Checks the CPU BF16 conversion path.";
+  }
+  // Include the first subnormal midpoint, an odd tie, a normal midpoint
+  // and the overflow midpoint. The neighbors collapse to ties in f32.
+  const double inf = std::numeric_limits<double>::infinity();
+  std::vector<double> inputs;
+  for (double midpoint : {0x1p-134, 0x1.8p-133, 0x1.01p0, 0x1.ffp127}) {
+    inputs.insert(inputs.end(), {std::nextafter(midpoint, 0.0), midpoint,
+                                 std::nextafter(midpoint, inf)});
+  }
+  const std::vector<uint16_t> positive = {0x0000, 0x0000, 0x0001, 0x0001,
+                                          0x0002, 0x0002, 0x3f80, 0x3f80,
+                                          0x3f81, 0x7f7f, 0x7f80, 0x7f80};
+  std::vector<uint16_t> expected = positive;
+  for (int i = 0; i < positive.size(); ++i) {
+    inputs.push_back(-inputs[i]);
+    expected.push_back(positive[i] | 0x8000);
+  }
+  Literal input = LiteralUtil::CreateR1<double>(inputs);
+  XlaBuilder builder(TestName());
+  auto param = Parameter(&builder, 0, input.shape(), "param");
+  BitcastConvertType(ConvertElementType(param, BF16), U16);
+  ComputeAndCompareR1<uint16_t>(&builder, expected, {&input});
+}
+
 TEST_F(ConvertTest, ConvertR1F32ToR1PRED) {
   XlaBuilder builder(TestName());
   auto a = ConstantR1<float>(&builder, {42.0f, 0.0f, 64.0f});
@@ -665,6 +692,34 @@ TEST_F(ConvertTest, ConvertR1S4ToR1F32) {
 
   std::vector<float> expected = {0, 1, 2, -8};
   ComputeAndCompareR1<float>(&builder, expected, {});
+}
+
+TEST_F(ConvertTest, WideIntegersStraddleBF16Midpoints) {
+  if (!test::DeviceIs(test::kCpu)) GTEST_SKIP();
+  auto check = [&](Literal input, std::vector<uint16_t> expected) {
+    XlaBuilder builder(TestName());
+    auto param = Parameter(&builder, 0, input.shape(), "param");
+    BitcastConvertType(ConvertElementType(param, BF16), U16);
+    ComputeAndCompareR1<uint16_t>(&builder, expected, {&input});
+  };
+  // Values immediately on either side collapse to the exact midpoint
+  // through float. Test both parities of the lower BF16 significand.
+  constexpr int32_t even = (1 << 24) + (1 << 16);
+  constexpr int32_t odd = even + (1 << 17);
+  check(LiteralUtil::CreateR1<int32_t>({even - 1, even, even + 1, -even,
+                                        -even - 1, odd - 1, odd, odd + 1}),
+        {0x4b80, 0x4b80, 0x4b81, 0xcb80, 0xcb81, 0x4b81, 0x4b82, 0x4b82});
+  constexpr uint32_t high = (uint32_t{1} << 31) + (1 << 23);
+  check(LiteralUtil::CreateR1<uint32_t>({high, high + 1, 0, UINT32_MAX}),
+        {0x4f00, 0x4f01, 0x0000, 0x4f80});
+  // These neighbors even collapse through double.
+  constexpr int64_t large = (int64_t{1} << 62) + (int64_t{1} << 54);
+  check(
+      LiteralUtil::CreateR1<int64_t>({large, large + 1, -large - 1, INT64_MIN}),
+      {0x5e80, 0x5e81, 0xde81, 0xdf00});
+  constexpr uint64_t top = (uint64_t{1} << 63) + (uint64_t{1} << 55);
+  check(LiteralUtil::CreateR1<uint64_t>({top - 1, top, top + 1, UINT64_MAX}),
+        {0x5f00, 0x5f00, 0x5f01, 0x5f80});
 }
 
 TEST_F(ConvertTest, ConvertBF16F32) {

@@ -13,6 +13,22 @@
 // limitations under the License.
 // ==============================================================================
 // RUN: emitters_opt %s -split-input-file -stablehlo-lower-to-arith | FileCheck %s
+// RUN: emitters_opt %s -split-input-file -stablehlo-lower-to-arith="preserve-wide-to-bf16=true" | FileCheck %s --check-prefix=DIRECT
+
+// CHECK-LABEL: func.func @bf16_sources
+// CHECK: arith.truncf {{.*}} : tensor<4xf64> to tensor<4xf32>
+// DIRECT-LABEL: func.func @bf16_sources
+// DIRECT-DAG: arith.truncf {{.*}} : tensor<4xf64> to tensor<4xbf16>
+// DIRECT-DAG: arith.sitofp {{.*}} : tensor<4xi32> to tensor<4xbf16>
+// DIRECT-DAG: arith.uitofp {{.*}} : tensor<4xi64> to tensor<4xbf16>
+func.func @bf16_sources(%x: tensor<4xf64>, %s: tensor<4xi32>, %u: tensor<4xui64>) -> (tensor<4xbf16>, tensor<4xbf16>, tensor<4xbf16>) {
+  %0 = stablehlo.convert %x : (tensor<4xf64>) -> tensor<4xbf16>
+  %1 = stablehlo.convert %s : (tensor<4xi32>) -> tensor<4xbf16>
+  %2 = stablehlo.convert %u : (tensor<4xui64>) -> tensor<4xbf16>
+  return %0, %1, %2 : tensor<4xbf16>, tensor<4xbf16>, tensor<4xbf16>
+}
+
+// -----
 
 func.func @lower_add_with_signless_operands(%arg0 : tensor<2x4xi32>, %arg1 : tensor<2x4xi32>) -> tensor<2x4xi32> {
   // CHECK: arith.addi

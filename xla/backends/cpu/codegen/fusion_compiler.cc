@@ -313,7 +313,10 @@ void AddXtileToVectorPasses(mlir::OpPassManager& pm, int32_t vector_width) {
   pm.addNestedPass<mlir::func::FuncOp>(
       mlir::stablehlo::createStablehloTargetIndependentOptimizationPass());
   pm.addPass(mlir::createCanonicalizerPass());
-  pm.addPass(xtile::createStablehloLowerToArithPass());
+  // Keep the original operand for the CPU expand-float-ops pass.
+  pm.addPass(xtile::createStablehloLowerToArithPass(
+      xtile::StablehloLowerToArithPassOptions{
+          /*preserve_wide_to_bf16_=*/true}));
   pm.addPass(xtile::createLegalizeUnsignedIntegersAsSignlessPass());
   pm.addPass(xtile::createLegalizeI1StoragePass());
   pm.addPass(cpu::createLegalizeNarrowFloatStoragePass());
