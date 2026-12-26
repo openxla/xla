@@ -23,11 +23,12 @@ limitations under the License.
 #include "xla/stream_executor/gpu/gpu_kernel_registry.h"
 #include "xla/stream_executor/gpu/ragged_all_to_all_kernel.h"
 #include "xla/stream_executor/gpu/ragged_all_to_all_kernel_lib.cu.h"
+#include "xla/stream_executor/kernel_spec.h"
 
 namespace stream_executor::gpu {
 
 template <int64_t kVectorSize>
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(kRaggedAllToAllThreadsPerBlock)
     RaggedAllToAllWithSymmetricMemoryKernelImpl(
         const void* __restrict__ input_ptr,
         ncclWindow_t output_ptrs_symmetric_memory, size_t output_sym_offset,
@@ -79,3 +80,4 @@ REGISTER_RAGGED_ALL_TO_ALL_KERNEL(1);
 REGISTER_RAGGED_ALL_TO_ALL_KERNEL(2);
 REGISTER_RAGGED_ALL_TO_ALL_KERNEL(4);
 REGISTER_RAGGED_ALL_TO_ALL_KERNEL(8);
+REGISTER_RAGGED_ALL_TO_ALL_KERNEL(16);
