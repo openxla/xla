@@ -1292,6 +1292,7 @@ ENTRY computation {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(hlo_string));
   SpaceToBatchController ctrl{true, true, true, true, 8};
+  ctrl.disable_backprop_filter_activation_space_to_batch = true;
   ctrl.should_skip_conv = [](const HloInstruction* conv) {
     return conv->name() == "skip_stem";
   };
