@@ -61,6 +61,8 @@ inline emitters::KernelArguments::BufferAlignment GetDefaultBufferAlignment() {
 }
 
 inline constexpr absl::string_view kTopKCustomCallTarget = "__gpu$TopK";
+inline constexpr absl::string_view kMergeSortedCustomCallTarget =
+    "__gpu$MergeSorted";
 
 // The number of shared memory banks.
 inline constexpr int64_t kNumShmemBanks = 32;

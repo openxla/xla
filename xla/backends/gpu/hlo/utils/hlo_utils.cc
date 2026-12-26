@@ -28,6 +28,11 @@ bool IsCustomCallToTopK(const HloInstruction& hlo) {
          hlo.custom_call_target() == kTopKCustomCallTarget;
 }
 
+bool IsCustomCallToMergeSorted(const HloInstruction& hlo) {
+  return hlo.opcode() == HloOpcode::kCustomCall &&
+         hlo.custom_call_target() == kMergeSortedCustomCallTarget;
+}
+
 bool EmitsNoThunks(const HloInstruction& hlo) {
   switch (hlo.opcode()) {
     // The module is already scheduled, so instructions that only order other

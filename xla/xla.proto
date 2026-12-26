@@ -2267,7 +2267,12 @@ message DebugOptions {
   // updated in place, or an operand of a custom call, dot or convolution).
   optional bool xla_gpu_experimental_while_loop_sink_broadcast_constants = 601;
 
-  // Next id: 605
+  // If true, CompositeRewriter rewrites eligible `xla.merge_sorted` composites
+  // to the `__gpu$MergeSorted` custom call. Otherwise, they are inlined as a
+  // stable sort.
+  optional bool xla_gpu_experimental_enable_merge_sorted_emitter = 605;
+
+  // Next id: 606
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.
