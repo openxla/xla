@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstdint>
 
+#include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "xla/hlo/pass/hlo_pass_context.h"
@@ -24,6 +25,7 @@ limitations under the License.
 #include "xla/hlo/pass/hlo_pipeline.pb.h"
 #include "xla/hlo/pass/hlo_pipeline_editor.h"
 #include "xla/hlo/transforms/simplifiers/algebraic_simplifier.h"
+#include "xla/hlo/transforms/simplifiers/while_loop_constant_sinking.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/stream_executor/device_description.h"
@@ -72,7 +74,15 @@ void AppendSPMDSimplifyPasses(
                            {{"mode", "eliminate_simple_scatters"}});
   spmd_simplify.AppendPass("gather_expander",
                            {{"mode", "eliminate_simple_gathers"}});
-  spmd_simplify.AppendPass("while-loop-constant-sinking");
+  // Sink fusible constant broadcasts before SPMD so boundary localization and
+  // pad/concatenate partitioning see them directly instead of opaque
+  // loop-carried tuple elements.
+  if (config.debug_options().xla_enable_enzyme_comms_opt()) {
+    spmd_simplify.AppendPass("while-loop-constant-sinking",
+                             {{"sink_broadcast_of_constants", true}});
+  } else {
+    spmd_simplify.AppendPass("while-loop-constant-sinking");
+  }
   spmd_simplify.AppendPass("simplify-while-loops");
   spmd_simplify.AppendPass("reshape-mover",
                            {{"reshape_of_1d_broadcast_is_cheap", true}});
@@ -243,6 +253,15 @@ absl::StatusOr<HloPipelineProto> GetDefaultCompilationPipeline(
   AppendPreSPMDPartitionerPasses(root.AppendSequence("pre-spmd-partitioner"),
                                  layout_insensitive_algsimp_opts);
   if (config.num_partitions() > 1 && config.use_spmd_partitioning()) {
+    if (config.debug_options().xla_enable_enzyme_comms_opt()) {
+      ABSL_ASSIGN_OR_RETURN(
+          const WhileLoopConstantSinking::Hooks& while_loop_sinking_hooks,
+          context.Get<const WhileLoopConstantSinking::Hooks>());
+      if (while_loop_sinking_hooks.should_sink == nullptr) {
+        return absl::InvalidArgumentError(
+            "WhileLoopConstantSinking::Hooks::should_sink must not be null");
+      }
+    }
     AppendSPMDPartitionerPasses(root.AppendSequence("spmd-partitioner"), config,
                                 layout_insensitive_algsimp_opts, gpu_topology);
   } else {
