@@ -810,6 +810,38 @@ TEST(IrCompilerTest, PreparesOnlyDoubleToHalfTruncations) {
   EXPECT_THAT(native_ir, HasSubstr("fptrunc <2 x double> %v to <2 x half>"));
 }
 
+TEST(IrCompilerTest, SelectsF16CPerFunctionAndVectorWidth) {
+  absl::call_once(init_once, InitializeAllLLVMTargets);
+  constexpr absl::string_view kIr = R"(
+    define <4 x half> @four(<4 x double> %x) {
+      %r = fptrunc <4 x double> %x to <4 x half>
+      ret <4 x half> %r
+    }
+    define <8 x half> @eight(<8 x double> %x) {
+      %r = fptrunc <8 x double> %x to <8 x half>
+      ret <8 x half> %r
+    }
+    define <4 x half> @disabled(<4 x double> %x) "target-features"="-f16c" {
+      %r = fptrunc <4 x double> %x to <4 x half>
+      ret <4 x half> %r
+    }
+  )";
+  llvm::LLVMContext context;
+  IrCompiler::Options options;
+  options.target_machine_options =
+      TargetMachineOptions("x86_64-unknown-linux-gnu", "haswell", "");
+  ASSERT_OK_AND_ASSIGN(auto module, CompileIr(context, kIr, "f16c", options));
+  auto body = [&](const char* name) {
+    return llvm_ir::DumpToString(module->getFunction(name));
+  };
+  EXPECT_THAT(body("four"), HasSubstr("@llvm.x86.vcvtps2ph.128"));
+  EXPECT_THAT(body("eight"), HasSubstr("@llvm.x86.vcvtps2ph.256"));
+  EXPECT_THAT(body("disabled"), Not(HasSubstr("vcvtps2ph")));
+  EXPECT_THAT(body("disabled"),
+              HasSubstr("bitcast <4 x double> %x to <4 x i64>"));
+  EXPECT_THAT(body("disabled"), HasSubstr("fptrunc <4 x double>"));
+}
+
 TEST(IrCompilerTest, DataFlowSanitizerInstrumentsIntrinsics) {
   if (!codegen::AreYnnpackUnaryIntrinsicsAvailable()) {
     GTEST_SKIP() << "YNNPACK unary CppGen intrinsics are not available.";

@@ -38,11 +38,13 @@ limitations under the License.
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/CGSCCPassManager.h"
 #include "llvm/Analysis/LoopAnalysisManager.h"
 #include "llvm/Analysis/RuntimeLibcallInfo.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/ExecutionEngine/ExecutionEngine.h"
 #include "llvm/ExecutionEngine/Orc/Mangling.h"
 #include "llvm/IR/Attributes.h"
@@ -54,6 +56,7 @@ limitations under the License.
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instruction.h"
+#include "llvm/IR/IntrinsicsX86.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Metadata.h"
@@ -432,17 +435,45 @@ llvm::Expected<std::unique_ptr<llvm::MemoryBuffer>> IrCompiler::operator()(
   return std::move(mc_memory_buffer);
 }
 
+// F16C consumes floats. The prepared double is exactly representable as
+// float throughout the half rounding range. Match the CPU builtin's signed
+// canonical NaN instead of letting hardware propagate the payload.
+static llvm::Value* ConvertWithF16C(llvm::IRBuilder<>& b, llvm::Value* odd,
+                                    llvm::FixedVectorType* dst) {
+  llvm::Value* magnitude = b.CreateAnd(odd, 0x7fffffffffffffffULL);
+  llvm::Value* nan = b.CreateICmpUGT(
+      magnitude, llvm::ConstantInt::get(odd->getType(), 0x7ff0000000000000ULL));
+  llvm::Value* sign = b.CreateAnd(odd, 0x8000000000000000ULL);
+  llvm::Value* canonical = b.CreateOr(sign, 0x7ff8000000000000ULL);
+  unsigned lanes = dst->getNumElements();
+  llvm::Value* src =
+      b.CreateBitCast(b.CreateSelect(nan, canonical, odd),
+                      llvm::FixedVectorType::get(b.getDoubleTy(), lanes));
+  llvm::Value* floats =
+      b.CreateFPTrunc(src, llvm::FixedVectorType::get(b.getFloatTy(), lanes));
+  auto id = lanes == 4 ? llvm::Intrinsic::x86_vcvtps2ph_128
+                       : llvm::Intrinsic::x86_vcvtps2ph_256;
+  // Immediate zero selects round-to-nearest-even independently of MXCSR.
+  llvm::Value* words = b.CreateIntrinsic(id, {}, {floats, b.getInt32(0)});
+  // Both intrinsics return eight words.
+  if (lanes == 4) words = b.CreateShuffleVector(words, {0, 1, 2, 3});
+  return b.CreateBitCast(words, dst);
+}
+
 // Some CPU targets lower fptrunc double to half to __truncdfhf2,
-// which can round through float. Keep the original conversion and its ABI,
-// but round its input to odd at float precision. Every half midpoint
+// which can round through float. Round the input to odd at float precision
+// before either conversion path. Every half midpoint
 // (including 2^-25 and 65520) is exactly representable with an even float
 // significand. A nonzero discarded tail therefore stays on its original
 // side of each midpoint, and exact ties remain exact.
-static void PrepareF64ToF16Conversions(llvm::Module& module) {
+static void PrepareF64ToF16Conversions(llvm::Module& module,
+                                       llvm::TargetMachine& target) {
   constexpr uint64_t kOddBit = uint64_t{1} << (52 - 23);
   constexpr uint64_t kTailMask = kOddBit - 1;
   for (llvm::Function& function : module) {
-    for (llvm::Instruction& inst : llvm::instructions(function)) {
+    const llvm::TargetSubtargetInfo* features = nullptr;
+    for (llvm::Instruction& inst :
+         llvm::make_early_inc_range(llvm::instructions(function))) {
       if (inst.getOpcode() != llvm::Instruction::FPTrunc ||
           !inst.getType()->getScalarType()->isHalfTy()) {
         continue;
@@ -452,6 +483,9 @@ static void PrepareF64ToF16Conversions(llvm::Module& module) {
       if (!type->getScalarType()->isDoubleTy()) {
         continue;
       }
+      // Respect per-function target-cpu and target-features overrides.
+      if (!features) features = target.getSubtargetImpl(function);
+      if (features && features->checkFeatures("+avx512fp16")) break;
       llvm::IRBuilder<> b(&inst);
       llvm::Type* int_type = b.getInt64Ty();
       if (auto* vec = llvm::dyn_cast<llvm::VectorType>(type)) {
@@ -464,7 +498,14 @@ static void PrepareF64ToF16Conversions(llvm::Module& module) {
           b.CreateSelect(b.CreateICmpNE(tail, zero),
                          llvm::ConstantInt::get(int_type, kOddBit), zero);
       llvm::Value* odd = b.CreateOr(b.CreateAnd(bits, ~kTailMask), sticky);
-      inst.setOperand(0, b.CreateBitCast(odd, type));
+      auto* dst = llvm::dyn_cast<llvm::FixedVectorType>(inst.getType());
+      if (dst && (dst->getNumElements() == 4 || dst->getNumElements() == 8) &&
+          features && features->checkFeatures("+avx,+f16c")) {
+        inst.replaceAllUsesWith(ConvertWithF16C(b, odd, dst));
+        inst.eraseFromParent();
+      } else {
+        inst.setOperand(0, b.CreateBitCast(odd, type));
+      }
     }
   }
 }
@@ -607,9 +648,8 @@ llvm::Error IrCompiler::RunIrPasses(llvm::Module& module,
   // Run after vectorization and inlining, which can create new truncations.
   // On x86 even F16C lacks a direct double-to-half conversion. AVX512-FP16
   // has one and needs no preparation.
-  if (target_triple.isX86() &&
-      !target_machine->getMCSubtargetInfo().checkFeatures("+avx512fp16")) {
-    PrepareF64ToF16Conversions(module);
+  if (target_triple.isX86()) {
+    PrepareF64ToF16Conversions(module, *target_machine);
   }
 
   // Sanitizer instrumentation must be the last IR transformation.
