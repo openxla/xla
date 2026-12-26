@@ -228,5 +228,84 @@ TEST_F(ScanExpanderTest, FoldsLengthOneReverseScanMiddleDim) {
   )");
 }
 
+TEST_F(ScanExpanderTest, PreservesNonDefaultLayoutsInLoopExpansion) {
+  const char* kModuleStr = R"(
+    HloModule scan_non_default_layout
+
+    scan_body {
+      p0 = f64[2]{0} parameter(0)
+      p1 = f64[2]{0} parameter(1)
+      v0 = f64[2]{0} add(p0, p1)
+      ROOT ret = (f64[2]{0}, f64[2]{0}) tuple(v0, v0)
+    }
+
+    ENTRY main {
+      p7 = f64[2,7]{0,1} parameter(0)
+      p8 = f64[2]{0} parameter(1)
+      ROOT v1 = (f64[2,7]{0,1}, f64[2]{0}) scan(p7, p8), dimensions={1}, num_carries=1, to_apply=scan_body
+    }
+  )";
+
+  RunAndFilecheckHloRewrite(kModuleStr, ScanExpander(), R"(
+    // CHECK-LABEL: %v1_body
+    // CHECK: f64[2,1]{0,1} dynamic-slice(
+    // CHECK: f64[2,1]{0,1} reshape(
+    // CHECK: f64[2,7]{0,1} dynamic-update-slice(
+  )");
+}
+
+TEST_F(ScanExpanderTest, ReconcilesNonDefaultCarryLayoutInLoopExpansion) {
+  const char* kModuleStr = R"(
+    HloModule scan_carry_layout
+
+    scan_body {
+      p0 = f64[2,2,2]{2,1,0} parameter(0)
+      p1 = f64[2,2,2]{2,1,0} parameter(1)
+      v0 = f64[2,2,2]{2,1,0} add(p0, p1)
+      ROOT ret = (f64[2,2,2]{2,1,0}, f64[2,2,2]{2,1,0}) tuple(v0, v0)
+    }
+
+    ENTRY main {
+      p2 = f64[2,2,2]{1,2,0} parameter(0)
+      p6 = f64[2,2,2,2]{3,2,1,0} parameter(1)
+      ROOT v0 = (f64[2,2,2,2]{3,2,1,0}, f64[2,2,2]{1,2,0}) scan(p6, p2), dimensions={0}, num_carries=1, to_apply=scan_body
+    }
+  )";
+
+  RunAndFilecheckHloRewrite(kModuleStr, ScanExpander(), R"(
+    // CHECK-LABEL: ENTRY
+    // CHECK: f64[2,2,2]{2,1,0} copy(%p2)
+    // CHECK: while(
+    // CHECK: f64[2,2,2]{1,2,0} copy(
+  )");
+}
+
+TEST_F(ScanExpanderTest, ReconcilesNonDefaultCarryLayoutInLengthOneScan) {
+  const char* kModuleStr = R"(
+    HloModule scan_len1_carry_layout
+
+    scan_body {
+      p0 = s32[2,3,4]{2,1,0} parameter(0)
+      p1 = s32[2,3,4]{2,1,0} parameter(1)
+      v0 = s32[2,3,4]{2,1,0} add(p0, p1)
+      ROOT ret = (s32[2,3,4]{2,1,0}, s32[2,3,4]{2,1,0}) tuple(v0, v0)
+    }
+
+    ENTRY main {
+      p2 = s32[2,3,4]{0,2,1} parameter(0)
+      p6 = s32[1,2,3,4]{3,2,1,0} parameter(1)
+      ROOT v0 = (s32[1,2,3,4]{3,2,1,0}, s32[2,3,4]{0,2,1}) scan(p6, p2), dimensions={0}, num_carries=1, to_apply=scan_body
+    }
+  )";
+
+  RunAndFilecheckHloRewrite(kModuleStr, ScanExpander(), R"(
+    // CHECK-LABEL: ENTRY
+    // CHECK-NOT: scan(
+    // CHECK-NOT: while(
+    // CHECK: s32[2,3,4]{2,1,0} copy(%p2)
+    // CHECK: s32[2,3,4]{0,2,1} copy(
+  )");
+}
+
 }  // namespace
 }  // namespace xla

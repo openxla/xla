@@ -5689,6 +5689,62 @@ TEST_F(GpuKernelCacheTest, UserHooksBypassSharedCache) {
               IsOkAndHolds(HasSubstr("dump_second_neg")));
 }
 
+TEST_F(GpuCompilerTest, TransposeOfScanOutputAndCarry) {
+  constexpr absl::string_view kOutputTransposeHlo = R"(
+HloModule scan_output_transpose
+%scan_body {
+  %p0 = f64[2]{0} parameter(0)
+  %p1 = f64[2]{0} parameter(1)
+  %v0 = f64[2]{0} add(%p0, %p1)
+  ROOT %ret = (f64[2]{0}, f64[2]{0}) tuple(%v0, %v0)
+}
+ENTRY %main {
+  %p7 = f64[2,7]{1,0} parameter(0)
+  %p8 = f64[2]{0} parameter(1)
+  %v1 = (f64[2,7]{1,0}, f64[2]{0}) scan(%p7, %p8), dimensions={1}, num_carries=1, to_apply=%scan_body
+  %v1_0 = f64[2,7]{1,0} get-tuple-element(%v1), index=0
+  ROOT %v16 = f64[7,2]{1,0} transpose(%v1_0), dimensions={1,0}
+}
+)";
+  EXPECT_TRUE(RunAndCompare(kOutputTransposeHlo, ErrorSpec{1e-5, 1e-5}));
+
+  constexpr absl::string_view kCarryTransposeHlo = R"(
+HloModule scan_carry_transpose
+%scan_body {
+  %p0 = f64[2,2,2]{2,1,0} parameter(0)
+  %p1 = f64[2,2,2]{2,1,0} parameter(1)
+  %v0 = f64[2,2,2]{2,1,0} add(%p0, %p1)
+  ROOT %ret = (f64[2,2,2]{2,1,0}, f64[2,2,2]{2,1,0}) tuple(%v0, %v0)
+}
+ENTRY %main {
+  %p2 = f64[2,2,2]{2,1,0} parameter(0)
+  %p6 = f64[2,2,2,2]{3,2,1,0} parameter(1)
+  %v0 = (f64[2,2,2,2]{3,2,1,0}, f64[2,2,2]{2,1,0}) scan(%p6, %p2), dimensions={0}, num_carries=1, to_apply=%scan_body
+  %v0_1 = f64[2,2,2]{2,1,0} get-tuple-element(%v0), index=1
+  ROOT %v6 = f64[2,2,2]{2,1,0} transpose(%v0_1), dimensions={0,2,1}
+}
+)";
+  EXPECT_TRUE(RunAndCompare(kCarryTransposeHlo, ErrorSpec{1e-5, 1e-5}));
+
+  constexpr absl::string_view kLengthOneCarryTransposeHlo = R"(
+HloModule scan_len1_carry_transpose
+%scan_body {
+  %p0 = s32[2,3,4]{2,1,0} parameter(0)
+  %p1 = s32[2,3,4]{2,1,0} parameter(1)
+  %v0 = s32[2,3,4]{2,1,0} add(%p0, %p1)
+  ROOT %ret = (s32[2,3,4]{2,1,0}, s32[2,3,4]{2,1,0}) tuple(%v0, %v0)
+}
+ENTRY %main {
+  %p2 = s32[2,3,4]{2,1,0} parameter(0)
+  %p6 = s32[1,2,3,4]{3,2,1,0} parameter(1)
+  %v0 = (s32[1,2,3,4]{3,2,1,0}, s32[2,3,4]{2,1,0}) scan(%p6, %p2), dimensions={0}, num_carries=1, to_apply=%scan_body
+  %v0_1 = s32[2,3,4]{2,1,0} get-tuple-element(%v0), index=1
+  ROOT %v6 = s32[4,2,3]{2,1,0} transpose(%v0_1), dimensions={2,0,1}
+}
+)";
+  EXPECT_TRUE(RunAndCompare(kLengthOneCarryTransposeHlo, std::nullopt));
+}
+
 }  // namespace
 }  // namespace gpu
 }  // namespace xla
