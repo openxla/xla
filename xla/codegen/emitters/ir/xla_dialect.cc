@@ -45,7 +45,7 @@ namespace xla {
 namespace {
 
 constexpr int64_t kMaxFuncSize = 4000;
-// Size cap for the CPU-only multi-caller inline branch below.
+// Size cap for CPU-only inlining of multi-caller callees without nested calls.
 constexpr int64_t kMaxMultiCallerInlineOpsCpu = 100;
 
 int64_t GetNumOps(mlir::Block& block) { return block.getOperations().size(); }
@@ -142,8 +142,15 @@ struct XlaInlinerInterface : public mlir::DialectInlinerInterface {
     // inliner. Other backends (GPU, TPU, and any module without a backend
     // attribute) keep the old policy: this branch has only been validated on
     // CPU workloads.
-    return GetModuleBackendKind(call) == xla::BackendKind::kCpu &&
-           GetNumOps(callable_region->front()) <= kMaxMultiCallerInlineOpsCpu;
+    if (GetModuleBackendKind(call) != xla::BackendKind::kCpu) {
+      return false;
+    }
+    // Also inline larger callees that call other functions. They are
+    // intermediate nodes of a call chain, and leaving them out of line keeps
+    // the chain intact so each level re-evaluates its callees. Leaf callees
+    // stay capped to bound code growth.
+    return GetNumOps(callable_region->front()) <= kMaxMultiCallerInlineOpsCpu ||
+           !callee_calls.empty();
   }
 
   // Returns true if the given operation 'op', that is registered to this
