@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 
 #include <cassert>
+#include <cstdint>
 #include <memory>  // IWYU pragma: keep
 #include <utility>
 
@@ -36,6 +37,7 @@ limitations under the License.
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "xla/codegen/emitters/transforms/lowering_utils.h"
 #include "xla/codegen/intrinsic/cpp/cpp_gen_intrinsics.h"
 
 namespace xla::cpu {
@@ -80,6 +82,89 @@ mlir::Value EmitBF16ToF32(mlir::Type dst_ty, mlir::Value in,
   mlir::Value i32_shl = mlir::arith::ShLIOp::create(b, i32, shift_const);
   return ma::BitcastOp::create(b, dst_ty, i32_shl);
 }
+
+// A float intermediate can round a neighboring double to an exact BF16
+// midpoint, or flush a value in the BF16 subnormal range. Pack the result
+// directly, keeping explicit double -> float conversions intact.
+struct RewriteF64ToBF16 : public mlir::OpRewritePattern<ma::TruncFOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  mlir::LogicalResult matchAndRewrite(
+      ma::TruncFOp op, mlir::PatternRewriter& rewriter) const override {
+    mlir::Value src = op.getOperand();
+    if (!mlir::getElementTypeOrSelf(src.getType()).isF64() ||
+        !mlir::getElementTypeOrSelf(op.getType()).isBF16() ||
+        (op.getRoundingmode() &&
+         *op.getRoundingmode() != ma::RoundingMode::to_nearest_even)) {
+      return mlir::failure();
+    }
+    mlir::ImplicitLocOpBuilder b(op.getLoc(), rewriter);
+    auto shaped = [&](mlir::Type element) -> mlir::Type {
+      if (auto vec = mlir::dyn_cast<mlir::VectorType>(src.getType())) {
+        return vec.clone(element);
+      }
+      return element;
+    };
+    auto c = [&](int64_t v) {
+      return GetConst(b, shaped(b.getI64Type()), b.getI64IntegerAttr(v));
+    };
+    using mlir::Value;
+    Value bits = ma::BitcastOp::create(b, shaped(b.getI64Type()), src);
+    Value sign =
+        ma::AndIOp::create(b, ma::ShRUIOp::create(b, bits, c(48)), c(0x8000));
+    Value mag = ma::AndIOp::create(b, bits, c(0x7fffffffffffffff));
+    // Rebias a normal exponent, dropping 52 - 7 fraction bits. Adding half
+    // a unit minus one plus the retained low bit rounds ties to even.
+    Value normal = ma::SubIOp::create(b, mag, c(int64_t{896} << 52));
+    Value lsb =
+        ma::AndIOp::create(b, ma::ShRUIOp::create(b, normal, c(45)), c(1));
+    Value bias = ma::AddIOp::create(b, lsb, c((int64_t{1} << 44) - 1));
+    Value rounded =
+        ma::ShRUIOp::create(b, ma::AddIOp::create(b, normal, bias), c(45));
+
+    // The binary64 spacing at 2^-81 is 2^-133, one BF16 subnormal unit.
+    // The low bits of this sum give the rounded magnitude, including a
+    // carry to the smallest normal. All relevant inputs are normal doubles.
+    Value small = ma::CmpIOp::create(b, ma::CmpIPredicate::ult, mag,
+                                     c(int64_t{897} << 52));
+    Value offset = GetConst(b, src.getType(), b.getF64FloatAttr(0x1p-81));
+    Value magnitude = ma::BitcastOp::create(b, src.getType(), mag);
+    Value sum = ma::AddFOp::create(b, magnitude, offset);
+    Value units = ma::BitcastOp::create(b, shaped(b.getI64Type()), sum);
+    rounded = ma::SelectOp::create(b, small, units, rounded);
+
+    // Preserve signed infinities and the CPU signed canonical quiet NaN.
+    Value nan = ma::CmpIOp::create(b, ma::CmpIPredicate::ugt, mag,
+                                   c(0x7ff0000000000000));
+    Value special = ma::SelectOp::create(b, nan, c(0x7fc0), c(0x7f80));
+    Value large = ma::CmpIOp::create(b, ma::CmpIPredicate::ugt, mag,
+                                     c((int64_t{1151} << 52) - 1));
+    Value result = ma::SelectOp::create(b, large, special, rounded);
+    Value word = ma::TruncIOp::create(b, shaped(b.getI16Type()),
+                                      ma::OrIOp::create(b, sign, result));
+    rewriter.replaceOpWithNewOp<ma::BitcastOp>(op, op.getType(), word);
+    return mlir::success();
+  }
+};
+
+template <typename Op, bool IsSigned>
+struct RewriteWideIntegerToBF16 : public mlir::OpRewritePattern<Op> {
+  using mlir::OpRewritePattern<Op>::OpRewritePattern;
+
+  mlir::LogicalResult matchAndRewrite(
+      Op op, mlir::PatternRewriter& rewriter) const override {
+    auto src = op.getOperand();
+    auto type = mlir::getElementTypeOrSelf(src.getType());
+    if (!mlir::getElementTypeOrSelf(op.getType()).isBF16() ||
+        (!type.isInteger(32) && !type.isInteger(64))) {
+      return mlir::failure();
+    }
+    mlir::ImplicitLocOpBuilder b(op.getLoc(), rewriter);
+    rewriter.replaceOp(
+        op, emitters::EmitWideIntegerToBF16(b, src, IsSigned, op.getType()));
+    return mlir::success();
+  }
+};
 
 struct RewriteExtFPattern : public mlir::OpRewritePattern<ma::ExtFOp> {
   using OpRewritePattern::OpRewritePattern;
@@ -160,7 +245,9 @@ class ExpandFloatOpsPass
 
   void runOnOperation() override {
     mlir::RewritePatternSet patterns(&getContext());
-    patterns.add<RewriteExtFPattern>(&getContext());
+    patterns.add<RewriteExtFPattern, RewriteF64ToBF16>(&getContext());
+    patterns.add<RewriteWideIntegerToBF16<ma::SIToFPOp, true>,
+                 RewriteWideIntegerToBF16<ma::UIToFPOp, false>>(&getContext());
     if (!xla::codegen::AreYnnpackUnaryIntrinsicsAvailable()) {
       patterns.add<RewriteExpm1Pattern>(&getContext());
     }

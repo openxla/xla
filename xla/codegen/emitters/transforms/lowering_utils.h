@@ -24,6 +24,12 @@ limitations under the License.
 namespace xla {
 namespace emitters {
 
+// Convert a signless i32 or i64 (scalar or shaped) to nearest-even BF16.
+// is_signed specifies the interpretation of the integer input.
+mlir::Value EmitWideIntegerToBF16(mlir::ImplicitLocOpBuilder& builder,
+                                  mlir::Value input, bool is_signed,
+                                  mlir::Type dst_ty);
+
 // Emits MLIR operations to convert float `value` (scalar or shaped) to integer
 // type `dst_element_ty` (signed or unsigned), applying bounds clamping and
 // mapping NaN to 0.

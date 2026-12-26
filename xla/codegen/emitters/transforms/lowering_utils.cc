@@ -20,6 +20,7 @@ limitations under the License.
 #include "llvm/ADT/APFloat.h"
 #include "llvm/Support/MathExtras.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributeInterfaces.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -27,6 +28,7 @@ limitations under the License.
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Location.h"
+#include "mlir/IR/TypeUtilities.h"
 #include "mlir/IR/Types.h"
 #include "mlir/IR/Value.h"
 #include "mlir/Support/LLVM.h"
@@ -67,6 +69,60 @@ mlir::Value GetUnsignedConstant(mlir::ImplicitLocOpBuilder& builder,
 }
 
 }  // namespace
+
+mlir::Value EmitWideIntegerToBF16(mlir::ImplicitLocOpBuilder& b,
+                                  mlir::Value input, bool is_signed,
+                                  mlir::Type dst_ty) {
+  namespace arith = mlir::arith;
+  auto int_ty = mlir::cast<mlir::IntegerType>(
+      mlir::getElementTypeOrSelf(input.getType()));
+  int width = int_ty.getWidth();
+  auto c = [&](int64_t n) {
+    return GetConstant(b, input.getType(), int_ty, n);
+  };
+  auto zero = c(0);
+  auto one = c(1);
+  auto mag = input;
+  auto sign = zero;
+  if (is_signed) {
+    // Modular negation also gives the unsigned magnitude of INT_MIN.
+    auto negative =
+        arith::CmpIOp::create(b, arith::CmpIPredicate::slt, input, zero);
+    mag = arith::SelectOp::create(b, negative,
+                                  arith::SubIOp::create(b, zero, input), input);
+    sign = arith::SelectOp::create(b, negative, c(0x8000), zero);
+  }
+
+  // Normalize to the top bit. Setting the low bit only for the clz input
+  // keeps the shift in range even for zero, handled separately below.
+  auto leading = mlir::math::CountLeadingZerosOp::create(
+      b, arith::OrIOp::create(b, mag, one));
+  auto norm = arith::ShLIOp::create(b, mag, leading);
+  const int cut = width - 8;
+  auto retained = arith::ShRUIOp::create(b, norm, c(cut));
+  auto tail = arith::AndIOp::create(b, norm, c((int64_t{1} << cut) - 1));
+  // Round the tail alone so a carry out of the significand is not lost.
+  auto bias = arith::AddIOp::create(b, c((int64_t{1} << (cut - 1)) - 1),
+                                    arith::AndIOp::create(b, retained, one));
+  auto increment =
+      arith::ShRUIOp::create(b, arith::AddIOp::create(b, tail, bias), c(cut));
+  auto rounded = arith::AddIOp::create(b, retained, increment);
+
+  // Adding the implicit leading bit contributes one exponent unit.
+  auto exponent = arith::SubIOp::create(b, c(width - 1 + 127 - 1), leading);
+  auto bits = arith::AddIOp::create(b, arith::ShLIOp::create(b, exponent, c(7)),
+                                    rounded);
+  auto is_zero =
+      arith::CmpIOp::create(b, arith::CmpIPredicate::eq, input, zero);
+  auto word = arith::SelectOp::create(b, is_zero, zero,
+                                      arith::OrIOp::create(b, bits, sign));
+  mlir::Type i16_ty = b.getI16Type();
+  if (auto shaped = mlir::dyn_cast<mlir::ShapedType>(dst_ty)) {
+    i16_ty = shaped.clone(i16_ty);
+  }
+  return arith::BitcastOp::create(b, dst_ty,
+                                  arith::TruncIOp::create(b, i16_ty, word));
+}
 
 mlir::Value EmitFloatToIntConvertWithClamping(
     mlir::ImplicitLocOpBuilder& builder, mlir::Value value,

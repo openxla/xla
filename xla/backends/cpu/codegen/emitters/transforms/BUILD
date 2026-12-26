@@ -64,6 +64,7 @@ cc_library(
         "//xla/codegen/emitters/ir:xla",
         "//xla/codegen/emitters/transforms:flatten_tensors_common",
         "//xla/codegen/emitters/transforms:lower_tensors_common",
+        "//xla/codegen/emitters/transforms:lowering_utils",
         "//xla/codegen/intrinsic/cpp:_cpp_gen_intrinsics",
         "//xla/hlo/analysis:indexing_analysis",
         "//xla/hlo/analysis:symbolic_map",

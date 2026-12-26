@@ -44,6 +44,10 @@ def StablehloLowerToArithPass : Pass<"stablehlo-lower-to-arith"> {
   let description = [{
     This pass lowers stablehlo ops to arith ops.
   }];
+  let options = [
+    Option<"preserve_wide_to_bf16_", "preserve-wide-to-bf16", "bool", "false",
+           "Preserve direct conversions from f64 and wide integers to bf16.">,
+  ];
   let dependentDialects = [
     "mlir::arith::ArithDialect",
     "mlir::math::MathDialect",
