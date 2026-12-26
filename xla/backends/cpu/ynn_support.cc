@@ -16,8 +16,10 @@ limitations under the License.
 #include "xla/backends/cpu/ynn_support.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
-#include <functional>
+#include <optional>
 #include <tuple>
 #include <vector>
 
@@ -32,10 +34,13 @@ limitations under the License.
 #include "xla/backends/cpu/runtime/dot_dims.h"
 #include "xla/backends/cpu/runtime/ynnpack/ynn_interop.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
-#include "xla/layout_util.h"
+#include "xla/layout.h"
+#include "xla/literal.h"
+#include "xla/primitive_util.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -122,26 +127,52 @@ absl::StatusOr<ynn_reduce_operator> YnnReduceOperator(const HloOpcode& opcode) {
 }
 
 bool IsLayoutSupportedByYnn(const Shape& shape) {
-  if (!shape.IsArray()) {
+  if (!shape.IsArrayExcludingBuffer() || shape.is_dynamic()) {
     return false;
   }
-  if (shape.dimensions().empty()) {
-    return true;
-  }
-  if (shape.dimensions().size() > YNN_MAX_TENSOR_RANK) {
+  const int64_t rank = shape.dimensions().size();
+  if (rank > YNN_MAX_TENSOR_RANK) {
     // TODO(b/460602165): We should eliminate this limitation.
     return false;
   }
   if (!shape.has_layout()) {
     return true;
   }
-  std::vector<int64_t> minor_to_major;
-  for (int64_t dim : shape.layout().minor_to_major()) {
+  const Layout& layout = shape.layout();
+  if (!layout.tiles().empty() || !layout.split_configs().empty() ||
+      layout.has_physical_shape() ||
+      layout.tail_padding_alignment_in_elements() != 1 ||
+      layout.dynamic_shape_metadata_prefix_bytes() != 0 ||
+      layout.memory_space() != Layout::kDefaultMemorySpace) {
+    return false;
+  }
+  const int64_t element_bits = layout.element_size_in_bits();
+  if (element_bits != 0 &&
+      element_bits != primitive_util::BitWidth(shape.element_type())) {
+    return false;
+  }
+  if (layout.minor_to_major().size() != rank) {
+    return false;
+  }
+  if (rank == 0) {
+    return true;
+  }
+  static_assert(YNN_MAX_TENSOR_RANK < 64);
+  uint64_t seen_dims = 0;
+  int64_t prev_dim = rank;
+  for (int64_t dim : layout.minor_to_major()) {
+    if (dim < 0 || dim >= rank || (seen_dims & (uint64_t{1} << dim)) != 0) {
+      return false;
+    }
+    seen_dims |= uint64_t{1} << dim;
     if (shape.dimensions(dim) != 1) {
-      minor_to_major.push_back(dim);
+      if (dim >= prev_dim) {
+        return false;
+      }
+      prev_dim = dim;
     }
   }
-  return absl::c_is_sorted(minor_to_major, std::greater<int64_t>());
+  return true;
 }
 
 namespace {
@@ -154,7 +185,121 @@ bool CheckOperandCount(const HloInstruction* hlo, int num_operands) {
 }
 
 bool HasAtLeastMinElements(const Shape& shape, int64_t min_elements) {
-  return shape.IsArray() && ShapeUtil::ElementsIn(shape) >= min_elements;
+  return shape.IsArrayExcludingBuffer() && shape.is_static() &&
+         ShapeUtil::ElementsIn(shape) >= min_elements;
+}
+
+// Returns true if scalar `hlo` can evaluate to -0.0, which YNNPACK's +0.0 sum
+// identity and window padding turn into +0.0. Unwraps enclosing fusion
+// parameters and copies so post-fusion emitter checks see the constant init.
+bool MayBeNegativeZero(const HloInstruction* hlo) {
+  for (int depth = 0; depth < 8 && hlo != nullptr; ++depth) {
+    if ((hlo->opcode() == HloOpcode::kBitcast ||
+         hlo->opcode() == HloOpcode::kCopy) &&
+        hlo->operand_count() == 1) {
+      hlo = hlo->operand(0);
+      continue;
+    }
+    if (hlo->opcode() == HloOpcode::kParameter && hlo->parent() != nullptr &&
+        hlo->parent()->IsFusionComputation()) {
+      const HloInstruction* fusion = hlo->parent()->FusionInstruction();
+      const int64_t index = hlo->parameter_number();
+      if (fusion != nullptr && index >= 0 && index < fusion->operand_count()) {
+        hlo = fusion->operand(index);
+        continue;
+      }
+    }
+    break;
+  }
+  if (hlo == nullptr || !hlo->IsConstant()) {
+    return true;
+  }
+  std::optional<double> value = hlo->literal().GetAsDouble({});
+  return !value.has_value() || (*value == 0.0 && std::signbit(*value));
+}
+
+// Returns true if feeding `hlo` into YNNPACK goes through a layout copy from a
+// non-YNN layout, scanning a bounded chain of YNN-fusible producers.
+bool RequiresLayoutCopyForYnn(const HloInstruction* hlo) {
+  constexpr size_t kMaxVisitedInstructions = 16;
+  std::vector<const HloInstruction*> worklist;
+  worklist.reserve(kMaxVisitedInstructions);
+  absl::flat_hash_set<const HloInstruction*> visited;
+  auto enqueue = [&](const HloInstruction* candidate) {
+    if (candidate != nullptr && worklist.size() < kMaxVisitedInstructions &&
+        visited.insert(candidate).second) {
+      worklist.push_back(candidate);
+    }
+  };
+  enqueue(hlo->operand(0));
+  for (size_t idx = 0; idx < worklist.size(); ++idx) {
+    const HloInstruction* curr = worklist[idx];
+    const HloOpcode opcode = curr->opcode();
+    if (opcode == HloOpcode::kCopy) {
+      if (!CheckOperandCount(curr, 1)) {
+        continue;
+      }
+      const HloInstruction* src = curr->operand(0);
+      if (IsLayoutSupportedByYnn(curr->shape()) &&
+          !IsLayoutSupportedByYnn(src->shape())) {
+        return true;
+      }
+      if (IsCopyOpSupportedByYnn(curr)) {
+        enqueue(src);
+      }
+      continue;
+    }
+    if ((curr->IsElementwise() && !curr->IsConstant() &&
+         IsElementwiseOpSupportedByYnn(curr)) ||
+        (opcode == HloOpcode::kBitcast && IsBitcastOpSupportedByYnn(curr)) ||
+        (opcode == HloOpcode::kReshape && IsReshapeOpSupportedByYnn(curr)) ||
+        (opcode == HloOpcode::kBroadcast &&
+         IsBroadcastOpSupportedByYnn(curr)) ||
+        (opcode == HloOpcode::kSlice && IsSliceOpSupportedByYnn(curr))) {
+      for (const HloInstruction* operand : curr->operands()) {
+        enqueue(operand);
+      }
+    }
+  }
+  return false;
+}
+
+bool IsReducePreferredByYnn(const HloInstruction* hlo) {
+  constexpr int64_t kMaxShortReduceElements = 16;
+  if (!CheckOperandCount(hlo, 2)) {
+    return false;
+  }
+  const Shape& input_shape = hlo->operand(0)->shape();
+  if (!input_shape.IsArrayExcludingBuffer() || input_shape.is_dynamic()) {
+    return false;
+  }
+  const HloReduceInstruction* reduce = Cast<HloReduceInstruction>(hlo);
+  const int64_t rank = input_shape.dimensions().size();
+  int64_t reduced_elements = 1;
+  bool has_zero_extent = false;
+  bool exceeds_limit = false;
+  for (int64_t dim : reduce->dimensions()) {
+    if (dim < 0 || dim >= rank) {
+      return false;
+    }
+    const int64_t extent = input_shape.dimensions(dim);
+    if (extent <= 0) {
+      if (extent < 0) {
+        return false;
+      }
+      has_zero_extent = true;
+    } else if (!exceeds_limit) {
+      if (extent > kMaxShortReduceElements / reduced_elements) {
+        exceeds_limit = true;
+      } else {
+        reduced_elements *= extent;
+      }
+    }
+  }
+  if (exceeds_limit && !has_zero_extent) {
+    return true;
+  }
+  return !RequiresLayoutCopyForYnn(hlo);
 }
 
 }  // namespace
@@ -315,12 +460,17 @@ bool IsPadOpSupportedByYnn(const HloInstruction* hlo) {
       hlo->shape().element_type() != padding_value->shape().element_type()) {
     return false;
   }
-  if (!IsLayoutSupportedByYnn(hlo->shape()) ||
-      !IsLayoutSupportedByYnn(input->shape())) {
+  if (!ShapeUtil::IsScalar(padding_value->shape()) ||
+      !IsLayoutSupportedByYnn(hlo->shape()) ||
+      !IsLayoutSupportedByYnn(input->shape()) ||
+      !IsLayoutSupportedByYnn(padding_value->shape())) {
     return false;
   }
 
   const PaddingConfig& config = hlo->padding_config();
+  if (config.dimensions().size() != input->shape().dimensions().size()) {
+    return false;
+  }
   for (int i = 0; i < config.dimensions().size(); ++i) {
     const auto& dim = config.dimensions(i);
     if (input->shape().dimensions()[i] == 1) {
@@ -353,7 +503,7 @@ bool IsConstantSupportedByYnn(const HloInstruction* hlo) {
     return false;
   }
 
-  return hlo->shape().IsArray();
+  return IsLayoutSupportedByYnn(hlo->shape());
 }
 
 bool IsElementwiseOpSupportedByYnn(const HloInstruction* hlo) {
@@ -371,29 +521,42 @@ bool IsElementwiseOpSupportedByYnn(const HloInstruction* hlo) {
           U8,
       });
 
-  if (!kAllowedTypes->contains(hlo->shape().element_type())) {
+  const PrimitiveType out_type = hlo->shape().element_type();
+  if (!kAllowedTypes->contains(out_type) ||
+      !IsLayoutSupportedByYnn(hlo->shape())) {
     return false;
   }
 
   if (absl::c_any_of(hlo->operands(), [](const HloInstruction* op) {
-        return !kAllowedTypes->contains(op->shape().element_type());
+        return op == nullptr ||
+               !kAllowedTypes->contains(op->shape().element_type()) ||
+               !IsLayoutSupportedByYnn(op->shape());
       })) {
     return false;
   }
 
-  const bool is_8bit_int =
-      hlo->shape().element_type() == S8 || hlo->shape().element_type() == U8;
+  const bool is_8bit_int = out_type == S8 || out_type == U8;
 
   switch (hlo->operand_count()) {
-    case 1:
-      // YNNPACK computes 8-bit integer unary ops in fp32 and saturates the
-      // result, e.g. negate(s8(-128)) gives 127 instead of -128.
-      if (is_8bit_int && hlo->opcode() != HloOpcode::kConvert &&
-          hlo->opcode() != HloOpcode::kSign) {
+    case 1: {
+      const PrimitiveType in_type = hlo->operand(0)->shape().element_type();
+      if (hlo->opcode() != HloOpcode::kConvert && in_type != out_type) {
+        return false;
+      }
+      // YNNPACK saturates 8-bit integer unary ops and s8<->u8 casts, and rounds
+      // float->s8/u8 casts to nearest-even instead of truncating toward zero
+      // (with UB on f64 NaN). Only sign and identity convert match XLA.
+      if (is_8bit_int && hlo->opcode() != HloOpcode::kSign &&
+          !(hlo->opcode() == HloOpcode::kConvert && in_type == out_type)) {
         return false;
       }
       return YnnUnaryOperator(hlo->opcode()).ok();
+    }
     case 2:
+      if (hlo->operand(0)->shape().element_type() != out_type ||
+          hlo->operand(1)->shape().element_type() != out_type) {
+        return false;
+      }
       // YNNPACK's 8-bit integer arithmetic saturates and its integer division
       // rounds, while XLA's integer arithmetic wraps and its division
       // truncates. Only maximum and minimum give the same results.
@@ -503,19 +666,29 @@ bool IsReduceLikeOpSupportedByYnn(const HloInstruction* hlo) {
   PrimitiveType out_dtype = hlo->shape().element_type();
 
   const HloInstruction* init = nullptr;
+  const int64_t input_rank = input->shape().dimensions().size();
   if (hlo->opcode() == HloOpcode::kReduce) {
     const HloReduceInstruction* reduce = Cast<HloReduceInstruction>(hlo);
-    init = reduce->init_values().front();
-    // TODO(ashaposhnikov): we can support this edge case,
-    // planning to come back to this later.
-    if (reduce->dimensions().empty()) {
+    if (reduce->init_values().size() != 1 || reduce->dimensions().empty()) {
       return false;
     }
+    for (int64_t dim : reduce->dimensions()) {
+      if (dim < 0 || dim >= input_rank) {
+        return false;
+      }
+    }
+    init = reduce->init_values().front();
   } else if (hlo->opcode() == HloOpcode::kReduceWindow) {
     const HloReduceWindowInstruction* reduce_window =
         Cast<HloReduceWindowInstruction>(hlo);
+    if (reduce_window->init_values().size() != 1) {
+      return false;
+    }
     init = reduce_window->init_values().front();
     const Window& window = reduce_window->window();
+    if (window.dimensions().size() != input_rank) {
+      return false;
+    }
     int new_axis_count = 0;
     for (const WindowDimension& dim : window.dimensions()) {
       // Base dilation changes the output even when the window size and stride
@@ -558,7 +731,9 @@ bool IsReduceLikeOpSupportedByYnn(const HloInstruction* hlo) {
     return false;
   }
 
-  if (init->shape().element_type() != out_dtype) {
+  if (init == nullptr || !ShapeUtil::IsScalar(init->shape()) ||
+      !IsLayoutSupportedByYnn(init->shape()) ||
+      init->shape().element_type() != out_dtype) {
     return false;
   }
 
@@ -591,7 +766,9 @@ bool IsReduceLikeOpSupportedByYnn(const HloInstruction* hlo) {
             // reference kernel might be pretty good though?
             // {S4, S32},
         });
-    return kAllowedTypes->contains({input_dtype, out_dtype});
+    return kAllowedTypes->contains({input_dtype, out_dtype}) &&
+           (!primitive_util::IsFloatingPointType(out_dtype) ||
+            !MayBeNegativeZero(init));
   }
   if (Match(to_apply->root_instruction(),
             match::AnyOf<HloInstruction>(match::Maximum(), match::Minimum())
@@ -732,15 +909,19 @@ bool IsInstructionPreferredByYnn(const HloInstruction* instr) {
   }
   constexpr int64_t kMinElements = 4096;
 
-  if (HasAtLeastMinElements(instr->shape(), kMinElements)) {
-    return true;
+  const bool is_large =
+      HasAtLeastMinElements(instr->shape(), kMinElements) ||
+      absl::c_any_of(instr->operands(), [](const HloInstruction* operand) {
+        return operand != nullptr &&
+               HasAtLeastMinElements(operand->shape(), kMinElements);
+      });
+  if (!is_large) {
+    return false;
   }
-  for (const HloInstruction* operand : instr->operands()) {
-    if (HasAtLeastMinElements(operand->shape(), kMinElements)) {
-      return true;
-    }
+  if (instr->opcode() == HloOpcode::kReduce) {
+    return IsReducePreferredByYnn(instr);
   }
-  return false;
+  return true;
 }
 
 void MarkConstantYnnFusionOperands(HloFusionInstruction* fusion) {
