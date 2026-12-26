@@ -526,6 +526,19 @@ cc_library(
     ],
 )
 
+xla_cc_test(
+    name = "refine_polymorphic_shapes_test",
+    srcs = ["refine_polymorphic_shapes_test.cc"],
+    deps = [
+        ":refine_polymorphic_shapes",
+        "//xla/tsl/platform:test",
+        "//xla/tsl/platform:test_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+        "@llvm-project//llvm:Support",
+    ],
+)
+
 cc_library(
     name = "safe_static_init",
     hdrs = ["safe_static_init.h"],
