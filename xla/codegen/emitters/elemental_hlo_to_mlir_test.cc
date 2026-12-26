@@ -733,11 +733,100 @@ TEST_F(ElementalHloToMlirTest, DotWithF16TypeAndF32AccumulatorAlgorithm) {
     // CHECK-SAME: -> f16
     // CHECK-DAG:    %[[ACCUM_INIT:.*]] = arith.constant 0.000000e+00 : f32
     // CHECK:        %[[FOR0:.*]] = scf.for %[[K:.*]] = {{.*}} iter_args(%[[ACCUM:.*]] = %[[ACCUM_INIT]]) -> (f32) {
-    // CHECK:          %[[MULF0:.*]] = arith.mulf %{{.*}}, %{{.*}} : f16
-    // CHECK:          %[[MULF_EXT:.*]] = arith.extf %[[MULF0]] : f16 to f32
-    // CHECK:          %[[ADDF0:.*]] = arith.addf %[[ACCUM]], %[[MULF_EXT]] : f32
+    // CHECK:          %[[LHS_EXT:.*]] = arith.extf %{{.*}} : f16 to f32
+    // CHECK:          %[[RHS_EXT:.*]] = arith.extf %{{.*}} : f16 to f32
+    // CHECK:          %[[MULF0:.*]] = arith.mulf %[[LHS_EXT]], %[[RHS_EXT]] : f32
+    // CHECK:          %[[ADDF0:.*]] = arith.addf %[[ACCUM]], %[[MULF0]] : f32
     // CHECK:        %[[FOR0_F16:.*]] = arith.truncf %[[FOR0]] : f32 to f16
     // CHECK:        return %[[FOR0_F16]] : f16
+  )"));
+}
+
+TEST_F(ElementalHloToMlirTest, DotWithF16OperandsAndF32Output) {
+  EXPECT_OK(Run(R"(
+    ENTRY main {
+      p0 = f16[3, 4] parameter(0)
+      p1 = f16[4, 5] parameter(1)
+      ROOT dot = f32[3, 5] dot(p0, p1), lhs_contracting_dims={1},
+        rhs_contracting_dims={0}
+    })",
+                R"(
+    // CHECK:      @main_dot(
+    // CHECK-SAME: -> f32
+    // CHECK:        %[[LHS_EXT:.*]] = arith.extf %{{.*}} : f16 to f32
+    // CHECK:        %[[RHS_EXT:.*]] = arith.extf %{{.*}} : f16 to f32
+    // CHECK:        %[[MULF:.*]] = arith.mulf %[[LHS_EXT]], %[[RHS_EXT]] : f32
+    // CHECK:        %[[ADDF:.*]] = arith.addf %{{.*}}, %[[MULF]] : f32
+  )"));
+}
+
+TEST_F(ElementalHloToMlirTest, DotWithMixedIntegralAndPredOperandsToF32Output) {
+  EXPECT_OK(Run(R"(
+    ENTRY main {
+      p0 = s32[2, 2] parameter(0)
+      p1 = s32[2, 2] parameter(1)
+      ROOT dot = f32[2, 2] dot(p0, p1), lhs_contracting_dims={1},
+        rhs_contracting_dims={0}
+    })",
+                R"(
+    // CHECK:      @main_dot(
+    // CHECK-SAME: -> f32
+    // CHECK:        %[[LHS:.*]] = arith.sitofp %{{.*}} : i32 to f32
+    // CHECK:        %[[RHS:.*]] = arith.sitofp %{{.*}} : i32 to f32
+    // CHECK:        %[[MULF:.*]] = arith.mulf %[[LHS]], %[[RHS]] : f32
+    // CHECK:        %[[ADDF:.*]] = arith.addf %{{.*}}, %[[MULF]] : f32
+  )"));
+
+  EXPECT_OK(Run(R"(
+    ENTRY main {
+      p0 = u8[4, 4] parameter(0)
+      p1 = u8[4, 4] parameter(1)
+      ROOT dot = f32[4, 4] dot(p0, p1), lhs_contracting_dims={1},
+        rhs_contracting_dims={0}
+    })",
+                R"(
+    // CHECK:      @main_dot(
+    // CHECK-SAME: -> f32
+    // CHECK:        %[[LHS:.*]] = arith.uitofp %{{.*}} : i8 to f32
+    // CHECK:        %[[RHS:.*]] = arith.uitofp %{{.*}} : i8 to f32
+    // CHECK:        %[[MULF:.*]] = arith.mulf %[[LHS]], %[[RHS]] : f32
+    // CHECK:        %[[ADDF:.*]] = arith.addf %{{.*}}, %[[MULF]] : f32
+  )"));
+
+  EXPECT_OK(Run(R"(
+    ENTRY main {
+      p0 = pred[4, 4] parameter(0)
+      p1 = pred[4, 4] parameter(1)
+      ROOT dot = f32[4, 4] dot(p0, p1), lhs_contracting_dims={1},
+        rhs_contracting_dims={0}
+    })",
+                R"(
+    // CHECK:      @main_dot(
+    // CHECK-SAME: -> f32
+    // CHECK:        %[[LHS_I1:.*]] = arith.cmpi ne, %{{.*}}, %{{.*}} : i8
+    // CHECK:        %[[LHS:.*]] = arith.uitofp %[[LHS_I1]] : i1 to f32
+    // CHECK:        %[[RHS_I1:.*]] = arith.cmpi ne, %{{.*}}, %{{.*}} : i8
+    // CHECK:        %[[RHS:.*]] = arith.uitofp %[[RHS_I1]] : i1 to f32
+    // CHECK:        %[[MULF:.*]] = arith.mulf %[[LHS]], %[[RHS]] : f32
+    // CHECK:        %[[ADDF:.*]] = arith.addf %{{.*}}, %[[MULF]] : f32
+  )"));
+}
+
+TEST_F(ElementalHloToMlirTest, DotWithNarrowIntegralOperandsToS32Output) {
+  EXPECT_OK(Run(R"(
+    ENTRY main {
+      p0 = s8[4, 4] parameter(0)
+      p1 = s8[4, 4] parameter(1)
+      ROOT dot = s32[4, 4] dot(p0, p1), lhs_contracting_dims={1},
+        rhs_contracting_dims={0}
+    })",
+                R"(
+    // CHECK:      @main_dot(
+    // CHECK-SAME: -> i32
+    // CHECK:        %[[LHS:.*]] = arith.extsi %{{.*}} : i8 to i32
+    // CHECK:        %[[RHS:.*]] = arith.extsi %{{.*}} : i8 to i32
+    // CHECK:        %[[MULI:.*]] = arith.muli %[[LHS]], %[[RHS]] : i32
+    // CHECK:        %[[ADDI:.*]] = arith.addi %{{.*}}, %[[MULI]] : i32
   )"));
 }
 

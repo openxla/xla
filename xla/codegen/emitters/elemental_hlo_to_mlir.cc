@@ -535,24 +535,70 @@ absl::StatusOr<SmallVector<Value, 1>> EmitPad(
   return {{if_op.getResult(0)}};
 }
 
+Value EmitScalarConvert(Value in, PrimitiveType from_type,
+                        PrimitiveType to_type, ImplicitLocOpBuilder& builder) {
+  auto result_type_with_sign =
+      PrimitiveTypeToMlirTypeWithSign(to_type, builder);
+  mlir::Type result_element_type = PrimitiveTypeToMlirType(to_type, builder);
+  if (to_type == PRED) {
+    if (mlir::isa<FloatType>(in.getType())) {
+      Value i1 = mlir::arith::CmpFOp::create(
+          builder, mlir::arith::CmpFPredicate::UNE, in,
+          ConstantOp::create(builder, builder.getFloatAttr(in.getType(), 0.0)));
+      return mlir::arith::ExtUIOp::create(builder, builder.getI8Type(), i1)
+          .getResult();
+    }
+    if (mlir::isa<IntegerType>(in.getType())) {
+      Value i1 = mlir::arith::CmpIOp::create(
+          builder, mlir::arith::CmpIPredicate::ne, in,
+          mlir::arith::ConstantIntOp::create(builder, in.getType(), 0));
+      return mlir::arith::ExtUIOp::create(builder, builder.getI8Type(), i1)
+          .getResult();
+    }
+  }
+  if (auto int_ty = mlir::dyn_cast<IntegerType>(result_type_with_sign)) {
+    if (auto float_ty = mlir::dyn_cast<FloatType>(in.getType())) {
+      return EmitFloatToIntConvertWithClamping(builder, in, float_ty, int_ty,
+                                               in.getType(),
+                                               result_element_type);
+    }
+  }
+  if (from_type == PRED) {
+    Value i1 = mlir::arith::CmpIOp::create(
+        builder, mlir::arith::CmpIPredicate::ne, in,
+        mlir::arith::ConstantIntOp::create(builder, in.getType(), 0));
+    in = mlir::arith::ExtUIOp::create(builder, builder.getI8Type(), i1);
+  }
+  mlir::Type arg_type_with_sign =
+      PrimitiveTypeToMlirTypeWithSign(from_type, builder);
+  return mhlo::MhloOpToStdScalarOp::mapConvertOpToStdScalarOp(
+      builder.getLoc(), result_type_with_sign, result_element_type,
+      {arg_type_with_sign}, {in}, /*attributes=*/{}, &builder);
+}
+
 absl::StatusOr<Value> EmitMulAdd(Value lhs, Value rhs, Value accumulator,
-                                 PrimitiveType result_element_type,
+                                 PrimitiveType lhs_element_type,
+                                 PrimitiveType rhs_element_type,
+                                 PrimitiveType accumulator_primitive_type,
                                  mlir::Type accumulator_type,
                                  ImplicitLocOpBuilder& b) {
-  if (primitive_util::IsFloatingPointType(result_element_type)) {
-    if (result_element_type == PrimitiveType::BF16) {
-      lhs = EmitFloatCast(lhs, b.getF32Type(), b);
-      rhs = EmitFloatCast(rhs, b.getF32Type(), b);
-    }
-    Value casted =
-        EmitFloatCast(arith::MulFOp::create(b, lhs, rhs), accumulator_type, b);
-    return arith::AddFOp::create(b, accumulator, casted);
+  if (lhs_element_type != accumulator_primitive_type) {
+    lhs = EmitScalarConvert(lhs, lhs_element_type, accumulator_primitive_type,
+                            b);
   }
-  if (result_element_type == PrimitiveType::PRED) {
+  if (rhs_element_type != accumulator_primitive_type) {
+    rhs = EmitScalarConvert(rhs, rhs_element_type, accumulator_primitive_type,
+                            b);
+  }
+  if (primitive_util::IsFloatingPointType(accumulator_primitive_type)) {
+    Value mul = arith::MulFOp::create(b, lhs, rhs);
+    return arith::AddFOp::create(b, accumulator, mul);
+  }
+  if (accumulator_primitive_type == PrimitiveType::PRED) {
     return arith::OrIOp::create(b, accumulator,
                                 arith::AndIOp::create(b, lhs, rhs));
   }
-  if (primitive_util::IsComplexType(result_element_type)) {
+  if (primitive_util::IsComplexType(accumulator_primitive_type)) {
     // Handle complex types (e.g., C64, C128)
     Value mul = mlir::complex::MulOp::create(b, accumulator_type, lhs, rhs);
     return mlir::complex::AddOp::create(b, accumulator_type, accumulator, mul);
@@ -561,16 +607,15 @@ absl::StatusOr<Value> EmitMulAdd(Value lhs, Value rhs, Value accumulator,
                                arith::MulIOp::create(b, lhs, rhs));
 }
 
-mlir::Type GetAccumulatorType(const HloInstruction* instr,
-                              mlir::Type result_element_type,
-                              ImplicitLocOpBuilder& b) {
-  if (result_element_type.isBF16() ||
-      (result_element_type.isF16() &&
+PrimitiveType GetAccumulatorPrimitiveType(const HloInstruction* instr) {
+  PrimitiveType result_type = instr->shape().element_type();
+  if (result_type == PrimitiveType::BF16 ||
+      (result_type == PrimitiveType::F16 &&
        instr->precision_config().algorithm() ==
            PrecisionConfig::ALG_DOT_F16_F16_F32)) {
-    return b.getF32Type();
+    return PrimitiveType::F32;
   }
-  return result_element_type;
+  return result_type;
 }
 
 absl::StatusOr<SmallVector<Value, 1>> EmitDotLoop(
@@ -586,8 +631,10 @@ absl::StatusOr<SmallVector<Value, 1>> EmitDotLoop(
   const IndexingMap& rhs_indexing_map =
       indexing.indexing_maps.at(1).begin()->map();
 
+  const PrimitiveType accumulator_primitive_type =
+      GetAccumulatorPrimitiveType(instr);
   const mlir::Type accumulator_type =
-      GetAccumulatorType(instr, result_element_type, b);
+      PrimitiveTypeToMlirType(accumulator_primitive_type, b);
   Value accum_init_value;
   if (auto complex_ty = mlir::dyn_cast<mlir::ComplexType>(accumulator_type)) {
     // For complex, build real-zero and imag-zero separately:
@@ -636,7 +683,9 @@ absl::StatusOr<SmallVector<Value, 1>> EmitDotLoop(
 
     ABSL_ASSIGN_OR_RETURN(
         accum, EmitMulAdd(lhs_value, rhs_value, accum,
-                          instr->shape().element_type(), accumulator_type, b));
+                          instr->operand(0)->shape().element_type(),
+                          instr->operand(1)->shape().element_type(),
+                          accumulator_primitive_type, accumulator_type, b));
     return {{accum}};
   };
 
@@ -942,47 +991,9 @@ absl::StatusOr<SmallVector<Value, 2>> GetOperands(
 absl::StatusOr<SmallVector<Value, 1>> EmitConvert(
     const HloInstruction* instr, llvm::ArrayRef<mlir::Type> arg_types,
     ValueRange operands, ImplicitLocOpBuilder& builder) {
-  auto element_type = instr->shape().element_type();
-  auto result_type_with_sign =
-      PrimitiveTypeToMlirTypeWithSign(element_type, builder);
-  mlir::Type result_element_type =
-      PrimitiveTypeToMlirType(instr->shape().element_type(), builder);
-  if (element_type == PRED) {
-    if (mlir::isa<FloatType>(operands[0].getType())) {
-      Value i1 = mlir::arith::CmpFOp::create(
-          builder, mlir::arith::CmpFPredicate::UNE, operands[0],
-          ConstantOp::create(builder,
-                             builder.getFloatAttr(operands[0].getType(), 0.0)));
-      return {{mlir::arith::ExtUIOp::create(builder, builder.getI8Type(), i1)
-                   .getResult()}};
-    }
-    if (mlir::isa<IntegerType>(operands[0].getType())) {
-      Value i1 = mlir::arith::CmpIOp::create(
-          builder, mlir::arith::CmpIPredicate::ne, operands[0],
-          mlir::arith::ConstantIntOp::create(builder, operands[0].getType(),
-                                             0));
-      return {{mlir::arith::ExtUIOp::create(builder, builder.getI8Type(), i1)
-                   .getResult()}};
-    }
-  }
-  auto in = operands[0];
-  if (auto int_ty = mlir::dyn_cast<IntegerType>(result_type_with_sign)) {
-    if (auto float_ty = mlir::dyn_cast<FloatType>(in.getType())) {
-      Value out = EmitFloatToIntConvertWithClamping(
-          builder, in, float_ty, int_ty, in.getType(), result_element_type);
-      return {{out}};
-    }
-  }
-  if (instr->operand(0)->shape().element_type() == PRED) {
-    Value i1 = mlir::arith::CmpIOp::create(
-        builder, mlir::arith::CmpIPredicate::ne, in,
-        mlir::arith::ConstantIntOp::create(builder, in.getType(), 0));
-    in = mlir::arith::ExtUIOp::create(builder, builder.getI8Type(), i1);
-  }
-  auto out = mhlo::MhloOpToStdScalarOp::mapConvertOpToStdScalarOp(
-      builder.getLoc(), result_type_with_sign, result_element_type, arg_types,
-      {in}, /*attributes=*/{}, &builder);
-  return {{out}};
+  return {{EmitScalarConvert(operands[0],
+                             instr->operand(0)->shape().element_type(),
+                             instr->shape().element_type(), builder)}};
 }
 
 }  // namespace
