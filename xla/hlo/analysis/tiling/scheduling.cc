@@ -225,6 +225,17 @@ llvm::SmallVector<int64_t> GetParallelDimensionsPermutation(
     return {};
   }
 
+  if (root->opcode() != HloOpcode::kDot &&
+      root->opcode() != HloOpcode::kScaledDot &&
+      root->opcode() != HloOpcode::kRaggedDot) {
+    return {};
+  }
+  for (int64_t i = 0; i < root->shape().dimensions().size(); ++i) {
+    if (!tiling_space.HasDimension(*root, i)) {
+      return {};
+    }
+  }
+
   // ---- Regular dot / scaled dot ----
   if (root->opcode() == HloOpcode::kDot ||
       root->opcode() == HloOpcode::kScaledDot) {
@@ -275,11 +286,7 @@ llvm::SmallVector<int64_t> GetParallelDimensionsPermutation(
   }
 
   // ---- Ragged dot ----
-  if (root->opcode() == HloOpcode::kRaggedDot) {
-    return GetRaggedDotPermutation(*root, tiling_space, num_parallel_dims);
-  }
-
-  return {};
+  return GetRaggedDotPermutation(*root, tiling_space, num_parallel_dims);
 }
 
 // What the scheduler needs to know about instructions with independent outputs
@@ -328,8 +335,6 @@ absl::StatusOr<IndependentOutputsInfo> BuildIndependentOutputsInfo(
   }
 
   const TilingSpace& tiling_space = tiled_computation.tiling_space();
-  TF_RET_CHECK(!tiling_space.IsSymbolic())
-      << "Expected tile sizes to be assigned at this point.";
   llvm::SmallVector<TilingSpace::DimensionInfo, 4> dims =
       tiling_space.dimensions();
   const int64_t num_dims = dims.size();
@@ -693,6 +698,11 @@ Schedule MakeGroupedSchedule(
 absl::StatusOr<Schedule> GetScheduleForTileId(
     const TiledHloComputation& tiled_computation, SymbolicExpr global_tile_id,
     int32_t num_groups, int64_t group_dim, bool use_dot_permutation) {
+  const TilingSpace& tiling_space = tiled_computation.tiling_space();
+  if (tiling_space.IsSymbolic()) {
+    return absl::InvalidArgumentError(
+        "Expected tile sizes to be assigned at this point.");
+  }
   mlir::MLIRContext* ctx = tiled_computation.GetMLIRContext();
   ABSL_ASSIGN_OR_RETURN(IndependentOutputsInfo independent_outputs_info,
                         BuildIndependentOutputsInfo(tiled_computation));
@@ -700,7 +710,6 @@ absl::StatusOr<Schedule> GetScheduleForTileId(
   // Compute the block counts for each replica and parallel dimension.
   // Replica dimensions are placed outermost so each contiguous group of
   // parallel blocks targets the same peer.
-  const TilingSpace& tiling_space = tiled_computation.tiling_space();
   llvm::SmallVector<int64_t, 4> block_counts;
   llvm::SmallVector<int64_t, 4> dim_ids;
   llvm::SmallVector<int64_t, 4> parallel_dim_block_counts;
@@ -794,6 +803,10 @@ absl::StatusOr<BlockTiles> BalanceTilesInGroup(SymbolicExpr index_in_group,
 
 absl::StatusOr<Schedule> GetSchedule(
     const TiledHloComputation& tiled_computation, int32_t num_tiles_per_pid) {
+  if (num_tiles_per_pid <= 0) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Expected positive num_tiles_per_pid, got %d.", num_tiles_per_pid));
+  }
   mlir::MLIRContext* ctx = tiled_computation.GetMLIRContext();
   SymbolicExpr program_id = CreateDimExpr(0, ctx);
   SymbolicExpr first_tile = program_id * num_tiles_per_pid;
