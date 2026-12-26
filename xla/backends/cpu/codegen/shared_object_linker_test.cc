@@ -23,12 +23,15 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstdlib>
+#include <iterator>
 #include <string>
 #include <vector>
 
 #include "absl/base/attributes.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
@@ -338,6 +341,27 @@ TEST_P(SharedObjectLinkerTest, NonRelocatableObjectIsError) {
                                /*allow_msan_symbols=*/false),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("not a relocatable ELF object")));
+}
+
+// Runs in a subprocess, since only the first link in a process can add targets.
+TEST(SharedObjectLinkerDeathTest, LinkDoesNotRegisterLlvmTargets) {
+  EXPECT_EXIT(
+      {
+        auto num_targets = [] {
+          auto targets = llvm::TargetRegistry::targets();
+          return std::distance(targets.begin(), targets.end());
+        };
+        const auto num_targets_before = num_targets();
+        if (!IsLlvmTargetAvailable(kX86_64)) {
+          std::exit(0);
+        }
+        CHECK_OK(LinkSharedObject({}, {}, kX86_64,
+                                  /*allow_msan_symbols=*/false)
+                     .status());
+        CHECK_EQ(num_targets(), num_targets_before);
+        std::exit(0);
+      },
+      ::testing::ExitedWithCode(0), "");
 }
 
 INSTANTIATE_TEST_SUITE_P(Targets, SharedObjectLinkerTest,
