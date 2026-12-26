@@ -810,6 +810,8 @@ cc_library(
         "//xla:xla_proto_cc",
         "//xla/backends/gpu/core:backend_configs_proto_cc",
         "//xla/backends/gpu/hlo/analysis:hlo_fusion_analysis",
+        "//xla/backends/gpu/hlo/analysis/cost_model:triton_emitter_constraints",
+        "//xla/backends/gpu/hlo/utils:triton_topk",
         "//xla/codegen/xtile/codegen:emitter_helpers",
         "//xla/hlo/analysis/tiling:tiling_util",
         "//xla/hlo/ir:hlo",
@@ -1089,6 +1091,11 @@ xla_cc_test(
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:IR",
     ],
+)
+
+cc_library(
+    name = "triton_topk_config",
+    hdrs = ["triton_topk_config.h"],
 )
 
 cc_library(

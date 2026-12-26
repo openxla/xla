@@ -39,6 +39,8 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "llvm/ADT/APFloat.h"
+#include "llvm/ADT/APInt.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/raw_ostream.h"
@@ -2538,6 +2540,62 @@ absl::StatusOr<std::vector<TensorValue>> EmitScan(
   return results;
 }
 
+absl::StatusOr<EmittedResults> EmitTopK(EmitterContext& emitter_ctx,
+                                        const TiledHloInstruction& tiled_topk) {
+  ImplicitLocOpBuilder& b = emitter_ctx.b();
+  const auto& topk = *::xla::Cast<HloTopKInstruction>(tiled_topk.hlo());
+  // Only the GPU backend lowers xtile.topk.
+  if (emitter_ctx.is_cpu()) {
+    return Unimplemented("TopK is not supported by the CPU tiled emitter: %s",
+                         topk.ToString());
+  }
+  if (!topk.largest()) {
+    return Unimplemented("TopK with largest=false is not supported: %s",
+                         topk.ToString());
+  }
+  const PrimitiveType type = topk.operand(0)->shape().element_type();
+  if (type != F32 && type != BF16) {
+    return Unimplemented("TopK of %s is not supported: %s",
+                         primitive_util::LowercasePrimitiveTypeName(type),
+                         topk.ToString());
+  }
+  const TiledHloInstruction* tiled_input = tiled_topk.operand(0);
+  const int64_t n = topk.operand(0)->shape().dimensions().back();
+  ABSL_ASSIGN_OR_RETURN(SmallVector<int64_t> input_tile_sizes,
+                        tiled_input->tile().GetStaticTileSizes());
+  if (input_tile_sizes.back() < n) {
+    return Internal("TopK %s is tiled with size %d along its row of size %d.",
+                    topk.name(), input_tile_sizes.back(), n);
+  }
+
+  // Padded columns get the lowest value of the total order (all bits set, a
+  // negative NaN). Its key is below every real element, and on a tie with a
+  // real element the lower index wins, so `k <= n` never selects padding.
+  TensorValue input = emitter_ctx.TiledHloToTensorValue(*tiled_input);
+  mlir::FloatType element_type =
+      mlir::cast<mlir::FloatType>(input.getType().getElementType());
+  mlir::Value lowest = mlir::arith::ConstantOp::create(
+      b, b.getFloatAttr(
+             element_type,
+             llvm::APFloat(element_type.getFloatSemantics(),
+                           llvm::APInt::getAllOnes(element_type.getWidth()))));
+  SmallVector<int64_t> mask_dim_bounds(input.getType().getShape());
+  mask_dim_bounds.back() = n;
+  input = mlir::cast<TensorValue>(
+      b.createOrFold<xtile::MaskOp>(input, mask_dim_bounds, lowest));
+
+  ABSL_ASSIGN_OR_RETURN(SmallVector<int64_t> output_tile_sizes,
+                        tiled_topk.tile().GetStaticTileSizes());
+  SmallVector<int64_t> padded_output_tile_sizes =
+      GetPaddedTileSizes(output_tile_sizes);
+  auto op = xtile::TopKOp::create(
+      b, mlir::RankedTensorType::get(padded_output_tile_sizes, element_type),
+      mlir::RankedTensorType::get(padded_output_tile_sizes, b.getI32Type()),
+      input, topk.k());
+  return EmittedResults{mlir::cast<TensorValue>(op.getValues()),
+                        mlir::cast<TensorValue>(op.getIndices())};
+}
+
 absl::StatusOr<EmittedResults> EmitStablehloReduce(
     ImplicitLocOpBuilder& b, const HloReduceInstruction& reduce_hlo,
     mlir::ValueRange inputs, mlir::ValueRange init_values) {
@@ -3254,6 +3312,9 @@ EmitTiledHloInstructionImpl(EmitterContext& emitter_ctx,
   if (hlo->opcode() == HloOpcode::kScan) {
     ABSL_ASSIGN_OR_RETURN(auto result, EmitScan(emitter_ctx, tiled_hlo));
     return result.front();
+  }
+  if (hlo->opcode() == HloOpcode::kTopK) {
+    return EmitTopK(emitter_ctx, tiled_hlo);
   }
   if (hlo->opcode() == HloOpcode::kGetTupleElement) {
     return emitter_ctx.TiledHloToTensorValue(*tiled_hlo.operand(0),

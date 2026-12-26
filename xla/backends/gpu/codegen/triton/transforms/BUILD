@@ -87,6 +87,7 @@ cc_library(
         "//xla/backends/gpu/codegen/triton:collective_emitter",
         "//xla/backends/gpu/codegen/triton:extern_function_helper",
         "//xla/backends/gpu/codegen/triton:lowering_util",
+        "//xla/backends/gpu/codegen/triton:triton_topk_config",
         "//xla/backends/gpu/codegen/triton/ir:triton_xla",
         "//xla/codegen/emitters/ir:xla",
         "//xla/codegen/xtile/codegen:dot_algorithms",

@@ -1076,6 +1076,32 @@ xla_test(
 )
 
 xla_test(
+    name = "triton_topk_test",
+    srcs = ["triton_topk_test.cc"],
+    backends = GPU_DEFAULT_BACKENDS,
+    deps = [
+        ":hlo_pjrt_gpu_test_base",
+        "//xla:literal",
+        "//xla:literal_util",
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
+        "//xla/backends/gpu/codegen/triton:support",
+        "//xla/backends/gpu/hlo/analysis:hlo_fusion_analysis",
+        "//xla/hlo/ir:hlo",
+        "//xla/service:hlo_module_config",
+        "//xla/tests:literal_test_util",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+xla_test(
     name = "gpu_fused_mha_test",
     srcs = ["gpu_fused_mha_test.cc"],
     backend_tags = {
