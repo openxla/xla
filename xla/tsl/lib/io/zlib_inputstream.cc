@@ -17,12 +17,15 @@ limitations under the License.
 
 #include <zlib.h>
 
+#include <cstddef>
 #include <cstring>
-#include <utility>
 
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "tsl/platform/strcat.h"
+#include "tsl/platform/tstring.h"
 #include "xla/tsl/platform/logging.h"
 
 namespace tsl {
@@ -120,44 +123,39 @@ void ZlibInputStream::InitZlibBuffer() {
 
   z_stream_def_->stream->next_in = z_stream_def_->input.get();
   z_stream_def_->stream->next_out = z_stream_def_->output.get();
-  next_unread_byte_ = reinterpret_cast<char*>(z_stream_def_->output.get());
+  output_bytes_read_ = 0;
   z_stream_def_->stream->avail_in = 0;
   z_stream_def_->stream->avail_out = output_buffer_capacity_;
 }
 
 absl::Status ZlibInputStream::ReadFromStream() {
-  int bytes_to_read = input_buffer_capacity_;
-  char* read_location = reinterpret_cast<char*>(z_stream_def_->input.get());
-
+  z_stream& stream = *z_stream_def_->stream;
+  const absl::Span<Bytef> buffer =
+      absl::MakeSpan(z_stream_def_->input.get(), input_buffer_capacity_);
   // If there are unread bytes in the input stream we move them to the head
   // of the stream to maximize the space available to read new data into.
-  if (z_stream_def_->stream->avail_in > 0) {
-    uLong read_bytes =
-        z_stream_def_->stream->next_in - z_stream_def_->input.get();
-    // Remove `read_bytes` from the head of the input stream.
+  if (stream.avail_in != 0 && stream.next_in != buffer.data()) {
+    const absl::Span<const Bytef> unread =
+        buffer.subspan(stream.next_in - buffer.data()).first(stream.avail_in);
     // Move unread bytes to the head of the input stream.
-    if (read_bytes > 0) {
-      memmove(z_stream_def_->input.get(), z_stream_def_->stream->next_in,
-              z_stream_def_->stream->avail_in);
-    }
-
-    bytes_to_read -= z_stream_def_->stream->avail_in;
-    read_location += z_stream_def_->stream->avail_in;
+    memmove(buffer.data(), unread.data(), unread.size());
   }
+  const absl::Span<Bytef> writable = buffer.subspan(stream.avail_in);
   tstring data;
   // Try to read enough data to fill up z_stream_def_->input.
   // TODO(rohanj): Add a char* version of ReadNBytes to InputStreamInterface
   // and use that instead to make this more efficient.
-  absl::Status s = input_stream_->ReadNBytes(bytes_to_read, &data);
-  // Non-const `tstring::data()` copies `VIEW` strings into an owned buffer.
-  memcpy(read_location, std::as_const(data).data(), data.size());
+  absl::Status s = input_stream_->ReadNBytes(writable.size(), &data);
+  const absl::string_view incoming = data;
+  const absl::Span<Bytef> filled = writable.first(incoming.size());
+  memcpy(filled.data(), incoming.data(), filled.size());
 
   // Since we moved unread data to the head of the input stream we can point
   // next_in to the head of the input stream.
-  z_stream_def_->stream->next_in = z_stream_def_->input.get();
+  stream.next_in = buffer.data();
 
-  // Note: data.size() could be different from bytes_to_read.
-  z_stream_def_->stream->avail_in += data.size();
+  // Note: data.size() could be different from the requested byte count.
+  stream.avail_in += filled.size();
 
   if (!s.ok() && !absl::IsOutOfRange(s)) {
     return s;
@@ -180,23 +178,22 @@ absl::Status ZlibInputStream::ReadFromStream() {
 
 size_t ZlibInputStream::ReadBytesFromCache(size_t bytes_to_read,
                                            tstring* result) {
-  size_t unread_bytes =
-      reinterpret_cast<char*>(z_stream_def_->stream->next_out) -
-      next_unread_byte_;
-  size_t can_read_bytes = std::min(bytes_to_read, unread_bytes);
-  if (can_read_bytes > 0) {
-    result->append(next_unread_byte_, can_read_bytes);
-    next_unread_byte_ += can_read_bytes;
+  const Bytef* output = z_stream_def_->output.get();
+  const size_t written = z_stream_def_->stream->next_out - output;
+  const absl::string_view data =
+      absl::string_view(reinterpret_cast<const char*>(output), written)
+          .substr(output_bytes_read_, bytes_to_read);
+  if (!data.empty()) {
+    result->append(data.data(), data.size());
+    output_bytes_read_ += data.size();
   }
-  bytes_read_ += can_read_bytes;
-  return can_read_bytes;
+  bytes_read_ += data.size();
+  return data.size();
 }
 
 size_t ZlibInputStream::NumUnreadBytes() const {
-  size_t read_bytes =
-      next_unread_byte_ - reinterpret_cast<char*>(z_stream_def_->output.get());
   return output_buffer_capacity_ - z_stream_def_->stream->avail_out -
-         read_bytes;
+         output_bytes_read_;
 }
 
 absl::Status ZlibInputStream::ReadNBytes(int64_t bytes_to_read,
@@ -217,7 +214,7 @@ absl::Status ZlibInputStream::ReadNBytes(int64_t bytes_to_read,
 
     // Step 1. Setup output stream.
     z_stream_def_->stream->next_out = z_stream_def_->output.get();
-    next_unread_byte_ = reinterpret_cast<char*>(z_stream_def_->output.get());
+    output_bytes_read_ = 0;
     z_stream_def_->stream->avail_out = output_buffer_capacity_;
 
     // Step 2. Try to inflate some input data.
