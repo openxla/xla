@@ -37,12 +37,15 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/Error.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/JSON.h"
 #include "llvm/Support/LogicalResult.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
@@ -1313,6 +1316,28 @@ class ConvertToHloModule {
 
   xla::XlaBuilder& module_builder() { return module_builder_; }
 
+  // Populates `backend_config` for a `stablehlo.custom_call` or
+  // `mhlo.custom_call` op, re-injecting any Mosaic `FusedLoc`
+  // `xla.debug_locations` metadata directly into HLO without mutating MLIR.
+  // Records any structured `absl::Status` error on `this` and returns
+  // `failure()`.
+  LogicalResult ExportCustomCallBackendConfig(
+      mlir::Location loc, llvm::StringRef call_target_name,
+      xla::CustomCallApiVersion api_version,
+      std::optional<mlir::Attribute> backend_config_attr,
+      std::string& backend_config);
+
+  // Records the first structured non-OK status encountered during lowering so
+  // entry points preserve the original status code instead of collapsing it to
+  // `UnknownError` via `BaseScopedDiagnosticHandler`.
+  void RecordError(absl::Status status) {
+    if (error_status_.ok() && !status.ok()) {
+      error_status_ = std::move(status);
+    }
+  }
+
+  const absl::Status& error_status() const { return error_status_; }
+
  private:
   LogicalResult SetEntryTupleShapesAndLeafReplication(
       Block* block, const std::vector<bool>& entry_args_same_across_replicas,
@@ -1349,6 +1374,10 @@ class ConvertToHloModule {
   // Cache of parsed OpSharding protos keyed by interned StringAttr pointer.
   llvm::DenseMap<mlir::StringAttr, std::optional<xla::OpSharding>>
       sharding_cache_;
+
+  // First structured error recorded during op export (for example,
+  // `InvalidArgumentError` from Mosaic `debug_locations` re-injection).
+  absl::Status error_status_;
 };
 
 }  // namespace
@@ -3212,19 +3241,10 @@ LogicalResult ExportXlaOp(CustomCallOp op, OpLoweringContext ctx) {
   // FFI. We always pass it as a string to the HLO instruction. If it was a
   // dictionary attribute we rely on MLIR printing to convert it to string.
   std::string backend_config;
-
-  if (*xla_api_version == xla::CustomCallApiVersion::API_VERSION_TYPED_FFI) {
-    // Serialize backend config dictionary as a string.
-    if (auto dict = mlir::dyn_cast_or_null<mlir::DictionaryAttr>(
-            op.getBackendConfig().value_or(mlir::Attribute()))) {
-      llvm::raw_string_ostream(backend_config) << dict;
-    }
-  } else {
-    // Forward backend config string to the HLO instruction.
-    if (auto str = mlir::dyn_cast_or_null<mlir::StringAttr>(
-            op.getBackendConfig().value_or(mlir::Attribute()))) {
-      llvm::raw_string_ostream(backend_config) << str.strref();
-    }
+  if (failed(ctx.converter->ExportCustomCallBackendConfig(
+          op.getLoc(), op.getCallTargetName(), *xla_api_version,
+          op.getBackendConfig(), backend_config))) {
+    return failure();
   }
 
   absl::StatusOr<xla::Literal> literal;
@@ -4835,19 +4855,10 @@ LogicalResult ExportXlaOp(CustomCallOp op, OpLoweringContext ctx) {
   // FFI. We always pass it as a string to the HLO instruction. If it was a
   // dictionary attribute we rely on MLIR printing to convert it to string.
   std::string backend_config;
-
-  if (*xla_api_version == xla::CustomCallApiVersion::API_VERSION_TYPED_FFI) {
-    // Serialize backend config dictionary as a string.
-    if (auto dict = mlir::dyn_cast_or_null<mlir::DictionaryAttr>(
-            op.getBackendConfig().value_or(mlir::Attribute()))) {
-      llvm::raw_string_ostream(backend_config) << dict;
-    }
-  } else {
-    // Forward backend config string to the HLO instruction.
-    if (auto str = mlir::dyn_cast_or_null<mlir::StringAttr>(
-            op.getBackendConfig().value_or(mlir::Attribute()))) {
-      llvm::raw_string_ostream(backend_config) << str.strref();
-    }
+  if (failed(ctx.converter->ExportCustomCallBackendConfig(
+          op.getLoc(), op.getCallTargetName(), *xla_api_version,
+          op.getBackendConfig(), backend_config))) {
+    return failure();
   }
 
   absl::StatusOr<xla::Literal> literal;
@@ -5763,6 +5774,10 @@ LogicalResult ConvertToHloModule::Lower(
     return success();
   }
 
+  if (!error_status_.ok()) {
+    return failure();
+  }
+
   if (auto call_op = dyn_cast<mlir::func::CallOp>(inst)) {
     return LowerFunctionCall(call_op, builder, value_lowering,
                              &stack_frame_indexes_builder_);
@@ -6431,6 +6446,288 @@ absl::Status PrepareForExport(mlir::ModuleOp module) {
   return s;
 }
 
+// Shared `FusedLoc` metadata attribute key used by JAX Mosaic/Pallas
+// `tpu_custom_call` emitters to carry unzipped base64-encoded debug locations
+// out of `backend_config` JSON for MLIR-level caching and location stripping.
+constexpr char kXlaDebugLocationsAttr[] = "xla.debug_locations";
+constexpr char kTpuCustomCallTarget[] = "tpu_custom_call";
+
+// Extracts the `xla.debug_locations` string attribute from `root_loc` if
+// present on a `FusedLoc` metadata dictionary, traversing `FusedLoc` children,
+// `NameLoc` children, and `CallSiteLoc` callees iteratively while skipping
+// already-visited DAG nodes. Returns `InvalidArgumentError` if the attribute is
+// present with a non-string type.
+absl::StatusOr<std::optional<llvm::StringRef>> ExtractEmbeddedDebugLocations(
+    mlir::Location root_loc) {
+  llvm::SmallVector<mlir::Location, 8> worklist;
+  // `DenseMapInfo<mlir::Location>` omits empty and tombstone keys, so key the
+  // visited set by `mlir::LocationAttr`. Inline storage avoids heap
+  // allocations for typical shallow location chains while remaining linear on
+  // shared-node DAGs.
+  llvm::SmallDenseSet<mlir::LocationAttr, 16> visited;
+  worklist.push_back(root_loc);
+  while (!worklist.empty()) {
+    mlir::Location loc = worklist.pop_back_val();
+    if (!visited.insert(loc).second) {
+      continue;
+    }
+    if (mlir::FusedLoc fused = mlir::dyn_cast<mlir::FusedLoc>(loc)) {
+      if (mlir::DictionaryAttr dict =
+              mlir::dyn_cast_or_null<mlir::DictionaryAttr>(
+                  fused.getMetadata())) {
+        if (mlir::Attribute raw_attr = dict.get(kXlaDebugLocationsAttr)) {
+          mlir::StringAttr str_attr =
+              mlir::dyn_cast<mlir::StringAttr>(raw_attr);
+          if (!str_attr) {
+            return absl::InvalidArgumentError(
+                "Expected string attribute for xla.debug_locations in FusedLoc "
+                "metadata");
+          }
+          if (!str_attr.getValue().empty()) {
+            return str_attr.getValue();
+          }
+        }
+      }
+      for (mlir::Location child : llvm::reverse(fused.getLocations())) {
+        worklist.push_back(child);
+      }
+    } else if (mlir::NameLoc name_loc = mlir::dyn_cast<mlir::NameLoc>(loc)) {
+      worklist.push_back(name_loc.getChildLoc());
+    } else if (mlir::CallSiteLoc call_site =
+                   mlir::dyn_cast<mlir::CallSiteLoc>(loc)) {
+      worklist.push_back(call_site.getCallee());
+    }
+  }
+  return std::nullopt;
+}
+
+// Looks up `key` in `object`, returning `std::nullopt` if absent or
+// `InvalidArgumentError` if present with a non-string JSON value.
+absl::StatusOr<std::optional<llvm::StringRef>> GetOptionalJsonString(
+    const llvm::json::Object& object, llvm::StringRef key) {
+  const llvm::json::Value* val = object.get(key);
+  if (val == nullptr) {
+    return std::nullopt;
+  }
+  std::optional<llvm::StringRef> str = val->getAsString();
+  if (!str.has_value()) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Expected JSON string for ", absl::string_view(key.data(), key.size()),
+        " in tpu_custom_call custom_call_config"));
+  }
+  return str;
+}
+
+// Maximum JSON object/array nesting depth accepted when parsing
+// `tpu_custom_call` `backend_config` JSON before handing off to recursive
+// `llvm::json::parse`.
+constexpr size_t kMaxBackendConfigJsonNestingDepth = 128;
+
+// Validates that `raw_json` does not exceed `kMaxBackendConfigJsonNestingDepth`
+// levels of `{` / `[` nesting, skipping JSON string literals and backslash
+// escapes iteratively without allocating. Malformed syntax (unclosed strings,
+// trailing escapes, unbalanced closers) falls through to `llvm::json::parse`.
+absl::Status ValidateJsonNestingDepth(llvm::StringRef raw_json) {
+  size_t depth = 0;
+  size_t i = 0;
+  while (i < raw_json.size()) {
+    const char c = raw_json[i];
+    if (c == '"') {
+      ++i;
+      while (i < raw_json.size()) {
+        const size_t next = raw_json.find_first_of("\"\\", i);
+        if (next == llvm::StringRef::npos) {
+          return absl::OkStatus();
+        }
+        if (raw_json[next] == '\\') {
+          if (next + 1 >= raw_json.size()) {
+            return absl::OkStatus();
+          }
+          i = next + 2;
+          continue;
+        }
+        i = next + 1;
+        break;
+      }
+      continue;
+    }
+    if (c == '{' || c == '[') {
+      ++depth;
+      if (depth > kMaxBackendConfigJsonNestingDepth) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "tpu_custom_call backend_config JSON nesting depth exceeds limit "
+            "of ",
+            kMaxBackendConfigJsonNestingDepth));
+      }
+    } else if (c == '}' || c == ']') {
+      if (depth > 0) {
+        --depth;
+      }
+    }
+    ++i;
+  }
+  return absl::OkStatus();
+}
+
+// Resolves a `tpu_custom_call` `backend_config` string by re-injecting any
+// `xla.debug_locations` `FusedLoc` metadata into
+// `custom_call_config.debug_locations` without mutating input MLIR.
+absl::Status ResolveTpuCustomCallBackendConfig(
+    mlir::Location loc, mlir::StringAttr backend_config_attr,
+    std::string& backend_config) {
+  ABSL_ASSIGN_OR_RETURN(std::optional<llvm::StringRef> debug_locations,
+                        ExtractEmbeddedDebugLocations(loc));
+  if (!debug_locations.has_value()) {
+    if (backend_config_attr) {
+      llvm::StringRef raw_json = backend_config_attr.getValue();
+      backend_config.assign(raw_json.data(), raw_json.size());
+    }
+    return absl::OkStatus();
+  }
+
+  if (!llvm::json::isUTF8(*debug_locations)) {
+    return absl::InvalidArgumentError(
+        "Invalid UTF-8 in xla.debug_locations FusedLoc metadata");
+  }
+
+  if (!backend_config_attr || backend_config_attr.getValue().empty()) {
+    return absl::InvalidArgumentError(
+        "Missing or empty backend_config on tpu_custom_call with "
+        "xla.debug_locations metadata");
+  }
+
+  llvm::StringRef raw_json = backend_config_attr.getValue();
+  ABSL_RETURN_IF_ERROR(ValidateJsonNestingDepth(raw_json));
+  // Note: Full JSON parse and re-serialization of backend_config (including
+  // base64 body) is kept for strict validation and alias handling; revisit with
+  // a targeted fast path if cache-miss MLIR-to-HLO latency becomes significant.
+  llvm::Expected<llvm::json::Value> parsed = llvm::json::parse(raw_json);
+  if (!parsed) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Failed to parse tpu_custom_call backend_config JSON: ",
+                     llvm::toString(parsed.takeError())));
+  }
+  llvm::json::Object* root = parsed->getAsObject();
+  if (root == nullptr) {
+    return absl::InvalidArgumentError(
+        "Expected JSON object in tpu_custom_call backend_config");
+  }
+
+  llvm::json::Object* cc_config = nullptr;
+  if (llvm::json::Value* snake_val = root->get("custom_call_config");
+      snake_val != nullptr) {
+    cc_config = snake_val->getAsObject();
+    if (cc_config == nullptr) {
+      return absl::InvalidArgumentError(
+          "Expected JSON object for custom_call_config in tpu_custom_call "
+          "backend_config");
+    }
+  }
+  if (llvm::json::Value* camel_val = root->get("customCallConfig");
+      camel_val != nullptr) {
+    llvm::json::Object* camel_obj = camel_val->getAsObject();
+    if (camel_obj == nullptr) {
+      return absl::InvalidArgumentError(
+          "Expected JSON object for customCallConfig in tpu_custom_call "
+          "backend_config");
+    }
+    if (cc_config != nullptr) {
+      return absl::InvalidArgumentError(
+          "Duplicate custom_call_config and customCallConfig keys in "
+          "tpu_custom_call backend_config");
+    }
+    cc_config = camel_obj;
+  }
+  if (cc_config == nullptr) {
+    return absl::InvalidArgumentError(
+        "Missing custom_call_config object in tpu_custom_call backend_config");
+  }
+
+  ABSL_ASSIGN_OR_RETURN(std::optional<llvm::StringRef> snake_debug_locs,
+                        GetOptionalJsonString(*cc_config, "debug_locations"));
+  ABSL_ASSIGN_OR_RETURN(std::optional<llvm::StringRef> camel_debug_locs,
+                        GetOptionalJsonString(*cc_config, "debugLocations"));
+  const bool has_existing_debug_locs =
+      (snake_debug_locs.has_value() && !snake_debug_locs->empty()) ||
+      (camel_debug_locs.has_value() && !camel_debug_locs->empty());
+  if (has_existing_debug_locs) {
+    backend_config.assign(raw_json.data(), raw_json.size());
+    return absl::OkStatus();
+  }
+
+  // Erase any empty camelCase alias before writing `debug_locations` so strict
+  // ProtoJSON parsers do not reject duplicate field aliases.
+  cc_config->erase("debugLocations");
+  // `debug_locations` points into the `MLIRContext`-owned `StringAttr`, which
+  // outlives `parsed` and serialization below.
+  (*cc_config)["debug_locations"] = *debug_locations;
+
+  constexpr size_t kJsonExtraCapacityBytes = 32;
+  constexpr size_t kJsonStreamBufferBytes = 4096;
+  backend_config.clear();
+  backend_config.reserve(raw_json.size() + debug_locations->size() +
+                         kJsonExtraCapacityBytes);
+  // `llvm::raw_string_ostream` is unbuffered by default and does not flush in
+  // its destructor; buffer writes to avoid per-byte virtual `write_impl` calls
+  // from `llvm::json::OStream`, then flush explicitly before destruction.
+  llvm::raw_string_ostream os(backend_config);
+  os.SetBufferSize(kJsonStreamBufferBytes);
+  {
+    llvm::json::OStream json_os(os);
+    json_os.value(*parsed);
+  }
+  os.flush();
+  return absl::OkStatus();
+}
+
+LogicalResult ConvertToHloModule::ExportCustomCallBackendConfig(
+    mlir::Location loc, llvm::StringRef call_target_name,
+    xla::CustomCallApiVersion api_version,
+    std::optional<mlir::Attribute> backend_config_attr,
+    std::string& backend_config) {
+  if (api_version == xla::CustomCallApiVersion::API_VERSION_TYPED_FFI) {
+    if (call_target_name == kTpuCustomCallTarget) {
+      absl::StatusOr<std::optional<llvm::StringRef>> debug_locations =
+          ExtractEmbeddedDebugLocations(loc);
+      if (!debug_locations.ok()) {
+        RecordError(debug_locations.status());
+        return failure();
+      }
+      if (debug_locations->has_value()) {
+        RecordError(absl::InvalidArgumentError(
+            "xla.debug_locations metadata is not supported on typed-FFI "
+            "tpu_custom_call"));
+        return failure();
+      }
+    }
+    // Serialize backend config dictionary as a string.
+    if (auto dict = mlir::dyn_cast_or_null<mlir::DictionaryAttr>(
+            backend_config_attr.value_or(mlir::Attribute()))) {
+      llvm::raw_string_ostream(backend_config) << dict;
+    }
+    return success();
+  }
+
+  // Forward backend config string to the HLO instruction, re-injecting any
+  // Mosaic `FusedLoc` debug locations directly into `backend_config`.
+  mlir::StringAttr str_attr = mlir::dyn_cast_or_null<mlir::StringAttr>(
+      backend_config_attr.value_or(mlir::Attribute()));
+  if (call_target_name == kTpuCustomCallTarget) {
+    absl::Status status =
+        ResolveTpuCustomCallBackendConfig(loc, str_attr, backend_config);
+    if (!status.ok()) {
+      RecordError(std::move(status));
+      return failure();
+    }
+    return success();
+  }
+  if (str_attr) {
+    llvm::StringRef value = str_attr.getValue();
+    backend_config.assign(value.data(), value.size());
+  }
+  return success();
+}
+
 }  // namespace
 
 absl::Status ConvertMlirHloToHlo(mlir::ModuleOp module,
@@ -6465,6 +6762,10 @@ absl::Status ConvertMlirHloToHlo(mlir::ModuleOp module,
   xla::XlaBuilder module_builder(kMain);
   ConvertToHloModule converter(module, module_builder, options);
   if (failed(converter.Run())) {
+    if (!converter.error_status().ok()) {
+      diag_handler.ConsumeStatus().IgnoreError();
+      return converter.error_status();
+    }
     return diag_handler.ConsumeStatus();
   }
   ABSL_ASSIGN_OR_RETURN(xla::HloModuleProto hlo_module,
@@ -6651,6 +6952,10 @@ absl::Status BuildHloFromMlirHlo(mlir::ModuleOp& module,
                                  /*ret_shardings=*/{},
                                  /*implicit_results=*/{}, &builder, &lowering,
                                  &return_value))) {
+        if (!converter.error_status().ok()) {
+          diag_handler.ConsumeStatus().IgnoreError();
+          return converter.error_status();
+        }
         return diag_handler.ConsumeStatus();
       }
     }
