@@ -12,143 +12,147 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+import dataclasses
 import subprocess
 from unittest import mock
 
+from absl import app
 from absl.testing import absltest
+from absl.testing import flagsaver
+from absl.testing import parameterized
 from google.protobuf import text_format
 
 from xla.core.autotuner import autotuning_pb2
+from xla.core.autotuner import backend_config_pb2
+from xla.core.autotuner import backends_pb2
 from xla.tools.gpu_cost_model_eval import config_estimates_pb2
 from xla.tools.gpu_cost_model_eval import model_eval
 
 
-class ModelEvalTest(absltest.TestCase):
+def _set_backend_config(
+    config: backend_config_pb2.BackendConfig,
+    block_m: int | None,
+    algorithm: int | None,
+) -> None:
+  if block_m is not None:
+    config.triton.block_m = block_m
+  elif algorithm is not None:
+    config.gemm.algorithm = algorithm
+
+
+def _profile(
+    backend: backends_pb2.Backend,
+    run_time_ns: int | None = None,
+    *,
+    block_m: int | None = None,
+    algorithm: int | None = None,
+) -> autotuning_pb2.ConfigProfile:
+  profile = autotuning_pb2.ConfigProfile()
+  profile.config.backend = backend
+  _set_backend_config(profile.config.backend_config, block_m, algorithm)
+  if run_time_ns is not None:
+    profile.run_time.nanos = run_time_ns
+  return profile
+
+
+def _estimate(
+    run_time_ns: int | None = None,
+    *,
+    error: config_estimates_pb2.ConfigEstimate.ErrorStatus | None = None,
+    block_m: int | None = None,
+    algorithm: int | None = None,
+) -> config_estimates_pb2.ConfigEstimate:
+  estimate = config_estimates_pb2.ConfigEstimate()
+  _set_backend_config(estimate.config, block_m, algorithm)
+  if run_time_ns is not None:
+    estimate.run_time.nanos = run_time_ns
+  elif error is not None:
+    estimate.error_status = error
+  return estimate
+
+
+def _profiles(
+    profiles_by_fingerprint: Mapping[
+        str, Sequence[autotuning_pb2.ConfigProfile]
+    ],
+    *,
+    device: str = '',
+) -> autotuning_pb2.AllRawConfigProfiles:
+  return autotuning_pb2.AllRawConfigProfiles(
+      device=device,
+      instruction_profiles=[
+          autotuning_pb2.InstructionRawConfigProfiles(
+              hlo_fingerprint=fingerprint, config_profiles=config_profiles
+          )
+          for fingerprint, config_profiles in profiles_by_fingerprint.items()
+      ],
+  )
+
+
+def _estimates(
+    estimates_by_fingerprint: Mapping[
+        str,
+        Mapping[
+            backends_pb2.Backend, Sequence[config_estimates_pb2.ConfigEstimate]
+        ],
+    ],
+) -> config_estimates_pb2.ConfigEstimates:
+  return config_estimates_pb2.ConfigEstimates(
+      instructions=[
+          config_estimates_pb2.InstructionEstimates(
+              hlo_fingerprint=fingerprint,
+              backends=[
+                  config_estimates_pb2.BackendEstimates(
+                      backend=backend, configs=config_estimates
+                  )
+                  for backend, config_estimates in estimates_by_backend.items()
+              ],
+          )
+          for fingerprint, estimates_by_backend in (
+              estimates_by_fingerprint.items()
+          )
+      ]
+  )
+
+
+class ModelEvalTest(parameterized.TestCase):
 
   def test_evaluate_estimates_computes_per_backend_and_overall_mape(
       self,
   ) -> None:
-    profiles = text_format.Parse(
-        """
-        instruction_profiles {
-          hlo_fingerprint: "fp1"
-          config_profiles {
-            config {
-              backend: TRITON
-              backend_config { triton { block_m: 16 } }
-            }
-            run_time { nanos: 100 }
-          }
-          config_profiles {
-            config {
-              backend: TRITON
-              backend_config { triton { block_m: 64 } }
-            }
-            run_time { nanos: 100 }
-          }
-          config_profiles {
-            config {
-              backend: TRITON
-              backend_config { triton { block_m: 128 } }
-            }
-            run_time { nanos: 200 }
-          }
-          config_profiles {
-            config {
-              backend: TRITON
-              backend_config { triton { block_m: 192 } }
-            }
-            run_time { nanos: 200 }
-          }
-          config_profiles {
-            config {
-              backend: TRITON
-              backend_config { triton { block_m: 256 } }
-            }
-            run_time { nanos: 0 }
-          }
-          config_profiles {
-            config {
-              backend: CUBLASLT_FISSION
-              backend_config { gemm { algorithm: 0 } }
-            }
-            run_time { nanos: 200 }
-          }
-          config_profiles {
-            config {
-              backend: BLOCK_LEVEL_EMITTER
-              backend_config { block_level {} }
-            }
-            run_time { nanos: 300 }
-          }
-        }
-        instruction_profiles {
-          hlo_fingerprint: "fp2"
-          config_profiles {
-            config {
-              backend: TRITON
-              backend_config { triton { block_m: 32 } }
-            }
-          }
-        }
-        """,
-        autotuning_pb2.AllRawConfigProfiles(),
-    )
-    estimates = text_format.Parse(
-        """
-        instructions {
-          hlo_fingerprint: "fp1"
-          instruction_name: "fusion1"
-          backends {
-            backend: TRITON
-            configs {
-              config { triton { block_m: 16 } }
-              error_status: ERROR_STATUS_UNSUPPORTED
-            }
-            configs {
-              config { triton { block_m: 64 } }
-              run_time { nanos: 150 }
-            }
-            configs {
-              config { triton { block_m: 128 } }
-              run_time { nanos: 300 }
-            }
-            configs {
-              config { triton { block_m: 192 } }
-              error_status: ERROR_STATUS_INFINITE
-            }
-            configs {
-              config { triton { block_m: 256 } }
-              run_time { nanos: 50 }
-            }
-            configs {
-              config { triton { block_m: 512 } }
-              run_time { nanos: 100 }
-            }
-          }
-          backends {
-            backend: CUBLASLT_FISSION
-            configs {
-              config { gemm { algorithm: 0 } }
-              run_time { nanos: 240 }
-            }
-          }
-        }
-        instructions {
-          hlo_fingerprint: "fp2"
-          instruction_name: "fusion2"
-          backends {
-            backend: TRITON
-            configs {
-              config { triton { block_m: 32 } }
-              run_time { nanos: 100 }
-            }
-          }
-        }
-        """,
-        config_estimates_pb2.ConfigEstimates(),
-    )
+    profiles = _profiles({
+        'fp1': [
+            _profile(backends_pb2.TRITON, 100, block_m=16),
+            _profile(backends_pb2.TRITON, 100, block_m=64),
+            _profile(backends_pb2.TRITON, 200, block_m=128),
+            _profile(backends_pb2.TRITON, 200, block_m=192),
+            _profile(backends_pb2.TRITON, 0, block_m=256),
+            _profile(backends_pb2.CUBLASLT_FISSION, 200, algorithm=0),
+            _profile(backends_pb2.BLOCK_LEVEL_EMITTER, 300),
+        ],
+        'fp2': [_profile(backends_pb2.TRITON, block_m=32)],
+    })
+    estimates = _estimates({
+        'fp1': {
+            backends_pb2.TRITON: [
+                _estimate(
+                    error=config_estimates_pb2.ConfigEstimate.ERROR_STATUS_UNSUPPORTED,
+                    block_m=16,
+                ),
+                _estimate(150, block_m=64),
+                _estimate(300, block_m=128),
+                _estimate(
+                    error=config_estimates_pb2.ConfigEstimate.ERROR_STATUS_INFINITE,
+                    block_m=192,
+                ),
+                _estimate(50, block_m=256),
+                _estimate(100, block_m=512),
+            ],
+            backends_pb2.CUBLASLT_FISSION: [_estimate(240, algorithm=0)],
+        },
+        'fp2': {backends_pb2.TRITON: [_estimate(100, block_m=32)]},
+    })
 
     summary = model_eval.evaluate_estimates(profiles, estimates)
 
@@ -159,61 +163,32 @@ class ModelEvalTest(absltest.TestCase):
         'Evaluated 5 configs across 1 instructions.\n'
         'Note: Normalized MAPE coefficient < 1 means the model overestimates,'
         ' > 1 means it underestimates.\n\n'
-        'CUBLASLT_FISSION:\n'
-        '1 configs:\n'
-        '  1 (100.0%) success\n'
-        'Metrics:\n'
-        '  MAPE: 20.00%\n'
-        '  Normalized MAPE: 0.00% (coefficient: 0.833)\n\n'
-        'TRITON:\n'
-        '4 configs:\n'
-        '  2 (50.0%) success\n'
-        '  1 (25.0%) unsupported\n'
-        '  1 (25.0%) inf\n'
-        'Metrics:\n'
-        '  MAPE: 50.00%\n'
-        '  Normalized MAPE: 0.00% (coefficient: 0.667)\n\n'
-        'Overall:\n'
-        '5 configs:\n'
-        '  3 (60.0%) success\n'
-        '  1 (20.0%) unsupported\n'
-        '  1 (20.0%) inf\n'
-        'Metrics:\n'
-        '  MAPE: 40.00%\n'
-        '  Normalized MAPE: 6.67% (coefficient: 0.667)\n',
+        'Metric       CUBLASLT_FISSION     TRITON    Overall\n'
+        '-----------  ----------------  ---------  ---------\n'
+        'Configs                     1          4          5\n'
+        'Success            1 (100.0%)  2 (50.0%)  3 (60.0%)\n'
+        'Unsupported          0 (0.0%)  1 (25.0%)  1 (20.0%)\n'
+        'Inf                  0 (0.0%)  1 (25.0%)  1 (20.0%)\n'
+        '-----------  ----------------  ---------  ---------\n'
+        'MAPE                   20.00%     50.00%     40.00%\n'
+        'Norm MAPE               0.00%      0.00%      6.67%\n'
+        'Norm coeff              0.833      0.667      0.667\n',
     )
 
   def test_evaluate_estimates_records_failed_status_without_mape(self) -> None:
-    profiles = text_format.Parse(
-        """
-        instruction_profiles {
-          hlo_fingerprint: "fp1"
-          config_profiles {
-            config {
-              backend: TRITON
-              backend_config { triton { block_m: 16 } }
-            }
-            run_time { nanos: 100 }
-          }
-        }
-        """,
-        autotuning_pb2.AllRawConfigProfiles(),
+    profiles = _profiles(
+        {'fp1': [_profile(backends_pb2.TRITON, 100, block_m=16)]}
     )
-    estimates = text_format.Parse(
-        """
-        instructions {
-          hlo_fingerprint: "fp1"
-          backends {
-            backend: TRITON
-            configs {
-              config { triton { block_m: 16 } }
-              error_status: ERROR_STATUS_FAILED
-            }
-          }
+    estimates = _estimates({
+        'fp1': {
+            backends_pb2.TRITON: [
+                _estimate(
+                    error=config_estimates_pb2.ConfigEstimate.ERROR_STATUS_FAILED,
+                    block_m=16,
+                )
+            ]
         }
-        """,
-        config_estimates_pb2.ConfigEstimates(),
-    )
+    })
 
     summary = model_eval.evaluate_estimates(profiles, estimates)
 
@@ -234,18 +209,14 @@ class ModelEvalTest(absltest.TestCase):
         'Evaluated 1 configs across 1 instructions.\n'
         'Note: Normalized MAPE coefficient < 1 means the model overestimates,'
         ' > 1 means it underestimates.\n\n'
-        'TRITON:\n'
-        '1 configs:\n'
-        '  1 (100.0%) error\n'
-        'Metrics:\n'
-        '  MAPE: N/A\n'
-        '  Normalized MAPE: N/A\n\n'
-        'Overall:\n'
-        '1 configs:\n'
-        '  1 (100.0%) error\n'
-        'Metrics:\n'
-        '  MAPE: N/A\n'
-        '  Normalized MAPE: N/A\n',
+        'Metric          TRITON     Overall\n'
+        '----------  ----------  ----------\n'
+        'Configs              1           1\n'
+        'Error       1 (100.0%)  1 (100.0%)\n'
+        '----------  ----------  ----------\n'
+        'MAPE               N/A         N/A\n'
+        'Norm MAPE          N/A         N/A\n'
+        'Norm coeff         N/A         N/A\n',
     )
 
   def test_evaluate_estimates_empty_returns_zero_configs(self) -> None:
@@ -266,24 +237,20 @@ class ModelEvalTest(absltest.TestCase):
     dump_dir = self.create_tempdir()
     log_file = dump_dir.create_file(
         'autotune_logs.txtpb',
-        content="""
-        device: "test_gpu"
-        instruction_profiles {
-          hlo_fingerprint: "fp1"
-          config_profiles {
-            config { backend: TRITON }
-            run_time { nanos: 100 }
-          }
-        }
-        device: "test_gpu"
-        instruction_profiles {
-          hlo_fingerprint: "fp2"
-          config_profiles {
-            config { backend: CUBLASLT_FISSION }
-            run_time { nanos: 200 }
-          }
-        }
-        """,
+        content=(
+            text_format.MessageToString(
+                _profiles(
+                    {'fp1': [_profile(backends_pb2.TRITON, 100)]},
+                    device='test_gpu',
+                )
+            )
+            + text_format.MessageToString(
+                _profiles(
+                    {'fp2': [_profile(backends_pb2.CUBLASLT_FISSION, 200)]},
+                    device='test_gpu',
+                )
+            )
+        ),
     )
     hlo_a = dump_dir.create_file('a.before_config_assignment.txt', content='')
     hlo_b = dump_dir.create_file('b.before_config_assignment.txt', content='')
@@ -291,35 +258,13 @@ class ModelEvalTest(absltest.TestCase):
     target_config = self.create_tempfile(content='')
 
     estimates_by_hlo = {
-        hlo_a.full_path: (
-            """
-            instructions {
-              hlo_fingerprint: "fp1"
-              backends {
-                backend: TRITON
-                configs { run_time { nanos: 150 } }
-              }
-            }
-        """
+        hlo_a.full_path: _estimates(
+            {'fp1': {backends_pb2.TRITON: [_estimate(150)]}}
         ),
-        hlo_b.full_path: (
-            """
-            instructions {
-              hlo_fingerprint: "fp1"
-              backends {
-                backend: TRITON
-                configs { run_time { nanos: 110 } }
-              }
-            }
-            instructions {
-              hlo_fingerprint: "fp2"
-              backends {
-                backend: CUBLASLT_FISSION
-                configs { run_time { nanos: 260 } }
-              }
-            }
-        """
-        ),
+        hlo_b.full_path: _estimates({
+            'fp1': {backends_pb2.TRITON: [_estimate(110)]},
+            'fp2': {backends_pb2.CUBLASLT_FISSION: [_estimate(260)]},
+        }),
     }
 
     def fake_run(
@@ -327,12 +272,8 @@ class ModelEvalTest(absltest.TestCase):
     ) -> subprocess.CompletedProcess[bytes]:
       del check
       args = dict(arg.split('=', 1) for arg in cmd[1:])
-      est = text_format.Parse(
-          estimates_by_hlo[args['--hlo']],
-          config_estimates_pb2.ConfigEstimates(),
-      )
       with open(args['--output'], 'wb') as f:
-        f.write(est.SerializeToString())
+        f.write(estimates_by_hlo[args['--hlo']].SerializeToString())
       return subprocess.CompletedProcess(cmd, 0)
 
     with mock.patch.object(
@@ -376,71 +317,23 @@ class ModelEvalTest(absltest.TestCase):
   def test_evaluate_estimates_normalized_mape_weighted_median_and_zero_estimate(
       self,
   ) -> None:
-    profiles = text_format.Parse(
-        """
-        instruction_profiles {
-          hlo_fingerprint: "fp1"
-          config_profiles {
-            config { backend: TRITON backend_config { triton { block_m: 16 } } }
-            run_time { nanos: 1000 }
-          }
-          config_profiles {
-            config { backend: TRITON backend_config { triton { block_m: 32 } } }
-            run_time { nanos: 1000 }
-          }
-          config_profiles {
-            config { backend: TRITON backend_config { triton { block_m: 64 } } }
-            run_time { nanos: 1000 }
-          }
-          config_profiles {
-            config {
-              backend: TRITON
-              backend_config { triton { block_m: 128 } }
-            }
-            run_time { nanos: 1000 }
-          }
-          config_profiles {
-            config {
-              backend: TRITON
-              backend_config { triton { block_m: 256 } }
-            }
-            run_time { nanos: 1000 }
-          }
+    profiles = _profiles({
+        'fp1': [
+            _profile(backends_pb2.TRITON, 1000, block_m=block_m)
+            for block_m in (16, 32, 64, 128, 256)
+        ]
+    })
+    estimates = _estimates({
+        'fp1': {
+            backends_pb2.TRITON: [
+                _estimate(800, block_m=16),
+                _estimate(0, block_m=32),
+                _estimate(200, block_m=64),
+                _estimate(500, block_m=128),
+                _estimate(400, block_m=256),
+            ]
         }
-        """,
-        autotuning_pb2.AllRawConfigProfiles(),
-    )
-    estimates = text_format.Parse(
-        """
-        instructions {
-          hlo_fingerprint: "fp1"
-          backends {
-            backend: TRITON
-            configs {
-              config { triton { block_m: 16 } }
-              run_time { nanos: 800 }
-            }
-            configs {
-              config { triton { block_m: 32 } }
-              run_time { nanos: 0 }
-            }
-            configs {
-              config { triton { block_m: 64 } }
-              run_time { nanos: 200 }
-            }
-            configs {
-              config { triton { block_m: 128 } }
-              run_time { nanos: 500 }
-            }
-            configs {
-              config { triton { block_m: 256 } }
-              run_time { nanos: 400 }
-            }
-          }
-        }
-        """,
-        config_estimates_pb2.ConfigEstimates(),
-    )
+    })
 
     summary = model_eval.evaluate_estimates(profiles, estimates)
 
@@ -450,32 +343,11 @@ class ModelEvalTest(absltest.TestCase):
   def test_evaluate_estimates_all_zero_estimates_leaves_normalized_mape_none(
       self,
   ) -> None:
-    profiles = text_format.Parse(
-        """
-        instruction_profiles {
-          hlo_fingerprint: "fp1"
-          config_profiles {
-            config { backend: TRITON backend_config { triton { block_m: 16 } } }
-            run_time { nanos: 100 }
-          }
-        }
-        """,
-        autotuning_pb2.AllRawConfigProfiles(),
+    profiles = _profiles(
+        {'fp1': [_profile(backends_pb2.TRITON, 100, block_m=16)]}
     )
-    estimates = text_format.Parse(
-        """
-        instructions {
-          hlo_fingerprint: "fp1"
-          backends {
-            backend: TRITON
-            configs {
-              config { triton { block_m: 16 } }
-              run_time { nanos: 0 }
-            }
-          }
-        }
-        """,
-        config_estimates_pb2.ConfigEstimates(),
+    estimates = _estimates(
+        {'fp1': {backends_pb2.TRITON: [_estimate(0, block_m=16)]}}
     )
 
     summary = model_eval.evaluate_estimates(profiles, estimates)
@@ -491,6 +363,177 @@ class ModelEvalTest(absltest.TestCase):
             norm_mape_percent=None,
             norm_mape_coeff=None,
         ),
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='ordering_and_log_ties',
+          # fp1: est=10 beats earlier log_index (est=20); tied est=20 keeps log
+          # order [200, 400, 100]. fp2: estimates reverse enum order vs. log.
+          profiles=_profiles({
+              'fp1': [
+                  _profile(backends_pb2.TRITON, 400, block_m=2),
+                  _profile(backends_pb2.TRITON, 200, block_m=1),
+                  _profile(backends_pb2.TRITON, 100, block_m=3),
+              ],
+              'fp2': [
+                  _profile(backends_pb2.CUDNN_FISSION, 200),
+                  _profile(backends_pb2.CUBLASLT_FISSION, 100),
+              ],
+          }),
+          estimates=_estimates({
+              'fp1': {
+                  backends_pb2.TRITON: [
+                      _estimate(20, block_m=2),
+                      _estimate(10, block_m=1),
+                      _estimate(20, block_m=3),
+                  ],
+              },
+              'fp2': {
+                  backends_pb2.CUBLASLT_FISSION: [_estimate(50)],
+                  backends_pb2.CUDNN_FISSION: [_estimate(50)],
+              },
+          }),
+          top_k_values=(1, 2, 5),
+          expected_triton={1: 0.5, 2: 0.5, 5: 1.0},
+          expected_overall={1: 0.5, 2: 0.75, 5: 1.0},
+      ),
+      dict(
+          testcase_name='unestimated_baseline',
+          # TRITON vs. fastest TRITON (100ns UNSUPPORTED); Overall vs. 50ns
+          # BLOCK_LEVEL_EMITTER.
+          profiles=_profiles({
+              'fp1': [
+                  _profile(backends_pb2.TRITON, 100, block_m=1),
+                  _profile(backends_pb2.TRITON, 200, block_m=2),
+                  _profile(backends_pb2.BLOCK_LEVEL_EMITTER, 50),
+              ],
+          }),
+          estimates=_estimates({
+              'fp1': {
+                  backends_pb2.TRITON: [
+                      _estimate(
+                          error=config_estimates_pb2.ConfigEstimate.ERROR_STATUS_UNSUPPORTED,
+                          block_m=1,
+                      ),
+                      _estimate(150, block_m=2),
+                  ],
+              },
+          }),
+          top_k_values=(1, 5),
+          expected_triton={1: 0.5, 5: 0.5},
+          expected_overall={1: 0.25, 5: 0.25},
+      ),
+  )
+  def test_evaluate_estimates_top_k(
+      self,
+      profiles: autotuning_pb2.AllRawConfigProfiles,
+      estimates: config_estimates_pb2.ConfigEstimates,
+      top_k_values: Sequence[int],
+      expected_triton: Mapping[int, float],
+      expected_overall: Mapping[int, float],
+  ) -> None:
+    summary = model_eval.evaluate_estimates(
+        profiles, estimates, top_k_values=top_k_values
+    )
+
+    self.assertEqual(
+        summary.stats_by_backend['TRITON'].top_k_efficiencies, expected_triton
+    )
+    self.assertEqual(summary.overall_stats.top_k_efficiencies, expected_overall)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='three_decimals',
+          precision=3,
+          expected='Top-2 eff                N/A       0.750      0.750\n',
+      ),
+      dict(
+          testcase_name='two_decimals',
+          precision=2,
+          expected='Top-2 eff                N/A        0.75       0.75\n',
+      ),
+  )
+  def test_format_eval_summary_top_k(
+      self, precision: int, expected: str
+  ) -> None:
+    failed_stats = model_eval.EstimationStats(
+        num_success=0,
+        num_unsupported=0,
+        num_inf=0,
+        num_error=1,
+        mape_percent=None,
+        norm_mape_percent=None,
+        norm_mape_coeff=None,
+    )
+    triton_stats = model_eval.EstimationStats(
+        num_success=1,
+        num_unsupported=0,
+        num_inf=0,
+        num_error=0,
+        mape_percent=0.0,
+        norm_mape_percent=0.0,
+        norm_mape_coeff=1.0,
+        top_k_efficiencies={2: 0.75},
+    )
+    overall_stats = dataclasses.replace(triton_stats, num_error=1)
+    summary = model_eval.EvalSummary(
+        1,
+        overall_stats,
+        {'CUBLASLT_FISSION': failed_stats, 'TRITON': triton_stats},
+    )
+
+    self.assertIn(
+        expected,
+        model_eval.format_eval_summary(summary, top_k_precision=precision),
+    )
+    self.assertNotIn('Top-2 eff', model_eval.format_eval_summary(summary))
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='non_positive',
+          raw_values=['1', '0'],
+          error_regex='must be >= 1',
+      ),
+      dict(
+          testcase_name='non_integer',
+          raw_values=['abc'],
+          error_regex='Invalid',
+      ),
+  )
+  def test_main_rejects_invalid_print_top_k_efficiency(
+      self, raw_values: Sequence[str], error_regex: str
+  ) -> None:
+    with flagsaver.flagsaver(
+        dump_dir='/fake/dump',
+        target_config='/fake/target.txtpb',
+        print_top_k_efficiency=raw_values,
+    ):
+      with self.assertRaisesRegex(app.UsageError, error_regex):
+        model_eval.main(['model_eval'])
+
+  def test_main_passes_parsed_top_k_flags(self) -> None:
+    with (
+        flagsaver.flagsaver(
+            dump_dir='/fake/dump',
+            target_config='/fake/target.txtpb',
+            print_top_k_efficiency=['10', '1', '5', '5'],
+            top_k_precision=2,
+        ),
+        mock.patch.object(
+            model_eval, 'evaluate_dump_dir', autospec=True
+        ) as mock_eval,
+        mock.patch.object(
+            model_eval, 'format_eval_summary', autospec=True, return_value=''
+        ) as mock_format,
+    ):
+      model_eval.main(['model_eval'])
+
+    mock_eval.assert_called_once_with(
+        '/fake/dump', '/fake/target.txtpb', top_k_values=(1, 5, 10)
+    )
+    mock_format.assert_called_once_with(
+        mock_eval.return_value, top_k_precision=2
     )
 
 
