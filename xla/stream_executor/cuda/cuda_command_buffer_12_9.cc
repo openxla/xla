@@ -34,6 +34,7 @@ limitations under the License.
 namespace stream_executor::gpu {
 
 using GraphNodeHandle = GpuCommandBuffer::GraphNodeHandle;
+using GraphNodeDependency = GpuCommandBuffer::GraphNodeDependency;
 
 namespace {
 
@@ -48,7 +49,7 @@ absl::Status CheckRuntimeVersion(const DeviceDescription& device_description) {
 }  // namespace
 
 absl::StatusOr<GraphNodeHandle> CudaCommandBuffer::CreateMovedChildNodeImpl(
-    absl::Span<const GraphNodeHandle> dependencies,
+    absl::Span<const GraphNodeDependency> dependencies,
     stream_executor::CommandBuffer* nested) {
   ABSL_RETURN_IF_ERROR(
       CheckRuntimeVersion(stream_exec_->GetDeviceDescription()));

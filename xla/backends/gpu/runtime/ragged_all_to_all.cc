@@ -242,7 +242,7 @@ RecordRaggedAllToAllWithSymmetricMemoryKernel(
     int64_t num_updates_per_output, int64_t num_input_rows,
     int64_t num_row_elements,
     const se::CommandBuffer::Command* absl_nullable cmd,
-    absl::Span<const se::CommandBuffer::Command* const> dependencies) {
+    absl::Span<const se::CommandBuffer::Dependency> dependencies) {
   ABSL_ASSIGN_OR_RETURN(RaggedAllToAllLaunchParams params,
                         ComputeRaggedAllToAllLaunchParams(
                             element_type, num_outputs, num_updates_per_output,

@@ -60,7 +60,7 @@ se::CommandBuffer::CreateCommands CreateCommands(
     const CommandExecutor* commands, const Thunk::ExecuteParams* execute_params,
     const Command::RecordParams* record_params) {
   return [=](se::CommandBuffer* command_buffer,
-             absl::Span<const se::CommandBuffer::Command* const> dependencies) {
+             absl::Span<const se::CommandBuffer::Dependency> dependencies) {
     return commands->RecordCreate(*execute_params, *record_params,
                                   command_buffer, dependencies);
   };
@@ -78,7 +78,7 @@ se::CommandBuffer::UpdateCommands UpdateCommands(
 
 using CreateCommand =
     absl::FunctionRef<absl::StatusOr<const se::CommandBuffer::Command*>(
-        absl::Span<const se::CommandBuffer::Command* const> dependencies)>;
+        absl::Span<const se::CommandBuffer::Dependency> dependencies)>;
 
 using UpdateCommand =
     absl::FunctionRef<absl::Status(const se::CommandBuffer::Command* command)>;
@@ -178,7 +178,7 @@ absl::StatusOr<const se::CommandBuffer::Command*> WhileThunk::Record(
               << trip_count_.value();
 
       Command::RecordParams new_record_params = record_params;
-      std::vector<const se::CommandBuffer::Command*> dependencies;
+      std::vector<se::CommandBuffer::Dependency> dependencies;
 
       ScopedWhileLoop loop("record_fn", trip_count_);
       for (int64_t i = 0; i < *trip_count_; loop.IncLoopIteration(), ++i) {
@@ -219,7 +219,7 @@ absl::StatusOr<const se::CommandBuffer::Command*> WhileThunk::Record(
 
     return HandleRecordAction(
         std::move(record_action),
-        [&](absl::Span<const se::CommandBuffer::Command* const> dependencies) {
+        [&](absl::Span<const se::CommandBuffer::Dependency> dependencies) {
           return command_buffer->CreateChildCommand(record_fn, dependencies);
         },
         [&](const se::CommandBuffer::Command* command) {
@@ -229,7 +229,7 @@ absl::StatusOr<const se::CommandBuffer::Command*> WhileThunk::Record(
 
   return HandleRecordAction(
       std::move(record_action),
-      [&](absl::Span<const se::CommandBuffer::Command* const> dependencies) {
+      [&](absl::Span<const se::CommandBuffer::Dependency> dependencies) {
         return command_buffer->CreateWhile(
             se::DeviceAddress<bool>(pred),
             CreateCommands(&*command_condition_executor_, &execute_params,

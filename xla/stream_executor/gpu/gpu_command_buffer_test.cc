@@ -75,10 +75,10 @@ static bool IsAtLeastCuda12300(
   return true;
 }
 
-absl::StatusOr<std::vector<const CommandBuffer::Command*>> Wrap(
+absl::StatusOr<std::vector<CommandBuffer::Dependency>> Wrap(
     absl::StatusOr<const CommandBuffer::Command*> command) {
   ABSL_RETURN_IF_ERROR(command.status());
-  return std::vector<const CommandBuffer::Command*>{*command};
+  return std::vector<CommandBuffer::Dependency>{*command};
 }
 
 // CUDA command buffers are built with graph APIs that require CUDA 12.3.
@@ -573,7 +573,7 @@ TEST_F(GpuCommandBufferTest, ConditionalCaseEmptyGraph) {
 
   // if (index == 1) <empty graph>
   CommandBuffer::CreateCommands branch1 = [&](CommandBuffer*, auto deps) {
-    return std::vector<const CommandBuffer::Command*>{};
+    return std::vector<CommandBuffer::Dependency>{};
   };
 
   std::vector<CommandBuffer::CreateCommands> branches;

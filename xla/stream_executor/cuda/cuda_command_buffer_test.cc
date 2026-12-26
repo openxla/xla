@@ -238,13 +238,12 @@ TEST_F(CudaCommandBufferTest, PdlKernelEdgeUsesProgrammaticDependency) {
       cmd_buffer->CreateLaunch(
           ThreadDim(4, 1, 1), BlockDim(1, 1, 1), std::nullopt, *kernel,
           *stream_executor::PackKernelArgs(0, a, a, a), {}));
-  std::array<const CommandBuffer::Command*, 1> dependencies = {first};
+  std::array<CommandBuffer::Dependency, 1> dependencies = {first};
   ASSERT_OK_AND_ASSIGN(
       const CommandBuffer::Command* second,
       cmd_buffer->CreateLaunch(
           ThreadDim(4, 1, 1), BlockDim(1, 1, 1), std::nullopt, *kernel,
-          *stream_executor::PackKernelArgs(0, a, a, a),
-          absl::Span<const CommandBuffer::Command* const>(dependencies)));
+          *stream_executor::PackKernelArgs(0, a, a, a), dependencies));
 
   auto* first_kernel =
       dynamic_cast<const gpu::GpuCommandBuffer::GpuCommand*>(first);

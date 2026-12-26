@@ -213,7 +213,7 @@ absl::StatusOr<const se::CommandBuffer::Command*> RecordMultiGpuBarrierWithNccl(
     int64_t num_devices, RankId rank, xla::SymmetricMemory* symmetric_memory,
     se::DeviceAddressBase local_barrier_signal_value,
     const se::CommandBuffer::Command* absl_nullable cmd,
-    absl::Span<const se::CommandBuffer::Command* const> dependencies) {
+    absl::Span<const se::CommandBuffer::Dependency> dependencies) {
   using MultiGpuBarrierWithNcclKernel = se::gpu::MultiGpuBarrierWithNcclKernel;
 
   TF_RET_CHECK(command_buffer != nullptr) << "CommandBuffer is required";

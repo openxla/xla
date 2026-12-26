@@ -1084,15 +1084,18 @@ absl::StatusOr<const se::CommandBuffer::Command*> CollectiveKernelThunk::Record(
 
   auto create = [&](const RecordCreate& action)
       -> absl::StatusOr<const se::CommandBuffer::Command*> {
-    absl::Span<const se::CommandBuffer::Command* const> deps =
-        action.dependencies;
+    absl::Span<const se::CommandBuffer::Dependency> deps = action.dependencies;
     const se::CommandBuffer::Command* copy_cmd = nullptr;
+    // Keep `copy_dep` in the outer scope so `deps` remains valid for
+    // `CreateLaunch` below.
+    se::CommandBuffer::Dependency copy_dep;
     if (plan.copy_dst != nullptr) {
       ABSL_ASSIGN_OR_RETURN(std::unique_ptr<se::CommandBuffer> nested,
                             trace_copy());
       ABSL_ASSIGN_OR_RETURN(copy_cmd,
                             command_buffer->CreateChildCommand(*nested, deps));
-      deps = absl::MakeConstSpan(&copy_cmd, 1);
+      copy_dep = copy_cmd;
+      deps = absl::MakeConstSpan(&copy_dep, 1);
     }
     ABSL_ASSIGN_OR_RETURN(const se::CommandBuffer::Command* launch_cmd,
                           command_buffer->CreateLaunch(

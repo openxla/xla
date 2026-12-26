@@ -163,7 +163,7 @@ CudaCommandBufferTelemetryTest::NewNested() {
 absl::StatusOr<const CommandBuffer::Command*>
 CudaCommandBufferTelemetryTest::Launch(
     CommandBuffer& command_buffer,
-    absl::Span<const CommandBuffer::Command* const> dependencies) {
+    absl::Span<const CommandBuffer::Dependency> dependencies) {
   return command_buffer.CreateLaunch(ThreadDim(4, 1, 1), BlockDim(1, 1, 1),
                                      /*cluster_dims=*/std::nullopt, *kernel_,
                                      *PackKernelArgs(0, a_, b_, a_),

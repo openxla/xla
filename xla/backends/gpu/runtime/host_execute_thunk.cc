@@ -143,7 +143,7 @@ class HostExecuteCallFrame {
                              const BufferAllocations* buffer_allocations,
                              absl::Span<ShapedSlice> args);
 
-  absl::StatusOr<std::vector<const se::CommandBuffer::Command*>>
+  absl::StatusOr<std::vector<se::CommandBuffer::Dependency>>
   RecordCopyArguments(se::Stream* stream, se::CommandBuffer* command_buffer,
                       const BufferAllocations* buffer_allocations,
                       absl::Span<ShapedSlice> args);
@@ -314,12 +314,12 @@ absl::Status HostExecuteCallFrame::CopyArguments(
   return absl::OkStatus();
 }
 
-absl::StatusOr<std::vector<const se::CommandBuffer::Command*>>
+absl::StatusOr<std::vector<se::CommandBuffer::Dependency>>
 HostExecuteCallFrame::RecordCopyArguments(
     se::Stream* stream, se::CommandBuffer* command_buffer,
     const BufferAllocations* buffer_allocations, absl::Span<ShapedSlice> args) {
   int i = 0;
-  std::vector<const se::CommandBuffer::Command*> res;
+  std::vector<se::CommandBuffer::Dependency> res;
   for (const auto& [slice, shape] : args) {
     auto buffer_allocation = buffer_allocations->GetDeviceAddress(slice);
     if (!IsBufferOnDevice(stream, buffer_allocation.opaque())) {
@@ -746,7 +746,7 @@ absl::StatusOr<const se::CommandBuffer::Command*> HostExecuteStartThunk::Record(
   };
 
   ABSL_ASSIGN_OR_RETURN(
-      std::vector<const stream_executor::CommandBuffer::Command*> copy_deps,
+      std::vector<se::CommandBuffer::Dependency> copy_deps,
       call_frame->RecordCopyArguments(execute_params.stream, nested.get(),
                                       execute_params.buffer_allocations,
                                       absl::MakeSpan(args_)));
