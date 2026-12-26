@@ -53,6 +53,7 @@ limitations under the License.
 #include "xla/stream_executor/dnn.h"
 #include "xla/stream_executor/semantic_version.h"
 #include "xla/stream_executor/stream_executor.h"
+#include "xla/stream_executor/target_gpu_compute_capability.h"
 #include "xla/tsl/platform/threadpool.h"
 #include "xla/xla.pb.h"
 
@@ -110,7 +111,8 @@ class NVPTXCompiler : public GpuCompiler {
   absl::StatusOr<BackendCompileResult> CompileTargetBinary(
       const HloModuleConfig& module_config, llvm::Module* llvm_module,
       absl::string_view kernel_fingerprint,
-      const stream_executor::DeviceDescription& device_description,
+      const stream_executor::TargetGpuComputeCapability&
+          target_compute_capability,
       bool relocatable, const HloModule* debug_module,
       std::optional<int> shard_number) override;
 
@@ -122,7 +124,8 @@ class NVPTXCompiler : public GpuCompiler {
       se::StreamExecutor* absl_nullable stream_exec) override;
 
   absl::StatusOr<std::vector<uint8_t>> LinkModules(
-      const stream_executor::DeviceDescription& device_description,
+      const stream_executor::TargetGpuComputeCapability&
+          target_compute_capability,
       std::vector<std::vector<uint8_t>> modules,
       const DebugOptions& debug_options,
       se::StreamExecutor* absl_nullable stream_exec) override;

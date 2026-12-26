@@ -64,8 +64,8 @@ class ThunkEmitterContext {
   //
   // Example:
   //
-  //   KernelCacheView(&local)          -> reuse within this module only
-  //   shared.MakeView(module, device)  -> reuse across modules
+  //   KernelCacheView(&local)                  -> reuse within this module only
+  //   shared.MakeView(module, device, target)  -> reuse across modules
   //
   // The cache behind kernel_cache must outlive this context.
   ThunkEmitterContext(

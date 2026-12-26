@@ -27,6 +27,7 @@ limitations under the License.
 #include "xla/service/gpu_topology.h"
 #include "xla/stream_executor/semantic_version.h"
 #include "xla/stream_executor/stream_executor.h"
+#include "xla/stream_executor/target_gpu_compute_capability.h"
 
 namespace xla {
 namespace gpu {
@@ -61,7 +62,8 @@ class IntelGpuCompiler : public GpuCompiler {
   absl::StatusOr<BackendCompileResult> CompileTargetBinary(
       const HloModuleConfig& module_config, llvm::Module* llvm_module,
       absl::string_view kernel_fingerprint,
-      const stream_executor::DeviceDescription& device_description,
+      const stream_executor::TargetGpuComputeCapability&
+          target_compute_capability,
       bool relocatable, const HloModule* debug_module,
       std::optional<int> shard_number) override;
 

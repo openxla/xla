@@ -61,6 +61,7 @@ limitations under the License.
 #include "xla/stream_executor/rocm/rocm_platform_id.h"
 #include "xla/stream_executor/semantic_version.h"
 #include "xla/stream_executor/stream_executor.h"
+#include "xla/stream_executor/target_gpu_compute_capability.h"
 #include "xla/tsl/platform/threadpool.h"
 #include "xla/util.h"
 #include "xla/xla.pb.h"
@@ -204,8 +205,9 @@ absl::StatusOr<GpuCompiler::BackendCompileResult>
 AMDGPUCompiler::CompileTargetBinary(
     const HloModuleConfig& module_config, llvm::Module* llvm_module,
     absl::string_view kernel_fingerprint,
-    const se::DeviceDescription& device_description, bool relocatable,
-    const HloModule* debug_module, std::optional<int> shard_number) {
+    const se::TargetGpuComputeCapability& target_compute_capability,
+    bool relocatable, const HloModule* debug_module,
+    std::optional<int> shard_number) {
   if (relocatable) {
     return Unimplemented("relocatable target binary is not implemented");
   }
@@ -223,7 +225,7 @@ AMDGPUCompiler::CompileTargetBinary(
     ABSL_ASSIGN_OR_RETURN(
         hsaco_result,
         amdgpu::CompileToHsaco(llvm_module,
-                               device_description.gpu_compute_capability(),
+                               target_compute_capability.device_capability(),
                                module_config.debug_options(),
                                "" /*module_config.compilation_cache_key()*/));
   }

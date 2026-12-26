@@ -59,7 +59,7 @@ constexpr const uint8_t kPtxPrefix[] = {'P', 'T', 'X', ':', ' '};
 
 absl::StatusOr<RelocatableModule>
 DeferRelocatableCompilationCompilationProvider::CompileToRelocatableModule(
-    const CudaComputeCapability& cc, absl::string_view ptx,
+    const TargetCudaComputeCapability& cc, absl::string_view ptx,
     const CompilationOptions& options) const {
   if (ptx.empty()) return RelocatableModule{};
 
@@ -75,7 +75,7 @@ DeferRelocatableCompilationCompilationProvider::CompileToRelocatableModule(
 
 absl::StatusOr<Assembly>
 DeferRelocatableCompilationCompilationProvider::CompileAndLink(
-    const CudaComputeCapability& cc,
+    const TargetCudaComputeCapability& cc,
     absl::Span<const RelocatableModuleOrPtx> inputs,
     const CompilationOptions& options) const {
   std::vector<RelocatableModuleOrPtx> deferred_inputs;
@@ -107,7 +107,7 @@ DeferRelocatableCompilationCompilationProvider::GetLatestPtxIsaVersion() const {
 
 absl::StatusOr<Assembly>
 DeferRelocatableCompilationCompilationProvider::Compile(
-    const CudaComputeCapability& cc, absl::string_view ptx,
+    const TargetCudaComputeCapability& cc, absl::string_view ptx,
     const CompilationOptions& options) const {
   return delegate_->Compile(cc, ptx, options);
 }

@@ -106,6 +106,7 @@ limitations under the License.
 #include "xla/stream_executor/dnn.h"
 #include "xla/stream_executor/semantic_version.h"
 #include "xla/stream_executor/stream_executor.h"
+#include "xla/stream_executor/target_gpu_compute_capability.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/threadpool.h"
 #include "xla/util.h"
@@ -160,6 +161,16 @@ class MatmulBfloat16Support : public FloatSupport {
     return true;
   }
 };
+
+absl::StatusOr<se::TargetCudaComputeCapability> GetTargetCudaComputeCapability(
+    const se::TargetGpuComputeCapability& target_compute_capability) {
+  const se::TargetCudaComputeCapability* target_cuda_cc =
+      target_compute_capability.cuda_compute_capability();
+  if (target_cuda_cc == nullptr) {
+    return xla::Internal("Incompatible compute capability was specified.");
+  }
+  return *target_cuda_cc;
+}
 
 }  // namespace
 
@@ -542,7 +553,8 @@ absl::StatusOr<GpuCompiler::BackendCompileResult>
 NVPTXCompiler::CompileTargetBinary(
     const HloModuleConfig& module_config, llvm::Module* llvm_module,
     absl::string_view kernel_fingerprint,
-    const stream_executor::DeviceDescription& device_description,
+    const stream_executor::TargetGpuComputeCapability&
+        target_compute_capability,
     bool relocatable, const HloModule* debug_module,
     std::optional<int> shard_number) {
   std::unique_ptr<llvm::Module> loaded_module =
@@ -558,8 +570,11 @@ NVPTXCompiler::CompileTargetBinary(
   ABSL_ASSIGN_OR_RETURN(
       const se::cuda::CompilationProvider* compilation_provider,
       GetCompilationProvider(debug_options, nullptr));
-  ABSL_ASSIGN_OR_RETURN(std::optional<se::SemanticVersion> ptx_version,
+  ABSL_ASSIGN_OR_RETURN(se::SemanticVersion ptx_version,
                         GetPtxVersionForCompilation(*compilation_provider));
+  ABSL_ASSIGN_OR_RETURN(
+      se::TargetCudaComputeCapability target_cuda_cc,
+      GetTargetCudaComputeCapability(target_compute_capability));
 
   std::string ptx;
   if (!(debug_module &&
@@ -578,11 +593,10 @@ NVPTXCompiler::CompileTargetBinary(
     uint64_t start_usecs = tsl::Env::Default()->NowMicros();
 
     ABSL_ASSIGN_OR_RETURN(
-        ptx,
-        nvptx::CompileToPtx(
-            selected_module, device_description.gpu_compute_capability(),
-            debug_options, /*configure_target=*/nullptr,
-            ptx_version->major_version() * 10 + ptx_version->minor_version()));
+        ptx, nvptx::CompileToPtx(selected_module, target_cuda_cc, debug_options,
+                                 /*configure_target=*/nullptr,
+                                 ptx_version.major_version() * 10 +
+                                     ptx_version.minor_version()));
 
     uint64_t end_usecs = tsl::Env::Default()->NowMicros();
     // This won't record values for calls that error out (because if they error
@@ -597,9 +611,8 @@ NVPTXCompiler::CompileTargetBinary(
   se::cuda::CompilationOptions compilation_options =
       PtxCompileOptionsFromDebugOptions(module_config.debug_options());
 
-  se::CudaComputeCapability cc = nvptx::ResolveSupportedComputeCapability(
-      *device_description.gpu_compute_capability().cuda_compute_capability(),
-      *ptx_version);
+  se::TargetCudaComputeCapability target_cc =
+      nvptx::ResolveSupportedComputeCapability(target_cuda_cc, ptx_version);
 
   // This may print multiple lines per HLO compilation because of the
   // parallelized compilation of LLVM modules.
@@ -627,16 +640,17 @@ NVPTXCompiler::CompileTargetBinary(
   if (relocatable) {
     ABSL_ASSIGN_OR_RETURN(se::cuda::RelocatableModule relocatable_module,
                           compilation_provider->CompileToRelocatableModule(
-                              cc, ptx, compilation_options));
+                              target_cc, ptx, compilation_options));
     record_ptx_to_cubin_metric();
     return BackendCompileResult{std::move(ptx),
                                 std::move(relocatable_module.cubin),
                                 std::move(relocatable_module.module_stats)};
   }
 
-  ABSL_ASSIGN_OR_RETURN(se::cuda::Assembly assembly,
-                        compilation_provider->Compile(
-                            cc, ptx, kernel_fingerprint, compilation_options));
+  ABSL_ASSIGN_OR_RETURN(
+      se::cuda::Assembly assembly,
+      compilation_provider->Compile(target_cc, ptx, kernel_fingerprint,
+                                    compilation_options));
   record_ptx_to_cubin_metric();
   return BackendCompileResult{std::move(ptx), std::move(assembly.cubin),
                               std::move(assembly.module_stats)};
@@ -654,7 +668,8 @@ absl::StatusOr<bool> NVPTXCompiler::CanUseLinkModules(
 }
 
 absl::StatusOr<std::vector<uint8_t>> NVPTXCompiler::LinkModules(
-    const stream_executor::DeviceDescription& device_description,
+    const stream_executor::TargetGpuComputeCapability&
+        target_compute_capability,
     std::vector<std::vector<uint8_t>> modules,
     const DebugOptions& debug_options,
     se::StreamExecutor* absl_nullable stream_exec) {
@@ -667,9 +682,11 @@ absl::StatusOr<std::vector<uint8_t>> NVPTXCompiler::LinkModules(
       GetCompilationProvider(debug_options, stream_exec));
   ABSL_ASSIGN_OR_RETURN(se::SemanticVersion ptx_version,
                         GetPtxVersionForCompilation(*compilation_provider));
-  se::CudaComputeCapability cc = nvptx::ResolveSupportedComputeCapability(
-      *device_description.gpu_compute_capability().cuda_compute_capability(),
-      ptx_version);
+  ABSL_ASSIGN_OR_RETURN(
+      se::TargetCudaComputeCapability target_cuda_cc,
+      GetTargetCudaComputeCapability(target_compute_capability));
+  se::TargetCudaComputeCapability target_cc =
+      nvptx::ResolveSupportedComputeCapability(target_cuda_cc, ptx_version);
 
   std::vector<se::cuda::CompilationProvider::RelocatableModuleOrPtx> inputs;
   inputs.reserve(modules.size());
@@ -683,9 +700,9 @@ absl::StatusOr<std::vector<uint8_t>> NVPTXCompiler::LinkModules(
   VLOG(1) << "Linking " << modules.size()
           << " modules with compilation provider "
           << compilation_provider->name();
-  ABSL_ASSIGN_OR_RETURN(
-      se::cuda::Assembly assembly,
-      compilation_provider->CompileAndLink(cc, inputs, compilation_options));
+  ABSL_ASSIGN_OR_RETURN(se::cuda::Assembly assembly,
+                        compilation_provider->CompileAndLink(
+                            target_cc, inputs, compilation_options));
 
   return std::move(assembly.cubin);
 }

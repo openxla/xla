@@ -22,6 +22,7 @@ limitations under the License.
 #include <string>
 
 #include "absl/base/call_once.h"
+#include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -40,13 +41,13 @@ namespace xla::gpu::nvptx {
 
 namespace {
 
-constexpr se::CudaComputeCapability kSupportedVersions[] = {
+constexpr se::DeviceCudaComputeCapability kSupportedVersions[] = {
     {12, 1}, {12, 0}, {11, 0}, {10, 7}, {10, 3}, {10, 0}, {9, 0}, {8, 9},
     {8, 7},  {8, 6},  {8, 0},  {7, 5},  {7, 2},  {7, 0},  {6, 2}, {6, 1},
     {6, 0},  {5, 3},  {5, 2},  {5, 0},  {3, 7},  {3, 5},  {3, 2}, {3, 0}};
 
 stream_executor::SemanticVersion GetMinimumRequiredPtxVersion(
-    se::CudaComputeCapability cc) {
+    se::DeviceCudaComputeCapability cc) {
   if (cc.major == 12) {
     if (cc.minor >= 1) {
       return {8, 8, 0};
@@ -177,60 +178,67 @@ absl::StatusOr<se::SemanticVersion> GetPtxVersionForCompilation(
                              static_cast<unsigned>(ptx_version % 10), 0};
 }
 
-se::CudaComputeCapability ResolveSupportedComputeCapability(
-    se::CudaComputeCapability compute_capability,
+se::TargetCudaComputeCapability ResolveSupportedComputeCapability(
+    se::TargetCudaComputeCapability compute_capability,
     std::optional<stream_executor::SemanticVersion> ptx_version) {
   using CudaComputeCapabilities =
-      se::CudaComputeCapability::CudaComputeCapabilities;
+      se::DeviceCudaComputeCapability::CudaComputeCapabilities;
 
-  auto gpu_compute_capability = compute_capability;
-  gpu_compute_capability.feature_extension =
-      se::CudaComputeCapability::FeatureExtension::kNone;
+  se::DeviceCudaComputeCapability requested_device =
+      compute_capability.device_capability();
   // If the current compute capability isn't known, fallback to the
   // most recent version before it.
   // Initialize to the least supported version, which acts as a safe fallback
-  auto target_compute_capability =
+  se::DeviceCudaComputeCapability resolved_device =
       kSupportedVersions[std::size(kSupportedVersions) - 1];
 
   for (const auto& v : kSupportedVersions) {
-    if (gpu_compute_capability.SupportsAllFeaturesOf(v)) {
+    if (requested_device.IsAtLeast(v)) {
       if (ptx_version.has_value() &&
           *ptx_version < GetMinimumRequiredPtxVersion(v)) {
         continue;
       }
       // Found the most advanced supported capability
-      target_compute_capability = v;
+      resolved_device = v;
       break;
     }
   }
 
-  if (target_compute_capability.major == gpu_compute_capability.major &&
-      target_compute_capability.minor == gpu_compute_capability.minor) {
+  auto feature_extension =
+      se::TargetCudaComputeCapability::FeatureExtension::kNone;
+  if (resolved_device.major == requested_device.major &&
+      resolved_device.minor == requested_device.minor) {
     // If we support the requested compute capability, then we can also enable
     // the requested feature extension.
-    target_compute_capability.feature_extension =
-        compute_capability.feature_extension;
-  } else if (target_compute_capability.major >=
-                 CudaComputeCapabilities::kBlackwell &&
-             target_compute_capability.major <= kSupportedVersions[0].major &&
-             target_compute_capability.major == compute_capability.major &&
-             target_compute_capability.minor <= gpu_compute_capability.minor) {
+    feature_extension = compute_capability.feature_extension();
+  } else if (resolved_device.major >= CudaComputeCapabilities::kBlackwell &&
+             resolved_device.major <= kSupportedVersions[0].major &&
+             resolved_device.major == requested_device.major &&
+             resolved_device.minor <= requested_device.minor) {
     // If we don't support the requested compute capability, but an
     // earlier one with the same major version, then we can enable
     // the forward compatible feature extension - if the particular
     // major version supports the forward compatible feature
     // extension.
-    target_compute_capability.feature_extension =
-        se::CudaComputeCapability::FeatureExtension::kFamilyCompatibleFeatures;
+    feature_extension = se::TargetCudaComputeCapability::FeatureExtension::
+        kFamilyCompatibleFeatures;
   }
 
-  return target_compute_capability;
+  // `resolved_device` comes from `kSupportedVersions` (all non-negative), and
+  // `feature_extension` is either kNone, copied from the already-valid
+  // `compute_capability` at the same (major, minor), or
+  // kFamilyCompatibleFeatures with major >= kBlackwell.
+  absl::StatusOr<se::TargetCudaComputeCapability> target =
+      se::TargetCudaComputeCapability::Create(resolved_device,
+                                              feature_extension);
+  CHECK_OK(target);
+  return *target;
 }
 
 std::string GetSmName(
-    se::CudaComputeCapability compute_capability,
+    se::TargetCudaComputeCapability compute_capability,
     std::optional<stream_executor::SemanticVersion> ptx_version) {
-  se::CudaComputeCapability target_compute_capability =
+  se::TargetCudaComputeCapability target_compute_capability =
       ResolveSupportedComputeCapability(compute_capability, ptx_version);
 
   // If the current CC isn't supported by LLVM and it is newer then
@@ -238,16 +246,19 @@ std::string GetSmName(
   // user can't do anything about this. E.g., PTX compiled for SM75 will
   // run on SM80 too.
   if (target_compute_capability != compute_capability &&
-      target_compute_capability.major != kSupportedVersions[0].major &&
-      target_compute_capability.minor != kSupportedVersions[0].minor) {
-    LOG(WARNING)
-        << "Unknown compute capability " << compute_capability.ToString()
-        << ". Defaulting to telling LLVM that we're compiling for "
-        << target_compute_capability.GetPtxAsTargetName(
-               stream_executor::CudaComputeCapability::CompileMode::kSass);
+      target_compute_capability.major_version() !=
+          kSupportedVersions[0].major &&
+      target_compute_capability.minor_version() !=
+          kSupportedVersions[0].minor) {
+    LOG(WARNING) << "Unknown compute capability "
+                 << compute_capability.ToString()
+                 << ". Defaulting to telling LLVM that we're compiling for "
+                 << target_compute_capability.GetPtxAsTargetName(
+                        stream_executor::TargetCudaComputeCapability::
+                            CompileMode::kSass);
   }
   return target_compute_capability.GetPtxAsTargetName(
-      stream_executor::CudaComputeCapability::CompileMode::kSass);
+      stream_executor::TargetCudaComputeCapability::CompileMode::kSass);
 }
 
 }  // namespace xla::gpu::nvptx
