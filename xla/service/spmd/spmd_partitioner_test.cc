@@ -4532,6 +4532,61 @@ ENTRY entry {
   EXPECT_THAT(root, op::DynamicSlice(pad, _));
 }
 
+TEST_P(SpmdPartitioningTest, PadNegativeLowPaddingRemovesOperand) {
+  absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[2] parameter(0), sharding={devices=[2]<=[2]}
+  %const = f32[] constant(-1)
+  ROOT %pad = f32[1] pad(%param0, %const), padding=-2_1,
+    sharding={devices=[2]<=[2]}
+})";
+
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2));
+  VLOG(1) << module->ToString();
+  const auto root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(root, AllOf(op::Broadcast(op::Constant()), op::Shape("f32[1]")));
+}
+
+// The shape produced by merging jnp.pad(a, (1, 5))[7:8] into a single pad.
+TEST_P(SpmdPartitioningTest, PadNegativeLowPaddingBeyondOperand) {
+  absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[2] parameter(0), sharding={devices=[2]<=[2]}
+  %const = f32[] constant(0)
+  ROOT %pad = f32[1] pad(%param0, %const), padding=-6_5,
+    sharding={devices=[2]<=[2]}
+})";
+
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2));
+  VLOG(1) << module->ToString();
+  const auto root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(root, AllOf(op::Broadcast(op::Constant()), op::Shape("f32[1]")));
+}
+
+TEST_P(SpmdPartitioningTest, PadNegativeLowPaddingKeepsOperandElement) {
+  absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[2] parameter(0), sharding={devices=[2]<=[2]}
+  %const = f32[] constant(-1)
+  ROOT %pad = f32[2] pad(%param0, %const), padding=-1_1,
+    sharding={devices=[2]<=[2]}
+})";
+
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2));
+  VLOG(1) << module->ToString();
+  const auto root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(root, Not(op::Broadcast()));
+}
+
 TEST_P(SpmdPartitioningTest, PartialReplicatePad) {
   absl::string_view hlo_string = R"(
 HloModule module
