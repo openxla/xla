@@ -1205,6 +1205,10 @@ std::unique_ptr<CommonPjRtClient> MakeClientWithHostAllocator(
     table.quiesce = +[](PJRT_RawClient*) {};
     table.get_async_work_runner =
         +[](const PJRT_RawClient*) -> PJRT_AsyncWorkRunner* { return nullptr; };
+    table.get_linearize_work_runner =
+        +[](const PJRT_RawClient*, int) -> PJRT_AsyncWorkRunner* {
+      return nullptr;
+    };
     table.get_host_memory_allocator =
         +[](const PJRT_RawClient* client) -> PJRT_HostMemoryAllocator* {
       return static_cast<const RawClient*>(client)->allocator;

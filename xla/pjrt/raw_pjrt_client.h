@@ -362,6 +362,8 @@ class PjRtRawClientInterface : public PJRT_RawClient {
 
   PjRtAsyncWorkRunnerInterface* async_work_runner() const;
 
+  PjRtAsyncWorkRunnerInterface* linearize_work_runner(int numa_node) const;
+
   PjRtEventTracker* event_tracker() const;
 
   bool ShouldCreateAsyncAllocationEvent(int memory_kind_id) const;
@@ -508,6 +510,16 @@ class PjRtRawClient : public PjRtRawClientInterface {
   virtual void Quiesce() {}
 
   virtual PjRtAsyncWorkRunnerInterface* c_async_work_runner() const = 0;
+
+  // Returns a bounded async work runner for host<->device
+  // linearization/delinearization and large host-to-host copies on `numa_node`,
+  // or nullptr to fall back to `c_async_work_runner()`. Implementations must
+  // drain it before destroying `c_async_work_runner()` so in-flight tasks can
+  // post completions there.
+  virtual PjRtAsyncWorkRunnerInterface* c_linearize_work_runner(
+      int numa_node) const {
+    return nullptr;
+  }
 
   // Returns the event tracker for this client, or nullptr if event tracking
   // is not enabled.
