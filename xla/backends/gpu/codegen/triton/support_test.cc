@@ -2926,6 +2926,29 @@ ENTRY triton_computation {
                  se::CudaComputeCapability::Hopper());
 }
 
+TEST_P(ScaledDotTest, ScaledDotOutputTypes) {
+  auto type = GetParam();
+  const std::string kHloTestTemplate = R"(
+HloModule ScaledDotOutputTypes
+
+ENTRY triton_computation {
+  lhs = f8e4m3fn[16, 32] parameter(0)
+  lhs_scale = f8e8m0fnu[16, 1] parameter(1)
+  rhs = f8e4m3fn[32, 16] parameter(2)
+  rhs_scale = f8e8m0fnu[1, 16] parameter(3)
+  ROOT dot = $0[16, 16] scaled-dot(lhs, rhs, lhs_scale, rhs_scale),
+      lhs_contracting_dims={1},
+      rhs_contracting_dims={0},
+      backend_config={sizes:[16]}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(TestedInstruction ti,
+                       ParseTemplateAndGetInstruction(kHloTestTemplate, type,
+                                                      HloOpcode::kScaledDot));
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{16, 16},
+                 se::CudaComputeCapability::Hopper());
+}
+
 std::string ScaledDotTestName(
     const ::testing::TestParamInfo<ScaledDotTest::ParamType>& info) {
   return std::string(primitive_util::LowercasePrimitiveTypeName(info.param));
