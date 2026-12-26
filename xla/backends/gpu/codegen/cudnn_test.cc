@@ -1392,6 +1392,133 @@ ENTRY Test {
                                       ErrorSpec{/*aabs=*/0, /*arel=*/0}));
 }
 
+TEST_F(CuDnnFusionExecutionTest, ConvFpropInt8ToInt32ExecutesCorrectly) {
+  constexpr absl::string_view kHlo = R"(
+ENTRY main {
+  input = s8[1,3,3,4] parameter(0)
+  filter = s8[4,1,1,4] parameter(1)
+  ROOT conv = s32[1,3,3,4] convolution(input, filter),
+    window={size=1x1}, dim_labels=b01f_o01i->b01f
+})";
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options().set_xla_gpu_experimental_enable_conv_fusion(
+      true);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo, config));
+  Literal input = LiteralUtil::CreateFull<int8_t>({1, 3, 3, 4}, 1);
+  Literal filter = LiteralUtil::CreateFull<int8_t>({4, 1, 1, 4}, 1);
+  EXPECT_TRUE(RunAndCompare(std::move(module), {&input, &filter},
+                            ErrorSpec{/*aabs=*/0, /*arel=*/0}));
+}
+
+TEST_F(CuDnnFusionExecutionTest, ConvFpropInt8ToInt32VariantsExecuteCorrectly) {
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options().set_xla_gpu_experimental_enable_conv_fusion(
+      true);
+
+  // 1) 2D 3x3 with large accumulation exceeding 2^24 (tests true exact INT32).
+  {
+    constexpr absl::string_view kHlo = R"(
+ENTRY main {
+  input = s8[1,3,3,128] parameter(0)
+  filter = s8[4,3,3,128] parameter(1)
+  ROOT conv = s32[1,1,1,4] convolution(input, filter),
+    window={size=3x3}, dim_labels=b01f_o01i->b01f
+})";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kHlo, config));
+    Literal input = LiteralUtil::CreateFull<int8_t>({1, 3, 3, 128}, 127);
+    Literal filter = LiteralUtil::CreateFull<int8_t>({4, 3, 3, 128}, 127);
+    // 127 * 127 * 9 * 128 = 18,580,608 > 2^24 (not exactly representable as f32 if +1).
+    input.Set<int8_t>({0, 0, 0, 0}, -127);
+    EXPECT_TRUE(RunAndCompare(std::move(module), {&input, &filter},
+                              ErrorSpec{/*aabs=*/0, /*arel=*/0}))
+        << "2D 3x3 large exact INT32 failed";
+  }
+
+  // 2) 1D conv.
+  {
+    constexpr absl::string_view kHlo = R"(
+ENTRY main {
+  input = s8[1,9,8] parameter(0)
+  filter = s8[8,3,8] parameter(1)
+  ROOT conv = s32[1,7,8] convolution(input, filter),
+    window={size=3}, dim_labels=b0f_o0i->b0f
+})";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kHlo, config));
+    EXPECT_TRUE(
+        RunAndCompare(std::move(module), ErrorSpec{/*aabs=*/0, /*arel=*/0}))
+        << "1D INT8->INT32 failed";
+  }
+
+  // 3) 3D conv.
+  {
+    constexpr absl::string_view kHlo = R"(
+ENTRY main {
+  input = s8[1,5,5,5,8] parameter(0)
+  filter = s8[8,3,3,3,8] parameter(1)
+  ROOT conv = s32[1,3,3,3,8] convolution(input, filter),
+    window={size=3x3x3}, dim_labels=b012f_o012i->b012f
+})";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kHlo, config));
+    EXPECT_TRUE(
+        RunAndCompare(std::move(module), ErrorSpec{/*aabs=*/0, /*arel=*/0}))
+        << "3D INT8->INT32 failed";
+  }
+
+  // 4) Grouped bare INT8->INT32 cleanly returns UNIMPLEMENTED (never wrong
+  // values).
+  {
+    constexpr absl::string_view kHlo = R"(
+ENTRY main {
+  input = s8[1,5,5,8] parameter(0)
+  filter = s8[8,3,3,4] parameter(1)
+  ROOT conv = s32[1,3,3,8] convolution(input, filter),
+    window={size=3x3}, dim_labels=b01f_o01i->b01f, feature_group_count=2
+})";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kHlo, config));
+    absl::StatusOr<std::unique_ptr<OpaqueExecutable>> executable =
+        CreateExecutable(std::move(module), /*run_hlo_passes=*/true);
+    EXPECT_THAT(executable.status(),
+                absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+  }
+
+  // 5) NCHW conv.
+  {
+    constexpr absl::string_view kHlo = R"(
+ENTRY main {
+  input = s8[1,4,3,3] parameter(0)
+  filter = s8[4,4,1,1] parameter(1)
+  ROOT conv = s32[1,4,3,3] convolution(input, filter),
+    window={size=1x1}, dim_labels=bf01_oi01->bf01
+})";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kHlo, config));
+    EXPECT_TRUE(
+        RunAndCompare(std::move(module), ErrorSpec{/*aabs=*/0, /*arel=*/0}))
+        << "NCHW INT8->INT32 failed";
+  }
+
+  // 6) Odd channels (C=3, O=3) + dilation + padding.
+  {
+    constexpr absl::string_view kHlo = R"(
+ENTRY main {
+  input = s8[1,7,7,3] parameter(0)
+  filter = s8[3,3,3,3] parameter(1)
+  ROOT conv = s32[1,5,5,3] convolution(input, filter),
+    window={size=3x3 pad=1_1x1_1 rhs_dilate=2x2}, dim_labels=b01f_o01i->b01f
+})";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kHlo, config));
+    EXPECT_TRUE(
+        RunAndCompare(std::move(module), ErrorSpec{/*aabs=*/0, /*arel=*/0}))
+        << "Odd-channel dilated INT8->INT32 failed";
+  }
+}
+
 class ElementwiseTest : public CuDnnFusionExecutionTest,
                         public ::testing::WithParamInterface<
                             std::tuple<PrimitiveType, HloOpcode, float>> {};
