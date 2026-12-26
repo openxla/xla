@@ -31,6 +31,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/transforms/hlo_scheduling/latency_estimator.h"
 #include "xla/hlo/transforms/hlo_scheduling/latency_hiding_scheduler.h"
+#include "xla/xla.pb.h"
 
 namespace xla {
 
