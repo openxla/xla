@@ -4385,6 +4385,358 @@ ENTRY main {
       reverse, {}, call, {}, &alias_info_));
 }
 
+TEST_F(CanShareOperandBufferWithUserTest, CustomCallTupleAliasingCanShare) {
+  const char* hlo_str = R"(
+HloModule custom_call_tuple_sharing
+
+ENTRY main {
+  p0 = ((opaque[], f32[4]), (f32[8], f32[16])) parameter(0)
+  p1 = (f32[8], f32[16]) parameter(1)
+  cc_whole = ((opaque[], f32[4]), (f32[8], f32[16])) custom-call(p0),
+      custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {})}
+  cc_override = ((opaque[], f32[4]), (f32[8], f32[16])) custom-call(p0, p1),
+      custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {1}: (1, {})}
+  cc_dup_op = ((opaque[], f32[4]), (f32[8], f32[16])) custom-call(p0, p0),
+      custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {})}
+  ROOT r = tuple(cc_whole, cc_override, cc_dup_op)
+}
+)";
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(
+                                           hlo_str, GetModuleConfigForTest()));
+  HloInstruction* p0 = FindInstruction(module.get(), "p0");
+  HloInstruction* p1 = FindInstruction(module.get(), "p1");
+  HloInstruction* cc_whole = FindInstruction(module.get(), "cc_whole");
+  HloInstruction* cc_override = FindInstruction(module.get(), "cc_override");
+  HloInstruction* cc_dup_op = FindInstruction(module.get(), "cc_dup_op");
+
+  auto dataflow_analysis = RunAnalysis(*module);
+
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p0, {}, cc_whole, {}, &alias_info_));
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p0, {0}, cc_whole, {0}, &alias_info_));
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p0, {0, 0}, cc_whole, {0, 0}, &alias_info_));
+
+  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p0, {}, cc_override, {}, &alias_info_));
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p0, {0}, cc_override, {0}, &alias_info_));
+  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p0, {1}, cc_override, {1}, &alias_info_));
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p1, {}, cc_override, {1}, &alias_info_));
+
+  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p0, {}, cc_dup_op, {}, &alias_info_));
+}
+
+TEST_F(CanShareOperandBufferWithUserTest,
+       CustomCallOverriddenSubtupleAndMultiOperandAliasing) {
+  const char* hlo_str = R"(
+HloModule custom_call_overridden_and_multi_op
+
+fused_multi {
+  fp0 = f32[4] parameter(0)
+  fp1 = f32[4] parameter(1)
+  ROOT fcc = f32[4] custom-call(fp0, fp1), custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {}: (1, {})}
+}
+
+ENTRY main {
+  p0 = ((f32[4], f32[8]), (f32[4], f32[8])) parameter(0)
+  p1 = (f32[4], f32[8]) parameter(1)
+  a0 = f32[4] parameter(2)
+  a1 = f32[4] parameter(3)
+  cc_leaves_overridden = ((f32[4], f32[8]), (f32[4], f32[8])) custom-call(p0, p1),
+      custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {0, 0}: (1, {0}), {0, 1}: (1, {1})}
+  cc_op_leaves_claimed = ((f32[4], f32[8]), (f32[4], f32[8])) custom-call(p0),
+      custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {0, 0}: (0, {1, 0}), {0, 1}: (0, {1, 1})}
+  cc_multi = f32[4] custom-call(a0, a1), custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {}: (1, {})}
+  f_multi = f32[4] fusion(a0, a1), kind=kCustom, calls=fused_multi
+  ROOT r = tuple(cc_leaves_overridden, cc_op_leaves_claimed, cc_multi, f_multi)
+}
+)";
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(
+                                           hlo_str, GetModuleConfigForTest()));
+  HloInstruction* p0 = FindInstruction(module.get(), "p0");
+  HloInstruction* a0 = FindInstruction(module.get(), "a0");
+  HloInstruction* a1 = FindInstruction(module.get(), "a1");
+  HloInstruction* cc_leaves_overridden =
+      FindInstruction(module.get(), "cc_leaves_overridden");
+  HloInstruction* cc_op_leaves_claimed =
+      FindInstruction(module.get(), "cc_op_leaves_claimed");
+  HloInstruction* cc_multi = FindInstruction(module.get(), "cc_multi");
+  HloInstruction* f_multi = FindInstruction(module.get(), "f_multi");
+
+  auto dataflow_analysis = RunAnalysis(*module);
+
+  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p0, {0}, cc_leaves_overridden, {0}, &alias_info_));
+  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p0, {}, cc_leaves_overridden, {}, &alias_info_));
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p0, {1}, cc_leaves_overridden, {1}, &alias_info_));
+
+  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p0, {1}, cc_op_leaves_claimed, {1}, &alias_info_));
+  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p0, {}, cc_op_leaves_claimed, {}, &alias_info_));
+
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      a0, {}, cc_multi, {}, &alias_info_));
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      a1, {}, cc_multi, {}, &alias_info_));
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      a0, {}, f_multi, {}, &alias_info_));
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      a1, {}, f_multi, {}, &alias_info_));
+}
+
+TEST_F(CanShareOperandBufferWithUserTest,
+       CustomCallRedundantSameMappingChildEntriesShareBuffers) {
+  const char* hlo_str = R"(
+HloModule redundant_child_aliasing
+
+ENTRY main {
+  p_arr = (f32[4], f32[8]) parameter(0)
+  p_opaque = ((opaque[], f32[4]), f32[8]) parameter(1)
+  cc_arr = (f32[4], f32[8]) custom-call(p_arr), custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {1}: (0, {1})}
+  cc_opaque = ((opaque[], f32[4]), f32[8]) custom-call(p_opaque),
+      custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {1}: (0, {1})}
+  ROOT r = tuple(cc_arr, cc_opaque)
+}
+)";
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(
+                                           hlo_str, GetModuleConfigForTest()));
+  HloInstruction* p_arr = FindInstruction(module.get(), "p_arr");
+  HloInstruction* p_opaque = FindInstruction(module.get(), "p_opaque");
+  HloInstruction* cc_arr = FindInstruction(module.get(), "cc_arr");
+  HloInstruction* cc_opaque = FindInstruction(module.get(), "cc_opaque");
+
+  auto dataflow_analysis = RunAnalysis(*module);
+
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p_arr, {}, cc_arr, {}, &alias_info_));
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p_arr, {0}, cc_arr, {0}, &alias_info_));
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p_arr, {1}, cc_arr, {1}, &alias_info_));
+
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p_opaque, {}, cc_opaque, {}, &alias_info_));
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p_opaque, {0}, cc_opaque, {0}, &alias_info_));
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p_opaque, {0, 0}, cc_opaque, {0, 0}, &alias_info_));
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      p_opaque, {1}, cc_opaque, {1}, &alias_info_));
+}
+
+TEST_F(CanShareOperandBufferWithUserTest,
+       ChainedNestedMultiOperandCustomFusionsLinearTime) {
+  constexpr int kDepth = 40;
+  auto module = CreateNewVerifiedModule();
+  const Shape arr_shape = ShapeUtil::MakeShape(F32, {4});
+
+  auto make_two_op_cc_fusion_comp = [&](int idx) -> HloComputation* {
+    HloComputation::Builder b(absl::StrCat("two_op_cc_", idx));
+    HloInstruction* fp0 =
+        b.AddInstruction(HloInstruction::CreateParameter(0, arr_shape, "fp0"));
+    HloInstruction* fp1 =
+        b.AddInstruction(HloInstruction::CreateParameter(1, arr_shape, "fp1"));
+    HloInstruction* cc = b.AddInstruction(
+        HloInstruction::CreateCustomCall(arr_shape, {fp0, fp1}, "foo"));
+    Cast<HloCustomCallInstruction>(cc)->set_output_to_operand_aliasing(
+        {{ShapeIndex{}, {0, ShapeIndex{}}}, {ShapeIndex{}, {1, ShapeIndex{}}}});
+    return module->AddEmbeddedComputation(b.Build());
+  };
+
+  HloComputation::Builder outer_b("outer_comp");
+  HloInstruction* p_dead = outer_b.AddInstruction(
+      HloInstruction::CreateParameter(0, arr_shape, "p_dead"));
+  HloInstruction* p_target = outer_b.AddInstruction(
+      HloInstruction::CreateParameter(1, arr_shape, "p_target"));
+  HloInstruction* p_blocked = outer_b.AddInstruction(
+      HloInstruction::CreateParameter(2, arr_shape, "p_blocked"));
+
+  // Deep tuple/gte/bitcast chain feeding a 2 operand nested custom fusion so
+  // the second branch hits failed_states memoization at the shared chain head.
+  HloInstruction* curr = p_dead;
+  for (int i = 0; i < kDepth; ++i) {
+    HloInstruction* tup =
+        outer_b.AddInstruction(HloInstruction::CreateTuple({curr, p_blocked}));
+    curr = outer_b.AddInstruction(
+        HloInstruction::CreateGetTupleElement(arr_shape, tup, 0));
+    curr =
+        outer_b.AddInstruction(HloInstruction::CreateBitcast(arr_shape, curr));
+  }
+  HloInstruction* bc =
+      outer_b.AddInstruction(HloInstruction::CreateBitcast(arr_shape, curr));
+  HloInstruction* nested_fus =
+      outer_b.AddInstruction(HloInstruction::CreateFusion(
+          arr_shape, HloInstruction::FusionKind::kCustom, {curr, bc},
+          make_two_op_cc_fusion_comp(0)));
+  // Add a second nested level below nested_fus to also exercise the depth cap.
+  HloInstruction* deep_fus =
+      outer_b.AddInstruction(HloInstruction::CreateFusion(
+          arr_shape, HloInstruction::FusionKind::kCustom,
+          {nested_fus, nested_fus}, make_two_op_cc_fusion_comp(1)));
+
+  HloInstruction* extra = outer_b.AddInstruction(
+      HloInstruction::CreateCustomCall(arr_shape, {p_blocked}, "side"));
+  Cast<HloCustomCallInstruction>(extra)->set_custom_call_has_side_effect(true);
+
+  HloInstruction* root_cc =
+      outer_b.AddInstruction(HloInstruction::CreateCustomCall(
+          arr_shape, {deep_fus, p_target, p_blocked}, "foo"));
+  Cast<HloCustomCallInstruction>(root_cc)->set_output_to_operand_aliasing(
+      {{ShapeIndex{}, {0, ShapeIndex{}}},
+       {ShapeIndex{}, {1, ShapeIndex{}}},
+       {ShapeIndex{}, {2, ShapeIndex{}}}});
+  HloComputation* outer_comp = module->AddEmbeddedComputation(outer_b.Build());
+
+  HloComputation::Builder entry_b("main");
+  HloInstruction* a_dead = entry_b.AddInstruction(
+      HloInstruction::CreateParameter(0, arr_shape, "a_dead"));
+  HloInstruction* a_target = entry_b.AddInstruction(
+      HloInstruction::CreateParameter(1, arr_shape, "a_target"));
+  HloInstruction* a_blocked = entry_b.AddInstruction(
+      HloInstruction::CreateParameter(2, arr_shape, "a_blocked"));
+  HloInstruction* outer_fus =
+      entry_b.AddInstruction(HloInstruction::CreateFusion(
+          arr_shape, HloInstruction::FusionKind::kCustom,
+          {a_dead, a_target, a_blocked}, outer_comp));
+  module->AddEntryComputation(entry_b.Build());
+
+  auto dataflow_analysis = RunAnalysis(*module);
+  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(
+      a_dead, {}, outer_fus, {}, &alias_info_));
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      a_target, {}, outer_fus, {}, &alias_info_));
+  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(
+      a_blocked, {}, outer_fus, {}, &alias_info_));
+
+  // Verify failed_states memoization directly when output_source is root_cc and
+  // a 40 deep tuple/gte chain merges into a single nested multi operand fusion.
+  auto single_module = CreateNewVerifiedModule();
+  HloComputation::Builder sb("single_outer");
+  HloInstruction* sp_dead =
+      sb.AddInstruction(HloInstruction::CreateParameter(0, arr_shape, "sp0"));
+  HloInstruction* sp_ok =
+      sb.AddInstruction(HloInstruction::CreateParameter(1, arr_shape, "sp1"));
+  HloInstruction* sc = sp_dead;
+  for (int i = 0; i < kDepth; ++i) {
+    HloInstruction* stup =
+        sb.AddInstruction(HloInstruction::CreateTuple({sc, sp_dead}));
+    sc = sb.AddInstruction(
+        HloInstruction::CreateGetTupleElement(arr_shape, stup, 0));
+  }
+  HloInstruction* sbc =
+      sb.AddInstruction(HloInstruction::CreateBitcast(arr_shape, sc));
+  HloComputation::Builder nsub("single_nested");
+  HloInstruction* nfp0 = nsub.AddInstruction(
+      HloInstruction::CreateParameter(0, arr_shape, "nfp0"));
+  HloInstruction* nfp1 = nsub.AddInstruction(
+      HloInstruction::CreateParameter(1, arr_shape, "nfp1"));
+  HloInstruction* ncc = nsub.AddInstruction(
+      HloInstruction::CreateCustomCall(arr_shape, {nfp0, nfp1}, "foo"));
+  Cast<HloCustomCallInstruction>(ncc)->set_output_to_operand_aliasing(
+      {{ShapeIndex{}, {0, ShapeIndex{}}}, {ShapeIndex{}, {1, ShapeIndex{}}}});
+  HloComputation* nsub_comp =
+      single_module->AddEmbeddedComputation(nsub.Build());
+  HloInstruction* sfus = sb.AddInstruction(HloInstruction::CreateFusion(
+      arr_shape, HloInstruction::FusionKind::kCustom, {sc, sbc}, nsub_comp));
+  HloInstruction* sroot = sb.AddInstruction(
+      HloInstruction::CreateCustomCall(arr_shape, {sfus, sp_ok}, "foo"));
+  Cast<HloCustomCallInstruction>(sroot)->set_output_to_operand_aliasing(
+      {{ShapeIndex{}, {0, ShapeIndex{}}}, {ShapeIndex{}, {1, ShapeIndex{}}}});
+  HloComputation* sb_comp = single_module->AddEmbeddedComputation(sb.Build());
+  HloComputation::Builder sentry("main");
+  HloInstruction* sa0 = sentry.AddInstruction(
+      HloInstruction::CreateParameter(0, arr_shape, "sa0"));
+  HloInstruction* sa1 = sentry.AddInstruction(
+      HloInstruction::CreateParameter(1, arr_shape, "sa1"));
+  HloInstruction* souter = sentry.AddInstruction(HloInstruction::CreateFusion(
+      arr_shape, HloInstruction::FusionKind::kCustom, {sa0, sa1}, sb_comp));
+  single_module->AddEntryComputation(sentry.Build());
+  auto single_df = RunAnalysis(*single_module);
+  EXPECT_FALSE(single_df->CanShareOperandBufferWithUser(sa0, {}, souter, {},
+                                                        &alias_info_));
+  EXPECT_TRUE(single_df->CanShareOperandBufferWithUser(sa1, {}, souter, {},
+                                                       &alias_info_));
+}
+
+TEST_F(CanShareOperandBufferWithUserTest,
+       DiamondNestedMultiOperandCustomFusionsLinearTime) {
+  constexpr int kDepth = 40;
+  auto module = CreateNewVerifiedModule();
+  const Shape arr_shape = ShapeUtil::MakeShape(F32, {4});
+  const Shape tup_shape = ShapeUtil::MakeTupleShape({arr_shape, arr_shape});
+
+  auto add_two_way_aliasing = [](HloCustomCallInstruction* cc) {
+    cc->set_output_to_operand_aliasing({{ShapeIndex{0}, {0, ShapeIndex{}}},
+                                        {ShapeIndex{0}, {1, ShapeIndex{}}},
+                                        {ShapeIndex{1}, {0, ShapeIndex{}}},
+                                        {ShapeIndex{1}, {1, ShapeIndex{}}}});
+  };
+
+  HloComputation::Builder base_b("level_0");
+  HloInstruction* base_p0 = base_b.AddInstruction(
+      HloInstruction::CreateParameter(0, arr_shape, "p0"));
+  HloInstruction* base_p1 = base_b.AddInstruction(
+      HloInstruction::CreateParameter(1, arr_shape, "p1"));
+  HloInstruction* extra = base_b.AddInstruction(
+      HloInstruction::CreateCustomCall(arr_shape, {base_p0}, "side"));
+  Cast<HloCustomCallInstruction>(extra)->set_custom_call_has_side_effect(true);
+  HloInstruction* base_cc = base_b.AddInstruction(
+      HloInstruction::CreateCustomCall(tup_shape, {base_p0, base_p1}, "foo"));
+  add_two_way_aliasing(Cast<HloCustomCallInstruction>(base_cc));
+  HloComputation* prev_comp = module->AddEmbeddedComputation(base_b.Build());
+
+  for (int level = 1; level < kDepth; ++level) {
+    HloComputation::Builder b(absl::StrCat("level_", level));
+    HloInstruction* p0 =
+        b.AddInstruction(HloInstruction::CreateParameter(0, arr_shape, "p0"));
+    HloInstruction* p1 =
+        b.AddInstruction(HloInstruction::CreateParameter(1, arr_shape, "p1"));
+    HloInstruction* sub_fus = b.AddInstruction(HloInstruction::CreateFusion(
+        tup_shape, HloInstruction::FusionKind::kCustom, {p0, p1}, prev_comp));
+    HloInstruction* g0 = b.AddInstruction(
+        HloInstruction::CreateGetTupleElement(arr_shape, sub_fus, 0));
+    HloInstruction* g1 = b.AddInstruction(
+        HloInstruction::CreateGetTupleElement(arr_shape, sub_fus, 1));
+    HloInstruction* cc = b.AddInstruction(
+        HloInstruction::CreateCustomCall(tup_shape, {g0, g1}, "foo"));
+    add_two_way_aliasing(Cast<HloCustomCallInstruction>(cc));
+    prev_comp = module->AddEmbeddedComputation(b.Build());
+  }
+
+  HloComputation::Builder entry_b("main");
+  HloInstruction* a0 = entry_b.AddInstruction(
+      HloInstruction::CreateParameter(0, arr_shape, "a0"));
+  HloInstruction* a1 = entry_b.AddInstruction(
+      HloInstruction::CreateParameter(1, arr_shape, "a1"));
+  HloInstruction* outer_fus =
+      entry_b.AddInstruction(HloInstruction::CreateFusion(
+          tup_shape, HloInstruction::FusionKind::kCustom, {a0, a1}, prev_comp));
+  module->AddEntryComputation(entry_b.Build());
+
+  auto dataflow_analysis = RunAnalysis(*module);
+  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(
+      a0, {}, outer_fus, {0}, &alias_info_));
+  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+      a1, {}, outer_fus, {0}, &alias_info_));
+}
+
 // Test to check that the dataflow analysis works with a module that has scalar
 // bitcast user.
 TEST_P(HloDataflowAnalysisTest, b409416499) {

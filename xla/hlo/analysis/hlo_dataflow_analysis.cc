@@ -179,113 +179,57 @@ bool HasExtraRelevantUse(const HloInstruction* inst, const ShapeIndex& idx,
   return false;
 }
 
-bool CanFusionInPlaceParameterShareBuffer(
-    const HloFusionInstruction* fusion, const HloOperandIndex& in_place_operand,
-    const ShapeIndex& user_index, const AliasInfo* alias_info,
-    const HloInstruction* outer_operand,
-    const ShapeIndex& outer_operand_index) {
-  const HloInstruction* target_param =
-      fusion->fused_parameter(in_place_operand.operand_number);
-  const ShapeIndex& target_param_idx = in_place_operand.operand_index;
-  const HloInstruction* root = fusion->fused_expression_root();
+struct NestedFusionShareKey {
+  const HloFusionInstruction* fusion;
+  HloOperandIndex in_place_operand;
+  ShapeIndex user_index;
 
-  const HloInstruction* curr = root;
-  ShapeIndex curr_idx = user_index;
-  const HloInstruction* output_source = nullptr;
-  ShapeIndex output_source_idx;
-  bool crossed_nested_fusion_below_output_source = false;
-  bool has_extra_output_use =
-      HasExtraRelevantUse(root, user_index, /*expected_user=*/nullptr);
-  bool has_extra_input_use = false;
-  std::vector<std::pair<const HloInstruction*, ShapeIndex>> input_spine;
-
-  while (curr != target_param || curr_idx != target_param_idx) {
-    const HloInstruction* prev = nullptr;
-    ShapeIndex prev_idx;
-    if (curr->opcode() == HloOpcode::kTuple && !curr_idx.empty()) {
-      prev = curr->operand(curr_idx.front());
-      prev_idx = ShapeIndex(curr_idx.begin() + 1, curr_idx.end());
-    } else if (curr->opcode() == HloOpcode::kGetTupleElement) {
-      prev = curr->operand(0);
-      prev_idx = curr_idx;
-      prev_idx.push_front(curr->tuple_index());
-    } else if (curr_idx.empty() && alias_info->IsNoOpForAliasAnalysis(curr)) {
-      prev = curr->operand(0);
-    } else {
-      if (output_source != nullptr && curr->opcode() != HloOpcode::kFusion) {
-        return false;
-      }
-      std::optional<HloOperandIndex> matched_in;
-      for (const auto& [in_op, out_idx] :
-           alias_info->GetInPlaceInputOutputPairs(curr)) {
-        if (out_idx == curr_idx) {
-          if (matched_in.has_value() && *matched_in != in_op) {
-            return false;
-          }
-          matched_in = in_op;
-        }
-      }
-      if (!matched_in.has_value()) {
-        return false;
-      }
-      if (const auto* nested_fusion = DynCast<HloFusionInstruction>(curr)) {
-        const bool check_nested_body =
-            output_source == nullptr ||
-            !HasExplicitFusionOutputToOperandAliasing(nested_fusion,
-                                                      *matched_in, curr_idx);
-        if (check_nested_body &&
-            !CanFusionInPlaceParameterShareBuffer(nested_fusion, *matched_in,
-                                                  curr_idx, alias_info,
-                                                  /*outer_operand=*/nullptr,
-                                                  /*outer_operand_index=*/{})) {
-          return false;
-        }
-        if (output_source != nullptr) {
-          crossed_nested_fusion_below_output_source = true;
-        }
-      }
-      if (output_source == nullptr) {
-        output_source = curr;
-        output_source_idx = curr_idx;
-      }
-      prev = curr->operand(matched_in->operand_number);
-      prev_idx = matched_in->operand_index;
-    }
-
-    if (curr->OperandIndices(prev).size() != 1) {
-      return false;
-    }
-    const bool prev_has_extra_use = HasExtraRelevantUse(prev, prev_idx, curr);
-    if (output_source == nullptr) {
-      has_extra_output_use |= prev_has_extra_use;
-    } else {
-      has_extra_input_use |= prev_has_extra_use;
-      input_spine.emplace_back(prev, prev_idx);
-    }
-    curr = prev;
-    curr_idx = std::move(prev_idx);
+  template <typename H>
+  friend H AbslHashValue(H h, const NestedFusionShareKey& key) {
+    return H::combine(std::move(h), key.fusion, key.in_place_operand,
+                      key.user_index);
   }
 
-  if (output_source == nullptr) {
-    return false;
+  friend bool operator==(const NestedFusionShareKey& a,
+                         const NestedFusionShareKey& b) {
+    return a.fusion == b.fusion && a.in_place_operand == b.in_place_operand &&
+           a.user_index == b.user_index;
   }
-  if (!has_extra_output_use && !has_extra_input_use) {
-    return true;
+};
+
+using NestedFusionShareCache = absl::flat_hash_map<NestedFusionShareKey, bool>;
+
+struct FusionWalkMemoKey {
+  const HloInstruction* curr;
+  ShapeIndex curr_idx;
+  bool has_output_source;
+  bool crossed_nested_fusion_below_output_source;
+  bool has_extra_output_use;
+  bool has_extra_input_use;
+
+  template <typename H>
+  friend H AbslHashValue(H h, const FusionWalkMemoKey& key) {
+    return H::combine(std::move(h), key.curr, key.curr_idx,
+                      key.has_output_source,
+                      key.crossed_nested_fusion_below_output_source,
+                      key.has_extra_output_use, key.has_extra_input_use);
   }
 
-  if (outer_operand != nullptr && outer_operand_index.empty()) {
-    if (std::optional<bool> hint = alias_info->MayAlias(
-            outer_operand, outer_operand_index, fusion, user_index)) {
-      return *hint;
-    }
+  friend bool operator==(const FusionWalkMemoKey& a,
+                         const FusionWalkMemoKey& b) {
+    return a.curr == b.curr && a.curr_idx == b.curr_idx &&
+           a.has_output_source == b.has_output_source &&
+           a.crossed_nested_fusion_below_output_source ==
+               b.crossed_nested_fusion_below_output_source &&
+           a.has_extra_output_use == b.has_extra_output_use &&
+           a.has_extra_input_use == b.has_extra_input_use;
   }
+};
 
-  if (has_extra_output_use || fusion->IsCustomFusion() ||
-      output_source->opcode() != HloOpcode::kDynamicUpdateSlice ||
-      !output_source_idx.empty() || crossed_nested_fusion_below_output_source) {
-    return false;
-  }
-
+bool CanDynamicUpdateSliceShareWithExtraInputUse(
+    const HloInstruction* root, const HloInstruction* output_source,
+    absl::Span<const std::pair<const HloInstruction*, ShapeIndex>> input_spine,
+    const AliasInfo* alias_info) {
   using Pos = std::pair<const HloInstruction*, ShapeIndex>;
   std::queue<Pos> base_q;
   absl::flat_hash_set<Pos> base_visited;
@@ -408,6 +352,254 @@ bool CanFusionInPlaceParameterShareBuffer(
   }
 
   return true;
+}
+
+bool CanFusionInPlaceParameterShareBufferImpl(
+    const HloFusionInstruction* fusion, const HloOperandIndex& in_place_operand,
+    const ShapeIndex& user_index, const AliasInfo* alias_info,
+    const HloInstruction* outer_operand, const ShapeIndex& outer_operand_index,
+    NestedFusionShareCache& nested_cache) {
+  const HloInstruction* target_param =
+      fusion->fused_parameter(in_place_operand.operand_number);
+  const ShapeIndex& target_param_idx = in_place_operand.operand_index;
+  const HloInstruction* root = fusion->fused_expression_root();
+
+  struct WalkState {
+    const HloInstruction* curr;
+    ShapeIndex curr_idx;
+    const HloInstruction* output_source = nullptr;
+    ShapeIndex output_source_idx;
+    bool crossed_nested_fusion_below_output_source = false;
+    bool has_extra_output_use = false;
+    bool has_extra_input_use = false;
+    std::vector<std::pair<const HloInstruction*, ShapeIndex>> input_spine;
+  };
+
+  auto check_terminal = [&](const WalkState& state) -> bool {
+    if (state.output_source == nullptr) {
+      return false;
+    }
+    if (!state.has_extra_output_use && !state.has_extra_input_use) {
+      return true;
+    }
+
+    if (outer_operand != nullptr && outer_operand_index.empty()) {
+      if (std::optional<bool> hint = alias_info->MayAlias(
+              outer_operand, outer_operand_index, fusion, user_index)) {
+        return *hint;
+      }
+    }
+
+    if (state.has_extra_output_use || fusion->IsCustomFusion() ||
+        state.output_source->opcode() != HloOpcode::kDynamicUpdateSlice ||
+        !state.output_source_idx.empty() ||
+        state.crossed_nested_fusion_below_output_source) {
+      return false;
+    }
+
+    return CanDynamicUpdateSliceShareWithExtraInputUse(
+        root, state.output_source, state.input_spine, alias_info);
+  };
+
+  // Memoize failed states whenever `check_terminal` cannot reach the
+  // DynamicUpdateSlice input spine check, where behavior depends on
+  // `input_spine` and `output_source` identity.
+  auto make_memo_key =
+      [&](const WalkState& state) -> std::optional<FusionWalkMemoKey> {
+    const bool tracking_dus_spine =
+        state.output_source != nullptr &&
+        state.output_source->opcode() == HloOpcode::kDynamicUpdateSlice &&
+        state.output_source_idx.empty() && !state.has_extra_output_use &&
+        !fusion->IsCustomFusion() &&
+        !state.crossed_nested_fusion_below_output_source;
+    if (tracking_dus_spine) {
+      return std::nullopt;
+    }
+    return FusionWalkMemoKey{
+        state.curr,
+        state.curr_idx,
+        state.output_source != nullptr,
+        state.crossed_nested_fusion_below_output_source,
+        state.has_extra_output_use,
+        state.has_extra_input_use,
+    };
+  };
+
+  absl::flat_hash_set<FusionWalkMemoKey> failed_states;
+  auto record_failed =
+      [&](absl::Span<const FusionWalkMemoKey> visited_in_loop) {
+        for (const FusionWalkMemoKey& key : visited_in_loop) {
+          failed_states.insert(key);
+        }
+      };
+
+  auto check_nested_fusion = [&](const HloFusionInstruction* nested_fusion,
+                                 const HloOperandIndex& matched_in,
+                                 const ShapeIndex& out_idx) -> bool {
+    NestedFusionShareKey key{nested_fusion, matched_in, out_idx};
+    if (auto it = nested_cache.find(key); it != nested_cache.end()) {
+      return it->second;
+    }
+    const bool can_share = CanFusionInPlaceParameterShareBufferImpl(
+        nested_fusion, matched_in, out_idx, alias_info,
+        /*outer_operand=*/nullptr, /*outer_operand_index=*/{}, nested_cache);
+    nested_cache.emplace(std::move(key), can_share);
+    return can_share;
+  };
+
+  auto search = [&](auto& self, WalkState state) -> bool {
+    absl::InlinedVector<FusionWalkMemoKey, 8> visited_in_loop;
+    while (state.curr != target_param || state.curr_idx != target_param_idx) {
+      if (std::optional<FusionWalkMemoKey> memo_key = make_memo_key(state)) {
+        if (failed_states.contains(*memo_key)) {
+          record_failed(visited_in_loop);
+          return false;
+        }
+        visited_in_loop.push_back(std::move(*memo_key));
+      }
+      const HloInstruction* prev = nullptr;
+      ShapeIndex prev_idx;
+      if (state.curr->opcode() == HloOpcode::kTuple &&
+          !state.curr_idx.empty()) {
+        prev = state.curr->operand(state.curr_idx.front());
+        prev_idx = ShapeIndex(state.curr_idx.begin() + 1, state.curr_idx.end());
+      } else if (state.curr->opcode() == HloOpcode::kGetTupleElement) {
+        prev = state.curr->operand(0);
+        prev_idx = state.curr_idx;
+        prev_idx.push_front(state.curr->tuple_index());
+      } else if (state.curr_idx.empty() &&
+                 alias_info->IsNoOpForAliasAnalysis(state.curr)) {
+        prev = state.curr->operand(0);
+      } else {
+        // Align nested fusion depth with
+        // AliasInfo::GetFusionInstructionInPlaceInputOutputPairs: allow at most
+        // one nested kFusion below `output_source`.
+        if (state.output_source != nullptr &&
+            (state.curr->opcode() != HloOpcode::kFusion ||
+             state.crossed_nested_fusion_below_output_source)) {
+          record_failed(visited_in_loop);
+          return false;
+        }
+        absl::InlinedVector<HloOperandIndex, 2> matches;
+        for (const auto& [in_op, out_idx] :
+             alias_info->GetInPlaceInputOutputPairs(state.curr)) {
+          if (out_idx == state.curr_idx &&
+              !absl::c_linear_search(matches, in_op)) {
+            matches.push_back(in_op);
+          }
+        }
+        if (matches.empty()) {
+          record_failed(visited_in_loop);
+          return false;
+        }
+        const auto* nested_fusion = DynCast<HloFusionInstruction>(state.curr);
+        auto try_match = [&](WalkState next_state,
+                             const HloOperandIndex& matched_in) -> bool {
+          if (nested_fusion != nullptr) {
+            const bool check_nested_body =
+                next_state.output_source == nullptr ||
+                !HasExplicitFusionOutputToOperandAliasing(
+                    nested_fusion, matched_in, next_state.curr_idx);
+            if (check_nested_body &&
+                !check_nested_fusion(nested_fusion, matched_in,
+                                     next_state.curr_idx)) {
+              return false;
+            }
+            if (next_state.output_source != nullptr) {
+              next_state.crossed_nested_fusion_below_output_source = true;
+            }
+          }
+          if (next_state.output_source == nullptr) {
+            next_state.output_source = next_state.curr;
+            next_state.output_source_idx = next_state.curr_idx;
+          }
+          const HloInstruction* next_prev =
+              next_state.curr->operand(matched_in.operand_number);
+          ShapeIndex next_prev_idx = matched_in.operand_index;
+          if (next_state.curr->OperandIndices(next_prev).size() != 1) {
+            return false;
+          }
+          const bool prev_has_extra_use =
+              HasExtraRelevantUse(next_prev, next_prev_idx, next_state.curr);
+          next_state.has_extra_input_use |= prev_has_extra_use;
+          next_state.input_spine.emplace_back(next_prev, next_prev_idx);
+          next_state.curr = next_prev;
+          next_state.curr_idx = std::move(next_prev_idx);
+          return self(self, std::move(next_state));
+        };
+        if (matches.size() == 1) {
+          if (try_match(std::move(state), matches.front())) {
+            return true;
+          }
+          record_failed(visited_in_loop);
+          return false;
+        }
+        // Multiple operands may alias the same output (e.g. a multi operand
+        // custom call); check whether any matching branch cleanly reaches
+        // `target_param`.
+        for (const HloOperandIndex& matched_in : matches) {
+          if (try_match(state, matched_in)) {
+            return true;
+          }
+        }
+        record_failed(visited_in_loop);
+        return false;
+      }
+
+      if (state.curr->OperandIndices(prev).size() != 1) {
+        record_failed(visited_in_loop);
+        return false;
+      }
+      const bool prev_has_extra_use =
+          HasExtraRelevantUse(prev, prev_idx, state.curr);
+      if (state.output_source == nullptr) {
+        state.has_extra_output_use |= prev_has_extra_use;
+      } else {
+        state.has_extra_input_use |= prev_has_extra_use;
+        state.input_spine.emplace_back(prev, prev_idx);
+      }
+      state.curr = prev;
+      state.curr_idx = std::move(prev_idx);
+    }
+
+    std::optional<FusionWalkMemoKey> terminal_key = make_memo_key(state);
+    if (terminal_key.has_value() && failed_states.contains(*terminal_key)) {
+      record_failed(visited_in_loop);
+      return false;
+    }
+    if (!check_terminal(state)) {
+      if (terminal_key.has_value()) {
+        failed_states.insert(std::move(*terminal_key));
+      }
+      record_failed(visited_in_loop);
+      return false;
+    }
+    return true;
+  };
+
+  WalkState initial_state{
+      /*curr=*/root,
+      /*curr_idx=*/user_index,
+      /*output_source=*/nullptr,
+      /*output_source_idx=*/{},
+      /*crossed_nested_fusion_below_output_source=*/false,
+      /*has_extra_output_use=*/
+      HasExtraRelevantUse(root, user_index, /*expected_user=*/nullptr),
+      /*has_extra_input_use=*/false,
+      /*input_spine=*/{},
+  };
+  return search(search, std::move(initial_state));
+}
+
+bool CanFusionInPlaceParameterShareBuffer(
+    const HloFusionInstruction* fusion, const HloOperandIndex& in_place_operand,
+    const ShapeIndex& user_index, const AliasInfo* alias_info,
+    const HloInstruction* outer_operand,
+    const ShapeIndex& outer_operand_index) {
+  NestedFusionShareCache nested_cache;
+  return CanFusionInPlaceParameterShareBufferImpl(
+      fusion, in_place_operand, user_index, alias_info, outer_operand,
+      outer_operand_index, nested_cache);
 }
 
 // CalculatePostOrderSchedule traverses a module and assign a ordinal to each
@@ -2605,7 +2797,8 @@ bool HloDataflowAnalysis::CanShareOperandBufferWithUser(
     if (user_inserted) {
       auto& pairs = user_it->second;
       for (const auto& operand_and_output_index :
-           alias_info->GetInPlaceInputOutputPairs(user)) {
+           alias_info->GetInPlaceInputOutputPairsImpl(
+               user, /*include_tuple_pairs=*/true)) {
         pairs[operand_and_output_index.second].push_back(
             operand_and_output_index.first);
       }

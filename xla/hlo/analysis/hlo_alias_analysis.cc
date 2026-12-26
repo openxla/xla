@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -40,6 +41,7 @@ limitations under the License.
 #include "xla/comparison_util.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_dataflow_analysis.h"
+#include "xla/hlo/analysis/hlo_operand_index.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_input_output_alias_config.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -196,20 +198,12 @@ InPlaceAliasMap BuildInPlaceAliasMap(const HloDataflowAnalysis& dataflow,
             instruction->operand(operand_index.operand_number);
         const HloValueSet& output_values =
             dataflow.GetValueSet(instruction, output_index);
-        if (!output_values.values().empty()) {
-          const HloValue& operand_value =
-              dataflow.GetUniqueValueAt(operand, operand_index.operand_index);
-          for (const HloValue* output_value : output_values.values()) {
-            in_place_aliases[output_value].push_back(&operand_value);
-          }
-        }
         const HloValueSet& operand_values =
             dataflow.GetValueSet(operand, operand_index.operand_index);
-        if (!operand_values.values().empty()) {
-          const HloValue& use_value =
-              dataflow.GetUniqueValueAt(instruction, output_index);
-          for (const HloValue* op_value : operand_values.values()) {
-            in_place_aliases[op_value].push_back(&use_value);
+        for (const HloValue* output_value : output_values.values()) {
+          for (const HloValue* operand_value : operand_values.values()) {
+            in_place_aliases[output_value].push_back(operand_value);
+            in_place_aliases[operand_value].push_back(output_value);
           }
         }
       }
