@@ -2370,6 +2370,7 @@ xla_test(
         "//xla/service:executable",
         "//xla/stream_executor:device_address_allocator",
         "//xla/stream_executor:stream_executor_address_allocator",
+        "@com_google_absl//absl/algorithm:container",
         "@com_google_googletest//:gtest_main",
     ],
 )
