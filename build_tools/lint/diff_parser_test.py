@@ -150,5 +150,33 @@ class ParseDiffTest(absltest.TestCase):
       self.assertEqual(added, [i * 20 + 1])
 
 
+  def test_parse_single_line_hunks(self):
+    diff = (
+        "diff --git a/single.cc b/single.cc\n"
+        "new file mode 100644\n"
+        "index 0000000..1111111\n"
+        "--- /dev/null\n"
+        "+++ b/single.cc\n"
+        "@@ -0,0 +1 @@\n"
+        "+int x = 1;\n"
+        "diff --git a/edit.cc b/edit.cc\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/edit.cc\n"
+        "+++ b/edit.cc\n"
+        "@@ -1 +1 @@\n"
+        "-int y = 1;\n"
+        "+int y = 2;\n"
+    )
+    hunks = diff_parser.parse_hunks(diff)
+    self.assertLen(hunks, 2)
+    self.assertEqual(hunks[0].file, "single.cc")
+    self.assertEqual(hunks[0].start, 1)
+    self.assertEqual(hunks[0].length, 1)
+    self.assertEqual(list(hunks[0].added_lines()), [(1, "int x = 1;")])
+    self.assertEqual(hunks[1].file, "edit.cc")
+    self.assertEqual(hunks[1].start, 1)
+    self.assertEqual(hunks[1].length, 1)
+    self.assertEqual(list(hunks[1].added_lines()), [(1, "int y = 2;")])
+
 if __name__ == "__main__":
   absltest.main()
