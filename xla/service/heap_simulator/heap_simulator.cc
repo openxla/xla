@@ -685,7 +685,8 @@ GlobalDecreasingSizeBestFitHeap<BufferType>::GlobalDecreasingSizeBestFitHeap(
     int64_t alignment, PackingStrategy packing_strategy,
     BufferIntervalCompare buffer_interval_compare,
     SliceTimePermutationIterator::Ty slice_time_permutation_iterator_type)
-    : alignment_(alignment),
+    : packing_strategy_(packing_strategy),
+      alignment_(alignment),
       slice_time_permutation_iteration_type_(
           slice_time_permutation_iterator_type) {
   CHECK_GT(alignment, 0) << "Alignment (" << alignment << ") must be positive.";
@@ -2573,24 +2574,40 @@ GlobalDecreasingSizeBestFitHeap<BufferType>::SlicedAllocationFinder::
 template <typename BufferType>
 absl::StatusOr<HeapSimulator::Result<BufferType>>
 GlobalDecreasingSizeBestFitHeap<BufferType>::Finish() {
-  std::vector<BufferInterval> sorted_buffer_intervals =
-      GetSortedBufferIntervals();
+  switch (packing_strategy_) {
+    case kSpatial:
+    case kTemporal:
+    case kCustom:
+    case kPhaseWindow:
+    case kPhaseWindowEnd: {
+      std::vector<BufferInterval> sorted_buffer_intervals =
+          GetSortedBufferIntervals();
 
-  for (auto& buffer_interval : sorted_buffer_intervals) {
-    if (!buffer_interval.need_allocation) {
-      continue;
+      for (auto& buffer_interval : sorted_buffer_intervals) {
+        if (!buffer_interval.need_allocation) {
+          continue;
+        }
+
+        // This implementation of the heap algorithm does not have a notion of
+        // maximum heap size, so it just commits.
+        CommitChunkAndInterval(buffer_interval,
+                               FindChunkCandidate(buffer_interval));
+      }
+      VLOG(1) << "result heap_size: " << result_.heap_size;
+      Result result;
+      result.heap_size = result_.heap_size;
+      result.heap_results.push_back(result_);
+      return result;
     }
-
-    // This implementation of the heap algorithm does not have a notion of
-    // maximum heap size, so it just commits.
-    CommitChunkAndInterval(buffer_interval,
-                           FindChunkCandidate(buffer_interval));
+    case kFastMerge:
+      return FinishFastMerge(
+          /*size_limit_per_heap=*/std::numeric_limits<uint64_t>::max());
+    case kFastSplit:
+      return FinishFastSplit(
+          /*size_limit_per_heap=*/std::numeric_limits<uint64_t>::max());
+    default:
+      return absl::InternalError("Unknown heap algorithm type");
   }
-  VLOG(1) << "result heap_size: " << result_.heap_size;
-  Result result;
-  result.heap_size = result_.heap_size;
-  result.heap_results.push_back(result_);
-  return result;
 }
 
 template <typename BufferType>
@@ -2975,9 +2992,9 @@ ConstrainedGlobalDecreasingSizeBestFitHeap::Finish() {
     case kPhaseWindowEnd:
       return FinishBestOfSpatialTemporal();
     case kFastMerge:
-      return FinishFastMerge();
+      return FinishFastMerge(size_limit_per_heap_);
     case kFastSplit:
-      return FinishFastSplit();
+      return FinishFastSplit(size_limit_per_heap_);
     default:
       return absl::InternalError("Unknown heap algorithm type");
   }
@@ -2995,7 +3012,7 @@ ConstrainedGlobalDecreasingSizeBestFitHeap::FinishBestOfSpatialTemporal() {
   // even if `sorted_buffer_intervals` is empty.
   Result multi_heap_result;
   do {
-    AllocateBuffersInSingleHeap(sorted_buffer_intervals);
+    AllocateBuffersInSingleHeap(sorted_buffer_intervals, size_limit_per_heap_);
 
     // Collect the result from the currently processed heap and reset the heap
     // states.
@@ -3010,14 +3027,17 @@ ConstrainedGlobalDecreasingSizeBestFitHeap::FinishBestOfSpatialTemporal() {
   return multi_heap_result;
 }
 
-int64_t ConstrainedGlobalDecreasingSizeBestFitHeap::AllocateBuffersInSingleHeap(
-    std::list<BufferInterval>& buffer_intervals_in_order) {
+template <typename BufferType>
+int64_t
+GlobalDecreasingSizeBestFitHeap<BufferType>::AllocateBuffersInSingleHeap(
+    std::list<BufferInterval>& buffer_intervals_in_order,
+    uint64_t size_limit_per_heap) {
   int64_t max_end = 0;
-  uint64_t heap_limit = size_limit_per_heap_;
+  uint64_t heap_limit = size_limit_per_heap;
   // Place buffers into the currently processed heap as many as possible.
   for (auto it = buffer_intervals_in_order.begin();
        it != buffer_intervals_in_order.end();) {
-    if (!RequiresAllocation(*it)) {
+    if (!RequiresAllocation(*it, size_limit_per_heap)) {
       if (it->size == 0) {
         // Trivial 0-sized buffers don't need heap space but need a mapping.
         CommitChunkOnly(*it, Chunk::FromOffsetSize(0, 0));
@@ -3031,9 +3051,9 @@ int64_t ConstrainedGlobalDecreasingSizeBestFitHeap::AllocateBuffersInSingleHeap(
     const int64_t chunk_end = chunk_candidate.offset + effective_size;
     // A rounded up heap only takes buffers that need all of its limit.
     const bool fits_in_heap =
-        chunk_end <= heap_limit && (heap_limit == size_limit_per_heap_ ||
+        chunk_end <= heap_limit && (heap_limit == size_limit_per_heap ||
                                     static_cast<uint64_t>(effective_size) >
-                                        heap_limit - size_limit_per_heap_);
+                                        heap_limit - size_limit_per_heap);
     // Alloc places 0 byte buffers into result_.chunk_map before Finish(), so
     // check chunk_map to keep oversized buffers out of that first heap.
     const bool is_empty_heap = result_.chunk_map.empty();
@@ -3043,8 +3063,8 @@ int64_t ConstrainedGlobalDecreasingSizeBestFitHeap::AllocateBuffersInSingleHeap(
         // successfully generated even if there are some buffer sizes larger
         // than the given constraint size.
         is_empty_heap) {
-      if (size_limit_per_heap_ > 0 && is_empty_heap && chunk_end > heap_limit) {
-        heap_limit = RoundUpTo<uint64_t>(chunk_end, size_limit_per_heap_);
+      if (size_limit_per_heap > 0 && is_empty_heap && chunk_end > heap_limit) {
+        heap_limit = RoundUpTo<uint64_t>(chunk_end, size_limit_per_heap);
       }
       max_end = std::max(max_end, chunk_end);
       CommitChunkAndInterval(buffer_interval, chunk_candidate);
@@ -3057,8 +3077,10 @@ int64_t ConstrainedGlobalDecreasingSizeBestFitHeap::AllocateBuffersInSingleHeap(
   return max_end;
 }
 
-absl::StatusOr<HeapSimulator::Result<HloValue>>
-ConstrainedGlobalDecreasingSizeBestFitHeap::FinishFastMerge() {
+template <typename BufferType>
+absl::StatusOr<HeapSimulator::Result<BufferType>>
+GlobalDecreasingSizeBestFitHeap<BufferType>::FinishFastMerge(
+    uint64_t size_limit_per_heap) {
   std::vector<BufferInterval> original_sorted_buffers =
       GetSortedBufferIntervals();
 
@@ -3070,7 +3092,7 @@ ConstrainedGlobalDecreasingSizeBestFitHeap::FinishFastMerge() {
     FreeChunksManager chunks_manager(
         [this](int64_t addr) { return ComputeAlignedChunkEnd(addr); });
     ABSL_RETURN_IF_ERROR(AllocateBuffersSortedByTimeInSingleHeap(
-        remaining_sorted_buffers, chunks_manager));
+        remaining_sorted_buffers, chunks_manager, size_limit_per_heap));
     // Collect the result from the currently processed heap and reset the heap
     // states.
     multi_heap_result.heap_size += result_.heap_size;
@@ -3084,8 +3106,10 @@ ConstrainedGlobalDecreasingSizeBestFitHeap::FinishFastMerge() {
   return multi_heap_result;
 }
 
-absl::StatusOr<HeapSimulator::Result<HloValue>>
-ConstrainedGlobalDecreasingSizeBestFitHeap::FinishFastSplit() {
+template <typename BufferType>
+absl::StatusOr<HeapSimulator::Result<BufferType>>
+GlobalDecreasingSizeBestFitHeap<BufferType>::FinishFastSplit(
+    uint64_t size_limit_per_heap) {
   std::vector<BufferInterval> original_sorted_buffers =
       GetSortedBufferIntervals();
 
@@ -3103,7 +3127,7 @@ ConstrainedGlobalDecreasingSizeBestFitHeap::FinishFastSplit() {
   const int64_t kMaxBuffersWithoutColocationsInExpensivePass = 500;
   int64_t buffers_without_colocations_in_expensive_pass = 0;
   for (const auto& buffer_interval : original_sorted_buffers) {
-    if (!RequiresAllocation(buffer_interval)) {
+    if (!RequiresAllocation(buffer_interval, size_limit_per_heap)) {
       if (buffer_interval.size == 0) {
         // Trivial 0-sized buffers don't need heap space but need a mapping.
         CommitChunkOnly(buffer_interval, Chunk::FromOffsetSize(0, 0));
@@ -3133,15 +3157,16 @@ ConstrainedGlobalDecreasingSizeBestFitHeap::FinishFastSplit() {
         [this](int64_t addr) { return ComputeAlignedChunkEnd(addr); });
 
     // First phase: process the buffers without colocations.
-    int64_t max_end_in_phase_one =
-        AllocateBuffersInSingleHeap(remaining_expensive_pass_sorted_buffers);
+    int64_t max_end_in_phase_one = AllocateBuffersInSingleHeap(
+        remaining_expensive_pass_sorted_buffers, size_limit_per_heap);
 
     // Pessimistically occupy everything used in the first phase.
     chunks_manager.Allocate(0, max_end_in_phase_one);
 
     // Second phase: process the rest of the buffers.
     ABSL_RETURN_IF_ERROR(AllocateBuffersSortedByTimeInSingleHeap(
-        remaining_fast_pass_sorted_buffers, chunks_manager));
+        remaining_fast_pass_sorted_buffers, chunks_manager,
+        size_limit_per_heap));
 
     // Collect the result from the currently processed heap and reset the heap
     // states.
@@ -3157,24 +3182,26 @@ ConstrainedGlobalDecreasingSizeBestFitHeap::FinishFastSplit() {
   return multi_heap_result;
 }
 
-bool ConstrainedGlobalDecreasingSizeBestFitHeap::RequiresAllocation(
-    const BufferInterval& buffer_interval) const {
+template <typename BufferType>
+bool GlobalDecreasingSizeBestFitHeap<BufferType>::RequiresAllocation(
+    const BufferInterval& buffer_interval, uint64_t size_limit_per_heap) const {
   if (!buffer_interval.need_allocation || buffer_interval.size == 0) {
     // Trivial allocations (size 0) are handled at call sites.
     return false;
   }
-  if (buffer_interval.size > size_limit_per_heap_) {
+  if (buffer_interval.size > size_limit_per_heap) {
     LOG(WARNING) << "Alloc buffer size " << buffer_interval.size
                  << " larger than the per-heap size limit "
-                 << size_limit_per_heap_;
+                 << size_limit_per_heap;
   }
   return true;
 }
 
-absl::Status ConstrainedGlobalDecreasingSizeBestFitHeap::
+template <typename BufferType>
+absl::Status GlobalDecreasingSizeBestFitHeap<BufferType>::
     AllocateBuffersSortedByTimeInSingleHeap(
         std::list<BufferInterval>& buffer_intervals_in_order,
-        FreeChunksManager& chunks_manager) {
+        FreeChunksManager& chunks_manager, uint64_t size_limit_per_heap) {
   struct ChunkToErase {
     int64_t when;
     FreeChunksManager::MemoryChunk chunk;
@@ -3197,7 +3224,7 @@ absl::Status ConstrainedGlobalDecreasingSizeBestFitHeap::
   for (auto it = buffer_intervals_in_order.begin();
        it != buffer_intervals_in_order.end();) {
     BufferInterval buffer_interval = *it;
-    if (!RequiresAllocation(buffer_interval)) {
+    if (!RequiresAllocation(buffer_interval, size_limit_per_heap)) {
       if (buffer_interval.size == 0) {
         // Trivial 0-sized buffers don't need heap space but need a mapping.
         CommitChunkOnly(buffer_interval, Chunk::FromOffsetSize(0, 0));
@@ -3235,14 +3262,14 @@ absl::Status ConstrainedGlobalDecreasingSizeBestFitHeap::
     FreeChunksManager::MemoryChunk new_memory_chunk(
         memory_chunk.offset(), chunk_end, memory_chunk.aligned_chunk_offset(),
         memory_chunk.id());
-    if (new_memory_chunk.end() <= size_limit_per_heap_ ||
+    if (new_memory_chunk.end() <= size_limit_per_heap ||
         // Commit the chunk as long as the heap is empty. We do this because
         // we want the size constraint to be soft, meaning that results are
         // successfully generated even if there are some buffer sizes larger
         // than the given constraint size.
         result_.heap_size == 0) {
-      Chunk chunk_candidate = Chunk::FromOffsetEnd(
-          new_memory_chunk.aligned_chunk_offset(), new_memory_chunk.end());
+      Chunk chunk_candidate = Chunk::FromOffsetSize(
+          new_memory_chunk.aligned_chunk_offset(), buffer_interval.size);
       chunks_manager.Allocate(new_memory_chunk.offset(),
                               new_memory_chunk.end());
       // This chunk will be removed at the end of the buffer interval's live
