@@ -15148,6 +15148,75 @@ TEST_F(AlgebraicSimplifierTest, FullSliceScatterFollowedByReverse) {
   EXPECT_THAT(root, GmockMatch(m::Reverse(m::Parameter(0))));
 }
 
+TEST_F(AlgebraicSimplifierTest,
+       EmptyIndexVectorNonIdentityScatterNotSimplifiedToMap) {
+  constexpr absl::string_view kVerifiedCases[] = {
+      R"hlo(
+    HloModule InsertedWindowDim
+    add_s32 { ROOT sum = s32[] add(s32[] parameter(0), s32[] parameter(1)) }
+    ENTRY main {
+      ROOT s = s32[4,4] scatter(s32[4,4] parameter(0), s32[4,0] parameter(1),
+                                s32[4,4] parameter(2)),
+          update_window_dims={1}, inserted_window_dims={0},
+          scatter_dims_to_operand_dims={}, index_vector_dim=1, to_apply=add_s32
+    }
+  )hlo",
+      R"hlo(
+    HloModule PermutedBatchingDims
+    add_f32 { ROOT sum = f32[] add(f32[] parameter(0), f32[] parameter(1)) }
+    ENTRY main {
+      ROOT s = f32[4,4] scatter(f32[4,4] parameter(0), s32[4,0] parameter(1),
+                                f32[4,4] parameter(2)),
+          update_window_dims={1}, inserted_window_dims={},
+          scatter_dims_to_operand_dims={}, input_batching_dims={1},
+          scatter_indices_batching_dims={0}, index_vector_dim=1,
+          unique_indices=true, to_apply=add_f32
+    }
+  )hlo",
+      R"hlo(
+    HloModule DynamicOutputDim
+    add_s32 { ROOT sum = s32[] add(s32[] parameter(0), s32[] parameter(1)) }
+    ENTRY main {
+      ROOT s = s32[<=4] scatter(s32[4] parameter(0), s32[0] constant({}),
+                                s32[4] parameter(1)),
+          update_window_dims={0}, inserted_window_dims={},
+          scatter_dims_to_operand_dims={}, index_vector_dim=0, to_apply=add_s32
+    }
+  )hlo",
+      R"hlo(
+    HloModule DynamicOperandDim
+    add_s32 { ROOT sum = s32[] add(s32[] parameter(0), s32[] parameter(1)) }
+    ENTRY main {
+      op = s32[<=4] set-dimension-size(s32[4] parameter(0),
+                                       s32[] parameter(2)), dimensions={0}
+      ROOT s = s32[4] scatter(op, s32[0] constant({}), s32[4] parameter(1)),
+          update_window_dims={0}, inserted_window_dims={},
+          scatter_dims_to_operand_dims={}, index_vector_dim=0, to_apply=add_s32
+    }
+  )hlo",
+      R"hlo(
+    HloModule DynamicUpdateDim
+    add_s32 { ROOT sum = s32[] add(s32[] parameter(0), s32[] parameter(1)) }
+    ENTRY main {
+      upd = s32[<=4] set-dimension-size(s32[4] parameter(1),
+                                        s32[] parameter(2)), dimensions={0}
+      ROOT s = s32[4] scatter(s32[4] parameter(0), s32[0] constant({}), upd),
+          update_window_dims={0}, inserted_window_dims={},
+          scatter_dims_to_operand_dims={}, index_vector_dim=0, to_apply=add_s32
+    }
+  )hlo",
+  };
+  for (absl::string_view hlo : kVerifiedCases) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                         ParseAndReturnVerifiedModule(hlo));
+    ASSERT_OK_AND_ASSIGN(bool changed,
+                         AlgebraicSimplifier(default_options_).Run(m.get()));
+    EXPECT_FALSE(changed) << hlo;
+    EXPECT_THAT(m->entry_computation()->root_instruction(),
+                GmockMatch(m::Scatter()));
+  }
+}
+
 TEST_F(AlgebraicSimplifierTest, SquaredComplexSqrtIsFloat) {
   const absl::string_view kModuleStr = R"(
   HloModule module

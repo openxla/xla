@@ -363,6 +363,8 @@ class AlgebraicSimplifierVisitor : public DfsHloRewriteVisitor {
   // scatter operand and updates upfront.
   absl::StatusOr<bool> TryFoldTransposeIntoScatter(HloInstruction* transpose);
 
+  bool CanRewriteScatterToMap(const HloScatterInstruction* scatter) const;
+
   // Converts to primitive type if the input hlo is not that type, otherwise
   // returns the original hlo. Attaches `metadata` to the created convert.
   HloInstruction* AsType(HloInstruction* hlo, const PrimitiveType element_type,

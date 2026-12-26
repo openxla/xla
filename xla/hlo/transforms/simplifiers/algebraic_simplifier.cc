@@ -10433,6 +10433,24 @@ absl::Status AlgebraicSimplifierVisitor::HandleSelect(HloInstruction* select) {
   return absl::OkStatus();
 }
 
+bool AlgebraicSimplifierVisitor::CanRewriteScatterToMap(
+    const HloScatterInstruction* scatter) const {
+  if (scatter->scatter_operand_count() != 1) {
+    return false;
+  }
+  const ScatterDimensionNumbers& dnums = scatter->scatter_dimension_numbers();
+  const Shape& indices_shape = scatter->scatter_indices()->shape();
+  // ShapeInference forces empty batching, inserted, and scatter dims and
+  // identity update_window_dims when indices has shape [0] at dim 0.
+  return indices_shape.dimensions().size() == 1 &&
+         indices_shape.dimensions(0) == 0 && dnums.index_vector_dim() == 0 &&
+         !scatter->shape().is_dynamic() &&
+         !scatter->scatter_operands()[0]->shape().is_dynamic() &&
+         !scatter->scatter_updates()[0]->shape().is_dynamic() &&
+         SameShape(scatter, scatter->scatter_operands()[0]) &&
+         SameShape(scatter, scatter->scatter_updates()[0]);
+}
+
 absl::Status AlgebraicSimplifierVisitor::HandleScatter(HloInstruction* hlo) {
   auto* scatter = Cast<HloScatterInstruction>(hlo);
 
@@ -10443,10 +10461,7 @@ absl::Status AlgebraicSimplifierVisitor::HandleScatter(HloInstruction* hlo) {
       ReplaceInstructionIfCompatible(scatter, scatter->scatter_operands())) {
     return absl::OkStatus();
   }
-  if (scatter->scatter_operand_count() == 1 &&
-      ShapeUtil::IsZeroElementArray(scatter->scatter_indices()->shape()) &&
-      SameShape(scatter, scatter->scatter_operands()[0]) &&
-      SameShape(scatter, scatter->scatter_updates()[0])) {
+  if (CanRewriteScatterToMap(scatter)) {
     return ReplaceWithNewInstruction(
         scatter, HloInstruction::CreateMap(scatter->shape(),
                                            {scatter->scatter_operands()[0],
