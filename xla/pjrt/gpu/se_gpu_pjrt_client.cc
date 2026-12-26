@@ -2575,6 +2575,12 @@ StreamExecutorGpuLocalityDomainMemorySpace::
 
 absl::StatusOr<std::unique_ptr<PjRtClient>> GetStreamExecutorGpuClient(
     const GpuClientOptions& options) {
+  return GetStreamExecutorGpuClientForTesting(options);
+}
+
+absl::StatusOr<std::unique_ptr<PjRtClient>>
+GetStreamExecutorGpuClientForTesting(const GpuClientOptions& options,
+                                     tsl::Env* env) {
 #if TENSORFLOW_USE_ROCM
   auto pjrt_platform_name = xla::RocmName();
 #elif TENSORFLOW_USE_SYCL
@@ -2771,7 +2777,7 @@ absl::StatusOr<std::unique_ptr<PjRtClient>> GetStreamExecutorGpuClient(
       options.abort_collectives_on_failure, std::move(gpu_run_options),
       std::move(memory_registration),
       std::move(devices_and_topology.multi_slice_config),
-      std::move(dma_buf_cache));
+      std::move(dma_buf_cache), env);
   VLOG(1) << absl::StreamFormat(
       "Constructed StreamExecutor GPU client: #devices=%d #num_nodes=%d",
       devices_and_topology.devices.size(), options.num_nodes);

@@ -66,10 +66,10 @@ limitations under the License.
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
-#include "google/protobuf/text_format.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
+#include "google/protobuf/text_format.h"
 #include "riegeli/bytes/string_reader.h"
 #include "riegeli/bytes/string_writer.h"
 #include "xla/backends/gpu/ffi/ffi.h"
@@ -112,6 +112,7 @@ limitations under the License.
 #include "xla/pjrt/se/stream_executor_executable.h"
 #include "xla/pjrt/strided_gather.h"
 #include "xla/pjrt/thread_pool_async_work_runner.h"
+#include "xla/pjrt/utils.h"
 #include "xla/runtime/device_id.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/gpu_topology.pb.h"
@@ -1548,6 +1549,171 @@ TEST(StreamExecutorGpuClientTest, SendErrorWaitsForPendingSendAfterPruning) {
   release_blocked.Notify();
   EXPECT_THAT(ready.Await(), StatusIs(absl::StatusCode::kInternal,
                                       HasSubstr("Fake send failure")));
+}
+
+// EnvWrapper that counts threads created through it.
+class CountingEnv : public tsl::EnvWrapper {
+ public:
+  CountingEnv() : tsl::EnvWrapper(tsl::Env::Default()) {}
+
+  tsl::Thread* StartThread(const tsl::ThreadOptions& thread_options,
+                           const std::string& name,
+                           absl::AnyInvocable<void()> fn) override {
+    ++threads_started_;
+    return tsl::EnvWrapper::StartThread(thread_options, name, std::move(fn));
+  }
+
+  void StartDetachedThread(const tsl::ThreadOptions& thread_options,
+                           const std::string& name,
+                           absl::AnyInvocable<void()> fn) override {
+    ++threads_started_;
+    tsl::EnvWrapper::StartDetachedThread(thread_options, name, std::move(fn));
+  }
+
+  int threads_started() const { return threads_started_; }
+
+ private:
+  std::atomic<int> threads_started_{0};
+};
+
+TEST(StreamExecutorGpuClientTest, ToLiteralBurstDoesNotGrowThreads) {
+  // Copying many buffers to the host at once must not start a thread per
+  // queued transfer.
+  CountingEnv counting_env;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClientForTesting(
+                           GetTestGpuClientOptions(), &counting_env));
+  const int max_pool_threads =
+      std::max<int>(DefaultThreadPoolSize(), client->device_count());
+  const int num_buffers = std::max(2000, max_pool_threads * 16);
+  PjRtMemorySpace* memory_space =
+      client->addressable_devices()[0]->memory_spaces()[0];
+
+  std::vector<std::unique_ptr<PjRtBuffer>> buffers;
+  std::vector<Literal> literals;
+  for (int i = 0; i < num_buffers; ++i) {
+    Literal value = LiteralUtil::CreateR0<float>(i);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> buffer,
+                         client->BufferFromHostLiteral(value, memory_space));
+    // `value` must outlive the host-to-device transfer.
+    ASSERT_OK(buffer->GetReadyFuture().Await());
+    buffers.push_back(std::move(buffer));
+    ASSERT_OK_AND_ASSIGN(Literal literal,
+                         Literal::Make(ShapeUtil::MakeScalarShape(F32)));
+    literals.push_back(std::move(literal));
+  }
+
+  const int threads_before = counting_env.threads_started();
+  ASSERT_GT(threads_before, 0);
+  std::vector<Future<>> copies;
+  copies.reserve(num_buffers);
+  for (int i = 0; i < num_buffers; ++i) {
+    copies.push_back(buffers[i]->ToLiteral(&literals[i]));
+  }
+  for (Future<>& copy : copies) {
+    EXPECT_OK(copy.Await());
+  }
+  const int threads_after = counting_env.threads_started();
+
+  EXPECT_EQ(literals[num_buffers - 1].Get<float>({}), num_buffers - 1);
+  // The bounded pool starts worker threads lazily up to `max_pool_threads`, so
+  // a burst of `num_buffers` transfers must not exceed that cap.
+  EXPECT_LE(threads_after - threads_before, max_pool_threads);
+}
+
+TEST(StreamExecutorGpuClientTest, BlockedSendCallbackDoesNotStarveTransfers) {
+  // Send callbacks run user code that may block. A blocked callback must not
+  // hold a transfer thread: with a single transfer thread, a device-to-host
+  // transfer must still complete while the callback is blocked.
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule BlockedSend
+    ENTRY main() -> f32[2] {
+      tok = token[] after-all()
+      data = f32[2] constant({2, 3})
+      send = (f32[2], u32[], token[]) send(data, tok), channel_id=1,
+        is_host_transfer=true, frontend_attributes={
+        _xla_host_transfer_handler_name="undef",
+        _xla_host_transfer_rendezvous="undef"}
+      send-done = token[] send-done(send), channel_id=1, is_host_transfer=true
+      ROOT result = f32[2] add(data, data)
+    })hlo";
+
+  // Declared before `client` so `client` (and its async dispatch / callback
+  // runners) always drains before the callback state is destroyed, even on
+  // early return under async dispatch.
+  absl::Notification callback_started;
+  absl::Notification release_callback;
+  auto block = [&](const PjRtTransferMetadata&, PjRtChunk, int64_t, bool) {
+    callback_started.Notify();
+    release_callback.WaitForNotificationWithTimeout(absl::Seconds(60));
+    return absl::OkStatus();
+  };
+  std::vector<std::vector<SendCallback>> send_callbacks = {
+      {{/*channel_id=*/1, block}}};
+  std::vector<std::vector<RecvCallback>> recv_callbacks = {{}};
+  ExecuteOptions opts;
+  opts.send_callbacks = send_callbacks;
+  opts.recv_callbacks = recv_callbacks;
+
+  GpuClientOptions options = GetTestGpuClientOptions(/*num_devices=*/1);
+  options.async_work_runner_factory =
+      std::make_shared<GpuClientOptions::AsyncWorkRunnerFactory>(
+          []() -> absl::StatusOr<std::unique_ptr<AsyncWorkRunner>> {
+            return MakeBoundedAsyncWorkRunner(
+                tsl::Env::Default(), "TestGpuAsync", /*max_threads=*/1);
+          });
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(options));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtLoadedExecutable> executable,
+                       CompileExecutable(kHlo, *client));
+
+  Literal value = LiteralUtil::CreateR1<float>({1, 2});
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> other_buffer,
+      client->BufferFromHostLiteral(
+          value, client->addressable_devices()[0]->memory_spaces()[0]));
+  ASSERT_OK(other_buffer->GetReadyFuture().Await());
+
+  // Event order:
+  // 1. `execute_thread` runs `Execute`, which invokes `block` on the send
+  //    callback runner; `block` notifies `callback_started` and blocks on
+  //    `release_callback`.
+  // 2. While `block` is blocked, the main thread starts
+  //    `other_buffer->ToLiteral` and expects `copied` within 30s (proving
+  //    `block` is not occupying the single transfer thread).
+  // 3. The main thread notifies `release_callback`, joins `execute_thread`,
+  //    waits for `copied` so `literal` outlives the transfer, and checks the
+  //    results.
+  // Execute may wait for the send to finish, so run it on another thread.
+  absl::StatusOr<std::vector<std::vector<std::unique_ptr<PjRtBuffer>>>> result;
+  std::unique_ptr<tsl::Thread> execute_thread(tsl::Env::Default()->StartThread(
+      {}, "execute",
+      [&] { result = executable->Execute(/*argument_handles=*/{{}}, opts); }));
+  absl::Cleanup release_on_exit = [&] {
+    if (!release_callback.HasBeenNotified()) {
+      release_callback.Notify();
+    }
+  };
+
+  ASSERT_TRUE(
+      callback_started.WaitForNotificationWithTimeout(absl::Seconds(60)));
+  ASSERT_OK_AND_ASSIGN(Literal literal,
+                       Literal::Make(ShapeUtil::MakeShape(F32, {2})));
+  absl::Notification copied;
+  other_buffer->ToLiteral(&literal).OnReady([&](absl::Status status) {
+    EXPECT_OK(status);
+    copied.Notify();
+  });
+  EXPECT_TRUE(copied.WaitForNotificationWithTimeout(absl::Seconds(30)))
+      << "Device-to-host transfer did not complete while a send callback was "
+         "blocked.";
+
+  std::move(release_on_exit).Invoke();
+  execute_thread.reset();  // Joins.
+  copied.WaitForNotification();
+  EXPECT_EQ(literal, value);
+  ASSERT_THAT(result, IsOkAndHolds(ElementsAre(SizeIs(1))));
+  EXPECT_OK((*result)[0][0]->GetReadyFuture().Await());
 }
 
 // User-defined data type to be passed to FFI handler via the execute context
