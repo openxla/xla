@@ -998,7 +998,6 @@ cc_library(
         ":buffer_debug_float_check_kernel_rocm",
         ":buffer_debug_xor_checksum_kernel_rocm",
         ":collective_signal_rocm",
-        ":cub_scan_kernel_rocm",
         ":cub_sort_kernel_rocm",
         ":hipfft_plugin",
         ":make_batch_pointers_kernel_rocm",
@@ -1491,82 +1490,6 @@ xla_test(
         "//xla/stream_executor:stream_executor_h",
         "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/status:status_matchers",
-        "@com_google_googletest//:gtest_main",
-        "@local_config_rocm//rocm:rocm_headers",
-    ],
-)
-
-# CUB scan kernel implementation (hipCUB/rocPRIM) - compiled with hipcc
-rocm_library(
-    name = "cub_scan_kernel_rocm_impl",
-    srcs = [
-        "cub_scan_kernel_rocm.h",
-        "cub_scan_kernel_rocm_impl.cu.cc",
-    ],
-    # copybara:uncomment compatible_with = ["//buildenv/target:non_prod"],
-    tags = [
-        "gpu",
-        "rocm-only",
-    ],
-    deps = [
-        ":rocm_status",
-        "//xla:xla_data_proto_cc",
-        "//xla/tsl/platform:errors",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/status:statusor",
-        "@local_config_rocm//rocm:rocm_headers",
-    ],
-)
-
-# CUB scan kernel FFI registration - compiled with regular C++ compiler
-cc_library(
-    name = "cub_scan_kernel_rocm",
-    srcs = ["cub_scan_kernel_rocm.cc"],
-    hdrs = ["cub_scan_kernel_rocm.h"],
-    # copybara:uncomment compatible_with = ["//buildenv/target:non_prod"],
-    tags = [
-        "gpu",
-        "rocm-only",
-    ],
-    deps = [
-        ":cub_scan_kernel_rocm_impl",
-        "//xla:xla_data_proto_cc",
-        "//xla/backends/gpu/ffi",
-        "//xla/backends/gpu/libraries/cub:cub_support_utils",
-        "//xla/ffi",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/status:statusor",
-        "@local_config_rocm//rocm:rocm_headers",
-    ],
-    alwayslink = 1,
-)
-
-xla_test(
-    name = "cub_scan_kernel_rocm_test",
-    srcs = ["cub_scan_kernel_rocm_test.cc"],
-    backends = AMD_GPU_DEFAULT_BACKENDS,
-    # copybara:uncomment compatible_with = ["//buildenv/target:non_prod"],
-    tags = ["rocm-only"],
-    deps = [
-        ":cub_scan_kernel_rocm",
-        "//xla:shape_util",
-        "//xla:xla_data_proto_cc",
-        "//xla/stream_executor:device_address",
-        "//xla/stream_executor:platform",
-        "//xla/stream_executor:platform_manager",
-        "//xla/stream_executor:stream",
-        "//xla/stream_executor:stream_executor_h",
-        "//xla/tsl/lib/core:status_test_util",
-        "//xla/tsl/platform:errors",
-        "//xla/tsl/platform:statusor",
-        "@com_google_absl//absl/cleanup",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/status:status_matchers",  # build_cleaner: keep
-        "@com_google_absl//absl/strings:str_format",
-        "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
         "@local_config_rocm//rocm:rocm_headers",
     ],
