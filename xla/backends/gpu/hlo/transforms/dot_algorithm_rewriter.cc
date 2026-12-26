@@ -100,6 +100,12 @@ HloInstruction* Sub(HloInstruction* instr, HloInstruction* high) {
       instr->shape(), HloOpcode::kSubtract, instr, high));
 }
 
+HloInstruction* RoundToF16(HloInstruction* instr) {
+  Shape new_shape = instr->shape();
+  new_shape.set_element_type(PrimitiveType::F16);
+  return instr->AddInstruction(HloInstruction::CreateConvert(new_shape, instr));
+}
+
 HloInstruction* RoundToBF16(HloInstruction* instr) {
   Shape new_shape = instr->shape();
   new_shape.set_element_type(PrimitiveType::BF16);
@@ -404,6 +410,24 @@ absl::StatusOr<bool> DotAlgorithmRewriter::RunImpl(
     }
   }
   return changed;
+}
+
+absl::StatusOr<HloInstruction*>
+DotAlgorithmRewriter::MakeMultiplyForF16F16F32(HloInstruction* lhs,
+                                               HloInstruction* rhs) {
+  TF_RET_CHECK(lhs->shape().element_type() == PrimitiveType::F32 ||
+               lhs->shape().element_type() == PrimitiveType::F16)
+      << "Algorithm field set to F16_F16_F32, but the lhs isn't F32 or F16.";
+  TF_RET_CHECK(rhs->shape().element_type() == PrimitiveType::F32 ||
+               rhs->shape().element_type() == PrimitiveType::F16)
+      << "Algorithm field set to F16_F16_F32, but the rhs isn't F32 or F16.";
+  if (lhs->shape().element_type() == PrimitiveType::F32) {
+    lhs = RoundToF16(lhs);
+  }
+  if (rhs->shape().element_type() == PrimitiveType::F32) {
+    rhs = RoundToF16(rhs);
+  }
+  return Mult(UpcastToF32(lhs), UpcastToF32(rhs));
 }
 
 absl::StatusOr<HloInstruction*>
