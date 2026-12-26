@@ -32,16 +32,23 @@ limitations under the License.
 
 namespace xla {
 namespace {
+// Matches an ascending comparison of the first sort key: LT(p0, p1) or the
+// equivalent GT(p1, p0).
 bool IsSimpleLessThanComparator(HloComputation* compare) {
   HloInstruction* root = compare->root_instruction();
   if (HloPredicateIsNotOp<HloOpcode::kCompare>(root)) {
     return false;
   }
-  if (root->comparison_direction() != ComparisonDirection::kLt) {
-    return false;
+  const HloInstruction* p0 = compare->parameter_instruction(0);
+  const HloInstruction* p1 = compare->parameter_instruction(1);
+  switch (root->comparison_direction()) {
+    case ComparisonDirection::kLt:
+      return root->operand(0) == p0 && root->operand(1) == p1;
+    case ComparisonDirection::kGt:
+      return root->operand(0) == p1 && root->operand(1) == p0;
+    default:
+      return false;
   }
-  return root->operand(0) == compare->parameter_instruction(0) &&
-         root->operand(1) == compare->parameter_instruction(1);
 }
 }  // namespace
 
