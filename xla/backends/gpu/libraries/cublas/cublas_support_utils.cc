@@ -22,6 +22,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/layout_util.h"
+#include "xla/primitive_util.h"
 #include "xla/service/matmul_indexing_utils.h"
 #include "xla/xla_data.pb.h"
 
@@ -118,26 +119,39 @@ absl::StatusOr<bool> IsCublasSupportedMatMul(
     return false;
   }
 
+  const PrimitiveType lhs_type = dot.operand(0)->shape().element_type();
+  const PrimitiveType rhs_type = dot.operand(1)->shape().element_type();
+  const bool both_f8 =
+      primitive_util::IsF8Type(lhs_type) && primitive_util::IsF8Type(rhs_type);
+
   switch (dot.shape().element_type()) {
     // Types allowed for both matmul and matmul-vector.
     case F8E4M3FN:
     case F8E5M2:
+      return both_f8;
     case F16:
+      return (lhs_type == F16 && rhs_type == F16) || both_f8;
     case BF16:
+      return (lhs_type == BF16 && rhs_type == BF16) || both_f8;
     case F32:
+      return (lhs_type == rhs_type &&
+              (lhs_type == F32 || lhs_type == F16 || lhs_type == BF16 ||
+               lhs_type == S8)) ||
+             both_f8;
     case F64:
+      return lhs_type == F64 && rhs_type == F64;
     case C64:
-      return true;
+      return lhs_type == C64 && rhs_type == C64;
     case S32:
-      return (dot.operand(0)->shape().element_type() == S8 &&
-              dot.operand(1)->shape().element_type() == S8);
+      return lhs_type == S8 && rhs_type == S8;
     // Only allowed for matmul.
     case F8E3M4:
     case F8E4M3:
     case F8E4M3FNUZ:
     case F8E5M2FNUZ:
+      return num_matrix_operands == 2 && both_f8;
     case C128:
-      return num_matrix_operands == 2;
+      return num_matrix_operands == 2 && lhs_type == C128 && rhs_type == C128;
     default:
       return false;
   }
