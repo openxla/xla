@@ -4265,6 +4265,96 @@ ENTRY main {
                   op::Fusion(), op::Iota(), op::Iota(), op::Iota()));
 }
 
+TEST_F(CopyInsertionTest, FusedVariadicScatterSharedOperand) {
+  absl::string_view hlo_string = R"(
+HloModule Module
+
+combine {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  u = f32[] parameter(2)
+  v = f32[] parameter(3)
+  sum = f32[] add(a, u)
+  mx = f32[] maximum(b, v)
+  ROOT pair = (f32[], f32[]) tuple(sum, mx)
+}
+
+wrapped_scatter_comp {
+  p0 = f32[2] parameter(0)
+  p1 = s32[2,1] parameter(1)
+  p2 = f32[2] parameter(2)
+  p3 = f32[2] parameter(3)
+  ROOT scatter = (f32[2], f32[2]) scatter(p0, p0, p1, p2, p3),
+      update_window_dims={}, inserted_window_dims={0},
+      scatter_dims_to_operand_dims={0}, index_vector_dim=1,
+      indices_are_sorted=true, unique_indices=true, to_apply=combine
+}
+
+ENTRY main {
+  data = f32[2] iota(), iota_dimension=0
+  indices = s32[2,1] parameter(0)
+  u = f32[2] parameter(1)
+  v = f32[2] parameter(2)
+  ROOT fused = (f32[2], f32[2]) fusion(data, indices, u, v), kind=kInput,
+      calls=wrapped_scatter_comp
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  CopyInsertion copy_insertion(&alias_info_);
+  ASSERT_IS_OK(copy_insertion.Run(module.get()));
+  EXPECT_EQ(CountCopies(*module), 1);
+
+  HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_EQ(root->opcode(), HloOpcode::kFusion);
+  EXPECT_EQ(root->operand_count(), 5);
+  EXPECT_THAT(
+      root, op::Fusion(op::Iota(), op::Parameter(0), op::Parameter(1),
+                       op::Parameter(2), op::Copy(op::Iota())));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloAliasAnalysis> alias_analysis,
+                       HloAliasAnalysis::Run(module.get(), &alias_info_));
+  EXPECT_NE(alias_analysis->GetUniqueBufferAt(root, {0}).id(),
+            alias_analysis->GetUniqueBufferAt(root, {1}).id());
+}
+
+TEST_F(CopyInsertionTest, FusedScatterSharedOperandAndUpdate) {
+  absl::string_view hlo_string = R"(
+HloModule Module
+
+update_s32 {
+  lhs = s32[] parameter(0)
+  ROOT rhs = s32[] parameter(1)
+}
+
+wrapped_scatter_comp {
+  p0 = s32[8] parameter(0)
+  p1 = s32[8,1] parameter(1)
+  ROOT scatter = s32[8] scatter(p0, p1, p0),
+      update_window_dims={}, inserted_window_dims={0},
+      scatter_dims_to_operand_dims={0}, index_vector_dim=1,
+      unique_indices=true, to_apply=update_s32
+}
+
+ENTRY main {
+  data = s32[8] iota(), iota_dimension=0
+  indices = s32[8,1] parameter(0)
+  ROOT fused = s32[8] fusion(data, indices), kind=kInput,
+      calls=wrapped_scatter_comp
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  CopyInsertion copy_insertion(&alias_info_);
+  ASSERT_IS_OK(copy_insertion.Run(module.get()));
+  EXPECT_EQ(CountCopies(*module), 1);
+
+  HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_EQ(root->opcode(), HloOpcode::kFusion);
+  EXPECT_EQ(root->operand_count(), 3);
+  EXPECT_THAT(root, op::Fusion(op::Iota(), op::Parameter(0),
+                               op::Copy(op::Iota())));
+}
+
 TEST_F(CopyInsertionTest, NestedWhileAndConditional3) {
   const std::string& hlo_string = R"(
 HloModule TestModule
