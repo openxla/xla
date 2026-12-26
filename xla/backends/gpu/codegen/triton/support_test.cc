@@ -2717,6 +2717,50 @@ ENTRY triton_computation {
                  DefaultDeviceForTesting());
 }
 
+TEST_F(DotTestSimple, ScalarOutputDotIsNotSupported) {
+  const std::string kUnbatchedF16 = R"(
+ENTRY triton_computation {
+  p0 = f16[128] parameter(0)
+  p1 = f16[128] parameter(1)
+  ROOT result = f16[] dot(p0, p1),
+    lhs_contracting_dims={0}, rhs_contracting_dims={0},
+    algorithm=dot_f16_f16_f32,
+    backend_config={sizes:[64]}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(
+      TestedInstruction ti_f16,
+      ParseTemplateAndGetInstruction(kUnbatchedF16, PRIMITIVE_TYPE_INVALID,
+                                     HloOpcode::kDot));
+  CodegenDecision f16_decision = IsTritonSupportedInstruction(
+      ti_f16.Instruction(), DefaultDeviceForTesting());
+  EXPECT_TRUE(f16_decision.IsForbidden());
+  EXPECT_THAT(f16_decision.Explain(), HasSubstr("Scalar (0-D) dot outputs"));
+  RunSupportTest(std::move(ti_f16), /*output_tile_sizes=*/{},
+                 DefaultDeviceForTesting(), ExpectedFailMode::kFailOrCrash);
+
+  const std::string kUnbatchedF64 = R"(
+ENTRY triton_computation {
+  p0 = f64[128] parameter(0)
+  p1 = f64[128] parameter(1)
+  ROOT result = f64[] dot(p0, p1),
+    lhs_contracting_dims={0}, rhs_contracting_dims={0},
+    algorithm=dot_f64_f64_f64,
+    backend_config={sizes:[64]}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(
+      TestedInstruction ti_f64,
+      ParseTemplateAndGetInstruction(kUnbatchedF64, PRIMITIVE_TYPE_INVALID,
+                                     HloOpcode::kDot));
+  CodegenDecision f64_decision = IsTritonSupportedInstruction(
+      ti_f64.Instruction(), DefaultDeviceForTesting());
+  EXPECT_TRUE(f64_decision.IsForbidden());
+  EXPECT_THAT(f64_decision.Explain(), HasSubstr("Scalar (0-D) dot outputs"));
+  RunSupportTest(std::move(ti_f64), /*output_tile_sizes=*/{},
+                 DefaultDeviceForTesting(), ExpectedFailMode::kFailOrCrash);
+}
+
 TEST_F(DotTestSimple, NonDefaultDimensionOrder_kmkn) {
   // Multiplying as [k, m] x [k, n] = [m, n].
   const std::string kHloTestTemplate = R"(

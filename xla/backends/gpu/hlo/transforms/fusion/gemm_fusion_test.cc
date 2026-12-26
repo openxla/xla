@@ -3126,6 +3126,34 @@ ENTRY e {
       GmockMatch(m::Fusion(m::Parameter(1), m::Bitcast(m::Parameter(0)))));
 }
 
+TEST_F(GemmFusionTest, DoNotFuseVectorVectorDot) {
+  for (absl::string_view hlo : {
+           R"(
+HloModule m
+ENTRY e {
+  p0 = f16[128] parameter(0)
+  p1 = f16[128] parameter(1)
+  ROOT d = f16[] dot(p0, p1),
+    lhs_contracting_dims={0}, rhs_contracting_dims={0},
+    algorithm=dot_f16_f16_f32
+})",
+           R"(
+HloModule m
+ENTRY e {
+  p0 = f64[128] parameter(0)
+  p1 = f64[128] parameter(1)
+  ROOT d = f64[] dot(p0, p1),
+    lhs_contracting_dims={0}, rhs_contracting_dims={0},
+    algorithm=dot_f64_f64_f64
+})",
+       }) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                         ParseAndReturnVerifiedModule(hlo));
+    ASSERT_THAT(GemmFusion(device_info_).Run(module.get()), IsOkAndHolds(false))
+        << hlo;
+  }
+}
+
 }  // namespace
 }  // namespace gpu
 }  // namespace xla

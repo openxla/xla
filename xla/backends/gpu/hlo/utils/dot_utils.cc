@@ -138,6 +138,8 @@ absl::StatusOr<HloInstruction*> MakeMultiplyForDotPrecisionAlgorithm(
     HloInstruction* lhs, HloInstruction* rhs,
     const PrecisionConfig::Algorithm& algorithm) {
   switch (algorithm) {
+    case PrecisionConfig::ALG_DOT_F16_F16_F32:
+      return DotAlgorithmRewriter::MakeMultiplyForF16F16F32(lhs, rhs);
     case PrecisionConfig::ALG_DOT_BF16_BF16_F32:
       return DotAlgorithmRewriter::MakeMultiplyForBF16BF16F32(lhs, rhs);
     case PrecisionConfig::ALG_DOT_BF16_BF16_F32_X3:
@@ -150,6 +152,14 @@ absl::StatusOr<HloInstruction*> MakeMultiplyForDotPrecisionAlgorithm(
       return DotAlgorithmRewriter::MakeMultiplyForTF32TF32F32(lhs, rhs);
     case PrecisionConfig::ALG_DOT_TF32_TF32_F32_X3:
       return DotAlgorithmRewriter::MakeMultiplyForTF32TF32F32X3(lhs, rhs);
+    case PrecisionConfig::ALG_DOT_F64_F64_F64:
+      if (lhs->shape().element_type() != PrimitiveType::F64 ||
+          rhs->shape().element_type() != PrimitiveType::F64) {
+        return absl::InvalidArgumentError(
+            "Algorithm field set to F64_F64_F64, but operands aren't F64.");
+      }
+      return lhs->parent()->AddInstruction(HloInstruction::CreateBinary(
+          lhs->shape(), HloOpcode::kMultiply, lhs, rhs));
     case PrecisionConfig::ALG_DOT_F32_F32_F32:
     case PrecisionConfig::ALG_UNSET:
       return lhs->parent()->AddInstruction(HloInstruction::CreateBinary(
