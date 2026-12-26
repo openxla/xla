@@ -451,6 +451,187 @@ TEST_F(HloReachabilityTest, UpdateMultipleInstructions) {
   EXPECT_FALSE(reachability->IsReachable(a, f));
 }
 
+void ExpectMatchesRebuiltMap(const HloReachabilityMap& reachability,
+                             const HloComputation* computation,
+                             const std::vector<HloInstruction*>& instructions) {
+  std::unique_ptr<HloReachabilityMap> rebuilt =
+      HloReachabilityMap::Build(computation);
+  for (const HloInstruction* a : instructions) {
+    for (const HloInstruction* b : instructions) {
+      ASSERT_EQ(reachability.IsReachable(a, b), rebuilt->IsReachable(a, b))
+          << a->name() << " -> " << b->name();
+    }
+  }
+}
+
+TEST_F(HloReachabilityTest, UpdateMultipleInstructionsMatchesRebuiltMap) {
+  // Build two subgraphs joined by a control edge c2 -> g:
+  //   p -> a1, a2, a3;  a1, a2 -> b1;  a2, a3 -> b2;  b1 -> c1;  b2 -> c2;
+  //   c1, c2 -> d -> e;  q -> f1 -> f2;  q -> g;  c2 -> g (control)
+  Shape r0f32 = ShapeUtil::MakeShape(F32, {});
+  auto builder = HloComputation::Builder(TestName());
+  auto p =
+      builder.AddInstruction(HloInstruction::CreateParameter(0, r0f32, "p"));
+  auto q =
+      builder.AddInstruction(HloInstruction::CreateParameter(1, r0f32, "q"));
+  auto a1 = builder.AddInstruction(
+      HloInstruction::CreateUnary(r0f32, HloOpcode::kNegate, p));
+  auto a2 = builder.AddInstruction(
+      HloInstruction::CreateUnary(r0f32, HloOpcode::kExp, p));
+  auto a3 = builder.AddInstruction(
+      HloInstruction::CreateUnary(r0f32, HloOpcode::kAbs, p));
+  auto b1 = builder.AddInstruction(
+      HloInstruction::CreateBinary(r0f32, HloOpcode::kAdd, a1, a2));
+  auto b2 = builder.AddInstruction(
+      HloInstruction::CreateBinary(r0f32, HloOpcode::kMultiply, a2, a3));
+  auto c1 = builder.AddInstruction(
+      HloInstruction::CreateUnary(r0f32, HloOpcode::kNegate, b1));
+  auto c2 = builder.AddInstruction(
+      HloInstruction::CreateUnary(r0f32, HloOpcode::kExp, b2));
+  auto d = builder.AddInstruction(
+      HloInstruction::CreateBinary(r0f32, HloOpcode::kAdd, c1, c2));
+  auto e = builder.AddInstruction(
+      HloInstruction::CreateUnary(r0f32, HloOpcode::kNegate, d));
+  auto f1 = builder.AddInstruction(
+      HloInstruction::CreateUnary(r0f32, HloOpcode::kNegate, q));
+  auto f2 = builder.AddInstruction(
+      HloInstruction::CreateUnary(r0f32, HloOpcode::kExp, f1));
+  auto g = builder.AddInstruction(
+      HloInstruction::CreateUnary(r0f32, HloOpcode::kAbs, q));
+  auto root = builder.AddInstruction(HloInstruction::CreateTuple({e, f2, g}));
+
+  auto module = CreateNewVerifiedModule();
+  HloComputation* computation =
+      module->AddEntryComputation(builder.Build(root));
+  ASSERT_IS_OK(c2->AddControlDependencyTo(g));
+
+  std::vector<HloInstruction*> instructions =
+      computation->MakeInstructionPostOrder();
+  auto reachability = HloReachabilityMap::Build(computation);
+
+  // Empty and redundant updates are no-ops.
+  reachability->UpdateMultipleInstructions({});
+  reachability->UpdateMultipleInstructions({{b1, {p}}, {b1, {a1}}});
+  ExpectMatchesRebuiltMap(*reachability, computation, instructions);
+
+  // Both branches into diamond join d change, and g gains f1 via control edge
+  // c2 -> g.
+  ASSERT_IS_OK(f1->AddControlDependencyTo(a1));
+  ASSERT_IS_OK(f1->AddControlDependencyTo(a2));
+  EXPECT_FALSE(reachability->IsReachable(f1, e));
+  reachability->UpdateMultipleInstructions({{a1, {f1}}, {a2, {f1}}});
+  EXPECT_TRUE(reachability->IsReachable(q, e));
+  EXPECT_TRUE(reachability->IsReachable(f1, g));
+  EXPECT_FALSE(reachability->IsReachable(f1, a3));
+  ExpectMatchesRebuiltMap(*reachability, computation, instructions);
+
+  // Chained update in one batch: a3 -> f1 (backward relative to post-order of
+  // f1 -> a1 -> ... if needed) and c1 -> f2, where a3 reaches f2 only via f1.
+  ASSERT_IS_OK(a3->AddControlDependencyTo(f1));
+  ASSERT_IS_OK(c1->AddControlDependencyTo(f2));
+  EXPECT_FALSE(reachability->IsReachable(a3, c1));
+  reachability->UpdateMultipleInstructions({{f1, {a3}}, {f2, {c1}}});
+  EXPECT_TRUE(reachability->IsReachable(a3, f2));
+  EXPECT_TRUE(reachability->IsReachable(b1, f2));
+  EXPECT_FALSE(reachability->IsReachable(d, f2));
+  ExpectMatchesRebuiltMap(*reachability, computation, instructions);
+}
+
+TEST_F(HloReachabilityTest,
+       UpdateMultipleInstructionsMultiChunkAndBackwardEdges) {
+  // 12 independent chains of 256 instructions plus a root tuple (3073 nodes,
+  // 49 words = 6 full 8-word chunks + 1 partial tail word). Exercises
+  // non-adjacent dirty chunk runs, partial tail chunks, backward control edges
+  // that re-queue already-popped rows, no-op batches, and multiple calls.
+  constexpr int kNumChains = 12;
+  constexpr int kChainLen = 256;
+  const Shape r0f32 = ShapeUtil::MakeShape(F32, {});
+  auto builder = HloComputation::Builder(TestName());
+  std::vector<HloInstruction*> starts;
+  std::vector<HloInstruction*> ends;
+  starts.reserve(kNumChains);
+  ends.reserve(kNumChains);
+  for (int c = 0; c < kNumChains; ++c) {
+    HloInstruction* cur = builder.AddInstruction(
+        HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(c)));
+    starts.push_back(cur);
+    for (int i = 1; i < kChainLen; ++i) {
+      cur = builder.AddInstruction(
+          HloInstruction::CreateUnary(r0f32, HloOpcode::kNegate, cur));
+    }
+    ends.push_back(cur);
+  }
+  HloInstruction* root =
+      builder.AddInstruction(HloInstruction::CreateTuple(ends));
+  auto module = CreateNewVerifiedModule();
+  HloComputation* computation =
+      module->AddEntryComputation(builder.Build(root));
+  auto reachability = HloReachabilityMap::Build(computation);
+
+  std::vector<HloInstruction*> sampled = starts;
+  sampled.insert(sampled.end(), ends.begin(), ends.end());
+  sampled.push_back(root);
+
+  const std::vector<std::vector<std::pair<int, int>>> rounds = {
+      // Non-adjacent chunks with a gap into chain 6, adjacent chunks into
+      // chain 7, and partial tail chunk (chain 11) backward into chain 8.
+      {{0, 6}, {4, 6}, {2, 7}, {3, 7}, {11, 8}},
+      // Backward edges re-queuing chain 1 and cascading into chain 9.
+      {{6, 1}, {1, 9}, {8, 0}},
+      // Redundant edges already implied by transitive closure (no-op round).
+      {{0, 6}, {11, 9}},
+      // Follow-up update verifying clean scratch state after a no-op round.
+      {{5, 10}, {10, 2}},
+  };
+  for (const auto& edges : rounds) {
+    absl::flat_hash_map<const HloInstruction*,
+                        absl::flat_hash_set<const HloInstruction*>>
+        to_update;
+    for (const auto& [from, to] : edges) {
+      ASSERT_IS_OK(ends[from]->AddControlDependencyTo(starts[to]));
+      to_update[starts[to]].insert(ends[from]);
+    }
+    reachability->UpdateMultipleInstructions(to_update);
+    ExpectMatchesRebuiltMap(*reachability, computation, sampled);
+  }
+}
+
+TEST_F(HloReachabilityTest, UpdateMultipleInstructionsAfterReplace) {
+  Shape r0f32 = ShapeUtil::MakeShape(F32, {});
+  auto builder = HloComputation::Builder(TestName());
+  auto a = builder.AddInstruction(
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(1.0f)));
+  auto b = builder.AddInstruction(
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(2.0f)));
+  auto c = builder.AddInstruction(
+      HloInstruction::CreateUnary(r0f32, HloOpcode::kNegate, a));
+  auto d = builder.AddInstruction(
+      HloInstruction::CreateUnary(r0f32, HloOpcode::kExp, c));
+  auto root = builder.AddInstruction(HloInstruction::CreateTuple({b, d}));
+
+  auto module = CreateNewVerifiedModule();
+  HloComputation* computation =
+      module->AddEntryComputation(builder.Build(root));
+  auto reachability = HloReachabilityMap::Build(computation);
+
+  // Replace c with a new instruction that has a larger local_id than all
+  // initial instructions, then run UpdateMultipleInstructions through it.
+  HloInstruction* c_replacement = computation->AddInstruction(
+      HloInstruction::CreateUnary(r0f32, HloOpcode::kAbs, a));
+  ASSERT_IS_OK(c->ReplaceAllUsesWith(c_replacement));
+  reachability->Replace(c, c_replacement);
+  ASSERT_IS_OK(computation->RemoveInstruction(c));
+
+  ASSERT_IS_OK(b->AddControlDependencyTo(c_replacement));
+  reachability->UpdateMultipleInstructions({{c_replacement, {b}}});
+
+  EXPECT_TRUE(reachability->IsReachable(b, c_replacement));
+  EXPECT_TRUE(reachability->IsReachable(b, d));
+  EXPECT_TRUE(reachability->IsReachable(a, d));
+  ExpectMatchesRebuiltMap(*reachability, computation,
+                          computation->MakeInstructionPostOrder());
+}
+
 }  // namespace
 
 class HloReachabilityMapBitSetBenchmark {
@@ -475,6 +656,16 @@ class HloReachabilityMapBitSetBenchmark {
       const std::vector<std::pair<size_t, HloReachabilityMap::BitSet::Word>>&
           diff) {
     a_.OrUpdatePartial(diff);
+  }
+
+  static bool RunOrUpdateChunks(
+      std::vector<HloReachabilityMap::BitSet::Word>& dst,
+      std::vector<HloReachabilityMap::BitSet::Word>& src, size_t chunk_begin,
+      size_t chunk_end, std::vector<HloReachabilityMap::BitSet::Word>& mask) {
+    HloReachabilityMap::BitSet dst_bs(dst.data(), dst.size());
+    HloReachabilityMap::BitSet src_bs(src.data(), src.size());
+    HloReachabilityMap::BitSet mask_bs(mask.data(), mask.size());
+    return dst_bs.OrUpdateChunks(src_bs, chunk_begin, chunk_end, mask_bs);
   }
 
   std::vector<std::pair<size_t, HloReachabilityMap::BitSet::Word>> GenerateDiff(
@@ -512,6 +703,51 @@ class HloReachabilityMapBitSetBenchmark {
 };
 
 namespace {
+
+TEST_F(HloReachabilityTest, BitSetOrUpdateChunksMultiMaskWord) {
+  // 523 words = 65 full 8-word chunks + 3-word partial tail (66 chunks total,
+  // spanning 2 64-bit mask words: chunks 0..63 in mask[0], 64..65 in mask[1]).
+  constexpr size_t kNumWords = 523;
+  constexpr size_t kNumChunks = (kNumWords + 7) / 8;
+  std::vector<uint64_t> dst(kNumWords, 0);
+  std::vector<uint64_t> src(kNumWords, 0);
+  std::vector<uint64_t> mask(2, 0);
+
+  // Set bits in chunk 0, chunk 63 (MSB of mask[0]), chunk 64 (LSB of mask[1]),
+  // and chunk 65 (partial tail word 522).
+  src[0] = 0x1;
+  src[63 * 8 + 7] = 0x80;
+  src[64 * 8] = 0x4;
+  src[522] = 0x10;
+  // Already-covered bit in chunk 5 should not mark chunk 5 dirty.
+  dst[5 * 8 + 2] = 0xF;
+  src[5 * 8 + 2] = 0x3;
+
+  EXPECT_TRUE(HloReachabilityMapBitSetBenchmark::RunOrUpdateChunks(
+      dst, src, 0, kNumChunks, mask));
+  EXPECT_EQ(mask[0], (uint64_t{1} << 0) | (uint64_t{1} << 63));
+  EXPECT_EQ(mask[1], (uint64_t{1} << 0) | (uint64_t{1} << 1));
+  EXPECT_EQ(dst[0], 0x1);
+  EXPECT_EQ(dst[5 * 8 + 2], 0xF);
+  EXPECT_EQ(dst[63 * 8 + 7], 0x80);
+  EXPECT_EQ(dst[64 * 8], 0x4);
+  EXPECT_EQ(dst[522], 0x10);
+
+  // Repeating the same update produces no changes and leaves a fresh mask zero.
+  std::fill(mask.begin(), mask.end(), 0);
+  EXPECT_FALSE(HloReachabilityMapBitSetBenchmark::RunOrUpdateChunks(
+      dst, src, 0, kNumChunks, mask));
+  EXPECT_EQ(mask[0], 0);
+  EXPECT_EQ(mask[1], 0);
+
+  // Updating only the tail chunk range [65, 66) updates only the tail chunk.
+  src[520] = 0x20;
+  EXPECT_TRUE(HloReachabilityMapBitSetBenchmark::RunOrUpdateChunks(dst, src, 65,
+                                                                   66, mask));
+  EXPECT_EQ(mask[0], 0);
+  EXPECT_EQ(mask[1], uint64_t{1} << 1);
+  EXPECT_EQ(dst[520], 0x20);
+}
 
 void BM_HloReachabilityBitSetUnion(benchmark::State& state) {
   HloReachabilityMapBitSetBenchmark bm(state.range(0));
@@ -644,6 +880,135 @@ void BM_HloReachabilityBuild(benchmark::State& state) {
   }
 }
 BENCHMARK(BM_HloReachabilityBuild)->BM_ARGS;
+
+class HloReachabilityUpdateBenchmark {
+ public:
+  HloReachabilityUpdateBenchmark(int total_nodes, int num_chains,
+                                 bool diamond_layers, absl::string_view name)
+      : name_(name) {
+    Shape r0f32 = ShapeUtil::MakeShape(F32, {});
+    auto builder = HloComputation::Builder(name);
+    std::vector<HloInstruction*> starts;
+    std::vector<HloInstruction*> ends;
+    if (!diamond_layers) {
+      int chain_len = std::max(2, total_nodes / num_chains);
+      for (int c = 0; c < num_chains; ++c) {
+        HloInstruction* prev = builder.AddInstruction(
+            HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(c)));
+        for (int i = 1; i < chain_len; ++i) {
+          prev = builder.AddInstruction(
+              HloInstruction::CreateUnary(r0f32, HloOpcode::kExp, prev));
+          if (i == 1) {
+            starts.push_back(prev);
+          }
+        }
+        ends.push_back(prev);
+      }
+    } else {
+      // Build a layered diamond DAG of width `num_chains` and depth
+      // `total_nodes / num_chains` plus a separate upstream side chain, then
+      // connect the side chain to the first layer via a control edge.
+      int width = std::max(2, num_chains);
+      int depth = std::max(2, total_nodes / width);
+      HloInstruction* side = builder.AddInstruction(
+          HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(0.0f)));
+      for (int i = 1; i < 64; ++i) {
+        side = builder.AddInstruction(
+            HloInstruction::CreateUnary(r0f32, HloOpcode::kExp, side));
+      }
+      ends.push_back(side);
+      std::vector<HloInstruction*> layer(width);
+      for (int w = 0; w < width; ++w) {
+        layer[w] = builder.AddInstruction(
+            HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(w)));
+      }
+      starts.push_back(layer[0]);
+      for (int d = 1; d < depth; ++d) {
+        std::vector<HloInstruction*> next_layer(width);
+        for (int w = 0; w < width; ++w) {
+          next_layer[w] = builder.AddInstruction(HloInstruction::CreateBinary(
+              r0f32, HloOpcode::kAdd, layer[w], layer[(w + 1) % width]));
+        }
+        layer = std::move(next_layer);
+      }
+      ends.insert(ends.end(), layer.begin(), layer.end());
+    }
+    HloInstruction* root =
+        builder.AddInstruction(HloInstruction::CreateTuple(ends));
+    HloModuleConfig hlo_config;
+    module_ = std::make_unique<HloModule>(name_, hlo_config);
+    computation_ =
+        module_->AddEntryComputation(builder.Build(/*root_instruction=*/root));
+    post_order_ = computation_->MakeInstructionPostOrder();
+    operands_.reserve(post_order_.size());
+    for (const HloInstruction* instruction : post_order_) {
+      operands_.emplace_back(instruction->operands().begin(),
+                             instruction->operands().end());
+    }
+    reachability_ = HloReachabilityMap::Build(computation_);
+    if (!diamond_layers) {
+      for (int c = 0; c + 1 < num_chains; ++c) {
+        CHECK_OK(ends[c]->AddControlDependencyTo(starts[c + 1]));
+        to_update_[starts[c + 1]].insert(ends[c]);
+      }
+    } else {
+      CHECK_OK(ends[0]->AddControlDependencyTo(starts[0]));
+      to_update_[starts[0]].insert(ends[0]);
+    }
+  }
+
+  void Reset() {
+    for (size_t i = 0; i < post_order_.size(); ++i) {
+      reachability_->FastSetReachabilityToUnion(operands_[i], post_order_[i]);
+    }
+  }
+
+  void Update() { reachability_->UpdateMultipleInstructions(to_update_); }
+
+ private:
+  std::unique_ptr<HloModule> module_;
+  HloComputation* computation_;
+  std::vector<HloInstruction*> post_order_;
+  std::vector<std::vector<const HloInstruction*>> operands_;
+  std::unique_ptr<HloReachabilityMap> reachability_;
+  absl::flat_hash_map<const HloInstruction*,
+                      absl::flat_hash_set<const HloInstruction*>>
+      to_update_;
+  const std::string name_;
+};
+
+void BM_HloReachabilityUpdateMultipleInstructions(benchmark::State& state) {
+  HloReachabilityUpdateBenchmark bm(state.range(0), state.range(1),
+                                    /*diamond_layers=*/false, state.name());
+  for (auto s : state) {
+    state.PauseTiming();
+    bm.Reset();
+    state.ResumeTiming();
+    bm.Update();
+  }
+}
+BENCHMARK(BM_HloReachabilityUpdateMultipleInstructions)
+    ->Args({256, 2})
+    ->Args({1024, 8})
+    ->Args({4096, 8})
+    ->Args({16384, 8})
+    ->Args({16384, 64});
+
+void BM_HloReachabilityUpdateMultipleInstructionsDiamond(
+    benchmark::State& state) {
+  HloReachabilityUpdateBenchmark bm(state.range(0), state.range(1),
+                                    /*diamond_layers=*/true, state.name());
+  for (auto s : state) {
+    state.PauseTiming();
+    bm.Reset();
+    state.ResumeTiming();
+    bm.Update();
+  }
+}
+BENCHMARK(BM_HloReachabilityUpdateMultipleInstructionsDiamond)
+    ->Args({1024, 16})
+    ->Args({4096, 32})
+    ->Args({16384, 64});
 
 }  // namespace
 
