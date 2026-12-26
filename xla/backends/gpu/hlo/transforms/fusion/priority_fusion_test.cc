@@ -703,6 +703,88 @@ TEST_F(PriorityFusionTest, DontFuseConstantIntoFirstOperandOfScatter) {
                                     m::Broadcast(m::Constant()))));
 }
 
+TEST_F(PriorityFusionTest, DontFuseIntoAnyInPlaceOperandOfVariadicScatter) {
+  auto module = *ParseAndReturnVerifiedModule(R"(
+    HloModule test_module
+
+    combine {
+      a = f32[] parameter(0)
+      b = f32[] parameter(1)
+      u = f32[] parameter(2)
+      v = f32[] parameter(3)
+      sum = f32[] add(a, u)
+      mx = f32[] maximum(b, v)
+      ROOT out = (f32[], f32[]) tuple(sum, mx)
+    }
+
+    ENTRY FuseIntoVariadicScatter {
+      x = f32[3,2] parameter(0)
+      i = s32[2,1] parameter(1)
+      u = f32[2,2] parameter(2)
+      v = f32[2,2] parameter(3)
+      a = f32[3,2] negate(x)
+      b = f32[3,2] multiply(x, x)
+      u_add = f32[2,2] add(u, u)
+      v_add = f32[2,2] add(v, v)
+      ROOT out = (f32[3,2], f32[3,2]) scatter(a, b, i, u_add, v_add),
+          to_apply=combine,
+          update_window_dims={1},
+          inserted_window_dims={0},
+          scatter_dims_to_operand_dims={0},
+          index_vector_dim=1,
+          indices_are_sorted=true,
+          unique_indices=true
+    })");
+
+  EXPECT_THAT(priority_fusion_.Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+
+  HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_EQ(root->opcode(), HloOpcode::kFusion);
+  EXPECT_EQ(root->fusion_kind(), HloInstruction::FusionKind::kInput);
+  const auto* scatter =
+      Cast<HloScatterInstruction>(root->fused_expression_root());
+  for (const HloInstruction* scatter_operand : scatter->scatter_operands()) {
+    EXPECT_EQ(scatter_operand->opcode(), HloOpcode::kParameter)
+        << scatter->ToString();
+  }
+}
+
+TEST_F(PriorityFusionTest,
+       DontFuseProducerUsingSecondInPlaceOperandOfVariadicScatter) {
+  auto module = *ParseAndReturnVerifiedModule(R"(
+    HloModule test_module
+
+    combine {
+      a = f32[] parameter(0)
+      b = f32[] parameter(1)
+      u = f32[] parameter(2)
+      v = f32[] parameter(3)
+      sum = f32[] add(a, u)
+      mx = f32[] maximum(b, v)
+      ROOT out = (f32[], f32[]) tuple(sum, mx)
+    }
+
+    ENTRY FuseProducerReadingSecondInPlaceOperand {
+      a = f32[3,2] parameter(0)
+      b = f32[3,2] parameter(1)
+      i = s32[3,1] parameter(2)
+      u = f32[3,2] parameter(3)
+      v = f32[3,2] negate(b)
+      ROOT out = (f32[3,2], f32[3,2]) scatter(a, b, i, u, v),
+          to_apply=combine,
+          update_window_dims={1},
+          inserted_window_dims={0},
+          scatter_dims_to_operand_dims={0},
+          index_vector_dim=1,
+          indices_are_sorted=true,
+          unique_indices=true
+    })");
+
+  EXPECT_THAT(priority_fusion_.Run(module.get()),
+              absl_testing::IsOkAndHolds(false));
+}
+
 TEST_F(PriorityFusionTest, DoNotFuseReduceIntoReduceEvenIfOccupancyIsHigh) {
   constexpr absl::string_view kHlo = R"(
     HloModule test_module

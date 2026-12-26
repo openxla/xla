@@ -626,22 +626,24 @@ FusionDecision CanEmitInputFusedScatter(const HloInstruction& producer,
     return FusionDecision::Allow();
   }
 
-  const HloInstruction* inplace_operand;
-  if (consumer.opcode() == HloOpcode::kFusion) {
-    const HloInstruction* scatter = consumer.fused_expression_root();
-    CHECK_EQ(scatter->opcode(), HloOpcode::kScatter);
-    CHECK_EQ(scatter->operand(0)->opcode(), HloOpcode::kParameter);
-    inplace_operand = consumer.operand(scatter->operand(0)->parameter_number());
-  } else {
-    inplace_operand = consumer.operand(0);
-  }
-  if (inplace_operand == &producer) {
-    return FusionDecision::Forbid(
-        "do not fuse into the in-place operand of scatter");
-  }
-  if (absl::c_linear_search(producer.operands(), inplace_operand)) {
-    return FusionDecision::Forbid(
-        "Producer uses the in-place operand of a scatter");
+  const HloScatterInstruction* scatter =
+      consumer.opcode() == HloOpcode::kFusion
+          ? Cast<HloScatterInstruction>(consumer.fused_expression_root())
+          : Cast<HloScatterInstruction>(&consumer);
+  for (const HloInstruction* scatter_operand : scatter->scatter_operands()) {
+    const HloInstruction* inplace_operand = scatter_operand;
+    if (consumer.opcode() == HloOpcode::kFusion) {
+      CHECK_EQ(scatter_operand->opcode(), HloOpcode::kParameter);
+      inplace_operand = consumer.operand(scatter_operand->parameter_number());
+    }
+    if (inplace_operand == &producer) {
+      return FusionDecision::Forbid(
+          "do not fuse into the in-place operand of scatter");
+    }
+    if (absl::c_linear_search(producer.operands(), inplace_operand)) {
+      return FusionDecision::Forbid(
+          "Producer uses the in-place operand of a scatter");
+    }
   }
   return FusionDecision::Allow();
 }
