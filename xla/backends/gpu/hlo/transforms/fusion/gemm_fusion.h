@@ -42,7 +42,8 @@ class GemmFusion : public HloModulePass {
   // pipeline stages.
   // Note: This has been tuned specifically for GEMMs, where pipelining with
   // more than 4 stages has been shown to rarely be practical.
-  // Note: The limit doesn't apply to the epilogue of the fusion.
+  // Note: The limit doesn't apply to scalar parameters or the epilogue of
+  // the fusion.
   static constexpr int kMaxParameterPerDotOperand = 4;
 
  protected:

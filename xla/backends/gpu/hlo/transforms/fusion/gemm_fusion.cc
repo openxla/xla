@@ -238,17 +238,23 @@ bool IsOutputWorthFusing(const HloInstruction& hlo) {
          input_minus_output_bytes.value() >= -kIoToleranceBytes;
 }
 
-// Tells how many new parameters does a fusion gain by fusing the operation as
-// an input.
-int64_t NumAddedParameters(const HloInstruction& hlo) {
+// Tells how many new non-scalar parameters a fusion gains by fusing the
+// operation as an input.
+int64_t NumAddedNonScalarParameters(const HloInstruction& hlo) {
   // Non-scalar constant is equivalent to a parameter: one input, one output.
   if (hlo.opcode() == HloOpcode::kParameter ||
       (hlo.opcode() == HloOpcode::kConstant &&
        !ShapeUtil::IsScalar(hlo.shape()))) {
     return 0;
   }
-  // All other instructions add all own inputs and remove own single output.
-  return hlo.operand_count() - 1;
+  // All other instructions add all non-scalar inputs and remove own single
+  // output if it is non-scalar.
+  int64_t num_non_scalar_operands =
+      absl::c_count_if(hlo.operands(), [](const HloInstruction* op) {
+        return !ShapeUtil::IsScalar(op->shape());
+      });
+  int64_t removed_output = ShapeUtil::IsScalar(hlo.shape()) ? 0 : 1;
+  return num_non_scalar_operands - removed_output;
 }
 
 // Holds all information necessary to insert a fusion computation into the
@@ -1139,8 +1145,13 @@ FusionDecision ShouldFuseOperand(HloInstruction* operand,
                                  const HloInstruction& original_operand,
                                  HloInstruction* fusion,
                                  const std::optional<TrackerInfo>& tracker) {
-  int parameter_count = fusion->operand_count() + NumAddedParameters(*operand);
-  if (parameter_count > GemmFusion::kMaxParameterPerDotOperand * 2) {
+  int64_t non_scalar_parameter_count =
+      absl::c_count_if(fusion->operands(),
+                       [](const HloInstruction* op) {
+                         return !ShapeUtil::IsScalar(op->shape());
+                       }) +
+      NumAddedNonScalarParameters(*operand);
+  if (non_scalar_parameter_count > GemmFusion::kMaxParameterPerDotOperand * 2) {
     return FusionDecision::Forbid("Too many parameters.");
   }
   switch (operand->opcode()) {
