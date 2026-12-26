@@ -284,6 +284,95 @@ tsl::Executor* absl_nullable TilingSearchExecutor(
   return thread_pool->AsExecutor();
 }
 
+// Identifies a producer-consumer merge including operand sharing across
+// producer and consumer, so cached runtime estimates are reused only across
+// merges with identical structure and memory-access aliasing.
+struct ExactFusionKey {
+  int64_t producer_id;
+  int64_t consumer_id;
+  bool use_multi_output_fusion;
+  // Encodes `producer->operands()` followed by `consumer->operands()`.
+  // Uses -1 when a consumer operand equals `producer`, and 0, 1, ... by first
+  // appearance of each distinct raw `const HloInstruction*` external operand.
+  // External `kGetTupleElement` instructions are not unwrapped, matching
+  // `ResolveOperand`.
+  absl::InlinedVector<int64_t, 8> operand_sharing;
+
+  bool operator==(const ExactFusionKey& other) const = default;
+
+  template <typename H>
+  friend H AbslHashValue(H h, const ExactFusionKey& k) {
+    return H::combine(std::move(h), k.producer_id, k.consumer_id,
+                      k.use_multi_output_fusion, k.operand_sharing);
+  }
+};
+
+struct CachedTiledRunTimeData {
+  TiledRunTimeDataOrError result;
+  size_t expected_output_count = 0;
+  std::optional<ExactFusionKey> exact_key;
+  int64_t search_producer_id = -1;
+  int64_t search_consumer_id = -1;
+};
+
+struct SelectedTiledRunTimeData {
+  TiledRunTimeData tiled_runtime_data;
+  size_t expected_output_count = 0;
+  std::optional<ExactFusionKey> cached_exact_key;
+  bool is_own_search = false;
+};
+
+struct PendingTritonRuntime {
+  const HloInstruction* fusion_instruction = nullptr;
+  EstimateRunTimeData runtime_data;
+  size_t expected_output_count = 0;
+  uint64_t expected_backend_config_content_id = 0;
+};
+
+// Returns true if `instr` is an unfused dynamic-index op with a constant index
+// operand. `GetDynamicIndexOffsetExprs` folds constant index operands before
+// `Fuse`, whereas `Fuse` turns them into `kParameter` runtime variables.
+bool HasConstantDynamicIndexOperand(const HloInstruction& instr) {
+  if (instr.opcode() == HloOpcode::kFusion) {
+    return false;
+  }
+  const auto* dynamic_index = DynCast<HloDynamicIndexInstruction>(&instr);
+  if (dynamic_index == nullptr) {
+    return false;
+  }
+  return absl::c_any_of(
+      dynamic_index->index_operands(),
+      [](const HloInstruction* operand) { return operand->IsConstant(); });
+}
+
+absl::InlinedVector<int64_t, 8> BuildOperandSharing(
+    const HloInstruction* producer, const HloInstruction* consumer) {
+  absl::InlinedVector<int64_t, 8> operand_sharing;
+  operand_sharing.reserve(producer->operand_count() +
+                          consumer->operand_count());
+  absl::InlinedVector<const HloInstruction*, 8> seen_external_operands;
+  auto get_external_id = [&](const HloInstruction* operand) -> int64_t {
+    auto it = absl::c_find(seen_external_operands, operand);
+    if (it != seen_external_operands.end()) {
+      return std::distance(seen_external_operands.begin(), it);
+    }
+    int64_t id = seen_external_operands.size();
+    seen_external_operands.push_back(operand);
+    return id;
+  };
+  for (const HloInstruction* operand : producer->operands()) {
+    operand_sharing.push_back(get_external_id(operand));
+  }
+  for (const HloInstruction* operand : consumer->operands()) {
+    if (operand == producer) {
+      operand_sharing.push_back(-1);
+    } else {
+      operand_sharing.push_back(get_external_id(operand));
+    }
+  }
+  return operand_sharing;
+}
+
 // An implementation of FusionQueue that determines whether to fuse instructions
 // according to a cost model, and chooses the next fusion candidate according to
 // dynamically updated priorities. The elements in the queue are producer nodes
@@ -615,7 +704,8 @@ class PriorityFusionQueue {
                            HloInstruction* original_producer,
                            HloInstruction* original_consumer,
                            int64_t original_consumer_operand_index,
-                           int64_t original_consumer_unique_id) {
+                           int64_t original_consumer_unique_id,
+                           std::optional<ExactFusionKey> exact_key) {
     bool creates_multi_output_fusion = false;
     {
       absl::MutexLock lock(preferred_consumer_mutex_);
@@ -628,6 +718,7 @@ class PriorityFusionQueue {
           fusion, original_producer, original_consumer,
           original_consumer_operand_index, creates_multi_output_fusion);
     }
+    UpdateExactInstructionId(fusion, std::move(exact_key));
 
     if (fusion_process_dump_) {
       auto* fusion_step =
@@ -704,6 +795,7 @@ class PriorityFusionQueue {
 
   // Removes data for the instruction.
   void RemoveInstruction(HloInstruction* instruction) {
+    exact_instruction_ids_.erase(instruction);
     to_update_priority_.erase(instruction);
     updated_fusions_.erase(instruction);
 
@@ -717,11 +809,13 @@ class PriorityFusionQueue {
     preferred_consumer_.erase(instruction);
   }
 
-  // Returns a map from consumer to BlockLevelParameters. This is used to
-  // determine if a producer-consumer fusion is a Triton fusion.
-  absl::flat_hash_map<const HloInstruction*, BlockLevelParameters>
-  GetCurrentBlockLevelParametersMap(bool use_multi_output_fusion) {
-    absl::flat_hash_map<const HloInstruction*, BlockLevelParameters> result;
+  // Returns a map from consumer to its selected Triton tiling data. This is
+  // used to determine if a producer-consumer fusion is a Triton fusion and
+  // whether its precomputed runtime estimate can be reused after `Fuse`.
+  absl::flat_hash_map<const HloInstruction*, SelectedTiledRunTimeData>
+  GetCurrentTiledRunTimeDataMap(bool use_multi_output_fusion) {
+    absl::flat_hash_map<const HloInstruction*, SelectedTiledRunTimeData> result;
+    const int64_t producer_unique_id = current_producer()->unique_id();
 
     for (const HloInstruction* consumer : current_consumers()) {
       FusionDeduplicationCache::FusionId id;
@@ -734,14 +828,58 @@ class PriorityFusionQueue {
       absl::MutexLock lock(tiled_run_time_data_cache_mutex_);
       auto tiled_rt_data_it = tiled_run_time_data_cache_.find(id);
       if (tiled_rt_data_it != tiled_run_time_data_cache_.end()) {
+        const CachedTiledRunTimeData& cached = tiled_rt_data_it->second;
         if (const auto* tiled_rt_data =
-                std::get_if<TiledRunTimeData>(&tiled_rt_data_it->second)) {
-          result.insert({consumer, tiled_rt_data->block_level_parameters});
+                std::get_if<TiledRunTimeData>(&cached.result)) {
+          bool is_own_search =
+              cached.search_producer_id == producer_unique_id &&
+              cached.search_consumer_id == consumer->unique_id();
+          result.emplace(
+              consumer,
+              SelectedTiledRunTimeData{
+                  /*tiled_runtime_data=*/*tiled_rt_data,
+                  /*expected_output_count=*/cached.expected_output_count,
+                  /*cached_exact_key=*/cached.exact_key,
+                  /*is_own_search=*/is_own_search});
         }
       }
     }
 
     return result;
+  }
+
+  std::optional<ExactFusionKey> ComputeExactFusionKey(
+      const HloInstruction* producer, const HloInstruction* consumer,
+      bool use_multi_output_fusion) {
+    if (HasConstantDynamicIndexOperand(*producer) ||
+        HasConstantDynamicIndexOperand(*consumer)) {
+      return std::nullopt;
+    }
+    auto [producer_id, consumer_id] =
+        GetExactInstructionIds(producer, consumer);
+    return ExactFusionKey{
+        /*producer_id=*/producer_id,
+        /*consumer_id=*/consumer_id,
+        /*use_multi_output_fusion=*/use_multi_output_fusion,
+        /*operand_sharing=*/BuildOperandSharing(producer, consumer)};
+  }
+
+  absl::Status StoreTritonRunTimes(
+      absl::Span<const PendingTritonRuntime> pending_runtimes) {
+    for (const PendingTritonRuntime& pending : pending_runtimes) {
+      ABSL_RETURN_IF_ERROR(combined_gpu_performance_model_
+                               .StoreTritonRunTimeIfUnchanged(
+                                   *pending.fusion_instruction,
+                                   pending.runtime_data,
+                                   pending.expected_output_count,
+                                   pending.expected_backend_config_content_id)
+                               .status());
+    }
+    return absl::OkStatus();
+  }
+
+  int64_t triton_instruction_estimate_count() const {
+    return combined_gpu_performance_model_.triton_instruction_estimate_count();
   }
 
   HloInstruction* current_producer() { return current_producer_; }
@@ -901,6 +1039,40 @@ class PriorityFusionQueue {
     return FusionDecision::Allow();
   }
 
+  std::pair<int64_t, int64_t> GetExactInstructionIds(
+      const HloInstruction* producer, const HloInstruction* consumer) {
+    auto producer_it = exact_instruction_ids_.find(producer);
+    auto consumer_it = exact_instruction_ids_.find(consumer);
+    if (producer_it != exact_instruction_ids_.end() &&
+        consumer_it != exact_instruction_ids_.end()) {
+      return {producer_it->second, consumer_it->second};
+    }
+    absl::MutexLock lock(fusion_deduplication_cache_mutex_);
+    int64_t producer_id =
+        producer_it != exact_instruction_ids_.end()
+            ? producer_it->second
+            : fusion_deduplication_cache_.GetInstructionId(producer);
+    int64_t consumer_id =
+        consumer_it != exact_instruction_ids_.end()
+            ? consumer_it->second
+            : fusion_deduplication_cache_.GetInstructionId(consumer);
+    return {producer_id, consumer_id};
+  }
+
+  void UpdateExactInstructionId(const HloInstruction* fusion,
+                                std::optional<ExactFusionKey> exact_key) {
+    if (!exact_key.has_value()) {
+      exact_instruction_ids_[fusion] = next_exact_instruction_id_--;
+      return;
+    }
+    auto [it, inserted] =
+        exact_fusion_id_map_.emplace(*exact_key, next_exact_instruction_id_);
+    if (inserted) {
+      --next_exact_instruction_id_;
+    }
+    exact_instruction_ids_[fusion] = it->second;
+  }
+
   [[nodiscard]] tsl::Future<TiledRunTimeDataOrError>
   GetTiledRunTimeDataCachedAsync(const HloInstruction* producer,
                                  const HloInstruction* consumer,
@@ -916,7 +1088,7 @@ class PriorityFusionQueue {
 
       auto it = tiled_run_time_data_cache_.find(fusion_id);
       if (it != tiled_run_time_data_cache_.end()) {
-        return it->second;
+        return it->second.result;
       }
     }
 
@@ -924,6 +1096,11 @@ class PriorityFusionQueue {
         HloFusionAdaptor::ForProducerConsumer(producer, consumer,
                                               use_multi_output_fusion);
     const HloFusionAdaptor& fusion_ref = *fusion;
+    const size_t expected_output_count = fusion_ref.GetRoots().size();
+    std::optional<ExactFusionKey> exact_key =
+        ComputeExactFusionKey(producer, consumer, use_multi_output_fusion);
+    const int64_t search_producer_id = producer->unique_id();
+    const int64_t search_consumer_id = consumer->unique_id();
 
     auto [promise, future] = tsl::MakePromise<TiledRunTimeDataOrError>();
 
@@ -936,7 +1113,9 @@ class PriorityFusionQueue {
     // the adaptor by reference; it has to outlive the future it returns.
     combined_gpu_performance_model_
         .TryFindBestTilingForFusionAsync(fusion_ref, tiling_search_executor_)
-        .OnReady([this, fusion_id, fusion = std::move(fusion),
+        .OnReady([this, fusion_id, expected_output_count,
+                  exact_key = std::move(exact_key), search_producer_id,
+                  search_consumer_id, fusion = std::move(fusion),
                   promise = std::move(promise)](
                      const absl::StatusOr<TiledRunTimeDataOrError>&
                          result_or_status) mutable {
@@ -961,8 +1140,13 @@ class PriorityFusionQueue {
 
           {
             absl::MutexLock lock(tiled_run_time_data_cache_mutex_);
-            tiled_run_time_data_cache_.emplace(fusion_id,
-                                               tiled_run_time_data_or_error);
+            tiled_run_time_data_cache_.emplace(
+                fusion_id, CachedTiledRunTimeData{
+                               /*result=*/tiled_run_time_data_or_error,
+                               /*expected_output_count=*/expected_output_count,
+                               /*exact_key=*/std::move(exact_key),
+                               /*search_producer_id=*/search_producer_id,
+                               /*search_consumer_id=*/search_consumer_id});
           }
           promise.Set(std::move(tiled_run_time_data_or_error));
         });
@@ -1523,10 +1707,19 @@ class PriorityFusionQueue {
   absl::Mutex can_fuse_cache_mutex_;
 
   absl::flat_hash_map<FusionDeduplicationCache::FusionId,
-                      TiledRunTimeDataOrError>
+                      CachedTiledRunTimeData>
       tiled_run_time_data_cache_
           ABSL_GUARDED_BY(tiled_run_time_data_cache_mutex_);
   absl::Mutex tiled_run_time_data_cache_mutex_;
+
+  // Bottom-up exact instruction IDs for fusions created or modified in this
+  // pass. Written only on the main thread in `OnFusingInstruction` and
+  // `RemoveInstruction`; read-only from worker threads during
+  // `ComputePriorities`. Negative IDs remain disjoint from non-negative
+  // `FusionDeduplicationCache::InstructionId` values.
+  absl::flat_hash_map<const HloInstruction*, int64_t> exact_instruction_ids_;
+  absl::flat_hash_map<ExactFusionKey, int64_t> exact_fusion_id_map_;
+  int64_t next_exact_instruction_id_ = -1;
 
   // Cache for `FusionFitsInBudget` to avoid recomputing expensive properties
   // like shared memory usage or number of unnested reductions of fusion nodes.
@@ -1626,6 +1819,12 @@ absl::StatusOr<bool> PriorityFusion::RunImpl(
       FusionDeduplicationCache::Create(*module, IsFusible);
 
   bool changed = false;
+  last_run_triton_estimate_count_ = 0;
+  int64_t total_queue_init_estimates = 0;
+  int64_t own_search_reuse_count = 0;
+  int64_t dedup_hit_reuse_count = 0;
+  int64_t key_mismatch_count = 0;
+  int64_t dynamic_index_opt_out_count = 0;
   for (auto* computation : fusible_computations) {
     CHECK(!computation->IsFusionComputation());
 
@@ -1636,6 +1835,8 @@ absl::StatusOr<bool> PriorityFusion::RunImpl(
             fusion_process_dump_.get(), thread_pool_, mlir_context_,
             fusion_analysis_cache_, fusion_deduplication_cache,
             triton_heroless_fusion_enabled, alias_info_, mlir_context_pool_));
+    total_queue_init_estimates +=
+        fusion_queue->triton_instruction_estimate_count();
 
     while (fusion_queue->DequeueNextProducer()) {
       auto producer = fusion_queue->current_producer();
@@ -1646,10 +1847,10 @@ absl::StatusOr<bool> PriorityFusion::RunImpl(
       bool use_multi_output_fusion = preferred_consumer.has_value();
       int64_t pre_fusion_producer_id = producer->unique_id();
       absl::flat_hash_set<int64_t> pre_fusion_consumer_ids;
-      absl::flat_hash_map<const HloInstruction*, BlockLevelParameters>
-          block_level_parameters_map =
-              fusion_queue->GetCurrentBlockLevelParametersMap(
-                  use_multi_output_fusion);
+      absl::flat_hash_map<const HloInstruction*, SelectedTiledRunTimeData>
+          tiled_runtime_data_map = fusion_queue->GetCurrentTiledRunTimeDataMap(
+              use_multi_output_fusion);
+      absl::InlinedVector<PendingTritonRuntime, 2> pending_triton_runtimes;
 
       for (auto* consumer : consumers) {
         // Don't fuse into single bitcasts. We ignore them in the check
@@ -1665,22 +1866,46 @@ absl::StatusOr<bool> PriorityFusion::RunImpl(
                 << producer->name() << "(" << producer << ")";
 
         int64_t consumer_operand_index = consumer->operand_index(producer);
+        std::optional<ExactFusionKey> exact_key =
+            fusion_queue->ComputeExactFusionKey(producer, consumer,
+                                                use_multi_output_fusion);
 
         fusion_queue->PreFusion(producer, consumer);
         int64_t consumer_pre_fusion_id = consumer->unique_id();
         pre_fusion_consumer_ids.insert(consumer_pre_fusion_id);
         auto fusion_instruction =
             Fuse(producer, consumer, use_multi_output_fusion);
-        auto backend_config_it = block_level_parameters_map.find(consumer);
-        if (backend_config_it != block_level_parameters_map.end()) {
-          ABSL_RETURN_IF_ERROR(fusion_instruction->set_backend_config(
-              GetTritonGpuBackendConfig(backend_config_it->second)));
+        auto tiled_data_it = tiled_runtime_data_map.find(consumer);
+        if (tiled_data_it != tiled_runtime_data_map.end()) {
+          const SelectedTiledRunTimeData& selected = tiled_data_it->second;
+          ABSL_RETURN_IF_ERROR(
+              fusion_instruction->set_backend_config(GetTritonGpuBackendConfig(
+                  selected.tiled_runtime_data.block_level_parameters)));
           fusion_instruction->set_fusion_kind(
               HloInstruction::FusionKind::kCustom);
+          if (!exact_key.has_value()) {
+            ++dynamic_index_opt_out_count;
+          } else if (selected.cached_exact_key != exact_key) {
+            ++key_mismatch_count;
+          } else {
+            if (selected.is_own_search) {
+              ++own_search_reuse_count;
+            } else {
+              ++dedup_hit_reuse_count;
+            }
+            if (reuse_triton_runtime_estimate_) {
+              pending_triton_runtimes.push_back(PendingTritonRuntime{
+                  /*fusion_instruction=*/fusion_instruction,
+                  /*runtime_data=*/selected.tiled_runtime_data.runtime_data,
+                  /*expected_output_count=*/selected.expected_output_count,
+                  /*expected_backend_config_content_id=*/
+                  fusion_instruction->backend_config_content_id()});
+            }
+          }
         }
-        fusion_queue->OnFusingInstruction(fusion_instruction, producer,
-                                          consumer, consumer_operand_index,
-                                          consumer_pre_fusion_id);
+        fusion_queue->OnFusingInstruction(
+            fusion_instruction, producer, consumer, consumer_operand_index,
+            consumer_pre_fusion_id, std::move(exact_key));
 
         changed = true;
       }
@@ -1704,8 +1929,12 @@ absl::StatusOr<bool> PriorityFusion::RunImpl(
       for (auto consumer_id : pre_fusion_consumer_ids) {
         fusion_analysis_cache_.Invalidate(consumer_id);
       }
+      ABSL_RETURN_IF_ERROR(
+          fusion_queue->StoreTritonRunTimes(pending_triton_runtimes));
       ABSL_RETURN_IF_ERROR(fusion_queue->UpdatePriorities());
     }
+    last_run_triton_estimate_count_ +=
+        fusion_queue->triton_instruction_estimate_count();
 
     // Fuse all constants.
     std::vector<HloInstruction*> constants;
@@ -1732,6 +1961,15 @@ absl::StatusOr<bool> PriorityFusion::RunImpl(
       }
     }
   }
+
+  VLOG(2) << "PriorityFusion Triton standalone estimates: total="
+          << last_run_triton_estimate_count_
+          << ", queue_init=" << total_queue_init_estimates << ", post_fuse="
+          << (last_run_triton_estimate_count_ - total_queue_init_estimates)
+          << ", own_search_reuse=" << own_search_reuse_count
+          << ", dedup_hit_reuse=" << dedup_hit_reuse_count
+          << ", key_mismatch=" << key_mismatch_count
+          << ", dynamic_index_opt_out=" << dynamic_index_opt_out_count;
 
   // FusionAnalysis cache uses unique_id as key. IDs are only unique inside one
   // module. It's important to fully clear the cache if the same instance of the

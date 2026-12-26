@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_HLO_TRANSFORMS_FUSION_PRIORITY_FUSION_H_
 #define XLA_BACKENDS_GPU_HLO_TRANSFORMS_FUSION_PRIORITY_FUSION_H_
 
+#include <cstdint>
 #include <memory>
 #include <utility>
 
@@ -110,6 +111,8 @@ class PriorityFusion : public HloModulePass {
       const absl::flat_hash_set<absl::string_view>& execution_threads) override;
 
  private:
+  friend class PriorityFusionTestPeer;
+
   // Consumes a unit of compiler fuel and returns true if we should
   // continue with the transformation.
   bool ConsumeFuel(HloInstruction* producer, HloInstruction* consumer);
@@ -136,6 +139,15 @@ class PriorityFusion : public HloModulePass {
   // Currently passed to the cost model to conduct parallel tiling evaluation.
   // If null, this evaluation is done serially.
   MlirContextPool* mlir_context_pool_ = nullptr;
+
+  // Controls whether selected Triton runtime estimates are reused in
+  // `GpuPerformanceModelCache` after `Fuse`. Configurable via
+  // `PriorityFusionTestPeer` for tests comparing reuse on vs. off.
+  bool reuse_triton_runtime_estimate_ = true;
+
+  // Total cache-miss Triton standalone estimates computed in the most recent
+  // `RunImpl` call.
+  int64_t last_run_triton_estimate_count_ = 0;
 };
 
 }  // namespace gpu
