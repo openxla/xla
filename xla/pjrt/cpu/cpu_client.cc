@@ -45,6 +45,7 @@ limitations under the License.
 #include "riegeli/bytes/reader.h"
 #include "riegeli/messages/parse_message.h"
 #include "tsl/platform/denormal.h"
+#include "tsl/platform/numa.h"
 #include "tsl/platform/setround.h"
 #include "tsl/profiler/lib/traceme.h"
 #include "xla/array.h"
@@ -530,7 +531,13 @@ PjRtCpuRawClient::PjRtCpuRawClient(
           tsl::Env::Default(), "XLAExecute", num_threads, GetThreadOptions())),
       async_work_runner_(std::make_unique<ThreadPoolAsyncWorkRunner>(
           tsl::Env::Default(), "XLAPjRtCpuClient", num_threads,
-          GetThreadOptions())) {
+          GetThreadOptions())),
+      linearize_work_runners_(
+          std::make_unique<LinearizeWorkRunners>(std::min<size_t>(
+              num_threads,
+              LinearizeWorkRunners::kDefaultMaxThreadsPerNumaNode))),
+      linearize_work_runner_(
+          linearize_work_runners_->Get(tsl::port::kNUMANoAffinity)) {
   if (host_memory_allocator_ != nullptr) {
     allocator_ =
         std::make_shared<CustomAllocator>(host_memory_allocator_.get());
@@ -563,7 +570,18 @@ PjRtCpuRawClient::PjRtCpuRawClient(
   }
 }
 
-PjRtCpuRawClient::~PjRtCpuRawClient() = default;
+void PjRtCpuRawClient::Quiesce() {
+  // Drain execution and async dispatch tasks before draining the linearization
+  // pools (whose tasks may post completions back to async_work_runner()), then
+  // drain those completions. Callers must not rely on completions chaining
+  // further host transfers during teardown.
+  execute_work_runner_->Quiesce();
+  async_work_runner_->Quiesce();
+  linearize_work_runners_->Quiesce();
+  async_work_runner_->Quiesce();
+}
+
+PjRtCpuRawClient::~PjRtCpuRawClient() { PjRtCpuRawClient::Quiesce(); }
 
 PjRtPluginAttributes GetDefaultCpuPluginAttributes() {
   PjRtPluginAttributes attrs;
@@ -1194,7 +1212,7 @@ absl::StatusOr<PjRtRawBufferRef> PjRtCpuRawClient::ImportForeignMemory(
   }
   return CpuRawBuffer::ImportForeignMemory(
       device_ptr, ToAnyInvocable(std::move(on_delete_callback)), size,
-      memory_space, is_mutable, async_work_runner());
+      memory_space, is_mutable, async_work_runner(), linearize_work_runner());
 }
 
 absl::StatusOr<PjRtRawBufferRef> PjRtCpuRawClient::AllocateRawBuffer(
@@ -1208,7 +1226,8 @@ absl::StatusOr<PjRtRawBufferRef> PjRtCpuRawClient::AllocateRawBuffer(
     return SwapRawBuffer::Allocate(this, memory_space, on_device_bytes_count);
   }
   return xla::CpuRawBuffer::Allocate(memory_space, on_device_bytes_count,
-                                     async_work_runner(), *allocator_);
+                                     async_work_runner(),
+                                     linearize_work_runner(), *allocator_);
 }
 
 absl::StatusOr<PjRtRawBufferRef> PjRtCpuRawClient::AllocateRawBufferForExecute(
@@ -1218,10 +1237,10 @@ absl::StatusOr<PjRtRawBufferRef> PjRtCpuRawClient::AllocateRawBufferForExecute(
     return InvalidArgument(
         "Cannot allocate swap memory space buffer for execution.");
   }
-  return tsl::MakeRef<CpuRawBuffer>(memory_space,
-                                    CpuDeviceMemory::CreateDelayedMemory(),
-                                    on_device_bytes_count,
-                                    /*is_mutable=*/true, async_work_runner());
+  return tsl::MakeRef<CpuRawBuffer>(
+      memory_space, CpuDeviceMemory::CreateDelayedMemory(),
+      on_device_bytes_count,
+      /*is_mutable=*/true, async_work_runner(), linearize_work_runner());
 }
 
 absl::StatusOr<
@@ -1235,7 +1254,8 @@ PjRtCpuRawClient::CreateRawBufferChannel(PJRT_Memory* memory_space,
   auto buffer_promise = tsl::MakeIndirectAsyncValue();
   auto raw_buffer = tsl::MakeRef<CpuRawBuffer>(
       memory_space, tsl::AsyncValueRef<CpuDeviceMemory>(buffer_promise),
-      on_device_bytes_count, /*is_mutable=*/true, async_work_runner());
+      on_device_bytes_count, /*is_mutable=*/true, async_work_runner(),
+      linearize_work_runner());
 
   auto buffer_promise_cb =
       [buffer_promise = std::move(buffer_promise), memory_space](

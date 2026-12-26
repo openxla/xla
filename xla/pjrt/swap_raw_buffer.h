@@ -84,12 +84,14 @@ class SwapRawBuffer : public CommonPjRtRawBufferImpl {
       PJRT_Memory* memory_space, size_t on_device_bytes_count,
       HostMemoryAllocator* allocator, int numa_node,
       std::optional<LocalDeviceId> local_device_id,
-      AsyncWorkRunner* async_work_runner);
+      AsyncWorkRunner* async_work_runner,
+      AsyncWorkRunner* host_copy_runner = nullptr);
 
   SwapRawBuffer(PJRT_Memory* memory_space,
                 tsl::AsyncValueRef<SwapChunkStorage> storage,
                 int64_t slice_offset, size_t byte_size,
-                AsyncWorkRunner* async_work_runner);
+                AsyncWorkRunner* async_work_runner,
+                AsyncWorkRunner* host_copy_runner = nullptr);
 
   PJRT_Memory* c_memory_space() const override { return memory_space_; }
 
@@ -185,8 +187,10 @@ class SwapRawBuffer : public CommonPjRtRawBufferImpl {
   int64_t slice_offset_;
   // Logical byte size of this raw buffer (or slice).
   size_t byte_size_;
-  // Executor used to run asynchronous host copy tasks.
+  // Executor used for DMA dispatch, small copies, and completion callbacks.
   AsyncWorkRunner* async_work_runner_;
+  // Executor used for large host-to-host copies.
+  AsyncWorkRunner* host_copy_runner_;
 };
 
 }  // namespace xla

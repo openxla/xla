@@ -1182,6 +1182,11 @@ const PJRT_RawClient_FunctionTable PjRtRawClient::kRawClientVtable = {
       *out_global_device_id = result->value();
       return nullptr;
     },
+    /*get_linearize_work_runner=*/
+    +[](const PJRT_RawClient* client, int numa_node) -> PJRT_AsyncWorkRunner* {
+      return static_cast<const PjRtRawClient*>(client)->c_linearize_work_runner(
+          numa_node);
+    },
 };
 
 PjRtRawClient::PjRtRawClient() { vtable = &kRawClientVtable; }
@@ -1231,6 +1236,13 @@ PjRtAsyncWorkRunnerInterface* PjRtRawClientInterface::async_work_runner()
   return static_cast<PjRtAsyncWorkRunnerInterface*>(
       vtable->get_async_work_runner(this));
 }
+
+PjRtAsyncWorkRunnerInterface* PjRtRawClientInterface::linearize_work_runner(
+    int numa_node) const {
+  return static_cast<PjRtAsyncWorkRunnerInterface*>(
+      vtable->get_linearize_work_runner(this, numa_node));
+}
+
 PjRtEventTracker* PjRtRawClientInterface::event_tracker() const {
   if (const auto* cpp = down_cast<PjRtRawClient>()) {
     return cpp->event_tracker();
