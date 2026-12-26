@@ -48,6 +48,7 @@ limitations under the License.
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/platform_manager.h"
 #include "xla/stream_executor/stream.h"
+#include "xla/stream_executor/stream_executor.h"
 #include "xla/tsl/concurrency/executor.h"
 #include "xla/tsl/concurrency/future.h"
 #include "xla/tsl/platform/env.h"
@@ -199,8 +200,8 @@ struct ScopedNcclComms {
   std::vector<ncclComm_t> comms;
 };
 
-// The tests copy `float`, so an even number of row elements is copied as
-// 8-byte vectors and an odd number as 4-byte vectors.
+// A row of floats uses 16-byte vectors when its length is divisible by four,
+// 8-byte vectors for other even lengths, and 4-byte vectors for odd lengths.
 INSTANTIATE_TEST_SUITE_P(
     LaunchShapes, RaggedAllToAllKernelTest,
     ::testing::Values(
@@ -220,18 +221,39 @@ INSTANTIATE_TEST_SUITE_P(
                        /*num_outputs=*/2,
                        /*num_updates_per_output=*/1,
                        /*num_input_rows=*/8,
-                       /*num_row_elements=*/1025,
+                       /*num_row_elements=*/2049,
                        /*input_offsets=*/{4, 1},
                        /*send_sizes=*/{0, 5},
                        /*output_offsets=*/{2, 3},
                        /*block_dims=*/se::BlockDim(2, 1, 9)},
-        // 8-byte vectors and an input large enough to hit the cap on the
+        // A row with an odd number of float pairs requires 8-byte vectors.
+        KernelTestCase{"OneUpdateEightByteVectors",
+                       /*num_outputs=*/2,
+                       /*num_updates_per_output=*/1,
+                       /*num_input_rows=*/8,
+                       /*num_row_elements=*/4098,
+                       /*input_offsets=*/{0, 3},
+                       /*send_sizes=*/{3, 5},
+                       /*output_offsets=*/{1, 3},
+                       /*block_dims=*/se::BlockDim(2, 1, 9)},
+        // Each row has 2049 vectors. Odd rows start 16 bytes into a 32-byte
+        // sector, and the final stripe of each send is partial.
+        KernelTestCase{"OneUpdateSixteenByteVectors",
+                       /*num_outputs=*/2,
+                       /*num_updates_per_output=*/1,
+                       /*num_input_rows=*/8,
+                       /*num_row_elements=*/8196,
+                       /*input_offsets=*/{1, 4},
+                       /*send_sizes=*/{3, 4},
+                       /*output_offsets=*/{5, 1},
+                       /*block_dims=*/se::BlockDim(2, 1, 9)},
+        // 16-byte vectors and an input large enough to hit the cap on the
         // number of blocks.
         KernelTestCase{"OneUpdateMaxBlocks",
                        /*num_outputs=*/2,
                        /*num_updates_per_output=*/1,
                        /*num_input_rows=*/8,
-                       /*num_row_elements=*/16514,
+                       /*num_row_elements=*/66056,
                        /*input_offsets=*/{4, 1},
                        /*send_sizes=*/{0, 5},
                        /*output_offsets=*/{2, 3},
@@ -241,7 +263,7 @@ INSTANTIATE_TEST_SUITE_P(
                        /*num_outputs=*/3,
                        /*num_updates_per_output=*/1,
                        /*num_input_rows=*/8,
-                       /*num_row_elements=*/16514,
+                       /*num_row_elements=*/66056,
                        /*input_offsets=*/{0, 2, 5},
                        /*send_sizes=*/{2, 3, 3},
                        /*output_offsets=*/{6, 0, 4},
@@ -251,7 +273,7 @@ INSTANTIATE_TEST_SUITE_P(
                        /*num_outputs=*/2,
                        /*num_updates_per_output=*/6,
                        /*num_input_rows=*/64,
-                       /*num_row_elements=*/194,
+                       /*num_row_elements=*/776,
                        /*input_offsets=*/
                        {0, 5, 10, 15, 20, 25, 7, 12, 17, 22, 27, 32},
                        /*send_sizes=*/{3, 0, 10, 7, 1, 9, 10, 2, 0, 5, 8, 4},
