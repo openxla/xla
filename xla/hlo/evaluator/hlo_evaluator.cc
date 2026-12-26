@@ -6128,8 +6128,14 @@ absl::Status HloEvaluator::HandleScan(const HloInstruction* hlo) {
   std::vector<Literal> carries;
   carries.reserve(num_carries);
   for (int64_t i = 0; i < num_carries; ++i) {
-    carries.push_back(
-        GetEvaluatedLiteralFor(scan->operand(num_inputs + i)).Clone());
+    Literal init =
+        GetEvaluatedLiteralFor(scan->operand(num_inputs + i)).Clone();
+    const Shape& param_shape =
+        to_apply->parameter_instruction(num_inputs + i)->shape();
+    if (param_shape.has_layout() && !ShapeUtil::Equal(init.shape(), param_shape)) {
+      init = init.Relayout(param_shape);
+    }
+    carries.push_back(std::move(init));
   }
 
   // Determine scan loop length from the first input's scan-dim extent.
@@ -6179,6 +6185,11 @@ absl::Status HloEvaluator::HandleScan(const HloInstruction* hlo) {
       elem_shape.DeleteDimension(scan_dim);
       ABSL_ASSIGN_OR_RETURN(Literal elem,
                             slab.Reshape(elem_shape.dimensions()));
+      const Shape& param_shape = to_apply->parameter_instruction(i)->shape();
+      if (param_shape.has_layout() &&
+          !ShapeUtil::Equal(elem.shape(), param_shape)) {
+        elem = elem.Relayout(param_shape);
+      }
       input_slices.push_back(std::move(elem));
     }
 
@@ -6224,7 +6235,24 @@ absl::Status HloEvaluator::HandleScan(const HloInstruction* hlo) {
 
     // Update carries from the tail of the body result.
     for (int64_t i = 0; i < num_carries; ++i) {
-      carries[i] = std::move(body_pieces[num_outputs + i]);
+      Literal next_carry = std::move(body_pieces[num_outputs + i]);
+      const Shape& param_shape =
+          to_apply->parameter_instruction(num_inputs + i)->shape();
+      if (param_shape.has_layout() &&
+          !ShapeUtil::Equal(next_carry.shape(), param_shape)) {
+        next_carry = next_carry.Relayout(param_shape);
+      }
+      carries[i] = std::move(next_carry);
+    }
+  }
+
+  for (int64_t i = 0; i < num_carries; ++i) {
+    const Shape& carry_out_shape =
+        scan_shape.IsTuple() ? scan_shape.tuple_shapes(num_outputs + i)
+                             : scan_shape;
+    if (carry_out_shape.has_layout() &&
+        !ShapeUtil::Equal(carries[i].shape(), carry_out_shape)) {
+      carries[i] = carries[i].Relayout(carry_out_shape);
     }
   }
 
