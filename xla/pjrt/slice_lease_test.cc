@@ -25,6 +25,8 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/synchronization/notification.h"
+#include "xla/pjrt/device_event.h"
+#include "xla/tsl/concurrency/async_value_ref.h"
 #include "xla/tsl/concurrency/ref_count.h"
 #include "xla/tsl/platform/env.h"
 
@@ -33,6 +35,12 @@ namespace {
 
 using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
+using ::testing::IsEmpty;
+using ::testing::ResultOf;
+
+void* RawEvent(const PjRtDeviceEventRef& event) {
+  return event.ptr().ToC().device_event;
+}
 
 TEST(SliceLeaseTableTest, OverlappingSharedLeasesReleaseIndependently) {
   auto table = tsl::MakeRef<SliceLeaseTable>();
@@ -127,6 +135,120 @@ TEST(SliceLeaseTableTest, TableReturnsOwningTable) {
 
   EXPECT_EQ(lease->table(), table);
   EXPECT_NE(lease->table(), other);
+}
+
+TEST(SliceLeaseTableTest, GetPendingUsageEventsReturnsOnlyOverlappingPending) {
+  auto table = tsl::MakeRef<SliceLeaseTable>();
+  auto pending_av = tsl::MakeConstructedAsyncValueRef<bool>(true);
+  auto empty_av = tsl::MakeConstructedAsyncValueRef<bool>(true);
+  PjRtDeviceEventRef pending(pending_av);
+  PjRtDeviceEventRef empty_event(empty_av);
+  PjRtDeviceEventRef ready(tsl::MakeAvailableAsyncValueRef<bool>(true));
+  PjRtDeviceEventRef errored(tsl::AsyncValueRef<bool>(
+      tsl::MakeErrorAsyncValueRef(absl::CancelledError("read failed"))));
+
+  ASSERT_OK_AND_ASSIGN(tsl::RCReference<ActiveSliceLease> reader,
+                       table->AcquireShared(4, 12));
+  EXPECT_TRUE(reader->RecordPendingUsageEvents({pending, ready, errored}));
+  reader.reset();
+
+  ASSERT_OK_AND_ASSIGN(tsl::RCReference<ActiveSliceLease> empty_reader,
+                       table->AcquireShared(6, 6));
+  EXPECT_TRUE(empty_reader->RecordPendingUsageEvents({empty_event}));
+  empty_reader.reset();
+
+  EXPECT_THAT(table->GetPendingUsageEvents(0, 4), IsEmpty());
+  EXPECT_THAT(table->GetPendingUsageEvents(12, 16), IsEmpty());
+  EXPECT_THAT(table->GetPendingUsageEvents(6, 6), IsEmpty());
+  EXPECT_THAT(table->GetPendingUsageEvents(0, 8),
+              ElementsAre(ResultOf(RawEvent, RawEvent(pending))));
+  EXPECT_THAT(table->GetPendingUsageEvents(8, 16),
+              ElementsAre(ResultOf(RawEvent, RawEvent(pending))));
+
+  pending_av.SetStateConcrete();
+  EXPECT_THAT(table->GetPendingUsageEvents(4, 12), IsEmpty());
+}
+
+TEST(SliceLeaseTableTest, HasActiveLeasesTracksPendingEventsUntilAvailable) {
+  auto table = tsl::MakeRef<SliceLeaseTable>();
+  auto pending_av = tsl::MakeConstructedAsyncValueRef<bool>(true);
+  ASSERT_OK_AND_ASSIGN(tsl::RCReference<ActiveSliceLease> reader,
+                       table->AcquireShared(0, 8));
+  EXPECT_TRUE(
+      reader->RecordPendingUsageEvents({PjRtDeviceEventRef(pending_av)}));
+  reader.reset();
+
+  EXPECT_TRUE(table->HasActiveLeases());
+  pending_av.SetError(absl::CancelledError("aborted"));
+  EXPECT_FALSE(table->HasActiveLeases());
+}
+
+TEST(SliceLeaseTableTest, RecordPendingUsageEventsPrunesAtDoublingThreshold) {
+  auto table = tsl::MakeRef<SliceLeaseTable>();
+  ASSERT_OK_AND_ASSIGN(tsl::RCReference<ActiveSliceLease> reader,
+                       table->AcquireShared(0, 8));
+  auto make_pending = [] {
+    return PjRtDeviceEventRef(tsl::MakeConstructedAsyncValueRef<bool>(true));
+  };
+  auto first = tsl::MakeConstructedAsyncValueRef<bool>(true);
+  auto second = tsl::MakeConstructedAsyncValueRef<bool>(true);
+  auto kept = tsl::MakeConstructedAsyncValueRef<bool>(true);
+  PjRtDeviceEventRef ready(tsl::MakeAvailableAsyncValueRef<bool>(true));
+
+  EXPECT_TRUE(reader->RecordPendingUsageEvents({
+      PjRtDeviceEventRef(first),
+      PjRtDeviceEventRef(second),
+      PjRtDeviceEventRef(kept),
+      make_pending(),
+  }));
+  first.SetStateConcrete();
+
+  // Already-ready inputs do not trigger a prune.
+  EXPECT_TRUE(reader->RecordPendingUsageEvents({ready}));
+  EXPECT_FALSE(first.IsUnique());
+
+  // Reaching the initial threshold of 4 prunes `first` and doubles the
+  // threshold to 8 (4 live events remain after insertion).
+  EXPECT_TRUE(reader->RecordPendingUsageEvents({make_pending()}));
+  EXPECT_TRUE(first.IsUnique());
+
+  // Completing one event does not trigger a rescan until size reaches 8.
+  second.SetStateConcrete();
+  EXPECT_TRUE(reader->RecordPendingUsageEvents({
+      make_pending(),
+      make_pending(),
+      make_pending(),
+      make_pending(),
+  }));
+  EXPECT_FALSE(second.IsUnique());
+
+  EXPECT_TRUE(reader->RecordPendingUsageEvents({make_pending()}));
+  EXPECT_TRUE(second.IsUnique());
+  EXPECT_FALSE(kept.IsUnique());
+}
+
+TEST(SliceLeaseTableTest, InvalidateAllReturnsPendingEventsAndRejectsRecords) {
+  auto table = tsl::MakeRef<SliceLeaseTable>();
+  auto pending_av = tsl::MakeConstructedAsyncValueRef<bool>(true);
+  auto completed_av = tsl::MakeConstructedAsyncValueRef<bool>(true);
+  PjRtDeviceEventRef pending(pending_av);
+  PjRtDeviceEventRef completed(completed_av);
+
+  ASSERT_OK_AND_ASSIGN(tsl::RCReference<ActiveSliceLease> dropped,
+                       table->AcquireShared(0, 8));
+  EXPECT_TRUE(dropped->RecordPendingUsageEvents({pending, completed}));
+  dropped.reset();
+  ASSERT_OK_AND_ASSIGN(tsl::RCReference<ActiveSliceLease> surviving,
+                       table->AcquireShared(0, 8));
+  completed_av.SetStateConcrete();
+
+  PjRtDeviceEventRefVector drained =
+      table->InvalidateAll([](CommonPjRtBufferImpl*) {});
+
+  ASSERT_EQ(drained.size(), 1);
+  EXPECT_EQ(drained[0].ToC().device_event, RawEvent(pending));
+  EXPECT_FALSE(table->HasActiveLeases());
+  EXPECT_FALSE(surviving->RecordPendingUsageEvents({pending}));
 }
 
 TEST(SliceLeaseTableTest, InvalidateAllClearsLeasesAndRejectsNewAliases) {
