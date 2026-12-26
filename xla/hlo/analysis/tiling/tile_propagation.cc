@@ -1603,6 +1603,86 @@ absl::StatusOr<Tiles> PropagateTileToOutputForScanOp(const HloInstruction& scan,
   return GetScanTiles(scan_inst, input_tile);
 }
 
+// EmitTopK always selects a complete row and emits ranks starting at zero.
+// A slice can change the offset or stride without changing the padded size.
+absl::Status CheckTopKTile(TilingSpace& tiling_space, const OpTile& tile,
+                           int64_t extent, const HloInstruction& topk) {
+  DimTile last = tile.dim_tiles().back();
+  if (!tiling_space.IsSymbolic() && !last.offset.IsConstantValue(0)) {
+    last.Simplify(tiling_space, tile.constraints());
+  }
+  bool starts_at_zero = last.offset.IsConstantValue(0);
+  if (!starts_at_zero && tiling_space.IsSymbolic()) {
+    // The ordinary symbolic root offset is tid * tile_size. The full-width
+    // constraint below makes tid zero when the dimension fits in one tile.
+    for (const auto& dim : tiling_space.dimensions()) {
+      if (dim.dimension_size > extent) {
+        continue;
+      }
+      const DimTile full =
+          GetDimTile(dim, tiling_space.num_dimensions(), tile.mlir_context());
+      if (last.size == full.size && last.offset == full.offset) {
+        starts_at_zero = true;
+        break;
+      }
+    }
+  }
+  if (!starts_at_zero || !last.stride.IsConstantValue(1)) {
+    return absl::FailedPreconditionError(absl::StrCat(
+        "Tiling propagation rejected for ", topk.ToString(),
+        ": TopK requires zero offset and unit stride on the last dimension."));
+  }
+  if (auto size = last.size.TryGetConstantValue()) {
+    if (*size < extent) {
+      return absl::FailedPreconditionError(absl::StrCat(
+          "Tiling propagation rejected for ", topk.ToString(),
+          ": The tile size ", *size, " must cover the full last dimension of ",
+          extent, " elements."));
+    }
+    return absl::OkStatus();
+  }
+  if (tiling_space.IsSymbolic()) {
+    if (auto size = ConvertTileExprToTileSizeExpr(last.size, tiling_space)) {
+      tiling_space.AddConstraint(ConstraintExpression(
+          {*size, Interval{extent, std::numeric_limits<int64_t>::max()}}));
+      return absl::OkStatus();
+    }
+  }
+  return absl::UnimplementedError(absl::StrCat(
+      "Cannot determine the last tile size for ", topk.ToString()));
+}
+
+absl::StatusOr<Tiles> PropagateTileToInputForTopKOp(TilingSpace& tiling_space,
+                                                    const HloInstruction& topk,
+                                                    const OpTile& output_tile) {
+  MLIRContext* ctx = output_tile.mlir_context();
+  const int64_t k = Cast<HloTopKInstruction>(&topk)->k();
+  ABSL_RETURN_IF_ERROR(CheckTopKTile(tiling_space, output_tile, k, topk));
+
+  SmallVector<DimTile> input_dim_tiles =
+      llvm::to_vector(output_tile.dim_tiles().drop_back());
+  input_dim_tiles.push_back(
+      GetFullDimTile(topk.operand(0)->shape().dimensions().back(), ctx));
+  return Tiles{output_tile.CloneWithNewDims(std::move(input_dim_tiles))};
+}
+
+// The values and indices tiles keep the leading dimensions of the input tile
+// and cover all `k` outputs of a row. The input tile must cover the whole last
+// dimension, since any element of a row may be selected.
+absl::StatusOr<Tiles> PropagateTileToOutputForTopKOp(TilingSpace& tiling_space,
+                                                     const HloInstruction& topk,
+                                                     const OpTile& input_tile) {
+  const int64_t n = topk.operand(0)->shape().dimensions().back();
+  ABSL_RETURN_IF_ERROR(CheckTopKTile(tiling_space, input_tile, n, topk));
+
+  SmallVector<DimTile> output_dim_tiles =
+      llvm::to_vector(input_tile.dim_tiles().drop_back());
+  output_dim_tiles.push_back(GetFullDimTile(
+      Cast<HloTopKInstruction>(&topk)->k(), input_tile.mlir_context()));
+  OpTile output_tile = input_tile.CloneWithNewDims(std::move(output_dim_tiles));
+  return Tiles{output_tile, output_tile};
+}
+
 Tiles PropagateTileToInputForGetTupleElementOp(const HloInstruction& gte,
                                                const OpTile& output_tile) {
   return Tiles{output_tile};
@@ -2307,6 +2387,9 @@ absl::StatusOr<Tiles> PropagateTileToInput(TilingSpace& tiling_space,
   if (hlo.opcode() == HloOpcode::kScan) {
     return PropagateTileToInputForScanOp(hlo, output_tile, output_index);
   }
+  if (hlo.opcode() == HloOpcode::kTopK) {
+    return PropagateTileToInputForTopKOp(tiling_space, hlo, output_tile);
+  }
   if (hlo.opcode() == HloOpcode::kGetTupleElement) {
     return PropagateTileToInputForGetTupleElementOp(hlo, output_tile);
   }
@@ -2400,6 +2483,9 @@ absl::StatusOr<Tiles> PropagateTileToOutput(TilingSpace& tiling_space,
   }
   if (hlo.opcode() == HloOpcode::kScan) {
     return PropagateTileToOutputForScanOp(hlo, input_tile, input_index);
+  }
+  if (hlo.opcode() == HloOpcode::kTopK) {
+    return PropagateTileToOutputForTopKOp(tiling_space, hlo, input_tile);
   }
   if (hlo.opcode() == HloOpcode::kGetTupleElement) {
     return PropagateTileToOutputForGetTupleElementOp(hlo, input_tile);

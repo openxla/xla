@@ -3215,6 +3215,130 @@ TEST_F(TilePropagationTest, CanPropagateToGetTupleElementOp) {
   )")));
 }
 
+TEST_F(TilePropagationTest, TopKPropagatesWholeRowsInBothDirections) {
+  HloInstruction* root = ParseAndGetRoot(R"hlo(
+    HloModule m
+    ENTRY e {
+      p0 = f32[16,1000] parameter(0)
+      topk = (f32[16,8], s32[16,8]) topk(p0), k=8, largest=true
+      ROOT values = f32[16,8] get-tuple-element(topk), index=0
+    }
+  )hlo");
+  auto adaptor = HloFusionAdaptor::ForInstruction(root);
+  ASSERT_OK_AND_ASSIGN(auto space,
+                       TilingSpace::Create(*adaptor, &mlir_context_));
+  const HloInstruction& topk = *root->operand(0);
+  const OpTile& ranks = space->tiled_roots()[0];
+  ASSERT_OK_AND_ASSIGN(Tiles inputs,
+                       PropagateTileToInput(*space, topk, ranks, 0));
+  EXPECT_TRUE(space->IsSatisfiedBy({4, 8}));
+  EXPECT_TRUE(space->IsSatisfiedBy({4, 16}));
+  EXPECT_FALSE(space->IsSatisfiedBy({4, 4}));
+
+  // Keep the leading dimension symbolic and pad only the row width.
+  ASSERT_THAT(inputs, MatchToString(R"(
+    0) (tid_0, tid_1)
+         -> offsets [tid_0 * ts_0, 0]
+            sizes [ts_0, 1024]
+            strides [1, 1]
+            upper bounds [16, 1000]
+  )"));
+  auto c = [&](int64_t v) { return CreateSymbolicConstant(v, &mlir_context_); };
+  OpTile output(*space,
+                {ranks.dim_tiles()[0], DimTile{c(0), c(8), c(1), c(8)}});
+  EXPECT_THAT(PropagateTileToOutput(*space, topk, inputs[0], 0),
+              IsOkAndHolds(ElementsAre(output, output)));
+
+  // Reject partial rows even when their offset and stride are valid.
+  SmallVector<DimTile> row(inputs[0].dim_tiles());
+  row.back().size = c(512);
+  EXPECT_THAT(
+      PropagateTileToOutput(*space, topk, OpTile(*space, row), 0),
+      StatusIs(
+          absl::StatusCode::kFailedPrecondition,
+          HasSubstr("must cover the full last dimension of 1000 elements")));
+
+  // Exercise the concrete width check independently of the symbolic constraint.
+  ASSERT_OK(space->AssignTileSizes({4, 8}));
+  const OpTile& concrete = space->tiled_roots()[0];
+  EXPECT_OK(PropagateTileToInput(*space, topk, concrete, 0));
+  SmallVector<DimTile> result(concrete.dim_tiles());
+  result.back().size = c(4);
+  EXPECT_THAT(PropagateTileToInput(*space, topk, OpTile(*space, result), 0),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("must cover the full last dimension of 8")));
+}
+
+TEST_F(TilePropagationTest, TopKRejectsSlicedRanksEvenWhenPaddedTileCoversK) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+    HloModule m
+    ENTRY e {
+      p0 = f32[8,64] parameter(0)
+      topk = (f32[8,7], s32[8,7]) topk(p0), k=7, largest=true
+      values = f32[8,7] get-tuple-element(topk), index=0
+      ROOT shifted = f32[8,6] slice(values), slice={[0:8], [1:7]}
+    }
+  )");
+  auto adaptor = HloFusionAdaptor::ForInstruction(root);
+  ASSERT_OK_AND_ASSIGN(auto space,
+                       TilingSpace::Create(*adaptor, &mlir_context_));
+  const HloInstruction* topk = root->operand(0)->operand(0);
+  for (bool symbolic : {true, false}) {
+    SCOPED_TRACE(symbolic);
+    if (!symbolic) {
+      ASSERT_OK(space->AssignTileSizes({4, 8}));
+    }
+    ASSERT_OK_AND_ASSIGN(
+        Tiles tiles,
+        PropagateTileToInput(*space, *root, space->tiled_roots()[0], 0));
+    EXPECT_THAT(PropagateTileToInput(*space, *topk, tiles[0], 0).status(),
+                StatusIs(absl::StatusCode::kFailedPrecondition,
+                         HasSubstr("zero offset and unit stride")));
+  }
+}
+
+TEST_F(TilePropagationTest, TopKChecksOnlyTheLastDimensionInBothDirections) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+    HloModule m
+    ENTRY e {
+      p0 = f32[8,64] parameter(0)
+      topk = (f32[8,7], s32[8,7]) topk(p0), k=7, largest=true
+      ROOT indices = s32[8,7] get-tuple-element(topk), index=1
+    }
+  )");
+  auto adaptor = HloFusionAdaptor::ForInstruction(root);
+  ASSERT_OK_AND_ASSIGN(auto space,
+                       TilingSpace::Create(*adaptor, &mlir_context_));
+  const HloInstruction* topk = root->operand(0);
+  ASSERT_OK(space->AssignTileSizes({4, 8}));
+  auto make_tile = [&](int64_t width, int64_t offset, int64_t stride) {
+    auto c = [&](int64_t v) {
+      return CreateSymbolicConstant(v, &mlir_context_);
+    };
+    return OpTile{*space,
+                  {c(1), c(offset)},
+                  {c(4), c(width)},
+                  {c(2), c(stride)},
+                  {c(8), c(width)}};
+  };
+  // A slice across rows is fine. The rank tile may be padded from 7 to 8.
+  EXPECT_OK(PropagateTileToInput(*space, *topk, make_tile(8, 0, 1), 1));
+  EXPECT_OK(PropagateTileToOutput(*space, *topk, make_tile(64, 0, 1), 0));
+  const auto invalid = StatusIs(absl::StatusCode::kFailedPrecondition,
+                                HasSubstr("zero offset and unit stride"));
+  for (bool shifted : {true, false}) {
+    SCOPED_TRACE(shifted);
+    const int64_t offset = shifted ? 1 : 0;
+    const int64_t stride = shifted ? 1 : 2;
+    EXPECT_THAT(
+        PropagateTileToInput(*space, *topk, make_tile(8, offset, stride), 1),
+        invalid);
+    EXPECT_THAT(
+        PropagateTileToOutput(*space, *topk, make_tile(64, offset, stride), 0),
+        invalid);
+  }
+}
+
 TEST_F(TilePropagationTest, FailsToPropagateToConcatenateThroughBitcast) {
   HloInstruction* root = ParseAndGetRoot(R"(
     HloModule m
