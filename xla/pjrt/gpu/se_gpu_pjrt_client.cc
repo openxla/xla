@@ -1507,6 +1507,22 @@ void StreamExecutorGpuRawClient::RecordMemoryStats(
 #endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM || TENSORFLOW_USE_SYCL
 }
 
+double ResolveReadyD2dStreamFraction(std::optional<double> option,
+                                     int num_nodes) {
+  const double default_fraction = option.value_or(num_nodes > 1 ? 0.25 : 0.0);
+  float fraction = static_cast<float>(default_fraction);
+  // `ReadFloatFromEnvVar` keeps `default_fraction` when the variable is unset.
+  absl::Status status = tsl::ReadFloatFromEnvVar(
+      "XLA_PJRT_GPU_READY_D2D_STREAM_FRACTION", fraction, &fraction);
+  if (!status.ok() || !std::isfinite(fraction)) {
+    LOG(ERROR) << "Invalid XLA_PJRT_GPU_READY_D2D_STREAM_FRACTION (" << status
+               << "); using ready_d2d_stream_fraction=" << default_fraction
+               << ".";
+    return default_fraction;
+  }
+  return static_cast<double>(fraction);
+}
+
 namespace {
 
 #if defined(GOOGLE_CUDA) && CUDA_VERSION >= 11020
@@ -1608,22 +1624,6 @@ void RegisterDistributedDeviceErrorListener(
           LOG(WARNING) << "Failed to abort GPU cliques: " << s;
         }
       });
-}
-
-// Resolves the share of device-to-device copy streams reserved for ready
-// transfers: XLA_PJRT_GPU_READY_D2D_STREAM_FRACTION if it is set, otherwise
-// `option`. Falls back to `option` if the environment variable is invalid.
-double ResolveReadyD2dStreamFraction(double option) {
-  float fraction = static_cast<float>(option);
-  // `ReadFloatFromEnvVar` keeps `option` when the variable is unset.
-  absl::Status status = tsl::ReadFloatFromEnvVar(
-      "XLA_PJRT_GPU_READY_D2D_STREAM_FRACTION", fraction, &fraction);
-  if (!status.ok() || !std::isfinite(fraction)) {
-    LOG(ERROR) << "Invalid XLA_PJRT_GPU_READY_D2D_STREAM_FRACTION (" << status
-               << "); using ready_d2d_stream_fraction=" << option << ".";
-    return option;
-  }
-  return static_cast<double>(fraction);
 }
 
 // Builds a LocalDeviceState for each GPU present. If `compute_stream_priority`
@@ -2612,8 +2612,8 @@ absl::StatusOr<std::unique_ptr<PjRtClient>> GetStreamExecutorGpuClient(
       LocalClient * xla_client,
       GetGpuXlaClient(options.platform_name, options.allowed_devices));
   std::map<int, std::unique_ptr<LocalDeviceState>> local_device_states;
-  const double ready_d2d_stream_fraction =
-      ResolveReadyD2dStreamFraction(options.ready_d2d_stream_fraction);
+  const double ready_d2d_stream_fraction = ResolveReadyD2dStreamFraction(
+      options.ready_d2d_stream_fraction, options.num_nodes);
   ABSL_ASSIGN_OR_RETURN(
       local_device_states,
       BuildLocalDeviceStates(

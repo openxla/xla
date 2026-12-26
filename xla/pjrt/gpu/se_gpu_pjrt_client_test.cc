@@ -6500,6 +6500,13 @@ TEST(StreamExecutorGpuClientTest, TempBufferColorKeepsTempAddressStable) {
 
 #endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
 
+TEST(StreamExecutorGpuClientTest, ReadyD2dStreamFractionDefault) {
+  tsl::unsetenv("XLA_PJRT_GPU_READY_D2D_STREAM_FRACTION");
+  EXPECT_EQ(ResolveReadyD2dStreamFraction(std::nullopt, /*num_nodes=*/1), 0.0);
+  EXPECT_EQ(ResolveReadyD2dStreamFraction(std::nullopt, /*num_nodes=*/4), 0.25);
+  EXPECT_EQ(ResolveReadyD2dStreamFraction(0.0, /*num_nodes=*/4), 0.0);
+}
+
 TEST(StreamExecutorGpuClientTest, MemoryRegistrationDisabledByDefault) {
   ScopedXlaFlags flags(nullptr);
   GpuAllocatorConfig config;
