@@ -26,11 +26,12 @@ namespace xla {
 namespace gpu {
 
 // Annotates fusions that should get PDL launch and marks operands of the
-// immediately following fusions to avoid invariant annotations if they are
-// modified by the first fusion issuing PDL launch. PDL launch is only applied
-// when the immediately following fusion can be reliably identified within the
-// computation's schedule. More operations implemented as GPU kernels could
-// be PDL-launched but they'd need to be ensured to not use non-coherent loads.
+// immediately following fusion or `xla.pdl_wait` custom call to avoid invariant
+// annotations if they are modified by the first fusion issuing PDL launch. PDL
+// launch is only applied when the immediately following consumer can be
+// reliably identified within the computation's schedule. More operations
+// implemented as GPU kernels could be PDL-launched but they'd need to be
+// ensured to not use non-coherent loads.
 class PdlLaunchAnnotationPass : public HloModulePass {
  public:
   absl::string_view name() const override { return "pdl-launch-annotation"; }

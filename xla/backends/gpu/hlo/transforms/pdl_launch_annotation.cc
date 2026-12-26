@@ -60,7 +60,7 @@ bool OriginatesFrom(const HloInstruction& operand,
   return true;
 }
 
-std::optional<HloInstruction*> GetSuccessorFusion(
+std::optional<HloInstruction*> GetSuccessorPdlConsumer(
     const std::vector<HloInstruction*>& instructions, int from_index) {
   for (int i = from_index + 1; i < instructions.size(); ++i) {
     HloInstruction* next = instructions[i];
@@ -69,7 +69,9 @@ std::optional<HloInstruction*> GetSuccessorFusion(
                          HloOpcode::kBitcast>(next)) {
       continue;
     }
-    if (!HloPredicateIsOp<HloOpcode::kFusion>(next)) {
+    if (!HloPredicateIsOp<HloOpcode::kFusion>(next) &&
+        !(HloPredicateIsOp<HloOpcode::kCustomCall>(next) &&
+          frontend::DoesPdlWait(*next))) {
       return std::nullopt;
     }
     return next;
@@ -97,7 +99,7 @@ absl::StatusOr<bool> PdlLaunchAnnotationPass::RunImpl(
       }
 
       std::optional<HloInstruction*> maybe_successor =
-          GetSuccessorFusion(instructions, i);
+          GetSuccessorPdlConsumer(instructions, i);
       if (!maybe_successor.has_value()) {
         continue;
       }

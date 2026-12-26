@@ -123,6 +123,112 @@ e {
                             PdlLaunchAnnotationPass(), std::nullopt);
 }
 
+TEST_F(PdlLaunchAnnotationTest, PdlWaitCustomCallTriggersPdlLaunch) {
+  RunAndFilecheckHloRewrite(R"(
+HloModule m, is_scheduled=true
+
+gemm_0 { a = f16[16,32] parameter(0) b = f16[32,16] parameter(1) ROOT d = f16[16,16] dot(a, b), lhs_contracting_dims={1}, rhs_contracting_dims={0} }
+gemm_1 { a = f16[16,32] parameter(0) b = f16[32,16] parameter(1) ROOT d = f16[16,16] dot(a, b), lhs_contracting_dims={1}, rhs_contracting_dims={0} }
+gemm_2 { a = f16[16,32] parameter(0) b = f16[32,16] parameter(1) ROOT d = f16[16,16] dot(a, b), lhs_contracting_dims={1}, rhs_contracting_dims={0} }
+gemm_3 { a = f16[16,32] parameter(0) b = f16[32,16] parameter(1) ROOT d = f16[16,16] dot(a, b), lhs_contracting_dims={1}, rhs_contracting_dims={0} }
+
+e {
+  lhs = f16[16,32] parameter(0)
+  rhs = f16[32,16] parameter(1)
+  other = f16[16,16] parameter(2)
+  // CHECK: %g0 = f16[16,16]{1,0} fusion({{.*}}), kind=kCustom
+  // CHECK-SAME: frontend_attributes={xla.pdl_launch="true"}
+  g0 = f16[16,16] fusion(lhs, rhs), kind=kCustom, calls=gemm_0,
+    backend_config={fusion_backend_config:{kind:"__triton_nested_gemm_fusion",
+      block_level_fusion_config:{output_tiles:[{sizes:[64,32]}], num_warps:8,
+                                 num_ctas:1}}}
+  // CHECK: %c0 = f16[16,16]{1,0} custom-call(%other, %g0), custom_call_target="mosaic_gpu_v2"
+  // CHECK-SAME: frontend_attributes={xla.no_invariant_operands="1",xla.pdl_wait="true"}
+  c0 = f16[16,16] custom-call(other, g0), custom_call_target="mosaic_gpu_v2",
+    frontend_attributes={xla.pdl_wait="true"}
+  // CHECK: %g1 = f16[16,16]{1,0} fusion({{.*}}), kind=kCustom
+  // CHECK-SAME: frontend_attributes={xla.pdl_launch="true"}
+  g1 = f16[16,16] fusion(lhs, rhs), kind=kCustom, calls=gemm_1,
+    backend_config={fusion_backend_config:{kind:"__triton_nested_gemm_fusion",
+      block_level_fusion_config:{output_tiles:[{sizes:[64,32]}], num_warps:8,
+                                 num_ctas:1}}}
+  // CHECK: %c1 = f16[16,16]{1,0} custom-call(%g1), custom_call_target="mosaic_gpu_v2"
+  // CHECK-SAME: frontend_attributes={xla.no_invariant_operands="0",xla.pdl_wait="TRUE"}
+  c1 = f16[16,16] custom-call(g1), custom_call_target="mosaic_gpu_v2",
+    frontend_attributes={xla.pdl_wait="TRUE"}
+  // CHECK: %g2 = f16[16,16]{1,0} fusion({{.*}}), kind=kCustom
+  // CHECK-SAME: frontend_attributes={xla.pdl_launch="true"}
+  g2 = f16[16,16] fusion(lhs, rhs), kind=kCustom, calls=gemm_2,
+    backend_config={fusion_backend_config:{kind:"__triton_nested_gemm_fusion",
+      block_level_fusion_config:{output_tiles:[{sizes:[64,32]}], num_warps:8,
+                                 num_ctas:1}}}
+  // CHECK: %c2 = f16[16,16]{1,0} custom-call(%g2), custom_call_target="mosaic_gpu_v2"
+  // CHECK-SAME: frontend_attributes={xla.no_invariant_operands="0",xla.pdl_wait="1"}
+  c2 = f16[16,16] custom-call(g2), custom_call_target="mosaic_gpu_v2",
+    frontend_attributes={xla.pdl_wait="1"}
+  // CHECK: %g3 = f16[16,16]{1,0} fusion({{.*}}), kind=kCustom
+  // CHECK-SAME: frontend_attributes={xla.pdl_launch="true"}
+  g3 = f16[16,16] fusion(lhs, rhs), kind=kCustom, calls=gemm_3,
+    backend_config={fusion_backend_config:{kind:"__triton_nested_gemm_fusion",
+      block_level_fusion_config:{output_tiles:[{sizes:[64,32]}], num_warps:8,
+                                 num_ctas:1}}}
+  // CHECK: %c3 = f16[16,16]{1,0} custom-call(%g3), custom_call_target="mosaic_gpu_v2"
+  // CHECK-SAME: frontend_attributes={xla.no_invariant_operands="0",xla.pdl_wait="yes"}
+  c3 = f16[16,16] custom-call(g3), custom_call_target="mosaic_gpu_v2",
+    frontend_attributes={xla.pdl_wait="yes"}
+  ROOT out = tuple(c0, c1, c2, c3)
+})",
+                            PdlLaunchAnnotationPass());
+}
+
+TEST_F(PdlLaunchAnnotationTest,
+       CustomCallWithoutTruePdlWaitDoesNotTriggerPdlLaunch) {
+  RunAndFilecheckHloRewrite(R"(
+HloModule m, is_scheduled=true
+
+gemm_0 { a = f16[16,32] parameter(0) b = f16[32,16] parameter(1) ROOT d = f16[16,16] dot(a, b), lhs_contracting_dims={1}, rhs_contracting_dims={0} }
+gemm_1 { a = f16[16,32] parameter(0) b = f16[32,16] parameter(1) ROOT d = f16[16,16] dot(a, b), lhs_contracting_dims={1}, rhs_contracting_dims={0} }
+gemm_2 { a = f16[16,32] parameter(0) b = f16[32,16] parameter(1) ROOT d = f16[16,16] dot(a, b), lhs_contracting_dims={1}, rhs_contracting_dims={0} }
+gemm_3 { a = f16[16,32] parameter(0) b = f16[32,16] parameter(1) ROOT d = f16[16,16] dot(a, b), lhs_contracting_dims={1}, rhs_contracting_dims={0} }
+gemm_4 { a = f16[16,32] parameter(0) b = f16[32,16] parameter(1) ROOT d = f16[16,16] dot(a, b), lhs_contracting_dims={1}, rhs_contracting_dims={0} }
+
+e {
+  lhs = f16[16,32] parameter(0)
+  rhs = f16[32,16] parameter(1)
+  g0 = f16[16,16] fusion(lhs, rhs), kind=kCustom, calls=gemm_0,
+    backend_config={fusion_backend_config:{kind:"__triton_nested_gemm_fusion",
+      block_level_fusion_config:{output_tiles:[{sizes:[64,32]}], num_warps:8,
+                                 num_ctas:1}}}
+  c0 = f16[16,16] custom-call(g0), custom_call_target="mosaic_gpu_v2"
+  g1 = f16[16,16] fusion(lhs, rhs), kind=kCustom, calls=gemm_1,
+    backend_config={fusion_backend_config:{kind:"__triton_nested_gemm_fusion",
+      block_level_fusion_config:{output_tiles:[{sizes:[64,32]}], num_warps:8,
+                                 num_ctas:1}}}
+  c1 = f16[16,16] custom-call(g1), custom_call_target="mosaic_gpu_v2",
+    frontend_attributes={xla.pdl_wait="false"}
+  g2 = f16[16,16] fusion(lhs, rhs), kind=kCustom, calls=gemm_2,
+    backend_config={fusion_backend_config:{kind:"__triton_nested_gemm_fusion",
+      block_level_fusion_config:{output_tiles:[{sizes:[64,32]}], num_warps:8,
+                                 num_ctas:1}}}
+  c2 = f16[16,16] custom-call(g2), custom_call_target="mosaic_gpu_v2",
+    frontend_attributes={xla.pdl_wait="0"}
+  g3 = f16[16,16] fusion(lhs, rhs), kind=kCustom, calls=gemm_3,
+    backend_config={fusion_backend_config:{kind:"__triton_nested_gemm_fusion",
+      block_level_fusion_config:{output_tiles:[{sizes:[64,32]}], num_warps:8,
+                                 num_ctas:1}}}
+  c3 = f16[16,16] custom-call(g3), custom_call_target="mosaic_gpu_v2",
+    frontend_attributes={xla.pdl_wait=""}
+  g4 = f16[16,16] fusion(lhs, rhs), kind=kCustom, calls=gemm_4,
+    backend_config={fusion_backend_config:{kind:"__triton_nested_gemm_fusion",
+      block_level_fusion_config:{output_tiles:[{sizes:[64,32]}], num_warps:8,
+                                 num_ctas:1}}}
+  c4 = f16[16,16] custom-call(g4), custom_call_target="mosaic_gpu_v2",
+    frontend_attributes={xla.pdl_wait="ture"}
+  ROOT out = tuple(c0, c1, c2, c3, c4)
+})",
+                            PdlLaunchAnnotationPass(), std::nullopt);
+}
+
 }  // namespace
 }  // namespace gpu
 }  // namespace xla
