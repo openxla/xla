@@ -21,6 +21,7 @@ limitations under the License.
 #include <string>
 
 #include "absl/strings/string_view.h"
+#include "absl/strings/substitute.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/xla_data.pb.h"
@@ -227,6 +228,70 @@ ENTRY entry (arg: f32[46592]) -> f32[46592] {
 // CHECK-NEXT:   ROOT %result = f32[46592]{0} get-tuple-element(%tuple.1), index=0
 // CHECK-NEXT: }
   )");
+}
+
+TEST_F(ReduceWindowRewriterTest, IntegerMinSelectWithBroadcastInit) {
+  const char* hlo = R"hlo(
+HloModule scan
+
+body {
+  x = s32[3] parameter(0)
+  carry = s32[3] parameter(1)
+  less = pred[3] compare(x, carry), direction=LT
+  value = s32[3] select(less, x, carry)
+  ROOT result = (s32[3], s32[3]) tuple(value, value)
+}
+
+ENTRY entry {
+  arg = s32[3,257] parameter(0)
+  seed = s32[] parameter(1)
+  init = s32[3] broadcast(seed), dimensions={}
+  scan = (s32[3,257], s32[3]) scan(arg, init), dimensions={1}, num_carries=1, to_apply=body, is_associative=true
+  ROOT result = s32[3,257] get-tuple-element(scan), index=0
+})hlo";
+
+  CheckScanRewrite(hlo, R"(
+    // CHECK: ENTRY
+    // CHECK: reduce-window(
+    // CHECK: reduce-window(
+    // CHECK: ROOT
+  )");
+}
+
+TEST_F(ReduceWindowRewriterTest, CompareSelectScanEligibility) {
+  auto scan = [](absl::string_view type, absl::string_view comparison,
+                 absl::string_view arms) {
+    return absl::Substitute(R"hlo(
+HloModule scan
+
+body {
+  x = $0[] parameter(0)
+  carry = $0[] parameter(1)
+  cond = pred[] $1
+  value = $0[] select(cond, $2)
+  ROOT result = ($0[], $0[]) tuple(value, value)
+}
+
+ENTRY entry {
+  arg = $0[16] parameter(0)
+  init = $0[] parameter(1)
+  scan = ($0[16], $0[]) scan(arg, init), dimensions={0}, num_carries=1, to_apply=body, is_associative=true
+  ROOT result = $0[16] get-tuple-element(scan), index=0
+})hlo",
+                            type, comparison, arms);
+  };
+
+  // Reversing the comparison operands gives a maximum.
+  CheckScanRewrite(scan("u32", "compare(carry, x), direction=LE", "x, carry"),
+                   "// CHECK: reduce-window(");
+  CheckScanRewrite(scan("f32", "compare(x, carry), direction=LT", "x, carry"),
+                   std::nullopt);
+  CheckScanRewrite(scan("s32", "compare(x, carry), direction=EQ", "x, carry"),
+                   std::nullopt);
+  CheckScanRewrite(scan("s32", "compare(x, x), direction=LT", "x, carry"),
+                   std::nullopt);
+  CheckScanRewrite(scan("s32", "compare(x, carry), direction=LT", "x, x"),
+                   std::nullopt);
 }
 
 TEST_F(ReduceWindowRewriterTest, OptimizeAssociativeScan2D) {
