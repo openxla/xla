@@ -53,6 +53,7 @@ limitations under the License.
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/primitive_util.h"
 #include "xla/shape.h"
+#include "xla/shape_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/gpu_device_info_for_tests.h"
@@ -3811,7 +3812,14 @@ INSTANTIATE_TEST_SUITE_P(
 class TopKTest
     : public SupportTest,
       public ::testing::WithParamInterface<
-          std::tuple<PrimitiveType, se::GpuComputeCapability, bool>> {};
+          std::tuple<PrimitiveType, se::GpuComputeCapability, bool>> {
+ protected:
+  DebugOptions GetDebugOptionsForTest() const override {
+    DebugOptions options = SupportTest::GetDebugOptionsForTest();
+    options.set_xla_gpu_experimental_enable_triton_topk(true);
+    return options;
+  }
+};
 
 std::string ParamToStringTopK(
     const ::testing::TestParamInfo<TopKTest::ParamType>& info) {
@@ -3823,19 +3831,40 @@ std::string ParamToStringTopK(
 
 TEST_P(TopKTest, TopK) {
   auto [data_type, cc, largest] = GetParam();
+  if (!cc.IsRocm()) {
+    const std::string kHloTestTemplate = absl::Substitute(
+        R"(
+ENTRY triton_computation {
+  operand = $$0[11,33,77] parameter(0)
+  ROOT topk_op = ($$0[11,33,10], s32[11,33,10]) topk(operand), k=10, largest=$0
+})",
+        largest);
+    ASSERT_OK_AND_ASSIGN(TestedInstruction ti,
+                         ParseTemplateAndGetInstruction(
+                             kHloTestTemplate, data_type, HloOpcode::kTopK));
+    RunSupportTestMultipleOutputTiles(
+        std::move(ti),
+        /*output_tile_sizes=*/{{2, 2, 1}, {2, 2, 1}}, cc);
+    return;
+  }
   const std::string kHloTestTemplate = absl::Substitute(
       R"(
 ENTRY triton_computation {
   operand = $$0[11,33,77] parameter(0)
-  ROOT topk_op = ($$0[11,33,10], s32[11,33,10]) topk(operand), k=10, largest=$0
+  topk_op = ($$0[11,33,10], s32[11,33,10]) topk(operand), k=10, largest=$0
+  values = $$0[11,33,10] get-tuple-element(topk_op), index=0
+  indices = s32[11,33,10] get-tuple-element(topk_op), index=1
+  ROOT tuple = ($$0[11,33,10], s32[11,33,10]) tuple(values, indices),
+    frontend_attributes={disable_tuple_simplifier="true"}
 })",
       largest);
   ASSERT_OK_AND_ASSIGN(TestedInstruction ti,
                        ParseTemplateAndGetInstruction(
                            kHloTestTemplate, data_type, HloOpcode::kTopK));
+  // The `k` dimension is one whole tile.
   RunSupportTestMultipleOutputTiles(
       std::move(ti),
-      /*output_tile_sizes=*/{{2, 2, 1}, {2, 2, 1}}, cc);
+      /*output_tile_sizes=*/{{2, 2, 10}, {2, 2, 10}}, cc);
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -3844,6 +3873,49 @@ INSTANTIATE_TEST_SUITE_P(
         ::testing::ValuesIn(AllOpSupportedTypes(HloOpcode::kTopK)),
         ::testing::ValuesIn(AllDevicesToTest()), ::testing::Bool()),
     ParamToStringTopK);
+
+TEST_F(SupportTest, TopKRequiresOptInOnRocm) {
+  auto config = GetModuleConfigForTest();
+  config.mutable_debug_options().set_xla_gpu_experimental_enable_triton_topk(
+      false);
+  constexpr absl::string_view kHlo = R"hlo(
+ENTRY main {
+  p0 = f32[4,64] parameter(0)
+  ROOT topk = (f32[4,8], s32[4,8]) topk(p0), k=8, largest=true
+})hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo, config));
+  const auto cc =
+      TestGpuDeviceInfo::AMDMI350DeviceInfo().gpu_compute_capability();
+  CodegenDecision decision = IsTritonSupportedInstruction(
+      *module->entry_computation()->root_instruction(), cc);
+  EXPECT_FALSE(decision);
+  EXPECT_THAT(decision.Explain(),
+              HasSubstr("--xla_gpu_experimental_enable_triton_topk"));
+}
+
+TEST(TopKShapeSupportTest, RejectsEmptyInputs) {
+  for (PrimitiveType type : {F32, BF16}) {
+    EXPECT_FALSE(CanTritonHandleTopK(ShapeUtil::MakeShape(type, {0, 64}), 8,
+                                     /*largest=*/true));
+    EXPECT_FALSE(CanTritonHandleTopK(ShapeUtil::MakeShape(type, {4, 0, 64}), 8,
+                                     /*largest=*/true));
+    EXPECT_FALSE(CanTritonHandleTopK(ShapeUtil::MakeShape(type, {4, 0}), 8,
+                                     /*largest=*/true));
+    EXPECT_TRUE(CanTritonHandleTopK(ShapeUtil::MakeShape(type, {4, 1, 64}), 8,
+                                    /*largest=*/true));
+  }
+}
+
+TEST(TopKShapeSupportTest, LimitsOfKAndRowLength) {
+  auto shape = [](int64_t n) { return ShapeUtil::MakeShape(F32, {8, n}); };
+  EXPECT_TRUE(CanTritonHandleTopK(shape(16384), 128, /*largest=*/true));
+  EXPECT_FALSE(CanTritonHandleTopK(shape(16385), 8, /*largest=*/true));
+  EXPECT_FALSE(CanTritonHandleTopK(shape(1024), 129, /*largest=*/true));
+  EXPECT_FALSE(CanTritonHandleTopK(shape(1024), 0, /*largest=*/true));
+  // k / n < 0.85.
+  EXPECT_TRUE(CanTritonHandleTopK(shape(20), 16, /*largest=*/true));
+  EXPECT_FALSE(CanTritonHandleTopK(shape(20), 17, /*largest=*/true));
+}
 
 class ConvolutionTestFullParametrization
     : public SupportTest,

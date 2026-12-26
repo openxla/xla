@@ -40,6 +40,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/utils/conv_utils.h"
 #include "xla/backends/gpu/hlo/utils/dot_utils.h"
 #include "xla/backends/gpu/hlo/utils/hlo_utils.h"
+#include "xla/backends/gpu/hlo/utils/triton_topk.h"
 #include "xla/backends/gpu/libraries/cub/cub_support_utils.h"
 #include "xla/backends/gpu/libraries/cublas/cublas_support_utils.h"
 #include "xla/backends/gpu/libraries/cublas/gemm_config.h"
@@ -873,9 +874,12 @@ absl::Status GpuLayoutAssignment::AddBackendConstraints(
                 : dataflow_analysis_->GetValueDefinedAt(instruction, {i});
         ABSL_RETURN_IF_ERROR(SetBufferLayout(keys_layout, output_buffer));
       }
-    } else if (IsCustomCallToTopK(*instruction)) {
+    } else if (IsCustomCallToTopK(*instruction) ||
+               (instruction->IsCustomCall("TopK") &&
+                IsTritonTopKEnabled(gpu_version_, instruction->GetModule()))) {
       // The operands and outputs of the TopK custom call need to have default
-      // layout.
+      // layout. "TopK" custom calls reach this point only when
+      // TopKRewriterTriton takes them.
       Layout default_layout = LayoutUtil::GetDefaultLayoutForRank(
           instruction->operand(0)->shape().dimensions().size());
       for (int64_t i = 0; i < instruction->operand_count(); ++i) {

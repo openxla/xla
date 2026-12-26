@@ -2123,6 +2123,28 @@ TEST_P(TileAnalysisTest, SizeOneReduceWindowDoesNotCreateRegion) {
               ElementsAre("arg0", "exp0", "c0", "rw"));
 }
 
+TEST_F(TiledHloTest, TopKOutputsCoverKInOneTile) {
+  // Both TopK outputs share one tiling, and only tilings whose k tile covers
+  // k = 4 are valid.
+  ASSERT_OK_AND_ASSIGN(ValidTilings tilings, EvaluateTilings(R"hlo(
+    HloModule m
+    f {
+      p0 = f32[4,1000] parameter(0)
+      topk = (f32[4,4], s32[4,4]) topk(p0), k=4, largest=true
+      values = f32[4,4] get-tuple-element(topk), index=0
+      indices = s32[4,4] get-tuple-element(topk), index=1
+      ROOT t = (f32[4,4], s32[4,4]) tuple(values, indices)
+    }
+    ENTRY e {
+      p0 = f32[4,1000] parameter(0)
+      ROOT fusion = (f32[4,4], s32[4,4]) fusion(p0), kind=kCustom, calls=f
+    })hlo"));
+  EXPECT_EQ(tilings.candidates, tilings.accepted);
+  EXPECT_THAT(
+      tilings.candidates,
+      ElementsAre(ElementsAre(1, 4), ElementsAre(2, 4), ElementsAre(4, 4)));
+}
+
 TEST_F(TiledHloTest, ConcatenateParallelDimConstraints) {
   // Parallel concat dim 1 requires tile sizes dividing gcd(8, 4) = 4 (last
   // operand of size 2 is exempt), dropping 8 and 14.
