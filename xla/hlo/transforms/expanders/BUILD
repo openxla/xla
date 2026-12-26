@@ -519,7 +519,10 @@ xla_cc_test(
     srcs = ["ragged_dot_rewriter_test.cc"],
     deps = [
         ":ragged_dot_rewriter",
+        "//xla:literal",
+        "//xla:literal_util",
         "//xla/backends/gpu/hlo/utils:ragged_dot_utils",
+        "//xla/hlo/evaluator:hlo_evaluator",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "//xla/service:decision",

@@ -41,6 +41,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/literal_util.h"
+#include "xla/primitive_util.h"
 #include "xla/service/decision.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -73,6 +74,38 @@ std::unique_ptr<HloComputation> CreateScalarAddComputation(PrimitiveType type) {
 
 std::unique_ptr<HloInstruction> Zero(PrimitiveType type) {
   return HloInstruction::CreateConstant(LiteralUtil::Zero(type));
+}
+
+// Returns an integral type wide enough to hold cumulative group offsets and
+// row indices along a ragged dimension of `ragged_dim_size`. Narrow types
+// (< 32 bits) are always widened to at least S32 so prefix sums cannot wrap
+// even when `ragged_dim_size` itself fits in the original type.
+PrimitiveType WidenedGroupSizeType(PrimitiveType type,
+                                   int64_t ragged_dim_size) {
+  if (!primitive_util::IsIntegralType(type)) {
+    return type;
+  }
+  if (primitive_util::BitWidth(type) >= 32 &&
+      primitive_util::FitsInIntegralType(ragged_dim_size, type)) {
+    return type;
+  }
+  if (primitive_util::FitsInIntegralType(ragged_dim_size, PrimitiveType::S32)) {
+    return PrimitiveType::S32;
+  }
+  return PrimitiveType::S64;
+}
+
+HloInstruction* WidenGroupSizes(HloInstruction* group_sizes,
+                                int64_t ragged_dim_size) {
+  PrimitiveType target_type = WidenedGroupSizeType(
+      group_sizes->shape().element_type(), ragged_dim_size);
+  if (target_type == group_sizes->shape().element_type()) {
+    return group_sizes;
+  }
+  Shape new_shape =
+      ShapeUtil::ChangeElementType(group_sizes->shape(), target_type);
+  return group_sizes->parent()->AddInstruction(
+      HloInstruction::CreateConvert(new_shape, group_sizes));
 }
 
 // Takes an array of shape [batch_dims..., num_groups] and returns an array of
@@ -127,6 +160,8 @@ HloInstruction* RaggedToDense(HloInstruction* ragged_operand,
                               HloInstruction* group_sizes,
                               absl::Span<const int64_t> prefix_dims,
                               int new_dim_index, int ragged_dim) {
+  group_sizes =
+      WidenGroupSizes(group_sizes, ragged_operand->shape().dimensions(ragged_dim));
   auto computation = ragged_operand->parent();
   HloInstruction* cumulative_sum =
       computation->AddInstruction(CreateCumulativeSum(group_sizes));
@@ -402,6 +437,8 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> RaggedToGeneral(
       break;
     }
     case RaggedDotMode::kRaggedContracting: {
+      group_sizes = WidenGroupSizes(
+          group_sizes, lhs->shape().dimensions(lhs_ragged_dim));
       lhs = RaggedToDense(lhs, group_sizes, prefix.lhs, new_dim_index,
                           lhs_ragged_dim);
       lhs = TransposeIndexToFront(lhs, new_dim_index);
