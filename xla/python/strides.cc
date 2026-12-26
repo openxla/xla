@@ -43,7 +43,9 @@ static std::vector<int64_t> StridesForShapeHelper(
   std::vector<int64_t> strides;
   strides.resize(dimensions.size());
   int64_t stride = innermost_stride_size;
-  for (int i : layout.minor_to_major()) {
+  for (int64_t i : layout.minor_to_major()) {
+    CHECK_GE(i, 0);
+    CHECK_LT(i, static_cast<int64_t>(dimensions.size()));
     strides[i] = stride;
     stride *= dimensions[i];
   }
