@@ -1345,6 +1345,47 @@ TEST_F(WhileTest, WhileWithWrappingS32InductionVarCompareAndTripCount) {
   EXPECT_TRUE(RunAndCompare(kHloString, ErrorSpec{0.0, 0.0}));
 }
 
+TEST_F(WhileTest, WhileWithVariadicReduceWindowBodyRoot) {
+  static constexpr absl::string_view kHloString = R"hlo(
+  HloModule WhileWithVariadicReduceWindowBodyRoot
+
+  reduce_add {
+    ROOT sum = (s32[], s32[]) tuple(
+        s32[] add(s32[] parameter(0), s32[] parameter(2)),
+        s32[] add(s32[] parameter(1), s32[] parameter(3)))
+  }
+
+  body {
+    state = (s32[2,2], s32[2,2]) parameter(0)
+    x = s32[2,2] get-tuple-element(state), index=0
+    y = s32[2,2] get-tuple-element(state), index=1
+    next_y = s32[2,2] add(y, s32[2,2] add(x, x))
+    zero = s32[] constant(0)
+    ROOT rw = (s32[2,2], s32[2,2]) reduce-window(x, next_y, zero, zero),
+        window={size=2x1 pad=0_1x0_0}, to_apply=reduce_add
+  }
+
+  cond {
+    state = (s32[2,2], s32[2,2]) parameter(0)
+    y = s32[2,2] get-tuple-element(state), index=1
+    y0 = s32[1,1] slice(y), slice={[0:1],[0:1]}
+    ROOT lt = pred[] compare(s32[] reshape(y0), s32[] constant(20)),
+        direction=LT
+  }
+
+  ENTRY main {
+    p0 = s32[2,2] parameter(0)
+    ones = s32[2,2] constant({{1, 1}, {1, 1}})
+    zeros = s32[2,2] constant({{0, 0}, {0, 0}})
+    init_x = s32[2,2] add(s32[2,2] and(p0, ones), ones)
+    ROOT out = (s32[2,2], s32[2,2]) while(
+        (s32[2,2], s32[2,2]) tuple(init_x, zeros)), condition=cond, body=body
+  }
+  )hlo";
+
+  EXPECT_TRUE(RunAndCompare(kHloString, ErrorSpec{0.0, 0.0}));
+}
+
 std::unique_ptr<PjRtClient> GetPjRtClientForTest() {
   CHECK(ShouldUsePjRt()) << "PjRt is required for while_test.";
   absl::StatusOr<std::unique_ptr<PjRtClient>> client =

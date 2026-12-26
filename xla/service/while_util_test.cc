@@ -232,6 +232,42 @@ ENTRY main {
   EXPECT_EQ((*gte_list.begin())->name(), "gte.0");
 }
 
+TEST_F(WhileUtilTest, GetInvariantGTEsForWhileBodyNonTupleRoot) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule NonTupleWhileBodyRoot
+
+reduce_fn {
+  ROOT sum = (s32[], s32[]) tuple(
+      s32[] add(s32[] parameter(0), s32[] parameter(2)),
+      s32[] add(s32[] parameter(1), s32[] parameter(3)))
+}
+
+body {
+  param = (s32[2]{0}, s32[2]{0}) parameter(0)
+  gte_0 = s32[2]{0} get-tuple-element(param), index=0
+  gte_1 = s32[2]{0} get-tuple-element(param), index=1
+  ROOT rw = (s32[2]{0}, s32[2]{0}) reduce-window(gte_0, gte_1, s32[] constant(0), s32[] constant(0)), window={size=2 pad=0_1}, to_apply=reduce_fn
+}
+
+cond {
+  param = (s32[2]{0}, s32[2]{0}) parameter(0)
+  ROOT cmp = pred[] constant(true)
+}
+
+ENTRY main {
+  init = (s32[2]{0}, s32[2]{0}) parameter(0)
+  ROOT while = (s32[2]{0}, s32[2]{0}) while(init), condition=cond, body=body
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloComputation* while_body = module->GetComputationWithName("body");
+  ASSERT_NE(while_body, nullptr);
+  EXPECT_THAT(WhileUtil::GetInvariantGTEsForWhileBody(*while_body),
+              ::testing::IsEmpty());
+}
+
 TEST_F(WhileUtilTest, AlwaysRemovePreviousWhileBody) {
   const char* const hlo_string = R"(
 HloModule WhileWithSideEffects

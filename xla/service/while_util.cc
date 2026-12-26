@@ -493,6 +493,11 @@ WhileUtil::MakeCountedLoop(HloModule* module, int32_t trip_count,
 /*static*/ std::vector<HloInstruction*> WhileUtil::GetInvariantGTEsForWhileBody(
     const HloComputation& while_body) {
   std::vector<HloInstruction*> result;
+  // Only a kTuple root maps operand i to output tuple element i; tuple shaped
+  // ops such as variadic kReduceWindow or kSort transform their operands.
+  if (while_body.root_instruction()->opcode() != HloOpcode::kTuple) {
+    return result;
+  }
   const HloInstruction::InstructionVector root_operands =
       while_body.root_instruction()->operands();
   for (int i = 0; i < root_operands.size(); i++) {
