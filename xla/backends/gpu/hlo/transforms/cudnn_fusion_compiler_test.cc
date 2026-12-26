@@ -744,6 +744,207 @@ TEST_F(CudnnFusionCompilerConstTest,
 }
 
 TEST_F(CudnnFusionCompilerConstTest,
+       SubRankMultiDimBroadcastReturnsUnimplemented) {
+  constexpr absl::string_view kHlo = R"(
+  fusion_conv_2d_broadcast {
+    p0 = f16[4,48,48,64]{3,2,1,0} parameter(0)
+    p1 = f16[32,3,3,64]{3,2,1,0} parameter(1)
+    bias = f16[32,4]{1,0} parameter(2)
+    conv = f16[4,48,48,32]{3,2,1,0} convolution(p0, p1),
+      window={size=3x3 pad=1_1x1_1},
+      dim_labels=b01f_o01i->b01f,
+      convolution_kind=fprop
+    bias_b = f16[4,48,48,32]{3,2,1,0} broadcast(bias), dimensions={3,0}
+    ROOT biased = f16[4,48,48,32]{3,2,1,0} add(conv, bias_b)
+  }
+
+  ENTRY e {
+    p0 = f16[4,48,48,64]{3,2,1,0} parameter(0)
+    p1 = f16[32,3,3,64]{3,2,1,0} parameter(1)
+    p2 = f16[32,4]{1,0} parameter(2)
+    ROOT _ = f16[4,48,48,32]{3,2,1,0} fusion(p0, p1, p2),
+      kind=kCustom, calls=fusion_conv_2d_broadcast,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  auto* fusion = Cast<HloFusionInstruction>(
+      hlo_module->entry_computation()->root_instruction());
+  EXPECT_THAT(CuDnnFusionCompiler::GetAvailablePlanCount(
+                  stream_executor()->AsDnn(),
+                  stream_executor()->GetDeviceDescription(), *fusion),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("Unsupported dimensions for parameter")));
+}
+
+TEST_F(CudnnFusionCompilerConstTest, Conv1DNchwBiasUsesMonotonicPackedStrides) {
+  constexpr absl::string_view kHlo = R"(
+  fusion_conv1d_nchw_bias {
+    p0 = f32[4,64,48]{2,1,0} parameter(0)
+    p1 = f32[32,64,3]{2,1,0} parameter(1)
+    bias = f32[32]{0} parameter(2)
+    conv = f32[4,32,48]{2,1,0} convolution(p0, p1),
+      window={size=3 pad=1_1},
+      dim_labels=bf0_oi0->bf0,
+      convolution_kind=fprop
+    bias_b = f32[4,32,48]{2,1,0} broadcast(bias), dimensions={1}
+    ROOT biased = f32[4,32,48]{2,1,0} add(conv, bias_b)
+  }
+
+  ENTRY e {
+    p0 = f32[4,64,48]{2,1,0} parameter(0)
+    p1 = f32[32,64,3]{2,1,0} parameter(1)
+    p2 = f32[32]{0} parameter(2)
+    ROOT _ = f32[4,32,48]{2,1,0} fusion(p0, p1, p2),
+      kind=kCustom, calls=fusion_conv1d_nchw_bias,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(nlohmann::json graph,
+                       CompileAndGetCudnnGraph(stream_executor(), *hlo_module));
+  bool found_p0 = false;
+  bool found_bias = false;
+  bool found_out = false;
+  for (const auto& tensor : graph["tensors"]) {
+    const std::string name = tensor.value("name", "");
+    if (name == "p0") {
+      found_p0 = true;
+      EXPECT_THAT(tensor.at("dim").get<std::vector<int64_t>>(),
+                  ElementsAre(4, 64, 1, 48));
+      EXPECT_THAT(tensor.at("stride").get<std::vector<int64_t>>(),
+                  ElementsAre(3072, 48, 48, 1));
+    } else if (name == "bias_b") {
+      found_bias = true;
+      EXPECT_THAT(tensor.at("dim").get<std::vector<int64_t>>(),
+                  ElementsAre(1, 32, 1, 1));
+      EXPECT_THAT(tensor.at("stride").get<std::vector<int64_t>>(),
+                  ElementsAre(32, 1, 1, 1));
+    } else if (name == "biased") {
+      found_out = true;
+      EXPECT_THAT(tensor.at("dim").get<std::vector<int64_t>>(),
+                  ElementsAre(4, 32, 1, 48));
+      EXPECT_THAT(tensor.at("stride").get<std::vector<int64_t>>(),
+                  ElementsAre(1536, 48, 48, 1));
+    }
+  }
+  EXPECT_TRUE(found_p0);
+  EXPECT_TRUE(found_bias);
+  EXPECT_TRUE(found_out);
+}
+
+TEST_F(CudnnFusionCompilerConstTest, F16ConvBiasReluUsesPackedBiasStrides) {
+  constexpr absl::string_view kHlo = R"(
+  fusion_conv_bias_relu {
+    p0 = f16[4,48,48,64] parameter(0)
+    p1 = f16[32,3,3,64] parameter(1)
+    bias = f16[32] parameter(2)
+    conv = f16[4,48,48,32] convolution(p0, p1),
+      window={size=3x3 pad=1_1x1_1},
+      dim_labels=b01f_o01i->b01f,
+      convolution_kind=fprop
+    bias_b = f16[4,48,48,32] broadcast(bias), dimensions={3}
+    biased = f16[4,48,48,32] add(conv, bias_b)
+    zero = f16[] constant(0)
+    zeros = f16[4,48,48,32] broadcast(zero), dimensions={}
+    ROOT relu = f16[4,48,48,32] maximum(biased, zeros)
+  }
+
+  ENTRY e {
+    p0 = f16[4,48,48,64] parameter(0)
+    p1 = f16[32,3,3,64] parameter(1)
+    p2 = f16[32] parameter(2)
+    ROOT _ = f16[4,48,48,32] fusion(p0, p1, p2),
+      kind=kCustom, calls=fusion_conv_bias_relu,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(nlohmann::json graph,
+                       CompileAndGetCudnnGraph(stream_executor(), *hlo_module));
+  bool found_bias = false;
+  for (const auto& tensor : graph["tensors"]) {
+    if (tensor.value("name", "") == "bias_b") {
+      found_bias = true;
+      EXPECT_THAT(tensor.at("dim").get<std::vector<int64_t>>(),
+                  ElementsAre(1, 32, 1, 1));
+      EXPECT_THAT(tensor.at("stride").get<std::vector<int64_t>>(),
+                  ElementsAre(32, 1, 32, 32));
+    }
+  }
+  EXPECT_TRUE(found_bias);
+}
+
+TEST_F(CudnnFusionCompilerConstTest,
+       F16ConvBiasReluUsesFloatIntermediatesAndMatchesPrecompiledPlans) {
+  constexpr absl::string_view kHlo = R"(
+  fusion_conv_bias_relu {
+    p0 = f16[4,48,48,64] parameter(0)
+    p1 = f16[32,3,3,64] parameter(1)
+    bias = f16[32] parameter(2)
+    conv = f16[4,48,48,32] convolution(p0, p1),
+      window={size=3x3 pad=1_1x1_1},
+      dim_labels=b01f_o01i->b01f,
+      convolution_kind=fprop
+    bias_b = f16[4,48,48,32] broadcast(bias), dimensions={3}
+    biased = f16[4,48,48,32] add(conv, bias_b)
+    zero = f16[] constant(0)
+    zeros = f16[4,48,48,32] broadcast(zero), dimensions={}
+    ROOT relu = f16[4,48,48,32] maximum(biased, zeros)
+  }
+
+  ENTRY e {
+    p0 = f16[4,48,48,64] parameter(0)
+    p1 = f16[32,3,3,64] parameter(1)
+    p2 = f16[32] parameter(2)
+    ROOT _ = f16[4,48,48,32] fusion(p0, p1, p2),
+      kind=kCustom, calls=fusion_conv_bias_relu,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  auto* fusion = Cast<HloFusionInstruction>(
+      hlo_module->entry_computation()->root_instruction());
+
+  // With runtime fusion disabled, multiple plans are returned only when
+  // precompiled engines match the graph.
+  DebugOptions debug_options = hlo_module->config().debug_options();
+  debug_options.set_xla_gpu_cudnn_gemm_max_plans(5);
+  debug_options.set_xla_gpu_use_runtime_fusion(false);
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<int> plan_ids,
+      CuDnnFusionCompiler::GetAvailablePlanIds(
+          stream_executor()->AsDnn(), stream_executor()->GetDeviceDescription(),
+          *fusion, debug_options));
+  EXPECT_GT(plan_ids.size(), 1);
+
+  ASSERT_OK_AND_ASSIGN(nlohmann::json graph,
+                       CompileAndGetCudnnGraph(stream_executor(), *hlo_module));
+  bool found_conv = false;
+  bool found_biased = false;
+  bool found_relu = false;
+  for (const auto& tensor : graph["tensors"]) {
+    const std::string name = tensor.value("name", "");
+    if (name == "conv") {
+      found_conv = true;
+      EXPECT_TRUE(tensor.value("is_virtual", false));
+      EXPECT_EQ(tensor.value("data_type", ""), "FLOAT");
+    } else if (name == "biased") {
+      found_biased = true;
+      EXPECT_TRUE(tensor.value("is_virtual", false));
+      EXPECT_EQ(tensor.value("data_type", ""), "FLOAT");
+    } else if (name == "relu") {
+      found_relu = true;
+      EXPECT_FALSE(tensor.value("is_virtual", true));
+      EXPECT_EQ(tensor.value("data_type", ""), "HALF");
+    }
+  }
+  EXPECT_TRUE(found_conv);
+  EXPECT_TRUE(found_biased);
+  EXPECT_TRUE(found_relu);
+}
+
+TEST_F(CudnnFusionCompilerConstTest,
        PredToFloatConvertLowersToCmpNeqAndIdentity) {
   constexpr absl::string_view kHlo = R"(
   fusion1 {
