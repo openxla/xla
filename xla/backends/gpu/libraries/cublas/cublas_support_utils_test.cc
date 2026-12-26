@@ -197,5 +197,113 @@ TEST_F(CublasSupportUtilsTest,
               absl_testing::IsOkAndHolds(true));
 }
 
+TEST_F(CublasSupportUtilsTest, RejectsUnsupportedOperandOutputTypeCombinations) {
+  for (const char* hlo_string : {
+           R"(
+  HloModule t
+  ENTRY entry {
+    p0 = s32[16,16] parameter(0)
+    p1 = s32[16,16] parameter(1)
+    ROOT t = f32[16,16] dot(p0, p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  })",
+           R"(
+  HloModule t
+  ENTRY entry {
+    p0 = s16[16,16] parameter(0)
+    p1 = s16[16,16] parameter(1)
+    ROOT t = f32[16,16] dot(p0, p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  })",
+           R"(
+  HloModule t
+  ENTRY entry {
+    p0 = u8[16,16] parameter(0)
+    p1 = u8[16,16] parameter(1)
+    ROOT t = f32[16,16] dot(p0, p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  })",
+           R"(
+  HloModule t
+  ENTRY entry {
+    p0 = pred[16,16] parameter(0)
+    p1 = pred[16,16] parameter(1)
+    ROOT t = f32[16,16] dot(p0, p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  })",
+           R"(
+  HloModule t
+  ENTRY entry {
+    p0 = s64[16,16] parameter(0)
+    p1 = s64[16,16] parameter(1)
+    ROOT t = f64[16,16] dot(p0, p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  })",
+           R"(
+  HloModule t
+  ENTRY entry {
+    p0 = f32[16,16] parameter(0)
+    p1 = f32[16,16] parameter(1)
+    ROOT t = c64[16,16] dot(p0, p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  })",
+           R"(
+  HloModule t
+  ENTRY entry {
+    p0 = c64[16,16] parameter(0)
+    p1 = c64[16,16] parameter(1)
+    ROOT t = c128[16,16] dot(p0, p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  })",
+       }) {
+    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+    auto* root = module->entry_computation()->root_instruction();
+    EXPECT_THAT(IsCublasSupportedMatMul(*root, /*allow_matrix_vector_multiplication=*/false,
+                                        /*is_normalized=*/false),
+                absl_testing::IsOkAndHolds(false))
+        << hlo_string;
+  }
+}
+
+TEST_F(CublasSupportUtilsTest, AcceptsSupportedOperandOutputTypeCombinations) {
+  for (const char* hlo_string : {
+           R"(
+  HloModule t
+  ENTRY entry {
+    p0 = bf16[16,16] parameter(0)
+    p1 = bf16[16,16] parameter(1)
+    ROOT t = f32[16,16] dot(p0, p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  })",
+           R"(
+  HloModule t
+  ENTRY entry {
+    p0 = s8[16,16] parameter(0)
+    p1 = s8[16,16] parameter(1)
+    ROOT t = f32[16,16] dot(p0, p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  })",
+           R"(
+  HloModule t
+  ENTRY entry {
+    p0 = f8e4m3fn[16,16] parameter(0)
+    p1 = f8e5m2[16,16] parameter(1)
+    ROOT t = f32[16,16] dot(p0, p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  })",
+           R"(
+  HloModule t
+  ENTRY entry {
+    p0 = c64[16,16] parameter(0)
+    p1 = c64[16,16] parameter(1)
+    ROOT t = c64[16,16] dot(p0, p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  })",
+           R"(
+  HloModule t
+  ENTRY entry {
+    p0 = c128[16,16] parameter(0)
+    p1 = c128[16,16] parameter(1)
+    ROOT t = c128[16,16] dot(p0, p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  })",
+       }) {
+    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+    auto* root = module->entry_computation()->root_instruction();
+    EXPECT_THAT(IsCublasSupportedMatMul(*root, /*allow_matrix_vector_multiplication=*/false,
+                                        /*is_normalized=*/false),
+                absl_testing::IsOkAndHolds(true))
+        << hlo_string;
+  }
+}
+
 }  // namespace
 }  // namespace xla::gpu

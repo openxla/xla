@@ -55,6 +55,99 @@ ENTRY main {
                             ErrorSpec{1e-3, 1e-2}));
 }
 
+TEST_F(RegressionDotTest, WiderOutputTypeDotsCompileAndMatchReference) {
+  // Use small integer inputs for s32/s16 -> f32 so default TF32 precision does
+  // not suffer catastrophic cancellation on huge random signed integers.
+  {
+    const char* hlo_text = R"(
+HloModule test
+ENTRY main {
+  a = s32[16,16] parameter(0)
+  b = s32[16,16] parameter(1)
+  ROOT dot = f32[16,16] dot(a, b), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+}
+)";
+    ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(hlo_text));
+    Literal ones = LiteralUtil::CreateFull<int32_t>({16, 16}, 1);
+    EXPECT_TRUE(
+        RunAndCompare(std::move(m), {&ones, &ones}, ErrorSpec{1e-4, 1e-4}));
+  }
+  {
+    const char* hlo_text = R"(
+HloModule test
+ENTRY main {
+  a = s16[16,16] parameter(0)
+  b = s16[16,16] parameter(1)
+  ROOT dot = f32[16,16] dot(a, b), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+}
+)";
+    ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(hlo_text));
+    Literal ones = LiteralUtil::CreateFull<int16_t>({16, 16}, 1);
+    EXPECT_TRUE(
+        RunAndCompare(std::move(m), {&ones, &ones}, ErrorSpec{1e-4, 1e-4}));
+  }
+  for (const char* hlo_text : {
+           R"(
+HloModule test
+ENTRY main {
+  a = u8[16,16] parameter(0)
+  b = u8[16,16] parameter(1)
+  ROOT dot = f32[16,16] dot(a, b), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+}
+)",
+           R"(
+HloModule test
+ENTRY main {
+  a = pred[16,16] parameter(0)
+  b = pred[16,16] parameter(1)
+  ROOT dot = f32[16,16] dot(a, b), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+}
+)",
+           R"(
+HloModule test
+ENTRY main {
+  a = s64[16,16] parameter(0)
+  b = s64[16,16] parameter(1)
+  ROOT dot = f64[16,16] dot(a, b), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+}
+)",
+           R"(
+HloModule test
+ENTRY main {
+  a = f32[16,16] parameter(0)
+  b = f32[16,16] parameter(1)
+  ROOT dot = c64[16,16] dot(a, b), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+}
+)",
+           R"(
+HloModule test
+ENTRY main {
+  a = f32[16,16] parameter(0)
+  b = f32[16,16] parameter(1)
+  ROOT dot = c128[16,16] dot(a, b), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+}
+)",
+           R"(
+HloModule test
+ENTRY main {
+  a = f64[16,16] parameter(0)
+  b = f64[16,16] parameter(1)
+  ROOT dot = c128[16,16] dot(a, b), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+}
+)",
+           R"(
+HloModule test
+ENTRY main {
+  a = c64[16,16] parameter(0)
+  b = c64[16,16] parameter(1)
+  ROOT dot = c128[16,16] dot(a, b), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+}
+)",
+       }) {
+    EXPECT_TRUE(RunAndCompare(hlo_text, ErrorSpec{1e-3, 1e-3})) << hlo_text;
+  }
+}
+
 }  // namespace
 }  // namespace gpu
 }  // namespace xla
