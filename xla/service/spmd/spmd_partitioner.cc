@@ -1239,9 +1239,14 @@ PartitionedHlo::ReshardAsWindowedInput(const Window& window,
     // We use explicit padding for full dilations, then use padding_low and
     // padding_high on the sharded op for the remaining. padding_low and
     // padding_high are now given initial values, which will be later updated if
-    // dilation is not 1.
-    explicit_left_padding[i] = wd.padding_low() / wd.base_dilation();
-    swd->set_padding_low(wd.padding_low() % wd.base_dilation());
+    // dilation is not 1. Use floor division so swd->padding_low() stays in
+    // [0, wd.base_dilation() - 1] even when wd.padding_low() < 0; truncating
+    // division yields a negative remainder and trips the CHECK on shard 0's
+    // first valid element offset below.
+    explicit_left_padding[i] =
+        FloorOfRatio(wd.padding_low(), wd.base_dilation());
+    swd->set_padding_low(wd.padding_low() -
+                         explicit_left_padding[i] * wd.base_dilation());
     swd->set_padding_high(0);
 
     // Find potential skippable range in the middle. This could happen when only
