@@ -53,7 +53,8 @@ absl::Status EmbedRandomAccessFile::Read(uint64_t offset,
                                               contents_.size()));
   }
 
-  size_t bytes_to_read = std::min(scratch.size(), contents_.size() - offset);
+  size_t bytes_to_read =
+      std::min(scratch.size(), static_cast<size_t>(contents_.size() - offset));
   std::copy(contents_.begin() + offset,
             contents_.begin() + offset + bytes_to_read, scratch.begin());
   result = absl::string_view(scratch.data(), bytes_to_read);
