@@ -97,6 +97,7 @@ xla_cc_test(
     srcs = ["dynamic_slicing_utils_test.cc"],
     deps = [
         ":dynamic_slicing_utils",
+        "//third_party/gloop/util/task:status_matchers",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "//xla/tsl/platform:statusor",
@@ -169,6 +170,7 @@ xla_cc_test(
     srcs = ["dot_utils_test.cc"],
     deps = [
         ":dot_utils",
+        "//third_party/gloop/util/task:status_matchers",
         "//xla:shape_util",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
@@ -179,6 +181,7 @@ xla_cc_test(
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
     ],
 )
