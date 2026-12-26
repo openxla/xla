@@ -164,6 +164,14 @@ CudnnConvBackendConfig GetDefaultBackendConfig() {
   return config;
 }
 
+bool HasIntegralType(const HloInstruction* conv) {
+  return primitive_util::IsIntegralType(conv->shape().element_type()) ||
+         primitive_util::IsIntegralType(
+             conv->operand(0)->shape().element_type()) ||
+         primitive_util::IsIntegralType(
+             conv->operand(1)->shape().element_type());
+}
+
 // Helper function to create a custom_call instruction to replace the given
 // conv instruction
 static absl::StatusOr<HloInstruction*> CreateCustomCallHelper(
@@ -174,18 +182,24 @@ static absl::StatusOr<HloInstruction*> CreateCustomCallHelper(
   if (!types_supported) {
     return nullptr;
   }
-  if (std::optional<ConvolutionMatch> m = MatchBackwardInput(conv)) {
-    return CreateGpuConv(kCudnnConvBackwardInputCallTarget, conv->shape(),
-                         conv->mutable_operand(0), m->instr, m->window,
-                         m->dnums, conv->feature_group_count(),
-                         conv->precision_config(), conv->metadata());
-  }
+  // cuDNN does not support integral backward input or backward filter
+  // convolutions; keep integral convolutions on the forward path so valid s8
+  // forward convs compile and wider integral convs are handled or rejected by
+  // CudnnFusedConvRewriter.
+  if (!HasIntegralType(conv)) {
+    if (std::optional<ConvolutionMatch> m = MatchBackwardInput(conv)) {
+      return CreateGpuConv(kCudnnConvBackwardInputCallTarget, conv->shape(),
+                           conv->mutable_operand(0), m->instr, m->window,
+                           m->dnums, conv->feature_group_count(),
+                           conv->precision_config(), conv->metadata());
+    }
 
-  if (std::optional<ConvolutionMatch> m = MatchBackwardFilter(conv)) {
-    return CreateGpuConv(kCudnnConvBackwardFilterCallTarget, conv->shape(),
-                         m->instr, conv->mutable_operand(1), m->window,
-                         m->dnums, conv->batch_group_count(),
-                         conv->precision_config(), conv->metadata());
+    if (std::optional<ConvolutionMatch> m = MatchBackwardFilter(conv)) {
+      return CreateGpuConv(kCudnnConvBackwardFilterCallTarget, conv->shape(),
+                           m->instr, conv->mutable_operand(1), m->window,
+                           m->dnums, conv->batch_group_count(),
+                           conv->precision_config(), conv->metadata());
+    }
   }
 
   // If all else fails, try a forward convolution.
@@ -278,8 +292,9 @@ absl::StatusOr<bool> ConvRewriter::RunImpl(
 }
 
 /*static*/ bool ConvRewriter::ConvIsLowerable(HloInstruction* conv) {
-  return CanImplementAsGpuForwardConv(conv) || MatchBackwardFilter(conv) ||
-         MatchBackwardInput(conv);
+  return CanImplementAsGpuForwardConv(conv) ||
+         (!HasIntegralType(conv) &&
+          (MatchBackwardFilter(conv) || MatchBackwardInput(conv)));
 }
 
 }  // namespace gpu
