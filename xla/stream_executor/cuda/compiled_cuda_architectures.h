@@ -28,7 +28,7 @@ namespace stream_executor::cuda {
 // A single CUDA architecture configured in the build (derived from
 // `cuda_gpu_architectures()`).
 struct CompiledCudaArchitecture {
-  CudaComputeCapability compute_capability;
+  TargetCudaComputeCapability compute_capability;
   // True when the build also embeds PTX for driver JIT (for example,
   // `compute_90` in OSS builds); false for CUBIN-only entries (`sm_90a`).
   bool includes_ptx = false;
@@ -47,21 +47,21 @@ absl::StatusOr<CompiledCudaArchitecture> ParseCompiledCudaArchitecture(
     absl::string_view arch);
 
 // Returns true if a CUBIN compiled for any architecture in `compiled_archs`
-// (or this binary's `CompiledCudaArchitectures()`) can execute on `target_cc`
+// (or this binary's `CompiledCudaArchitectures()`) can execute on `device_cc`
 // without PTX JIT.
 bool HasCompiledCubinFor(
-    const CudaComputeCapability& target_cc,
+    const DeviceCudaComputeCapability& device_cc,
     absl::Span<const CompiledCudaArchitecture> compiled_archs);
-bool HasCompiledCubinFor(const CudaComputeCapability& target_cc);
+bool HasCompiledCubinFor(const DeviceCudaComputeCapability& device_cc);
 
 // Returns the highest PTX compute capability in `compiled_archs` (or this
 // binary's `CompiledCudaArchitectures()`) that can be JIT-compiled for
-// `target_cc`, or nullopt if none matches.
-std::optional<CudaComputeCapability> BestCompiledPtxFor(
-    const CudaComputeCapability& target_cc,
+// `device_cc`, or nullopt if none matches.
+std::optional<TargetCudaComputeCapability> BestCompiledPtxFor(
+    const DeviceCudaComputeCapability& device_cc,
     absl::Span<const CompiledCudaArchitecture> compiled_archs);
-std::optional<CudaComputeCapability> BestCompiledPtxFor(
-    const CudaComputeCapability& target_cc);
+std::optional<TargetCudaComputeCapability> BestCompiledPtxFor(
+    const DeviceCudaComputeCapability& device_cc);
 
 }  // namespace stream_executor::cuda
 
