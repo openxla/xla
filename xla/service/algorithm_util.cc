@@ -173,7 +173,11 @@ absl::StatusOr<PrimitiveType> GetDefaultGemmAlgorithmAccumulatorType(
     return S32;
   }
 
-  if (lhs_type == F64 && output_type == F64) {
+  auto is_standard_float = [](PrimitiveType t) {
+    return t == F16 || t == BF16 || t == F32 || t == F64;
+  };
+  if (is_standard_float(lhs_type) && is_standard_float(rhs_type) &&
+      output_type == F64) {
     return F64;
   }
 

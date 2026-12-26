@@ -214,6 +214,12 @@ absl::StatusOr<std::optional<Type>> DotDefaultOperandsType(
   if (lhs_type != rhs_type) {
     return std::nullopt;
   }
+  ABSL_ASSIGN_OR_RETURN(
+      PrimitiveType accumulator_type,
+      algorithm_util::GetDefaultGemmAlgorithmAccumulatorType(&dot));
+  if (accumulator_type == F64 && mlir::isa<mlir::FloatType>(lhs_type)) {
+    return b.getF64Type();
+  }
   if (!lhs_type.isFloat(32)) {
     return std::nullopt;
   }
