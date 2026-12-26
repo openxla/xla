@@ -27,8 +27,11 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_print_options.h"
@@ -40,6 +43,8 @@ limitations under the License.
 
 namespace xla {
 namespace {
+
+using ::testing::Contains;
 
 class CallOutlinerTest : public HloHardwareIndependentTestBase {
  protected:
@@ -840,8 +845,8 @@ a {
 
 b {
   p0.2 = f32[] parameter(0)
-  c1.clone = f32[] constant(1)
-  ROOT add_b.1 = f32[] add(p0.2, c1.clone)
+  c1.2 = f32[] constant(1)
+  ROOT add_b.1 = f32[] add(p0.2, c1.2)
 }
 
 ENTRY inline {
@@ -1314,10 +1319,19 @@ TEST_F(CallOutlinerTest, OutlineSiblingCallsWithControlAnchoredSideEffects) {
   CallOutliner call_outliner;
   ASSERT_OK(call_outliner.Run(module.get()));
 
-  // Both calls are restored, each with its side effect back in the callee.
+  // Both calls are restored, each with its side effect back in the callee and
+  // the intra-block control dependency preserved.
   EXPECT_EQ(CountCalls(entry), 2);
   for (const HloInstruction* inst : entry->instructions()) {
     EXPECT_NE(inst->opcode(), HloOpcode::kCustomCall) << inst->ToString();
+  }
+  for (absl::string_view name : {"a", "b"}) {
+    HloInstruction* call = FindCallByName(entry, name);
+    ASSERT_NE(call, nullptr);
+    const HloInstruction* root = call->to_apply()->root_instruction();
+    ASSERT_EQ(root->control_predecessors().size(), 1);
+    EXPECT_EQ(root->control_predecessors().front()->custom_call_target(),
+              "tpu_custom_call");
   }
 }
 
@@ -1361,6 +1375,586 @@ TEST_F(CallOutlinerTest, OutlineNestedCallWithSiblingMarkerBeforeOuterMarker) {
   EXPECT_EQ(outer_call->operand_count(), 1);
   EXPECT_EQ(CountCalls(outer_call->to_apply()), 1);
   EXPECT_NE(FindCallByName(outer_call->to_apply(), "inner"), nullptr);
+}
+
+TEST_F(CallOutlinerTest, OutlineConsecutiveCallsWithSharedBroadcastConstant) {
+  const absl::string_view hlo_string = R"hlo(
+  HloModule inline_module
+
+  ENTRY inline {
+    p0 = f32[4,8]{0,1} parameter(0)
+    c1 = f32[] constant(0.0)
+    bcast = f32[4,8]{0,1} broadcast(c1), dimensions={}
+    before_a = f32[4,8]{0,1} custom-call(p0), custom_call_target="__xla_internal_call_marker_before", frontend_attributes={xla_call_marked_computation="a"}
+    add_a = f32[4,8]{0,1} add(bcast, before_a)
+    after_a = f32[4,8]{0,1} custom-call(add_a), custom_call_target="__xla_internal_call_marker_after", frontend_attributes={xla_call_marked_computation="a"}
+    before_b = f32[4,8]{0,1} custom-call(after_a), custom_call_target="__xla_internal_call_marker_before", frontend_attributes={xla_call_marked_computation="b"}
+    add_b = f32[4,8]{0,1} add(bcast, before_b)
+    ROOT after_b = f32[4,8]{0,1} custom-call(add_b), custom_call_target="__xla_internal_call_marker_after", frontend_attributes={xla_call_marked_computation="b"}
+  })hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       OutlineModule(hlo_string));
+
+  HloComputation* entry = module->entry_computation();
+  for (const HloInstruction* inst : entry->instructions()) {
+    EXPECT_NE(inst->opcode(), HloOpcode::kBroadcast);
+    EXPECT_NE(inst->opcode(), HloOpcode::kConstant);
+  }
+
+  for (absl::string_view name : {"a", "b"}) {
+    HloInstruction* call = FindCallByName(entry, name);
+    ASSERT_NE(call, nullptr);
+    EXPECT_EQ(call->operand_count(), 1);
+    const HloInstruction* bcast = nullptr;
+    for (const HloInstruction* inst : call->to_apply()->instructions()) {
+      if (inst->opcode() == HloOpcode::kBroadcast) {
+        bcast = inst;
+        break;
+      }
+    }
+    ASSERT_NE(bcast, nullptr);
+    EXPECT_EQ(bcast->operand(0)->opcode(), HloOpcode::kConstant);
+    EXPECT_TRUE(bcast->dimensions().empty());
+    EXPECT_EQ(bcast->shape().layout(), LayoutUtil::MakeLayout({0, 1}));
+  }
+}
+
+TEST_F(CallOutlinerTest, OutlineConsecutiveCallsWithSharedIota) {
+  const absl::string_view hlo_string = R"hlo(
+  HloModule inline_module
+
+  ENTRY inline {
+    p0 = s32[4,8]{0,1} parameter(0)
+    iota = s32[4,8]{0,1} iota(), iota_dimension=1
+    before_a = s32[4,8]{0,1} custom-call(p0), custom_call_target="__xla_internal_call_marker_before", frontend_attributes={xla_call_marked_computation="a"}
+    add_a = s32[4,8]{0,1} add(iota, before_a)
+    after_a = s32[4,8]{0,1} custom-call(add_a), custom_call_target="__xla_internal_call_marker_after", frontend_attributes={xla_call_marked_computation="a"}
+    before_b = s32[4,8]{0,1} custom-call(after_a), custom_call_target="__xla_internal_call_marker_before", frontend_attributes={xla_call_marked_computation="b"}
+    add_b = s32[4,8]{0,1} add(iota, before_b)
+    ROOT after_b = s32[4,8]{0,1} custom-call(add_b), custom_call_target="__xla_internal_call_marker_after", frontend_attributes={xla_call_marked_computation="b"}
+  })hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       OutlineModule(hlo_string));
+
+  HloComputation* entry = module->entry_computation();
+  for (const HloInstruction* inst : entry->instructions()) {
+    EXPECT_NE(inst->opcode(), HloOpcode::kIota);
+  }
+
+  for (absl::string_view name : {"a", "b"}) {
+    HloInstruction* call = FindCallByName(entry, name);
+    ASSERT_NE(call, nullptr);
+    EXPECT_EQ(call->operand_count(), 1);
+    const HloInstruction* iota = nullptr;
+    for (const HloInstruction* inst : call->to_apply()->instructions()) {
+      if (inst->opcode() == HloOpcode::kIota) {
+        iota = inst;
+        break;
+      }
+    }
+    ASSERT_NE(iota, nullptr);
+    EXPECT_EQ(Cast<HloIotaInstruction>(iota)->iota_dimension(), 1);
+    EXPECT_EQ(iota->shape().layout(), LayoutUtil::MakeLayout({0, 1}));
+  }
+}
+
+TEST_F(CallOutlinerTest,
+       OutlineCallWithExternalBroadcastOfParameterOperandOrderInvariant) {
+  for (bool external_first : {true, false}) {
+    SCOPED_TRACE(absl::StrCat("external_first=", external_first));
+    const absl::string_view add_expr = external_first
+                                           ? "add = f32[4,8] add(bcast, gte)"
+                                           : "add = f32[4,8] add(gte, bcast)";
+    const std::string hlo_string = absl::StrCat(R"hlo(
+    HloModule inline_module
+
+    ENTRY inline {
+      p0 = f32[4,8] parameter(0)
+      ext = f32[] parameter(1)
+      bcast = f32[4,8] broadcast(ext), dimensions={}
+      before = (f32[4,8]) custom-call(p0), custom_call_target="__xla_internal_call_marker_before", frontend_attributes={xla_call_marked_computation="a"}
+      gte = f32[4,8] get-tuple-element(before), index=0
+      )hlo",
+                                                add_expr, R"hlo(
+      ROOT after = f32[4,8] custom-call(add), custom_call_target="__xla_internal_call_marker_after", frontend_attributes={xla_call_marked_computation="a"}
+    })hlo");
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         OutlineModule(hlo_string));
+
+    HloInstruction* call = FindCallByName(module->entry_computation(), "a");
+    ASSERT_NE(call, nullptr);
+    ASSERT_EQ(call->operand_count(), 2);
+    EXPECT_EQ(call->operand(1)->opcode(), HloOpcode::kBroadcast);
+    EXPECT_EQ(call->to_apply()->parameter_instruction(1)->name(), "extra_1");
+  }
+}
+
+TEST_F(CallOutlinerTest,
+       OutlineCallWithControlDependentExternalOpOperandOrderInvariant) {
+  for (bool external_first : {true, false}) {
+    SCOPED_TRACE(absl::StrCat("external_first=", external_first));
+    const absl::string_view add_expr = external_first
+                                           ? "add = f32[4] add(bcast, gte)"
+                                           : "add = f32[4] add(gte, bcast)";
+    const std::string hlo_string = absl::StrCat(R"hlo(
+    HloModule inline_module
+
+    ENTRY inline {
+      p0 = f32[4] parameter(0)
+      c1 = f32[] constant(1.0)
+      other = f32[] custom-call(), custom_call_target="side_effect_op", custom_call_has_side_effect=true
+      bcast = f32[4] broadcast(c1), dimensions={}, control-predecessors={other}
+      before = (f32[4]) custom-call(p0), custom_call_target="__xla_internal_call_marker_before", frontend_attributes={xla_call_marked_computation="a"}
+      gte = f32[4] get-tuple-element(before), index=0
+      )hlo",
+                                                add_expr, R"hlo(
+      ROOT after = f32[4] custom-call(add), custom_call_target="__xla_internal_call_marker_after", frontend_attributes={xla_call_marked_computation="a"}
+    })hlo");
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         OutlineModule(hlo_string));
+
+    HloInstruction* call = FindCallByName(module->entry_computation(), "a");
+    ASSERT_NE(call, nullptr);
+    ASSERT_EQ(call->operand_count(), 2);
+    EXPECT_EQ(call->operand(1)->opcode(), HloOpcode::kBroadcast);
+    EXPECT_EQ(call->to_apply()->parameter_instruction(1)->name(), "extra_1");
+  }
+}
+
+TEST_F(CallOutlinerTest, OutlineCallWithOperandZeroBroadcastConstantRoundTrip) {
+  const absl::string_view hlo_string = R"hlo(
+  HloModule inline_module
+
+  callee {
+    p = bf16[2,4] parameter(0)
+    c0 = bf16[] constant(0)
+    bcast = bf16[4,4] broadcast(c0), dimensions={}
+    idx0 = s32[] constant(0)
+    ROOT dus = bf16[4,4] dynamic-update-slice(bcast, p, idx0, idx0)
+  }
+
+  ENTRY entry {
+    p0 = bf16[2,4] parameter(0)
+    ROOT out = bf16[4,4] call(p0), to_apply=callee
+  })hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseInlineAndOutline(hlo_string));
+
+  HloComputation* entry = module->entry_computation();
+  for (const HloInstruction* inst : entry->instructions()) {
+    EXPECT_NE(inst->opcode(), HloOpcode::kBroadcast);
+    EXPECT_NE(inst->opcode(), HloOpcode::kConstant);
+  }
+  HloInstruction* call = FindCallByName(entry, "callee");
+  ASSERT_NE(call, nullptr);
+  EXPECT_EQ(call->operand_count(), 1);
+  bool found_broadcast = false;
+  for (const HloInstruction* inst : call->to_apply()->instructions()) {
+    if (inst->opcode() == HloOpcode::kBroadcast) {
+      found_broadcast = true;
+      EXPECT_EQ(inst->operand(0)->opcode(), HloOpcode::kConstant);
+    }
+  }
+  EXPECT_TRUE(found_broadcast);
+}
+
+TEST_F(CallOutlinerTest, OutlineCallWithExclusiveMultiOpConstantSubgraph) {
+  const absl::string_view hlo_string = R"hlo(
+  HloModule inline_module
+
+  callee {
+    p = f32[4,4] parameter(0)
+    i0 = s32[4,4] iota(), iota_dimension=0
+    i1 = s32[4,4] iota(), iota_dimension=1
+    mask = pred[4,4] compare(i0, i1), direction=GE
+    c0 = f32[] constant(0)
+    bcast = f32[4,4] broadcast(c0), dimensions={}
+    ROOT out = f32[4,4] select(mask, p, bcast)
+  }
+
+  ENTRY entry {
+    p0 = f32[4,4] parameter(0)
+    ROOT call = f32[4,4] call(p0), to_apply=callee
+  })hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseInlineAndOutline(hlo_string));
+
+  HloComputation* entry = module->entry_computation();
+  EXPECT_EQ(entry->instruction_count(), 2);  // p0 and call.
+  HloInstruction* call = FindCallByName(entry, "callee");
+  ASSERT_NE(call, nullptr);
+  EXPECT_EQ(call->operand_count(), 1);
+  bool found_compare = false;
+  bool found_broadcast = false;
+  for (const HloInstruction* inst : call->to_apply()->instructions()) {
+    found_compare |= inst->opcode() == HloOpcode::kCompare;
+    found_broadcast |= inst->opcode() == HloOpcode::kBroadcast;
+  }
+  EXPECT_TRUE(found_compare);
+  EXPECT_TRUE(found_broadcast);
+}
+
+TEST_F(CallOutlinerTest, OutlineCallWithExclusiveAndSharedAllocateBuffer) {
+  {
+    const absl::string_view hlo_string = R"hlo(
+    HloModule exclusive_alloc
+
+    callee {
+      p = f32[4,4] parameter(0)
+      alloc = f32[4,4] custom-call(), custom_call_target="AllocateBuffer"
+      ROOT out = f32[4,4] add(alloc, p)
+    }
+
+    ENTRY entry {
+      p0 = f32[4,4] parameter(0)
+      ROOT call = f32[4,4] call(p0), to_apply=callee
+    })hlo";
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseInlineAndOutline(hlo_string));
+
+    HloComputation* entry = module->entry_computation();
+    for (const HloInstruction* inst : entry->instructions()) {
+      EXPECT_NE(inst->opcode(), HloOpcode::kCustomCall);
+    }
+    HloInstruction* call = FindCallByName(entry, "callee");
+    ASSERT_NE(call, nullptr);
+    EXPECT_EQ(call->operand_count(), 1);
+    bool found_alloc = false;
+    for (const HloInstruction* inst : call->to_apply()->instructions()) {
+      if (inst->IsCustomCall("AllocateBuffer")) {
+        found_alloc = true;
+      }
+    }
+    EXPECT_TRUE(found_alloc);
+  }
+
+  {
+    const absl::string_view hlo_string = R"hlo(
+    HloModule shared_alloc
+
+    ENTRY entry {
+      p0 = f32[4,4] parameter(0)
+      alloc = f32[4,4] custom-call(), custom_call_target="AllocateBuffer"
+      before_a = (f32[4,4]) custom-call(p0), custom_call_target="__xla_internal_call_marker_before", frontend_attributes={xla_call_marked_computation="a"}
+      gte_a = f32[4,4] get-tuple-element(before_a), index=0
+      add_a = f32[4,4] add(alloc, gte_a)
+      after_a = f32[4,4] custom-call(add_a), custom_call_target="__xla_internal_call_marker_after", frontend_attributes={xla_call_marked_computation="a"}
+      before_b = (f32[4,4]) custom-call(after_a), custom_call_target="__xla_internal_call_marker_before", frontend_attributes={xla_call_marked_computation="b"}
+      gte_b = f32[4,4] get-tuple-element(before_b), index=0
+      add_b = f32[4,4] add(alloc, gte_b)
+      ROOT after_b = f32[4,4] custom-call(add_b), custom_call_target="__xla_internal_call_marker_after", frontend_attributes={xla_call_marked_computation="b"}
+    })hlo";
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         OutlineModule(hlo_string));
+
+    HloComputation* entry = module->entry_computation();
+    for (absl::string_view name : {"a", "b"}) {
+      HloInstruction* call = FindCallByName(entry, name);
+      ASSERT_NE(call, nullptr);
+      ASSERT_EQ(call->operand_count(), 2);
+      EXPECT_TRUE(call->operand(1)->IsCustomCall("AllocateBuffer"));
+      EXPECT_TRUE(absl::StartsWith(
+          call->to_apply()->parameter_instruction(1)->name(), "extra_1"));
+    }
+  }
+}
+
+TEST_F(CallOutlinerTest,
+       OutlineConsecutiveCallsWithSharedCompoundConstantExpr) {
+  const absl::string_view hlo_string = R"hlo(
+  HloModule inline_module
+
+  ENTRY inline {
+    p0 = f32[2,2] parameter(0)
+    c1 = f32[] constant(2.0)
+    bcast = f32[4] broadcast(c1), dimensions={}
+    reshaped = f32[2,2] reshape(bcast)
+    iota = s32[2,2] iota(), iota_dimension=1
+    conv = f32[2,2] convert(iota)
+    before_a = f32[2,2] custom-call(p0), custom_call_target="__xla_internal_call_marker_before", frontend_attributes={xla_call_marked_computation="a"}
+    sum_a = f32[2,2] add(reshaped, before_a)
+    out_a = f32[2,2] add(conv, sum_a)
+    after_a = f32[2,2] custom-call(out_a), custom_call_target="__xla_internal_call_marker_after", frontend_attributes={xla_call_marked_computation="a"}
+    before_b = f32[2,2] custom-call(after_a), custom_call_target="__xla_internal_call_marker_before", frontend_attributes={xla_call_marked_computation="b"}
+    sum_b = f32[2,2] add(reshaped, before_b)
+    out_b = f32[2,2] add(conv, sum_b)
+    ROOT after_b = f32[2,2] custom-call(out_b), custom_call_target="__xla_internal_call_marker_after", frontend_attributes={xla_call_marked_computation="b"}
+  })hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       OutlineModule(hlo_string));
+
+  HloComputation* entry = module->entry_computation();
+  for (const HloInstruction* inst : entry->instructions()) {
+    EXPECT_NE(inst->opcode(), HloOpcode::kConstant);
+    EXPECT_NE(inst->opcode(), HloOpcode::kBroadcast);
+    EXPECT_NE(inst->opcode(), HloOpcode::kReshape);
+    EXPECT_NE(inst->opcode(), HloOpcode::kIota);
+    EXPECT_NE(inst->opcode(), HloOpcode::kConvert);
+  }
+
+  for (absl::string_view name : {"a", "b"}) {
+    HloInstruction* call = FindCallByName(entry, name);
+    ASSERT_NE(call, nullptr);
+    EXPECT_EQ(call->operand_count(), 1);
+    bool found_reshape = false;
+    bool found_convert = false;
+    for (const HloInstruction* inst : call->to_apply()->instructions()) {
+      if (inst->opcode() == HloOpcode::kReshape) {
+        found_reshape = true;
+        EXPECT_EQ(inst->operand(0)->opcode(), HloOpcode::kBroadcast);
+        EXPECT_EQ(inst->operand(0)->operand(0)->opcode(), HloOpcode::kConstant);
+      }
+      if (inst->opcode() == HloOpcode::kConvert) {
+        found_convert = true;
+        EXPECT_EQ(inst->operand(0)->opcode(), HloOpcode::kIota);
+      }
+    }
+    EXPECT_TRUE(found_reshape);
+    EXPECT_TRUE(found_convert);
+  }
+}
+
+TEST_F(CallOutlinerTest,
+       OutlineLargeConstantBroadcastSharedStillCapturesExclusiveMovesInside) {
+  {
+    const absl::string_view hlo_string = R"hlo(
+    HloModule shared_large
+
+    ENTRY inline {
+      p0 = f32[4,8] parameter(0)
+      c_vec = f32[4] constant({1, 2, 3, 4})
+      bcast = f32[4,8] broadcast(c_vec), dimensions={0}
+      before_a = f32[4,8] custom-call(p0), custom_call_target="__xla_internal_call_marker_before", frontend_attributes={xla_call_marked_computation="a"}
+      add_a = f32[4,8] add(bcast, before_a)
+      after_a = f32[4,8] custom-call(add_a), custom_call_target="__xla_internal_call_marker_after", frontend_attributes={xla_call_marked_computation="a"}
+      before_b = f32[4,8] custom-call(after_a), custom_call_target="__xla_internal_call_marker_before", frontend_attributes={xla_call_marked_computation="b"}
+      add_b = f32[4,8] add(bcast, before_b)
+      ROOT after_b = f32[4,8] custom-call(add_b), custom_call_target="__xla_internal_call_marker_after", frontend_attributes={xla_call_marked_computation="b"}
+    })hlo";
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         OutlineModule(hlo_string));
+
+    HloComputation* entry = module->entry_computation();
+    for (absl::string_view name : {"a", "b"}) {
+      HloInstruction* call = FindCallByName(entry, name);
+      ASSERT_NE(call, nullptr);
+      ASSERT_EQ(call->operand_count(), 2);
+      EXPECT_EQ(call->operand(1)->opcode(), HloOpcode::kBroadcast);
+      EXPECT_TRUE(absl::StartsWith(
+          call->to_apply()->parameter_instruction(1)->name(), "extra_1"));
+    }
+  }
+
+  {
+    const absl::string_view hlo_string = R"hlo(
+    HloModule exclusive_large
+
+    ENTRY inline {
+      p0 = f32[4,8] parameter(0)
+      c_vec = f32[4] constant({1, 2, 3, 4})
+      bcast = f32[4,8] broadcast(c_vec), dimensions={0}
+      before_a = (f32[4,8]) custom-call(p0), custom_call_target="__xla_internal_call_marker_before", frontend_attributes={xla_call_marked_computation="a"}
+      gte = f32[4,8] get-tuple-element(before_a), index=0
+      add_a = f32[4,8] add(bcast, gte)
+      ROOT after_a = f32[4,8] custom-call(add_a), custom_call_target="__xla_internal_call_marker_after", frontend_attributes={xla_call_marked_computation="a"}
+    })hlo";
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         OutlineModule(hlo_string));
+
+    HloComputation* entry = module->entry_computation();
+    for (const HloInstruction* inst : entry->instructions()) {
+      EXPECT_NE(inst->opcode(), HloOpcode::kBroadcast);
+      EXPECT_NE(inst->opcode(), HloOpcode::kConstant);
+    }
+    HloInstruction* call = FindCallByName(entry, "a");
+    ASSERT_NE(call, nullptr);
+    EXPECT_EQ(call->operand_count(), 1);
+  }
+}
+
+TEST_F(CallOutlinerTest,
+       OutlineCallWithExternalControlPredecessorOnAfterMarker) {
+  const absl::string_view hlo_string = R"hlo(
+  HloModule after_ctrl_pred
+
+  ENTRY entry {
+    p0 = f32[] parameter(0)
+    ext = () custom-call(), custom_call_target="ext_op", custom_call_has_side_effect=true
+    before = (f32[]) custom-call(p0), custom_call_target="__xla_internal_call_marker_before", frontend_attributes={xla_call_marked_computation="a"}
+    gte = f32[] get-tuple-element(before), index=0
+    add = f32[] add(gte, gte)
+    after = f32[] custom-call(add), custom_call_target="__xla_internal_call_marker_after", frontend_attributes={xla_call_marked_computation="a"}, control-predecessors={ext}
+    succ = () custom-call(), custom_call_target="succ_op", custom_call_has_side_effect=true, control-predecessors={after}
+    ROOT root = (f32[], ()) tuple(after, succ)
+  })hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       OutlineModule(hlo_string));
+
+  HloComputation* entry = module->entry_computation();
+  HloInstruction* call = FindCallByName(entry, "a");
+  ASSERT_NE(call, nullptr);
+  HloInstruction* ext = FindInstruction(module.get(), "ext");
+  ASSERT_NE(ext, nullptr);
+  HloInstruction* succ = FindInstruction(module.get(), "succ");
+  ASSERT_NE(succ, nullptr);
+
+  EXPECT_THAT(call->control_predecessors(), Contains(ext));
+  EXPECT_THAT(succ->control_predecessors(), Contains(call));
+}
+
+TEST_F(CallOutlinerTest, OutlineCallWithControlDependencyFromParameter) {
+  const absl::string_view hlo_string = R"hlo(
+  HloModule param_ctrl_dep
+
+  callee {
+    p0 = f32[] parameter(0)
+    se = () custom-call(), custom_call_target="tpu_custom_call", custom_call_has_side_effect=true, control-predecessors={p0}
+    ROOT out = f32[] add(p0, p0), control-predecessors={se}
+  }
+
+  ENTRY entry {
+    p0 = f32[] parameter(0)
+    ROOT call = f32[] call(p0), to_apply=callee
+  })hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseInlineAndOutline(hlo_string));
+
+  HloComputation* entry = module->entry_computation();
+  for (const HloInstruction* inst : entry->instructions()) {
+    EXPECT_NE(inst->opcode(), HloOpcode::kCustomCall) << inst->ToString();
+  }
+
+  HloInstruction* call = FindCallByName(entry, "callee");
+  ASSERT_NE(call, nullptr);
+  HloComputation* callee = call->to_apply();
+  const HloInstruction* param = callee->parameter_instruction(0);
+  const HloInstruction* root = callee->root_instruction();
+  ASSERT_EQ(root->control_predecessors().size(), 1);
+  const HloInstruction* se = root->control_predecessors().front();
+  EXPECT_EQ(se->custom_call_target(), "tpu_custom_call");
+  EXPECT_THAT(se->control_predecessors(), Contains(param));
+}
+
+TEST_F(CallOutlinerTest, OutlineCallWithControlDepsOnBeforeMarkerGte) {
+  const absl::string_view hlo_string = R"hlo(
+  HloModule before_gte_ctrl
+
+  ENTRY entry {
+    p0 = f32[] parameter(0)
+    ext = () custom-call(), custom_call_target="ext_op", custom_call_has_side_effect=true
+    before = (f32[]) custom-call(p0), custom_call_target="__xla_internal_call_marker_before", frontend_attributes={xla_call_marked_computation="a"}
+    gte = f32[] get-tuple-element(before), index=0, control-predecessors={ext}
+    se = () custom-call(), custom_call_target="tpu_custom_call", custom_call_has_side_effect=true, control-predecessors={gte}
+    add = f32[] add(gte, gte), control-predecessors={se}
+    ROOT after = f32[] custom-call(add), custom_call_target="__xla_internal_call_marker_after", frontend_attributes={xla_call_marked_computation="a"}
+  })hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       OutlineModule(hlo_string));
+
+  HloComputation* entry = module->entry_computation();
+  for (const HloInstruction* inst : entry->instructions()) {
+    if (inst->opcode() == HloOpcode::kCustomCall) {
+      EXPECT_NE(inst->custom_call_target(), "tpu_custom_call")
+          << inst->ToString();
+    }
+  }
+
+  HloInstruction* call = FindCallByName(entry, "a");
+  ASSERT_NE(call, nullptr);
+  HloInstruction* ext = FindInstruction(module.get(), "ext");
+  ASSERT_NE(ext, nullptr);
+  EXPECT_THAT(call->control_predecessors(), Contains(ext));
+
+  HloComputation* callee = call->to_apply();
+  const HloInstruction* param = callee->parameter_instruction(0);
+  const HloInstruction* root = callee->root_instruction();
+  ASSERT_EQ(root->control_predecessors().size(), 1);
+  const HloInstruction* se = root->control_predecessors().front();
+  EXPECT_EQ(se->custom_call_target(), "tpu_custom_call");
+  EXPECT_THAT(se->control_predecessors(), Contains(param));
+}
+
+TEST_F(CallOutlinerTest, OutlineCallWithTriangleDagInBodyAndPureSubgraph) {
+  const absl::string_view hlo_string = R"hlo(
+  HloModule triangle_dag
+
+  ENTRY entry {
+    p0 = f32[4] parameter(0)
+    c = f32[] constant(1.0)
+    px = f32[4] broadcast(c), dimensions={}
+    py = f32[4] negate(px)
+    pz = f32[4] add(px, py)
+    before = (f32[4]) custom-call(p0), custom_call_target="__xla_internal_call_marker_before", frontend_attributes={xla_call_marked_computation="a"}
+    gte = f32[4] get-tuple-element(before), index=0
+    x = f32[4] add(gte, gte)
+    y = f32[4] negate(x)
+    body_out = f32[4] add(x, y)
+    out = f32[4] add(body_out, pz)
+    ROOT after = f32[4] custom-call(out), custom_call_target="__xla_internal_call_marker_after", frontend_attributes={xla_call_marked_computation="a"}
+  })hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       OutlineModule(hlo_string));
+
+  HloComputation* entry = module->entry_computation();
+  EXPECT_EQ(entry->instruction_count(), 2);
+  HloInstruction* call = FindCallByName(entry, "a");
+  ASSERT_NE(call, nullptr);
+  EXPECT_EQ(call->operand_count(), 1);
+
+  bool found_broadcast = false;
+  bool found_body_negate = false;
+  for (const HloInstruction* inst : call->to_apply()->instructions()) {
+    found_broadcast |= inst->opcode() == HloOpcode::kBroadcast;
+    found_body_negate |= inst->opcode() == HloOpcode::kNegate;
+  }
+  EXPECT_TRUE(found_broadcast);
+  EXPECT_TRUE(found_body_negate);
+}
+
+TEST_F(CallOutlinerTest, OutlineCallWithControlDepFromNonTupleBeforeMarker) {
+  const absl::string_view hlo_string = R"hlo(
+  HloModule non_tuple_before_ctrl
+
+  ENTRY entry {
+    p0 = f32[] parameter(0)
+    before = f32[] custom-call(p0), custom_call_target="__xla_internal_call_marker_before", frontend_attributes={xla_call_marked_computation="a"}
+    se = () custom-call(), custom_call_target="tpu_custom_call", custom_call_has_side_effect=true, control-predecessors={before}
+    add = f32[] add(before, before), control-predecessors={se}
+    ROOT after = f32[] custom-call(add), custom_call_target="__xla_internal_call_marker_after", frontend_attributes={xla_call_marked_computation="a"}
+  })hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       OutlineModule(hlo_string));
+
+  HloComputation* entry = module->entry_computation();
+  for (const HloInstruction* inst : entry->instructions()) {
+    EXPECT_NE(inst->opcode(), HloOpcode::kCustomCall) << inst->ToString();
+  }
+
+  HloInstruction* call = FindCallByName(entry, "a");
+  ASSERT_NE(call, nullptr);
+  HloComputation* callee = call->to_apply();
+  const HloInstruction* param = callee->parameter_instruction(0);
+  const HloInstruction* root = callee->root_instruction();
+  ASSERT_EQ(root->control_predecessors().size(), 1);
+  const HloInstruction* se = root->control_predecessors().front();
+  EXPECT_EQ(se->custom_call_target(), "tpu_custom_call");
+  EXPECT_THAT(se->control_predecessors(), Contains(param));
 }
 
 }  // namespace
