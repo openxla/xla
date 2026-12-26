@@ -25,6 +25,7 @@ limitations under the License.
 
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
@@ -1516,6 +1517,64 @@ ENTRY entry {
 // CHECK:     [[CONV:[^ ]+]] = {{.*}}{3,1,2,0} convolution([[COPY_P0]], [[COPY_P1]])
 )"),
       absl_testing::IsOkAndHolds(true));
+}
+
+TEST_F(LayoutAssignmentTest, UpcastFp8ConvolutionHasNHWCLayoutFromAda) {
+  constexpr absl::string_view kHlo2D = R"hlo(
+ENTRY entry {
+  input = f8e4m3fn[1,4,3,3] parameter(0)
+  filter = f8e4m3fn[4,4,1,1] parameter(1)
+  input_f32 = f32[1,4,3,3] convert(input)
+  filter_f32 = f32[4,4,1,1] convert(filter)
+  ROOT conv = f32[1,4,3,3] convolution(input_f32, filter_f32),
+    window={size=1x1}, dim_labels=bf01_oi01->bf01, convolution_kind=fprop
+})hlo";
+  constexpr absl::string_view kHlo3D = R"hlo(
+ENTRY entry {
+  input = f8e4m3fn[1,4,1,3,3] parameter(0)
+  filter = f8e4m3fn[4,4,1,1,1] parameter(1)
+  input_f32 = f32[1,4,1,3,3] convert(input)
+  filter_f32 = f32[4,4,1,1,1] convert(filter)
+  ROOT conv = f32[1,4,1,3,3] convolution(input_f32, filter_f32),
+    window={size=1x1x1}, dim_labels=bf012_oi012->bf012, convolution_kind=fprop
+})hlo";
+
+  struct TestCase {
+    absl::string_view hlo;
+    se::CudaComputeCapability cuda_cc;
+    std::vector<int64_t> minor_to_major;
+  };
+  const TestCase test_cases[] = {
+      {kHlo2D, se::CudaComputeCapability(8, 9), {1, 3, 2, 0}},
+      {kHlo3D, se::CudaComputeCapability(8, 9), {1, 4, 3, 2, 0}},
+      {kHlo3D, se::CudaComputeCapability::Hopper(), {1, 4, 3, 2, 0}},
+      // The converts are not fused before Ada, so cuDNN sees an F32
+      // convolution, which prefers NCHW.
+      {kHlo2D, se::CudaComputeCapability::Ampere(), {3, 2, 1, 0}},
+  };
+  for (const TestCase& test_case : test_cases) {
+    SCOPED_TRACE(absl::StrCat(test_case.cuda_cc.ToString(), test_case.hlo));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                         ParseAndReturnVerifiedModule(test_case.hlo));
+    DebugOptions debug_options = hlo_module->config().debug_options();
+    debug_options.set_xla_gpu_experimental_enable_conv_fusion(true);
+    hlo_module->mutable_config().set_debug_options(debug_options);
+
+    ComputationLayout computation_layout(
+        hlo_module->entry_computation()->ComputeProgramShape());
+    GpuLayoutAssignment layout_assignment(
+        &computation_layout, test_case.cuda_cc, default_device_description_);
+    EXPECT_OK(layout_assignment.Run(hlo_module.get()));
+
+    const HloInstruction* conv = FindInstruction(hlo_module.get(), "conv");
+    ASSERT_THAT(conv, NotNull());
+    for (const HloInstruction* instr :
+         {conv->operand(0), conv->operand(1), conv}) {
+      EXPECT_EQ(instr->shape().layout(),
+                LayoutUtil::MakeLayout(test_case.minor_to_major))
+          << instr->ToString();
+    }
+  }
 }
 
 TEST_F(LayoutAssignmentTest, F64CuDNNConvolutionHasNCHWLayoutPostHopper) {
