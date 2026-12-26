@@ -15,12 +15,15 @@ limitations under the License.
 
 #include "xla/backends/gpu/hlo/analysis/cost_model/combined_gpu_performance_model.h"
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <optional>
 
 #include "absl/status/status_matchers.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/time.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/fusion_analysis_cache.h"
@@ -30,6 +33,7 @@ limitations under the License.
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
+#include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -45,6 +49,63 @@ class CombinedGpuPerformanceModelTest : public HloHardwareIndependentTestBase {
   CombinedGpuPerformanceModelTest() : analysis_(options_, device_info_) {
     options_.count_multiple_input_accesses = true;
     RegisterSymbolicExprStorage(&mlir_context_);
+  }
+
+  struct AddExpModule {
+    std::unique_ptr<VerifiedHloModule> module;
+    HloInstruction* add = nullptr;
+    HloInstruction* exp = nullptr;
+  };
+
+  struct ExpectedRunTimes {
+    CombinedGpuPerformanceModel::RunTimes single;
+    CombinedGpuPerformanceModel::RunTimes multi;
+    absl::Duration single_fusion;
+    absl::Duration multi_fusion;
+  };
+
+  static constexpr absl::string_view kAddExpTupleHlo = R"hlo(
+HloModule test_module
+
+ENTRY entry_computation {
+  p0 = f32[10000000] parameter(0)
+  p1 = f32[10000000] parameter(1)
+  add = f32[10000000] add(p0, p1)
+  exp = f32[10000000] exponential(add)
+  ROOT tuple = (f32[10000000], f32[10000000]) tuple(add, exp)
+})hlo";
+
+  void InitAddExpModule(AddExpModule& result) {
+    ASSERT_OK_AND_ASSIGN(result.module,
+                         ParseAndReturnVerifiedModule(kAddExpTupleHlo));
+    result.add =
+        result.module->entry_computation()->GetInstructionWithName("add");
+    result.exp =
+        result.module->entry_computation()->GetInstructionWithName("exp");
+    ASSERT_NE(result.add, nullptr);
+    ASSERT_NE(result.exp, nullptr);
+    ASSERT_OK(result.module->entry_computation()->Accept(&analysis_));
+  }
+
+  CombinedGpuPerformanceModel MakeFreshModel() {
+    return CombinedGpuPerformanceModel(
+        device_info_, fusion_analysis_cache_, mlir_context_,
+        [](const Shape& shape) { return ShapeUtil::ByteSizeOf(shape); },
+        /*enable_same_shape_multi_output_fusion=*/false);
+  }
+
+  void ComputeExpectedRunTimes(const AddExpModule& m, ExpectedRunTimes& out) {
+    CombinedGpuPerformanceModel fresh_single = MakeFreshModel();
+    CombinedGpuPerformanceModel fresh_multi = MakeFreshModel();
+    ASSERT_OK_AND_ASSIGN(
+        out.single, fresh_single.EstimateRunTimes(m.add, &analysis_, {m.exp}));
+    ASSERT_OK_AND_ASSIGN(out.multi, fresh_multi.EstimateRunTimesForMultiOutput(
+                                        m.add, m.exp, &analysis_));
+    ASSERT_GT(out.multi.time_fused, out.single.time_fused);
+    out.single_fusion =
+        out.single.time_fused - GpuPerformanceModelBase::kKernelLaunchOverhead;
+    out.multi_fusion =
+        out.multi.time_fused - GpuPerformanceModelBase::kKernelLaunchOverhead;
   }
 
   mlir::MLIRContext mlir_context_;
@@ -190,6 +251,107 @@ TEST_F(CombinedGpuPerformanceModelTest, InvalidatesCache) {
   model_.Invalidate(*add);
 
   EXPECT_FALSE(model_.GetCache().Get(*add).has_value());
+}
+
+TEST_F(CombinedGpuPerformanceModelTest,
+       SingleOutputThenMultiOutputDoNotCollideInCache) {
+  AddExpModule m;
+  ASSERT_NO_FATAL_FAILURE(InitAddExpModule(m));
+  ExpectedRunTimes expected;
+  ASSERT_NO_FATAL_FAILURE(ComputeExpectedRunTimes(m, expected));
+
+  using RunTimes = CombinedGpuPerformanceModel::RunTimes;
+  using FusionOutputKind = GpuPerformanceModelCache::FusionOutputKind;
+
+  ASSERT_OK_AND_ASSIGN(RunTimes single_first,
+                       model_.EstimateRunTimes(m.add, &analysis_, {m.exp}));
+  EXPECT_EQ(single_first.time_fused, expected.single.time_fused);
+  EXPECT_EQ(single_first.time_unfused, expected.single.time_unfused);
+  EXPECT_EQ(model_.GetCache().Get(*m.add, *m.exp), expected.single_fusion);
+  EXPECT_EQ(
+      model_.GetCache().Get(*m.add, *m.exp, FusionOutputKind::kMultiOutput),
+      std::nullopt);
+
+  ASSERT_OK_AND_ASSIGN(
+      RunTimes multi_after_single,
+      model_.EstimateRunTimesForMultiOutput(m.add, m.exp, &analysis_));
+  EXPECT_EQ(multi_after_single.time_fused, expected.multi.time_fused);
+  EXPECT_EQ(multi_after_single.time_unfused, expected.multi.time_unfused);
+  EXPECT_EQ(model_.GetCache().Get(*m.add, *m.exp), expected.single_fusion);
+  EXPECT_EQ(
+      model_.GetCache().Get(*m.add, *m.exp, FusionOutputKind::kMultiOutput),
+      expected.multi_fusion);
+
+  ASSERT_OK_AND_ASSIGN(
+      RunTimes multi_cached,
+      model_.EstimateRunTimesForMultiOutput(m.add, m.exp, &analysis_));
+  EXPECT_EQ(multi_cached.time_fused, expected.multi.time_fused);
+  ASSERT_OK_AND_ASSIGN(RunTimes single_still_intact,
+                       model_.EstimateRunTimes(m.add, &analysis_, {m.exp}));
+  EXPECT_EQ(single_still_intact.time_fused, expected.single.time_fused);
+}
+
+TEST_F(CombinedGpuPerformanceModelTest,
+       InvalidateClearsBothSlotsAndAllowsReverseOrder) {
+  AddExpModule m;
+  ASSERT_NO_FATAL_FAILURE(InitAddExpModule(m));
+  ExpectedRunTimes expected;
+  ASSERT_NO_FATAL_FAILURE(ComputeExpectedRunTimes(m, expected));
+
+  using RunTimes = CombinedGpuPerformanceModel::RunTimes;
+  using FusionOutputKind = GpuPerformanceModelCache::FusionOutputKind;
+
+  model_.GetCache().Set(*m.add, *m.exp, absl::Microseconds(111));
+  model_.GetCache().Set(*m.add, *m.exp, absl::Microseconds(222),
+                        FusionOutputKind::kMultiOutput);
+
+  model_.Invalidate(*m.add);
+  ASSERT_EQ(model_.GetCache().Get(*m.add, *m.exp), std::nullopt);
+  ASSERT_EQ(
+      model_.GetCache().Get(*m.add, *m.exp, FusionOutputKind::kMultiOutput),
+      std::nullopt);
+
+  ASSERT_OK_AND_ASSIGN(
+      RunTimes multi_first,
+      model_.EstimateRunTimesForMultiOutput(m.add, m.exp, &analysis_));
+  EXPECT_EQ(multi_first.time_fused, expected.multi.time_fused);
+  EXPECT_EQ(
+      model_.GetCache().Get(*m.add, *m.exp, FusionOutputKind::kMultiOutput),
+      expected.multi_fusion);
+  EXPECT_EQ(model_.GetCache().Get(*m.add, *m.exp), std::nullopt);
+
+  ASSERT_OK_AND_ASSIGN(RunTimes single_after_multi,
+                       model_.EstimateRunTimes(m.add, &analysis_, {m.exp}));
+  EXPECT_EQ(single_after_multi.time_fused, expected.single.time_fused);
+  EXPECT_EQ(model_.GetCache().Get(*m.add, *m.exp), expected.single_fusion);
+  EXPECT_EQ(
+      model_.GetCache().Get(*m.add, *m.exp, FusionOutputKind::kMultiOutput),
+      expected.multi_fusion);
+}
+
+TEST_F(CombinedGpuPerformanceModelTest,
+       PreSeededSingleAndMultiOutputEntriesDoNotCollide) {
+  AddExpModule m;
+  ASSERT_NO_FATAL_FAILURE(InitAddExpModule(m));
+
+  // Pre-seeded multi-output returns seeded + kKernelLaunchOverhead (no double
+  // side-write charge) while single-output reads its own slot.
+  constexpr absl::Duration kSeededSingle = absl::Microseconds(111);
+  constexpr absl::Duration kSeededMulti = absl::Microseconds(222);
+  model_.GetCache().Set(*m.add, *m.exp, kSeededSingle);
+  model_.GetCache().Set(
+      *m.add, *m.exp, kSeededMulti,
+      GpuPerformanceModelCache::FusionOutputKind::kMultiOutput);
+
+  ASSERT_OK_AND_ASSIGN(
+      CombinedGpuPerformanceModel::RunTimes seeded_multi,
+      model_.EstimateRunTimesForMultiOutput(m.add, m.exp, &analysis_));
+  EXPECT_EQ(seeded_multi.time_fused,
+            kSeededMulti + GpuPerformanceModelBase::kKernelLaunchOverhead);
+  ASSERT_OK_AND_ASSIGN(CombinedGpuPerformanceModel::RunTimes seeded_single,
+                       model_.EstimateRunTimes(m.add, &analysis_, {m.exp}));
+  EXPECT_EQ(seeded_single.time_fused,
+            kSeededSingle + GpuPerformanceModelBase::kKernelLaunchOverhead);
 }
 
 }  // namespace

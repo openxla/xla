@@ -211,8 +211,12 @@ absl::Duration GpuPerformanceModel::EstimateRunTimeForFusion(
     const EstimateRunTimeData& producer_runtime,
     const EstimateRunTimeData& consumer_runtime,
     const GpuHloCostAnalysis* cost_analysis, bool producer_writes_side_output) {
+  const GpuPerformanceModelCache::FusionOutputKind output_kind =
+      producer_writes_side_output
+          ? GpuPerformanceModelCache::FusionOutputKind::kMultiOutput
+          : GpuPerformanceModelCache::FusionOutputKind::kSingleOutput;
   if (auto fusion_runtime_opt =
-          gpu_performance_model_cache_.Get(*producer, *consumer)) {
+          gpu_performance_model_cache_.Get(*producer, *consumer, output_kind)) {
     return *fusion_runtime_opt;
   }
 
@@ -220,7 +224,8 @@ absl::Duration GpuPerformanceModel::EstimateRunTimeForFusion(
       producer, consumer, producer_runtime, consumer_runtime, cost_analysis,
       producer_writes_side_output);
 
-  gpu_performance_model_cache_.Set(*producer, *consumer, fusion_runtime);
+  gpu_performance_model_cache_.Set(*producer, *consumer, fusion_runtime,
+                                   output_kind);
   return fusion_runtime;
 }
 

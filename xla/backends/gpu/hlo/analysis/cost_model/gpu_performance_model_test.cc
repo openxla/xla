@@ -19,6 +19,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -54,6 +55,7 @@ using ::mlir::MLIRContext;
 
 class GpuPerformanceModelTest : public HloHardwareIndependentTestBase {
  public:
+  using HloHardwareIndependentTestBase::ParseAndReturnVerifiedModule;
   GpuPerformanceModelTest() = default;
   GpuPerformanceModel::RunTimes EstimateRunTimes(
       const HloInstruction* producer,
@@ -748,6 +750,170 @@ ENTRY entry_computation.1 {
       producer, consumer, &analysis_);
   EXPECT_NEAR(absl::ToInt64Milliseconds(t.time_unfused), 120, 1);
   EXPECT_NEAR(absl::ToInt64Milliseconds(t.time_fused), 103, 1);
+}
+
+constexpr absl::string_view kMultiOutputCacheTestHlo = R"hlo(
+HloModule test_module
+
+ENTRY entry_computation {
+  p0 = f32[10000000] parameter(0)
+  p1 = f32[10000000] parameter(1)
+  add = f32[10000000] add(p0, p1)
+  exp = f32[10000000] exponential(add)
+  ROOT tuple = (f32[10000000], f32[10000000]) tuple(add, exp)
+})hlo";
+
+struct MultiOutputCacheTestContext {
+  std::unique_ptr<VerifiedHloModule> module;
+  HloInstruction* add = nullptr;
+  HloInstruction* exp = nullptr;
+};
+
+struct ExpectedMultiOutputRunTimes {
+  GpuPerformanceModel::RunTimes single;
+  GpuPerformanceModel::RunTimes multi;
+  absl::Duration single_fusion;
+  absl::Duration multi_fusion;
+};
+
+void SetUpMultiOutputCacheTest(GpuPerformanceModelTest* test,
+                               MultiOutputCacheTestContext* ctx) {
+  ASSERT_OK_AND_ASSIGN(ctx->module, test->ParseAndReturnVerifiedModule(
+                                        kMultiOutputCacheTestHlo));
+  ctx->add = ctx->module->entry_computation()->GetInstructionWithName("add");
+  ctx->exp = ctx->module->entry_computation()->GetInstructionWithName("exp");
+  ASSERT_OK(ctx->module->entry_computation()->Accept(&test->analysis_));
+}
+
+ExpectedMultiOutputRunTimes ComputeExpectedMultiOutputRunTimes(
+    GpuPerformanceModelTest* test, const MultiOutputCacheTestContext& ctx) {
+  GpuPerformanceModelCache single_cache;
+  GpuPerformanceModel fresh_single(test->device_info_,
+                                   test->fusion_analysis_cache_, single_cache);
+  fresh_single.EstimateRunTimeForInstruction(ctx.add, &test->analysis_);
+  fresh_single.EstimateRunTimeForInstruction(ctx.exp, &test->analysis_);
+  const GpuPerformanceModel::RunTimes expected_single =
+      fresh_single.EstimateRunTimes(ctx.add, &test->analysis_, {ctx.exp});
+
+  GpuPerformanceModelCache multi_cache;
+  GpuPerformanceModel fresh_multi(test->device_info_,
+                                  test->fusion_analysis_cache_, multi_cache);
+  const GpuPerformanceModel::RunTimes expected_multi =
+      fresh_multi.EstimateRunTimesForMultiOutputFusion(ctx.add, ctx.exp,
+                                                       &test->analysis_);
+  return {
+      .single = expected_single,
+      .multi = expected_multi,
+      .single_fusion = expected_single.time_fused -
+                       GpuPerformanceModelBase::kKernelLaunchOverhead,
+      .multi_fusion = expected_multi.time_fused -
+                      GpuPerformanceModelBase::kKernelLaunchOverhead,
+  };
+}
+
+TEST_F(GpuPerformanceModelTest,
+       EstimateRunTimesThenMultiOutputFusionDoNotCollideInCache) {
+  MultiOutputCacheTestContext ctx;
+  ASSERT_NO_FATAL_FAILURE(SetUpMultiOutputCacheTest(this, &ctx));
+  const ExpectedMultiOutputRunTimes expected =
+      ComputeExpectedMultiOutputRunTimes(this, ctx);
+  ASSERT_GT(expected.multi.time_fused, expected.single.time_fused);
+
+  const GpuPerformanceModel::RunTimes single_first =
+      EstimateRunTimes(ctx.add, {ctx.exp});
+  EXPECT_EQ(single_first.time_fused, expected.single.time_fused);
+  EXPECT_EQ(gpu_performance_model_cache_.Get(*ctx.add, *ctx.exp),
+            expected.single_fusion);
+  EXPECT_EQ(gpu_performance_model_cache_.Get(
+                *ctx.add, *ctx.exp,
+                GpuPerformanceModelCache::FusionOutputKind::kMultiOutput),
+            std::nullopt);
+
+  const GpuPerformanceModel::RunTimes multi_after_single =
+      gpu_performance_model_.EstimateRunTimesForMultiOutputFusion(
+          ctx.add, ctx.exp, &analysis_);
+  EXPECT_EQ(multi_after_single.time_fused, expected.multi.time_fused);
+  EXPECT_EQ(gpu_performance_model_cache_.Get(*ctx.add, *ctx.exp),
+            expected.single_fusion);
+  EXPECT_EQ(gpu_performance_model_cache_.Get(
+                *ctx.add, *ctx.exp,
+                GpuPerformanceModelCache::FusionOutputKind::kMultiOutput),
+            expected.multi_fusion);
+
+  EXPECT_EQ(EstimateRunTimes(ctx.add, {ctx.exp}).time_fused,
+            expected.single.time_fused);
+}
+
+TEST_F(GpuPerformanceModelTest,
+       InvalidateClearsBothCacheSlotsAndAllowsReverseOrder) {
+  MultiOutputCacheTestContext ctx;
+  ASSERT_NO_FATAL_FAILURE(SetUpMultiOutputCacheTest(this, &ctx));
+  const ExpectedMultiOutputRunTimes expected =
+      ComputeExpectedMultiOutputRunTimes(this, ctx);
+  ASSERT_GT(expected.multi.time_fused, expected.single.time_fused);
+
+  // Populate both slots before invalidating so clearing is actually exercised.
+  EstimateRunTimes(ctx.add, {ctx.exp});
+  gpu_performance_model_.EstimateRunTimesForMultiOutputFusion(ctx.add, ctx.exp,
+                                                              &analysis_);
+  ASSERT_EQ(gpu_performance_model_cache_.Get(*ctx.add, *ctx.exp),
+            expected.single_fusion);
+  ASSERT_EQ(gpu_performance_model_cache_.Get(
+                *ctx.add, *ctx.exp,
+                GpuPerformanceModelCache::FusionOutputKind::kMultiOutput),
+            expected.multi_fusion);
+
+  gpu_performance_model_cache_.Invalidate(*ctx.add);
+  ASSERT_EQ(gpu_performance_model_cache_.Get(*ctx.add, *ctx.exp), std::nullopt);
+  ASSERT_EQ(gpu_performance_model_cache_.Get(
+                *ctx.add, *ctx.exp,
+                GpuPerformanceModelCache::FusionOutputKind::kMultiOutput),
+            std::nullopt);
+
+  const GpuPerformanceModel::RunTimes multi_first =
+      gpu_performance_model_.EstimateRunTimesForMultiOutputFusion(
+          ctx.add, ctx.exp, &analysis_);
+  EXPECT_EQ(multi_first.time_fused, expected.multi.time_fused);
+  EXPECT_EQ(gpu_performance_model_cache_.Get(*ctx.add, *ctx.exp), std::nullopt);
+  EXPECT_EQ(gpu_performance_model_cache_.Get(
+                *ctx.add, *ctx.exp,
+                GpuPerformanceModelCache::FusionOutputKind::kMultiOutput),
+            expected.multi_fusion);
+
+  const GpuPerformanceModel::RunTimes single_after_multi =
+      EstimateRunTimes(ctx.add, {ctx.exp});
+  EXPECT_EQ(single_after_multi.time_fused, expected.single.time_fused);
+  EXPECT_EQ(gpu_performance_model_cache_.Get(*ctx.add, *ctx.exp),
+            expected.single_fusion);
+  EXPECT_EQ(gpu_performance_model_cache_.Get(
+                *ctx.add, *ctx.exp,
+                GpuPerformanceModelCache::FusionOutputKind::kMultiOutput),
+            expected.multi_fusion);
+}
+
+TEST_F(GpuPerformanceModelTest,
+       PreSeededSingleAndMultiOutputCacheEntriesDoNotCollide) {
+  MultiOutputCacheTestContext ctx;
+  ASSERT_NO_FATAL_FAILURE(SetUpMultiOutputCacheTest(this, &ctx));
+
+  // Pre-seeded multi-output returns seeded + kKernelLaunchOverhead (no double
+  // side-write charge) while single-output reads its own slot.
+  constexpr absl::Duration kSeededSingle = absl::Microseconds(111);
+  constexpr absl::Duration kSeededMulti = absl::Microseconds(222);
+  gpu_performance_model_cache_.Set(*ctx.add, *ctx.exp, kSeededSingle);
+  gpu_performance_model_cache_.Set(
+      *ctx.add, *ctx.exp, kSeededMulti,
+      GpuPerformanceModelCache::FusionOutputKind::kMultiOutput);
+
+  const GpuPerformanceModel::RunTimes seeded_multi =
+      gpu_performance_model_.EstimateRunTimesForMultiOutputFusion(
+          ctx.add, ctx.exp, &analysis_);
+  EXPECT_EQ(seeded_multi.time_fused,
+            kSeededMulti + GpuPerformanceModelBase::kKernelLaunchOverhead);
+  const GpuPerformanceModel::RunTimes seeded_single =
+      EstimateRunTimes(ctx.add, {ctx.exp});
+  EXPECT_EQ(seeded_single.time_fused,
+            kSeededSingle + GpuPerformanceModelBase::kKernelLaunchOverhead);
 }
 
 }  // namespace

@@ -129,46 +129,65 @@ struct EstimateRunTimeData {
 // This class is thread-safe.
 class GpuPerformanceModelCache {
  public:
+  enum class FusionOutputKind {
+    kSingleOutput,
+    kMultiOutput,
+  };
+
   // Returns cached runtime data for the instruction or producer-consumer pair.
-  // Returns nullopt if there is no data in cache.
+  // Single-output and multi-output producer-consumer entries are stored
+  // separately and selected by `output_kind`. Returns `std::nullopt` if
+  // there is no matching entry in the cache.
   std::optional<EstimateRunTimeData> Get(const HloInstruction& instruction)
       ABSL_LOCKS_EXCLUDED(mutex_);
-  std::optional<absl::Duration> Get(const HloInstruction& producer,
-                                    const HloInstruction& consumer)
+  std::optional<absl::Duration> Get(
+      const HloInstruction& producer, const HloInstruction& consumer,
+      FusionOutputKind output_kind = FusionOutputKind::kSingleOutput)
       ABSL_LOCKS_EXCLUDED(mutex_);
 
-  // Returns cache entries for all consumers of this producer.
-  absl::flat_hash_map<const HloInstruction*, absl::Duration> GetAllConsumers(
-      const HloInstruction& producer) ABSL_LOCKS_EXCLUDED(mutex_);
-
-  // Checks if producer-consumer pair cache entries exist for this producer.
-  bool ContainsConsumers(const HloInstruction& producer)
+  // Returns cache entries for all single-output fusion consumers of this
+  // producer.
+  absl::flat_hash_map<const HloInstruction*, absl::Duration>
+  GetAllSingleOutputConsumers(const HloInstruction& producer)
       ABSL_LOCKS_EXCLUDED(mutex_);
 
-  // Sets cache value for the instruction or producer-consumer pair.
+  // Checks if single-output fusion producer-consumer pair cache entries exist
+  // for this producer.
+  bool ContainsSingleOutputConsumers(const HloInstruction& producer)
+      ABSL_LOCKS_EXCLUDED(mutex_);
+
+  // Sets the cache value for the instruction or producer-consumer pair.
+  // Single-output and multi-output producer-consumer entries are stored
+  // separately and selected by `output_kind`.
   void Set(const HloInstruction& instruction,
            const EstimateRunTimeData& runtime_data) ABSL_LOCKS_EXCLUDED(mutex_);
   void Set(const HloInstruction& producer, const HloInstruction& consumer,
-           absl::Duration runtime) ABSL_LOCKS_EXCLUDED(mutex_);
+           absl::Duration runtime,
+           FusionOutputKind output_kind = FusionOutputKind::kSingleOutput)
+      ABSL_LOCKS_EXCLUDED(mutex_);
 
-  // Removes all cache entries for this instruction. The cache contains entries
-  // for individual instructions in instruction_runtime_data_ and for
-  // producer-consumer pairs in fusion_runtime_data_.
+  // Removes all cache entries for this instruction, including its individual
+  // runtime entry and all single-output and multi-output producer-consumer
+  // pairs where it appears as either producer or consumer.
   void Invalidate(const HloInstruction& instruction)
       ABSL_LOCKS_EXCLUDED(mutex_);
 
  private:
+  using FusionRuntimeMap = absl::flat_hash_map<
+      const HloInstruction*,
+      absl::flat_hash_map<const HloInstruction*, absl::Duration>>;
+
   absl::Mutex mutex_;
 
   // Stores unfused runtime data for individual instructions.
   absl::flat_hash_map<const HloInstruction*, EstimateRunTimeData>
       instruction_runtime_data_ ABSL_GUARDED_BY(mutex_);
 
-  // Stores fused runtime data for producer-consumer pairs.
-  absl::flat_hash_map<
-      const HloInstruction*,
-      absl::flat_hash_map<const HloInstruction*, absl::Duration>>
-      fusion_runtime_data_ ABSL_GUARDED_BY(mutex_);
+  // Stores fused runtime data for single-output producer-consumer pairs.
+  FusionRuntimeMap fusion_runtime_data_ ABSL_GUARDED_BY(mutex_);
+
+  // Stores fused runtime data for multi-output producer-consumer pairs.
+  FusionRuntimeMap multi_output_fusion_runtime_data_ ABSL_GUARDED_BY(mutex_);
 };
 
 class GpuPerformanceModelBase {
