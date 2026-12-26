@@ -23,13 +23,14 @@ load("//xla/tools:source_hash_rules.bzl", _source_hash_rule = "source_hash_rule"
 
 visibility("public")
 
-def source_hash(name, target, out):
+def source_hash(name, target, out, compatible_with = None):
     """Generates a text file containing a hash of the executable target.
 
     Args:
       name: string, Name of the rule.
       target: label, cc_library to hash. Must be alwayslink.
       out: string, Name of the file to write the hash to.
+      compatible_with: optional list of environment labels for the rule.
     """
     cc_name = name + "_source_hash_internal.cc"
     native.genrule(
@@ -51,4 +52,5 @@ def source_hash(name, target, out):
         target = binary_name,
         original_target = target,
         out = out,
+        compatible_with = compatible_with,
     )
