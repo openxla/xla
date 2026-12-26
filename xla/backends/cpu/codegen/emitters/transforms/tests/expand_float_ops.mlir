@@ -27,3 +27,43 @@ func.func @extend_vector(%input: vector<8xbf16>) -> vector<8xf32> {
   %truncated = arith.extf %input : vector<8xbf16> to vector<8xf32>
   func.return %truncated : vector<8xf32>
 }
+
+// -----
+
+func.func @sitofp_i32_to_bf16(%input: i32) -> bf16 {
+  // CHECK-LABEL: func.func @sitofp_i32_to_bf16
+  // CHECK: arith.sitofp %arg0 : i32 to f64
+  // CHECK: arith.truncf {{.*}} : f64 to f32
+  // CHECK: arith.andi {{.*}} : i32
+  // CHECK: %[[RES:.*]] = arith.truncf {{.*}} : f32 to bf16
+  // CHECK: return %[[RES]] : bf16
+  %res = arith.sitofp %input : i32 to bf16
+  func.return %res : bf16
+}
+
+// -----
+
+func.func @uitofp_i32_vector_to_bf16(%input: vector<8xi32>) -> vector<8xbf16> {
+  // CHECK-LABEL: func.func @uitofp_i32_vector_to_bf16
+  // CHECK: arith.uitofp %arg0 : vector<8xi32> to vector<8xf64>
+  // CHECK: arith.truncf {{.*}} : vector<8xf64> to vector<8xf32>
+  // CHECK: arith.andi {{.*}} : vector<8xi32>
+  // CHECK: %[[RES:.*]] = arith.truncf {{.*}} : vector<8xf32> to vector<8xbf16>
+  // CHECK: return %[[RES]] : vector<8xbf16>
+  %res = arith.uitofp %input : vector<8xi32> to vector<8xbf16>
+  func.return %res : vector<8xbf16>
+}
+
+// -----
+
+func.func @sitofp_i64_to_bf16(%input: i64) -> bf16 {
+  // CHECK-LABEL: func.func @sitofp_i64_to_bf16
+  // CHECK: arith.sitofp %arg0 : i64 to f64
+  // CHECK: arith.fptosi {{.*}} : f64 to i64
+  // CHECK: arith.andi {{.*}} : i64
+  // CHECK: arith.truncf {{.*}} : f64 to f32
+  // CHECK: %[[RES:.*]] = arith.truncf {{.*}} : f32 to bf16
+  // CHECK: return %[[RES]] : bf16
+  %res = arith.sitofp %input : i64 to bf16
+  func.return %res : bf16
+}

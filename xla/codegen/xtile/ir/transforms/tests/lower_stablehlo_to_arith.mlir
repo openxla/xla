@@ -276,6 +276,58 @@ func.func @lower_convert_i8_to_bf16(%arg0: tensor<2x4xi8>) -> tensor<2x4xbf16> {
 
 // -----
 
+func.func @lower_convert_f64_to_bf16(%arg0: tensor<2x4xf64>) -> tensor<2x4xbf16> {
+  // CHECK-LABEL: func.func @lower_convert_f64_to_bf16
+  // CHECK: arith.truncf %arg0 : tensor<2x4xf64> to tensor<2x4xf32>
+  // CHECK: arith.extf {{.*}} : tensor<2x4xf32> to tensor<2x4xf64>
+  // CHECK: arith.andi {{.*}} : tensor<2x4xi32>
+  // CHECK: %[[RES:.*]] = arith.truncf {{.*}} : tensor<2x4xf32> to tensor<2x4xbf16>
+  // CHECK: return %[[RES]] : tensor<2x4xbf16>
+  %0 = stablehlo.convert %arg0 : (tensor<2x4xf64>) -> tensor<2x4xbf16>
+  return %0 : tensor<2x4xbf16>
+}
+
+// -----
+
+func.func @lower_convert_i32_to_bf16(%arg0: tensor<2x4xi32>) -> tensor<2x4xbf16> {
+  // CHECK-LABEL: func.func @lower_convert_i32_to_bf16
+  // CHECK: arith.sitofp %arg0 : tensor<2x4xi32> to tensor<2x4xf64>
+  // CHECK: arith.truncf {{.*}} : tensor<2x4xf64> to tensor<2x4xf32>
+  // CHECK: arith.andi {{.*}} : tensor<2x4xi32>
+  // CHECK: %[[RES:.*]] = arith.truncf {{.*}} : tensor<2x4xf32> to tensor<2x4xbf16>
+  // CHECK: return %[[RES]] : tensor<2x4xbf16>
+  %0 = stablehlo.convert %arg0 : (tensor<2x4xi32>) -> tensor<2x4xbf16>
+  return %0 : tensor<2x4xbf16>
+}
+
+// -----
+
+func.func @lower_convert_ui32_to_bf16(%arg0: tensor<2x4xui32>) -> tensor<2x4xbf16> {
+  // CHECK-LABEL: func.func @lower_convert_ui32_to_bf16
+  // CHECK: arith.uitofp {{.*}} : tensor<2x4xi32> to tensor<2x4xf64>
+  // CHECK: arith.truncf {{.*}} : tensor<2x4xf64> to tensor<2x4xf32>
+  // CHECK: %[[RES:.*]] = arith.truncf {{.*}} : tensor<2x4xf32> to tensor<2x4xbf16>
+  // CHECK: return %[[RES]] : tensor<2x4xbf16>
+  %0 = stablehlo.convert %arg0 : (tensor<2x4xui32>) -> tensor<2x4xbf16>
+  return %0 : tensor<2x4xbf16>
+}
+
+// -----
+
+func.func @lower_convert_i64_to_bf16(%arg0: tensor<2x4xi64>) -> tensor<2x4xbf16> {
+  // CHECK-LABEL: func.func @lower_convert_i64_to_bf16
+  // CHECK: arith.sitofp %arg0 : tensor<2x4xi64> to tensor<2x4xf64>
+  // CHECK: arith.fptosi {{.*}} : tensor<2x4xf64> to tensor<2x4xi64>
+  // CHECK: arith.andi {{.*}} : tensor<2x4xi64>
+  // CHECK: arith.truncf {{.*}} : tensor<2x4xf64> to tensor<2x4xf32>
+  // CHECK: %[[RES:.*]] = arith.truncf {{.*}} : tensor<2x4xf32> to tensor<2x4xbf16>
+  // CHECK: return %[[RES]] : tensor<2x4xbf16>
+  %0 = stablehlo.convert %arg0 : (tensor<2x4xi64>) -> tensor<2x4xbf16>
+  return %0 : tensor<2x4xbf16>
+}
+
+// -----
+
 func.func @lower_convert_f64_to_f32(%arg0: tensor<2x4xf64>) -> tensor<2x4xf32> {
   // CHECK: %[[RES:.*]] = arith.truncf %arg0 : tensor<2x4xf64> to tensor<2x4xf32>
   // CHECK: return %[[RES]] : tensor<2x4xf32>

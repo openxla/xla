@@ -30,6 +30,7 @@ TEST(BuiltinSymbolsTest, FindBuiltinSymbol) {
   EXPECT_EQ(FindBuiltinSymbol("exp"),
             reinterpret_cast<void*>(static_cast<double (*)(double)>(exp)));
   EXPECT_NE(FindBuiltinSymbol("memcpy"), nullptr);
+  EXPECT_NE(FindBuiltinSymbol("__truncdfbf2"), nullptr);
   EXPECT_NE(FindBuiltinSymbol("__truncsfbf2"), nullptr);
 #if defined(__APPLE__) || defined(__s390x__) || defined(__powerpc__) || \
     defined(__linux__)
