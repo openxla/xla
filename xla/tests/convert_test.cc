@@ -179,6 +179,38 @@ TEST_F(ConvertTest, ConvertR1F32ToR1F32) {
   ComputeAndCompareR1<float>(&builder, expected, {});
 }
 
+TEST_F(ConvertTest, CpuF64ToF16RoundsOnce) {
+  if (!test::DeviceIs(test::kCpu)) {
+    GTEST_SKIP() << "Checks the CPU FP16 conversion path.";
+  }
+
+  const double normal_midpoint = 0x1.002p0;
+  const double subnormal_midpoint = 0x1p-25;
+  const double overflow_midpoint = 65520.0;
+  const double inf = std::numeric_limits<double>::infinity();
+  std::vector<double> inputs;
+  for (double midpoint :
+       {normal_midpoint, subnormal_midpoint, overflow_midpoint}) {
+    inputs.insert(inputs.end(), {std::nextafter(midpoint, 0.0), midpoint,
+                                 std::nextafter(midpoint, inf)});
+  }
+  const std::vector<uint16_t> positive_bits = {
+      0x3c00, 0x3c00, 0x3c01, 0x0000, 0x0000, 0x0001, 0x7bff, 0x7c00, 0x7c00,
+  };
+  std::vector<uint16_t> expected_bits = positive_bits;
+  for (int i = 0; i < positive_bits.size(); ++i) {
+    inputs.push_back(-inputs[i]);
+    expected_bits.push_back(positive_bits[i] | 0x8000);
+  }
+
+  // Pass the values as inputs to exercise the backend, not constant folding.
+  Literal input = LiteralUtil::CreateR1<double>(inputs);
+  XlaBuilder builder(TestName());
+  auto param = Parameter(&builder, 0, input.shape(), "param");
+  BitcastConvertType(ConvertElementType(param, F16), U16);
+  ComputeAndCompareR1<uint16_t>(&builder, expected_bits, {&input});
+}
+
 TEST_F(ConvertTest, ConvertR1F32ToR1PRED) {
   XlaBuilder builder(TestName());
   auto a = ConstantR1<float>(&builder, {42.0f, 0.0f, 64.0f});
