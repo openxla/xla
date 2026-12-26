@@ -49,7 +49,11 @@ absl::StatusOr<CudaRuntimeKernel> FindCudaRuntimeKernel(const void* host_fun);
 
 // Returns the single-architecture CUBIN and mangled kernel symbol name of the
 // kernel that has been registered in the CUDA runtime with the given host
-// function pointer, selecting the CUBIN for `compute_capability`.
+// function pointer, selecting the CUBIN for `device_cc` or `target_cc`. The
+// `device_cc` overload picks the best CUBIN that runs on that GPU (for example
+// `sm_100a` on 10.0). The `target_cc` overload only picks CUBINs that run on
+// every device able to execute a SASS CUBIN compiled for `target_cc`, and
+// prefers an exact match. See `FindCubinForArch` for the full rules.
 //
 // Only the CUBIN for the requested architecture is returned, rather than the
 // whole fatbin. Compressed fatbin entries (LZ4 or Zstd) are decompressed on
@@ -67,7 +71,9 @@ absl::StatusOr<CudaRuntimeKernel> FindCudaRuntimeKernel(const void* host_fun);
 // then you can get a KernelLoaderSpec for the kernel by calling:
 //   auto cubin_spec = FindCudaRuntimeKernel(MyKernel, cc);
 absl::StatusOr<CudaRuntimeKernel> FindCudaRuntimeKernel(
-    const void* host_fun, const CudaComputeCapability& compute_capability);
+    const void* host_fun, const DeviceCudaComputeCapability& device_cc);
+absl::StatusOr<CudaRuntimeKernel> FindCudaRuntimeKernel(
+    const void* host_fun, const TargetCudaComputeCapability& target_cc);
 
 // Returns statically-extracted function attributes for the kernel registered
 // with the given host function pointer, read from the CUBIN for
@@ -91,11 +97,21 @@ absl::StatusOr<KernelLoaderSpec> FindCudaRuntimeKernel(
 template <typename ReturnT, typename... Args>
 absl::StatusOr<KernelLoaderSpec> FindCudaRuntimeKernel(
     ReturnT (*host_fun)(Args...),
-    const CudaComputeCapability& compute_capability) {
+    const DeviceCudaComputeCapability& device_cc) {
   ABSL_ASSIGN_OR_RETURN(
       CudaRuntimeKernel kernel,
-      FindCudaRuntimeKernel(absl::bit_cast<const void*>(host_fun),
-                            compute_capability));
+      FindCudaRuntimeKernel(absl::bit_cast<const void*>(host_fun), device_cc));
+  return KernelLoaderSpec::CreateCudaCubinInMemorySpec(
+      kernel.cubin, std::string(kernel.name), sizeof...(Args));
+}
+
+template <typename ReturnT, typename... Args>
+absl::StatusOr<KernelLoaderSpec> FindCudaRuntimeKernel(
+    ReturnT (*host_fun)(Args...),
+    const TargetCudaComputeCapability& target_cc) {
+  ABSL_ASSIGN_OR_RETURN(
+      CudaRuntimeKernel kernel,
+      FindCudaRuntimeKernel(absl::bit_cast<const void*>(host_fun), target_cc));
   return KernelLoaderSpec::CreateCudaCubinInMemorySpec(
       kernel.cubin, std::string(kernel.name), sizeof...(Args));
 }

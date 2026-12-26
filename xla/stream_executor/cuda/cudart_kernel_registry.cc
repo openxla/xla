@@ -41,10 +41,18 @@ absl::StatusOr<CudaRuntimeKernel> FindCudaRuntimeKernel(const void* host_fun) {
 }
 
 absl::StatusOr<CudaRuntimeKernel> FindCudaRuntimeKernel(
-    const void* host_fun, const CudaComputeCapability& compute_capability) {
+    const void* host_fun, const DeviceCudaComputeCapability& device_cc) {
   ABSL_ASSIGN_OR_RETURN(
       internal::ResolvedKernel kernel,
-      GetKernelRegistry().FindCudaRuntimeKernel(host_fun, compute_capability));
+      GetKernelRegistry().FindCudaRuntimeKernel(host_fun, device_cc));
+  return CudaRuntimeKernel{kernel.cubin, kernel.name};
+}
+
+absl::StatusOr<CudaRuntimeKernel> FindCudaRuntimeKernel(
+    const void* host_fun, const TargetCudaComputeCapability& target_cc) {
+  ABSL_ASSIGN_OR_RETURN(
+      internal::ResolvedKernel kernel,
+      GetKernelRegistry().FindCudaRuntimeKernel(host_fun, target_cc));
   return CudaRuntimeKernel{kernel.cubin, kernel.name};
 }
 
