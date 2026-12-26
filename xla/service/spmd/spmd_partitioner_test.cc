@@ -4532,6 +4532,51 @@ ENTRY entry {
   EXPECT_THAT(root, op::DynamicSlice(pad, _));
 }
 
+TEST_P(SpmdPartitioningTest, PadReplicatedToShardedWithInteriorPadding) {
+  struct Case {
+    int64_t size;
+    int64_t low;
+    int64_t high;
+    int64_t interior;
+    int64_t num_shards;
+  };
+  constexpr Case kCases[] = {
+      // DynamicSlice on padded_hlo would clamp shard 1 if padded_hlo is only
+      // sized to limit(last_shard) instead of start(last_shard) + shard_size.
+      {16, 0, 3, 1, 2},
+      // Odd left padding with base_dilation > 1 requires preserving
+      // shard_window's sub-dilation padding_low/padding_high.
+      {8, 1, 0, 1, 2},
+      {8, 0, 1, 1, 2},
+      {7, 2, 1, 2, 2},
+      {8, 1, 2, 1, 4},
+      {16, 3, 2, 2, 4},
+      // Opposite edge paddings where pad_hlo_shape equals base_shape_ still
+      // require emitting the explicit pad.
+      {8, 2, -2, 1, 2},
+      {8, 2, -2, 0, 2},
+  };
+  for (const Case& c : kCases) {
+    SCOPED_TRACE(absl::StrCat("size=", c.size, " low=", c.low, " high=", c.high,
+                              " interior=", c.interior,
+                              " num_shards=", c.num_shards));
+    const int64_t out_size =
+        c.size + (c.size - 1) * c.interior + c.low + c.high;
+    const std::string hlo = absl::Substitute(
+        R"hlo(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[$0] parameter(0), sharding={replicated}
+  %pad_val = f32[] constant(-7.0)
+  ROOT %pad = f32[$1] pad(%param0, %pad_val), padding=$2_$3_$4,
+    sharding={devices=[$5]<=[$5]}
+})hlo",
+        c.size, out_size, c.low, c.high, c.interior, c.num_shards);
+    EXPECT_OK(PartitionAndCheckValues(hlo, c.num_shards));
+  }
+}
+
 TEST_P(SpmdPartitioningTest, PartialReplicatePad) {
   absl::string_view hlo_string = R"(
 HloModule module
