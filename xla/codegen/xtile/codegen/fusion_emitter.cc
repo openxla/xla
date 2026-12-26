@@ -3444,7 +3444,7 @@ absl::Status EmitTilesForProgramId(
           : CreateSymbolicConstant(1, mlir_context);
   return EmitTileLoop(
       b, program_id, schedule.num_pids, count_expr,
-      static_cast<int32_t>(num_tiles_per_pid),
+      static_cast<int32_t>(num_tiles_per_pid), /*step=*/1,
       [&](Value tile_id) -> absl::Status {
         EmitterContext emitter_ctx{
             b,  &fusion,           program_id, tile_id, schedule,
@@ -3823,7 +3823,9 @@ Value EvaluateBlockExpr(ImplicitLocOpBuilder& b, Value pid, int64_t num_pids,
 
 absl::Status EmitTileLoop(ImplicitLocOpBuilder& b, Value pid, int64_t num_pids,
                           SymbolicExpr count_expr, int32_t max_count,
+                          int64_t step,
                           absl::FunctionRef<absl::Status(Value)> body) {
+  CHECK_GT(step, 0) << "EmitTileLoop step must be positive";
   CHECK_GT(max_count, 0) << "EmitTileLoop max_count must be positive";
   mlir::OpBuilder::InsertionGuard guard(b);
   if (max_count == 1) {
@@ -3840,9 +3842,9 @@ absl::Status EmitTileLoop(ImplicitLocOpBuilder& b, Value pid, int64_t num_pids,
     return body(MakeIndex(b, 0));
   }
   Value zero = MakeIndex(b, 0);
-  Value one = MakeIndex(b, 1);
+  Value step_val = MakeIndex(b, step);
   Value count = EvaluateBlockExpr(b, pid, num_pids, count_expr);
-  auto for_op = mlir::scf::ForOp::create(b, zero, count, one);
+  auto for_op = mlir::scf::ForOp::create(b, zero, count, step_val);
   b.setInsertionPointToStart(for_op.getBody());
   return body(for_op.getInductionVar());
 }
