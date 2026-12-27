@@ -30,9 +30,12 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/MathExtras.h"
 #include "xla/backends/gpu/codegen/triton/triton_build_config.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/triton_emitter_constraints.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
+#include "xla/backends/gpu/hlo/utils/triton_topk.h"
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/hlo/analysis/tiling/tiling_util.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -1022,6 +1025,16 @@ CodegenDecision IsTritonSupportedInstructionImpl(
   switch (instr.opcode()) {
     case HloOpcode::kScan:
       return CanTritonHandleScan(instr, gpu_version);
+    case HloOpcode::kTopK: {
+      if (CodegenDecision enabled =
+              IsTritonTopKEnabled(gpu_version, instr.GetModule());
+          !enabled) {
+        return enabled;
+      }
+      const auto& topk = *Cast<HloTopKInstruction>(&instr);
+      return CanTritonHandleTopK(topk.operand(0)->shape(), topk.k(),
+                                 topk.largest());
+    }
     case HloOpcode::kReduce: {
       return CanTritonHandleReduce(*Cast<HloReduceInstruction>(&instr),
                                    gpu_version);
@@ -1188,6 +1201,40 @@ CodegenDecision IsTritonSupportedInstructionForFusion(
   return IsTritonSupportedInstruction(instr, gpu_version);
 }
 
+CodegenDecision CanTritonHandleTopK(const Shape& input_shape, int64_t k,
+                                    bool largest) {
+  constexpr int64_t kMaxK = 128;
+  if (input_shape.element_type() != F32 && input_shape.element_type() != BF16) {
+    return CodegenDecision::Forbid("Only F32 and BF16 TopKs are supported.");
+  }
+  if (!largest) {
+    return CodegenDecision::Forbid(
+        "Only TopKs of the largest k are supported.");
+  }
+  if (input_shape.dimensions().empty()) {
+    return CodegenDecision::Forbid("TopK needs an input of rank >= 1.");
+  }
+  if (ShapeUtil::IsZeroElementArray(input_shape)) {
+    return CodegenDecision::Forbid("TopK requires a nonempty input.");
+  }
+  const int64_t n = input_shape.dimensions().back();
+  if (k < 1 || k > kMaxK) {
+    return CodegenDecision::Forbid(
+        absl::StrCat("TopK needs 1 <= k <= ", kMaxK, ", but k = ", k, "."));
+  }
+  // k / n < 0.85, in integers.
+  if (k * 20 >= n * 17) {
+    return CodegenDecision::Forbid(absl::StrCat(
+        "TopK needs k / n < 0.85, but k = ", k, " and n = ", n, "."));
+  }
+  if (llvm::PowerOf2Ceil(n) > kMaxTopKInputTileNumElements) {
+    return CodegenDecision::Forbid(
+        absl::StrCat("TopK rows of ", n, " elements do not fit one tile of ",
+                     kMaxTopKInputTileNumElements, " elements."));
+  }
+  return CodegenDecision::Allow();
+}
+
 CodegenDecision IsTritonSupportedComputation(
     const HloComputation& computation,
     const se::GpuComputeCapability& gpu_compute_capability) {
@@ -1210,6 +1257,13 @@ CodegenDecision IsTritonSupportedComputation(
          instruction->operand(0)->opcode() == HloOpcode::kReduce)) {
       // While GetTupleElement is not generally supported by Triton codegen, it
       // is supported for scan and variadic reduce results.
+      continue;
+    }
+    if (instruction->opcode() == HloOpcode::kGetTupleElement &&
+        instruction->operand(0)->opcode() == HloOpcode::kTopK &&
+        IsTritonTopKEnabled(gpu_compute_capability, instruction->GetModule())) {
+      // The values and indices of a TopK are emitted together and picked by
+      // index.
       continue;
     }
     if (CodegenDecision can_codegen =

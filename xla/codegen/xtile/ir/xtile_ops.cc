@@ -824,6 +824,49 @@ mlir::LogicalResult ScanOp::verify() {
   return mlir::success();
 }
 
+mlir::LogicalResult TopKOp::verify() {
+  auto input_type = mlir::cast<mlir::RankedTensorType>(getInput().getType());
+  auto values_type = mlir::cast<mlir::RankedTensorType>(getValues().getType());
+  auto indices_type =
+      mlir::cast<mlir::RankedTensorType>(getIndices().getType());
+  if (input_type.getRank() == 0) {
+    return emitOpError() << "expects an input of rank >= 1";
+  }
+  if (!input_type.getElementType().isF32() &&
+      !input_type.getElementType().isBF16()) {
+    return emitOpError() << "expects an f32 or bf16 input, but got "
+                         << input_type.getElementType();
+  }
+  if (values_type.getElementType() != input_type.getElementType()) {
+    return emitOpError() << "values element type "
+                         << values_type.getElementType()
+                         << " does not match input element type "
+                         << input_type.getElementType();
+  }
+  if (!indices_type.getElementType().isSignlessInteger(32)) {
+    return emitOpError() << "expects signless i32 indices, but got "
+                         << indices_type.getElementType();
+  }
+  if (values_type.getShape() != indices_type.getShape()) {
+    return emitOpError() << "values shape " << values_type
+                         << " does not match indices shape " << indices_type;
+  }
+  if (values_type.getRank() != input_type.getRank() ||
+      values_type.getShape().drop_back() != input_type.getShape().drop_back()) {
+    return emitOpError() << "result type " << values_type
+                         << " does not match input type " << input_type
+                         << " outside the last dimension";
+  }
+  int64_t k = getK();
+  int64_t n = input_type.getShape().back();
+  if (k < 1 || k > n || k > values_type.getShape().back()) {
+    return emitOpError() << "expects 1 <= k <= " << n << " (input) and k <= "
+                         << values_type.getShape().back()
+                         << " (results), but got k = " << k;
+  }
+  return mlir::success();
+}
+
 mlir::LogicalResult ReduceScatterOp::verify() {
   mlir::ValueRange inputs = getInputs();
   if (inputs.empty()) {

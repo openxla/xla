@@ -781,6 +781,33 @@ def ScanOp : XTile_Op<"scan", [Pure, AttrSizedOperandSegments, AttrSizedResultSe
   let hasVerifier = 1;
 }
 
+def TopKOp : XTile_Op<"topk", [Pure]> {
+  let summary = "top-k operation";
+  let description = [{
+    Mirrors HLO's kTopK operation with `largest = true`: for each row along the
+    last dimension of `input`, returns the `k` largest elements and their
+    column indices, largest first. Elements are ordered by the total order of
+    their bit patterns (`-NaN < -inf < ... < -0 < +0 < ... < +inf < +NaN`);
+    equal elements are returned by increasing index.
+
+    The results may be wider than `k` along the last dimension (e.g. padded to
+    a power of two); the columns from `k` on are unspecified.
+
+    Example: for an input of type `tensor<4x1024xf32>` and `k = 8`, the results
+    may have types `tensor<4x8xf32>` and `tensor<4x8xi32>`.
+  }];
+
+  let arguments = (ins AnyRankedTensor:$input, I64Attr:$k);
+
+  let results = (outs AnyRankedTensor:$values, AnyRankedTensor:$indices);
+
+  let assemblyFormat = [{
+    $input `k` `=` $k attr-dict `:` type($input) `->` type($values) `,` type($indices)
+  }];
+
+  let hasVerifier = 1;
+}
+
 def ReduceScatterOp : XTile_Op<"reduce_scatter", [Pure]> {
   let summary = "variadic reduce-scatter operation";
   let description = [{

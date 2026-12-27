@@ -4508,6 +4508,43 @@ xla_cc_test(
 )
 
 cc_library(
+    name = "topk_rewriter_triton",
+    srcs = ["topk_rewriter_triton.cc"],
+    hdrs = ["topk_rewriter_triton.h"],
+    deps = [
+        "//xla:comparison_util",
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
+        "//xla/backends/gpu/codegen/triton:support",
+        "//xla/backends/gpu/hlo/analysis/cost_model:gpu_indexing_performance_model",
+        "//xla/backends/gpu/hlo/utils:triton_topk",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/ir:hlo_instruction_utils",
+        "//xla/hlo/utils:sort_utils",
+        "//xla/stream_executor:device_description",
+        "@com_google_absl//absl/numeric:bits",
+        "@com_google_absl//absl/status",
+    ],
+)
+
+xla_cc_test(
+    name = "topk_rewriter_triton_test",
+    srcs = ["topk_rewriter_triton_test.cc"],
+    deps = [
+        ":topk_rewriter_triton",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/hlo/testlib:verified_hlo_module",
+        "//xla/stream_executor:device_description",
+        "//xla/stream_executor:gpu_device_info_for_tests",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "config_assigner_pass",
     srcs = ["config_assigner_pass.cc"],
     hdrs = ["config_assigner_pass.h"],

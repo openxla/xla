@@ -454,6 +454,43 @@ TEST_F(TilingSpaceTest, TwoOutputsEqualShapesParallelDims) {
       StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("multiple roots")));
 }
 
+TEST_F(TilingSpaceTest, TopKOutputsShareParallelDims) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+    HloModule m
+    f {
+      p0 = f32[16,1000] parameter(0)
+      topk = (f32[16,8], s32[16,8]) topk(p0), k=8, largest=true
+      values = f32[16,8] get-tuple-element(topk), index=0
+      indices = s32[16,8] get-tuple-element(topk), index=1
+      ROOT t = (f32[16,8], s32[16,8]) tuple(values, indices)
+    }
+
+    ENTRY e {
+      p0 = f32[16,1000] parameter(0)
+      ROOT fusion = (f32[16,8], s32[16,8]) fusion(p0), kind=kCustom, calls=f
+    }
+  )");
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
+  EXPECT_TRUE(AreTopKOutputs(fusion_adaptor->GetRoots()));
+  ASSERT_OK_AND_ASSIGN(auto tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  EXPECT_TRUE(tiling_space->RootsShareDimensions());
+  EXPECT_THAT(*tiling_space, MatchString(R"(
+    Dimensions:
+        0 type: parallel size: 16 dim ID:0
+          hlo: %values = f32[16,8]{1,0} get-tuple-element(%topk), index=0
+        1 type: parallel size: 8 dim ID:1
+          hlo: %values = f32[16,8]{1,0} get-tuple-element(%topk), index=0
+    Root tiles:
+      0 root tile:
+           offsets [tid_0 * ts_0, tid_1 * ts_1] sizes [ts_0, ts_1]
+           strides [1, 1] upper bounds [16, 8]
+      1 root tile:
+           offsets [tid_0 * ts_0, tid_1 * ts_1] sizes [ts_0, ts_1]
+           strides [1, 1] upper bounds [16, 8]
+  )"));
+}
+
 TEST_F(TilingSpaceTest, HasIndependentOutputs) {
   ParseAndGetRoot(R"(
     HloModule m
