@@ -184,13 +184,25 @@ xla_cc_test(
 )
 
 cc_library(
+    name = "triton_topk",
+    hdrs = ["triton_topk.h"],
+    deps = [
+        "//xla/hlo/ir:hlo",
+        "//xla/service:decision",
+        "//xla/stream_executor:gpu_compute_capability",
+    ],
+)
+
+cc_library(
     name = "gpu_float_support",
     srcs = ["gpu_float_support.cc"],
     hdrs = ["gpu_float_support.h"],
     deps = [
+        ":triton_topk",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
         "//xla/backends/gpu/codegen/triton:support",
+        "//xla/backends/gpu/hlo/analysis:hlo_fusion_analysis",
         "//xla/hlo/ir:hlo",
         "//xla/service:collective_ops_utils",
         "//xla/service:float_support",

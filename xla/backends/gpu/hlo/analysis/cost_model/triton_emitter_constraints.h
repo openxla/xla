@@ -32,6 +32,10 @@ namespace gpu {
 // in the Triton codebase.)
 inline constexpr int64_t kMaxTensorNumElements = 1048576;
 
+// Bound the number of selection keys in a padded TopK input tile. This
+// ROCm limit assumes 8 waves of 64 lanes with 32 keys per lane (16,384 keys).
+inline constexpr int64_t kMaxTopKInputTileNumElements = 16384;
+
 // Evaluates a subset of Triton hardware and emitter constraints on candidate
 // tile sizes without requiring construction of concrete tiled HLO instructions.
 // This allows us to prune invalid tiling candidates early, but doesn't replace

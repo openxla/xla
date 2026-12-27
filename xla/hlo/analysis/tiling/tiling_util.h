@@ -41,6 +41,11 @@ bool IsSameShapeMultiOutputFusion(absl::Span<const HloInstructionAdaptor> roots,
 bool IsSameShapeMultiOutputFusion(const HloFusionInstruction& fusion,
                                   Shape::Equal eq);
 
+// Returns true if `roots` has more than one root and every root is a
+// get-tuple-element of the same kTopK. Values and indices have the same shape
+// up to element type, so they can share one tiling.
+bool AreTopKOutputs(absl::Span<const HloInstructionAdaptor> roots);
+
 // Returns true if `hlo` is a tuple-producing instruction whose output `k`
 // depends only on operand `k`, with the same tile mapping for every `k`.
 //
