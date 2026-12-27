@@ -15,8 +15,11 @@ limitations under the License.
 
 #include "xla/hlo/ir/hlo_casting_utils.h"
 
+#include <gtest/gtest.h>
+
 #include "tsl/platform/test.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla {
 namespace {
