@@ -93,35 +93,65 @@ mlir::Value EmitWideIntegerToBF16(mlir::ImplicitLocOpBuilder& b,
     sign = arith::SelectOp::create(b, negative, c(0x8000), zero);
   }
 
+  auto shaped = [&](mlir::Type element) -> mlir::Type {
+    if (auto ty = mlir::dyn_cast<mlir::ShapedType>(dst_ty))
+      return ty.clone(element);
+    return element;
+  };
+  auto pack = [&](mlir::Value word) -> mlir::Value {
+    return arith::BitcastOp::create(
+        b, dst_ty, arith::TruncIOp::create(b, shaped(b.getI16Type()), word));
+  };
+  if (width == 32) {
+    // Below 2^24 the conversion to f32 is exact. Above it, BF16 midpoints
+    // are multiples of 2^16 or coarser. Keep multiples of 256 and map other
+    // integers to the odd multiple of 256 in the same 512-wide interval.
+    // This works in two's complement for negatives too. The result fits
+    // in f32 without creating or crossing a BF16 midpoint.
+    auto low = arith::AndIOp::create(b, input, c(255));
+    auto discarded =
+        arith::CmpIOp::create(b, arith::CmpIPredicate::ne, low, zero);
+    auto large =
+        arith::CmpIOp::create(b, arith::CmpIPredicate::uge, mag, c(1 << 24));
+    auto odd = arith::OrIOp::create(b, arith::AndIOp::create(b, input, c(-256)),
+                                    c(256));
+    auto exact = arith::SelectOp::create(
+        b, arith::AndIOp::create(b, discarded, large), odd, input);
+    mlir::Value fp;
+    if (is_signed) {
+      fp = arith::SIToFPOp::create(b, shaped(b.getF32Type()), exact);
+    } else {
+      fp = arith::UIToFPOp::create(b, shaped(b.getF32Type()), exact);
+    }
+    auto bits = arith::BitcastOp::create(b, input.getType(), fp);
+    auto lsb =
+        arith::AndIOp::create(b, arith::ShRUIOp::create(b, bits, c(16)), one);
+    auto bias = arith::AddIOp::create(b, lsb, c(0x7fff));
+    return pack(
+        arith::ShRUIOp::create(b, arith::AddIOp::create(b, bits, bias), c(16)));
+  }
+
   // Normalize to the top bit. Setting the low bit only for the clz input
   // keeps the shift in range even for zero, handled separately below.
   auto leading = mlir::math::CountLeadingZerosOp::create(
       b, arith::OrIOp::create(b, mag, one));
   auto norm = arith::ShLIOp::create(b, mag, leading);
-  const int cut = width - 8;
-  auto retained = arith::ShRUIOp::create(b, norm, c(cut));
-  auto tail = arith::AndIOp::create(b, norm, c((int64_t{1} << cut) - 1));
-  // Round the tail alone so a carry out of the significand is not lost.
-  auto bias = arith::AddIOp::create(b, c((int64_t{1} << (cut - 1)) - 1),
-                                    arith::AndIOp::create(b, retained, one));
-  auto increment =
-      arith::ShRUIOp::create(b, arith::AddIOp::create(b, tail, bias), c(cut));
-  auto rounded = arith::AddIOp::create(b, retained, increment);
-
-  // Adding the implicit leading bit contributes one exponent unit.
-  auto exponent = arith::SubIOp::create(b, c(width - 1 + 127 - 1), leading);
+  // Remove the leading bit in the same modular addition as the rounding
+  // bias. This leaves room for a carry from the fraction into the exponent.
+  constexpr int kCut = 64 - 8;
+  constexpr int64_t kBias = INT64_MIN + (int64_t{1} << (kCut - 1)) - 1;
+  auto lsb =
+      arith::AndIOp::create(b, arith::ShRUIOp::create(b, norm, c(kCut)), one);
+  auto bias = arith::AddIOp::create(b, lsb, c(kBias));
+  auto rounded =
+      arith::ShRUIOp::create(b, arith::AddIOp::create(b, norm, bias), c(kCut));
+  auto exponent = arith::SubIOp::create(b, c(63 + 127), leading);
   auto bits = arith::AddIOp::create(b, arith::ShLIOp::create(b, exponent, c(7)),
                                     rounded);
+  auto signed_bits = arith::OrIOp::create(b, bits, sign);
   auto is_zero =
       arith::CmpIOp::create(b, arith::CmpIPredicate::eq, input, zero);
-  auto word = arith::SelectOp::create(b, is_zero, zero,
-                                      arith::OrIOp::create(b, bits, sign));
-  mlir::Type i16_ty = b.getI16Type();
-  if (auto shaped = mlir::dyn_cast<mlir::ShapedType>(dst_ty)) {
-    i16_ty = shaped.clone(i16_ty);
-  }
-  return arith::BitcastOp::create(b, dst_ty,
-                                  arith::TruncIOp::create(b, i16_ty, word));
+  return pack(arith::SelectOp::create(b, is_zero, zero, signed_bits));
 }
 
 mlir::Value EmitFloatToIntConvertWithClamping(

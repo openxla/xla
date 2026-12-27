@@ -45,7 +45,10 @@ func.func @direct_and_explicit(%x: vector<8xf64>) -> (vector<8xbf16>, vector<8xb
 
 func.func @wide(%v: vector<4xi32>, %u: i64) -> (vector<4xbf16>, bf16, f32) {
   // CHECK-LABEL: func.func @wide
-  // CHECK: math.ctlz
+  // CHECK-NOT: math.ctlz
+  // CHECK: arith.select
+  // CHECK: arith.sitofp {{.*}} : vector<4xi32> to vector<4xf32>
+  // CHECK: arith.bitcast {{.*}} : vector<4xf32> to vector<4xi32>
   // CHECK: arith.bitcast {{.*}} : vector<4xi16> to vector<4xbf16>
   // CHECK: math.ctlz
   // CHECK: arith.bitcast {{.*}} : i16 to bf16

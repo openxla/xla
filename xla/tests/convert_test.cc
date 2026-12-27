@@ -706,6 +706,15 @@ TEST_F(ConvertTest, WideIntegersStraddleBF16Midpoints) {
   // through float. Test both parities of the lower BF16 significand.
   constexpr int32_t even = (1 << 24) + (1 << 16);
   constexpr int32_t odd = even + (1 << 17);
+  // Small exact ties must not be moved to a 256-spaced grid. Exercise
+  // the grid boundary, negative inputs and a carry into the next binade.
+  check(LiteralUtil::CreateR1<int32_t>({257, 259, -257, -259, (1 << 24) - 1,
+                                        (1 << 24) + 1, INT32_MIN, INT32_MAX}),
+        {0x4380, 0x4382, 0xc380, 0xc382, 0x4b80, 0x4b80, 0xcf00, 0x4f00});
+  check(
+      LiteralUtil::CreateR1<int32_t>({even - 256, even - 255, even + 255,
+                                      even + 256, -odd + 1, -odd, -odd - 1, 0}),
+      {0x4b80, 0x4b80, 0x4b81, 0x4b81, 0xcb81, 0xcb82, 0xcb82, 0x0000});
   check(LiteralUtil::CreateR1<int32_t>({even - 1, even, even + 1, -even,
                                         -even - 1, odd - 1, odd, odd + 1}),
         {0x4b80, 0x4b80, 0x4b81, 0xcb80, 0xcb81, 0x4b81, 0x4b82, 0x4b82});
@@ -718,6 +727,10 @@ TEST_F(ConvertTest, WideIntegersStraddleBF16Midpoints) {
       LiteralUtil::CreateR1<int64_t>({large, large + 1, -large - 1, INT64_MIN}),
       {0x5e80, 0x5e81, 0xde81, 0xdf00});
   constexpr uint64_t top = (uint64_t{1} << 63) + (uint64_t{1} << 55);
+  // At the last midpoint the fraction carries into the exponent.
+  constexpr uint64_t last = uint64_t{511} << 55;
+  check(LiteralUtil::CreateR1<uint64_t>({0, last - 1, last, last + 1}),
+        {0x0000, 0x5f7f, 0x5f80, 0x5f80});
   check(LiteralUtil::CreateR1<uint64_t>({top - 1, top, top + 1, UINT64_MAX}),
         {0x5f00, 0x5f00, 0x5f01, 0x5f80});
 }
