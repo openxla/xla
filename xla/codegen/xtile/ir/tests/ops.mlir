@@ -348,6 +348,37 @@ func.func @scan_op_carry_type_mismatch(%input: tensor<10x20x30xf32>, %init: tens
 
 // -----
 
+func.func @topk_op(%input: tensor<4x1024xf32>) -> (tensor<4x16xf32>, tensor<4x16xi32>) {
+  %values, %indices = xtile.topk %input k = 10 : tensor<4x1024xf32> -> tensor<4x16xf32>, tensor<4x16xi32>
+  return %values, %indices : tensor<4x16xf32>, tensor<4x16xi32>
+}
+
+// -----
+
+func.func @topk_op_k_larger_than_row(%input: tensor<4x8xbf16>) -> (tensor<4x16xbf16>, tensor<4x16xi32>) {
+  // expected-error @+1 {{expects 1 <= k <= 8 (input) and k <= 16 (results), but got k = 10}}
+  %values, %indices = xtile.topk %input k = 10 : tensor<4x8xbf16> -> tensor<4x16xbf16>, tensor<4x16xi32>
+  return %values, %indices : tensor<4x16xbf16>, tensor<4x16xi32>
+}
+
+// -----
+
+func.func @topk_op_indices_type_mismatch(%input: tensor<4x1024xf32>) -> (tensor<4x8xf32>, tensor<4x8xi64>) {
+  // expected-error @+1 {{expects signless i32 indices, but got 'i64'}}
+  %values, %indices = xtile.topk %input k = 8 : tensor<4x1024xf32> -> tensor<4x8xf32>, tensor<4x8xi64>
+  return %values, %indices : tensor<4x8xf32>, tensor<4x8xi64>
+}
+
+// -----
+
+func.func @topk_op_unsigned_indices(%input: tensor<4x1024xf32>) -> (tensor<4x8xf32>, tensor<4x8xui32>) {
+  // expected-error @+1 {{expects signless i32 indices, but got 'ui32'}}
+  %values, %indices = xtile.topk %input k = 8 : tensor<4x1024xf32> -> tensor<4x8xf32>, tensor<4x8xui32>
+  return %values, %indices : tensor<4x8xf32>, tensor<4x8xui32>
+}
+
+// -----
+
 func.func @reduce_scatter_op(%input0: tensor<2x64xf32>, %input1: tensor<2x8xf32>) -> (tensor<1x64xf32>, tensor<1x8xf32>) {
   %out0, %out1 = xtile.reduce_scatter(%input0, %input1) scatter_dimension = 0 <replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>> : (tensor<2x64xf32>, tensor<2x8xf32>) -> (tensor<1x64xf32>, tensor<1x8xf32>) {
   ^bb0(%arg0: tensor<f32>, %arg1: tensor<f32>):
