@@ -97,6 +97,8 @@ struct EstimateRunTimeData {
   // runtime.
   bool IsInfinite() const { return exec_time == absl::InfiniteDuration(); }
 
+  bool operator==(const EstimateRunTimeData& other) const = default;
+
   std::string ToString() const {
     return absl::StrFormat(
         "EstimateRunTimeData{\n"

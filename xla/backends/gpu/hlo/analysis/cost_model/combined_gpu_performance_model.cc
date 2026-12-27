@@ -16,6 +16,8 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/cost_model/combined_gpu_performance_model.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 
 #include "absl/log/check.h"
@@ -25,6 +27,7 @@ limitations under the License.
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "mlir/IR/MLIRContext.h"
+#include "tsl/platform/platform.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/coalescing_analysis.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/fusion_analysis_cache.h"
@@ -78,6 +81,7 @@ CombinedGpuPerformanceModel::EstimateRunTimeForInstruction(
     return *cached;
   }
 
+  triton_instruction_estimate_count_.fetch_add(1, std::memory_order_relaxed);
   ABSL_ASSIGN_OR_RETURN(EstimateRunTimeData result,
                         indexing_model_.EstimateRunTimeForTriton(instr));
   cache_.Set(*instr, result);
@@ -251,6 +255,28 @@ CombinedGpuPerformanceModel::EstimateRunTimesForMultiOutput(
 void CombinedGpuPerformanceModel::Invalidate(
     const HloInstruction& instruction) {
   cache_.Invalidate(instruction);
+}
+
+absl::StatusOr<bool> CombinedGpuPerformanceModel::StoreTritonRunTimeIfUnchanged(
+    const HloInstruction& instr, const EstimateRunTimeData& runtime_data,
+    size_t expected_output_count, uint64_t expected_backend_config_content_id) {
+  if (!IsGenericTritonFusion(instr) ||
+      GetOutputSizeOfFusible(instr) != expected_output_count ||
+      instr.backend_config_content_id() != expected_backend_config_content_id) {
+    return false;
+  }
+
+  if constexpr (tsl::kIsDebugBuild) {
+    ABSL_ASSIGN_OR_RETURN(EstimateRunTimeData independent_estimate,
+                          indexing_model_.EstimateRunTimeForTriton(&instr));
+    CHECK_EQ(runtime_data, independent_estimate)
+        << "Reused Triton EstimateRunTimeData diverged from independent "
+           "estimate for "
+        << instr.ToString();
+  }
+
+  cache_.Set(instr, runtime_data);
+  return true;
 }
 
 tsl::Future<TiledRunTimeDataOrError>

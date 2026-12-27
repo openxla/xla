@@ -15,13 +15,17 @@ limitations under the License.
 
 #include "xla/backends/gpu/hlo/analysis/cost_model/combined_gpu_performance_model.h"
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <memory>
 
 #include "absl/status/status_matchers.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/time.h"
 #include "mlir/IR/MLIRContext.h"
+#include "tsl/platform/platform.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/fusion_analysis_cache.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
@@ -29,6 +33,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/shape.h"
@@ -190,6 +195,179 @@ TEST_F(CombinedGpuPerformanceModelTest, InvalidatesCache) {
   model_.Invalidate(*add);
 
   EXPECT_FALSE(model_.GetCache().Get(*add).has_value());
+}
+
+constexpr absl::string_view kSingleOutputTritonFusionHlo = R"(
+  HloModule test_module
+
+  fused_computation {
+    p0 = f32[1024] parameter(0)
+    p1 = f32[1024] parameter(1)
+    ROOT add = f32[1024] add(p0, p1)
+  }
+
+  ENTRY entry_computation {
+    p0 = f32[1024] parameter(0)
+    p1 = f32[1024] parameter(1)
+    ROOT fusion = f32[1024] fusion(p0, p1), kind=kCustom,
+      calls=fused_computation,
+      backend_config={"fusion_backend_config":{"kind":"__triton",
+        "block_level_fusion_config":{"output_tiles":[{"sizes":["128"]}],
+        "num_warps":"1","num_ctas":"1","num_stages":"1"}}}
+  }
+)";
+
+TEST_F(CombinedGpuPerformanceModelTest,
+       StoreTritonRunTimeIfUnchangedHitsCacheWithoutRecompute) {
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      ParseAndReturnVerifiedModule(kSingleOutputTritonFusionHlo));
+  HloInstruction* fusion = module->entry_computation()->root_instruction();
+  ASSERT_OK(module->entry_computation()->Accept(&analysis_));
+
+  CombinedGpuPerformanceModel reference_model(
+      device_info_, fusion_analysis_cache_, mlir_context_,
+      [](const Shape& shape) { return ShapeUtil::ByteSizeOf(shape); },
+      /*enable_same_shape_multi_output_fusion=*/false);
+  ASSERT_OK_AND_ASSIGN(
+      EstimateRunTimeData expected,
+      reference_model.EstimateRunTimeForInstruction(fusion, &analysis_));
+  ASSERT_GT(expected.exec_time, absl::ZeroDuration());
+
+  EXPECT_THAT(model_.StoreTritonRunTimeIfUnchanged(
+                  *fusion, expected, /*expected_output_count=*/1,
+                  fusion->backend_config_content_id()),
+              absl_testing::IsOkAndHolds(true));
+  ASSERT_OK_AND_ASSIGN(
+      EstimateRunTimeData actual,
+      model_.EstimateRunTimeForInstruction(fusion, &analysis_));
+  EXPECT_EQ(actual, expected);
+  EXPECT_EQ(model_.triton_instruction_estimate_count(), 0);
+}
+
+TEST_F(CombinedGpuPerformanceModelTest,
+       EstimateRunTimeForInstructionCountsCacheMissesAndInvalidation) {
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      ParseAndReturnVerifiedModule(kSingleOutputTritonFusionHlo));
+  HloInstruction* fusion = module->entry_computation()->root_instruction();
+  ASSERT_OK(module->entry_computation()->Accept(&analysis_));
+
+  EXPECT_EQ(model_.triton_instruction_estimate_count(), 0);
+  ASSERT_OK(model_.EstimateRunTimeForInstruction(fusion, &analysis_));
+  EXPECT_EQ(model_.triton_instruction_estimate_count(), 1);
+
+  // Cache hit does not increment the miss counter.
+  ASSERT_OK(model_.EstimateRunTimeForInstruction(fusion, &analysis_));
+  EXPECT_EQ(model_.triton_instruction_estimate_count(), 1);
+
+  model_.Invalidate(*fusion);
+  ASSERT_OK(model_.EstimateRunTimeForInstruction(fusion, &analysis_));
+  EXPECT_EQ(model_.triton_instruction_estimate_count(), 2);
+}
+
+TEST_F(CombinedGpuPerformanceModelTest,
+       StoreTritonRunTimeIfUnchangedRejectsNonTritonAndMismatches) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> loop_module,
+                       ParseAndReturnVerifiedModule(R"(
+    HloModule loop_module
+
+    fused_computation {
+      p0 = f32[1024] parameter(0)
+      p1 = f32[1024] parameter(1)
+      ROOT add = f32[1024] add(p0, p1)
+    }
+
+    ENTRY entry_computation {
+      p0 = f32[1024] parameter(0)
+      p1 = f32[1024] parameter(1)
+      ROOT fusion = f32[1024] fusion(p0, p1), kind=kLoop,
+        calls=fused_computation
+    }
+  )"));
+  HloInstruction* loop_fusion =
+      loop_module->entry_computation()->root_instruction();
+  GpuHloCostAnalysis loop_analysis(options_, device_info_);
+  ASSERT_OK(loop_module->entry_computation()->Accept(&loop_analysis));
+
+  EXPECT_THAT(model_.StoreTritonRunTimeIfUnchanged(
+                  *loop_fusion, EstimateRunTimeData::Zero(),
+                  /*expected_output_count=*/1,
+                  loop_fusion->backend_config_content_id()),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_FALSE(model_.GetCache().Get(*loop_fusion).has_value());
+  ASSERT_OK(model_.EstimateRunTimeForInstruction(loop_fusion, &loop_analysis));
+  EXPECT_EQ(model_.triton_instruction_estimate_count(), 0);
+  // `HloFusionAnalysisCache` keys on per-module instruction unique IDs, so
+  // clear it before parsing a second module in the same test.
+  fusion_analysis_cache_.Clear();
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> triton_module,
+      ParseAndReturnVerifiedModule(kSingleOutputTritonFusionHlo));
+  HloInstruction* triton_fusion =
+      triton_module->entry_computation()->root_instruction();
+  ASSERT_OK(triton_module->entry_computation()->Accept(&analysis_));
+
+  // Mismatched output count returns false before debug verification.
+  EXPECT_THAT(model_.StoreTritonRunTimeIfUnchanged(
+                  *triton_fusion, EstimateRunTimeData::Zero(),
+                  /*expected_output_count=*/2,
+                  triton_fusion->backend_config_content_id()),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_FALSE(model_.GetCache().Get(*triton_fusion).has_value());
+  ASSERT_OK_AND_ASSIGN(
+      EstimateRunTimeData computed_after_output_mismatch,
+      model_.EstimateRunTimeForInstruction(triton_fusion, &analysis_));
+  EXPECT_GT(computed_after_output_mismatch.exec_time, absl::ZeroDuration());
+  EXPECT_EQ(model_.triton_instruction_estimate_count(), 1);
+
+  // Mismatched backend config content ID returns false before debug
+  // verification.
+  CombinedGpuPerformanceModel config_mismatch_model(
+      device_info_, fusion_analysis_cache_, mlir_context_,
+      [](const Shape& shape) { return ShapeUtil::ByteSizeOf(shape); },
+      /*enable_same_shape_multi_output_fusion=*/false);
+  EXPECT_THAT(config_mismatch_model.StoreTritonRunTimeIfUnchanged(
+                  *triton_fusion, EstimateRunTimeData::Zero(),
+                  /*expected_output_count=*/1,
+                  triton_fusion->backend_config_content_id() + 1),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_FALSE(
+      config_mismatch_model.GetCache().Get(*triton_fusion).has_value());
+  ASSERT_OK_AND_ASSIGN(EstimateRunTimeData computed_after_config_mismatch,
+                       config_mismatch_model.EstimateRunTimeForInstruction(
+                           triton_fusion, &analysis_));
+  EXPECT_GT(computed_after_config_mismatch.exec_time, absl::ZeroDuration());
+  EXPECT_EQ(config_mismatch_model.triton_instruction_estimate_count(), 1);
+}
+
+TEST_F(CombinedGpuPerformanceModelTest,
+       StoreTritonRunTimeIfUnchangedVerifiesAgainstUncachedInDebugBuilds) {
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      ParseAndReturnVerifiedModule(kSingleOutputTritonFusionHlo));
+  HloInstruction* triton_fusion =
+      module->entry_computation()->root_instruction();
+  ASSERT_OK(module->entry_computation()->Accept(&analysis_));
+
+  // Pre-populate the cache with the bogus zero estimate to prove that debug
+  // verification bypasses `cache_` and checks against an uncached estimate.
+  model_.GetCache().Set(*triton_fusion, EstimateRunTimeData::Zero());
+
+  if constexpr (tsl::kIsDebugBuild) {
+    EXPECT_DEATH((void)model_.StoreTritonRunTimeIfUnchanged(
+                     *triton_fusion, EstimateRunTimeData::Zero(),
+                     /*expected_output_count=*/1,
+                     triton_fusion->backend_config_content_id()),
+                 "Reused Triton EstimateRunTimeData diverged");
+  } else {
+    EXPECT_THAT(model_.StoreTritonRunTimeIfUnchanged(
+                    *triton_fusion, EstimateRunTimeData::Zero(),
+                    /*expected_output_count=*/1,
+                    triton_fusion->backend_config_content_id()),
+                absl_testing::IsOkAndHolds(true));
+  }
 }
 
 }  // namespace
