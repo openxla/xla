@@ -16,22 +16,27 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_HLO_TRANSFORMS_TOPK_SPECIALIZER_H_
 #define XLA_BACKENDS_GPU_HLO_TRANSFORMS_TOPK_SPECIALIZER_H_
 
+#include <utility>
+
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/util.h"
 
 namespace xla::gpu {
 
 // This pass transforms eligible TopK CustomCall into a call to be executed by
-// runtime/topk.cc.
+// runtime/topk.cc. An optional predicate can reserve calls for a later pass.
 class TopkSpecializer : public HloModulePass {
  public:
-  explicit TopkSpecializer(const se::DeviceDescription& device_description)
+  explicit TopkSpecializer(const se::DeviceDescription& device_description,
+                           HloPredicate should_specialize = {})
       : compute_capability_(device_description.gpu_compute_capability()),
-        sm_count_(device_description.core_count()) {}
+        sm_count_(device_description.core_count()),
+        should_specialize_(std::move(should_specialize)) {}
   absl::string_view name() const override { return "topk-specializer"; }
 
  protected:
@@ -42,6 +47,7 @@ class TopkSpecializer : public HloModulePass {
  private:
   se::GpuComputeCapability compute_capability_;
   int sm_count_;
+  HloPredicate should_specialize_;
 };
 
 }  // namespace xla::gpu

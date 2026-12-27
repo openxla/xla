@@ -17,6 +17,7 @@ limitations under the License.
 #define XLA_BACKENDS_GPU_HLO_TRANSFORMS_TOPK_SPLITTER_H_
 
 #include <cstddef>
+#include <optional>
 
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/statusor.h"
@@ -24,6 +25,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
+#include "xla/stream_executor/device_description.h"
 
 namespace xla {
 namespace gpu {
@@ -31,10 +33,17 @@ namespace gpu {
 // Splits large TopK into batches of smaller TopKs, followed by sorting and
 // slicing the results of those smaller topks. We consider TopKs to be 'large'
 // the last dimension of the TopK is larger than `split_threshold`.
+//
+// On ROCm with xla_gpu_experimental_enable_triton_topk enabled, also
+// consider splitting into Triton chunk and merge calls. Every stage must
+// admit a one-row tile before changing the graph.
 class TopKSplitter : public HloModulePass {
  public:
   explicit TopKSplitter(size_t split_threshold = 1024 * 1024)
       : split_threshold_(split_threshold) {}
+  explicit TopKSplitter(const se::DeviceDescription& device_info,
+                        size_t split_threshold = 1024 * 1024)
+      : split_threshold_(split_threshold), device_info_(device_info) {}
   absl::string_view name() const override { return "topk-splitter"; }
 
  protected:
@@ -44,6 +53,7 @@ class TopKSplitter : public HloModulePass {
 
  private:
   const size_t split_threshold_;
+  const std::optional<se::DeviceDescription> device_info_;
 };
 
 }  // namespace gpu
