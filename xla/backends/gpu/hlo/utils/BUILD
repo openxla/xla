@@ -184,6 +184,16 @@ xla_cc_test(
 )
 
 cc_library(
+    name = "triton_topk",
+    hdrs = ["triton_topk.h"],
+    deps = [
+        "//xla/hlo/ir:hlo",
+        "//xla/service:decision",
+        "//xla/stream_executor:gpu_compute_capability",
+    ],
+)
+
+cc_library(
     name = "gpu_float_support",
     srcs = ["gpu_float_support.cc"],
     hdrs = ["gpu_float_support.h"],
