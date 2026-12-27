@@ -89,13 +89,19 @@ deviceless_tests = [
     "reduce_window/reduce_window_padded.hlo",
     "reduce_window/reduce_window_unit_window.hlo",
     "slice/slice_extra_out_padding.hlo",
+    "tiling_config/topk.hlo",
     "tiling_config/variadic_collective.hlo",
+    "topk/topk_padded_row.hlo",
 ]
 
 lit_test_suite(
     name = "deviceless_tests",
     srcs = deviceless_tests,
     cfg = "//xla:lit.cfg.py",
+    data = [
+        "//xla/backends/gpu/target_config:specs/a6000.txtpb",
+        "//xla/backends/gpu/target_config:specs/mi350.txtpb",
+    ],
     tools = [
         "//xla/backends/gpu/codegen/triton/tools:fusion_to_triton",
         "@llvm-project//llvm:FileCheck",

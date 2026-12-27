@@ -627,6 +627,7 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   opts.set_xla_gpu_enable_persistent_symmetric_memory(false);
   opts.set_xla_gpu_experimental_enable_raft_for_stable_topk(true);
   opts.set_xla_gpu_experimental_enable_tensor_ir(false);
+  opts.set_xla_gpu_experimental_enable_triton_topk(false);
   opts.set_xla_gpu_experimental_enable_reduction_dimension_tiling(true);
   opts.set_xla_gpu_experimental_dot_reduce_scatter_rewrite(false);
   opts.set_xla_gpu_experimental_multi_phase_fusion(true);
@@ -4149,6 +4150,13 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
     flag_list->push_back(tsl::Flag("xla_gpu_experimental_enable_triton_scan",
                                    noop_flag_setter<bool>, true,
                                    "Deprecated, do not use."));
+    flag_list->push_back(tsl::Flag(
+        "xla_gpu_experimental_enable_triton_topk",
+        bool_setter_for(
+            &DebugOptions::set_xla_gpu_experimental_enable_triton_topk),
+        debug_options->xla_gpu_experimental_enable_triton_topk(),
+        "On ROCm, lowers TopKs that the Triton fusion emitter supports to "
+        "Triton fusions."));
     flag_list->push_back(tsl::Flag(
         "xla_gpu_experimental_multi_phase_fusion",
         bool_setter_for(

@@ -801,6 +801,56 @@ ENTRY main {
   }
 }
 
+TEST_F(FloatSupportTest, BF16TopKIsOnlyKeptInsideRocmTritonFusions) {
+  constexpr absl::string_view kFusion = R"(
+HloModule module
+
+topk_computation {
+  p0 = bf16[16,256] parameter(0)
+  topk = (bf16[16,8], s32[16,8]) topk(p0), k=8, largest=true
+  values = bf16[16,8] get-tuple-element(topk), index=0
+  indices = s32[16,8] get-tuple-element(topk), index=1
+  ROOT t = (bf16[16,8], s32[16,8]) tuple(values, indices)
+}
+
+ENTRY main {
+  p0 = bf16[16,256] parameter(0)
+  ROOT fusion = (bf16[16,8], s32[16,8]) fusion(p0), kind=kCustom,
+    calls=topk_computation,
+    backend_config={"fusion_backend_config":{"kind":"$0"}}
+})";
+  constexpr absl::string_view kUnfused = R"(
+HloModule module
+
+ENTRY main {
+  p0 = bf16[16,256] parameter(0)
+  ROOT topk = (bf16[16,8], s32[16,8]) topk(p0), k=8, largest=true
+})";
+
+  for (const se::GpuComputeCapability& cc :
+       {se::GpuComputeCapability{se::CudaComputeCapability::Ampere()},
+        se::GpuComputeCapability{se::RocmComputeCapability("gfx950")}}) {
+    for (bool enabled : {false, true}) {
+      auto config = GetModuleConfigForTest();
+      config.mutable_debug_options()
+          .set_xla_gpu_experimental_enable_triton_topk(enabled);
+      ASSERT_OK_AND_ASSIGN(auto triton,
+                           ParseAndReturnVerifiedModule(
+                               absl::Substitute(kFusion, "__triton"), config));
+      EXPECT_EQ(Normalize(triton.get(), cc, BF16, F32),
+                !(cc.IsRocm() && enabled));
+      ASSERT_OK_AND_ASSIGN(
+          auto custom,
+          ParseAndReturnVerifiedModule(
+              absl::Substitute(kFusion, kCustomFusionKind), config));
+      EXPECT_TRUE(Normalize(custom.get(), cc, BF16, F32));
+      ASSERT_OK_AND_ASSIGN(auto unfused,
+                           ParseAndReturnVerifiedModule(kUnfused, config));
+      EXPECT_TRUE(Normalize(unfused.get(), cc, BF16, F32));
+    }
+  }
+}
+
 TEST_F(FloatSupportTest, F8FmaIsNotNormalized) {
   for (auto [type_name, low_precision_type] :
        {std::pair<absl::string_view, PrimitiveType>{"f8e4m3fn", F8E4M3FN},

@@ -1041,14 +1041,16 @@ absl::StatusOr<HloInstruction*> SmallBufferOptimization(
 class SpecializeTopkVisitor : public DfsHloRewriteVisitor {
  public:
   SpecializeTopkVisitor(se::GpuComputeCapability compute_capability,
-                        int sm_count)
+                        int sm_count, const HloPredicate& should_specialize)
       : compute_capability_(std::move(compute_capability)),
-        sm_count_(sm_count) {}
+        sm_count_(sm_count),
+        should_specialize_(should_specialize) {}
 
   absl::Status HandleCustomCall(HloInstruction* inst) override {
     HloCustomCallInstruction* topk = DynCast<HloCustomCallInstruction>(inst);
     if (topk == nullptr || topk->custom_call_target() != "TopK" ||
-        compute_capability_.IsOneAPI()) {
+        compute_capability_.IsOneAPI() ||
+        (should_specialize_ && !should_specialize_(topk))) {
       return absl::OkStatus();
     }
     if (!HasValidStaticTopKShape(topk)) {
@@ -1106,6 +1108,7 @@ class SpecializeTopkVisitor : public DfsHloRewriteVisitor {
  private:
   se::GpuComputeCapability compute_capability_;
   int sm_count_;
+  const HloPredicate& should_specialize_;
 };
 
 }  // namespace
@@ -1118,7 +1121,8 @@ absl::StatusOr<bool> TopkSpecializer::RunImpl(
           compute_capability_.cuda_compute_capability()) {
     raft_sm_count = GetRaftSelectKMaxSmCount(*cuda_cc, sm_count_);
   }
-  return SpecializeTopkVisitor(compute_capability_, raft_sm_count)
+  return SpecializeTopkVisitor(compute_capability_, raft_sm_count,
+                               should_specialize_)
       .RunOnModule(module, execution_threads);
 }
 

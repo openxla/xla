@@ -42,7 +42,6 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/optional_ref.h"
-#include "google/protobuf/text_format.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/AsmParser/Parser.h"
 #include "llvm/IR/DataLayout.h"
@@ -56,6 +55,7 @@ limitations under the License.
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Support/LLVM.h"
+#include "google/protobuf/text_format.h"
 #include "riegeli/bytes/string_reader.h"
 #include "riegeli/bytes/string_writer.h"
 #include "tsl/platform/cpu_info.h"
@@ -174,6 +174,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/splitk_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/stream_attribute_annotator.h"
 #include "xla/backends/gpu/hlo/transforms/stream_attribute_async_wrapper.h"
+#include "xla/backends/gpu/hlo/transforms/topk_rewriter_triton.h"
 #include "xla/backends/gpu/hlo/transforms/topk_specializer.h"
 #include "xla/backends/gpu/hlo/transforms/topk_splitter.h"
 #include "xla/backends/gpu/hlo/transforms/tree_reduction_rewriter.h"
@@ -182,6 +183,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/utils/determinism.h"
 #include "xla/backends/gpu/hlo/utils/flag_utils.h"
 #include "xla/backends/gpu/hlo/utils/gpu_float_support.h"
+#include "xla/backends/gpu/hlo/utils/triton_topk.h"
 #include "xla/backends/gpu/libraries/cublas/cublas_support_utils.h"
 #include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 #include "xla/backends/gpu/runtime/early_exit_compilation_result.h"
@@ -920,8 +922,19 @@ absl::Status RunOptimizationPasses(
     pipeline.AddPass<WindowedEinsumHandler>();
   }
   pipeline.AddPass<TopKSplitter>();
-  pipeline.AddPass<TopkSpecializer>(gpu_target_config.device_description);
-  pipeline.AddPass<TopkDecomposer>();
+  if (IsTritonTopKEnabled(gpu_version, hlo_module)) {
+    const auto& device = gpu_target_config.device_description;
+    // Leave exactly the same calls for the post-layout Triton rewriter in
+    // both pre-layout passes.
+    auto use_default_path = [&device](const HloInstruction* instr) {
+      return !IsTritonTopKCandidate(*instr, device);
+    };
+    pipeline.AddPass<TopkSpecializer>(device, use_default_path);
+    pipeline.AddPass<TopkDecomposer>(use_default_path);
+  } else {
+    pipeline.AddPass<TopkSpecializer>(gpu_target_config.device_description);
+    pipeline.AddPass<TopkDecomposer>();
+  }
 
   pipeline.AddPass<DotOperandConverter>(gpu_version);
 
@@ -2320,6 +2333,11 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
       pipeline.AddPass<ScanRewriterTriton>(gpu_target_config.device_description,
                                            ShapeSizeBytesFunction(),
                                            mlir_context);
+      if (IsTritonTopKEnabled(gpu_version, hlo_module)) {
+        pipeline.AddPass<TopKRewriterTriton>(
+            gpu_target_config.device_description, ShapeSizeBytesFunction(),
+            mlir_context);
+      }
     }
 
     int64_t rw_length = debug_options.xla_reduce_window_rewrite_base_length();

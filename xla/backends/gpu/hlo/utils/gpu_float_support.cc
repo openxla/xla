@@ -21,6 +21,9 @@ limitations under the License.
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
+#include "xla/backends/gpu/hlo/utils/triton_topk.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/primitive_util.h"
@@ -220,6 +223,16 @@ bool GpuFloatSupport::IsSupported(const HloInstruction& hlo) const {
                               return hlo->opcode() == HloOpcode::kParameter ||
                                      this->IsSupported(*hlo);
                             });
+    // The Triton fusion emitter widens a BF16 TopK into integer keys itself,
+    // and a convert between the TopK and the fusion root would break tiling.
+    case HloOpcode::kTopK: {
+      if (LowPrecisionType() != BF16 ||
+          !IsTritonTopKEnabled(compute_capability_, hlo.GetModule())) {
+        return false;
+      }
+      const HloInstruction* fusion = hlo.parent()->FusionInstruction();
+      return fusion != nullptr && IsGpuFusionKind(*fusion, kTritonFusionKind);
+    }
     default:
       return false;
   }

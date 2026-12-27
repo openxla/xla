@@ -67,6 +67,24 @@ bool IsSameShapeMultiOutputFusion(const HloFusionInstruction& fusion,
       [&](const Shape& shape) { return eq(first_subshape, shape); });
 }
 
+bool AreTopKOutputs(absl::Span<const HloInstructionAdaptor> roots) {
+  if (roots.size() <= 1) {
+    return false;
+  }
+  const HloInstruction* topk = nullptr;
+  return absl::c_all_of(roots, [&](const HloInstructionAdaptor& root) {
+    const HloInstruction& hlo = root.instruction();
+    if (hlo.opcode() != HloOpcode::kGetTupleElement ||
+        hlo.operand(0)->opcode() != HloOpcode::kTopK) {
+      return false;
+    }
+    if (topk == nullptr) {
+      topk = hlo.operand(0);
+    }
+    return hlo.operand(0) == topk;
+  });
+}
+
 bool HasIndependentOutputs(const HloInstruction& hlo) {
   return HloPredicateIsOp<HloOpcode::kAllGather, HloOpcode::kReduceScatter>(
              &hlo) &&
