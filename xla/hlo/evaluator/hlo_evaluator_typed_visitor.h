@@ -952,15 +952,19 @@ class HloEvaluatorTypedVisitor : public ConstDfsHloVisitorWithDefault {
                                 [](ElementwiseT elem) { return elem; });
     }
     return ElementWiseUnaryOp(reduce_precision, [&](ElementwiseT elem) {
+      // Promoting an F16 subnormal to F32 normalizes its significand and
+      // changes the exponent range used for rounding and underflow.
+      using StorageT =
+          std::conditional_t<std::is_same_v<ReturnT, half>, half, NativeT>;
       const uint32_t src_mantissa_bits =
-          std::numeric_limits<NativeT>::digits - 1;
+          std::numeric_limits<StorageT>::digits - 1;
       const uint32_t src_exponent_bits =
-          8 * sizeof(NativeT) - src_mantissa_bits - 1;
+          8 * sizeof(StorageT) - src_mantissa_bits - 1;
       const uint32_t dest_mantissa_bits = reduce_precision->mantissa_bits();
       const uint32_t dest_exponent_bits = reduce_precision->exponent_bits();
 
-      using Uint = UnsignedIntegerTypeForSizeType<sizeof(NativeT)>;
-      Uint value_as_int = absl::bit_cast<Uint>(elem);
+      using Uint = UnsignedIntegerTypeForSizeType<sizeof(StorageT)>;
+      Uint value_as_int = absl::bit_cast<Uint>(static_cast<StorageT>(elem));
 
       // Code is based on the CPU/GPU implementation in LLVM-emitting code.
       //
@@ -990,8 +994,8 @@ class HloEvaluatorTypedVisitor : public ConstDfsHloVisitorWithDefault {
         value_as_int = value_as_int & truncation_mask;
       }
       if (dest_exponent_bits < src_exponent_bits) {
-        // Masks for f32 values.
-        const Uint sign_bit_mask = Uint{1} << 8 * sizeof(NativeT) - 1;
+        // Masks for the source encoding.
+        const Uint sign_bit_mask = Uint{1} << (8 * sizeof(StorageT) - 1);
         const Uint exp_bits_mask = (Uint{1 << src_exponent_bits} - 1)
                                    << src_mantissa_bits;
 
@@ -1030,7 +1034,8 @@ class HloEvaluatorTypedVisitor : public ConstDfsHloVisitorWithDefault {
         value_as_int = x_underflows ? x_signed_zero : value_as_int;
       }
 
-      NativeT reduced_result = absl::bit_cast<NativeT>(value_as_int);
+      NativeT reduced_result =
+          static_cast<NativeT>(absl::bit_cast<StorageT>(value_as_int));
       if (std::isnan(elem)) {
         reduced_result = dest_mantissa_bits > 0
                              ? elem
