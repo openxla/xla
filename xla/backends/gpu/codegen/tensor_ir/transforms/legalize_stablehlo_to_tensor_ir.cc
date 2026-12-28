@@ -1528,7 +1528,9 @@ void populateLegalizeStablehloToTensorIrPatterns(
                ElementwiseBinaryOpConversion<mlir::stablehlo::OrOp,
                                              mlir::nv_tensor_ir::OrOp>,
                ElementwiseBinaryOpConversion<mlir::stablehlo::XorOp,
-                                             mlir::nv_tensor_ir::XorOp>>(
+                                             mlir::nv_tensor_ir::XorOp>,
+               ElementwiseBinaryOpConversion<mlir::stablehlo::ShiftLeftOp,
+                                             mlir::nv_tensor_ir::ShiftLeftOp>>(
       type_converter, context);
 
   // Select, Compare, Convert, and Results.
