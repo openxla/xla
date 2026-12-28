@@ -72,5 +72,23 @@ TEST_F(ConvOperandSwapperTest, SwapConvOperands) {
             "size=3x3 pad=1_1x1_1 rhs_reversal=1x1");
 }
 
+TEST_F(ConvOperandSwapperTest, SwapWithUnequalDilatedInputAndKernelSizes) {
+  constexpr absl::string_view hlo_string = R"hlo(
+    HloModule m
+    ENTRY test {
+      a = f32[1,5,2,1] parameter(0)
+      b = f32[2,6,1,1] parameter(1)
+      ROOT c = f32[1,8,1,1] convolution(a, b),
+        window={size=2x6 pad=0_0x4_0 lhs_dilate=2x1}, dim_labels=b01f_01io->b01f
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, RunPass(hlo_string));
+  const HloInstruction* conv = module->entry_computation()->root_instruction();
+  ASSERT_THAT(conv,
+              op::Convolution(op::Reverse(op::Parameter(1)), op::Parameter(0)));
+  EXPECT_EQ(window_util::ToString(conv->window()),
+            "size=5x2 pad=7_7x0_-4 rhs_dilate=2x1 rhs_reversal=1x1");
+}
+
 }  // namespace
 }  // namespace xla

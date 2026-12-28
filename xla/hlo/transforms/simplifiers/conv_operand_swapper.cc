@@ -65,7 +65,10 @@ absl::StatusOr<bool> SwapConvolutionOperandsIfBeneficial(
   for (int64_t spatial_dim = 0;
        spatial_dim < dnums.input_spatial_dimensions_size(); ++spatial_dim) {
     const int64_t kernel_size = window_dims[spatial_dim].size();
+    const int64_t input_size =
+        input->shape().dimensions(dnums.input_spatial_dimensions(spatial_dim));
     const bool can_be_group_or_contraction =
+        kernel_size == input_size &&
         !window_dims[spatial_dim].window_reversal() &&
         window_dims[spatial_dim].padding_low() == 0 &&
         window_dims[spatial_dim].padding_high() == 0 &&
@@ -74,10 +77,8 @@ absl::StatusOr<bool> SwapConvolutionOperandsIfBeneficial(
         can_be_group_or_contraction &&
         window_dims[spatial_dim].base_dilation() == kernel_size &&
         window_dims[spatial_dim].stride() == kernel_size - 1;
-    const int64_t input_size =
-        input->shape().dimensions(dnums.input_spatial_dimensions(spatial_dim));
     const bool is_pure_contraction_dim =
-        kernel_size == input_size && can_be_group_or_contraction &&
+        can_be_group_or_contraction &&
         window_dims[spatial_dim].base_dilation() == 1 &&
         window_dims[spatial_dim].stride() == 1;
     if (is_group_dim || is_pure_contraction_dim) {
