@@ -29,8 +29,6 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "mlir/IR/AffineExpr.h"
-#include "mlir/IR/AffineMap.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing/indexing_analysis.h"
 #include "xla/hlo/analysis/indexing/indexing_map.h"
@@ -87,8 +85,9 @@ class IndexingTestBase : public HloHardwareIndependentTestBase {
   IndexingTestBase() { RegisterSymbolicExprStorage(&mlir_context_); }
   HloInstruction* ParseAndGetRoot(absl::string_view hlo_string);
 
-  virtual HloInstructionIndexing GetOutputToInputIndexing(
-      const HloInstruction* instr, int output_id, bool use_physical_layout);
+  HloInstructionIndexing GetOutputToInputIndexing(const HloInstruction* instr,
+                                                  int output_id,
+                                                  bool use_physical_layout);
   HloInstructionIndexing GetOutputToInputIndexing(const HloInstruction* instr,
                                                   int output_id = 0) {
     return GetOutputToInputIndexing(instr, output_id, false);

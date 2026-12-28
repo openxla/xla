@@ -18,31 +18,17 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
-#include <utility>
-#include <vector>
-
-#include "absl/container/flat_hash_set.h"
-#include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
-#include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/IR/BuiltinOps.h"
-#include "mlir/IR/Location.h"
-#include "mlir/IR/OwningOpRef.h"
-#include "mlir/IR/Visitors.h"
-#include "stablehlo/dialect/StablehloOps.h"
 #include "xla/hlo/analysis/indexing/indexing_map.h"
 #include "xla/hlo/analysis/indexing/indexing_map_serialization.h"
 #include "xla/hlo/analysis/indexing/indexing_test_utils.h"
-#include "xla/hlo/analysis/indexing/stablehlo_indexing_analysis.h"
 #include "xla/hlo/ir/hlo_instruction.h"
-#include "xla/hlo/translate/stablehlo.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 
 namespace xla {
 namespace gpu {
 namespace {
 
-using ::llvm::dyn_cast;
 using ::testing::ElementsAre;
 using ::testing::Eq;
 using ::testing::ExplainMatchResult;
@@ -56,89 +42,9 @@ MATCHER_P2(MatchInstrIndexing, operand_id, indexing_map_matchers, "") {
                             result_listener);
 }
 
-class IndexingAnalysisTest : public IndexingTestBase,
-                             public ::testing::WithParamInterface<bool> {
- public:
-  using IndexingTestBase::GetInputToOutputIndexing;
-  using IndexingTestBase::GetOutputToInputIndexing;
+using IndexingAnalysisTest = IndexingTestBase;
 
-  HloInstructionIndexing GetOutputToInputIndexing(
-      const HloInstruction* instr, int output_id,
-      bool use_physical_layout) override {
-    if (GetParam()) {
-      // StableHLO mode
-      auto module_ref =
-          xla::ConvertHloToStablehlo(mlir_context_, instr->GetModule());
-      if (!module_ref.ok()) {
-        ADD_FAILURE() << "HLO to StableHLO conversion failed: "
-                      << module_ref.status();
-        return HloInstructionIndexing::FromIndexingMaps({});
-      }
-      stablehlo_modules_.push_back(std::move(module_ref.value()));
-      auto module_op = *stablehlo_modules_.back();
-      mlir::Operation* op = nullptr;
-      module_op->walk([&](mlir::Operation* nested_op) {
-        if (auto name_loc = dyn_cast<mlir::NameLoc>(nested_op->getLoc())) {
-          if (name_loc.getName() == instr->name()) {
-            op = nested_op;
-            return mlir::WalkResult::interrupt();
-          }
-        }
-        return mlir::WalkResult::advance();
-      });
-      if (!op) {
-        ADD_FAILURE() << "Could not find corresponding StableHLO op for "
-                      << instr->name();
-        return HloInstructionIndexing::FromIndexingMaps({});
-      }
-      return ComputeOutputToInputIndexing(op, output_id);
-    }
-    return IndexingTestBase::GetOutputToInputIndexing(instr, output_id,
-                                                      use_physical_layout);
-  }
-
-  void SetUp() override {
-    IndexingTestBase::SetUp();
-    mlir_context_.loadDialect<mlir::stablehlo::StablehloDialect,
-                              mlir::func::FuncDialect>();
-
-    static const auto* unsupported_tests =
-        new absl::flat_hash_set<absl::string_view>{
-            // StableHLO indexing analysis does not support physical layout /
-            // permutations yet.
-            "PhysicalLayoutTestInputPermutation/1",
-            "PhysicalLayoutTestOutputPermutation/1",
-            "PhysicalLayoutTestInputAndOutputPermutation/1",
-
-            // Custom call / MHLO unknown handling.
-            "ScaledDotOp/1",
-
-            "GetTupleElementOp/1",
-            "ScanOp/1",
-            "ScanOpMultiDimensional/1",
-            "ScanOpMultiDimensionalLeadingScanDimension/1",
-    };
-
-    if (GetParam()) {
-      const testing::TestInfo* test_info =
-          testing::UnitTest::GetInstance()->current_test_info();
-      absl::string_view test_name = test_info->name();
-      // Here we rely on exact match of "TestName/1" which corresponds to
-      // GetParam() == true.
-      if (unsupported_tests->contains(test_name)) {
-        GTEST_SKIP() << "Skipping unsupported StableHLO test: " << test_name;
-      }
-    }
-  }
-
- private:
-  std::vector<mlir::OwningOpRef<mlir::ModuleOp>> stablehlo_modules_;
-};
-
-INSTANTIATE_TEST_SUITE_P(StablehloIndexingAnalysis, IndexingAnalysisTest,
-                         ::testing::Values(false, true));
-
-TEST_P(IndexingAnalysisTest, GroupIndexingMapsByProducers) {
+TEST_F(IndexingAnalysisTest, GroupIndexingMapsByProducers) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -169,7 +75,7 @@ TEST_P(IndexingAnalysisTest, GroupIndexingMapsByProducers) {
                   )")))));
 }
 
-TEST_P(IndexingAnalysisTest, ComputeGroupedOutputToInputIndexing) {
+TEST_F(IndexingAnalysisTest, ComputeGroupedOutputToInputIndexing) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -213,7 +119,7 @@ TEST_P(IndexingAnalysisTest, ComputeGroupedOutputToInputIndexing) {
                       )")))));
 }
 
-TEST_P(IndexingAnalysisTest,
+TEST_F(IndexingAnalysisTest,
        ComputeGroupedOutputToInputIndexing_VariadicReduce) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
@@ -274,7 +180,7 @@ TEST_P(IndexingAnalysisTest,
                   )")))));
 }
 
-TEST_P(IndexingAnalysisTest, ComputeGroupedOutputToInputIndexing_SingleOp) {
+TEST_F(IndexingAnalysisTest, ComputeGroupedOutputToInputIndexing_SingleOp) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -305,7 +211,7 @@ TEST_P(IndexingAnalysisTest, ComputeGroupedOutputToInputIndexing_SingleOp) {
                                                    )")))));
 }
 
-TEST_P(IndexingAnalysisTest,
+TEST_F(IndexingAnalysisTest,
        ComputeGroupedOutputToInputIndexing_StartNotAtRoot) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
@@ -357,7 +263,7 @@ TEST_P(IndexingAnalysisTest,
           )")))));
 }
 
-TEST_P(IndexingAnalysisTest, PhysicalLayoutTestOutputPermutation) {
+TEST_F(IndexingAnalysisTest, PhysicalLayoutTestOutputPermutation) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -388,7 +294,7 @@ TEST_P(IndexingAnalysisTest, PhysicalLayoutTestOutputPermutation) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, CopyNothing) {
+TEST_F(IndexingAnalysisTest, CopyNothing) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -407,7 +313,7 @@ TEST_P(IndexingAnalysisTest, CopyNothing) {
               MatchIndexingString("operand id = 0 KNOWN EMPTY"));
 }
 
-TEST_P(IndexingAnalysisTest, ReshapeNothing) {
+TEST_F(IndexingAnalysisTest, ReshapeNothing) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -434,7 +340,7 @@ TEST_P(IndexingAnalysisTest, ReshapeNothing) {
             1);
 }
 
-TEST_P(IndexingAnalysisTest, PhysicalLayoutTestInputPermutation) {
+TEST_F(IndexingAnalysisTest, PhysicalLayoutTestInputPermutation) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -465,7 +371,7 @@ TEST_P(IndexingAnalysisTest, PhysicalLayoutTestInputPermutation) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, PhysicalLayoutTestInputAndOutputPermutation) {
+TEST_F(IndexingAnalysisTest, PhysicalLayoutTestInputAndOutputPermutation) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -496,7 +402,7 @@ TEST_P(IndexingAnalysisTest, PhysicalLayoutTestInputAndOutputPermutation) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, ElementwiseOp) {
+TEST_F(IndexingAnalysisTest, ElementwiseOp) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -538,7 +444,7 @@ TEST_P(IndexingAnalysisTest, ElementwiseOp) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, Map) {
+TEST_F(IndexingAnalysisTest, Map) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     mapper {
@@ -585,7 +491,7 @@ TEST_P(IndexingAnalysisTest, Map) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, BitcastIsReshape) {
+TEST_F(IndexingAnalysisTest, BitcastIsReshape) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -603,7 +509,7 @@ TEST_P(IndexingAnalysisTest, BitcastIsReshape) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, BitcastIsTranspose) {
+TEST_F(IndexingAnalysisTest, BitcastIsTranspose) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -622,7 +528,7 @@ TEST_P(IndexingAnalysisTest, BitcastIsTranspose) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, BitcastWithSize1DimensionIsTranspose) {
+TEST_F(IndexingAnalysisTest, BitcastWithSize1DimensionIsTranspose) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -639,7 +545,7 @@ TEST_P(IndexingAnalysisTest, BitcastWithSize1DimensionIsTranspose) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, BitcastIsTransposeReshapeTranspose) {
+TEST_F(IndexingAnalysisTest, BitcastIsTransposeReshapeTranspose) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -666,7 +572,7 @@ TEST_P(IndexingAnalysisTest, BitcastIsTransposeReshapeTranspose) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, BroadcastOp) {
+TEST_F(IndexingAnalysisTest, BroadcastOp) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -694,7 +600,7 @@ TEST_P(IndexingAnalysisTest, BroadcastOp) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, ConstantOp) {
+TEST_F(IndexingAnalysisTest, ConstantOp) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -705,7 +611,7 @@ TEST_P(IndexingAnalysisTest, ConstantOp) {
   EXPECT_THAT(input_indexing.ToString(), IsEmpty());
 }
 
-TEST_P(IndexingAnalysisTest, GetTupleElementOp) {
+TEST_F(IndexingAnalysisTest, GetTupleElementOp) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -725,7 +631,7 @@ TEST_P(IndexingAnalysisTest, GetTupleElementOp) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, ScanOp) {
+TEST_F(IndexingAnalysisTest, ScanOp) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     scan_computation {
@@ -763,7 +669,7 @@ TEST_P(IndexingAnalysisTest, ScanOp) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, ScanOpMultiDimensional) {
+TEST_F(IndexingAnalysisTest, ScanOpMultiDimensional) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     scan_computation {
@@ -809,7 +715,7 @@ TEST_P(IndexingAnalysisTest, ScanOpMultiDimensional) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, ScanOpMultiDimensionalLeadingScanDimension) {
+TEST_F(IndexingAnalysisTest, ScanOpMultiDimensionalLeadingScanDimension) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     scan_computation {
@@ -853,7 +759,7 @@ TEST_P(IndexingAnalysisTest, ScanOpMultiDimensionalLeadingScanDimension) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, ConcatenateOp) {
+TEST_F(IndexingAnalysisTest, ConcatenateOp) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -917,7 +823,7 @@ TEST_P(IndexingAnalysisTest, ConcatenateOp) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, DynamicSliceOp) {
+TEST_F(IndexingAnalysisTest, DynamicSliceOp) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -968,7 +874,7 @@ TEST_P(IndexingAnalysisTest, DynamicSliceOp) {
     )"));
 }
 
-TEST_P(IndexingAnalysisTest, DynamicUpdateSliceOp) {
+TEST_F(IndexingAnalysisTest, DynamicUpdateSliceOp) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -1011,7 +917,7 @@ TEST_P(IndexingAnalysisTest, DynamicUpdateSliceOp) {
       )"));
 }
 
-TEST_P(IndexingAnalysisTest, FusionOpWithSingleBinaryOp) {
+TEST_F(IndexingAnalysisTest, FusionOpWithSingleBinaryOp) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     f {
@@ -1037,7 +943,7 @@ TEST_P(IndexingAnalysisTest, FusionOpWithSingleBinaryOp) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, FusionOpWithDot) {
+TEST_F(IndexingAnalysisTest, FusionOpWithDot) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     f {
       p0 = s8[3,12288,6,128]{3,2,1,0} parameter(0)
@@ -1159,7 +1065,7 @@ TEST_P(IndexingAnalysisTest, FusionOpWithDot) {
               )"));
 }
 
-TEST_P(IndexingAnalysisTest, FusionOpWithSoftmax) {
+TEST_F(IndexingAnalysisTest, FusionOpWithSoftmax) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     add_computation {
       p0 = f32[] parameter(0)
@@ -1223,7 +1129,7 @@ TEST_P(IndexingAnalysisTest, FusionOpWithSoftmax) {
                           )"))));
 }
 
-TEST_P(IndexingAnalysisTest, FusionOpTensorPlusTransposedTensor) {
+TEST_F(IndexingAnalysisTest, FusionOpTensorPlusTransposedTensor) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     f {
@@ -1251,7 +1157,7 @@ TEST_P(IndexingAnalysisTest, FusionOpTensorPlusTransposedTensor) {
                           )"))));
 }
 
-TEST_P(IndexingAnalysisTest, FusionExponentialDuplication) {
+TEST_F(IndexingAnalysisTest, FusionExponentialDuplication) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule test_module
 
@@ -1306,7 +1212,7 @@ TEST_P(IndexingAnalysisTest, FusionExponentialDuplication) {
                           )"))));
 }
 
-TEST_P(IndexingAnalysisTest, GatherOp) {
+TEST_F(IndexingAnalysisTest, GatherOp) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     ENTRY main {
@@ -1343,7 +1249,7 @@ TEST_P(IndexingAnalysisTest, GatherOp) {
     )"));
 }
 
-TEST_P(IndexingAnalysisTest, GatherOpWithShuffledStartIndexMap) {
+TEST_F(IndexingAnalysisTest, GatherOpWithShuffledStartIndexMap) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     ENTRY main {
@@ -1380,7 +1286,7 @@ TEST_P(IndexingAnalysisTest, GatherOpWithShuffledStartIndexMap) {
     )"));
 }
 
-TEST_P(IndexingAnalysisTest, FusionOpWithReduceOfReduce) {
+TEST_F(IndexingAnalysisTest, FusionOpWithReduceOfReduce) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     max {
@@ -1417,7 +1323,7 @@ TEST_P(IndexingAnalysisTest, FusionOpWithReduceOfReduce) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, FusionOpWithReduceOfBroadcast) {
+TEST_F(IndexingAnalysisTest, FusionOpWithReduceOfBroadcast) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     max {
@@ -1454,7 +1360,7 @@ TEST_P(IndexingAnalysisTest, FusionOpWithReduceOfBroadcast) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, FusionOpWithTransposeOfTranspose) {
+TEST_F(IndexingAnalysisTest, FusionOpWithTransposeOfTranspose) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     f {
@@ -1489,7 +1395,7 @@ TEST_P(IndexingAnalysisTest, FusionOpWithTransposeOfTranspose) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, FusionOpWithReducedSlice) {
+TEST_F(IndexingAnalysisTest, FusionOpWithReducedSlice) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     max {
@@ -1525,7 +1431,7 @@ TEST_P(IndexingAnalysisTest, FusionOpWithReducedSlice) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, FusionOpWithReshape_CollapseOfExpand) {
+TEST_F(IndexingAnalysisTest, FusionOpWithReshape_CollapseOfExpand) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     f {
@@ -1546,7 +1452,7 @@ TEST_P(IndexingAnalysisTest, FusionOpWithReshape_CollapseOfExpand) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, FusionOpWithReshape_ExpandOfCollapse) {
+TEST_F(IndexingAnalysisTest, FusionOpWithReshape_ExpandOfCollapse) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     f {
@@ -1568,7 +1474,7 @@ TEST_P(IndexingAnalysisTest, FusionOpWithReshape_ExpandOfCollapse) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, FusionOpWithReshape_ChainedGenericReshapes) {
+TEST_F(IndexingAnalysisTest, FusionOpWithReshape_ChainedGenericReshapes) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     f {
@@ -1591,7 +1497,7 @@ TEST_P(IndexingAnalysisTest, FusionOpWithReshape_ChainedGenericReshapes) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, FusionOpWithSliceOfSlice) {
+TEST_F(IndexingAnalysisTest, FusionOpWithSliceOfSlice) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     f {
@@ -1616,7 +1522,7 @@ TEST_P(IndexingAnalysisTest, FusionOpWithSliceOfSlice) {
               )"));
 }
 
-TEST_P(IndexingAnalysisTest, FusionOpWithDynSliceOfDynSlice) {
+TEST_F(IndexingAnalysisTest, FusionOpWithDynSliceOfDynSlice) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     f {
@@ -1694,7 +1600,7 @@ TEST_P(IndexingAnalysisTest, FusionOpWithDynSliceOfDynSlice) {
     )"));
 }
 
-TEST_P(IndexingAnalysisTest, FusionOpSliceOfAllConcatenateOpInputs) {
+TEST_F(IndexingAnalysisTest, FusionOpSliceOfAllConcatenateOpInputs) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     f {
@@ -1735,7 +1641,7 @@ TEST_P(IndexingAnalysisTest, FusionOpSliceOfAllConcatenateOpInputs) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, FusionOpSliceOfOneOfConcatenateOpInputs) {
+TEST_F(IndexingAnalysisTest, FusionOpSliceOfOneOfConcatenateOpInputs) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     f {
@@ -1768,7 +1674,7 @@ TEST_P(IndexingAnalysisTest, FusionOpSliceOfOneOfConcatenateOpInputs) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, FusionOpReshapeOfConcat) {
+TEST_F(IndexingAnalysisTest, FusionOpReshapeOfConcat) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     f {
@@ -1798,7 +1704,7 @@ TEST_P(IndexingAnalysisTest, FusionOpReshapeOfConcat) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, IotaOp) {
+TEST_F(IndexingAnalysisTest, IotaOp) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -1809,7 +1715,7 @@ TEST_P(IndexingAnalysisTest, IotaOp) {
   EXPECT_THAT(input_indexing.indexing_maps, IsEmpty());
 }
 
-TEST_P(IndexingAnalysisTest, ReshapeOpCollapseShape) {
+TEST_F(IndexingAnalysisTest, ReshapeOpCollapseShape) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -1825,7 +1731,7 @@ TEST_P(IndexingAnalysisTest, ReshapeOpCollapseShape) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, ReshapeOpExpandShape) {
+TEST_F(IndexingAnalysisTest, ReshapeOpExpandShape) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -1842,7 +1748,7 @@ TEST_P(IndexingAnalysisTest, ReshapeOpExpandShape) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, ReshapeOpExpandAndCollapseShape) {
+TEST_F(IndexingAnalysisTest, ReshapeOpExpandAndCollapseShape) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -1871,7 +1777,7 @@ TEST_P(IndexingAnalysisTest, ReshapeOpExpandAndCollapseShape) {
               )"));
 }
 
-TEST_P(IndexingAnalysisTest, ReshapeOpExpandSubshapeOnly) {
+TEST_F(IndexingAnalysisTest, ReshapeOpExpandSubshapeOnly) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -1889,7 +1795,7 @@ TEST_P(IndexingAnalysisTest, ReshapeOpExpandSubshapeOnly) {
               )"));
 }
 
-TEST_P(IndexingAnalysisTest, ReshapeOpGenericReshape2DTo3D) {
+TEST_F(IndexingAnalysisTest, ReshapeOpGenericReshape2DTo3D) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -1907,7 +1813,7 @@ TEST_P(IndexingAnalysisTest, ReshapeOpGenericReshape2DTo3D) {
               )"));
 }
 
-TEST_P(IndexingAnalysisTest, ReshapeOpGenericReshape3DTo2D) {
+TEST_F(IndexingAnalysisTest, ReshapeOpGenericReshape3DTo2D) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -1926,7 +1832,7 @@ TEST_P(IndexingAnalysisTest, ReshapeOpGenericReshape3DTo2D) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, PadOp) {
+TEST_F(IndexingAnalysisTest, PadOp) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -1950,7 +1856,7 @@ TEST_P(IndexingAnalysisTest, PadOp) {
                                 )"));
 }
 
-TEST_P(IndexingAnalysisTest, PadOpNoInterior) {
+TEST_F(IndexingAnalysisTest, PadOpNoInterior) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -1973,7 +1879,7 @@ TEST_P(IndexingAnalysisTest, PadOpNoInterior) {
                                 )"));
 }
 
-TEST_P(IndexingAnalysisTest, PadOpNegativePadding) {
+TEST_F(IndexingAnalysisTest, PadOpNegativePadding) {
   // The interior padding is applied first (even with negative padding), so we
   // get a size of 5 (7 + 6 - 8).
   // in:     0 1 2 3 4 5 6
@@ -2000,7 +1906,7 @@ TEST_P(IndexingAnalysisTest, PadOpNegativePadding) {
                                 )"));
 }
 
-TEST_P(IndexingAnalysisTest, ReduceOp) {
+TEST_F(IndexingAnalysisTest, ReduceOp) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     max {
@@ -2051,7 +1957,7 @@ TEST_P(IndexingAnalysisTest, ReduceOp) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, VariadicReduceOp) {
+TEST_F(IndexingAnalysisTest, VariadicReduceOp) {
   HloInstruction* root = ParseAndGetRoot(R"(
     HloModule m
     min {
@@ -2153,7 +2059,7 @@ TEST_P(IndexingAnalysisTest, VariadicReduceOp) {
                   ElementsAre(MatchOperandIndexing(kInitToOutputIndexing))));
 }
 
-TEST_P(IndexingAnalysisTest, ReduceWindowOp_NoPadding) {
+TEST_F(IndexingAnalysisTest, ReduceWindowOp_NoPadding) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     max {
@@ -2184,7 +2090,7 @@ TEST_P(IndexingAnalysisTest, ReduceWindowOp_NoPadding) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, ReduceWindowOp_4DWithTrivalDims_NoPadding) {
+TEST_F(IndexingAnalysisTest, ReduceWindowOp_4DWithTrivalDims_NoPadding) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     max {
@@ -2219,7 +2125,7 @@ TEST_P(IndexingAnalysisTest, ReduceWindowOp_4DWithTrivalDims_NoPadding) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, ReduceWindowOp_PaddingAndWindowStride) {
+TEST_F(IndexingAnalysisTest, ReduceWindowOp_PaddingAndWindowStride) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     max {
@@ -2253,7 +2159,7 @@ TEST_P(IndexingAnalysisTest, ReduceWindowOp_PaddingAndWindowStride) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, ReduceWindowOp_BaseDilation) {
+TEST_F(IndexingAnalysisTest, ReduceWindowOp_BaseDilation) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     max {
@@ -2285,7 +2191,7 @@ TEST_P(IndexingAnalysisTest, ReduceWindowOp_BaseDilation) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, ReduceWindowOp_WindowDilation) {
+TEST_F(IndexingAnalysisTest, ReduceWindowOp_WindowDilation) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     max {
@@ -2316,7 +2222,7 @@ TEST_P(IndexingAnalysisTest, ReduceWindowOp_WindowDilation) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, ReduceWindowOp_Variadic) {
+TEST_F(IndexingAnalysisTest, ReduceWindowOp_Variadic) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     combiner {
@@ -2394,7 +2300,7 @@ TEST_P(IndexingAnalysisTest, ReduceWindowOp_Variadic) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, ConvolutionOp_NoPadding) {
+TEST_F(IndexingAnalysisTest, ConvolutionOp_NoPadding) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -2429,7 +2335,7 @@ TEST_P(IndexingAnalysisTest, ConvolutionOp_NoPadding) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, ConvolutionOp_4DWithTrivialDims_NoPadding) {
+TEST_F(IndexingAnalysisTest, ConvolutionOp_4DWithTrivialDims_NoPadding) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -2466,7 +2372,7 @@ TEST_P(IndexingAnalysisTest, ConvolutionOp_4DWithTrivialDims_NoPadding) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, ConvolutionOp_PaddingAndWindowStride) {
+TEST_F(IndexingAnalysisTest, ConvolutionOp_PaddingAndWindowStride) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -2503,7 +2409,7 @@ TEST_P(IndexingAnalysisTest, ConvolutionOp_PaddingAndWindowStride) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, ConvolutionOp_WindowReversal) {
+TEST_F(IndexingAnalysisTest, ConvolutionOp_WindowReversal) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -2538,7 +2444,7 @@ TEST_P(IndexingAnalysisTest, ConvolutionOp_WindowReversal) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, ConvolutionOp_LhsDilation) {
+TEST_F(IndexingAnalysisTest, ConvolutionOp_LhsDilation) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -2575,7 +2481,7 @@ TEST_P(IndexingAnalysisTest, ConvolutionOp_LhsDilation) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, ConvolutionOp_RhsDilation) {
+TEST_F(IndexingAnalysisTest, ConvolutionOp_RhsDilation) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -2610,7 +2516,7 @@ TEST_P(IndexingAnalysisTest, ConvolutionOp_RhsDilation) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, ConvolutionOp_FeatureGroups) {
+TEST_F(IndexingAnalysisTest, ConvolutionOp_FeatureGroups) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -2645,7 +2551,7 @@ TEST_P(IndexingAnalysisTest, ConvolutionOp_FeatureGroups) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, ConvolutionOp_BatchGroups) {
+TEST_F(IndexingAnalysisTest, ConvolutionOp_BatchGroups) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -2681,7 +2587,7 @@ TEST_P(IndexingAnalysisTest, ConvolutionOp_BatchGroups) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, ReverseOp) {
+TEST_F(IndexingAnalysisTest, ReverseOp) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -2712,7 +2618,7 @@ TEST_P(IndexingAnalysisTest, ReverseOp) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, ReverseReshape) {
+TEST_F(IndexingAnalysisTest, ReverseReshape) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     fused_computation {
@@ -2737,7 +2643,7 @@ TEST_P(IndexingAnalysisTest, ReverseReshape) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, SliceOp) {
+TEST_F(IndexingAnalysisTest, SliceOp) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -2772,7 +2678,7 @@ TEST_P(IndexingAnalysisTest, SliceOp) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, TransposeOp) {
+TEST_F(IndexingAnalysisTest, TransposeOp) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -2801,7 +2707,7 @@ TEST_P(IndexingAnalysisTest, TransposeOp) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, TransposeOp4D) {
+TEST_F(IndexingAnalysisTest, TransposeOp4D) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -2820,7 +2726,7 @@ TEST_P(IndexingAnalysisTest, TransposeOp4D) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, DotOp) {
+TEST_F(IndexingAnalysisTest, DotOp) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -2857,7 +2763,7 @@ TEST_P(IndexingAnalysisTest, DotOp) {
               )"));
 }
 
-TEST_P(IndexingAnalysisTest, ScaledDotOp) {
+TEST_F(IndexingAnalysisTest, ScaledDotOp) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -2898,7 +2804,7 @@ TEST_P(IndexingAnalysisTest, ScaledDotOp) {
   )"));
 }
 
-TEST_P(IndexingAnalysisTest, UnsupportedOps) {
+TEST_F(IndexingAnalysisTest, UnsupportedOps) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -2926,7 +2832,7 @@ TEST_P(IndexingAnalysisTest, UnsupportedOps) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, FusionWithUnsupportedOp) {
+TEST_F(IndexingAnalysisTest, FusionWithUnsupportedOp) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     fused_computation {
@@ -2963,7 +2869,7 @@ TEST_P(IndexingAnalysisTest, FusionWithUnsupportedOp) {
                           )"));
 }
 
-TEST_P(IndexingAnalysisTest, EpilogueIndexing) {
+TEST_F(IndexingAnalysisTest, EpilogueIndexing) {
   auto module = ParseAndReturnVerifiedModule(R"(
     HloModule m
     fused_computation {
@@ -2996,7 +2902,7 @@ TEST_P(IndexingAnalysisTest, EpilogueIndexing) {
               )"));
 }
 
-TEST_P(IndexingAnalysisTest, EpilogueIndexing_NoEpilogue) {
+TEST_F(IndexingAnalysisTest, EpilogueIndexing_NoEpilogue) {
   auto module = ParseAndReturnVerifiedModule(R"(
     HloModule m
     fused_computation {
@@ -3025,7 +2931,7 @@ TEST_P(IndexingAnalysisTest, EpilogueIndexing_NoEpilogue) {
               )"));
 }
 
-TEST_P(IndexingAnalysisTest,
+TEST_F(IndexingAnalysisTest,
        EpilogueIndexing_SizeOneDimensionsAgreeWithAndWithoutEpilogue) {
   // Regression test: with size-1 dimensions, the indexing of a root that has
   // an elementwise epilogue must compare equal to the indexing of a root that
@@ -3068,7 +2974,7 @@ TEST_P(IndexingAnalysisTest,
       << "\nwithout epilogue: " << ToString(without_epilogue);
 }
 
-TEST_P(IndexingAnalysisTest, BroadcastingElementwise) {
+TEST_F(IndexingAnalysisTest, BroadcastingElementwise) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
@@ -3094,7 +3000,7 @@ TEST_P(IndexingAnalysisTest, BroadcastingElementwise) {
               )"));
 }
 
-TEST_P(IndexingAnalysisTest, FusionWithRTVarsSimplification_ScalarConstant) {
+TEST_F(IndexingAnalysisTest, FusionWithRTVarsSimplification_ScalarConstant) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"hlo(
       HloModule m
       fused_computation {
@@ -3117,7 +3023,7 @@ TEST_P(IndexingAnalysisTest, FusionWithRTVarsSimplification_ScalarConstant) {
   )"));
 }
 
-TEST_P(IndexingAnalysisTest,
+TEST_F(IndexingAnalysisTest,
        FusionWithRTVarsSimplification_ScalarConstantOutsideOfRangeIsKept) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"hlo(
       HloModule m
@@ -3145,7 +3051,7 @@ TEST_P(IndexingAnalysisTest,
   )"));
 }
 
-TEST_P(IndexingAnalysisTest, FusionWithRTVarsSimplification_Iota) {
+TEST_F(IndexingAnalysisTest, FusionWithRTVarsSimplification_Iota) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"hlo(
       HloModule m
       fused_computation {
@@ -3173,7 +3079,7 @@ TEST_P(IndexingAnalysisTest, FusionWithRTVarsSimplification_Iota) {
   )"));
 }
 
-TEST_P(IndexingAnalysisTest, FusionWithRTVarsSimplification_IotaAsConstant) {
+TEST_F(IndexingAnalysisTest, FusionWithRTVarsSimplification_IotaAsConstant) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"hlo(
       HloModule m
       fused_computation {
@@ -3201,7 +3107,7 @@ TEST_P(IndexingAnalysisTest, FusionWithRTVarsSimplification_IotaAsConstant) {
   )"));
 }
 
-TEST_P(IndexingAnalysisTest, FusionOpWithPadAndDynamicSlice) {
+TEST_F(IndexingAnalysisTest, FusionOpWithPadAndDynamicSlice) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"hlo(
       HloModule m
       fused_computation {
@@ -3220,10 +3126,7 @@ TEST_P(IndexingAnalysisTest, FusionOpWithPadAndDynamicSlice) {
           calls=fused_computation
       }
     )hlo"));
-  // HLO uses instruction name, StableHLO uses op name
-  EXPECT_THAT(input_indexing.ToString(),
-              MatchIndexingString(
-                  absl::StrFormat(R"(
+  EXPECT_THAT(input_indexing.ToString(), MatchIndexingString(R"(
     operand id = 0
       (d0, d1){rt0} -> (0, d1 + rt0 - 4096),
       domain:
@@ -3232,18 +3135,17 @@ TEST_P(IndexingAnalysisTest, FusionOpWithPadAndDynamicSlice) {
         rt0 in [0, 4096],
         d1 + rt0 in [4096, 8191]
       runtime variables:
-        rt0: %s; (d0, d1) -> (),
+        rt0: bitcast.4; (d0, d1) -> (),
           domain: d0 in [0, 0], d1 in [0, 4095]
     operand id = 1
       (d0, d1) -> (0),
       domain:
         d0 in [0, 0],
         d1 in [0, 4095]
-    )",
-                                  GetParam() ? "mhlo.bitcast" : "bitcast.4")));
+    )"));
 }
 
-TEST_P(IndexingAnalysisTest, NestedDotFusionWithDynamicUpdateSlice) {
+TEST_F(IndexingAnalysisTest, NestedDotFusionWithDynamicUpdateSlice) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule t
 
@@ -3297,7 +3199,7 @@ TEST_P(IndexingAnalysisTest, NestedDotFusionWithDynamicUpdateSlice) {
   )"));
 }
 
-TEST_P(IndexingAnalysisTest, FusionOpWithDynamicUpdateSliceAndDynamicSlice) {
+TEST_F(IndexingAnalysisTest, FusionOpWithDynamicUpdateSliceAndDynamicSlice) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"hlo(
     HloModule m
     fused_computation {
@@ -3388,7 +3290,7 @@ TEST_P(IndexingAnalysisTest, FusionOpWithDynamicUpdateSliceAndDynamicSlice) {
   )"));
 }
 
-TEST_P(IndexingAnalysisTest, AllGatherOp) {
+TEST_F(IndexingAnalysisTest, AllGatherOp) {
   auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
     HloModule m, replica_count=4
     ENTRY e {
@@ -3411,7 +3313,7 @@ TEST_P(IndexingAnalysisTest, AllGatherOp) {
   )"));
 }
 
-TEST_P(IndexingAnalysisTest, AllGatherFusionWithTranspose) {
+TEST_F(IndexingAnalysisTest, AllGatherFusionWithTranspose) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
 
@@ -3450,7 +3352,7 @@ TEST_P(IndexingAnalysisTest, AllGatherFusionWithTranspose) {
   )"));
 }
 
-TEST_P(IndexingAnalysisTest, AllGatherFusionWithReshape) {
+TEST_F(IndexingAnalysisTest, AllGatherFusionWithReshape) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
 
@@ -3494,7 +3396,7 @@ TEST_P(IndexingAnalysisTest, AllGatherFusionWithReshape) {
   )")));
 }
 
-TEST_P(IndexingAnalysisTest, ChainedAllGatherFusion) {
+TEST_F(IndexingAnalysisTest, ChainedAllGatherFusion) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
 
@@ -3517,7 +3419,7 @@ TEST_P(IndexingAnalysisTest, ChainedAllGatherFusion) {
               ElementsAre(UndefinedOperandIndexing()));
 }
 
-TEST_P(IndexingAnalysisTest, AllGatherDotFusion_GatherNonContractingDim) {
+TEST_F(IndexingAnalysisTest, AllGatherDotFusion_GatherNonContractingDim) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
 
@@ -3552,7 +3454,7 @@ TEST_P(IndexingAnalysisTest, AllGatherDotFusion_GatherNonContractingDim) {
   )")));
 }
 
-TEST_P(IndexingAnalysisTest, AllGatherDotFusion_GatherContractingDim) {
+TEST_F(IndexingAnalysisTest, AllGatherDotFusion_GatherContractingDim) {
   auto root = ParseAndGetRoot(R"(
     HloModule m
 

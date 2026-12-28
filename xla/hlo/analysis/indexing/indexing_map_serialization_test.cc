@@ -19,8 +19,6 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include "absl/strings/string_view.h"
-#include "mlir/IR/AffineExpr.h"
-#include "mlir/IR/AffineMap.h"
 #include "mlir/IR/MLIRContext.h"
 #include "tsl/platform/test.h"
 #include "xla/hlo/analysis/indexing/indexing_map.h"
