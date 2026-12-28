@@ -18,6 +18,7 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <string>
@@ -29,11 +30,15 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
+#include "absl/synchronization/mutex.h"
+#include "absl/synchronization/notification.h"
+#include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/autotuning.pb.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/nvptx_compiler.h"
+#include "xla/backends/gpu/runtime/stream_executor_util.h"
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/core/autotuner/codegen_backend.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -50,6 +55,7 @@ limitations under the License.
 #include "xla/stream_executor/gpu/blas_lt_matmul_algorithm.pb.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/stream_executor.h"
+#include "xla/tsl/platform/env.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 
@@ -518,6 +524,61 @@ TEST_F(CublasLtBackendTest, EstimateConfigsFailsWithoutMlirContext) {
                                        &target_config_);
   EXPECT_THAT(backend_without_mlir.EstimateConfigs(instr, {gemm_config.get()}),
               StatusIs(absl::StatusCode::kFailedPrecondition));
+}
+
+TEST_F(CublasLtBackendTest, GetSupportedConfigsAcquiresSharedGpuLock) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kCublasLtCustomCallHlo));
+  const HloInstruction& instr =
+      *hlo_module->entry_computation()->root_instruction()->operand(0);
+  // Warm up once so the uncontended duration is known before probing the lock.
+  ASSERT_OK(backend_.GetSupportedConfigs(instr).status());
+  const absl::Time start = absl::Now();
+  ASSERT_OK(backend_.GetSupportedConfigs(instr).status());
+  const absl::Duration wait =
+      std::max(absl::Milliseconds(50), 3 * (absl::Now() - start));
+
+  // Must block while an exclusive lock is held (as during a timed run).
+  {
+    absl::Notification started;
+    absl::Notification done;
+    absl::Status status;
+    std::unique_ptr<tsl::Thread> thread;
+    {
+      absl::WriterMutexLock gpu_lock(GetGpuMutex(stream_executor_));
+      thread.reset(tsl::Env::Default()->StartThread(
+          {}, "cublaslt_query", [this, &started, &done, &status, &instr] {
+            started.Notify();
+            status = backend_.GetSupportedConfigs(instr).status();
+            done.Notify();
+          }));
+      started.WaitForNotification();
+      EXPECT_FALSE(done.WaitForNotificationWithTimeout(wait));
+    }
+    thread.reset();
+    EXPECT_OK(status);
+  }
+
+  // Must proceed concurrently with another shared lock.
+  {
+    absl::Notification done;
+    absl::Status status;
+    std::unique_ptr<tsl::Thread> thread;
+    {
+      absl::ReaderMutexLock gpu_lock(GetGpuMutex(stream_executor_));
+      thread.reset(tsl::Env::Default()->StartThread(
+          {}, "cublaslt_query", [this, &done, &status, &instr] {
+            status = backend_.GetSupportedConfigs(instr).status();
+            done.Notify();
+          }));
+      EXPECT_TRUE(done.WaitForNotificationWithTimeout(
+          std::max(absl::Seconds(10), 10 * wait)))
+          << "GetSupportedConfigs blocked while a shared GPU lock was held; "
+             "expected ReaderMutexLock rather than an exclusive lock.";
+    }
+    thread.reset();
+    EXPECT_OK(status);
+  }
 }
 }  // namespace
 }  // namespace gpu

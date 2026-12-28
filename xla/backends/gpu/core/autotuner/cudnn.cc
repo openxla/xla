@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -25,6 +26,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/synchronization/mutex.h"
 #include "xla/autotuning.pb.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
@@ -33,6 +35,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/utils/determinism.h"
 #include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 #include "xla/backends/gpu/runtime/gpu_conv_runner.h"
+#include "xla/backends/gpu/runtime/stream_executor_util.h"
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/core/autotuner/codegen_backend.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -143,6 +146,17 @@ bool IsSupportedCudnnFusion(const HloInstruction& instr,
       VLOG(1) << "Compute capability is not supported for cudnn non-gemm "
                  "fusion.";
       return false;
+    }
+    // Hold the shared GPU lock so non-GEMM cuDNN support queries do not overlap
+    // with timed autotuning runs holding the exclusive lock. Keep this lock
+    // scoped to each disjoint leaf helper (`IsSupportedCudnnFusion`,
+    // `GetCudnnFusionConfigs`, `GetConvolutionCustomCallConfigs`) so
+    // `IsSupported` can lock standalone and sequential calls from
+    // `GetSupportedConfigs`/`GetDefaultConfig` do not nest locks (`absl::Mutex`
+    // reader locks are not re-entrant).
+    std::optional<absl::ReaderMutexLock> gpu_lock;
+    if (stream_exec != nullptr) {
+      gpu_lock.emplace(GetGpuMutex(stream_exec));
     }
     absl::StatusOr<bool> is_supported =
         CuDnnFusionCompiler::IsSupportedNonGemmFusion(
@@ -295,6 +309,12 @@ GetCudnnFusionConfigs(const HloInstruction& instr,
                       se::StreamExecutor* stream_executor,
                       const GpuTargetConfig& target_config,
                       const DebugOptions& debug_options) {
+  // Hold the shared GPU lock so cuDNN initialization and graph preparation do
+  // not overlap with timed autotuning runs holding the exclusive lock.
+  std::optional<absl::ReaderMutexLock> gpu_lock;
+  if (stream_executor != nullptr) {
+    gpu_lock.emplace(GetGpuMutex(stream_executor));
+  }
   ABSL_ASSIGN_OR_RETURN(
       se::dnn::DnnSupport * dnn_support,
       ResolveCudnnSupport(debug_options, stream_executor,
@@ -332,6 +352,9 @@ GetConvolutionCustomCallConfigs(const HloCustomCallInstruction* instr,
   ABSL_ASSIGN_OR_RETURN(
       se::dnn::DataType output_type,
       GetDNNDataTypeFromPrimitiveType(gpu_conv_config.output_type));
+  // Hold the shared GPU lock so cuDNN initialization and algorithm enumeration
+  // do not overlap with timed autotuning runs holding the exclusive lock.
+  absl::ReaderMutexLock gpu_lock(GetGpuMutex(stream_executor));
   se::dnn::DnnSupport* dnn = stream_executor->AsDnn();
   auto allocator =
       std::make_unique<stream_executor::StreamExecutorAddressAllocator>(

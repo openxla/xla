@@ -63,9 +63,15 @@ class CudnnBackend : public GpuCodegenBackend {
       : GpuCodegenBackend(autotuner::Backend::CUDNN, debug_options, compiler,
                           target_config, stream_executor) {}
 
+  // May acquire a shared lock on `GetGpuMutex(stream_executor())` when querying
+  // cuDNN with a non-null executor. Callers must not hold `GetGpuMutex` on the
+  // current thread.
   absl::StatusOr<std::vector<std::unique_ptr<BackendConfig>>>
   GetSupportedConfigs(const HloInstruction& instr) override;
 
+  // For supported fusions, acquires a shared lock on
+  // `GetGpuMutex(stream_executor())` when querying cuDNN with a non-null
+  // executor. Callers must not hold `GetGpuMutex` on the current thread.
   absl::StatusOr<std::unique_ptr<BackendConfig>> GetDefaultConfig(
       const HloInstruction& instr) override;
 
@@ -80,6 +86,9 @@ class CudnnBackend : public GpuCodegenBackend {
     return target_config().device_description.dnn_version().ToString();
   }
 
+  // May acquire a shared lock on `GetGpuMutex(stream_executor())` when querying
+  // cuDNN for a non-GEMM fusion with a non-null executor. Callers must not hold
+  // `GetGpuMutex` on the current thread.
   bool IsSupported(const HloInstruction& instr) override;
 };
 
