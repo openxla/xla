@@ -585,7 +585,24 @@ absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
     HloPassPipeline spmd_pipeline("spmd-partitioner");
     AddHloVerifier(&spmd_pipeline);
     if (use_shardy_partitioner) {
-      spmd_pipeline.AddPass<CallInliner>();
+      // TODO(b/508587496): Remove once direct MLIR entry lowers non-CHLO
+      // composites before Shardy. Inline composite calls before ShardyXLA:
+      // Shardy has no sharding rule for stablehlo.composite and
+      // HloFunctionImporter does not support flattened tuple args/results on
+      // composite calls (b/354721812). Use kAllowIgnoreFrontendAttributes so
+      // composites tagged inlineable="false" or "xla_late" are still inlined
+      // instead of reaching HloFunctionImporter and
+      // LowerStablehloCompositeCall.
+      spmd_pipeline.AddPass<CallInliner>(
+          /*single_call_site=*/false,
+          /*composites_to_preserve=*/absl::flat_hash_set<std::string>{},
+          /*override_policy=*/
+          [](const CallGraph&, const HloInstruction* instruction) {
+            return instruction->is_composite()
+                       ? CallInliner::InlineOverridePolicy::
+                             kAllowIgnoreFrontendAttributes
+                       : CallInliner::InlineOverridePolicy::kProhibitInline;
+          });
       spmd_pipeline.AddPass<sdy::ShardyXLA>();
       spmd_pipeline.AddPass<StripMemoryPlacementAnnotations>(
           StripMemoryPlacementAnnotations::ShardingMode::
@@ -593,10 +610,11 @@ absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
       spmd_pipeline.AddPass<ZeroSizedHloElimination>();
       // Split any computation with a non-kCall caller or transitive embedded
       // caller (e.g., kCustomCall -> kCall) before SpmdPartitioner, while
-      // leaving pure control-flow kCall-only callees deduplicated. This relies
-      // on ShardyXLA (`dedupFunctionsFully == false` plus call-site reshard
-      // insertion) keeping operand and result shardings uniform across all call
-      // sites of a shared callee.
+      // leaving pure control-flow kCall-only callees deduplicated. ShardyXLA
+      // (`dedupFunctionsFully == false` plus call-site reshard insertion)
+      // keeps most call sites uniform, and SpmdPartitioner specializes any
+      // remaining shared kCall callees whose call sites differ in operand or
+      // result shardings.
       spmd_pipeline.AddPass<FlattenCallGraph>(SkipCloningForControlFlowCalls());
     } else {
       // Run legacy IR cleanup passes before ShardingPropagation.
@@ -629,11 +647,12 @@ absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
           }
           return CallInliner::InlineOverridePolicy::kProhibitInline;
         });
-    // Flatten remaining shared callees after manual-computation inlining. Under
-    // post-fusion flattening or fast compile, still split non-kCall
-    // subcomputations (e.g., kWhile/kConditional bodies duplicated by inlining)
-    // before simplification and layout assignment while deferring pure kCall
-    // flattening until after fusion.
+    // Shardy keeps regular calls outlined through SpmdPartitioner. Flatten
+    // shared callees here so the pre-fusion single-call-site CallInliner can
+    // inline them; under post-fusion flattening or fast compile, still split
+    // non-kCall subcomputations (e.g., kWhile/kConditional bodies duplicated by
+    // inlining) before simplification and layout assignment while deferring
+    // pure kCall flattening until after fusion.
     if (use_shardy_partitioner) {
       if (flatten_before_fusion) {
         spmd_pipeline.AddPass<FlattenCallGraph>();
