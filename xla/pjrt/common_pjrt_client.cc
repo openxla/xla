@@ -5056,11 +5056,6 @@ CommonPjRtLoadedExecutable::ExecuteLaunch(
                               std::move(launch_args.extra_deps),
                               std::move(launch_args.control_deps),
                               launch_args.is_predetermined_error, fill_future);
-  if (launch_args.options_override != nullptr &&
-      results.primary_execute_event) {
-    results.primary_execute_event.AndThen(
-        [options_override = std::move(launch_args.options_override)]() {});
-  }
   {
     tsl::profiler::TraceMe t3("Handle input event recording");
     // Handle input event recording.
@@ -5096,6 +5091,14 @@ CommonPjRtLoadedExecutable::ExecuteLaunch(
         }
       }
     }
+  }
+  // Defer releasing options_override until after input event recording, which
+  // reads launch_args.options (an alias of options_override->options).
+  if (launch_args.options_override != nullptr &&
+      results.primary_execute_event) {
+    launch_args.options = nullptr;
+    results.primary_execute_event.AndThen(
+        [options_override = std::move(launch_args.options_override)]() {});
   }
 
   ABSL_RETURN_IF_ERROR(results.inline_status);
