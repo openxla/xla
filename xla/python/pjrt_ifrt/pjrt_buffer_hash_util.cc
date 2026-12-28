@@ -130,32 +130,33 @@ tsl::Future<std::vector<uint64_t>> HashPjRtBuffers(
     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<xla::Literal> literal,
                           xla::Literal::MakeUnique(descending_shape));
 
+    std::shared_ptr<const PjRtLayout> pjrt_layout =
+        mode == Client::HashMode::kPhysical ? pjrt_buffers[i]->layout()
+                                            : nullptr;
+
     xla::Literal* literal_ptr = literal.get();
     futures.push_back(
         pjrt_buffers[i]
             ->ToLiteral(literal_ptr)
-            .Map(
-                executor,
-                [pjrt_buffer = pjrt_buffers[i], index_domain = index_domains[i],
-                 mode, element_byte_size, literal = std::move(literal),
-                 inflight_hashing = std::move(
-                     inflight_hashing)]() -> absl::StatusOr<uint64_t> {
-                  absl::Span<const char> literal_span(
-                      static_cast<const char*>(literal->untyped_data()),
-                      literal->size_bytes());
+            .Map(executor,
+                 [pjrt_layout = std::move(pjrt_layout),
+                  index_domain = index_domains[i], mode, element_byte_size,
+                  literal = std::move(literal),
+                  inflight_hashing = std::move(
+                      inflight_hashing)]() -> absl::StatusOr<uint64_t> {
+                   absl::Span<const char> literal_span(
+                       static_cast<const char*>(literal->untyped_data()),
+                       literal->size_bytes());
 
-                  std::shared_ptr<const PjRtLayout> pjrt_layout =
-                      pjrt_buffer->layout();
-                  const xla::Layout& xla_layout = pjrt_layout->xla_layout();
-
-                  switch (mode) {
-                    case Client::HashMode::kPhysical:
-                      return HashBufferPhysical(literal_span, xla_layout);
-                    case Client::HashMode::kLogical:
-                      return HashBufferLogical(literal_span, element_byte_size,
-                                               index_domain);
-                  }
-                }));
+                   switch (mode) {
+                     case Client::HashMode::kPhysical:
+                       return HashBufferPhysical(literal_span,
+                                                 pjrt_layout->xla_layout());
+                     case Client::HashMode::kLogical:
+                       return HashBufferLogical(literal_span, element_byte_size,
+                                                index_domain);
+                   }
+                 }));
   }
 
   return tsl::JoinFutures(absl::MakeSpan(futures));
