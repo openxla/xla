@@ -41,6 +41,7 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/Parser/Parser.h"
+#include "xla/hlo/analysis/indexing/symbolic_map_serialization.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/indexing_map_serialization.h"
 #include "xla/hlo/analysis/interval.h"
@@ -94,8 +95,9 @@ std::string VariableConstraintsToString(const IndexingMap& map) {
     std::vector<std::string> constraint_strings;
     constraint_strings.reserve(dim_constraints.size());
     for (const auto& [expr, range] : dim_constraints) {
-      constraint_strings.push_back(absl::StrCat(
-          expr.ToString(dim_names, symbol_names), " in ", range.ToString()));
+      constraint_strings.push_back(
+          absl::StrCat(xla::ToString(expr, dim_names, symbol_names), " in ",
+                       range.ToString()));
     }
     std::sort(constraint_strings.begin(), constraint_strings.end());
     if (constraint_strings.empty()) {
@@ -110,8 +112,9 @@ std::string VariableConstraintsToString(const IndexingMap& map) {
     std::vector<std::string> constraint_strings;
     constraint_strings.reserve(symbol_constraints.size());
     for (const auto& [expr, range] : symbol_constraints) {
-      constraint_strings.push_back(absl::StrCat(
-          expr.ToString(dim_names, symbol_names), " in ", range.ToString()));
+      constraint_strings.push_back(
+          absl::StrCat(xla::ToString(expr, dim_names, symbol_names), " in ",
+                       range.ToString()));
     }
     std::sort(constraint_strings.begin(), constraint_strings.end());
     if (constraint_strings.empty()) {

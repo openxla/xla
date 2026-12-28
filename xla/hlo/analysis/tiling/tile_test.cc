@@ -67,9 +67,9 @@ TEST_F(TileTest, StringFormat) {
 
   SymbolicExpr tid0 = CreateDimExpr(0, &mlir_context_);
   SymbolicExpr tid1 = CreateDimExpr(1, &mlir_context_);
-  SymbolicExpr ts0 = CreateSymbolExpr(0, /*num_dims=*/2, &mlir_context_);
-  SymbolicExpr ts1 = CreateSymbolExpr(1, /*num_dims=*/2, &mlir_context_);
-  SymbolicExpr rt = CreateSymbolExpr(2, /*num_dims=*/2, &mlir_context_);
+  SymbolicExpr ts0 = CreateSymbolExpr(0, &mlir_context_);
+  SymbolicExpr ts1 = CreateSymbolExpr(1, &mlir_context_);
+  SymbolicExpr rt = CreateSymbolExpr(2, &mlir_context_);
   auto c1 = CreateSymbolicConstant(1, &mlir_context_);
   auto c16 = CreateSymbolicConstant(16, &mlir_context_);
   auto c32 = CreateSymbolicConstant(32, &mlir_context_);
@@ -171,7 +171,7 @@ TEST_F(TileTest, ReplaceWithConstraints) {
   std::unique_ptr<TilingSpace> space =
       GetFakeTilingSpace(/*num_dims=*/1, /*num_rt_vars=*/0);
   SymbolicExpr tid0 = CreateDimExpr(0, &mlir_context_);
-  SymbolicExpr ts0 = CreateSymbolExpr(0, /*num_dims=*/1, &mlir_context_);
+  SymbolicExpr ts0 = CreateSymbolExpr(0, &mlir_context_);
   auto c1 = CreateSymbolicConstant(1, &mlir_context_);
   auto c16 = CreateSymbolicConstant(16, &mlir_context_);
   auto c10 = CreateSymbolicConstant(10, &mlir_context_);
@@ -195,23 +195,23 @@ TEST_F(TileTest, DependsOnVariablesIncludesConstraints) {
       GetFakeTilingSpace(/*num_dims=*/2, /*num_rt_vars=*/1);
   SymbolicExpr tid0 = CreateDimExpr(0, &mlir_context_);
   SymbolicExpr tid1 = CreateDimExpr(1, &mlir_context_);
-  SymbolicExpr ts0 = CreateSymbolExpr(0, /*num_dims=*/2, &mlir_context_);
-  SymbolicExpr rt0 = CreateSymbolExpr(2, /*num_dims=*/2, &mlir_context_);
+  SymbolicExpr ts0 = CreateSymbolExpr(0, &mlir_context_);
+  SymbolicExpr ts1 = CreateSymbolExpr(1, &mlir_context_);
+  SymbolicExpr rt0 = CreateSymbolExpr(2, &mlir_context_);
   auto c1 = CreateSymbolicConstant(1, &mlir_context_);
   auto c16 = CreateSymbolicConstant(16, &mlir_context_);
 
-  // Variable IDs: tid_0 = 0, tid_1 = 1, ts_0 = 2, ts_1 = 3, rt_0 = 4.
   OpTile tile{*space, {DimTile{tid0 * ts0, ts0, c1, c16}}};
   EXPECT_FALSE(tile.DependsOnVariables({}));
-  EXPECT_TRUE(tile.DependsOnVariables({0}));
-  EXPECT_TRUE(tile.DependsOnVariables({2}));
-  EXPECT_FALSE(tile.DependsOnVariables({1, 4}));
-  EXPECT_TRUE(tile.DependsOnVariables({1, 2}));
+  EXPECT_TRUE(tile.DependsOnVariables({tid0.GetValue()}));
+  EXPECT_TRUE(tile.DependsOnVariables({ts0.GetValue()}));
+  EXPECT_FALSE(tile.DependsOnVariables({tid1.GetValue(), rt0.GetValue()}));
+  EXPECT_TRUE(tile.DependsOnVariables({tid1.GetValue(), ts0.GetValue()}));
 
   tile.AddConstraint(tid1 + rt0, Interval{0, 10});
-  EXPECT_TRUE(tile.DependsOnVariables({1}));
-  EXPECT_TRUE(tile.DependsOnVariables({4}));
-  EXPECT_FALSE(tile.DependsOnVariables({3}));
+  EXPECT_TRUE(tile.DependsOnVariables({tid1.GetValue()}));
+  EXPECT_TRUE(tile.DependsOnVariables({rt0.GetValue()}));
+  EXPECT_FALSE(tile.DependsOnVariables({ts1.GetValue()}));
 }
 
 TEST_F(TileTest, ToStringWithMultipleConstraints) {
@@ -236,11 +236,10 @@ TEST_F(TileTest, ToStringWithMultipleConstraints) {
 TEST_F(TileTest, ConvertTileExprToTileSizeExpr) {
   std::unique_ptr<TilingSpace> space =
       GetFakeTilingSpace(/*num_dims=*/2, /*num_rt_vars=*/1);
-  // Flat variable layout: tid_0=0, tid_1=1, ts_0=2, ts_1=3, rt_0=4.
   SymbolicExpr tid0 = CreateDimExpr(0, &mlir_context_);
-  SymbolicExpr ts0 = CreateSymbolExpr(0, /*num_dims=*/2, &mlir_context_);
-  SymbolicExpr ts1 = CreateSymbolExpr(1, /*num_dims=*/2, &mlir_context_);
-  SymbolicExpr rt0 = CreateSymbolExpr(2, /*num_dims=*/2, &mlir_context_);
+  SymbolicExpr ts0 = CreateSymbolExpr(0, &mlir_context_);
+  SymbolicExpr ts1 = CreateSymbolExpr(1, &mlir_context_);
+  SymbolicExpr rt0 = CreateSymbolExpr(2, &mlir_context_);
   SymbolicExpr v0 = CreateSymbolicVariable(0, &mlir_context_);
   SymbolicExpr v1 = CreateSymbolicVariable(1, &mlir_context_);
   SymbolicExpr c16 = CreateSymbolicConstant(16, &mlir_context_);
@@ -262,7 +261,7 @@ TEST_F(TileTest, SimplifyCanonicalizesStrideForSizeOne) {
   std::unique_ptr<TilingSpace> space =
       GetFakeTilingSpace(/*num_dims=*/1, /*num_rt_vars=*/0);
   SymbolicExpr tid0 = CreateDimExpr(0, &mlir_context_);
-  SymbolicExpr ts0 = CreateSymbolExpr(0, /*num_dims=*/1, &mlir_context_);
+  SymbolicExpr ts0 = CreateSymbolExpr(0, &mlir_context_);
   SymbolicExpr c0 = CreateSymbolicConstant(0, &mlir_context_);
   SymbolicExpr c1 = CreateSymbolicConstant(1, &mlir_context_);
   SymbolicExpr c2 = CreateSymbolicConstant(2, &mlir_context_);
@@ -340,7 +339,7 @@ TEST_F(TileTest, WindowDimIdsDerivedFromTilingSpace) {
 
   SymbolicExpr tid1 = CreateDimExpr(1, &mlir_context_);
   SymbolicExpr tid2 = CreateDimExpr(2, &mlir_context_);
-  SymbolicExpr ts1 = CreateSymbolExpr(1, /*num_dims=*/3, &mlir_context_);
+  SymbolicExpr ts1 = CreateSymbolExpr(1, &mlir_context_);
   SymbolicExpr c1 = CreateSymbolicConstant(1, &mlir_context_);
   SymbolicExpr c4 = CreateSymbolicConstant(4, &mlir_context_);
   SymbolicExpr c16 = CreateSymbolicConstant(16, &mlir_context_);
@@ -384,30 +383,26 @@ TEST_F(TileTest, IndexTensorRTVarIdsDerivedFromTilingSpace) {
       TilingSpace::RTVarInfo::IndexVectorSlice{/*dim=*/1, /*index=*/0});
 
   SymbolicExpr tid1 = CreateDimExpr(1, &mlir_context_);
-  SymbolicExpr ts1 = CreateSymbolExpr(1, /*num_dims=*/2, &mlir_context_);
-  SymbolicExpr rt0 = CreateSymbolExpr(2, /*num_dims=*/2, &mlir_context_);
-  SymbolicExpr rt1 = CreateSymbolExpr(3, /*num_dims=*/2, &mlir_context_);
-  SymbolicExpr rt2 = CreateSymbolExpr(4, /*num_dims=*/2, &mlir_context_);
+  SymbolicExpr ts1 = CreateSymbolExpr(1, &mlir_context_);
+  SymbolicExpr rt0 = CreateSymbolExpr(2, &mlir_context_);
+  SymbolicExpr rt1 = CreateSymbolExpr(3, &mlir_context_);
+  SymbolicExpr rt2 = CreateSymbolExpr(4, &mlir_context_);
   SymbolicExpr c1 = CreateSymbolicConstant(1, &mlir_context_);
   SymbolicExpr c4 = CreateSymbolicConstant(4, &mlir_context_);
   SymbolicExpr c16 = CreateSymbolicConstant(16, &mlir_context_);
 
-  // Flat variable IDs: tid_0=0, tid_1=1, ts_0=2, ts_1=3,
-  // rt_0=4 (non-index), rt_1=5, rt_2=6.
-  constexpr VariableID kRt1Id = 5;
-  constexpr VariableID kRt2Id = 6;
-
   DimTile spatial_0{rt0 + rt2, c4, c1, c16};
   DimTile spatial_1{rt1 + tid1 * ts1, ts1, c1, c16};
   DimTile non_index_only{rt0, c4, c1, c16};
-  EXPECT_TRUE(spatial_0.DependsOnVariable(kRt2Id));
-  EXPECT_FALSE(non_index_only.DependsOnVariable(kRt1Id));
+  EXPECT_TRUE(spatial_0.DependsOnVariable(rt2.GetValue()));
+  EXPECT_FALSE(non_index_only.DependsOnVariable(rt1.GetValue()));
 
   // Reference rt_2 before rt_1 (and repeat rt_1) to verify rt_vars_ ordering,
   // deduplication, and exclusion of non-index rt_0.
   OpTile multi_tile{*space, {spatial_0, spatial_1, spatial_1}};
   EXPECT_TRUE(multi_tile.HasIndexTensorRTVars());
-  EXPECT_THAT(multi_tile.GetIndexTensorRTVarIds(), ElementsAre(kRt1Id, kRt2Id));
+  EXPECT_THAT(multi_tile.GetIndexTensorRTVarIds(),
+              ElementsAre(rt1.GetValue(), rt2.GetValue()));
 
   OpTile single_tile = multi_tile.CloneWithNewDims({non_index_only});
   EXPECT_FALSE(single_tile.HasIndexTensorRTVars());

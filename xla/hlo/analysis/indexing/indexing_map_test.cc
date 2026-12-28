@@ -1897,8 +1897,8 @@ TEST_F(IndexingMapTest, SymbolicMapGetResultsLvalueIteration) {
 TEST_F(IndexingMapTest, GetUsedParameters) {
   auto dim0 = CreateDimExpr(0, &mlir_context_);
   auto dim1 = CreateDimExpr(1, &mlir_context_);
-  auto sym0 = CreateSymbolExpr(0, /*num_dims=*/2, &mlir_context_);
-  auto sym1 = CreateSymbolExpr(1, /*num_dims=*/2, &mlir_context_);
+  auto sym0 = CreateSymbolExpr(0, &mlir_context_);
+  auto sym1 = CreateSymbolExpr(1, &mlir_context_);
   auto const42 = CreateSymbolicConstant(42, &mlir_context_);
 
   // Test with only dimensions.
@@ -2060,8 +2060,8 @@ TEST_F(IndexingMapTest, ComputeResultRanges) {
 
 TEST_F(IndexingMapTest, RescaleSymbols_SkipsRTVars) {
   SymbolicExpr d0 = CreateDimExpr(0, &mlir_context_);
-  SymbolicExpr s0 = CreateSymbolExpr(0, /*num_dims=*/1, &mlir_context_);
-  SymbolicExpr rt0 = CreateSymbolExpr(1, /*num_dims=*/1, &mlir_context_);
+  SymbolicExpr s0 = CreateSymbolExpr(0, &mlir_context_);
+  SymbolicExpr rt0 = CreateSymbolExpr(1, &mlir_context_);
   IndexingMap map(SymbolicMap::Get(&mlir_context_, 1, 2, {d0 + s0 + rt0}),
                   {IndexingMap::Variable{0, 7}}, {IndexingMap::Variable{0, 8}},
                   {IndexingMap::Variable{0, 8}},
@@ -2141,7 +2141,7 @@ TEST_F(IndexingMapTest, SimplifyInvalidatesCachesAfterBoundUpdates) {
 
 TEST_F(IndexingMapTest, MemoizesSharedDagSimplification) {
   SymbolicExpr d0 = CreateDimExpr(0, &mlir_context_);
-  SymbolicExpr s0 = CreateSymbolExpr(0, /*num_dims=*/1, &mlir_context_);
+  SymbolicExpr s0 = CreateSymbolExpr(0, &mlir_context_);
   // Two distinct moduli per level keep both diamond branches intact through
   // `Canonicalize`, exercising `GetUsedParameters`, `RangeEvaluator`, and
   // `SymbolicExprSimplifier` DAG memoization without unfolding 2^50 paths.
@@ -2165,8 +2165,8 @@ TEST_F(IndexingMapTest, MemoizesSharedDagSimplification) {
 
 TEST_F(IndexingMapTest, IsSymbolConstrained) {
   SymbolicExpr d0 = CreateDimExpr(0, &mlir_context_);
-  SymbolicExpr s0 = CreateSymbolExpr(0, /*num_dims=*/1, &mlir_context_);
-  SymbolicExpr s1 = CreateSymbolExpr(1, /*num_dims=*/1, &mlir_context_);
+  SymbolicExpr s0 = CreateSymbolExpr(0, &mlir_context_);
+  SymbolicExpr s1 = CreateSymbolExpr(1, &mlir_context_);
   SymbolicExpr dag = d0 + s0;
   for (int i = 0; i < 50; ++i) {
     dag = (dag % (100 + i)) + (dag % (200 + i));
