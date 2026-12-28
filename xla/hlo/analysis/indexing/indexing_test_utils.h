@@ -29,11 +29,11 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing/indexing_analysis.h"
 #include "xla/hlo/analysis/indexing/indexing_map.h"
 #include "xla/hlo/analysis/indexing/indexing_map_serialization.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
@@ -82,7 +82,6 @@ MATCHER_P(MatchIndexingString, indexing_string, "") {
 
 class IndexingTestBase : public HloHardwareIndependentTestBase {
  public:
-  IndexingTestBase() { RegisterSymbolicExprStorage(&mlir_context_); }
   HloInstruction* ParseAndGetRoot(absl::string_view hlo_string);
 
   HloInstructionIndexing GetOutputToInputIndexing(const HloInstruction* instr,
@@ -100,7 +99,7 @@ class IndexingTestBase : public HloHardwareIndependentTestBase {
     return GetInputToOutputIndexing(instr, input_id, false);
   }
 
-  mlir::MLIRContext mlir_context_;
+  SymbolicExprContext symbolic_expr_context_;
   std::unique_ptr<VerifiedHloModule> module_;
 };
 
