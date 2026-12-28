@@ -1739,6 +1739,152 @@ ENTRY main {
           m::Fusion(m::Parameter()).WithPredicate(HasBlockLevelFusionConfig)));
 }
 
+TEST_F(SoftmaxRewriterTritonTest, FusesSmallBatch32KBf16RmsNormWithCostModel) {
+  const std::string hlo_string = R"(
+HloModule rmsnorm_32k
+
+add_computation {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT add = f32[] add(lhs, rhs)
+}
+
+ENTRY main {
+  x = bf16[2,8,32768]{2,1,0} parameter(0)
+  x_f32 = f32[2,8,32768]{2,1,0} convert(x)
+  sq = f32[2,8,32768]{2,1,0} multiply(x_f32, x_f32)
+  c0 = f32[] constant(0)
+  sum = f32[2,8]{1,0} reduce(sq, c0), dimensions={2}, to_apply=add_computation
+  inv_n = f32[] constant(3.05175781e-05)
+  b_inv = f32[2,8]{1,0} broadcast(inv_n), dimensions={}
+  mean = f32[2,8]{1,0} multiply(sum, b_inv)
+  eps = f32[] constant(1e-06)
+  b_eps = f32[2,8]{1,0} broadcast(eps), dimensions={}
+  var_eps = f32[2,8]{1,0} add(mean, b_eps)
+  rsq = f32[2,8]{1,0} rsqrt(var_eps)
+  b_rsq = f32[2,8,32768]{2,1,0} broadcast(rsq), dimensions={0,1}
+  ROOT norm = f32[2,8,32768]{2,1,0} multiply(x_f32, b_rsq)
+})";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_gpu_experimental_enable_reduction_dimension_tiling(true);
+  SoftmaxRewriterTriton rewriter_with_cost_model(
+      device_info_, HloCostAnalysis::DefaultShapeSize, &alias_info_,
+      &mlir_context_, /*only_fuse_if_profitable=*/true);
+  EXPECT_THAT(rewriter_with_cost_model.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()).status(), IsOk());
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  // The widening bf16 -> f32 convert is pulled inside the fusion so the fusion
+  // directly consumes the bf16 parameter.
+  EXPECT_THAT(
+      root,
+      GmockMatch(
+          m::Fusion(m::Parameter()).WithPredicate(HasBlockLevelFusionConfig)));
+  ASSERT_OK_AND_ASSIGN(auto gpu_config,
+                       root->backend_config<GpuBackendConfig>());
+  EXPECT_THAT(gpu_config.fusion_backend_config()
+                  .block_level_fusion_config()
+                  .sequential_tile_sizes(),
+              ::testing::ElementsAre(16384));
+}
+
+TEST_F(SoftmaxRewriterTritonTest, DoesNotFuseLargeBatch32KRmsNorm) {
+  const std::string hlo_string = R"(
+HloModule rmsnorm_32k_large_batch
+
+add_computation {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT add = f32[] add(lhs, rhs)
+}
+
+ENTRY main {
+  x = bf16[256,32768]{1,0} parameter(0)
+  x_f32 = f32[256,32768]{1,0} convert(x)
+  sq = f32[256,32768]{1,0} multiply(x_f32, x_f32)
+  c0 = f32[] constant(0)
+  sum = f32[256]{0} reduce(sq, c0), dimensions={1}, to_apply=add_computation
+  rsq = f32[256]{0} rsqrt(sum)
+  b_rsq = f32[256,32768]{1,0} broadcast(rsq), dimensions={0}
+  ROOT norm = f32[256,32768]{1,0} multiply(x_f32, b_rsq)
+})";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_gpu_experimental_enable_reduction_dimension_tiling(true);
+  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(false));
+}
+
+TEST_F(SoftmaxRewriterTritonTest, DoesNotFuseChained32KSoftmaxDiamonds) {
+  const std::string hlo_string = R"(
+HloModule softmax_32k_chained
+
+max_computation {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT m = f32[] maximum(lhs, rhs)
+}
+
+add_computation {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT a = f32[] add(lhs, rhs)
+}
+
+ENTRY main {
+  x = bf16[16,32768]{1,0} parameter(0)
+  x_f32 = f32[16,32768]{1,0} convert(x)
+  cmin = f32[] constant(-inf)
+  mx = f32[16]{0} reduce(x_f32, cmin), dimensions={1}, to_apply=max_computation
+  bmx = f32[16,32768]{1,0} broadcast(mx), dimensions={0}
+  sub = f32[16,32768]{1,0} subtract(x_f32, bmx)
+  e = f32[16,32768]{1,0} exponential(sub)
+  c0 = f32[] constant(0)
+  sm = f32[16]{0} reduce(e, c0), dimensions={1}, to_apply=add_computation
+  bsm = f32[16,32768]{1,0} broadcast(sm), dimensions={0}
+  ROOT div = f32[16,32768]{1,0} divide(e, bsm)
+})";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_gpu_experimental_enable_reduction_dimension_tiling(true);
+  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(false));
+}
+
+TEST_F(SoftmaxRewriterTritonTest,
+       DoesNotPullWideningConvertIntoDiamondWhenItHasOutsideUsers) {
+  const std::string hlo_string = R"(
+HloModule rmsnorm_outside_use
+
+add_computation {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT add = f32[] add(lhs, rhs)
+}
+
+ENTRY main {
+  x = bf16[16,1024]{1,0} parameter(0)
+  x_f32 = f32[16,1024]{1,0} convert(x)
+  sq = f32[16,1024]{1,0} multiply(x_f32, x_f32)
+  c0 = f32[] constant(0)
+  sum = f32[16]{0} reduce(sq, c0), dimensions={1}, to_apply=add_computation
+  rsq = f32[16]{0} rsqrt(sum)
+  b_rsq = f32[16,1024]{1,0} broadcast(rsq), dimensions={0}
+  norm = f32[16,1024]{1,0} multiply(x_f32, b_rsq)
+  ROOT out = f32[16,1024]{1,0} add(norm, x_f32)
+})";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()).status(), IsOk());
+  // Because x_f32 has an outside user (`out`), the convert remains outside the
+  // diamond fusion.
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Add(m::Fusion(m::Convert(m::Parameter()))
+                                    .WithPredicate(HasBlockLevelFusionConfig),
+                                m::Convert(m::Parameter()))));
+}
+
 }  // anonymous namespace
 }  // namespace gpu
 }  // namespace xla
