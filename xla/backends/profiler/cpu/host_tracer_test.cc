@@ -26,6 +26,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/synchronization/blocking_counter.h"
 #include "tsl/profiler/lib/profiler_interface.h"
@@ -35,6 +36,7 @@ limitations under the License.
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/test.h"
 #include "xla/tsl/platform/threadpool.h"
+#include "xla/tsl/profiler/backends/cpu/host_tracer_utils.h"
 #include "xla/tsl/profiler/backends/cpu/traceme_recorder.h"
 #include "xla/tsl/profiler/utils/tf_xplane_visitor.h"
 #include "xla/tsl/profiler/utils/timespan.h"
@@ -45,7 +47,9 @@ namespace xla {
 namespace profiler {
 namespace {
 
+using ::absl_testing::IsOk;
 using ::testing::Contains;
+using ::testing::ElementsAre;
 using ::testing::Not;
 using ::tsl::Env;
 using ::tsl::Thread;
@@ -338,6 +342,8 @@ TEST(HostTracerTest, ConsumeSucceedsWhileRecording) {
   ASSERT_GE(data_vector_1->size(), 1);
   auto* chunk_1 = std::any_cast<HostTracerChunk>(&(*data_vector_1)[0]);
   ASSERT_NE(chunk_1, nullptr);
+  EXPECT_GT(chunk_1->session_start_timestamp_ns, 0);
+  EXPECT_EQ(chunk_1->session_start_timestamp_ns, chunk_1->start_timestamp_ns);
   auto* events_1 = &chunk_1->events;
   ASSERT_NE(events_1, nullptr);
   EXPECT_FALSE(events_1->empty());
@@ -353,6 +359,9 @@ TEST(HostTracerTest, ConsumeSucceedsWhileRecording) {
   ASSERT_GE(data_vector_2->size(), 1);
   auto* chunk_2 = std::any_cast<HostTracerChunk>(&(*data_vector_2)[0]);
   ASSERT_NE(chunk_2, nullptr);
+  EXPECT_EQ(chunk_2->session_start_timestamp_ns,
+            chunk_1->session_start_timestamp_ns);
+  EXPECT_GE(chunk_2->start_timestamp_ns, chunk_1->start_timestamp_ns);
   auto* events_2 = &chunk_2->events;
   ASSERT_NE(events_2, nullptr);
   EXPECT_FALSE(events_2->empty());
@@ -473,6 +482,401 @@ TEST(HostTracerTest, ConsumeAndSerializeHappyPath) {
     });
   });
   EXPECT_TRUE(trace_found);
+}
+
+tsl::profiler::TraceMeRecorder::Events MakeThreadEvents(
+    std::vector<tsl::profiler::TraceMeRecorder::Event> thread_events) {
+  tsl::profiler::TraceMeRecorder::Events events;
+  tsl::profiler::TraceMeRecorder::ThreadEvents entry;
+  entry.thread.tid = 42;
+  entry.thread.name = "worker";
+  for (auto& event : thread_events) {
+    entry.events.push_back(std::move(event));
+  }
+  events.push_back(std::move(entry));
+  return events;
+}
+
+TEST(HostTracerTest, SerializeMatchesOneShotBaselineAndFiltersPreStart) {
+  auto tracer = CreateHostTracer({});
+  HostTracerChunk chunk{
+      /*start_timestamp_ns=*/1000,
+      MakeThreadEvents({
+          {"pre_start", 900, 1200},
+          {"incomplete", 1100, -1},
+          {"valid", 1250, 1400},
+      }),
+      /*session_start_timestamp_ns=*/1000,
+  };
+  tensorflow::profiler::XSpace actual;
+  ASSERT_THAT(
+      tracer->Serialize(std::vector<std::any>{std::move(chunk), {}}, &actual),
+      IsOk());
+
+  tensorflow::profiler::XSpace expected;
+  tsl::profiler::ConvertCompleteEventsToXPlane(1000,
+                                               MakeThreadEvents({
+                                                   {"pre_start", 900, 1200},
+                                                   {"incomplete", 1100, -1},
+                                                   {"valid", 1250, 1400},
+                                               }),
+                                               expected.add_planes());
+  expected.mutable_planes(0)->set_name(::tsl::profiler::kHostThreadsPlaneName);
+
+  ASSERT_EQ(actual.planes_size(), 1);
+  ASSERT_EQ(expected.planes_size(), 1);
+  EXPECT_EQ(actual.planes(0).name(), expected.planes(0).name());
+  ASSERT_EQ(actual.planes(0).lines_size(), 1);
+  ASSERT_EQ(expected.planes(0).lines_size(), 1);
+  EXPECT_EQ(actual.planes(0).lines(0).timestamp_ns(), 1000);
+  EXPECT_EQ(expected.planes(0).lines(0).timestamp_ns(), 1000);
+  ASSERT_EQ(actual.planes(0).lines(0).events_size(), 1);
+  ASSERT_EQ(expected.planes(0).lines(0).events_size(), 1);
+  const auto& actual_event = actual.planes(0).lines(0).events(0);
+  const auto& expected_event = expected.planes(0).lines(0).events(0);
+  EXPECT_EQ(
+      actual.planes(0).event_metadata().at(actual_event.metadata_id()).name(),
+      "valid");
+  EXPECT_EQ(expected.planes(0)
+                .event_metadata()
+                .at(expected_event.metadata_id())
+                .name(),
+            "valid");
+  EXPECT_EQ(actual_event.offset_ps(), 250'000);
+  EXPECT_EQ(actual_event.offset_ps(), expected_event.offset_ps());
+  EXPECT_EQ(actual_event.duration_ps(), 150'000);
+  EXPECT_EQ(actual_event.duration_ps(), expected_event.duration_ps());
+}
+
+TEST(HostTracerTest, SerializeAllPreStartDropsEvents) {
+  auto tracer = CreateHostTracer({});
+  HostTracerChunk chunk{/*start_timestamp_ns=*/1000,
+                        MakeThreadEvents({{"pre_start", 900, 950}}),
+                        /*session_start_timestamp_ns=*/1000};
+  tensorflow::profiler::XSpace space;
+  ASSERT_THAT(
+      tracer->Serialize(std::vector<std::any>{std::move(chunk), {}}, &space),
+      IsOk());
+
+  ASSERT_EQ(space.planes_size(), 1);
+  ASSERT_EQ(space.planes(0).lines_size(), 1);
+  EXPECT_EQ(space.planes(0).lines(0).timestamp_ns(), 1000);
+  EXPECT_EQ(space.planes(0).lines(0).events_size(), 0);
+}
+
+TEST(HostTracerTest, SerializePreservesStraddlingSpanAndDropsPreStart) {
+  auto tracer = CreateHostTracer({});
+  HostTracerChunk chunk{
+      /*start_timestamp_ns=*/2000,
+      MakeThreadEvents({{"pre_start", 900, 2400},
+                        {"open_start", 1200, -1},
+                        {"straddle", 1500, 2300}}),
+      /*session_start_timestamp_ns=*/1000,
+  };
+  tensorflow::profiler::XSpace space;
+  ASSERT_THAT(
+      tracer->Serialize(std::vector<std::any>{std::move(chunk), {}}, &space),
+      IsOk());
+
+  ASSERT_EQ(space.planes_size(), 1);
+  ASSERT_EQ(space.planes(0).lines_size(), 1);
+  const auto& line = space.planes(0).lines(0);
+  EXPECT_EQ(line.timestamp_ns(), 1500);
+  ASSERT_EQ(line.events_size(), 1);
+  EXPECT_EQ(line.events(0).offset_ps(), 0);
+  EXPECT_EQ(line.events(0).duration_ps(), 800'000);
+}
+
+TEST(HostTracerTest, SerializeRetainsExactSessionBoundaryEvent) {
+  auto tracer = CreateHostTracer({});
+  HostTracerChunk chunk{
+      /*start_timestamp_ns=*/2000,
+      MakeThreadEvents({{"pre_start", 999, 2100},
+                        {"at_session_start", 1000, 2100},
+                        {"later", 2050, 2200}}),
+      /*session_start_timestamp_ns=*/1000,
+  };
+  tensorflow::profiler::XSpace space;
+  ASSERT_THAT(
+      tracer->Serialize(std::vector<std::any>{std::move(chunk), {}}, &space),
+      IsOk());
+
+  ASSERT_EQ(space.planes_size(), 1);
+  ASSERT_EQ(space.planes(0).lines_size(), 1);
+  const auto& line = space.planes(0).lines(0);
+  EXPECT_EQ(line.timestamp_ns(), 1000);
+  ASSERT_EQ(line.events_size(), 2);
+  EXPECT_EQ(line.events(0).offset_ps(), 0);
+  EXPECT_EQ(line.events(0).duration_ps(), 1'100'000);
+  EXPECT_EQ(line.events(1).offset_ps(), 1'050'000);
+}
+
+TEST(HostTracerTest, SerializeHandlesZeroStartTimestampWithoutOverflow) {
+  auto tracer = CreateHostTracer({});
+  constexpr int64_t kEpochNs = 1'700'000'000'000'000'000LL;
+  HostTracerChunk epoch_chunk{
+      /*start_timestamp_ns=*/0,
+      MakeThreadEvents({{"epoch", kEpochNs, kEpochNs + 500}}),
+      /*session_start_timestamp_ns=*/0,
+  };
+  tensorflow::profiler::XSpace epoch_space;
+  ASSERT_THAT(
+      tracer->Serialize(std::vector<std::any>{std::move(epoch_chunk), {}},
+                        &epoch_space),
+      IsOk());
+  ASSERT_EQ(epoch_space.planes_size(), 1);
+  ASSERT_EQ(epoch_space.planes(0).lines_size(), 1);
+  const auto& epoch_line = epoch_space.planes(0).lines(0);
+  EXPECT_EQ(epoch_line.timestamp_ns(), kEpochNs);
+  ASSERT_EQ(epoch_line.events_size(), 1);
+  EXPECT_EQ(epoch_line.events(0).offset_ps(), 0);
+  EXPECT_EQ(epoch_line.events(0).duration_ps(), 500'000);
+
+  HostTracerChunk pre_session_chunk{
+      /*start_timestamp_ns=*/0,
+      MakeThreadEvents({{"pre_session", 900, 950}}),
+      /*session_start_timestamp_ns=*/1000,
+  };
+  tensorflow::profiler::XSpace pre_space;
+  ASSERT_THAT(
+      tracer->Serialize(std::vector<std::any>{std::move(pre_session_chunk), {}},
+                        &pre_space),
+      IsOk());
+  ASSERT_EQ(pre_space.planes_size(), 1);
+  ASSERT_EQ(pre_space.planes(0).lines_size(), 1);
+  EXPECT_EQ(pre_space.planes(0).lines(0).timestamp_ns(), 1000);
+  EXPECT_EQ(pre_space.planes(0).lines(0).events_size(), 0);
+}
+
+TEST(HostTracerTest, SerializeHandlesChunkStartBeforeSessionFloor) {
+  // Exercises Serialize() baseline clamping on a hand-built backward chunk
+  // (not the live Consume() wallclock clamp).
+  auto tracer = CreateHostTracer({});
+  HostTracerChunk chunk{
+      /*start_timestamp_ns=*/900,
+      MakeThreadEvents({{"pre_or_step", 950, 1200}, {"after", 1100, 1200}}),
+      /*session_start_timestamp_ns=*/1000,
+  };
+  tensorflow::profiler::XSpace space;
+  ASSERT_THAT(
+      tracer->Serialize(std::vector<std::any>{std::move(chunk), {}}, &space),
+      IsOk());
+  ASSERT_EQ(space.planes_size(), 1);
+  ASSERT_EQ(space.planes(0).lines_size(), 1);
+  const auto& line = space.planes(0).lines(0);
+  EXPECT_EQ(line.timestamp_ns(), 1000);
+  ASSERT_EQ(line.events_size(), 1);
+  EXPECT_EQ(line.events(0).offset_ps(), 100'000);
+  EXPECT_EQ(line.events(0).duration_ps(), 100'000);
+}
+
+TEST(HostTracerTest, SerializeRebasesEarlierChunkWithoutNegativeOffset) {
+  auto tracer = CreateHostTracer({});
+  tensorflow::profiler::XSpace space;
+
+  HostTracerChunk later{/*start_timestamp_ns=*/2000,
+                        MakeThreadEvents({{"later", 2100, 2200}}),
+                        /*session_start_timestamp_ns=*/1000};
+  ASSERT_THAT(
+      tracer->Serialize(std::vector<std::any>{std::move(later), {}}, &space),
+      IsOk());
+
+  HostTracerChunk earlier{/*start_timestamp_ns=*/2000,
+                          MakeThreadEvents({{"straddle", 1500, 2300}}),
+                          /*session_start_timestamp_ns=*/1000};
+  ASSERT_THAT(
+      tracer->Serialize(std::vector<std::any>{std::move(earlier), {}}, &space),
+      IsOk());
+
+  ASSERT_EQ(space.planes_size(), 1);
+  ASSERT_EQ(space.planes(0).lines_size(), 1);
+  const auto& line = space.planes(0).lines(0);
+  EXPECT_EQ(line.timestamp_ns(), 1500);
+  ASSERT_EQ(line.events_size(), 2);
+  EXPECT_EQ(line.events(0).offset_ps(), 600'000);
+  EXPECT_EQ(line.events(0).duration_ps(), 100'000);
+  EXPECT_EQ(line.events(1).offset_ps(), 0);
+  EXPECT_EQ(line.events(1).duration_ps(), 800'000);
+
+  HostTracerChunk latest{/*start_timestamp_ns=*/3000,
+                         MakeThreadEvents({{"latest", 3100, 3200}}),
+                         /*session_start_timestamp_ns=*/1000};
+  ASSERT_THAT(
+      tracer->Serialize(std::vector<std::any>{std::move(latest), {}}, &space),
+      IsOk());
+  EXPECT_EQ(line.timestamp_ns(), 1500);
+  ASSERT_EQ(line.events_size(), 3);
+  EXPECT_EQ(line.events(2).offset_ps(), 1'600'000);
+}
+
+TEST(HostTracerTest,
+     SerializeRebasesCrossThreadOutOfOrderAndAnnotatedLateEvents) {
+  auto make_thread =
+      [](int64_t tid, std::string name,
+         std::vector<tsl::profiler::TraceMeRecorder::Event> evs) {
+        tsl::profiler::TraceMeRecorder::ThreadEvents entry;
+        entry.thread.tid = tid;
+        entry.thread.name = std::move(name);
+        for (auto& ev : evs) {
+          entry.events.push_back(std::move(ev));
+        }
+        return entry;
+      };
+
+  auto tracer = CreateHostTracer({});
+  tensorflow::profiler::XSpace space;
+
+  tsl::profiler::TraceMeRecorder::Events chunk1_events;
+  chunk1_events.push_back(make_thread(42, "worker_a", {{"a1", 2100, 2200}}));
+  chunk1_events.push_back(make_thread(43, "worker_b", {{"b1", 2100, 2200}}));
+  chunk1_events.push_back(make_thread(44, "worker_c", {{"c1", 2100, 2200}}));
+  HostTracerChunk chunk1{/*start_timestamp_ns=*/2000, std::move(chunk1_events),
+                         /*session_start_timestamp_ns=*/1000};
+  ASSERT_THAT(
+      tracer->Serialize(std::vector<std::any>{std::move(chunk1), {}}, &space),
+      IsOk());
+
+  // Thread 42's straddling event pulls the chunk baseline to 1500.
+  // Thread 43 receives out-of-order starts [2100, 1700] plus an annotated late
+  // event (testing rebasing before both metadata paths).
+  // Thread 44 receives only incomplete, pre-start, and >=2000 events, so it
+  // must not rebase its anchor from 2000.
+  tsl::profiler::TraceMeRecorder::Events chunk2_events;
+  chunk2_events.push_back(
+      make_thread(42, "worker_a", {{"straddle_a", 1500, 2300}}));
+  chunk2_events.push_back(make_thread(43, "worker_b",
+                                      {{"b2_in_window", 2100, 2200},
+                                       {"b3_late", 1700, 1900},
+                                       {"b4_tagged#k=v#", 1600, 1800}}));
+  chunk2_events.push_back(make_thread(44, "worker_c",
+                                      {{"c_incomplete", 1400, -1},
+                                       {"c_pre_start", 900, 1600},
+                                       {"c2_in_window", 2200, 2300}}));
+  HostTracerChunk chunk2{/*start_timestamp_ns=*/2000, std::move(chunk2_events),
+                         /*session_start_timestamp_ns=*/1000};
+  ASSERT_THAT(
+      tracer->Serialize(std::vector<std::any>{std::move(chunk2), {}}, &space),
+      IsOk());
+
+  ASSERT_EQ(space.planes_size(), 1);
+  ASSERT_EQ(space.planes(0).lines_size(), 3);
+  XPlaneVisitor xplane(&space.planes(0));
+
+  bool checked_a = false;
+  bool checked_b = false;
+  bool checked_c = false;
+  xplane.ForEachLine([&](const XLineVisitor& line) {
+    if (line.Id() == 42) {
+      checked_a = true;
+      EXPECT_EQ(line.TimestampNs(), 1500);
+      EXPECT_EQ(line.NumEvents(), 2);
+    } else if (line.Id() == 43) {
+      checked_b = true;
+      EXPECT_EQ(line.TimestampNs(), 1500);
+      EXPECT_EQ(line.NumEvents(), 4);
+      std::vector<int64_t> offsets;
+      std::vector<int64_t> durations;
+      std::string tagged_stat;
+      line.ForEachEvent([&](const XEventVisitor& ev) {
+        offsets.push_back(ev.OffsetPs());
+        durations.push_back(ev.DurationPs());
+        if (ev.Name() == "b4_tagged") {
+          ev.ForEachStat([&](const XStatVisitor& st) {
+            if (st.Name() == "k") {
+              tagged_stat = st.ToString();
+            }
+          });
+        }
+      });
+      EXPECT_THAT(offsets, ElementsAre(600'000, 600'000, 200'000, 100'000));
+      EXPECT_THAT(durations, ElementsAre(100'000, 100'000, 200'000, 200'000));
+      EXPECT_EQ(tagged_stat, "v");
+    } else if (line.Id() == 44) {
+      checked_c = true;
+      EXPECT_EQ(line.TimestampNs(), 2000);
+      EXPECT_EQ(line.NumEvents(), 2);
+    }
+  });
+  EXPECT_TRUE(checked_a);
+  EXPECT_TRUE(checked_b);
+  EXPECT_TRUE(checked_c);
+}
+
+TEST(HostTracerTest,
+     ConvertCompleteEventsPreservesZeroNegativeAndNonEmptyZeroAnchors) {
+  // 1. start_timestamp_ns == 0 must not move an existing positive anchor to 0,
+  //    but must rebase to an earlier incoming event's start_time rather than
+  //    writing a negative offset_ps.
+  {
+    tensorflow::profiler::XPlane plane;
+    tsl::profiler::ConvertCompleteEventsToXPlane(
+        2000, MakeThreadEvents({{"first", 2100, 2200}}), &plane);
+    tsl::profiler::ConvertCompleteEventsToXPlane(
+        0, MakeThreadEvents({{"second", 2300, 2400}}), &plane);
+    ASSERT_EQ(plane.lines_size(), 1);
+    EXPECT_EQ(plane.lines(0).timestamp_ns(), 2000);
+    ASSERT_EQ(plane.lines(0).events_size(), 2);
+    EXPECT_EQ(plane.lines(0).events(0).offset_ps(), 100'000);
+    EXPECT_EQ(plane.lines(0).events(1).offset_ps(), 300'000);
+
+    tsl::profiler::ConvertCompleteEventsToXPlane(
+        0, MakeThreadEvents({{"earlier", 1500, 1700}}), &plane);
+    EXPECT_EQ(plane.lines(0).timestamp_ns(), 1500);
+    ASSERT_EQ(plane.lines(0).events_size(), 3);
+    EXPECT_EQ(plane.lines(0).events(0).offset_ps(), 600'000);
+    EXPECT_EQ(plane.lines(0).events(1).offset_ps(), 800'000);
+    EXPECT_EQ(plane.lines(0).events(2).offset_ps(), 0);
+  }
+
+  // 2. Existing negative line anchor stays negative without unsigned wrap.
+  {
+    tensorflow::profiler::XPlane plane;
+    auto* line = plane.add_lines();
+    line->set_id(42);
+    line->set_name("worker");
+    line->set_timestamp_ns(-10);
+    tsl::profiler::ConvertCompleteEventsToXPlane(
+        1500, MakeThreadEvents({{"ev", 1600, 1700}}), &plane);
+    ASSERT_EQ(plane.lines_size(), 1);
+    EXPECT_EQ(plane.lines(0).timestamp_ns(), -10);
+    ASSERT_EQ(plane.lines(0).events_size(), 1);
+    EXPECT_EQ(plane.lines(0).events(0).offset_ps(), 1'610'000);
+  }
+
+  // 3. Non-empty line anchored at 0 keeps existing offsets intact when
+  //    appending representable raw-domain timestamps.
+  {
+    tensorflow::profiler::XPlane plane;
+    tsl::profiler::ConvertCompleteEventsToXPlane(
+        0, MakeThreadEvents({{"first", 100, 200}}), &plane);
+    ASSERT_EQ(plane.lines_size(), 1);
+    ASSERT_EQ(plane.lines(0).timestamp_ns(), 0);
+    tsl::profiler::ConvertCompleteEventsToXPlane(
+        1500, MakeThreadEvents({{"second", 1600, 1700}}), &plane);
+    ASSERT_EQ(plane.lines_size(), 1);
+    EXPECT_EQ(plane.lines(0).timestamp_ns(), 0);
+    ASSERT_EQ(plane.lines(0).events_size(), 2);
+    EXPECT_EQ(plane.lines(0).events(0).offset_ps(), 100'000);
+    EXPECT_EQ(plane.lines(0).events(1).offset_ps(), 1'600'000);
+  }
+
+  // 4. Clock-domain boundary counterexample (documented precondition):
+  //    mixing a zero-anchored line with a raw Unix-epoch event overflows
+  //    signed int64_t picoseconds because NanoToPico multiplies unsigned.
+  {
+    constexpr int64_t kEpochNs = 1'750'000'000'000'000'000LL;
+    tensorflow::profiler::XPlane plane;
+    tsl::profiler::ConvertCompleteEventsToXPlane(
+        0, MakeThreadEvents({{"normalized", 100, 200}}), &plane);
+    tsl::profiler::ConvertCompleteEventsToXPlane(
+        kEpochNs, MakeThreadEvents({{"raw_epoch", kEpochNs, kEpochNs + 100}}),
+        &plane);
+    ASSERT_EQ(plane.lines_size(), 1);
+    EXPECT_EQ(plane.lines(0).timestamp_ns(), 0);
+    ASSERT_EQ(plane.lines(0).events_size(), 2);
+    EXPECT_EQ(plane.lines(0).events(0).offset_ps(), 100'000);
+    EXPECT_LT(plane.lines(0).events(1).offset_ps(), 0);
+  }
 }
 
 }  // namespace

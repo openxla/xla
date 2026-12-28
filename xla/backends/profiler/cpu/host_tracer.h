@@ -25,9 +25,17 @@ limitations under the License.
 namespace xla {
 namespace profiler {
 
+// A batch of host TraceMe events drained by HostTracer::Consume().
+// All timestamps within a chunk and target XLine must share one raw clock
+// domain whose relative deltas fit in signed int64_t picoseconds.
 struct HostTracerChunk {
-  uint64_t start_timestamp_ns;
+  // Start of this chunk's capture window in nanoseconds (0 if unset).
+  uint64_t start_timestamp_ns = 0;
+  // Raw per-thread TraceMe events drained for this chunk.
   tsl::profiler::TraceMeRecorder::Events events;
+  // Session start floor in nanoseconds; complete events starting earlier are
+  // dropped. A value of 0 disables session-floor filtering (legacy chunks).
+  uint64_t session_start_timestamp_ns = 0;
 };
 
 struct HostTracerOptions {
