@@ -15,8 +15,10 @@ limitations under the License.
 
 #include <zlib.h>
 
+#include "absl/status/status.h"
 #include "absl/strings/cord.h"
 #include "absl/strings/match.h"
+#include "absl/strings/string_view.h"
 #include "tsl/platform/strcat.h"
 #include "xla/tsl/lib/core/status_test_util.h"
 #include "xla/tsl/lib/io/random_inputstream.h"
@@ -398,6 +400,34 @@ TEST(ZlibInputStream, TestSoftErrorOnDecompressRaw) {
 
 TEST(ZlibInputStream, TestSoftErrorOnDecompressGzip) {
   TestSoftErrorOnDecompress(CompressionOptions::GZIP());
+}
+
+TEST(ZlibBuffers, AppendEmptyDefaultStringView) {
+  Env* env = Env::Default();
+  std::string fname;
+  ASSERT_TRUE(env->LocalTempFilename(&fname));
+
+  const CompressionOptions options = CompressionOptions::DEFAULT();
+  std::unique_ptr<WritableFile> file_writer;
+  ASSERT_OK(env->NewWritableFile(fname, &file_writer));
+  ZlibOutputBuffer out(file_writer.get(), 100, 100, options);
+  ASSERT_OK(out.Init());
+  // Default-constructed absl::string_view has data() == nullptr.
+  ASSERT_OK(out.Append(absl::string_view()));
+  ASSERT_OK(out.Append("hello"));
+  ASSERT_OK(out.Append(absl::string_view()));
+  ASSERT_OK(out.Close());
+  ASSERT_OK(file_writer->Flush());
+  ASSERT_OK(file_writer->Close());
+
+  std::unique_ptr<RandomAccessFile> file_reader;
+  ASSERT_OK(env->NewRandomAccessFile(fname, &file_reader));
+  RandomAccessInputStream input_stream(file_reader.get());
+  ZlibInputStream in(&input_stream, 100, 100, options);
+  tstring result;
+  ASSERT_OK(in.ReadNBytes(5, &result));
+  EXPECT_EQ(result, "hello");
+  EXPECT_TRUE(absl::IsOutOfRange(in.ReadNBytes(1, &result)));
 }
 
 }  // namespace io
