@@ -34,6 +34,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"
 #include "tsl/platform/protobuf.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/comparison_util.h"
 #include "xla/hlo/ir/dfs_hlo_visitor_with_default.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -49,7 +50,6 @@ limitations under the License.
 #include "xla/hlo/testlib/test_helpers.h"
 #include "xla/layout_util.h"
 #include "xla/literal_util.h"
-#include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/shape.h"
@@ -2683,6 +2683,24 @@ TEST_F(HloInstructionTest, GatherDoesNotReuseElements) {
   const HloInstruction* root = module->entry_computation()->root_instruction();
   EXPECT_FALSE(root->ReusesOperandElements(0));
   EXPECT_FALSE(root->ReusesOperandElements(1));
+}
+
+TEST_F(HloInstructionTest, DynamicSliceReusesOnlyStartIndices) {
+  constexpr char kHloString[] = R"(
+  HloModule test_module
+
+  ENTRY test {
+    input = f32[8,4] parameter(0)
+    start0 = s32[] parameter(1)
+    start1 = s32[] parameter(2)
+    ROOT slice = f32[2,4] dynamic-slice(input, start0, start1),
+      dynamic_slice_sizes={2,4}
+  })";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloString));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_FALSE(root->ReusesOperandElements(0));
+  EXPECT_TRUE(root->ReusesOperandElements(1));
+  EXPECT_TRUE(root->ReusesOperandElements(2));
 }
 
 TEST_F(HloInstructionTest, BackendConfigCanContainNonFiniteFloats) {

@@ -36,6 +36,7 @@ limitations under the License.
 #include "absl/base/casts.h"
 #include "absl/base/optimization.h"
 #include "absl/base/thread_annotations.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
@@ -270,15 +271,23 @@ bool IsSourceCompatibleWithCudnnLibrary(const SemanticVersion& source_version,
 
 }  // namespace
 
-// Wraps a cuDNN handle and provides access to it through CudnnHandle
-// instances, which also locks a mutex, acquires the CUDA context, and sets
-// the stream that cuDNN should use to enqueue any work.
+// Manages a pool of per-stream cuDNN handles and provides access to them
+// through CudnnHandle instances, which lock a mutex and acquire the CUDA
+// context. Each active CUstream gets its own cudnnHandle_t so concurrent CUDA
+// graph captures and executions on different streams never share cuDNN's
+// per-handle internal streams or sync event. Destroyed streams return their
+// handles to free_handles_ for reuse instead of calling cudnnDestroy() (which
+// calls cudaDeviceSynchronize()).
 //
 // Note: CudnnSupport::cudnn_ should be the only instantiation of this class.
 class CudnnAccess {
  public:
-  // Takes ownership of the handle.
-  explicit CudnnAccess(cudnnHandle_t handle) : handle_(handle) {}
+  // Takes ownership of handle and seeds the handle pool with it.
+  explicit CudnnAccess(cudnnHandle_t handle) {
+    if (handle != nullptr) {
+      free_handles_.push_back(handle);
+    }
+  }
 
   absl::Status InitializeCompilationHandle() {
     absl::MutexLock lock(compilation_mutex_);
@@ -290,7 +299,13 @@ class CudnnAccess {
   }
 
   ~CudnnAccess() {
-    cudnnDestroy(handle_);
+    // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+    for (const auto& [stream, handle] : stream_handles_) {
+      cudnnDestroy(handle);
+    }
+    for (cudnnHandle_t handle : free_handles_) {
+      cudnnDestroy(handle);
+    }
 
     if (compilation_handle_) {
       cudnnDestroy(compilation_handle_);
@@ -302,13 +317,9 @@ class CudnnAccess {
 
   // Creates a CudnnHandle instance for stream.
   //
-  // cuDNN API calls using the same handle instance need to be serialized
-  // across threads. This is guaranteed by CudnnHandle instances locking the
-  // mutex owned by this class.
-  //
-  // Most cuDNN APIs taking a handle perform work on a CUDA stream. The
-  // CudnnHandle instance acquires the executor's CUDA context and sets cuDNN
-  // to use the provided stream.
+  // Each active CUstream is mapped to its own cudnnHandle_t, lazily created or
+  // recycled from free_handles_ under relaxed stream capture mode so
+  // initialization succeeds even during active CUDA graph capture.
   //
   // The stream argument may be null, which translates to the legacy default
   // stream. See
@@ -317,17 +328,33 @@ class CudnnAccess {
   // therefore a bad idea (performance wise) to call any cuDNN APIs that
   // enqueue work in the stream.
   CudnnHandle GetHandle(StreamExecutor* executor, Stream* stream) {
-    auto lock = std::make_unique<absl::MutexLock>(&mutex_);
+    auto lock = std::make_unique<absl::MutexLock>(mutex_);
     mutex_.AssertHeld();
     CUstream cu_stream = stream ? absl::bit_cast<CUstream>(
                                       stream->platform_specific_handle().stream)
                                 : cudaStreamLegacy;
-    if (!current_stream_ || cu_stream != *current_stream_) {
-      current_stream_ = cu_stream;
-      const auto status = cudnnSetStream(handle_, cu_stream);
-      CHECK_EQ(status, CUDNN_STATUS_SUCCESS) << "Failed to set cuDNN stream.";
+    auto [it, inserted] = stream_handles_.try_emplace(cu_stream, nullptr);
+    if (inserted) {
+      std::unique_ptr<ActivateContext> context = executor->Activate();
+      // Lazy cudnnCreate() and cudnnSetStream() call CUDA APIs (e.g.
+      // cudaMalloc, cudaHostAlloc, cudaStreamCreateWithPriority) disallowed
+      // under thread-local or global stream capture. Switch to relaxed mode so
+      // handle creation/binding succeeds even during active capture.
+      CUstreamCaptureMode capture_mode = CU_STREAM_CAPTURE_MODE_RELAXED;
+      CHECK_EQ(cuThreadExchangeStreamCaptureMode(&capture_mode), CUDA_SUCCESS);
+      absl::Cleanup restore_capture_mode = [&]() {
+        CHECK_EQ(cuThreadExchangeStreamCaptureMode(&capture_mode),
+                 CUDA_SUCCESS);
+      };
+      if (!free_handles_.empty()) {
+        it->second = free_handles_.back();
+        free_handles_.pop_back();
+      } else {
+        CHECK_CUDNN_OK(cudnnCreate(&it->second));
+      }
+      CHECK_CUDNN_OK(cudnnSetStream(it->second, cu_stream));
     }
-    return CudnnHandle(executor, std::move(lock), handle_);
+    return CudnnHandle(executor, std::move(lock), it->second);
   }
 
   // Creates a CudnnHandle instance for the compilation handle, which is used
@@ -357,25 +384,30 @@ class CudnnAccess {
   }
 
   void NotifyStreamDestroyed(Stream* stream) {
+    if (stream == nullptr) {
+      return;
+    }
     CUstream cu_stream =
         absl::bit_cast<CUstream>(stream->platform_specific_handle().stream);
     absl::MutexLock lock(mutex_);
-    if (current_stream_ && cu_stream == *current_stream_) {
-      current_stream_.reset();
+    if (auto it = stream_handles_.find(cu_stream);
+        it != stream_handles_.end()) {
+      free_handles_.push_back(it->second);
+      stream_handles_.erase(it);
     }
   }
 
  private:
-  // Guards current_stream_ and the enqueueing of cuDNN operations via the
-  // handle_ below.
+  // Guards stream_handles_, free_handles_, and the enqueueing of cuDNN
+  // operations via handles returned by GetHandle().
   absl::Mutex mutex_;
 
-  // If set, indicates the stream currently active on handle_, to avoid the
-  // overhead of re-setting the same stream unnecessarily.
-  std::optional<CUstream> current_stream_ ABSL_GUARDED_BY(mutex_);
+  // Active CUstream -> cudnnHandle_t mapping (handles owned by CudnnAccess).
+  absl::flat_hash_map<CUstream, cudnnHandle_t> stream_handles_
+      ABSL_GUARDED_BY(mutex_);
 
-  // cuDNN library handle.
-  cudnnHandle_t handle_ ABSL_GUARDED_BY(mutex_);  // Owned.
+  // Pool of cuDNN handles recycled from destroyed streams (owned).
+  std::vector<cudnnHandle_t> free_handles_ ABSL_GUARDED_BY(mutex_);
 
   // Guards the use of compilation_handle_ below. Separate from mutex_ so that
   // compilation doesn't block execution.
@@ -4043,7 +4075,7 @@ void FixDimsForRaggedOffset(std::vector<int64_t>& dims, int max_reg_per_batch) {
 }
 
 absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionOperationGraph(
-    dnn::DnnSupport* dnn_support, const DeviceDescription& gpu_device_info,
+    const DeviceDescription& gpu_device_info,
     const dnn::MatmulTensorDescriptor& q_descriptor,
     const dnn::MatmulTensorDescriptor& k_descriptor,
     const dnn::MatmulTensorDescriptor& v_descriptor,
@@ -4055,7 +4087,7 @@ absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionOperationGraph(
     double scale, const bool use_dropout,
     const std::optional<double> dropout_rate, const dnn::FMHAMaskKind mask_type,
     const int sliding_window_length, const int max_seg_per_batch,
-    ScoreModFunc* score_mod) {
+    std::unique_ptr<ScoreModFunc> score_mod) {
   using cudnn_frontend::graph::Tensor_attributes;
 
 #if CUDNN_VERSION >= 90000
@@ -4244,9 +4276,11 @@ absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionOperationGraph(
 
   if (score_mod) {
     ABSL_RETURN_IF_ERROR(score_mod->UpdateCudnnMap(graph, next_uid));
-    sdpa_options.set_score_mod([=](Graph graph, Tensor score) -> Tensor {
-      return score_mod->Forward(graph, score);
-    });
+    ScoreModFunc* score_mod_ptr = score_mod.get();
+    sdpa_options.set_score_mod(
+        [score_mod_ptr](Graph graph, Tensor score) -> Tensor {
+          return score_mod_ptr->Forward(graph, score);
+        });
   }
   // Add SDPA to the graph.
   auto [o_tensor, stats_tensor] =
@@ -4284,14 +4318,7 @@ absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionOperationGraph(
   if (offset_tensor != nullptr) {
     offset_tensor->set_uid(next_uid());
   }
-  CudnnGraph cudnnGraph(std::move(graph));
-  ABSL_RETURN_IF_ERROR(
-      cudnnGraph.Prepare(dnn_support, gpu_device_info,
-                         EngineOptions{/*require_determinism=*/false,
-                                       /*allow_tf32=*/true,
-                                       /*require_command_buffer=*/false}));
-  ABSL_RETURN_IF_ERROR(
-      cudnnGraph.Build(dnn_support, gpu_device_info, /*plan_id=*/std::nullopt));
+  CudnnGraph cudnnGraph(std::move(graph), std::move(score_mod));
 
   VLOG(4) << "\b flash attention operation graph: " << cudnnGraph.Graph();
   return cudnnGraph;
@@ -4302,7 +4329,7 @@ absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionOperationGraph(
 }
 
 absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionF8OperationGraph(
-    dnn::DnnSupport* dnn_support, const DeviceDescription& gpu_device_info,
+    const DeviceDescription& gpu_device_info,
     const dnn::MatmulTensorDescriptor& q_descriptor,
     const dnn::MatmulTensorDescriptor& k_descriptor,
     const dnn::MatmulTensorDescriptor& v_descriptor,
@@ -4421,15 +4448,7 @@ absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionF8OperationGraph(
         .set_uid(next_uid());
   }
   CudnnGraph cudnnGraph(std::move(graph));
-  ABSL_RETURN_IF_ERROR(
-      cudnnGraph.Prepare(dnn_support, gpu_device_info,
-                         EngineOptions{/*require_determinism=*/false,
-                                       /*allow_tf32=*/true,
-                                       /*require_command_buffer=*/false}));
-  ABSL_RETURN_IF_ERROR(
-      cudnnGraph.Build(dnn_support, gpu_device_info, /*plan_id=*/std::nullopt));
 
-  VLOG(4) << "\b workspace size:" << cudnnGraph.Graph().get_workspace_size();
   VLOG(4) << "\b flash attention operation graph: " << cudnnGraph.Graph();
 
   return cudnnGraph;
@@ -4440,7 +4459,7 @@ absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionF8OperationGraph(
 }
 
 absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionBackwardF8OperationGraph(
-    dnn::DnnSupport* dnn_support, const DeviceDescription& gpu_device_info,
+    const DeviceDescription& gpu_device_info,
     const dnn::MatmulTensorDescriptor& q_desc,
     const dnn::MatmulTensorDescriptor& k_desc,
     const dnn::MatmulTensorDescriptor& p_desc,
@@ -4615,15 +4634,7 @@ absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionBackwardF8OperationGraph(
       .set_uid(next_uid());
 
   CudnnGraph cudnnGraph(std::move(graph));
-  ABSL_RETURN_IF_ERROR(
-      cudnnGraph.Prepare(dnn_support, gpu_device_info,
-                         EngineOptions{/*require_determinism=*/false,
-                                       /*allow_tf32=*/true,
-                                       /*require_command_buffer=*/false}));
-  ABSL_RETURN_IF_ERROR(
-      cudnnGraph.Build(dnn_support, gpu_device_info, /*plan_id=*/std::nullopt));
 
-  VLOG(4) << "\b workspace size:" << cudnnGraph.Graph().get_workspace_size();
   VLOG(4) << "\b flash attention f8 operation backward graph: "
           << cudnnGraph.Graph();
 
@@ -4635,7 +4646,7 @@ absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionBackwardF8OperationGraph(
 }
 
 absl::StatusOr<CudnnGraph> GetCudnnBlockScaledDotOperationGraph(
-    dnn::DnnSupport* dnn_support, const DeviceDescription& gpu_device_info,
+    const DeviceDescription& gpu_device_info,
     const dnn::TensorDescriptor& lhs_data,
     const dnn::TensorDescriptor& lhs_scale,
     const dnn::TensorDescriptor& rhs_data,
@@ -4726,15 +4737,7 @@ absl::StatusOr<CudnnGraph> GetCudnnBlockScaledDotOperationGraph(
   }
 
   CudnnGraph cudnnGraph(std::move(graph));
-  ABSL_RETURN_IF_ERROR(
-      cudnnGraph.Prepare(dnn_support, gpu_device_info,
-                         EngineOptions{/*require_determinism=*/false,
-                                       /*allow_tf32=*/true,
-                                       /*require_command_buffer=*/false}));
-  ABSL_RETURN_IF_ERROR(
-      cudnnGraph.Build(dnn_support, gpu_device_info, /*plan_id=*/std::nullopt));
 
-  VLOG(4) << "\b workspace size:" << cudnnGraph.Graph().get_workspace_size();
   VLOG(4) << "\b block scaled dot graph: " << cudnnGraph.Graph();
 
   return cudnnGraph;
@@ -4745,7 +4748,7 @@ absl::StatusOr<CudnnGraph> GetCudnnBlockScaledDotOperationGraph(
 }
 
 absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionBackwardOperationGraph(
-    dnn::DnnSupport* dnn_support, const DeviceDescription& gpu_device_info,
+    const DeviceDescription& gpu_device_info,
     const dnn::MatmulTensorDescriptor& q_desc,
     const dnn::MatmulTensorDescriptor& k_desc,
     const dnn::MatmulTensorDescriptor& p_desc,
@@ -4758,7 +4761,7 @@ absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionBackwardOperationGraph(
     std::optional<double> dropout_rate, std::optional<int64_t> seed,
     double scale, bool use_dropout, bool use_bias, dnn::FMHAMaskKind mask_type,
     bool force_deterministic, const int sliding_window_length,
-    const int max_seg_per_batch, ScoreModFunc* score_mod) {
+    const int max_seg_per_batch, std::unique_ptr<ScoreModFunc> score_mod) {
 #if CUDNN_VERSION >= 90000
   VLOG(4) << "\n q: " << q_desc.ToString() << "\n k: " << k_desc.ToString()
           << "\n p: " << p_desc.ToString() << "\n v: " << v_desc.ToString()
@@ -4991,13 +4994,14 @@ absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionBackwardOperationGraph(
 
   if (score_mod) {
     ABSL_RETURN_IF_ERROR(score_mod->UpdateCudnnMap(graph, next_uid));
+    ScoreModFunc* score_mod_ptr = score_mod.get();
     sdpa_backward_options.set_score_mod(
-        [=](Graph graph, Tensor score) -> Tensor {
-          return score_mod->Forward(graph, score);
+        [score_mod_ptr](Graph graph, Tensor score) -> Tensor {
+          return score_mod_ptr->Forward(graph, score);
         });
     sdpa_backward_options.set_score_mod_bprop(
-        [=](Graph graph, Tensor grad) -> Tensor {
-          return score_mod->Backward(graph, grad);
+        [score_mod_ptr](Graph graph, Tensor grad) -> Tensor {
+          return score_mod_ptr->Backward(graph, grad);
         });
   }
   auto [dQ, dK, dV] =
@@ -5036,14 +5040,7 @@ absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionBackwardOperationGraph(
     offset_tensor->set_uid(next_uid());
   }
 
-  CudnnGraph cudnnGraph(std::move(graph));
-  ABSL_RETURN_IF_ERROR(
-      cudnnGraph.Prepare(dnn_support, gpu_device_info,
-                         EngineOptions{force_deterministic,
-                                       /*allow_tf32=*/true,
-                                       /*require_command_buffer=*/false}));
-  ABSL_RETURN_IF_ERROR(
-      cudnnGraph.Build(dnn_support, gpu_device_info, /*plan_id=*/std::nullopt));
+  CudnnGraph cudnnGraph(std::move(graph), std::move(score_mod));
 
   VLOG(4) << "\b flash attention operation backward graph: "
           << cudnnGraph.Graph();

@@ -137,16 +137,22 @@ class StreamingPlaneChunker {
 };
 
 // Maps an XPlane to the trace viewer process id: device planes get
-// host_id * kMaxDevicesPerHost + kFirstDeviceId + plane.id(), the host plane
-// gets host_id * kMaxDevicesPerHost + kHostThreadsDeviceId, and custom planes
-// get consecutive custom plane PIDs. `next_custom_plane_index` is incremented
-// for every custom plane.
+// host_id * kMaxDevicesPerHost + kFirstDeviceId + plane.id(), the main host
+// plane gets host_id * kMaxDevicesPerHost + kHostThreadsDeviceId, subprocess
+// host planes get host_id * kMaxDevicesPerHost + (702..998), Host CPUs gets
+// host_id * kMaxDevicesPerHost + 999, /host:metadata gets
+// host_id * kMaxDevicesPerHost, and custom planes get consecutive custom plane
+// PIDs. Negative `host_id` and `plane.id()` values clamp to 0.
+// `next_custom_plane_index` and `next_host_threads_plane_index` are incremented
+// when non-null (defaulting to index 0 when null).
 uint32_t TraceViewerProcessId(const tensorflow::profiler::XPlane& plane,
-                              int host_id, int* next_custom_plane_index);
+                              int host_id, int* next_custom_plane_index,
+                              int* next_host_threads_plane_index = nullptr);
 
 // Converts a pre-generated XSpace (e.g. an `.xplane.pb` profile or a
 // fallback in-memory XSpace) into a complete XChunk stream: header, planes
-// with their events, and end marker.
+// with their events, and end marker. Skips `/host:metadata` and empty planes,
+// and assigns subprocess `/host:CPU` planes deterministic PIDs sorted by name.
 // NOTE: The streaming trace viewer fast path does NOT materialize a full
 // XSpace first; it decodes device traces (e.g., TPU device trace buffers)
 // directly into XChunks and streams Riegeli host XLine wire slices
@@ -159,12 +165,21 @@ void StreamXSpaceToXChunks(const tensorflow::profiler::XSpace& space,
 // `out_plane`. When `chunk.has_events()`, `current_plane` (if non-null)
 // provides the dense `event_metadata_ids` and `stat_metadata_ids` tables for
 // translating dense metadata indices back to XPlane metadata IDs.
+//
+// Single-event split-span contract: phase bits (`kDurationPhaseBeginBit`,
+// `kDurationPhaseEndBit`) are stripped per event without cross-chunk
+// stitching, and `kDurationPhaseCancel` tombstone events (along with their
+// stats) are dropped individually without retroactively removing earlier
+// `Begin` events. Callers requiring full split-span stitching/cancellation
+// must track and reconcile split pieces externally.
 void AppendXChunkToXPlane(
     const XChunk& chunk, const XChunkPlane* absl_nullable current_plane,
     tensorflow::profiler::XPlane* absl_nullable out_plane);
 
 // Stateful helper that accumulates a stream of XChunks for a single plane into
-// an `XPlane` proto.
+// an `XPlane` proto. Follows the same single-event split-span drop contract as
+// `AppendXChunkToXPlane` (phase bits are stripped per event and cancel
+// tombstones are dropped individually without removing prior `Begin` events).
 class XChunkToXPlaneConverter {
  public:
   explicit XChunkToXPlaneConverter(

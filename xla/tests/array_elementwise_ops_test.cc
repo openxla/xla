@@ -1866,6 +1866,102 @@ TEST_F(ArrayElementwiseOpTest, PowNonIntegerF32s) {
                              error_spec_);
 }
 
+TEST_F(ArrayElementwiseOpTest, PowF32SubnormalOperands) {
+  // Only XLA:CPU treats subnormal inputs as zero.
+  if (!test::DeviceTypeIs(test::kCpu)) {
+    GTEST_SKIP() << "Subnormal flushing is specific to the CPU backend.";
+  }
+  XlaBuilder builder(TestName());
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  const float sub = std::numeric_limits<float>::min() / 2;
+  const float tiny = std::numeric_limits<float>::denorm_min();
+  // Parameters keep the operands from being constant-folded on the host.
+  const Literal lhs_literal =
+      LiteralUtil::CreateR1<float>({sub, tiny, sub, -sub, -sub, 2.0f, -2.0f});
+  auto lhs = Parameter(&builder, 0, lhs_literal.shape(), "lhs");
+  const Literal rhs_literal =
+      LiteralUtil::CreateR1<float>({0.5f, 0.3f, -0.5f, 3.0f, -3.0f, tiny, sub});
+  auto rhs = Parameter(&builder, 1, rhs_literal.shape(), "rhs");
+  // Compare bits: the usual tolerance accepts tiny wrong values and -0 for +0.
+  BitcastConvertType(Pow(lhs, rhs), U32);
+
+  // pow(+-0, y) for the first five pairs and pow(x, 0) for the last two.
+  auto bits = [](float value) { return absl::bit_cast<uint32_t>(value); };
+  ComputeAndCompareR1<uint32_t>(
+      &builder,
+      {bits(0.0f), bits(0.0f), bits(kInf), bits(-0.0f), bits(-kInf), bits(1.0f),
+       bits(1.0f)},
+      {&lhs_literal, &rhs_literal});
+}
+
+TEST_F(ArrayElementwiseOpTest, PowF64SubnormalOperands) {
+  // Only XLA:CPU treats subnormal inputs as zero.
+  if (!test::DeviceTypeIs(test::kCpu)) {
+    GTEST_SKIP() << "Subnormal flushing is specific to the CPU backend.";
+  }
+  XlaBuilder builder(TestName());
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  const double sub = std::numeric_limits<double>::min() / 2;
+  const double tiny = std::numeric_limits<double>::denorm_min();
+  // Parameters keep the operands from being constant-folded on the host.
+  const Literal lhs_literal =
+      LiteralUtil::CreateR1<double>({sub, tiny, sub, -sub, -sub, 2.0, -2.0});
+  auto lhs = Parameter(&builder, 0, lhs_literal.shape(), "lhs");
+  const Literal rhs_literal =
+      LiteralUtil::CreateR1<double>({0.5, 0.3, -0.5, 3.0, -3.0, tiny, sub});
+  auto rhs = Parameter(&builder, 1, rhs_literal.shape(), "rhs");
+  // Compare bits: the usual tolerance accepts tiny wrong values and -0 for +0.
+  BitcastConvertType(Pow(lhs, rhs), U64);
+
+  // pow(+-0, y) for the first five pairs and pow(x, 0) for the last two.
+  auto bits = [](double value) { return absl::bit_cast<uint64_t>(value); };
+  ComputeAndCompareR1<uint64_t>(&builder,
+                                {bits(0.0), bits(0.0), bits(kInf), bits(-0.0),
+                                 bits(-kInf), bits(1.0), bits(1.0)},
+                                {&lhs_literal, &rhs_literal});
+}
+
+TEST_F(ArrayElementwiseOpTest, PowF32SubnormalOperandsLarge) {
+  if (!test::DeviceTypeIs(test::kCpu)) {
+    GTEST_SKIP() << "Subnormal flushing is specific to the CPU backend.";
+  }
+  XlaBuilder builder(TestName());
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  constexpr float kSub = std::numeric_limits<float>::min() / 2;
+  constexpr float kTiny = std::numeric_limits<float>::denorm_min();
+  auto bits = [](float value) { return absl::bit_cast<uint32_t>(value); };
+
+  constexpr std::array<float, 7> kLhsCases = {kSub,  kTiny, kSub, -kSub,
+                                              -kSub, 2.0f,  -2.0f};
+  constexpr std::array<float, 7> kRhsCases = {0.5f,  0.3f,  -0.5f, 3.0f,
+                                              -3.0f, kTiny, kSub};
+  const std::array<uint32_t, 7> expected_cases = {
+      bits(0.0f),  bits(0.0f), bits(kInf), bits(-0.0f),
+      bits(-kInf), bits(1.0f), bits(1.0f)};
+
+  // Exceed the 4096-element threshold (with a non-multiple SIMD tail) so both
+  // vectorized emitters and YNNPACK fusions are exercised on CPU.
+  constexpr int kNumElements = 4103;
+  std::vector<float> lhs_vals(kNumElements);
+  std::vector<float> rhs_vals(kNumElements);
+  std::vector<uint32_t> expected_vals(kNumElements);
+  for (int i = 0; i < kNumElements; ++i) {
+    const int k = i % kLhsCases.size();
+    lhs_vals[i] = kLhsCases[k];
+    rhs_vals[i] = kRhsCases[k];
+    expected_vals[i] = expected_cases[k];
+  }
+
+  const Literal lhs_literal = LiteralUtil::CreateR1<float>(lhs_vals);
+  const Literal rhs_literal = LiteralUtil::CreateR1<float>(rhs_vals);
+  auto lhs = Parameter(&builder, 0, lhs_literal.shape(), "lhs");
+  auto rhs = Parameter(&builder, 1, rhs_literal.shape(), "rhs");
+  BitcastConvertType(Pow(lhs, rhs), U32);
+
+  ComputeAndCompareR1<uint32_t>(&builder, expected_vals,
+                                {&lhs_literal, &rhs_literal});
+}
+
 TEST_F(ArrayElementwiseOpTest, PowC64s) {
   SetFastMathDisabled(true);
   XlaBuilder builder(TestName());
@@ -1888,6 +1984,37 @@ TEST_F(ArrayElementwiseOpTest, PowC64s) {
                                      {0, 0},
                                  },
                                  {}, error_spec_);
+}
+
+TEST_F(ArrayElementwiseOpTest, PowC64sZeroBaseComplexExponent) {
+  // TODO: Enable on GPU once MLIR's ComplexToStandard lowering of complex.pow
+  // also returns 0 for a zero base and an exponent with a positive real part
+  // and a nonzero imaginary part.
+  if (!test::DeviceTypeIsOneOf({test::kCpu, test::kInterpreter})) {
+    GTEST_SKIP();
+  }
+  // Use parameters so that the power is computed at runtime, not folded.
+  SetFastMathDisabled(true);
+  XlaBuilder builder(TestName());
+  XlaOp lhs;
+  XlaOp rhs;
+  auto lhs_data = CreateR1Parameter<complex64>(
+      {0.0f, 0.0f, {-0.0f, 0.0f}, 0.0f, 0.0f, 2.0f}, 0, "lhs", &builder, &lhs);
+  auto rhs_data = CreateR1Parameter<complex64>(
+      {{0.78f, 0.15f}, {2.0f, 1.0f}, {0.5f, -2.0f}, 0.5f, 0.0f, {1.0f, 1.0f}},
+      1, "rhs", &builder, &rhs);
+  Pow(lhs, rhs);
+
+  ComputeAndCompareR1<complex64>(&builder,
+                                 {
+                                     {0, 0},
+                                     {0, 0},
+                                     {0, 0},
+                                     {0, 0},
+                                     {1, 0},
+                                     {1.53847780, 1.27792255},
+                                 },
+                                 {&lhs_data, &rhs_data}, error_spec_);
 }
 
 TEST_F(ArrayElementwiseOpTest, PowZeroElementF32s) {

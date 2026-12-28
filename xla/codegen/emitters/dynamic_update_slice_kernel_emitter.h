@@ -29,7 +29,6 @@ limitations under the License.
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/codegen/hlo_fusion_spec.h"
 #include "xla/codegen/kernel_emitter.h"
-#include "xla/codegen/kernel_spec.h"
 #include "xla/codegen/mlir_kernel_source.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -55,7 +54,8 @@ class DynamicUpdateSliceKernelEmitter final
       const BufferAssignment* buffer_assignment,
       KernelArguments::BufferAlignment buffer_alignment,
       WorkDimensions work_dimensions, absl::string_view entry_function_name,
-      BackendKind backend_kind);
+      BackendKind backend_kind,
+      KernelArguments::Options kernel_arguments_options = {});
 
   absl::string_view name() const final {
     return "dynamic_update_slice_kernel_emitter";
@@ -74,7 +74,6 @@ class DynamicUpdateSliceKernelEmitter final
  private:
   IndexingMap ComputeWorkItemIdToInputIndexing(
       mlir::MLIRContext* mlir_context) const;
-  absl::StatusOr<KernelSpec> GetKernelSpec() const;
 
   absl::Status EmitEntryFunction(
       const emitters::PartitionedComputations& computations,
@@ -95,6 +94,7 @@ class DynamicUpdateSliceKernelEmitter final
   WorkDimensions work_dimensions_;
   std::string entry_function_name_;
   BackendKind backend_kind_;
+  KernelArguments::Options kernel_arguments_options_;
 };
 
 }  // namespace xla::emitters

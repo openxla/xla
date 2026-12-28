@@ -594,7 +594,7 @@ sycl_library(
         ":onemkl_util_headers",
         ":sycl_matmul_utils",
         ":sycl_platform_id",
-        "//xla/service/gpu:matmul_utils",
+        "//xla/backends/gpu/libraries/cublas:gemm_config",
         "//xla/stream_executor:blas",
         "//xla/stream_executor:device_address",
         "//xla/stream_executor:plugin_registry",
@@ -658,7 +658,7 @@ sycl_library(
     ],
     deps = [
         ":onemkl_util_headers",
-        "//xla/service/gpu:matmul_utils",
+        "//xla/backends/gpu/libraries/cublas:gemm_config",
         "//xla/stream_executor:stream_executor_h",
         "//xla/stream_executor/gpu:gpu_blas_lt",
         "@com_google_absl//absl/base",
@@ -698,6 +698,7 @@ sycl_library(
         "oneapi-only",
     ],
     deps = [
+        ":sycl_gpu_runtime",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
         "//xla/tsl/mkl:onednn",
@@ -705,9 +706,15 @@ sycl_library(
         "//xla/tsl/platform:logging",
         "//xla/tsl/protobuf:dnn_proto_cc",
         "//xla/tsl/util:env_var",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/synchronization",
+        "@local_config_sycl//sycl:sycl_headers",
         "@tsl//tsl/platform:str_util",
     ],
 )
@@ -782,7 +789,7 @@ sycl_library(
     deps = [
         ":onednn_util",
         "//xla:xla_data_proto_cc",
-        "//xla/service/gpu:matmul_utils",
+        "//xla/backends/gpu/libraries/cublas:gemm_config",
         "//xla/stream_executor:device_address",
         "//xla/tsl/platform:statusor",
         "@com_google_absl//absl/status",
@@ -846,6 +853,7 @@ sycl_library(
     ],
     deps = [
         ":onednn_util",
+        ":sycl_gpu_runtime",
         "//xla:shape_util",
         "//xla:util",
         "//xla:xla_data_proto_cc",
@@ -899,15 +907,40 @@ sycl_library(
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
         "//xla/backends/gpu/ffi",
+        "//xla/backends/gpu/libraries/cub:cub_support_utils",
         "//xla/ffi",
         "//xla/ffi:ffi_api",
-        "//xla/service/gpu:cublas_cudnn",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
     ],
     alwayslink = True,
+)
+
+xla_test(
+    name = "sycl_conv_utils_test",
+    srcs = ["sycl_conv_utils_test.cc"],
+    backends = INTEL_GPU_DEFAULT_BACKENDS,
+    tags = [
+        "gpu",
+        "oneapi-only",
+    ],
+    deps = [
+        ":sycl_conv_utils",
+        ":sycl_platform_id",
+        "//xla/stream_executor:device_address",
+        "//xla/stream_executor:dnn",
+        "//xla/stream_executor:platform",
+        "//xla/stream_executor:platform_manager",
+        "//xla/stream_executor:stream",
+        "//xla/stream_executor:stream_executor_h",
+        "//xla/tsl/protobuf:dnn_proto_cc",
+        "@com_google_absl//absl/cleanup",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
+    ],
 )
 
 xla_test(

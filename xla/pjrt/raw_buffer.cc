@@ -20,7 +20,6 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "absl/base/attributes.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
@@ -45,6 +44,7 @@ limitations under the License.
 #include "xla/tsl/concurrency/async_value.h"
 #include "xla/tsl/concurrency/async_value_ref.h"
 #include "xla/tsl/concurrency/ref_count.h"
+#include "xla/tsl/util/no_cfi_call.h"
 
 namespace xla {
 
@@ -106,35 +106,14 @@ const PJRT_ExternalDmaAccess_FunctionTable kBuiltinExternalDmaAccessVtable = {
     },
 };
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI void DestroyCApiExternalDmaAccess(
-    PJRT_ExternalDmaAccess* access) {
-  access->vtable->destroy(access);
-}
-
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI PJRT_Error* GetCApiExternalDmaAccessInfo(
-    const PJRT_ExternalDmaAccess* access, int* fd, uint64_t* offset,
-    uint64_t* size) {
-  return access->vtable->get_info(access, fd, offset, size);
-}
-
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI PJRT_Error* GetCApiExternalDmaAccessRegionId(
-    const PJRT_ExternalDmaAccess* access, uint64_t* region_id) {
-  return access->vtable->get_region_id(access, region_id);
-}
-
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI void InvokeAllocationEventCallback(
-    void (*callback)(PJRT_Error*, void*), PJRT_Error* status, void* user_data) {
-  callback(status, user_data);
-}
-
 // An external DMA access obtained from a plugin through the C function table.
 class CApiExternalDmaAccess : public PjRtRawBufferInterface::ExternalDmaAccess {
  public:
   CApiExternalDmaAccess(PjRtRawBufferInterface::ExternalDmaInfo info,
                         PJRT_ExternalDmaAccess access)
       : ExternalDmaAccess(info), access_(access) {}
-  ABSL_ATTRIBUTE_NO_SANITIZE_CFI ~CApiExternalDmaAccess() override {
-    access_.vtable->destroy(&access_);
+  ~CApiExternalDmaAccess() override {
+    tsl::NoCfiCall(access_.vtable->destroy, &access_);
   }
 
  private:
@@ -232,7 +211,8 @@ void PjRtRawBuffer::ScheduleCopySliceTo(
 
 void PjRtRawBuffer::ScheduleUpdateSlice(
     PjRtDeviceEventRefVector transfer_dependency_events,
-    const StridedGather& gather, PjRtRawBufferRef src_raw_buffer,
+    PjRtDeviceEventRefVector control_deps, const StridedGather& gather,
+    PjRtRawBufferRef src_raw_buffer,
     PjRtDeviceEventPromiseRef definition_event_promise,
     PjRtDeviceEventPromiseRef src_usage_event_promise) {
   absl::Status status =
@@ -426,7 +406,7 @@ const PJRT_RawBuffer_FunctionTable PjRtRawBuffer::kRawBufferVtable = {
     /*schedule_copy_to=*/
     +[](PJRT_RawBuffer* src_buffer,
         PJRT_DeviceEventVector* transfer_dependency_events,
-        PJRT_RawBuffer* dst_buffer,
+        PJRT_DeviceEventVector* control_deps, PJRT_RawBuffer* dst_buffer,
         PJRT_DeviceEventPromise* definition_event_promise,
         PJRT_DeviceEventPromise* src_usage_event_promise,
         void (*allocation_event_callback)(PJRT_Error* status, void* user_data),
@@ -444,18 +424,25 @@ const PJRT_RawBuffer_FunctionTable PjRtRawBuffer::kRawBufferVtable = {
               ? absl::AnyInvocable<void(absl::Status) &&>()
               : [allocation_event_callback,
                  allocation_event_user_data](absl::Status status) {
-                  InvokeAllocationEventCallback(allocation_event_callback,
-                                                pjrt::StatusToPjRtError(status),
-                                                allocation_event_user_data);
+                  tsl::NoCfiCall(allocation_event_callback,
+                                 pjrt::StatusToPjRtError(status),
+                                 allocation_event_user_data);
                 };
 
-      if (transfer_dependency_events != nullptr) {
-        PjRtDeviceEventRefVector cpp_deps =
-            PjRtDeviceEventRefVector::MoveFromC(transfer_dependency_events);
-        cpp_src->ScheduleCopyTo(std::move(cpp_deps), tsl::FormRef(cpp_dst),
-                                std::move(cpp_def_promise),
-                                std::move(cpp_usage_promise),
-                                std::move(cpp_allocation_event));
+      if (transfer_dependency_events != nullptr || control_deps != nullptr) {
+        PjRtDeviceEventRefVector cpp_deps;
+        if (transfer_dependency_events != nullptr) {
+          cpp_deps =
+              PjRtDeviceEventRefVector::MoveFromC(transfer_dependency_events);
+        }
+        PjRtDeviceEventRefVector cpp_control_deps;
+        if (control_deps != nullptr) {
+          cpp_control_deps = PjRtDeviceEventRefVector::MoveFromC(control_deps);
+        }
+        cpp_src->ScheduleCopyTo(
+            std::move(cpp_deps), std::move(cpp_control_deps),
+            tsl::FormRef(cpp_dst), std::move(cpp_def_promise),
+            std::move(cpp_usage_promise), std::move(cpp_allocation_event));
       } else {
         cpp_src->CopyTo(tsl::FormRef(cpp_dst), std::move(cpp_def_promise),
                         std::move(cpp_usage_promise),
@@ -482,58 +469,54 @@ PjRtRawBuffer::AcquireExternalDmaAccess() {
       "External DMA is not supported by this PjRtRawBuffer."));
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::StatusOr<PjRtDeviceEventRef>
+absl::StatusOr<PjRtDeviceEventRef>
 PjRtRawBufferInterface::CopyRawHostToDeviceAndReturnEvent(
     const void* src, int64_t offset, int64_t transfer_size,
     PjRtDeviceEventRefVector dependencies) {
   PJRT_DeviceEvent device_event;
-  PJRT_Error* error = vtable->copy_raw_host_to_device_and_return_event(
-      this, src, offset, transfer_size, &dependencies.ToC(), &device_event);
+  PJRT_Error* error = tsl::NoCfiCall(
+      vtable->copy_raw_host_to_device_and_return_event, this, src, offset,
+      transfer_size, &dependencies.ToC(), &device_event);
   if (error != nullptr) {
     return pjrt::PjrtErrorToStatus(error);
   }
   return PjRtDeviceEventRef::TakeRef(PjRtDeviceEventPtr(device_event));
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::StatusOr<PjRtDeviceEventRef>
+absl::StatusOr<PjRtDeviceEventRef>
 PjRtRawBufferInterface::CopyRawDeviceToHostAndReturnEvent(
     void* dst, int64_t offset, int64_t transfer_size,
     PjRtDeviceEventRefVector dependencies) {
   PJRT_DeviceEvent device_event;
-  PJRT_Error* error = vtable->copy_raw_device_to_host_and_return_event(
-      this, dst, offset, transfer_size, &dependencies.ToC(), &device_event);
+  PJRT_Error* error = tsl::NoCfiCall(
+      vtable->copy_raw_device_to_host_and_return_event, this, dst, offset,
+      transfer_size, &dependencies.ToC(), &device_event);
   if (error != nullptr) {
     return pjrt::PjrtErrorToStatus(error);
   }
   return PjRtDeviceEventRef::TakeRef(PjRtDeviceEventPtr(device_event));
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI void*
-PjRtRawBufferInterface::OpaqueDeviceMemoryDataPointer() const {
-  return vtable->opaque_device_memory_data_pointer(this);
+void* PjRtRawBufferInterface::OpaqueDeviceMemoryDataPointer() const {
+  return tsl::NoCfiCall(vtable->opaque_device_memory_data_pointer, this);
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI void PjRtRawBufferInterface::AddRef() {
-  vtable->inc_ref(this);
+void PjRtRawBufferInterface::AddRef() { tsl::NoCfiCall(vtable->inc_ref, this); }
+
+void PjRtRawBufferInterface::DropRef() {
+  tsl::NoCfiCall(vtable->dec_ref, this);
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI void PjRtRawBufferInterface::DropRef() {
-  vtable->dec_ref(this);
+PjRtMemorySpace* PjRtRawBufferInterface::memory_space() const {
+  return PjRtMemorySpace::FromC(tsl::NoCfiCall(vtable->get_memory_space, this));
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI PjRtMemorySpace*
-PjRtRawBufferInterface::memory_space() const {
-  return PjRtMemorySpace::FromC(vtable->get_memory_space(this));
+void* PjRtRawBufferInterface::GetHostPointer() const {
+  return tsl::NoCfiCall(vtable->get_host_pointer, this);
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI void* PjRtRawBufferInterface::GetHostPointer()
-    const {
-  return vtable->get_host_pointer(this);
-}
-
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI size_t
-PjRtRawBufferInterface::GetOnDeviceSizeInBytes() const {
-  return vtable->get_on_device_size_in_bytes(this);
+size_t PjRtRawBufferInterface::GetOnDeviceSizeInBytes() const {
+  return tsl::NoCfiCall(vtable->get_on_device_size_in_bytes, this);
 }
 
 Future<> PjRtRawBufferInterface::CopyRawHostToDevice(const void* src,
@@ -551,24 +534,25 @@ Future<> PjRtRawBufferInterface::CopyRawDeviceToHost(void* dst, int64_t offset,
   return ConvertEventToFuture(std::move(event));
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI bool PjRtRawBufferInterface::is_mutable() const {
-  return vtable->is_mutable(this);
+bool PjRtRawBufferInterface::is_mutable() const {
+  return tsl::NoCfiCall(vtable->is_mutable, this);
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::StatusOr<PjRtDeviceEventRef>
+absl::StatusOr<PjRtDeviceEventRef>
 PjRtRawBufferInterface::MakeAllocationReadyEvent() {
   PJRT_DeviceEvent device_event;
-  PJRT_Error* error = vtable->make_allocation_ready_event(this, &device_event);
+  PJRT_Error* error =
+      tsl::NoCfiCall(vtable->make_allocation_ready_event, this, &device_event);
   if (error != nullptr) {
     return pjrt::PjrtErrorToStatus(error);
   }
   return PjRtDeviceEventRef::TakeRef(PjRtDeviceEventPtr(device_event));
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI PjRtDeviceEventPtr
-PjRtRawBufferInterface::GetRawBufferAsyncValue() {
+PjRtDeviceEventPtr PjRtRawBufferInterface::GetRawBufferAsyncValue() {
   PJRT_DeviceEvent device_event;
-  PJRT_Error* error = vtable->get_raw_buffer_async_value(this, &device_event);
+  PJRT_Error* error =
+      tsl::NoCfiCall(vtable->get_raw_buffer_async_value, this, &device_event);
   if (error != nullptr) {
     LOG(FATAL) << "Failed to get raw buffer async value: "
                << pjrt::PjrtErrorToStatus(error);
@@ -576,10 +560,11 @@ PjRtRawBufferInterface::GetRawBufferAsyncValue() {
   return PjRtDeviceEventPtr(device_event);
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::StatusOr<PjRtRawBufferRef>
-PjRtRawBufferInterface::Slice(int64_t offset, int64_t size) {
+absl::StatusOr<PjRtRawBufferRef> PjRtRawBufferInterface::Slice(int64_t offset,
+                                                               int64_t size) {
   PJRT_RawBuffer* sliced_c_buffer;
-  PJRT_Error* error = vtable->slice(this, offset, size, &sliced_c_buffer);
+  PJRT_Error* error =
+      tsl::NoCfiCall(vtable->slice, this, offset, size, &sliced_c_buffer);
   if (error != nullptr) {
     return pjrt::PjrtErrorToStatus(error);
   }
@@ -590,7 +575,6 @@ PjRtRawBufferInterface::Slice(int64_t offset, int64_t size) {
   return tsl::TakeRef(static_cast<PjRtRawBuffer*>(sliced_c_buffer));
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 tsl::AsyncValueRef<PjRtRawBufferInterface::ExternalDmaAccess>
 PjRtRawBufferInterface::AcquireExternalDmaAccess() {
   // Plugins built before this slot was appended have a shorter table.
@@ -601,7 +585,8 @@ PjRtRawBufferInterface::AcquireExternalDmaAccess() {
         "External DMA is not supported by this PJRT plugin."));
   }
   PJRT_ExternalDmaAccess c_access;
-  PJRT_Error* error = vtable->acquire_external_dma_access(this, &c_access);
+  PJRT_Error* error =
+      tsl::NoCfiCall(vtable->acquire_external_dma_access, this, &c_access);
   if (error != nullptr) {
     return tsl::MakeErrorAsyncValueRef(pjrt::PjrtErrorToStatus(error));
   }
@@ -613,20 +598,21 @@ PjRtRawBufferInterface::AcquireExternalDmaAccess() {
 
   // The access is destroyed exactly once: right away on error, otherwise when
   // the last reference to `result` is dropped.
-  PjRtDeviceEventPtr event(c_access.vtable->get_event(&c_access));
+  PjRtDeviceEventPtr event(
+      tsl::NoCfiCall(c_access.vtable->get_event, &c_access));
   auto result = tsl::MakeUnconstructedAsyncValueRef<CApiExternalDmaAccess>();
   event.AndThen([result, c_access, event]() mutable {
     if (auto error = event.GetErrorIfPresent();
         error.has_value() && !error->ok()) {
-      DestroyCApiExternalDmaAccess(&c_access);
+      tsl::NoCfiCall(c_access.vtable->destroy, &c_access);
       result.SetError(*error);
       return;
     }
     ExternalDmaInfo info;
-    if (PJRT_Error* error = GetCApiExternalDmaAccessInfo(
-            &c_access, &info.fd, &info.offset, &info.size);
+    if (PJRT_Error* error = tsl::NoCfiCall(c_access.vtable->get_info, &c_access,
+                                           &info.fd, &info.offset, &info.size);
         error != nullptr) {
-      DestroyCApiExternalDmaAccess(&c_access);
+      tsl::NoCfiCall(c_access.vtable->destroy, &c_access);
       result.SetError(pjrt::PjrtErrorToStatus(error));
       return;
     }
@@ -634,10 +620,10 @@ PjRtRawBufferInterface::AcquireExternalDmaAccess() {
             PJRT_STRUCT_SIZE(PJRT_ExternalDmaAccess_FunctionTable,
                              get_region_id) &&
         c_access.vtable->get_region_id != nullptr) {
-      if (PJRT_Error* error =
-              GetCApiExternalDmaAccessRegionId(&c_access, &info.region_id);
+      if (PJRT_Error* error = tsl::NoCfiCall(c_access.vtable->get_region_id,
+                                             &c_access, &info.region_id);
           error != nullptr) {
-        DestroyCApiExternalDmaAccess(&c_access);
+        tsl::NoCfiCall(c_access.vtable->destroy, &c_access);
         result.SetError(pjrt::PjrtErrorToStatus(error));
         return;
       }
@@ -661,10 +647,9 @@ PjRtRawBufferInterface::MultiSlice(absl::Span<const SliceInfo> slices) {
   return results;
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI static void
-RawBufferInterfaceScheduleCopyToHelper(
+static void RawBufferInterfaceScheduleCopyToHelper(
     PjRtRawBufferInterface* src, PJRT_DeviceEventVector* c_deps,
-    PjRtRawBufferRef dst_raw_buffer,
+    PJRT_DeviceEventVector* c_control_deps, PjRtRawBufferRef dst_raw_buffer,
     PjRtDeviceEventPromiseRef definition_event_promise,
     PjRtDeviceEventPromiseRef src_usage_event_promise,
     absl::AnyInvocable<void(absl::Status) &&> allocation_event) {
@@ -672,10 +657,10 @@ RawBufferInterfaceScheduleCopyToHelper(
   PJRT_RawBuffer* c_dst = dst_raw_buffer.get();
 
   PJRT_DeviceEventPromise* c_def_promise = definition_event_promise.get();
-  c_def_promise->vtable->inc_ref(c_def_promise);
+  tsl::NoCfiCall(c_def_promise->vtable->inc_ref, c_def_promise);
 
   PJRT_DeviceEventPromise* c_usage_promise = src_usage_event_promise.get();
-  c_usage_promise->vtable->inc_ref(c_usage_promise);
+  tsl::NoCfiCall(c_usage_promise->vtable->inc_ref, c_usage_promise);
 
   absl::AnyInvocable<void(absl::Status) &&>* cb = nullptr;
   void (*c_callback)(PJRT_Error*, void*) = nullptr;
@@ -694,8 +679,8 @@ RawBufferInterfaceScheduleCopyToHelper(
     };
   }
 
-  vtable->schedule_copy_to(src, c_deps, c_dst, c_def_promise, c_usage_promise,
-                           c_callback, cb);
+  tsl::NoCfiCall(vtable->schedule_copy_to, src, c_deps, c_control_deps, c_dst,
+                 c_def_promise, c_usage_promise, c_callback, cb);
 }
 
 void PjRtRawBufferInterface::CopyTo(
@@ -704,21 +689,21 @@ void PjRtRawBufferInterface::CopyTo(
     PjRtDeviceEventPromiseRef src_usage_event_promise,
     absl::AnyInvocable<void(absl::Status) &&> allocation_event) {
   RawBufferInterfaceScheduleCopyToHelper(
-      this, /*c_deps=*/nullptr, std::move(dst_raw_buffer),
-      std::move(definition_event_promise), std::move(src_usage_event_promise),
-      std::move(allocation_event));
+      this, /*c_deps=*/nullptr, /*c_control_deps=*/nullptr,
+      std::move(dst_raw_buffer), std::move(definition_event_promise),
+      std::move(src_usage_event_promise), std::move(allocation_event));
 }
 
 void PjRtRawBufferInterface::ScheduleCopyTo(
     PjRtDeviceEventRefVector transfer_dependency_events,
-    PjRtRawBufferRef dst_raw_buffer,
+    PjRtDeviceEventRefVector control_deps, PjRtRawBufferRef dst_raw_buffer,
     PjRtDeviceEventPromiseRef definition_event_promise,
     PjRtDeviceEventPromiseRef src_usage_event_promise,
     absl::AnyInvocable<void(absl::Status) &&> allocation_event) {
   RawBufferInterfaceScheduleCopyToHelper(
-      this, &transfer_dependency_events.ToC(), std::move(dst_raw_buffer),
-      std::move(definition_event_promise), std::move(src_usage_event_promise),
-      std::move(allocation_event));
+      this, &transfer_dependency_events.ToC(), &control_deps.ToC(),
+      std::move(dst_raw_buffer), std::move(definition_event_promise),
+      std::move(src_usage_event_promise), std::move(allocation_event));
 }
 
 void PjRtRawBufferInterface::DecrefAfter(PjRtDeviceEventRefVector events) {
@@ -757,14 +742,15 @@ void PjRtRawBufferInterface::ScheduleCopySliceTo(
 
 void PjRtRawBufferInterface::ScheduleUpdateSlice(
     PjRtDeviceEventRefVector transfer_dependency_events,
-    const StridedGather& gather, PjRtRawBufferRef src_raw_buffer,
+    PjRtDeviceEventRefVector control_deps, const StridedGather& gather,
+    PjRtRawBufferRef src_raw_buffer,
     PjRtDeviceEventPromiseRef definition_event_promise,
     PjRtDeviceEventPromiseRef src_usage_event_promise) {
   if (auto* cpp_buf = down_cast<PjRtRawBuffer>()) {
-    cpp_buf->ScheduleUpdateSlice(std::move(transfer_dependency_events), gather,
-                                 std::move(src_raw_buffer),
-                                 std::move(definition_event_promise),
-                                 std::move(src_usage_event_promise));
+    cpp_buf->ScheduleUpdateSlice(
+        std::move(transfer_dependency_events), std::move(control_deps), gather,
+        std::move(src_raw_buffer), std::move(definition_event_promise),
+        std::move(src_usage_event_promise));
     return;
   }
   absl::Status status =

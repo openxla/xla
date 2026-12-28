@@ -24,6 +24,8 @@ limitations under the License.
 #include <optional>
 #include <utility>
 
+#include "absl/base/attributes.h"
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
@@ -33,6 +35,7 @@ limitations under the License.
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/Region.h"
 #include "mlir/IR/SymbolTable.h"
+#include "mlir/IR/Types.h"
 #include "mlir/IR/Value.h"
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/LogicalResult.h"
@@ -87,6 +90,8 @@ struct InterpreterOptions {
   // nullptr treats the op as unsupported with no fallback to the global
   // registry.
   OpLookupFn op_lookup = nullptr;
+  // Bitwidth used to store MLIR `index` values (`int32_t` or `int64_t`).
+  IndexBitWidth index_bitwidth = IndexBitWidth::k64;
 };
 
 class InterpreterState {
@@ -95,28 +100,57 @@ class InterpreterState {
                    InterpreterOptions options);
 
   void Step() {
-    if (remaining_steps_ == 0) {
-      AddFailure("maximum number of steps exceeded");
+    if (remaining_steps_ <= 0) {
+      AddFailure(
+          absl::ResourceExhaustedError("maximum number of steps exceeded"));
       return;
     }
     --remaining_steps_;
   }
+  // Records a failure status. Requires `!status.ok()`. Preserves the first
+  // recorded failure across unwinds, while invoking `options_.error_handler` on
+  // every call. The deprecated string overload records `absl::UnknownError`.
+  // `GetFailure()` returns `absl::OkStatus()` if no failure has occurred.
+  void AddFailure(const absl::Status& status);
+  ABSL_DEPRECATED("Use AddFailure(const absl::Status&) instead.")
   void AddFailure(llvm::StringRef failure);
-  bool HasFailure() const { return failed_; }
+  bool HasFailure() const { return !failure_status_.ok(); }
+  const absl::Status& GetFailure() const { return failure_status_; }
   void CheckSuccess(LogicalResult result, llvm::StringRef failure) {
     if (!result.succeeded()) {
-      AddFailure(failure);
+      AddFailure(absl::UnknownError(failure));
     }
   }
 
   InterpreterScope* GetTopScope() { return top_scope_; }
   const mlir::SymbolTable& GetSymbols() const { return symbols_; }
-  const InterpreterOptions& GetOptions() { return options_; }
+  const InterpreterOptions& GetOptions() const { return options_; }
+
+  template <class Fn>
+  auto DispatchScalarType(mlir::Type ty, Fn&& functor) const {
+    return interpreter::DispatchScalarType(ty, options_.index_bitwidth,
+                                           std::forward<Fn>(functor));
+  }
+
+  InterpreterValue MakeTensor(mlir::Type element_type,
+                              SmallVector<int64_t> shape) const {
+    return InterpreterValue::MakeTensor(element_type, std::move(shape),
+                                        options_.index_bitwidth);
+  }
+
+  // Creates an `index` scalar using `options_.index_bitwidth`. Truncates
+  // `value` to `int32_t` (modulo 2^32) when `index_bitwidth` is `k32`.
+  InterpreterValue MakeIndex(int64_t value) const {
+    if (options_.index_bitwidth == IndexBitWidth::k32) {
+      return InterpreterValue{static_cast<int32_t>(value)};
+    }
+    return InterpreterValue{value};
+  }
 
  private:
   const mlir::SymbolTable& symbols_;
   InterpreterScope* top_scope_ = nullptr;
-  bool failed_ = false;
+  absl::Status failure_status_;
   InterpreterOptions options_;
   int64_t remaining_steps_ = std::numeric_limits<int64_t>::max();
 
@@ -142,7 +176,11 @@ class InterpreterScope {
   }
   ~InterpreterScope();
 
-  void Set(Value v, InterpreterValue iv) { values_[v] = std::move(iv); }
+  // Binds `v` to `iv` in this scope. Validates that `index` (including shaped
+  // and tuple-nested `index`) values match
+  // `InterpreterOptions::index_bitwidth`; on mismatch, records an
+  // `absl::InternalError` failure on `InterpreterState` without binding `v`.
+  void Set(Value v, InterpreterValue iv);
 
   const InterpreterValue& Get(Value v) {
     auto ret = values_.find(v);

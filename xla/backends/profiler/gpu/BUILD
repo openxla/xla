@@ -27,6 +27,7 @@ load(
     "if_google",
     "internal_visibility",
 )
+load("//xla/tsl/platform:build_config.bzl", "tf_proto_library")
 load("//xla/tsl/platform:rules_cc.bzl", "cc_library")
 load("//xla/tsl/platform/default:cuda_build_defs.bzl", "if_cuda_is_configured", "if_cuda_newer_than")
 
@@ -89,6 +90,7 @@ cc_library(
     deps = [
         ":rocm_collector",
         ":rocm_tracer",
+        ":rocm_tracer_options_utils",
         ":rocm_tracer_utils",
         "//xla:debug_options_flags",
         "//xla/stream_executor/rocm:roctracer_wrapper",
@@ -97,6 +99,7 @@ cc_library(
         "//xla/tsl/profiler/backends/cpu:annotation_stack",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/strings",
         "@tsl//tsl/profiler/lib:profiler_factory",
         "@tsl//tsl/profiler/lib:profiler_interface",
@@ -158,7 +161,11 @@ cc_library(
 
 xla_cc_test(
     name = "cuda_version_variants_test",
-    srcs = ["cuda_version_variants_test.cc"],
+    srcs = ["cuda_version_variants_test.cc"] + if_cuda_newer_than(
+        "12_3",
+        ["cuda_version_variants_12030_newer_test.cc"],
+        ["cuda_version_variants_12030_older_test.cc"],
+    ),
     tags = [
         "cuda-only",
         "gpu",
@@ -308,6 +315,7 @@ xla_test(
         ":cupti_error_manager",
         ":cupti_interface",
         ":cupti_tracer",
+        ":cupti_tracer_options_utils",
         ":cupti_wrapper",
         ":mock_cupti",
         "//xla/stream_executor/cuda:cuda_graph_annotation_registry",
@@ -323,6 +331,7 @@ xla_test(
         "@local_config_cuda//cuda:cuda_headers",
         "@local_config_cuda//cuda:cupti_headers",
         "@tsl//tsl/profiler/lib:scoped_annotation",
+        "@tsl//tsl/profiler/protobuf:profiler_options_proto_cc",
         "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
     ],
 )
@@ -549,11 +558,16 @@ cc_library(
     hdrs = ["rocm_tracer_utils.h"],
     visibility = ["//visibility:public"],
     deps = [
+        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:node_hash_set",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/types:span",
@@ -566,6 +580,10 @@ xla_cc_test(
     srcs = ["rocm_tracer_utils_test.cc"],
     deps = [
         ":rocm_tracer_utils",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -640,6 +658,7 @@ cc_library(
         "@local_config_rocm//rocm:rocm_headers",  # buildcleaner: keep
         "@local_config_rocm//rocm:rocprofiler_sdk",  # buildcleaner: keep
         "@tsl//tsl/platform:abi",
+        "@tsl//tsl/platform:platform_port",
         "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
     ],
 )
@@ -656,19 +675,23 @@ cc_library(
         ":rocm_collector",
         ":rocm_tracer_utils",
         "//xla/stream_executor/rocm:roctracer_wrapper",
+        "//xla/tsl/platform:env",
         "//xla/tsl/platform:errors",
         "//xla/tsl/profiler/backends/cpu:annotation_stack",
+        "@com_google_absl//absl/base",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/types:span",
+        "@local_config_rocm//rocm:hip_runtime",  # buildcleaner: keep
         "@local_config_rocm//rocm:rocm_headers",  # buildcleaner: keep
         "@local_config_rocm//rocm:rocprofiler_sdk",  # buildcleaner: keep
         "@tsl//tsl/platform:abi",
@@ -685,6 +708,7 @@ xla_test(
         ":rocm_collector",
         ":rocm_tracer",
         ":rocm_tracer_utils",
+        "//xla/tsl/platform:env",
         "//xla/tsl/platform:env_time",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/container:flat_hash_map",
@@ -700,6 +724,32 @@ xla_test(
         "@local_config_rocm//rocm:rocm_headers",
         "@local_config_rocm//rocm:rocprofiler_sdk",  # buildcleaner: keep
         "@local_config_rocm//rocm:rocprofiler_sdk_roctx",  # buildcleaner: keep
+        "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
+    ],
+)
+
+xla_test(
+    name = "device_tracer_rocm_test",
+    size = "small",
+    srcs = ["device_tracer_rocm_test.cc"],
+    backends = AMD_GPU_DEFAULT_BACKENDS,
+    tags = ["rocm-only"],
+    deps = [
+        ":device_tracer_rocm",
+        "//xla:debug_options_flags",
+        "//xla/stream_executor/rocm:rocm_status",
+        "//xla/tsl/util:command_line_flags",
+        "@com_google_absl//absl/cleanup",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest_main",
+        "@local_config_rocm//rocm:hip",  # buildcleaner: keep
+        "@local_config_rocm//rocm:rocm_headers",
+        "@tsl//tsl/profiler/lib:profiler_interface",
+        "@tsl//tsl/profiler/protobuf:profiler_options_proto_cc",
         "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
     ],
 )
@@ -1097,5 +1147,37 @@ cc_library(
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/strings",
         "@local_config_cuda//cuda:cuda_headers",
+    ],
+)
+
+tf_proto_library(
+    name = "gpu_kernel_launch_proto",
+    srcs = ["gpu_kernel_launch.proto"],
+    make_default_target_header_only = True,
+)
+
+cc_library(
+    name = "kernel_details_parser",
+    srcs = ["kernel_details_parser.cc"],
+    hdrs = ["kernel_details_parser.h"],
+    deps = [
+        ":gpu_kernel_launch_proto_cc",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/functional:function_ref",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+xla_cc_test(
+    name = "kernel_details_parser_test",
+    srcs = ["kernel_details_parser_test.cc"],
+    deps = [
+        ":gpu_kernel_launch_proto_cc",
+        ":kernel_details_parser",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
     ],
 )

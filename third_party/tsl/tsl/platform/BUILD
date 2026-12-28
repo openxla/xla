@@ -908,6 +908,7 @@ cc_library(
     hdrs = ["ml_dtypes.h"],
     compatible_with = get_compatible_with_portable(),
     deps = [
+        "@ml_dtypes_py//ml_dtypes:complex_types",
         "@ml_dtypes_py//ml_dtypes:float8",
         "@ml_dtypes_py//ml_dtypes:intn",
         "@ml_dtypes_py//ml_dtypes:mxfloat",
@@ -1155,6 +1156,7 @@ tsl_cc_test(
     deps = [
         ":random",
         "@com_google_googletest//:gtest_main",
+        "@xla//xla/tsl/platform:env",
         "@xla//xla/tsl/platform:test",
         "@xla//xla/tsl/platform:types",
     ],

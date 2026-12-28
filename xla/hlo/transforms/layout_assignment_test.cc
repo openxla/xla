@@ -1661,6 +1661,86 @@ ENTRY %PreserveMemorySpaceOnlyLayout {
             Layout::kHostMemorySpace);
 }
 
+TEST_F(LayoutAssignmentTest, PreserveMemorySpaceOnlyAutoLayoutWithAliasing) {
+  const char* module_str = R"(
+HloModule test_module,
+  entry_computation_layout={(f32[16,1024,2,1]{:S(16)}, f32[16,1024,2,1]{:S(18)}, f32[16,1024,2,1]{3,2,1,0})->(f32[16,1024,2,1]{:S(17)}, f32[16,2,1024,1]{3,2,1,0})},
+  input_output_alias={ {0}: (0, {}, may-alias) }
+
+ENTRY %main {
+  %p0 = f32[16,1024,2,1] parameter(0)
+  %p1 = f32[16,1024,2,1] parameter(1)
+  %p2 = f32[16,1024,2,1] parameter(2)
+  %add = f32[16,1024,2,1] add(%p0, %p2)
+  %t0 = f32[16,2,1024,1] transpose(%add), dimensions={0,2,1,3}
+  %cc0 = f32[16,2,1024,1]{3,2,1,0} custom-call(%t0),
+    custom_call_target="fixed_call",
+    operand_layout_constraints={f32[16,2,1024,1]{3,2,1,0}}
+  %out0 = f32[16,1024,2,1] transpose(%cc0), dimensions={0,2,1,3}
+  %t1 = f32[16,2,1024,1] transpose(%p1), dimensions={0,2,1,3}
+  %cc1 = f32[16,2,1024,1]{3,2,1,0} custom-call(%t1),
+    custom_call_target="fixed_call",
+    operand_layout_constraints={f32[16,2,1024,1]{3,2,1,0}}
+  ROOT %root = (f32[16,1024,2,1], f32[16,2,1024,1]) tuple(%out0, %cc1)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<VerifiedHloModule> m,
+      ParseAndReturnVerifiedModule(module_str, GetModuleConfigForTest()));
+  ASSERT_OK(AssignLayoutsAndVerifyHlo(m.get(),
+                                      m->mutable_entry_computation_layout()));
+
+  // Both the aliased parameter/output pair (p0 -> out0) and the read-only AUTO
+  // parameter (p1) must resolve to {3,1,2,0} while preserving each entry's
+  // distinct memory space (16, 17, 18).
+  const Shape& p0_shape =
+      m->entry_computation_layout().parameter_layout(0).shape();
+  const Shape& p1_shape =
+      m->entry_computation_layout().parameter_layout(1).shape();
+  const Shape& out0_shape =
+      m->entry_computation_layout().result_layout().shape().tuple_shapes(0);
+
+  EXPECT_THAT(p0_shape.layout().minor_to_major(), ElementsAre(3, 1, 2, 0));
+  EXPECT_EQ(p0_shape.layout().memory_space(), 16);
+  EXPECT_THAT(out0_shape.layout().minor_to_major(), ElementsAre(3, 1, 2, 0));
+  EXPECT_EQ(out0_shape.layout().memory_space(), 17);
+  EXPECT_THAT(p1_shape.layout().minor_to_major(), ElementsAre(3, 1, 2, 0));
+  EXPECT_EQ(p1_shape.layout().memory_space(), 18);
+}
+
+TEST_F(LayoutAssignmentTest, MixedTupleMemorySpaceOnlyAutoAndFixedLayouts) {
+  const char* module_str = R"(
+HloModule test_module,
+  entry_computation_layout={((f32[16,1024,2,1]{:S(16)}, f32[16,1024,2,1]{3,2,1,0}))->(f32[16,2,1024,1]{3,2,1,0}, f32[16,1024,2,1]{3,2,1,0})}
+
+ENTRY %main {
+  %p = (f32[16,1024,2,1], f32[16,1024,2,1]) parameter(0)
+  %g0 = f32[16,1024,2,1] get-tuple-element(%p), index=0
+  %g1 = f32[16,1024,2,1] get-tuple-element(%p), index=1
+  %t0 = f32[16,2,1024,1] transpose(%g0), dimensions={0,2,1,3}
+  %cc0 = f32[16,2,1024,1]{3,2,1,0} custom-call(%t0),
+    custom_call_target="fixed_call",
+    operand_layout_constraints={f32[16,2,1024,1]{3,2,1,0}}
+  ROOT %root = (f32[16,2,1024,1], f32[16,1024,2,1]) tuple(%cc0, %g1)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<VerifiedHloModule> m,
+      ParseAndReturnVerifiedModule(module_str, GetModuleConfigForTest()));
+  ASSERT_OK(AssignLayoutsAndVerifyHlo(m.get(),
+                                      m->mutable_entry_computation_layout()));
+
+  const Shape& p_shape =
+      m->entry_computation_layout().parameter_layout(0).shape();
+  EXPECT_THAT(p_shape.tuple_shapes(0).layout().minor_to_major(),
+              ElementsAre(3, 1, 2, 0));
+  EXPECT_EQ(p_shape.tuple_shapes(0).layout().memory_space(), 16);
+  EXPECT_THAT(p_shape.tuple_shapes(1).layout().minor_to_major(),
+              ElementsAre(3, 2, 1, 0));
+  EXPECT_EQ(p_shape.tuple_shapes(1).layout().memory_space(),
+            Layout::kDefaultMemorySpace);
+}
+
 TEST_F(LayoutAssignmentTest, OverwriteDiamondShapedConstraintsX) {
   // Check that we handle a diamond-shaped graph correctly.
   //      transpose
@@ -2926,6 +3006,54 @@ TEST_F(LayoutAssignmentTest, CloneConditionalComputationWithMultipleCallsites) {
 
   // Verify that the cloned branch computation is present.
   ASSERT_NE(branch_comp_clone, nullptr);
+}
+
+TEST_F(LayoutAssignmentTest, CloneConditionalComputationDeterministicOrder) {
+  constexpr absl::string_view kModuleStr = R"hlo(
+  HloModule test
+
+  %branch_comp (param: f32[2,8]) -> f32[2,8] {
+    %param = f32[2,8] parameter(0)
+    %c1 = f32[2,8] constant({{1, 1, 1, 1, 1, 1, 1, 1}, {1, 1, 1, 1, 1, 1, 1, 1}})
+    ROOT %add = f32[2,8] add(%param, %c1)
+  }
+
+  %other_branch (param: f32[2,8]) -> f32[2,8] {
+    ROOT %param = f32[2,8] parameter(0)
+  }
+
+  ENTRY %main (param0: f32[2,8], pred0: pred[], pred1: pred[], pred2: pred[]) -> f32[2,8] {
+    %param0 = f32[2,8] parameter(0)
+    %pred0 = pred[] parameter(1)
+    %pred1 = pred[] parameter(2)
+    %pred2 = pred[] parameter(3)
+    %cond1 = f32[2,8] conditional(%pred0, %param0, %param0), true_computation=%branch_comp, false_computation=%other_branch
+    %cond2 = f32[2,8] conditional(%pred1, %param0, %param0), true_computation=%branch_comp, false_computation=%other_branch
+    %cond3 = f32[2,8] conditional(%pred2, %param0, %param0), true_computation=%branch_comp, false_computation=%other_branch
+    %sum1 = f32[2,8] add(%cond1, %cond2)
+    ROOT %sum2 = f32[2,8] add(%sum1, %cond3)
+  }
+  )hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                       ParseAndReturnVerifiedModule(kModuleStr));
+  ComputationLayout* computation_layout = m->mutable_entry_computation_layout();
+  LayoutAssignment layout_assignment(computation_layout);
+  ASSERT_OK(layout_assignment.Run(m.get()).status());
+
+  const HloInstruction* cond1 = FindInstruction(m.get(), "cond1");
+  const HloInstruction* cond2 = FindInstruction(m.get(), "cond2");
+  const HloInstruction* cond3 = FindInstruction(m.get(), "cond3");
+  ASSERT_NE(cond1, nullptr);
+  ASSERT_NE(cond2, nullptr);
+  ASSERT_NE(cond3, nullptr);
+
+  EXPECT_EQ(cond1->branch_computation(0)->name(), "branch_comp");
+  EXPECT_EQ(cond2->branch_computation(0)->name(), "branch_comp.clone");
+  EXPECT_EQ(cond3->branch_computation(0)->name(), "branch_comp.clone.1");
+  EXPECT_EQ(cond1->branch_computation(1)->name(), "other_branch");
+  EXPECT_EQ(cond2->branch_computation(1)->name(), "other_branch.clone");
+  EXPECT_EQ(cond3->branch_computation(1)->name(), "other_branch.clone.1");
 }
 
 TEST_F(LayoutAssignmentTest, SharedBranchComputationMismatch) {

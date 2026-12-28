@@ -21,6 +21,7 @@ limitations under the License.
 #include <optional>
 #include <utility>
 
+#include "absl/base/attributes.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -37,6 +38,7 @@ limitations under the License.
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Location.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/TypeUtilities.h"
@@ -45,13 +47,13 @@ limitations under the License.
 #include "mlir/IR/ValueRange.h"
 #include "mlir/Support/LLVM.h"
 #include "xla/codegen/ir_emission_utils.h"  // IWYU pragma:  export
-#include "xla/codegen/tiling/scheduling.h"
-#include "xla/codegen/tiling/tile.h"
-#include "xla/codegen/tiling/tiled_hlo.h"
-#include "xla/codegen/tiling/tiling_space.h"
 #include "xla/codegen/xtile/ir/xtile_ops.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
+#include "xla/hlo/analysis/tiling/scheduling.h"
+#include "xla/hlo/analysis/tiling/tile.h"
+#include "xla/hlo/analysis/tiling/tiled_hlo.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -71,37 +73,49 @@ static constexpr auto kTritonDivisibilityAttr = "tt.divisibility";
 
 // Maps sequential dimensions to their current value and its range.
 using SequentialDimValueMap =
-    absl::flat_hash_map<gpu::TiledDimId, std::pair<mlir::Value, Interval>>;
+    absl::flat_hash_map<TiledDimId, std::pair<mlir::Value, Interval>>;
 
-// Removes `dim_id` from `map` when destroyed. Mappings are scoped because the
-// mapped values, e.g. loop induction variables, do not dominate code emitted
-// outside of their loop.
-class ScopedSequentialDimBinding {
+// Maps runtime variable symbol IDs (`num_dims + rt_id`) to their scalar index
+// value and bounds while active (e.g. inside an `xtile.batch` body).
+using ScalarRTVarMap =
+    absl::flat_hash_map<int64_t, std::pair<mlir::Value, Interval>>;
+
+// Removes `key` from `map` when destroyed. Mappings are scoped because the
+// mapped values (e.g. loop induction variables or `xtile.batch` block
+// arguments) do not dominate code emitted outside of their region.
+template <typename Map>
+class ScopedMapBinding {
  public:
-  ScopedSequentialDimBinding(SequentialDimValueMap* map, gpu::TiledDimId dim_id)
-      : map_(map), dim_id_(dim_id) {}
-  ScopedSequentialDimBinding(ScopedSequentialDimBinding&& other) noexcept
-      : map_(std::exchange(other.map_, nullptr)), dim_id_(other.dim_id_) {}
-  ScopedSequentialDimBinding& operator=(ScopedSequentialDimBinding&&) = delete;
-  ~ScopedSequentialDimBinding() {
+  using Key = typename Map::key_type;
+
+  explicit ScopedMapBinding(Map* map, Key key)
+      : map_(map), key_(std::move(key)) {}
+  ScopedMapBinding(ScopedMapBinding&& other) noexcept
+      : map_(std::exchange(other.map_, nullptr)), key_(std::move(other.key_)) {}
+  ScopedMapBinding& operator=(ScopedMapBinding&&) = delete;
+  ~ScopedMapBinding() {
     if (map_ != nullptr) {
-      map_->erase(dim_id_);
+      map_->erase(key_);
     }
   }
 
  private:
-  SequentialDimValueMap* map_;
-  gpu::TiledDimId dim_id_;
+  Map* map_;
+  Key key_;
 };
+
+enum class BufferKind;
+class KernelBuffers;
 
 // Convenience class for holding the emitted values.
 class EmitterContext {
  public:
   EmitterContext(mlir::ImplicitLocOpBuilder& b,
                  const HloFusionInstruction* fusion, mlir::Value pid,
-                 mlir::Value tid, gpu::Schedule schedule,
+                 mlir::Value tid, Schedule schedule,
                  xtile::EntryFuncOp entry_func,
-                 const gpu::TiledHloComputation& tiled_computation,
+                 const TiledHloComputation& tiled_computation,
+                 const KernelBuffers& buffers ABSL_ATTRIBUTE_LIFETIME_BOUND,
                  bool is_cpu = false)
       : b_(b),
         pid_(pid),
@@ -110,14 +124,15 @@ class EmitterContext {
         fusion_(fusion),
         entry_func_(entry_func),
         tiled_computation_(tiled_computation),
-        is_cpu_(is_cpu) {}
+        is_cpu_(is_cpu),
+        buffers_(buffers) {}
 
   mlir::ImplicitLocOpBuilder& b() { return b_; }
   mlir::Value pid() const { return pid_; }
   mlir::Value tid() const { return tid_; }
   const HloFusionInstruction& fusion() const { return *fusion_; }
   xtile::EntryFuncOp entry_func() const { return entry_func_; }
-  const gpu::TiledHloComputation& tiled_computation() const {
+  const TiledHloComputation& tiled_computation() const {
     return tiled_computation_;
   }
   bool is_cpu() const { return is_cpu_; }
@@ -125,15 +140,21 @@ class EmitterContext {
   // Returns the single result of `tiled_hlo`. Multi-result instructions (e.g.
   // variadic collectives) must be addressed with an explicit result index.
   TensorValue TiledHloToTensorValue(
-      const gpu::TiledHloInstruction& tiled_hlo) const {
+      const TiledHloInstruction& tiled_hlo) const {
     const auto& results = tiled_hlo_to_tensors_.at(&tiled_hlo);
     CHECK_EQ(results.size(), 1)
         << "Expected a single result for " << tiled_hlo.hlo()->ToString();
     return results.front();
   }
 
+  // Returns all results of `tiled_hlo`.
+  llvm::ArrayRef<TensorValue> TiledHloToTensorValues(
+      const TiledHloInstruction& tiled_hlo) const {
+    return tiled_hlo_to_tensors_.at(&tiled_hlo);
+  }
+
   // Returns result `result_index` of `tiled_hlo`.
-  TensorValue TiledHloToTensorValue(const gpu::TiledHloInstruction& tiled_hlo,
+  TensorValue TiledHloToTensorValue(const TiledHloInstruction& tiled_hlo,
                                     int64_t result_index) const {
     const auto& results = tiled_hlo_to_tensors_.at(&tiled_hlo);
     CHECK_GE(result_index, 0);
@@ -143,24 +164,24 @@ class EmitterContext {
   }
 
   // Maps `tiled_hlo` to its results. Returns false if it was already mapped.
-  bool MapTiledHloToTensorValues(const gpu::TiledHloInstruction* tiled_hlo,
+  bool MapTiledHloToTensorValues(const TiledHloInstruction* tiled_hlo,
                                  llvm::ArrayRef<TensorValue> values) {
     return tiled_hlo_to_tensors_
         .try_emplace(tiled_hlo, values.begin(), values.end())
         .second;
   }
 
-  bool IsEmitted(const gpu::TiledHloInstruction& tiled_hlo) const {
+  bool IsEmitted(const TiledHloInstruction& tiled_hlo) const {
     return tiled_hlo_to_tensors_.contains(&tiled_hlo);
   }
 
-  bool MapTiledHloToTensorValue(const gpu::TiledHloInstruction* tiled_hlo,
+  bool MapTiledHloToTensorValue(const TiledHloInstruction* tiled_hlo,
                                 TensorValue value) {
     return MapTiledHloToTensorValues(tiled_hlo, {value});
   }
 
   std::pair<mlir::Value, Interval> GetSequentialDimValue(
-      gpu::TiledDimId sequential_dim_id) const {
+      TiledDimId sequential_dim_id) const {
     auto it = sequential_dim_id_to_value_.find(sequential_dim_id);
     QCHECK(it != sequential_dim_id_to_value_.end())
         << "Sequential dim id " << sequential_dim_id
@@ -170,8 +191,8 @@ class EmitterContext {
 
   // Maps `sequential_dim_id` to `value` until the returned object is destroyed.
   // Returns an error if the dimension is already mapped.
-  absl::StatusOr<ScopedSequentialDimBinding>
-  MapSymbolIdToSequentialDimValueScoped(gpu::TiledDimId sequential_dim_id,
+  absl::StatusOr<ScopedMapBinding<SequentialDimValueMap>>
+  MapSymbolIdToSequentialDimValueScoped(TiledDimId sequential_dim_id,
                                         mlir::Value value, Interval interval) {
     if (!sequential_dim_id_to_value_
              .try_emplace(sequential_dim_id, value, interval)
@@ -179,8 +200,21 @@ class EmitterContext {
       return absl::InternalError(absl::StrCat(
           "Sequential dimension ", sequential_dim_id, " is already bound."));
     }
-    return ScopedSequentialDimBinding(&sequential_dim_id_to_value_,
-                                      sequential_dim_id);
+    return ScopedMapBinding<SequentialDimValueMap>(&sequential_dim_id_to_value_,
+                                                   sequential_dim_id);
+  }
+
+  // Maps runtime variable symbol `rt_sym_id` (`num_dims + rt_id`) to scalar
+  // `value` and its `bounds` until the returned binding is destroyed,
+  // overriding `rt_symbol_to_tiled_hlo` in `EvaluateTilingParameters` while
+  // active. Returns an error if `rt_sym_id` is already mapped.
+  absl::StatusOr<ScopedMapBinding<ScalarRTVarMap>> BindScalarRTVarScoped(
+      int64_t rt_sym_id, mlir::Value value, Interval bounds) {
+    if (!scalar_rt_var_map_.try_emplace(rt_sym_id, value, bounds).second) {
+      return absl::InternalError(absl::StrCat("Scalar runtime variable ",
+                                              rt_sym_id, " is already bound."));
+    }
+    return ScopedMapBinding<ScalarRTVarMap>(&scalar_rt_var_map_, rt_sym_id);
   }
 
   // Evaluates tiling parameters for the given affine expressions, e.g. offsets.
@@ -193,7 +227,7 @@ class EmitterContext {
   // loop. EmitGeneric closes it by yielding `carries`; `binding` keeps the
   // induction variable bound until then.
   void SetOpenScanLoop(mlir::scf::ForOp for_op, mlir::ValueRange carries,
-                       ScopedSequentialDimBinding binding) {
+                       ScopedMapBinding<SequentialDimValueMap> binding) {
     open_scan_loop_ = for_op;
     open_scan_carries_.assign(carries.begin(), carries.end());
     open_scan_binding_.emplace(std::move(binding));
@@ -206,22 +240,26 @@ class EmitterContext {
   mlir::scf::ForOp open_scan_loop() const { return open_scan_loop_; }
   mlir::ValueRange open_scan_carries() const { return open_scan_carries_; }
 
+  mlir::Value GetBuffer(BufferKind kind, int64_t index) const;
+
  private:
   mlir::ImplicitLocOpBuilder& b_;
   mlir::Value pid_;
   mlir::Value tid_;
-  absl::flat_hash_map<const gpu::TiledHloInstruction*,
+  absl::flat_hash_map<const TiledHloInstruction*,
                       llvm::SmallVector<TensorValue, 1>>
       tiled_hlo_to_tensors_;
-  gpu::Schedule schedule_;
+  Schedule schedule_;
   const HloFusionInstruction* fusion_ = nullptr;
   xtile::EntryFuncOp entry_func_;
-  const gpu::TiledHloComputation& tiled_computation_;
+  const TiledHloComputation& tiled_computation_;
   bool is_cpu_ = false;
   SequentialDimValueMap sequential_dim_id_to_value_;
-  std::optional<ScopedSequentialDimBinding> open_scan_binding_;
+  ScalarRTVarMap scalar_rt_var_map_;
+  std::optional<ScopedMapBinding<SequentialDimValueMap>> open_scan_binding_;
   mlir::scf::ForOp open_scan_loop_;
   llvm::SmallVector<mlir::Value> open_scan_carries_;
+  const KernelBuffers& buffers_;
 };
 
 // Constructs and holds information needed to construct a tile. This information
@@ -229,8 +267,11 @@ class EmitterContext {
 // tiles.
 class TileInfo {
  public:
+  // `output_index` selects the output, and its tile, of a tuple-shaped
+  // `tiled_hlo`.
   static absl::StatusOr<TileInfo> Construct(
-      EmitterContext& ctx, const gpu::TiledHloInstruction& tiled_hlo);
+      EmitterContext& ctx, const TiledHloInstruction& tiled_hlo,
+      int64_t output_index = 0);
 
   // Tile offsets in storage coordinates. Its size is equal to the rank of the
   // output shape.
@@ -277,12 +318,6 @@ class TileInfo {
         minor_to_major_layout_(std::move(minor_to_major_layout)),
         storage_type_(std::move(storage_type)) {}
 };
-
-// Triton requires that all block dimensions are a power of 2.
-// TODO(b/353484968): Delete this function once we have constraints to only
-// propagate tile sizes that are a power of 2.
-llvm::SmallVector<int64_t> GetPaddedTileSizes(
-    llvm::ArrayRef<int64_t> tile_sizes);
 
 // XLA -> MLIR type conversions.
 absl::StatusOr<mlir::Type> PrimitiveTypeToMlirType(
@@ -500,6 +535,19 @@ absl::StatusOr<TensorValue> EmitScope(
     absl::Span<const HloInstruction* const> instructions,
     absl::flat_hash_map<const HloInstruction*, TensorValue>& values);
 
+// Returns the values that `computation` returns: the operands of a root tuple,
+// or the root itself. `values` must hold all of them.
+llvm::SmallVector<mlir::Value> GetComputationResults(
+    const HloComputation& computation,
+    const absl::flat_hash_map<const HloInstruction*, TensorValue>& values);
+
+// Returns true if each result of the reduction `combiner` depends on at least
+// one accumulator parameter and at least one input parameter. The padding of a
+// tile is masked with the init value, which has to be neutral for the combiner.
+// A combiner that ignores one side, e.g. the `(a, b) -> b` of a "take last"
+// reduction, has no neutral value.
+bool CombinerResultsUseAccumulatorAndInput(const HloComputation& combiner);
+
 // Same as HLO BroadcastInDims. The sorted indices in `dims` specify the
 // mapping of the input dimensions to the output dimensions.
 TensorValue BroadcastInDims(mlir::ImplicitLocOpBuilder& b, TensorValue value,
@@ -553,7 +601,7 @@ struct RootPeerBufferInfo {
   // Axis of root_hlo.shape() split across ranks (e.g. the gather dimension).
   int64_t collective_dim;
   // kReplica tiled dimension; its value selects the peer's output buffer.
-  gpu::TiledDimId replica_dim_id;
+  TiledDimId replica_dim_id;
   // Number of peers in one replica group (not the total device count).
   int64_t world_size;
 };
@@ -561,7 +609,7 @@ struct RootPeerBufferInfo {
 // Returns per-peer output buffer info if `root_hlo` has a dimension with
 // `PeerIndexing::kPerPeerBuffer` in `tiling_space`.
 std::optional<RootPeerBufferInfo> GetRootPeerBufferInfo(
-    const gpu::TilingSpace& tiling_space, const HloInstruction& root_hlo);
+    const TilingSpace& tiling_space, const HloInstruction& root_hlo);
 
 // Collective signature configuration for `xtile::EntryFuncOp`.
 struct CollectiveEntrySpec {
@@ -571,6 +619,34 @@ struct CollectiveEntrySpec {
   int32_t num_scratch_buffers = 0;
   bool has_signal_and_rank = false;
   int64_t world_size = 0;
+};
+
+// Which kind of buffer a kernel accesses.
+enum class BufferKind { kInput, kOutput };
+
+// Looks up kernel input and output memrefs from an xtile entry function.
+// Example: 3 inputs, 2 outputs -> Get(kInput, 1) returns arg 1;
+// Get(kOutput, 0) returns arg 3.
+class KernelBuffers {
+ public:
+  // `fn` must be non-null. CHECK-fails unless
+  // `0 <= num_inputs <= fn.getInputOutputBuffers().size()`.
+  explicit KernelBuffers(xtile::EntryFuncOp fn, int64_t num_inputs);
+
+  KernelBuffers(const KernelBuffers&) = delete;
+  KernelBuffers& operator=(const KernelBuffers&) = delete;
+  KernelBuffers(KernelBuffers&&) = default;
+  KernelBuffers& operator=(KernelBuffers&&) = default;
+
+  int64_t num_outputs() const;
+
+  // Returns the `kind` buffer at `index`. CHECK-fails if `index` is out of
+  // range for `kind`.
+  mlir::Value Get(BufferKind kind, int64_t index) const;
+
+ private:
+  xtile::EntryFuncOp fn_;
+  int64_t num_inputs_ = 0;
 };
 
 // Returns the I/O memref argument types (`[inputs..., outputs...]`) for
@@ -602,10 +678,10 @@ TensorValue EmitTiledTranspose(mlir::ImplicitLocOpBuilder& b,
                                llvm::SmallVector<int64_t> dimensions,
                                TensorValue input);
 
-// Emits a reduction computation (two scalar arguments of `element_type`) as
-// the region of `reduction`.
+// Emits a reduction computation as the region of `reduction`. The region takes
+// one scalar argument per parameter of the computation, and returns one value
+// per reduction input.
 absl::Status EmitReduceComputation(mlir::ImplicitLocOpBuilder& b,
-                                   PrimitiveType element_type,
                                    const HloComputation* reduction_computation,
                                    mlir::Operation* reduction);
 }  // namespace xla::xtile

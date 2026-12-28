@@ -34,13 +34,16 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "absl/base/thread_annotations.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "xla/pjrt/lru_cache.h"
 #include "xla/pjrt/transpose_kernels.h"
+#include "xla/tsl/concurrency/future.h"
 
 namespace xla {
 
@@ -57,22 +60,29 @@ class TransposePlan {
   // A Striding represents the strides of the input array in bytes. (N.B. not
   // elements).
   //
-  // A Tiling is a tiling specification for the input or output array. May
-  // have fewer dimensions than `dims`, in which case the tiling applies to the
-  // minormost dimensions and any remaining dimensions are left untiled (i.e.,
-  // tile size 1). An empty tiling vector corresponds to an untiled dense
-  // major-to-minor layout.
+  // A sequence of `Tiling`s specifies an XLA nested tiled layout
+  // (`Layout::tiles()`) for the input or output array. Starting from the
+  // array's major-to-minor shape, each tile `(t_0, ..., t_{k-1})` replaces the
+  // last `k` dimensions `[d_0, ..., d_{k-1}]` with `[ceil(d_0 / t_0), ...,
+  // ceil(d_{k-1} / t_{k-1}), t_0, ..., t_{k-1}]`, splitting each index `e_i`
+  // into `(e_i / t_i, e_i % t_i)` (if `k` exceeds the current number of
+  // dimensions, leading size-1 dimensions are prepended first); the resulting
+  // shape is then laid out major-to-minor in memory:
   //
-  // Multiple tiling levels may be listed from largest (outermost) to smallest
-  // (innermost), where each level evenly divides the one around it (matching
-  // XLA's `Layout::tiles()`). For example, `{Tiling{{8, 128}}, Tiling{{2, 1}}}`
-  // splits a 2D array into 8x128 blocks, and then splits each 8x128 block into
-  // four 2x128 strips of 2x1 pairs so vertically adjacent pairs of elements sit
-  // next to each other in memory. At most one of the input and output may be
-  // tiled.
+  //   // 2D [16, 256] with {(8, 128), (2, 1)}:
+  //   [16, 256] -> [2, 2, 8, 128] -> [2, 2, 4, 128, 2, 1]
   //
-  // For more information about tiling, see
-  // https://www.tensorflow.org/xla/tiled_layout
+  //   // 1D [300] with {(1024), (128), (4, 1)}:
+  //   [300] -> [1, 1024] -> [1, 8, 128] -> [1, 2, 128, 4, 1]
+  //
+  //   // 1D [300] with {(8, 128)} (prepends a leading size-1 dim; rows 1..7
+  //   // are padding):
+  //   [300] -> [1, 300] -> [1, 3, 8, 128]
+  //
+  // Sub-tiles must evenly divide any inner `t_i` dimension created by an
+  // earlier tile. An empty tiling vector means an untiled dense major-to-minor
+  // layout, and at most one of input and output may be tiled. See
+  // https://openxla.org/xla/tiled_layout for more details.
   //
   // The size of the plan may be exponential in the number of non-trivial
   // tiled dimensions. This is acceptable because in the intended use case for
@@ -97,6 +107,10 @@ class TransposePlan {
     // Convert doubles into the ef57 extended precision pair-of-floats
     // representation used on TPU.
     kF64ToEf57 = 1,
+
+    // Convert pairs of floats in TPU ef57 format back into doubles
+    // (`double{hi} + double{lo}`), the inverse of `kF64ToEf57`.
+    kEf57ToF64 = 2,
   };
 
   // Requested contiguity of chunks.
@@ -140,6 +154,28 @@ class TransposePlan {
     int num_threads = 1;
 
     ChunkContiguity chunk_contiguity = ChunkContiguity::kNone;
+
+    // If true, treats dimension 0 on the contiguous side (output for `kOutput`,
+    // input for `kInput`) as `P` separate equal-sized planes kept together in
+    // every chunk rather than split across chunks (used for TPU 64/128-bit
+    // planar layouts). Requires `chunk_contiguity != kNone`, an untiled plane
+    // dimension on both input and output, no sub-byte packing/unpacking, and no
+    // `input_striding` when `chunk_contiguity == kInput`.
+    //
+    // Chunk `i` covers the same slice `[offset, offset + size)` inside each
+    // plane (spaced by `ChunkPlaneStrideBytes()` globally). When
+    // `NumChunkPlanes() > 1`, `ExecuteChunk` requires a per-chunk local buffer
+    // on the contiguous side with plane `p` packed at offset `p * size`;
+    // full-buffer `Execute()` is not supported.
+    bool chunk_leading_dim_as_planes = false;
+
+    // Required byte alignment (1 to 32 KiB, inclusive) for chunk boundaries on
+    // the contiguous side. Requires `chunk_contiguity != kNone`, and no
+    // `input_striding` when `chunk_contiguity == kInput`. When `> 1`, every
+    // chunk's start offset (and every non-final chunk's byte size) is
+    // guaranteed to be a multiple of `chunk_alignment_bytes`; the final chunk's
+    // byte size is also a multiple whenever the total contiguous plane size is.
+    int64_t chunk_alignment_bytes = 1;
 
     // If set, fills every padding byte in the tiled output buffer with this
     // value. When `dest_bits_per_element` is set, the low
@@ -196,6 +232,13 @@ class TransposePlan {
     return max_output_chunk_size_bytes_;
   }
 
+  // Number of leading contiguous planes per chunk (1 for single-plane plans).
+  int NumChunkPlanes() const { return num_chunk_planes_; }
+
+  // Global byte stride between adjacent planes on the contiguous side (0 when
+  // `chunk_leading_dim_as_planes` is false or `NumChunkPlanes() == 0`).
+  int64_t ChunkPlaneStrideBytes() const { return chunk_plane_stride_bytes_; }
+
   size_t ElemSizeInBytes() const { return elem_size_in_bytes_; }
 
   // Input and output size, in number of elements. Ignores any input striding,
@@ -251,6 +294,10 @@ class TransposePlan {
   int64_t max_input_chunk_size_bytes_ = 0;
   int64_t max_output_chunk_size_bytes_ = 0;
 
+  int num_chunk_planes_ = 1;
+  int64_t chunk_plane_stride_bytes_ = 0;
+  ChunkContiguity chunk_contiguity_ = ChunkContiguity::kNone;
+
   // Flattened preorder plan ops per chunk (indexed by chunk_id).
   absl::InlinedVector<std::vector<TransposeOp>, 1> chunk_ops_;
 
@@ -274,9 +321,11 @@ struct TransposePlanCacheKey {
   std::optional<int> dest_bits_per_element;
   int num_threads;
   TransposePlan::ChunkContiguity chunk_contiguity;
+  bool chunk_leading_dim_as_planes;
+  int64_t chunk_alignment_bytes;
   std::optional<uint8_t> tile_padding;
 
-  bool operator==(const TransposePlanCacheKey& other) const;
+  bool operator==(const TransposePlanCacheKey& other) const = default;
 };
 
 template <typename H>
@@ -306,6 +355,55 @@ class TransposePlanCache {
   LRUCache<TransposePlanCacheKey,
            absl::StatusOr<std::shared_ptr<TransposePlan>>>
       cache_;
+};
+
+// A thread-safe LRU cache for transpose plans.
+class ThreadSafeTransposePlanCache {
+ public:
+  explicit ThreadSafeTransposePlanCache(int capacity, int num_shards = 1);
+  ~ThreadSafeTransposePlanCache();
+
+  ThreadSafeTransposePlanCache(const ThreadSafeTransposePlanCache&) = delete;
+  ThreadSafeTransposePlanCache(ThreadSafeTransposePlanCache&&) = delete;
+  ThreadSafeTransposePlanCache& operator=(const ThreadSafeTransposePlanCache&) =
+      delete;
+  ThreadSafeTransposePlanCache& operator=(ThreadSafeTransposePlanCache&&) =
+      delete;
+
+  // Creates or returns a cached copy of a transpose plan.
+  absl::StatusOr<std::shared_ptr<TransposePlan>> GetOrCreate(
+      const TransposePlan::Options& options);
+
+ private:
+  class HashedKey {
+   public:
+    explicit HashedKey(TransposePlanCacheKey key);
+    const TransposePlanCacheKey& key() const { return key_; }
+    size_t hash() const { return hash_; }
+
+   private:
+    TransposePlanCacheKey key_;
+    size_t hash_;
+  };
+  struct PassThroughHash {
+    size_t operator()(const HashedKey& k) const { return k.hash(); }
+  };
+  struct HashedKeyEq {
+    bool operator()(const HashedKey& a, const HashedKey& b) const {
+      return a.hash() == b.hash() && a.key() == b.key();
+    }
+  };
+  using Cache = LRUCache<HashedKey, tsl::Future<std::shared_ptr<TransposePlan>>,
+                         PassThroughHash, HashedKeyEq>;
+
+  struct alignas(64) Shard {
+    explicit Shard(int capacity) : lru_list(capacity), cache(&lru_list) {}
+    absl::Mutex mu;
+    Cache::LRUList lru_list ABSL_GUARDED_BY(mu);
+    Cache cache ABSL_GUARDED_BY(mu);
+  };
+
+  std::vector<std::unique_ptr<Shard>> shards_;
 };
 
 }  // namespace xla

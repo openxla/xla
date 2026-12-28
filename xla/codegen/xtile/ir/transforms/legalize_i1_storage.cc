@@ -20,6 +20,7 @@ limitations under the License.
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"  // IWYU pragma: keep
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/Block.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -110,6 +111,37 @@ mlir::LogicalResult RewriteSelectBufferOp(SelectBufferOp op,
   return mlir::success();
 }
 
+mlir::LogicalResult RewriteReinterpretCastOp(mlir::memref::ReinterpretCastOp op,
+                                             mlir::PatternRewriter& rewriter) {
+  mlir::MemRefType result_type = op.getType();
+  if (!IsI1MemRef(result_type)) {
+    return rewriter.notifyMatchFailure(op, "not an i1 reinterpret_cast");
+  }
+  if (op.use_empty()) {
+    rewriter.eraseOp(op);
+    return mlir::success();
+  }
+  auto cast_op =
+      op.getSource().getDefiningOp<mlir::UnrealizedConversionCastOp>();
+  auto src_type = cast_op && cast_op.getInputs().size() == 1
+                      ? mlir::dyn_cast<mlir::MemRefType>(
+                            cast_op.getInputs().front().getType())
+                      : mlir::MemRefType();
+  if (!src_type || !src_type.getElementType().isInteger(8)) {
+    return rewriter.notifyMatchFailure(op,
+                                       "source is not an i8 -> i1 memref cast");
+  }
+  mlir::MemRefType i8_result_type =
+      mlir::MemRefType::Builder(result_type)
+          .setElementType(MemoryStorageType(result_type.getElementType()));
+  auto shifted_i8 = mlir::memref::ReinterpretCastOp::create(
+      rewriter, op.getLoc(), i8_result_type, cast_op.getInputs().front(),
+      op.getMixedOffsets().front(), op.getMixedSizes(), op.getMixedStrides());
+  rewriter.replaceOpWithNewOp<mlir::UnrealizedConversionCastOp>(
+      op, result_type, shifted_i8.getResult());
+  return mlir::success();
+}
+
 mlir::LogicalResult RewriteExtractTileOp(ExtractTileOp op,
                                          mlir::PatternRewriter& rewriter) {
   mlir::RankedTensorType result_type = op.getType();
@@ -130,6 +162,32 @@ mlir::LogicalResult RewriteExtractTileOp(ExtractTileOp op,
   auto loaded_i8 = ExtractTileOp::create(
       rewriter, loc, i8_tensor_type, i8_source, op.getOffsets(),
       op.getFullTileShapeAttr(), op.getStridesAttr());
+  rewriter.replaceOp(op, UnpackFromMemoryStorage(rewriter, loc, loaded_i8,
+                                                 result_type.getElementType()));
+  return mlir::success();
+}
+
+mlir::LogicalResult RewriteGatherOp(GatherOp op,
+                                    mlir::PatternRewriter& rewriter) {
+  mlir::RankedTensorType result_type = op.getType();
+  if (!result_type.getElementType().isInteger(1)) {
+    return rewriter.notifyMatchFailure(op, "not an i1 gather");
+  }
+  auto cast_op =
+      op.getSource().getDefiningOp<mlir::UnrealizedConversionCastOp>();
+  if (!cast_op || cast_op.getInputs().size() != 1) {
+    return rewriter.notifyMatchFailure(op,
+                                       "source is not an i8 -> i1 memref cast");
+  }
+
+  mlir::Location loc = op.getLoc();
+  mlir::Value i8_source = cast_op.getInputs().front();
+  mlir::RankedTensorType i8_tensor_type =
+      result_type.clone(MemoryStorageType(result_type.getElementType()));
+  auto loaded_i8 = GatherOp::create(
+      rewriter, loc, i8_tensor_type, i8_source, op.getOffsets(),
+      op.getStridesAttr(), op.getBatchBoundsAttr(), op.getIndexBatchDimsAttr(),
+      op.getWindowDimsAttr(), op.getWindowStepsAttr());
   rewriter.replaceOp(op, UnpackFromMemoryStorage(rewriter, loc, loaded_i8,
                                                  result_type.getElementType()));
   return mlir::success();
@@ -167,8 +225,14 @@ std::optional<llvm::StringRef> UnlegalizedI1Reason(mlir::Operation* op) {
   if (mlir::isa<SelectBufferOp>(op)) {
     return "failed to legalize i1 select_buffer";
   }
+  if (mlir::isa<mlir::memref::ReinterpretCastOp>(op)) {
+    return "failed to legalize i1 reinterpret_cast";
+  }
   if (mlir::isa<ExtractTileOp>(op)) {
     return "failed to legalize i1 tile extract";
+  }
+  if (mlir::isa<GatherOp>(op)) {
+    return "failed to legalize i1 gather";
   }
   return "failed to legalize i1 tile insert";
 }
@@ -189,7 +253,9 @@ struct LegalizeI1StoragePass
     mlir::RewritePatternSet patterns(context);
     patterns.add(RewriteEntryFuncSignature);
     patterns.add(RewriteSelectBufferOp);
+    patterns.add(RewriteReinterpretCastOp);
     patterns.add(RewriteExtractTileOp);
+    patterns.add(RewriteGatherOp);
     patterns.add(RewriteInsertTileOp);
     if (mlir::failed(
             mlir::applyPatternsGreedily(getOperation(), std::move(patterns)))) {

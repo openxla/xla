@@ -36,6 +36,7 @@ limitations under the License.
 #include "xla/backends/cpu/codegen/jit_compiler.h"
 #include "xla/backends/cpu/codegen/kernel_api_ir_builder.h"
 #include "xla/backends/cpu/codegen/target_machine_features.h"
+#include "xla/backends/cpu/core/cpu_options.h"
 #include "xla/backends/cpu/runtime/function_library.h"
 #include "xla/backends/cpu/runtime/kernel.h"
 #include "xla/backends/cpu/runtime/kernel_c_api.h"
@@ -46,7 +47,6 @@ limitations under the License.
 #include "xla/codegen/mlir_kernel_source.h"
 #include "xla/runtime/work_group.h"
 #include "xla/service/cpu/cpu_compiler.h"
-#include "xla/service/cpu/cpu_options.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/llvm_ir/llvm_util.h"
 #include "xla/tsl/platform/errors.h"
@@ -66,7 +66,7 @@ absl::StatusOr<LlvmKernelSource> LowerToLlvm(
   options.verification_level = 1;
   options.fast_min_max = true;
   options.cpu_features = target_machine.getTargetFeatureString().str();
-  options.cpu_device_spec = CpuDeviceSpecFromTargetMachine(target_machine);
+  options.device_spec = DeviceSpecFromTargetMachine(target_machine);
   FusionCompiler fusion_compiler(mlir_kernel_source.module().getContext(),
                                  std::move(options));
   ABSL_ASSIGN_OR_RETURN(

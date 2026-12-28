@@ -34,8 +34,16 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/hlo/transforms/block_scaling_rewriter.h"
 #include "xla/backends/gpu/hlo/utils/conv_utils.h"
+#include "xla/backends/gpu/hlo/utils/dot_utils.h"
+#include "xla/backends/gpu/hlo/utils/hlo_utils.h"
+#include "xla/backends/gpu/libraries/cub/cub_support_utils.h"
+#include "xla/backends/gpu/libraries/cublas/cublas_support_utils.h"
+#include "xla/backends/gpu/libraries/cublas/gemm_config.h"
+#include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -46,18 +54,17 @@ limitations under the License.
 #include "xla/layout_util.h"
 #include "xla/primitive_util.h"
 #include "xla/service/computation_layout.h"
-#include "xla/service/gpu/cublas_cudnn.h"
-#include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/matmul_utils.h"
-#include "xla/service/gpu/stream_executor_util.h"
 #include "xla/service/hlo_value.h"
 #include "xla/service/matmul_indexing_utils.h"
 #include "xla/service/memory_annotations.h"
 #include "xla/shape.h"
 #include "xla/shape_layout.h"
 #include "xla/shape_util.h"
+#include "xla/side_effect_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/dnn.h"
+#include "xla/stream_executor/gpu/locality_domain_memory.h"
 #include "xla/tsl/protobuf/dnn.pb.h"
 #include "xla/tsl/util/env_var.h"
 #include "xla/util.h"
@@ -335,7 +342,7 @@ Shape MoveDimToMajor(const Shape& shape, int64_t dim) {
   Shape ret = shape;
   ShapeUtil::ForEachMutableLeafShape(
       &ret, [dim](Shape* subshape, const ShapeIndex&) {
-        if (!subshape->has_layout()) {
+        if (!LayoutUtil::HasMinorToMajorSetInLayout(*subshape)) {
           LayoutUtil::SetToDefaultLayout(subshape);
         }
         *subshape->mutable_layout() =
@@ -358,6 +365,27 @@ bool DotCanSupportShapeWithLayout(const HloInstruction* dot,
                                dot_dims.rhs_contracting_dimensions().size() -
                                dot_dims.rhs_batch_dimensions().size())
       .ok();
+}
+
+// Returns the unique operand index of `instruction` that is neither a rank-0
+// scalar nor a broadcast of an effective scalar, or std::nullopt if there is
+// not exactly one such operand.
+std::optional<int64_t> GetSingleNonScalarOperand(
+    const HloInstruction* instruction) {
+  std::optional<int64_t> result;
+  for (int64_t i = 0; i < instruction->operand_count(); ++i) {
+    const HloInstruction* operand = instruction->operand(i);
+    if (ShapeUtil::IsScalar(operand->shape()) ||
+        (HloPredicateIsOp<HloOpcode::kBroadcast>(operand) &&
+         ShapeUtil::IsEffectiveScalar(operand->operand(0)->shape()))) {
+      continue;
+    }
+    if (result.has_value()) {
+      return std::nullopt;
+    }
+    result = i;
+  }
+  return result;
 }
 
 // Checks whether some of the instruction predecessors (going up a chain of
@@ -400,6 +428,30 @@ bool IsCustomCallToMemoryPlacement(const HloInstruction* hlo) {
          target == memory_annotations::kMoveToHostCustomCallTarget;
 }
 
+bool IsCustomCallToBlockScaling(const HloInstruction& hlo) {
+  if (hlo.opcode() != HloOpcode::kCustomCall) {
+    return false;
+  }
+  absl::string_view target = hlo.custom_call_target();
+  return target == BlockScalingRewriter::kQuantizeCustomCallTarget ||
+         target == BlockScalingRewriter::kDequantizeCustomCallTarget ||
+         target == BlockScalingRewriter::kBlockScaledDotCustomCallTarget;
+}
+
+// Returns true only for `MoveToDevice` custom calls whose
+// `_xla_buffer_placement` attribute parses as a canonical
+// `locality_domain:<id>` memory kind. `MoveToHost` and missing or malformed
+// placements return false.
+bool IsLocalityDomainMemoryPlacement(const HloInstruction* hlo) {
+  if (!hlo->IsCustomCall(memory_annotations::kMoveToDeviceCustomCallTarget)) {
+    return false;
+  }
+  const std::optional<std::string> placement =
+      hlo->get_frontend_attribute(kXlaBufferPlacementAttr);
+  return placement.has_value() &&
+         se::gpu::ParseLocalityDomainMemoryKind(*placement).ok();
+}
+
 // Go up the chain of elementwise instructions or transposes or reshapes or
 // concats to check whether hit any parameter with AUTO layout.
 bool ChainEndsWithAutoLayout(const HloInstruction* instruction,
@@ -413,17 +465,19 @@ bool ChainEndsWithAutoLayout(const HloInstruction* instruction,
   // - Return false for ops with rigid layouts (e.g., custom_call, non-AUTO).
   // However, fully following this logic led to model regressions.
   // So, traversal is currently restricted to elementwise unary, concats,
-  // transposes, and reshapes for now.
+  // transposes, reshapes, and locality-domain MoveToDevice placements for now.
   while ((instruction->IsElementwise() && instruction->operand_count() == 1) ||
          instruction->opcode() == HloOpcode::kTranspose ||
-         instruction->opcode() == HloOpcode::kReshape) {
+         instruction->opcode() == HloOpcode::kReshape ||
+         (instruction->operand_count() == 1 &&
+          IsLocalityDomainMemoryPlacement(instruction))) {
     instruction = instruction->operand(0);
   }
   switch (instruction->opcode()) {
     case HloOpcode::kParameter: {
       ShapeLayout parameter_layout =
           computation_layout.parameter_layout(instruction->parameter_number());
-      return !parameter_layout.AnyLayoutIsSet();
+      return !parameter_layout.AnyMinorToMajorInLayoutIsSet();
     }
     case HloOpcode::kConcatenate:
       for (const HloInstruction* operand : instruction->operands()) {
@@ -481,7 +535,7 @@ bool IsEntryComputationParameterWithAutoLayout(
       entry_computation_layout.parameter_layout(param->parameter_number());
   const Shape& subshape =
       ShapeUtil::GetSubshape(param_layout.shape(), shape_index);
-  return !subshape.has_layout() || subshape.layout().minor_to_major().empty();
+  return !LayoutUtil::HasMinorToMajorSetInLayout(subshape);
 }
 
 bool IsEntryComputationResultWithAutoLayout(
@@ -494,7 +548,7 @@ bool IsEntryComputationResultWithAutoLayout(
   }
   const ShapeLayout& result_layout = entry_computation_layout.result_layout();
   const Shape& subshape = ShapeUtil::GetSubshape(result_layout.shape(), index);
-  return !subshape.has_layout() || subshape.layout().minor_to_major().empty();
+  return !LayoutUtil::HasMinorToMajorSetInLayout(subshape);
 }
 
 }  // namespace
@@ -594,6 +648,154 @@ absl::Status GpuLayoutAssignment::AddScaledDotBackendConstraints(
   return SetDotLayout(instruction, constraints);
 }
 
+absl::Status GpuLayoutAssignment::AddTransposeBackendConstraints(
+    LayoutConstraints* constraints, const HloInstruction* instruction) {
+  struct ChainStep {
+    const HloInstruction* instruction;
+    int64_t operand_no;
+    Shape shape;
+  };
+  auto get_single_chain_operand =
+      [this](const HloInstruction* hlo) -> std::optional<int64_t> {
+    if (HloPredicateIsOp<HloOpcode::kReshape>(hlo)) {
+      return 0;
+    }
+    if (hlo->IsElementwise() && !InstructionCanChangeLayoutInstance(hlo)) {
+      return GetSingleNonScalarOperand(hlo);
+    }
+    return std::nullopt;
+  };
+
+  // The `user_count() == 1` guard keeps intermediate chains visited by distinct
+  // `kTranspose` instructions strictly vertex-disjoint (and traversal stops
+  // before any other `kTranspose`), so total work across the computation is
+  // O(V + E).
+  const HloInstruction* operand = instruction->operand(0);
+  absl::InlinedVector<ChainStep, 4> chain;
+  while (operand->user_count() == 1 && !operand->IsRoot()) {
+    std::optional<int64_t> operand_no = get_single_chain_operand(operand);
+    if (!operand_no.has_value()) {
+      break;
+    }
+    chain.push_back({operand, *operand_no, Shape()});
+    operand = operand->operand(*operand_no);
+  }
+  if (HloPredicateIsNotOp<HloOpcode::kDot>(operand) ||
+      operand->user_count() > 1 || operand->IsRoot()) {
+    return absl::OkStatus();
+  }
+
+  // If possible, set layout of the dot operation such that the transpose is a
+  // bitcast to its target output layout (either an existing constraint on the
+  // transpose or the default descending layout). Look through single-use
+  // reshapes (e.g. from degenerate-dimension removal or DotDimensionNormalizer)
+  // and layout-preserving elementwise ops whose other operands are scalars or
+  // scalar broadcasts (e.g. ReLU, clamp, or scalar scaling), so sibling
+  // branches such as gated MLPs receive matching layouts.
+  std::optional<Layout> target_output_layout;
+  if (const BufferLayoutConstraint* buffer_constraint =
+          GetBufferLayoutConstraint(
+              dataflow_analysis_->GetValueDefinedAt(instruction, {}));
+      buffer_constraint != nullptr &&
+      !buffer_constraint->layout().minor_to_major().empty()) {
+    target_output_layout = buffer_constraint->layout();
+  }
+  if (!target_output_layout.has_value() &&
+      (instruction->IsRoot() ||
+       absl::c_any_of(instruction->users(),
+                      HloPredicateIsOp<HloOpcode::kTuple>))) {
+    if (const ShapeLayout* result_layout = constraints->ResultLayout();
+        result_layout != nullptr) {
+      ShapeIndex result_index;
+      if (FindResultIndex(constraints->computation()->root_instruction(),
+                          instruction, result_index)) {
+        const Shape& subshape =
+            ShapeUtil::GetSubshape(result_layout->shape(), result_index);
+        if (subshape.has_layout() &&
+            !subshape.layout().minor_to_major().empty()) {
+          target_output_layout = subshape.layout();
+        }
+      }
+    }
+  }
+  if (!target_output_layout.has_value()) {
+    for (const HloInstruction* user : instruction->users()) {
+      for (int64_t i = 0; i < user->operand_count(); ++i) {
+        if (user->operand(i) != instruction) {
+          continue;
+        }
+        if (const ShapeLayout* user_constraint =
+                constraints->OperandLayout(user, i);
+            user_constraint != nullptr &&
+            user_constraint->MinorToMajorInLayoutIsSet()) {
+          target_output_layout = user_constraint->layout();
+          break;
+        }
+      }
+      if (target_output_layout.has_value()) {
+        break;
+      }
+    }
+  }
+  const Layout output_layout = target_output_layout.value_or(
+      LayoutUtil::GetDefaultLayoutForShape(instruction->shape()));
+
+  std::unique_ptr<Layout> transpose_operand_layout =
+      ChooseOperandLayoutFromOutputLayout(output_layout, instruction,
+                                          /*operand_no=*/0);
+  if (transpose_operand_layout == nullptr) {
+    return absl::OkStatus();
+  }
+  Shape shape = instruction->operand(0)->shape();
+  *shape.mutable_layout() = *transpose_operand_layout;
+
+  for (ChainStep& step : chain) {
+    std::unique_ptr<Layout> aligned_layout =
+        ChooseOperandLayoutFromOutputLayout(shape.layout(), step.instruction,
+                                            step.operand_no);
+    if (aligned_layout == nullptr) {
+      return absl::OkStatus();
+    }
+    step.shape = std::move(shape);
+    shape = step.instruction->operand(step.operand_no)->shape();
+    *shape.mutable_layout() = *aligned_layout;
+  }
+
+  if (!DotCanSupportShapeWithLayout(operand, shape)) {
+    return absl::OkStatus();
+  }
+
+  const HloInstruction* dot_user =
+      chain.empty() ? instruction : chain.back().instruction;
+  const int64_t dot_operand_no = chain.empty() ? 0 : chain.back().operand_no;
+  ABSL_RETURN_IF_ERROR(SetOperandLayout(shape, dot_user, dot_operand_no));
+  if (!chain.empty()) {
+    // Also constrain operand 0 of the transpose and every intermediate op's
+    // output so forward propagation from the dot, a shared scalar broadcast,
+    // or a later layout-constrained custom call cannot pick a different layout
+    // or degenerate-dimension order.
+    ABSL_RETURN_IF_ERROR(
+        SetOperandLayout(chain.front().shape, instruction, /*operand_no=*/0));
+    for (const ChainStep& step : chain) {
+      // Defer propagation to non-chain (scalar-broadcast) operands so a shared
+      // scalar broadcast does not propagate this branch's transposed layout
+      // into default-layout peer users ahead of mandatory/backend constraints.
+      for (int64_t i = 0; i < step.instruction->operand_count(); ++i) {
+        if (i != step.operand_no &&
+            step.instruction->operand(i)->shape().IsArray() &&
+            step.instruction->operand(i)->shape().dimensions().size() ==
+                step.shape.dimensions().size()) {
+          ABSL_RETURN_IF_ERROR(SetArrayOperandLayout(
+              step.shape.layout(), step.instruction, i, /*mandatory=*/true,
+              /*dfs=*/false));
+        }
+      }
+      ABSL_RETURN_IF_ERROR(SetInstructionLayout(step.shape, step.instruction));
+    }
+  }
+  return absl::OkStatus();
+}
+
 absl::Status GpuLayoutAssignment::AddBackendConstraints(
     LayoutConstraints* constraints) {
   // Add convolution constraints in reverse postorder that the earliest
@@ -633,7 +835,8 @@ absl::Status GpuLayoutAssignment::AddBackendConstraints(
       ABSL_RETURN_IF_ERROR(SetOperandLayout(op0_shape, instruction, 0));
       ABSL_RETURN_IF_ERROR(SetOperandLayout(op1_shape, instruction, 1));
       ABSL_RETURN_IF_ERROR(SetInstructionLayout(output_shape, instruction));
-    } else if (IsCudnnFusion(*instruction)) {
+    } else if (IsCudnnFusion(*instruction) ||
+               IsCustomCallToBlockScaling(*instruction)) {
       for (int64_t i = 0; i < instruction->operand_count(); ++i) {
         Shape operand_shape = instruction->operand(i)->shape();
         LayoutUtil::SetToDefaultLayout(&operand_shape);
@@ -643,22 +846,8 @@ absl::Status GpuLayoutAssignment::AddBackendConstraints(
       LayoutUtil::SetToDefaultLayout(&output_shape);
       ABSL_RETURN_IF_ERROR(SetInstructionLayout(output_shape, instruction));
     } else if (HloPredicateIsOp<HloOpcode::kTranspose>(instruction)) {
-      const HloInstruction* operand = instruction->operand(0);
-      if ((HloPredicateIsNotOp<HloOpcode::kDot>(operand)) ||
-          (operand->user_count() > 1)) {
-        continue;
-      }
-
-      // If possible, set layout of the dot operation such that the output of
-      // the transpose (as a bitcast) has the default layout.
-      Shape shape = operand->shape();
-      *shape.mutable_layout() =
-          LayoutUtil::MakeLayoutFromMajorToMinor(instruction->dimensions());
-
-      if (DotCanSupportShapeWithLayout(operand, shape)) {
-        ABSL_RETURN_IF_ERROR(
-            SetOperandLayout(shape, instruction, /*operand_no=*/0));
-      }
+      ABSL_RETURN_IF_ERROR(
+          AddTransposeBackendConstraints(constraints, instruction));
     } else if (HloPredicateIsOp<HloOpcode::kFft>(instruction)) {
       // cuFFT requires a dim0 major layout.
       Shape op0_shape = instruction->operand(0)->shape();
@@ -710,6 +899,9 @@ absl::Status GpuLayoutAssignment::AddBackendConstraints(
       // derived from the larger one.
       auto assign_layouts = [](Shape* larger_shape, Shape* smaller_shape) {
         const int changed_dim = larger_shape->dimensions().size() - 1;
+        if (!LayoutUtil::HasMinorToMajorSetInLayout(*larger_shape)) {
+          LayoutUtil::SetToDefaultLayout(larger_shape);
+        }
         *larger_shape->mutable_layout() =
             LayoutUtil::MoveDimToMinor(larger_shape->layout(), changed_dim);
         *smaller_shape->mutable_layout() =
@@ -793,11 +985,12 @@ absl::Status GpuLayoutAssignment::AddBackendConstraints(
       // Make sure that host memory buffers use the default layout so that
       // the compiler does not insert transposes on host memory buffers.
       //
-      // However, if the host memory custom call is on an entry computation
-      // parameter or result that has AUTO layout (no minor-to-major layout
-      // specified), we do not constrain it.
-      bool skip_constraint = false;
-      if (instruction->parent()->IsEntryComputation()) {
+      // However, do not constrain locality-domain device memory placements
+      // (which remain in device HBM and support arbitrary layouts) or host
+      // memory custom calls on entry computation parameters/results with AUTO
+      // layout (no minor-to-major layout specified).
+      bool skip_constraint = IsLocalityDomainMemoryPlacement(instruction);
+      if (!skip_constraint && instruction->parent()->IsEntryComputation()) {
         const ComputationLayout& entry_layout =
             saved_entry_computation_layout();
         if (IsEntryComputationParameterWithAutoLayout(instruction->operand(0),
@@ -860,7 +1053,7 @@ absl::Status GpuLayoutAssignment::SetDotOperandLayout(
   Shape shape = instruction->operand(operand)->shape();
 
   // First, try to use the existing layout, if present.
-  if (shape.has_layout() &&
+  if (LayoutUtil::HasMinorToMajorSetInLayout(shape) &&
       MatrixLayout::For(shape, batch_dims, contracting_dims,
                         non_contracting_dims)
           .ok()) {
@@ -900,7 +1093,7 @@ absl::Status GpuLayoutAssignment::SetDotOperandLayoutToMinorContracting(
   Shape shape = instruction->operand(operand)->shape();
 
   // If contracting dims are already minor, and the layout is valid, keep it.
-  if (shape.has_layout() &&
+  if (LayoutUtil::HasMinorToMajorSetInLayout(shape) &&
       shape.layout().minor_to_major().size() >= contracting_dims.size() &&
       AreContractingDimsMinor(shape.layout(), contracting_dims) &&
       MatrixLayout::For(shape, batch_dims, noncontracting_dims,
@@ -1111,9 +1304,10 @@ GpuLayoutAssignment::ChooseOperandLayoutFromOutputLayout(
         LayoutUtil::MinorToMajor(output_layout));
     Shape operand_shape = operand->shape();
     Layout template_layout =
-        operand->shape().has_layout()
+        LayoutUtil::HasMinorToMajorSetInLayout(operand->shape())
             ? operand->shape().layout()
             : LayoutUtil::GetDefaultLayoutForShape(operand_shape);
+    *operand_shape.mutable_layout() = template_layout;
 
     auto operand_layout = TryChooseReshapeBitcastLayout(
         output_shape_with_layout, operand_shape, template_layout);
@@ -1152,9 +1346,10 @@ GpuLayoutAssignment::ChooseOutputLayoutFromOperandLayout(
         LayoutUtil::MinorToMajor(operand_layout));
     Shape output_shape = user->shape();
     Layout template_layout =
-        user->shape().has_layout()
+        LayoutUtil::HasMinorToMajorSetInLayout(user->shape())
             ? user->shape().layout()
             : LayoutUtil::GetDefaultLayoutForShape(output_shape);
+    *output_shape.mutable_layout() = template_layout;
 
     auto user_layout = TryChooseReshapeBitcastLayout(
         operand_shape_with_layout, output_shape, template_layout);

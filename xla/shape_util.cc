@@ -21,7 +21,6 @@ limitations under the License.
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
-#include <numeric>
 #include <optional>
 #include <ostream>
 #include <string>
@@ -597,47 +596,67 @@ Shape ShapeUtil::PrependMajorDimension(int64_t bound, Shape shape) {
 /* static */ Shape ShapeUtil::InsertDimensionAtIndex(Shape shape,
                                                      int64_t dim_idx,
                                                      int64_t bound) {
-  return InsertDimensionsAtIndex(shape, dim_idx, {bound});
+  return InsertDimensionsAtIndex(std::move(shape), dim_idx, {bound});
 }
 
 /* static */ [[nodiscard]] Shape ShapeUtil::InsertDimensionsAtIndex(
     Shape shape, int64_t dim_idx, absl::Span<const int64_t> bounds) {
   CHECK(shape.IsArray());
+  const int64_t orig_rank = shape.dimensions().size();
   CHECK_GE(dim_idx, 0);
-  CHECK_LE(dim_idx, shape.dimensions().size());
+  CHECK_LE(dim_idx, orig_rank);
 
-  const auto& dims = shape.dimensions();
-  std::vector<int64_t> new_dims(dims.begin(), dims.begin() + dim_idx);
-  new_dims.insert(new_dims.end(), bounds.begin(), bounds.end());
-  new_dims.insert(new_dims.end(), dims.begin() + dim_idx, dims.end());
-  Shape new_shape(shape.element_type(), new_dims);
+  Shape new_shape = shape;
+  new_shape.clear_dimensions();
+  for (int64_t i = 0; i < dim_idx; ++i) {
+    new_shape.add_dimensions(shape.dimensions(i),
+                             shape.is_dynamic_dimension(i));
+  }
+  for (int64_t bound : bounds) {
+    new_shape.add_dimensions(bound,
+                             /*is_dynamic=*/bound == Shape::kUnboundedSize);
+  }
+  for (int64_t i = dim_idx; i < orig_rank; ++i) {
+    new_shape.add_dimensions(shape.dimensions(i),
+                             shape.is_dynamic_dimension(i));
+  }
 
-  if (shape.has_layout()) {
-    auto* layout = new_shape.mutable_layout();
+  if (LayoutUtil::HasMinorToMajorSetInLayout(shape)) {
+    Layout* layout = new_shape.mutable_layout();
+    layout->clear_minor_to_major();
     const int64_t num_new_dims = bounds.size();
 
     // When dim_idx is at the end, the new dimensions are made the most minor,
     // and the rest of the layout is preserved.
-    if (dim_idx == shape.dimensions().size()) {
+    if (dim_idx == orig_rank) {
       for (int64_t i = num_new_dims - 1; i >= 0; --i) {
         layout->add_minor_to_major(dim_idx + i);
       }
     }
 
-    for (int64_t dim : shape.layout().minor_to_major()) {
+    int64_t inserted_physical_dim = orig_rank;
+    for (int64_t i = 0; i < orig_rank; ++i) {
+      const int64_t dim = shape.layout().minor_to_major(i);
       layout->add_minor_to_major(dim >= dim_idx ? dim + num_new_dims : dim);
       // When inserting in the middle, the loop finds the original dimension at
       // dim_idx, shifts it and all more major dimensions up, and inserts the
       // new dimensions to be "next major" to the original one.
       if (dim == dim_idx) {
-        for (int64_t i = num_new_dims - 1; i >= 0; --i) {
-          layout->add_minor_to_major(dim_idx + i);
+        inserted_physical_dim = orig_rank - 1 - i;
+        for (int64_t j = num_new_dims - 1; j >= 0; --j) {
+          layout->add_minor_to_major(dim_idx + j);
         }
+      }
+    }
+    for (int i = 0; i < layout->split_configs().size(); ++i) {
+      SplitConfig* split_config = layout->mutable_split_configs(i);
+      if (split_config->dimension() >= inserted_physical_dim) {
+        split_config->set_dimension(split_config->dimension() + num_new_dims);
       }
     }
   }
 
-  DCHECK_OK(ValidateShape(new_shape));
+  DCHECK_OK(ValidateShapeWithOptionalLayout(new_shape));
   return new_shape;
 }
 
@@ -2620,70 +2639,6 @@ int64_t ShapeUtil::ForEachState::CalculateNumSteps() const {
       subshape->mutable_layout()->set_element_size_in_bits(element_size);
     }
   });
-}
-
-/*static*/ absl::StatusOr<ShapeUtil::NormalizedTranspose>
-ShapeUtil::GetNormalizedLogicalTransposeShape(
-    const Shape& input_shape, const Shape& output_shape,
-    absl::Span<int64_t const> dimensions) {
-  if (!input_shape.has_layout() || !output_shape.has_layout()) {
-    return FailedPrecondition(
-        "Transpose normalization requires input and output shapes to have "
-        "layouts.");
-  }
-
-  // Map non-degenerate input dims to physical major-to-minor indices.
-  const int64_t rank = dimensions.size();
-  absl::InlinedVector<int64_t, 4> in_phys(rank, -1);
-  int64_t num_in_dims = 0;
-  for (int64_t i = rank - 1; i >= 0; --i) {
-    int64_t dim = input_shape.layout().minor_to_major(i);
-    if (input_shape.dimensions(dim) != 1) {
-      in_phys[dim] = num_in_dims++;
-    }
-  }
-
-  // Build dimensions and permutation between physical input and output layouts,
-  // merging dimensions that are consecutive in both physical layouts.
-  // The permutation will have gaps for merged dimensions; we fix them up below.
-  NormalizedTranspose ret;
-  int64_t mergeable_in_dim = -1;
-  for (int64_t i = rank - 1; i >= 0; --i) {
-    int64_t dim = output_shape.layout().minor_to_major(i);
-    int64_t size = output_shape.dimensions(dim);
-    if (size == 1) {
-      continue;
-    }
-    int64_t in_dim = in_phys[dimensions[dim]];
-    if (in_dim == mergeable_in_dim) {
-      ret.dimensions.back() *= size;
-    } else {
-      ret.dimensions.push_back(size);
-      ret.permutation.push_back(in_dim);
-    }
-    mergeable_in_dim = in_dim + 1;
-  }
-
-  // This can only happen when all dimensions are == 1 or the shape is scalar.
-  if (ret.dimensions.empty()) {
-    ret.dimensions = {1};
-    ret.permutation = {0};
-    return ret;
-  }
-
-  // Close the gaps in `ret.permutation` into 0..N-1; merged dimensions will
-  // equal -1 in `in_to_out`.
-  absl::InlinedVector<int64_t, 4> in_to_out(num_in_dims, -1);
-  for (int64_t j = 0; j < ret.permutation.size(); ++j) {
-    in_to_out[ret.permutation[j]] = j;
-  }
-  int64_t next = 0;
-  for (int64_t j : in_to_out) {
-    if (j >= 0) {
-      ret.permutation[j] = next++;
-    }
-  }
-  return ret;
 }
 
 /*static*/ void ShapeUtil::FlattenTupleShape(

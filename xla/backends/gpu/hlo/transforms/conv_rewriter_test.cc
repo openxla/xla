@@ -29,6 +29,7 @@ limitations under the License.
 #include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
 #include "xla/array4d.h"
+#include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -37,7 +38,6 @@ limitations under the License.
 #include "xla/hlo/testlib/test.h"
 #include "xla/hlo/testlib/test_helpers.h"
 #include "xla/literal_util.h"
-#include "xla/service/gpu/cublas_cudnn.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/service/shape_inference.h"
 #include "xla/shape_util.h"
@@ -668,6 +668,43 @@ TEST_F(ConvRewriterTest, BackwardInputConvolveConstantFilter) {
                   m::CustomCall({kCudnnConvBackwardInputCallTarget},
                                 m::Parameter(), m::Reverse(m::Constant())),
                   0)));
+}
+
+// A batch-grouped convolution reduces the batch dimension by the batch group
+// count, so it cannot be expressed as a backward input convolution, which
+// requires the gradient and the input gradient to have the same batch size.
+// Such convolutions (weight gradients of feature-grouped convolutions) have to
+// stay forward convolutions.
+TEST_F(ConvRewriterTest, BatchGroupedConvolutionIsNotBackwardInput) {
+  Array4D<float> constant_arr(1, 2, 2, 4);
+  constant_arr.FillIota(0);
+  std::string constant_str =
+      LiteralUtil::CreateR4FromArray4D(constant_arr).ToStringWithoutShape();
+
+  // The constant filter and the base dilation would make this convolution match
+  // the backward input pattern if the batch were not split into groups.
+  const std::string module_str = absl::StrFormat(R"(
+    HloModule test
+
+    ENTRY entry_computation {
+      param0 = f32[1,3,3,4]{3,2,1,0} parameter(0)
+      constant = f32[1,2,2,4]{3,2,1,0} constant(%s)
+      ROOT convolution = f32[4,4,2,4]{3,2,1,0} convolution(param0, constant),
+          window={size=2x2 lhs_dilate=2x2},
+          dim_labels=f01b_i01o->01bf, batch_group_count=2
+    })",
+                                                 constant_str);
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(module_str));
+
+  EXPECT_TRUE(RunPass(m.get()));
+  EXPECT_THAT(m->entry_computation()->root_instruction(),
+              GmockMatch(m::GetTupleElement(
+                  m::CustomCall({kCudnnConvForwardCallTarget}), 0)));
+  // The batch groups become feature groups so that the convolution stays
+  // expressible as a cuDNN forward convolution.
+  const HloInstruction* custom_call =
+      m->entry_computation()->root_instruction()->operand(0);
+  EXPECT_EQ(custom_call->feature_group_count(), 2);
 }
 
 TEST_F(ConvRewriterTest, TestBackwardFilterPatternMatch) {

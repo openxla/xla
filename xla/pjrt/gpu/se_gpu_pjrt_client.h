@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_PJRT_GPU_SE_GPU_PJRT_CLIENT_H_
 #define XLA_PJRT_GPU_SE_GPU_PJRT_CLIENT_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -35,6 +36,7 @@ limitations under the License.
 #include "xla/backends/gpu/collectives/allocator_memory_registration.h"
 #include "xla/backends/gpu/collectives/gpu_clique_key.h"
 #include "xla/backends/gpu/collectives/gpu_cliques.h"
+#include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/backends/gpu/runtime/gpu_executable_run_options.h"
 #include "xla/client/local_client.h"
 #include "xla/executable_run_options.h"
@@ -84,6 +86,24 @@ class StreamExecutorGpuHbmMemorySpace : public PjRtStreamExecutorMemorySpace {
   StreamExecutorGpuHbmMemorySpace(int id, PjRtDevice* device);
 };
 
+class StreamExecutorGpuLocalityDomainMemorySpace
+    : public PjRtStreamExecutorMemorySpace {
+ public:
+  static absl::StatusOr<
+      std::unique_ptr<StreamExecutorGpuLocalityDomainMemorySpace>>
+  Create(int id, PjRtDevice* device, int locality_domain_id);
+
+  int locality_domain_id() const { return locality_domain_id_; }
+
+ private:
+  StreamExecutorGpuLocalityDomainMemorySpace(int id, PjRtDevice* device,
+                                             int locality_domain_id,
+                                             absl::string_view kind,
+                                             int kind_id);
+
+  int locality_domain_id_;
+};
+
 class StreamExecutorGpuRawClient : public PjRtStreamExecutorRawClient {
  public:
   StreamExecutorGpuRawClient(
@@ -118,6 +138,8 @@ class StreamExecutorGpuRawClient : public PjRtStreamExecutorRawClient {
                            ? std::move(dma_buf_cache)
                            : std::make_shared<GpuDmaBufCache>()) {}
 
+  ~StreamExecutorGpuRawClient() override;
+
   void ScheduleRemoteSend(LocalDeviceId local_device_id, int memory_kind_id,
                           PjRtRawBufferRef raw_buffer,
                           PjRtDeviceEventRefVector definition_events,
@@ -151,7 +173,15 @@ class StreamExecutorGpuRawClient : public PjRtStreamExecutorRawClient {
 
   void RecordMemoryStats(LocalDeviceState* local_device_state) override;
 
+  // A slice of device memory can be passed to a library (e.g. cuBLAS) without
+  // a copy, so it needs the same alignment as a buffer that XLA:GPU allocates.
+  absl::StatusOr<size_t> GetDeviceAddressAlignment() const override {
+    return static_cast<size_t>(gpu::kXlaAllocatedBufferAlignBytes);
+  }
+
  private:
+  class RemoteSendBatcher;
+
   void ScheduleTransfersOnLocalDevice(
       LocalDeviceState* local_device_state, GlobalDeviceId device_id,
       tsl::AsyncValueRef<BufferSequencingEvent> transfer_event,
@@ -192,6 +222,9 @@ class StreamExecutorGpuRawClient : public PjRtStreamExecutorRawClient {
 
   // Caches exported Linux dma-buf fds per suballocator chunk.
   std::shared_ptr<GpuDmaBufCache> dma_buf_cache_;
+
+  // Coalesces sender-side KV store completion signals per transfer batch.
+  std::shared_ptr<RemoteSendBatcher> remote_send_batcher_ ABSL_GUARDED_BY(mu_);
 };
 
 absl::StatusOr<std::unique_ptr<PjRtClient>> GetStreamExecutorGpuClient(

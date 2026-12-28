@@ -13,6 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include "mlir/Dialect/ControlFlow/IR/ControlFlow.h"  // IWYU pragma: keep
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Block.h"
@@ -22,7 +23,6 @@ limitations under the License.
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Support/LLVM.h"
-#include "triton/Dialect/Triton/IR/Dialect.h"
 #include "xla/backends/gpu/codegen/emitters/ir/xla_gpu_ops.h"
 #include "xla/backends/gpu/codegen/emitters/transforms/passes.h"
 #include "xla/frontend_attributes.h"
@@ -62,7 +62,9 @@ class InsertPDLPass : public impl::InsertPDLPassBase<InsertPDLPass> {
 
       mlir::Operation* last_dot = nullptr;
       func.walk([&](mlir::Operation* op) {
-        if (mlir::isa<mlir::triton::DotOp>(op)) {
+        // Match tt.dot by op name to avoid depending on the Triton dialect in
+        // generic GPU emitter transforms.
+        if (op->getName().getStringRef() == "tt.dot") {
           last_dot = op;
         }
       });

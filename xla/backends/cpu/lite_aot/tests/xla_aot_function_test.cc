@@ -18,20 +18,24 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/base/config.h"  // IWYU pragma: keep
-#include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
-#include "tsl/platform/path.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "tsl/platform/platform.h"
 #include "xla/backends/cpu/alignment.h"
 #include "xla/backends/cpu/lite_aot/tests/add_aot_example_lib.h"
+#include "xla/backends/cpu/lite_aot/tests/aot_test_util.h"
+#include "xla/backends/cpu/runtime/shared_object_function_library.h"
 #include "xla/service/cpu/executable.pb.h"
-#include "xla/tsl/platform/env.h"
+#include "xla/service/cpu/shared_object_function_library_loader.h"
 #include "xla/xla_data.pb.h"
 
 #ifdef ABSL_HAVE_MEMORY_SANITIZER
@@ -43,18 +47,44 @@ namespace {
 
 using ::absl_testing::StatusIs;
 
-std::string GetRootDir() {
-  std::string root_dir;
-  CHECK(tsl::io::GetTestWorkspaceDir(&root_dir));
+class XlaAotFunctionLoaderTest : public ::testing::TestWithParam<bool> {
+ protected:
+  void SetUp() override {
+    if (UseSharedObject() && !SharedObjectFunctionLibrary::IsSupported()) {
+      GTEST_SKIP()
+          << "Shared objects are only supported on Linux x86-64 and aarch64";
+    }
+  }
 
-  std::string path_to_data_dir =
-      tsl::kIsOpenSource
-          ? "xla/backends/cpu/lite_aot/tests"
-          : "third_party/tensorflow/compiler/xla/backends/cpu/lite_aot/tests";
+  bool UseSharedObject() const { return GetParam(); }
 
-  return tsl::io::JoinPath(root_dir, path_to_data_dir);
-}
+  absl::StatusOr<CompilationResultProto> ReadArtifact(
+      absl::string_view base_name) const {
+    return ReadAotArtifact(
+        absl::StrCat(base_name, UseSharedObject() ? "_so_aot" : "_aot"));
+  }
 
+  absl::StatusOr<std::unique_ptr<XlaAotFunction>> CreateAotFunction(
+      CompilationResultProto proto) const {
+    if (UseSharedObject()) {
+      return XlaAotFunction::Create(std::move(proto),
+                                    LoadFunctionLibraryWithSharedObject);
+    }
+    return XlaAotFunction::Create(std::move(proto));
+  }
+
+  absl::StatusOr<std::unique_ptr<XlaAotFunction>> CreateAotFunction(
+      CompilationResultProto proto, std::vector<std::string> arg_names,
+      std::vector<std::string> result_names) const {
+    if (UseSharedObject()) {
+      return XlaAotFunction::Create(
+          std::move(proto), LoadFunctionLibraryWithSharedObject,
+          std::move(arg_names), std::move(result_names));
+    }
+    return XlaAotFunction::Create(std::move(proto), std::move(arg_names),
+                                  std::move(result_names));
+  }
+};
 TEST(XlaAotFunctionTest, TestExampleLoadingModelFromLibrary) {
   ASSERT_OK_AND_ASSIGN(auto aot_function, xla::cpu::GetAddAotFunction());
 
@@ -73,12 +103,9 @@ TEST(XlaAotFunctionTest, TestExampleLoadingModelFromLibrary) {
   EXPECT_EQ(*static_cast<float*>(aot_function->result_data(0)), 3.0f);
 }
 
-TEST(XlaAotFunctionTest, TestManualModelLoading) {
-  xla::cpu::CompilationResultProto proto;
-  ASSERT_OK(tsl::ReadBinaryProto(
-      tsl::Env::Default(), tsl::io::JoinPath(GetRootDir(), "dot_aot"), &proto));
-  ASSERT_OK_AND_ASSIGN(auto aot_function,
-                       xla::cpu::XlaAotFunction::Create(std::move(proto)));
+TEST_P(XlaAotFunctionLoaderTest, TestManualModelLoading) {
+  ASSERT_OK_AND_ASSIGN(CompilationResultProto proto, ReadArtifact("dot"));
+  ASSERT_OK_AND_ASSIGN(auto aot_function, CreateAotFunction(std::move(proto)));
 
   // 3x4 matrix
   alignas(xla::cpu::Align()) float a[] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
@@ -102,7 +129,7 @@ TEST(XlaAotFunctionTest, TestManualModelLoading) {
   }
 }
 
-TEST(XlaAotFunctionTest, MsanTracksPoisonThroughAotKernel) {
+TEST_P(XlaAotFunctionLoaderTest, MsanTracksPoisonThroughAotKernel) {
 #ifndef ABSL_HAVE_MEMORY_SANITIZER
   GTEST_SKIP() << "This test requires an MSan build";
 #else
@@ -110,7 +137,8 @@ TEST(XlaAotFunctionTest, MsanTracksPoisonThroughAotKernel) {
     GTEST_SKIP() << "xla_aot_compile_cpu doesn't instrument the AOT kernels "
                     "in open source";
   }
-  ASSERT_OK_AND_ASSIGN(auto aot_function, xla::cpu::GetAddAotFunction());
+  ASSERT_OK_AND_ASSIGN(CompilationResultProto proto, ReadArtifact("add"));
+  ASSERT_OK_AND_ASSIGN(auto aot_function, CreateAotFunction(std::move(proto)));
 
   alignas(xla::cpu::Align()) float a = 1.0f;
   alignas(xla::cpu::Align()) float b = 10.0f;
@@ -132,12 +160,13 @@ TEST(XlaAotFunctionTest, MsanTracksPoisonThroughAotKernel) {
 #endif
 }
 
-TEST(XlaAotFunctionTest, TestErrorPropagation) {
+TEST_P(XlaAotFunctionLoaderTest, TestErrorPropagation) {
   if constexpr (!tsl::kIsDebugBuild) {
     GTEST_SKIP() << "Skipping test in optimized mode because XLA:CPU won't "
                     "check for the alignment error.";
   }
-  ASSERT_OK_AND_ASSIGN(auto aot_function, xla::cpu::GetAddAotFunction());
+  ASSERT_OK_AND_ASSIGN(CompilationResultProto proto, ReadArtifact("add"));
+  ASSERT_OK_AND_ASSIGN(auto aot_function, CreateAotFunction(std::move(proto)));
 
   // We don't align data which is incompatible with XLA:CPU and returns an error
   // in debug mode.
@@ -150,17 +179,14 @@ TEST(XlaAotFunctionTest, TestErrorPropagation) {
   EXPECT_THAT(aot_function->Execute(), StatusIs(absl::StatusCode::kInternal));
 }
 
-TEST(XlaAotFunctionTest, TestUserSetInputOutputNames) {
+TEST_P(XlaAotFunctionLoaderTest, TestUserSetInputOutputNames) {
   std::vector<std::string> arg_names = {"arg0", "arg1"};
   std::vector<std::string> result_names = {"add", "multiply"};
-  xla::cpu::CompilationResultProto proto;
-  ASSERT_OK(tsl::ReadBinaryProto(
-      tsl::Env::Default(),
-      tsl::io::JoinPath(GetRootDir(), "multiple_outputs_aot"), &proto));
-  ASSERT_OK_AND_ASSIGN(
-      auto aot_function,
-      xla::cpu::XlaAotFunction::Create(std::move(proto), std::move(arg_names),
-                                       std::move(result_names)));
+  ASSERT_OK_AND_ASSIGN(CompilationResultProto proto,
+                       ReadArtifact("multiple_outputs"));
+  ASSERT_OK_AND_ASSIGN(auto aot_function,
+                       CreateAotFunction(std::move(proto), std::move(arg_names),
+                                         std::move(result_names)));
 
   alignas(xla::cpu::Align()) float a = 1.0f;
   alignas(xla::cpu::Align()) float b = 2.0f;
@@ -184,13 +210,10 @@ TEST(XlaAotFunctionTest, TestUserSetInputOutputNames) {
   EXPECT_EQ(*static_cast<float*>(aot_function->result_data("multiply")), 2.0f);
 }
 
-TEST(XlaAotFunctionTest, TestSetInputOutputNamesInferredFromHlo) {
-  xla::cpu::CompilationResultProto proto;
-  ASSERT_OK(tsl::ReadBinaryProto(
-      tsl::Env::Default(),
-      tsl::io::JoinPath(GetRootDir(), "multiple_outputs_aot"), &proto));
-  ASSERT_OK_AND_ASSIGN(auto aot_function,
-                       xla::cpu::XlaAotFunction::Create(std::move(proto)));
+TEST_P(XlaAotFunctionLoaderTest, TestSetInputOutputNamesInferredFromHlo) {
+  ASSERT_OK_AND_ASSIGN(CompilationResultProto proto,
+                       ReadArtifact("multiple_outputs"));
+  ASSERT_OK_AND_ASSIGN(auto aot_function, CreateAotFunction(std::move(proto)));
 
   alignas(xla::cpu::Align()) float a = 1.0f;
   alignas(xla::cpu::Align()) float b = 2.0f;
@@ -212,13 +235,17 @@ TEST(XlaAotFunctionTest, TestSetInputOutputNamesInferredFromHlo) {
   EXPECT_EQ(*static_cast<float*>(aot_function->result_data("tuple_1")), 2.0f);
 }
 
+INSTANTIATE_TEST_SUITE_P(XlaAotFunctionLoaderTestSuite,
+                         XlaAotFunctionLoaderTest, ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return info.param ? "SharedObject" : "Orc";
+                         });
+
 TEST(XlaAotFunctionTest, TestDuplicateArgumentNames) {
   std::vector<std::string> arg_names = {"arg0", "arg0"};
   std::vector<std::string> result_names = {"add", "multiply"};
-  xla::cpu::CompilationResultProto proto;
-  ASSERT_OK(tsl::ReadBinaryProto(
-      tsl::Env::Default(),
-      tsl::io::JoinPath(GetRootDir(), "multiple_outputs_aot"), &proto));
+  ASSERT_OK_AND_ASSIGN(xla::cpu::CompilationResultProto proto,
+                       ReadAotArtifact("multiple_outputs_aot"));
   EXPECT_THAT(
       xla::cpu::XlaAotFunction::Create(std::move(proto), std::move(arg_names),
                                        std::move(result_names)),
@@ -229,10 +256,8 @@ TEST(XlaAotFunctionTest, TestDuplicateArgumentNames) {
 TEST(XlaAotFunctionTest, TestDuplicateResultNames) {
   std::vector<std::string> arg_names = {"arg0", "arg1"};
   std::vector<std::string> result_names = {"add", "add"};
-  xla::cpu::CompilationResultProto proto;
-  ASSERT_OK(tsl::ReadBinaryProto(
-      tsl::Env::Default(),
-      tsl::io::JoinPath(GetRootDir(), "multiple_outputs_aot"), &proto));
+  ASSERT_OK_AND_ASSIGN(xla::cpu::CompilationResultProto proto,
+                       ReadAotArtifact("multiple_outputs_aot"));
   EXPECT_THAT(
       xla::cpu::XlaAotFunction::Create(std::move(proto), std::move(arg_names),
                                        std::move(result_names)),

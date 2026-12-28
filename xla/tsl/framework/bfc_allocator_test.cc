@@ -48,6 +48,7 @@ namespace {
 using ::testing::_;
 using ::testing::AllOf;
 using ::testing::AtLeast;
+using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 
 static constexpr size_t kAlignment = Allocator::kAllocatorAlignment;
@@ -202,6 +203,452 @@ class AlwaysFailingSubAllocator : public SubAllocator {
 // Helper to check pointer alignment.
 bool IsAligned(const void* ptr, size_t alignment) {
   return (absl::bit_cast<uintptr_t>(ptr) & (alignment - 1)) == 0;
+}
+
+// SubAllocator that caps each returned region to `cap_bytes` using synthetic
+// non-overlapping addresses (no real memory is allocated).
+class CappedRegionSubAllocator : public SubAllocator {
+ public:
+  explicit CappedRegionSubAllocator(size_t cap_bytes)
+      : SubAllocator({}, {}), cap_bytes_(cap_bytes) {}
+
+  void* Alloc(size_t alignment, size_t num_bytes,
+              size_t* bytes_received) override {
+    requests_.push_back(num_bytes);
+    const size_t granted = std::min(num_bytes, cap_bytes_);
+    const uintptr_t aligned = (next_ + (alignment - 1)) & ~(alignment - 1);
+    next_ = aligned + granted + alignment;
+    *bytes_received = granted;
+    return absl::bit_cast<void*>(aligned);
+  }
+
+  void Free(void* ptr, size_t num_bytes) override {}
+  bool SupportsCoalescing() const override { return false; }
+  size_t GetAllocationGranularity() const override { return cap_bytes_; }
+  const std::vector<size_t>& requests() const { return requests_; }
+
+ private:
+  size_t cap_bytes_;
+  uintptr_t next_ = FakeSubAllocator::kBase;
+  std::vector<size_t> requests_;
+};
+
+TEST(BFCAllocatorTest, ExtendDoesNotDoubleRegionSizeWhenCappedBySubAllocator) {
+  constexpr size_t kCapBytes = size_t{2} << 20;  // 2 MiB
+  constexpr int kNumRegions = 64;  // Exceeds 64 - 21 = 43 doublings.
+  auto sub = std::make_unique<CappedRegionSubAllocator>(kCapBytes);
+  const CappedRegionSubAllocator* source = sub.get();
+  BFCAllocator::Options opts;
+  opts.allow_growth = true;
+  opts.allow_retry_on_failure = false;
+  BFCAllocator alloc(std::move(sub),
+                     /*total_memory=*/kCapBytes * kNumRegions, /*name=*/"test",
+                     opts);
+
+  std::vector<void*> ptrs;
+  ptrs.reserve(kNumRegions);
+  for (int i = 0; i < kNumRegions; ++i) {
+    void* ptr = alloc.AllocateRaw(BFCAllocator::kMinAllocationSize, kCapBytes);
+    ASSERT_NE(ptr, nullptr) << "Failed on region " << i;
+    ptrs.push_back(ptr);
+  }
+  // Region 0 gets 2 MiB (== target) and doubles the target to 4 MiB. Region 1
+  // requests 4 MiB but only receives 2 MiB, so the target must stop growing.
+  ASSERT_EQ(source->requests().size(), kNumRegions);
+  EXPECT_EQ(source->requests().front(), kCapBytes);
+  for (int i = 1; i < kNumRegions - 1; ++i) {
+    EXPECT_EQ(source->requests()[i], 2 * kCapBytes);
+  }
+  EXPECT_EQ(source->requests().back(), kCapBytes);
+
+  for (void* ptr : ptrs) {
+    alloc.DeallocateRaw(ptr);
+  }
+}
+
+TEST(BFCAllocatorTest,
+     ExtendDoesNotDoubleRegionSizeWhenClampedAtAvailableBytes) {
+  constexpr size_t kMiB = size_t{1} << 20;
+  auto sub = std::make_unique<SpatialGrowthSubAllocator>();
+  const SpatialGrowthSubAllocator* source = sub.get();
+  BFCAllocator::Options opts;
+  opts.allow_growth = true;
+  opts.allow_retry_on_failure = false;
+  opts.garbage_collection = true;
+  BFCAllocator alloc(std::move(sub), /*total_memory=*/10 * kMiB,
+                     /*name=*/"test", opts);
+
+  void* first = alloc.AllocateRaw(kAlignment, 2 * kMiB);   // target 2 -> 4 MiB
+  void* second = alloc.AllocateRaw(kAlignment, 4 * kMiB);  // target 4 -> 8 MiB
+  // Only 4 MiB remain (< target 8 MiB), so the request is clamped to 4 MiB and
+  // the next region target must remain 8 MiB rather than doubling.
+  void* third = alloc.AllocateRaw(kAlignment, 4 * kMiB);
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  ASSERT_NE(third, nullptr);
+
+  alloc.DeallocateRaw(first);
+  alloc.DeallocateRaw(second);
+  alloc.DeallocateRaw(third);
+
+  // Trigger garbage collection of the 3 separate regions and extend again with
+  // 10 MiB available: the request must use the preserved 8 MiB target.
+  void* fourth = alloc.AllocateRaw(kAlignment, 5 * kMiB);
+  ASSERT_NE(fourth, nullptr);
+  EXPECT_EQ(source->requests,
+            (std::vector<size_t>{2 * kMiB, 4 * kMiB, 4 * kMiB, 8 * kMiB}));
+  alloc.DeallocateRaw(fourth);
+}
+
+TEST(BFCAllocatorTest, ExtendDoesNotDoubleRegionSizeAfterBackpedal) {
+  constexpr size_t kMiB = size_t{1} << 20;
+  auto sub = std::make_unique<SpatialGrowthSubAllocator>();
+  SpatialGrowthSubAllocator* source = sub.get();
+  source->granularity = 2 * kMiB;
+  BFCAllocator::Options opts;
+  opts.allow_growth = true;
+  opts.allow_retry_on_failure = false;
+  BFCAllocator alloc(std::move(sub), /*total_memory=*/32 * kMiB,
+                     /*name=*/"test", opts);
+
+  void* first = alloc.AllocateRaw(kAlignment, 6 * kMiB);
+  ASSERT_NE(first, nullptr);
+
+  // Backpedal succeeds at 4 MiB (< target 8 MiB), so target stays 8 MiB.
+  source->max_allocation_bytes = 4 * kMiB;
+  void* second = alloc.AllocateRaw(kAlignment, 4 * kMiB);
+  ASSERT_NE(second, nullptr);
+
+  // Once physical capacity recovers, the next extension should ask for 8 MiB
+  // rather than doubling to 16 MiB after the backpedaled allocation.
+  source->max_allocation_bytes = 32 * kMiB;
+  void* third = alloc.AllocateRaw(kAlignment, 4 * kMiB);
+  ASSERT_NE(third, nullptr);
+  EXPECT_EQ(source->requests, (std::vector<size_t>{8 * kMiB, 8 * kMiB, 6 * kMiB,
+                                                   4 * kMiB, 8 * kMiB}));
+
+  alloc.DeallocateRaw(third);
+  alloc.DeallocateRaw(second);
+  alloc.DeallocateRaw(first);
+}
+
+TEST(BFCAllocatorTest, ExtendCapsRegionGrowthAtMaxRegionBytes) {
+  constexpr size_t kMiB = size_t{1} << 20;
+  auto sub = std::make_unique<SpatialGrowthSubAllocator>();
+  const SpatialGrowthSubAllocator* source = sub.get();
+  BFCAllocator::Options opts;
+  opts.allow_growth = true;
+  opts.allow_retry_on_failure = false;
+  opts.max_region_bytes = 6 * kMiB;
+  BFCAllocator alloc(std::move(sub), /*total_memory=*/32 * kMiB,
+                     /*name=*/"test", opts);
+
+  void* first = alloc.AllocateRaw(kAlignment, 2 * kMiB);
+  void* second = alloc.AllocateRaw(kAlignment, 4 * kMiB);
+  void* third = alloc.AllocateRaw(kAlignment, 6 * kMiB);
+  void* fourth = alloc.AllocateRaw(kAlignment, 1 * kMiB);
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  ASSERT_NE(third, nullptr);
+  ASSERT_NE(fourth, nullptr);
+  EXPECT_THAT(source->requests,
+              ElementsAre(2 * kMiB, 4 * kMiB, 6 * kMiB, 6 * kMiB));
+
+  alloc.DeallocateRaw(fourth);
+  alloc.DeallocateRaw(third);
+  alloc.DeallocateRaw(second);
+  alloc.DeallocateRaw(first);
+}
+
+TEST(BFCAllocatorTest,
+     ExtendCapsInitialRegionBelowDefaultWhenMaxRegionBytesIsSmaller) {
+  constexpr size_t kKiB = size_t{1} << 10;
+  auto sub = std::make_unique<SpatialGrowthSubAllocator>();
+  const SpatialGrowthSubAllocator* source = sub.get();
+  BFCAllocator::Options opts;
+  opts.allow_growth = true;
+  opts.allow_retry_on_failure = false;
+  opts.max_region_bytes = 512 * kKiB;
+  BFCAllocator alloc(std::move(sub), /*total_memory=*/8 * 1024 * kKiB,
+                     /*name=*/"test", opts);
+
+  void* first = alloc.AllocateRaw(kAlignment, 512 * kKiB);
+  void* second = alloc.AllocateRaw(kAlignment, 512 * kKiB);
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  EXPECT_THAT(source->requests, ElementsAre(512 * kKiB, 512 * kKiB));
+
+  alloc.DeallocateRaw(second);
+  alloc.DeallocateRaw(first);
+}
+
+TEST(BFCAllocatorTest, ExtendRoundsUnalignedMaxRegionBytesDownToGranularity) {
+  constexpr size_t kMiB = size_t{1} << 20;
+  auto sub = std::make_unique<SpatialGrowthSubAllocator>();
+  SpatialGrowthSubAllocator* source = sub.get();
+  source->granularity = 2 * kMiB;
+  BFCAllocator::Options opts;
+  opts.allow_growth = true;
+  opts.allow_retry_on_failure = false;
+  opts.max_region_bytes = 5 * kMiB;
+  BFCAllocator alloc(std::move(sub), /*total_memory=*/32 * kMiB,
+                     /*name=*/"test", opts);
+
+  void* first = alloc.AllocateRaw(kAlignment, 2 * kMiB);
+  void* second = alloc.AllocateRaw(kAlignment, 4 * kMiB);
+  void* third = alloc.AllocateRaw(kAlignment, 1 * kMiB);
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  ASSERT_NE(third, nullptr);
+  EXPECT_THAT(source->requests, ElementsAre(2 * kMiB, 4 * kMiB, 4 * kMiB));
+
+  alloc.DeallocateRaw(third);
+  alloc.DeallocateRaw(second);
+  alloc.DeallocateRaw(first);
+}
+
+TEST(BFCAllocatorTest,
+     ExtendRoundsUnalignedInitialMaxRegionBytesDownToMinAllocationSize) {
+  constexpr size_t kMin = BFCAllocator::kMinAllocationSize;
+  auto sub = std::make_unique<SpatialGrowthSubAllocator>();
+  const SpatialGrowthSubAllocator* source = sub.get();
+  BFCAllocator::Options opts;
+  opts.allow_growth = true;
+  opts.allow_retry_on_failure = false;
+  opts.max_region_bytes = 3 * kMin + 1;
+  BFCAllocator alloc(std::move(sub), /*total_memory=*/16 * kMin,
+                     /*name=*/"test", opts);
+
+  void* ptr = alloc.AllocateRaw(kAlignment, kMin);
+  ASSERT_NE(ptr, nullptr);
+  EXPECT_THAT(source->requests, ElementsAre(3 * kMin));
+
+  alloc.DeallocateRaw(ptr);
+}
+
+TEST(BFCAllocatorTest, ExtendFloorsSubGranuleMaxRegionBytesAtOneGranule) {
+  constexpr size_t kMin = BFCAllocator::kMinAllocationSize;
+  auto sub = std::make_unique<SpatialGrowthSubAllocator>();
+  const SpatialGrowthSubAllocator* source = sub.get();
+  BFCAllocator::Options opts;
+  opts.allow_growth = true;
+  opts.allow_retry_on_failure = false;
+  opts.max_region_bytes = kMin - 1;
+  BFCAllocator alloc(std::move(sub), /*total_memory=*/8 * kMin,
+                     /*name=*/"test", opts);
+
+  void* first = alloc.AllocateRaw(kAlignment, 1);
+  void* second = alloc.AllocateRaw(kAlignment, 1);
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  EXPECT_THAT(source->requests, ElementsAre(kMin, kMin));
+
+  alloc.DeallocateRaw(second);
+  alloc.DeallocateRaw(first);
+}
+
+TEST(BFCAllocatorTest,
+     ExtendSatisfiesOversizedAllocationWithoutRaisingTargetPastCap) {
+  constexpr size_t kMiB = size_t{1} << 20;
+  auto sub = std::make_unique<SpatialGrowthSubAllocator>();
+  SpatialGrowthSubAllocator* source = sub.get();
+  source->granularity = 2 * kMiB;
+  BFCAllocator::Options opts;
+  opts.allow_growth = true;
+  opts.allow_retry_on_failure = false;
+  opts.max_region_bytes = 6 * kMiB;
+  BFCAllocator alloc(std::move(sub), /*total_memory=*/32 * kMiB,
+                     /*name=*/"test", opts);
+
+  void* large = alloc.AllocateRaw(kAlignment, 9 * kMiB);
+  void* next = alloc.AllocateRaw(kAlignment, 2 * kMiB);
+  ASSERT_NE(large, nullptr);
+  ASSERT_NE(next, nullptr);
+  EXPECT_THAT(source->requests, ElementsAre(10 * kMiB, 6 * kMiB));
+
+  alloc.DeallocateRaw(next);
+  alloc.DeallocateRaw(large);
+}
+
+TEST(BFCAllocatorTest,
+     SpatialNonAdjacentOversizedRequestSucceedsWithMaxRegionBytes) {
+  constexpr size_t kMiB = size_t{1} << 20;
+  auto sub = std::make_unique<SpatialGrowthSubAllocator>(/*adjacent=*/false);
+  SpatialGrowthSubAllocator* source = sub.get();
+  source->supports_coalescing = true;
+  source->granularity = 2 * kMiB;
+  BFCAllocator::Options opts = SharedGpuPoolOptions();
+  opts.allow_growth = true;
+  opts.allow_retry_on_failure = false;
+  opts.initial_region_bytes = 8 * kMiB;
+  opts.max_region_bytes = 4 * kMiB;
+  BFCAllocator alloc(std::move(sub), /*total_memory=*/32 * kMiB,
+                     /*name=*/"test", opts);
+
+  // Leave a 6 MiB free tail in the initial region so floor_bytes for an 8 MiB
+  // upper request is only 2 MiB, while the suballocator returns a separate
+  // region that must hold the full 8 MiB.
+  void* lower = alloc.AllocateRaw(kAlignment, 2 * kMiB, *kLower);
+  void* upper = alloc.AllocateRaw(kAlignment, 8 * kMiB, *kUpper);
+  void* lower_fill = alloc.AllocateRaw(kAlignment, 6 * kMiB, *kLower);
+  void* next = alloc.AllocateRaw(kAlignment, 2 * kMiB, *kUpper);
+  ASSERT_NE(lower, nullptr);
+  ASSERT_NE(upper, nullptr);
+  ASSERT_NE(lower_fill, nullptr);
+  ASSERT_NE(next, nullptr);
+  EXPECT_THAT(source->requests, ElementsAre(8 * kMiB, 8 * kMiB, 4 * kMiB));
+
+  alloc.DeallocateRaw(next);
+  alloc.DeallocateRaw(lower_fill);
+  alloc.DeallocateRaw(upper);
+  alloc.DeallocateRaw(lower);
+}
+
+TEST(BFCAllocatorTest,
+     SpatialGrowthPreservesInitialRegionAndCapsSubsequentGrowth) {
+  constexpr size_t kMiB = size_t{1} << 20;
+  auto sub = std::make_unique<SpatialGrowthSubAllocator>();
+  const SpatialGrowthSubAllocator* source = sub.get();
+  BFCAllocator::Options opts = SharedGpuPoolOptions();
+  opts.allow_growth = true;
+  opts.allow_retry_on_failure = false;
+  opts.initial_region_bytes = 8 * kMiB;
+  opts.max_region_bytes = 1 * kMiB;
+  BFCAllocator alloc(std::move(sub), /*total_memory=*/16 * kMiB,
+                     /*name=*/"test", opts);
+
+  void* initial = alloc.AllocateRaw(kAlignment, 8 * kMiB, *kUpper);
+  void* first = alloc.AllocateRaw(kAlignment, 1 * kMiB, *kUpper);
+  void* second = alloc.AllocateRaw(kAlignment, 1 * kMiB, *kUpper);
+  ASSERT_NE(initial, nullptr);
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  EXPECT_THAT(source->requests, ElementsAre(8 * kMiB, 1 * kMiB, 1 * kMiB));
+
+  alloc.DeallocateRaw(second);
+  alloc.DeallocateRaw(first);
+  alloc.DeallocateRaw(initial);
+}
+
+TEST(BFCAllocatorTest, SpatialGrowthRoundsUnalignedMaxRegionBytesDown) {
+  constexpr size_t kMin = BFCAllocator::kMinAllocationSize;
+  auto sub = std::make_unique<SpatialGrowthSubAllocator>();
+  const SpatialGrowthSubAllocator* source = sub.get();
+  BFCAllocator::Options opts = SharedGpuPoolOptions();
+  opts.allow_growth = true;
+  opts.allow_retry_on_failure = false;
+  opts.initial_region_bytes = 4 * kMin;
+  opts.max_region_bytes = 3 * kMin + 1;
+  BFCAllocator alloc(std::move(sub), /*total_memory=*/16 * kMin,
+                     /*name=*/"test", opts);
+
+  void* initial = alloc.AllocateRaw(kAlignment, 4 * kMin, *kUpper);
+  void* next = alloc.AllocateRaw(kAlignment, kMin, *kUpper);
+  ASSERT_NE(initial, nullptr);
+  ASSERT_NE(next, nullptr);
+  EXPECT_THAT(source->requests, ElementsAre(4 * kMin, 3 * kMin));
+
+  alloc.DeallocateRaw(next);
+  alloc.DeallocateRaw(initial);
+}
+
+TEST(BFCAllocatorTest, MaxRegionBytesIgnoredWhenAllowGrowthIsFalse) {
+  constexpr size_t kMiB = size_t{1} << 20;
+  auto sub = std::make_unique<SpatialGrowthSubAllocator>();
+  const SpatialGrowthSubAllocator* source = sub.get();
+  BFCAllocator::Options opts;
+  opts.allow_growth = false;
+  opts.allow_retry_on_failure = false;
+  opts.max_region_bytes = 2 * kMiB;
+  BFCAllocator alloc(std::move(sub), /*total_memory=*/8 * kMiB,
+                     /*name=*/"test", opts);
+
+  void* ptr = alloc.AllocateRaw(kAlignment, 1 * kMiB);
+  ASSERT_NE(ptr, nullptr);
+  EXPECT_THAT(source->requests, ElementsAre(8 * kMiB));
+
+  alloc.DeallocateRaw(ptr);
+}
+
+TEST(BFCAllocatorTest, ExtendGrowthLoopDoesNotOverflowAtMaxMemoryLimit) {
+  BFCAllocator::Options opts;
+  opts.allow_growth = true;
+  opts.allow_retry_on_failure = false;
+  BFCAllocator alloc(std::make_unique<AlwaysFailingSubAllocator>(),
+                     /*total_memory=*/std::numeric_limits<size_t>::max(),
+                     /*name=*/"test", opts);
+
+  // Exceeds half of `size_t` max so repeated doubling of
+  // `curr_region_allocation_bytes_` must saturate at `memory_limit_` instead
+  // of wrapping to 0 in an infinite loop.
+  const size_t large_request =
+      (size_t{1} << (std::numeric_limits<size_t>::digits - 1)) +
+      BFCAllocator::kMinAllocationSize;
+  EXPECT_EQ(alloc.AllocateRaw(BFCAllocator::kMinAllocationSize, large_request),
+            nullptr);
+}
+
+TEST(BFCAllocatorTest, ExtendReturnsFalseWhenPoolBytesExceedsMemoryLimit) {
+  class OversizedSubAllocator : public SubAllocator {
+   public:
+    explicit OversizedSubAllocator(size_t grant_bytes)
+        : SubAllocator({}, {}), grant_bytes_(grant_bytes) {}
+
+    void* Alloc(size_t alignment, size_t num_bytes,
+                size_t* bytes_received) override {
+      ++calls_;
+      const uintptr_t aligned = (next_ + (alignment - 1)) & ~(alignment - 1);
+      next_ = aligned + grant_bytes_ + alignment;
+      *bytes_received = grant_bytes_;
+      return absl::bit_cast<void*>(aligned);
+    }
+
+    void Free(void* ptr, size_t num_bytes) override {}
+    bool SupportsCoalescing() const override { return false; }
+    int calls() const { return calls_; }
+
+   private:
+    size_t grant_bytes_;
+    int calls_ = 0;
+    uintptr_t next_ = FakeSubAllocator::kBase;
+  };
+
+  constexpr size_t kMiB = size_t{1} << 20;
+  auto sub = std::make_unique<OversizedSubAllocator>(2 * kMiB);
+  const OversizedSubAllocator* source = sub.get();
+  BFCAllocator::Options opts;
+  opts.allow_growth = true;
+  opts.allow_retry_on_failure = false;
+  BFCAllocator alloc(std::move(sub), /*total_memory=*/kMiB, /*name=*/"test",
+                     opts);
+
+  // Non-spatial mode accepts an oversized region, pushing pool_bytes past
+  // memory_limit_. A subsequent extension must fail cleanly instead of
+  // underflowing available_bytes and spinning in the growth_target loop.
+  void* first = alloc.AllocateRaw(BFCAllocator::kMinAllocationSize, kMiB);
+  ASSERT_NE(first, nullptr);
+  EXPECT_EQ(alloc.AllocateRaw(BFCAllocator::kMinAllocationSize, 2 * kMiB),
+            nullptr);
+  EXPECT_EQ(source->calls(), 1);
+  alloc.DeallocateRaw(first);
+}
+
+TEST(BFCAllocatorTest,
+     ExtendGrowthLoopTerminatesWhenInitialRegionRoundsToZero) {
+  auto sub = std::make_unique<AlwaysFailingSubAllocator>();
+  const AlwaysFailingSubAllocator* source = sub.get();
+  BFCAllocator::Options opts;
+  opts.allow_growth = false;
+  opts.allow_retry_on_failure = false;
+  // With allow_growth disabled, RoundedBytes(SIZE_MAX) wraps to 0.
+  BFCAllocator alloc(std::move(sub),
+                     /*total_memory=*/std::numeric_limits<size_t>::max(),
+                     /*name=*/"test", opts);
+
+  EXPECT_EQ(alloc.AllocateRaw(BFCAllocator::kMinAllocationSize,
+                              BFCAllocator::kMinAllocationSize),
+            nullptr);
+  EXPECT_EQ(source->calls(), 1);
 }
 
 TEST(BFCAllocatorTest, AllocateAndFree) {

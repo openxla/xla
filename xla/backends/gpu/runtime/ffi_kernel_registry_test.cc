@@ -32,13 +32,13 @@ limitations under the License.
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/ffi/api/kernel_api.h"
 #include "xla/ffi/api/kernel_c_api.h"
 #include "xla/ffi/api/kernel_registry_api.h"
 #include "xla/ffi/api/kernel_registry_c_api.h"
 #include "xla/ffi/ffi_interop.h"
 #include "xla/ffi/kernel_registry_ffi.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/gpu/gpu_init.h"
@@ -233,7 +233,7 @@ TEST_F(FfiKernelRegistryTest, RegisterRejectsInvalidSpec) {
         Register("", fatbin_.data(), fatbin_.size(), ffi::SourceFormat::kCubin,
                  false),
         Register("AddI32", fatbin_.data(), fatbin_.size(),
-                 ffi::SourceFormat::kFunctionPtr, false)}) {
+                 static_cast<ffi::SourceFormat>(99), false)}) {
     EXPECT_THAT(bad, StatusIs(absl::StatusCode::kInvalidArgument));
   }
 }
@@ -445,7 +445,6 @@ TEST(FfiKernelRegistryCachedTest, PerDeviceCacheSkipsOrChecksBytesOnFallback) {
 
   // Missing or undersized result out-struct is rejected.
   XLA_FFI_KernelSpec spec = {XLA_FFI_KernelSpec_STRUCT_SIZE,
-                             nullptr,
                              {"k", 1},
                              kBytesA,
                              sizeof(kBytesA),

@@ -39,6 +39,16 @@ cc_library(
 )
 
 cc_library(
+    name = "hlo_parallel_utils",
+    srcs = ["hlo_parallel_utils.cc"],
+    hdrs = ["hlo_parallel_utils.h"],
+    deps = [
+        "//xla/hlo/ir:hlo",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+cc_library(
     name = "hlo_module_splitting",
     srcs = ["hlo_module_splitting.cc"],
     hdrs = ["hlo_module_splitting.h"],
@@ -69,9 +79,12 @@ cc_library(
     hdrs = ["hlo_module_linking.h"],
     deps = [
         ":hlo_linking_manifest",
+        "//xla:xla_data_proto_cc",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/transforms/simplifiers:hlo_dce",
         "//xla/service:compilation_environments",
+        "//xla/service:computation_layout",
+        "//xla/service:hlo_module_config",
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
@@ -114,16 +127,37 @@ xla_cc_test(
         ":hlo_linking_manifest",
         ":hlo_module_linking",
         ":hlo_module_splitting",
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/service:compilation_environments",
         "//xla/service:compiler",
+        "//xla/service:computation_layout",
         "//xla/service:cpu_plugin",  # fixdeps: keep
         "//xla/service:hlo_verifier",
         "//xla/service:platform_util",
         "//xla/stream_executor:platform",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+xla_cc_test(
+    name = "hlo_parallel_utils_test",
+    size = "small",
+    srcs = ["hlo_parallel_utils_test.cc"],
+    deps = [
+        ":hlo_parallel_utils",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/hlo/testlib:verified_hlo_module",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",

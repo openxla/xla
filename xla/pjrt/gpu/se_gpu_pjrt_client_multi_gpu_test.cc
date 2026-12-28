@@ -25,7 +25,6 @@ limitations under the License.
 #include <optional>
 #include <set>
 #include <string>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -39,9 +38,7 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/match.h"
 #include "absl/strings/str_format.h"
-#include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/clock.h"
@@ -52,6 +49,7 @@ limitations under the License.
 #include "tsl/platform/casts.h"
 #include "tsl/platform/mem.h"
 #include "tsl/platform/platform.h"
+#include "xla/backends/gpu/hlo/analysis/gpu_memory_space_assignment.h"
 #include "xla/backends/gpu/runtime/gpu_executable_run_options.h"
 #include "xla/debug_options_flags.h"
 #include "xla/ffi/ffi.h"
@@ -89,7 +87,6 @@ limitations under the License.
 #include "xla/pjrt/se/pjrt_stream_executor_client.h"
 #include "xla/runtime/chip_id.h"
 #include "xla/runtime/device_id.h"
-#include "xla/service/gpu/gpu_memory_space_assignment.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/gpu_topology.pb.h"
 #include "xla/service/platform_util.h"
@@ -1509,9 +1506,11 @@ std::shared_ptr<absl::Notification> HoldStream(se::Stream* stream) {
 class CrossDeviceCopyTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    setenv("XLA_PJRT_GPU_HOST_WAIT_CROSS_DEVICE_COPIES", "true", 1);
-    ASSERT_OK_AND_ASSIGN(
-        client_, GetStreamExecutorGpuClient(GetTestGpuClientOptions(2)));
+    setenv("XLA_PJRT_GPU_HOST_WAIT_CROSS_DEVICE_COPIES",
+           host_wait_cross_device_copies_ ? "true" : "false", 1);
+    GpuClientOptions options = GetTestGpuClientOptions(2);
+    options.ready_d2d_stream_fraction = ready_d2d_stream_fraction_;
+    ASSERT_OK_AND_ASSIGN(client_, GetStreamExecutorGpuClient(options));
     common_client_ = absl::down_cast<CommonPjRtClient*>(client_.get());
     raw_client_ =
         common_client_->raw_client()->down_cast<PjRtStreamExecutorRawClient>();
@@ -1536,15 +1535,17 @@ class CrossDeviceCopyTest : public ::testing::Test {
 
   // Schedules a copy of `src_` into `dst`, populating `dst_` and `def_event_`.
   absl::Status ScheduleCopy(PjRtRawBufferRef dst,
-                            PjRtDeviceEventRefVector dependencies) {
+                            PjRtDeviceEventRefVector dependencies,
+                            PjRtDeviceEventRefVector control_deps = {}) {
     ABSL_ASSIGN_OR_RETURN(PjRtRawBufferRef src,
                           PjRtRawBuffer::CreateRawAliasOfBuffer(src_.get()));
     ABSL_ASSIGN_OR_RETURN(
         auto def, common_client_->CreateLinkedEventPromise(d1_memory_, ""));
     ABSL_ASSIGN_OR_RETURN(auto usage, common_client_->CreateLinkedEventPromise(
                                           src->memory_space(), ""));
-    src->ScheduleCopyTo(std::move(dependencies), dst, std::move(def.first),
-                        std::move(usage.first), /*allocation_event=*/nullptr);
+    src->ScheduleCopyTo(std::move(dependencies), std::move(control_deps), dst,
+                        std::move(def.first), std::move(usage.first),
+                        /*allocation_event=*/nullptr);
     def_event_ = std::move(def.second);
     ABSL_ASSIGN_OR_RETURN(
         dst_, common_client_->DefineBuffer(dst_shape_, d1_memory_,
@@ -1587,6 +1588,11 @@ class CrossDeviceCopyTest : public ::testing::Test {
   }
 
   Literal literal_ = LiteralUtil::CreateR1<float>({41.0f, 42.0f, 43.0f, 44.0f});
+  // Set before SetUp() to keep some copy streams for ready copies.
+  double ready_d2d_stream_fraction_ = 0.0;
+  // Set before SetUp() to choose whether copies to another GPU wait on the
+  // host for that GPU's events.
+  bool host_wait_cross_device_copies_ = true;
   std::unique_ptr<PjRtClient> client_;
   CommonPjRtClient* common_client_ = nullptr;
   PjRtStreamExecutorRawClient* raw_client_ = nullptr;
@@ -1630,6 +1636,142 @@ TEST_F(CrossDeviceCopyTest, PropagatesPeerDependencyError) {
   EXPECT_THAT(dst_->ToLiteral().Await(),
               StatusIs(absl::StatusCode::kInternal, HasSubstr("peer error")));
 }
+
+TEST_F(CrossDeviceCopyTest, WaitsOnHostForPeerControlDepAndIgnoresError) {
+  ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef dst, AllocateOnD1());
+  raw_client_->MaterializeAllocationEvent(*dst);
+  ASSERT_TRUE(d1_->executor()->SynchronizeAllActivity());
+  BufferSequencingEventRef d1_event =
+      BufferSequencingEvent::Create(raw_client_->async_work_runner());
+  ASSERT_OK(ScheduleCopy(std::move(dst), /*dependencies=*/{},
+                         {PjRtDeviceEventRef(d1_event.CopyRef())}));
+  ASSERT_OK_AND_ASSIGN(
+      EventPool::Handle handle,
+      d1_->event_pool().ThenAllocateAndRecordEvent(d1_->compute_stream()));
+  d1_event->SetSequencingEvent(std::move(handle), d1_->compute_stream());
+  EXPECT_FALSE(RecordedSoon());
+  d1_event.SetError(absl::InternalError("peer reader error"));
+  ExpectCopied();
+}
+
+// Keeps one of the four copy streams on each GPU for copies that have nothing
+// left to wait on the GPU. The parameter turns host waits for copies to
+// another GPU on or off.
+class ReadyCopyStreamTest : public CrossDeviceCopyTest,
+                            public ::testing::WithParamInterface<bool> {
+ protected:
+  ReadyCopyStreamTest() {
+    ready_d2d_stream_fraction_ = 0.25;
+    host_wait_cross_device_copies_ = GetParam();
+  }
+
+  // Returns the stream that the copy defining `def_event_` was enqueued on.
+  se::Stream* CopyStream() const {
+    return def_event_.down_cast<BufferSequencingEvent>()->definition_stream();
+  }
+
+  // Allocates a buffer on GPU 1 whose memory is already safe to write.
+  absl::StatusOr<PjRtRawBufferRef> AllocateReadyOnD1() {
+    ABSL_ASSIGN_OR_RETURN(PjRtRawBufferRef dst, AllocateOnD1());
+    raw_client_->MaterializeAllocationEvent(*dst);
+    if (!d1_->executor()->SynchronizeAllActivity()) {
+      return absl::InternalError("Failed to synchronize GPU 1.");
+    }
+    return dst;
+  }
+};
+
+TEST_P(ReadyCopyStreamTest, OnlyReadyCopiesUseReadyStream) {
+  ASSERT_OK_AND_ASSIGN(
+      LocalDeviceState * d0,
+      raw_client_->GetLocalDeviceState(
+          client_->addressable_devices()[0]->local_device_id()));
+  ASSERT_EQ(d0->num_ready_d2d_streams(), 1);
+  const std::vector<se::Stream*> streams = d0->GetDeviceToDeviceStreams();
+  ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef src_raw,
+                       PjRtRawBuffer::CreateRawAliasOfBuffer(src_.get()));
+  raw_client_->MaterializeAllocationEvent(*src_raw);
+  ASSERT_TRUE(d0->executor()->SynchronizeAllActivity());
+
+  // Source and destination are both done on the GPU, so the copy goes to the
+  // kept stream 0.
+  ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef ready_dst, AllocateReadyOnD1());
+  ASSERT_OK(ScheduleCopy(std::move(ready_dst), {}));
+  ASSERT_TRUE(RecordedSoon());
+  EXPECT_EQ(CopyStream(), streams[0]);
+  ExpectCopied();
+
+  // The copy waits for GPU 0 work that is held, so it must stay off stream 0.
+  ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef waiting_dst, AllocateReadyOnD1());
+  auto release = HoldStream(d0->compute_stream());
+  absl::Cleanup release_cleanup = [release] {
+    if (!release->HasBeenNotified()) {
+      release->Notify();
+    }
+  };
+  auto pending =
+      BufferSequencingEvent::Create(raw_client_->async_work_runner());
+  ASSERT_OK(
+      raw_client_->AllocateAndRecordEvent(pending, d0, d0->compute_stream()));
+  ASSERT_OK(ScheduleCopy(std::move(waiting_dst),
+                         {PjRtDeviceEventRef(pending.CopyRef())}));
+  ASSERT_TRUE(RecordedSoon());
+  EXPECT_NE(CopyStream(), streams[0]);
+  release->Notify();
+  ExpectCopied();
+
+  // A pending local control dependency is waited on the stream (recorded
+  // without blocking on the host) and keeps the copy off the ready stream.
+  ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef control_dep_dst, AllocateReadyOnD1());
+  std::shared_ptr<absl::Notification> release_ctrl =
+      HoldStream(d0->compute_stream());
+  absl::Cleanup release_ctrl_cleanup = [release_ctrl] {
+    if (!release_ctrl->HasBeenNotified()) {
+      release_ctrl->Notify();
+    }
+  };
+  BufferSequencingEventRef pending_ctrl =
+      BufferSequencingEvent::Create(raw_client_->async_work_runner());
+  ASSERT_OK(raw_client_->AllocateAndRecordEvent(pending_ctrl, d0,
+                                                d0->compute_stream()));
+  ASSERT_OK(ScheduleCopy(std::move(control_dep_dst), /*dependencies=*/{},
+                         {PjRtDeviceEventRef(pending_ctrl.CopyRef())}));
+  ASSERT_TRUE(RecordedSoon());
+  EXPECT_NE(CopyStream(), streams[0]);
+  EXPECT_FALSE(dst_->GetReadyFuture().IsReady());
+  release_ctrl->Notify();
+  ExpectCopied();
+
+  // GPU 1 is still using the destination memory.
+  auto release_d1 = HoldStream(d1_->compute_stream());
+  absl::Cleanup release_d1_cleanup = [release_d1] {
+    if (!release_d1->HasBeenNotified()) {
+      release_d1->Notify();
+    }
+  };
+  ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef busy_dst, AllocateOnD1());
+  ASSERT_OK(ScheduleCopy(std::move(busy_dst), {}));
+  if (GetParam()) {
+    // With host waits, the copy is enqueued only after GPU 1 frees the memory,
+    // and by then it has nothing left to wait on, so it goes to stream 0.
+    EXPECT_FALSE(RecordedSoon());
+    release_d1->Notify();
+    ASSERT_TRUE(RecordedSoon());
+    EXPECT_EQ(CopyStream(), streams[0]);
+  } else {
+    // Without host waits, the copy waits for GPU 1 on the GPU, so it must stay
+    // off stream 0.
+    ASSERT_TRUE(RecordedSoon());
+    EXPECT_NE(CopyStream(), streams[0]);
+    release_d1->Notify();
+  }
+  ExpectCopied();
+}
+
+INSTANTIATE_TEST_SUITE_P(HostWait, ReadyCopyStreamTest, ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return info.param ? "HostWait" : "NoHostWait";
+                         });
 
 absl::StatusOr<CommonPjRtClient::CopySource> CreateCopySource(PjRtBuffer& buf) {
   return absl::down_cast<CommonPjRtBufferImpl*>(&buf)->CreateCopySource();

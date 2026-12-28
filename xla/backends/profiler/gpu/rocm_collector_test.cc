@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/backends/profiler/gpu/rocm_collector.h"
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <cstddef>
@@ -34,6 +35,10 @@ namespace xla {
 namespace profiler {
 namespace test {
 
+using ::testing::AllOf;
+using ::testing::ElementsAre;
+using ::testing::HasSubstr;
+using ::testing::IsEmpty;
 using tsl::profiler::FindOrAddMutablePlaneWithName;
 using tsl::profiler::XSpace;
 
@@ -57,7 +62,7 @@ TEST(RocmCollectorTest, TestAddKernelEventAndExport) {
   options.max_callback_api_events = 100;
   options.max_activity_api_events = 100;
   options.max_annotation_strings = 100;
-  options.num_gpus = 1;
+  options.num_gpus = 2;
 
   constexpr uint64_t kStartWallTimeNs = 1000;
   constexpr uint64_t kStartGpuTimeNs = 2000;
@@ -90,7 +95,8 @@ TEST(RocmCollectorTest, TestAddKernelEventAndExport) {
   activity_event.correlation_id = kCorrelationId;
   activity_event.start_time_ns = kStartTimeNs;
   activity_event.end_time_ns = kEndTimeNs;
-  activity_event.device_id = 100;
+  // The only row is on HIP device 1, so it must export on GPU:1.
+  activity_event.device_id = 1;
   activity_event.stream_id = 123;
   activity_event.kernel_info = KernelDetails{};
 
@@ -105,7 +111,7 @@ TEST(RocmCollectorTest, TestAddKernelEventAndExport) {
   // === 4. Check results ===
   ASSERT_GE(space.planes_size(), 1);
   const auto* gpu_plane =
-      FindOrAddMutablePlaneWithName(&space, "/device:GPU:0");
+      FindOrAddMutablePlaneWithName(&space, "/device:GPU:1");
   ASSERT_NE(gpu_plane, nullptr);
 
   ASSERT_GT(gpu_plane->lines_size(), 0);
@@ -139,7 +145,7 @@ TEST(RocmCollectorTest, MultipleActivitiesPerCorrelationIdAllExported) {
   // that replays a captured graph: one API call, many kernel-dispatch
   // records emitted by rocprofiler-sdk under the same correlation_id.
   constexpr uint32_t kCorrelationId = 7;
-  constexpr uint32_t kDeviceId = 100;
+  constexpr uint32_t kDeviceId = 0;
   constexpr uint64_t kStreamId = 123;
 
   RocmTracerEvent api_event;
@@ -271,6 +277,19 @@ RocmTracerEvent MakeMarkerEvent(absl::string_view label, uint64_t tid,
   return e;
 }
 
+// A HIP API callback with no activity record, so Flush() drops it.
+RocmTracerEvent MakeApiEvent(uint64_t correlation_id) {
+  RocmTracerEvent e;
+  e.type = RocmTracerEventType::Kernel;
+  e.source = RocmTracerEventSource::ApiCallback;
+  e.domain = RocmTracerEventDomain::HIP_API;
+  e.name = "hipLaunchKernel";
+  e.correlation_id = correlation_id;
+  e.thread_id = 7;
+  e.kernel_info = KernelDetails{};
+  return e;
+}
+
 // Counts drops so the cap can be asserted on rather than inferred.
 class DropCountingCollector : public RocmTraceCollectorImpl {
  public:
@@ -326,6 +345,54 @@ TEST(RocmCollectorTest, MarkerEventsRespectMaxCallbackApiEvents) {
   }
   EXPECT_EQ(marker_events, static_cast<int>(options.max_callback_api_events))
       << "the cap must bound what is retained, not just what is reported";
+  EXPECT_THAT(space.warnings(),
+              ElementsAre(HasSubstr(": 17 HIP API calls and ROCTX markers")));
+}
+
+// HIP API callbacks over the limit are counted and reported once, in Export().
+// Auxiliary callbacks don't count toward the limit.
+TEST(RocmCollectorTest, ApiCallbackDropsAreReportedOnce) {
+  RocmTraceCollectorOptions options;
+  options.max_callback_api_events = 3;
+  options.max_activity_api_events = 100;
+  options.max_annotation_strings = 100;
+  options.num_gpus = 1;
+  RocmTraceCollectorImpl collector(options, /*start_walltime_ns=*/1000,
+                                   /*start_gputime_ns=*/2000);
+
+  for (uint64_t id = 1; id <= 10; ++id) {
+    collector.AddEvent(MakeApiEvent(id), /*is_auxiliary=*/false);
+  }
+  collector.AddEvent(MakeApiEvent(11), /*is_auxiliary=*/true);
+  collector.AddEvent(MakeApiEvent(12), /*is_auxiliary=*/true);
+  collector.Flush();
+  XSpace space;
+  collector.Export(&space);
+
+  EXPECT_THAT(
+      space.warnings(),
+      ElementsAre(AllOf(HasSubstr(": 7 HIP API calls and ROCTX markers"),
+                        HasSubstr("limit of 3,"))));
+}
+
+// Reaching the limit exactly drops nothing, so there is no warning.
+TEST(RocmCollectorTest, NoDropWarningWhenLimitIsReachedExactly) {
+  RocmTraceCollectorOptions options;
+  options.max_callback_api_events = 3;
+  options.max_activity_api_events = 100;
+  options.max_annotation_strings = 100;
+  options.num_gpus = 1;
+  RocmTraceCollectorImpl collector(options, /*start_walltime_ns=*/1000,
+                                   /*start_gputime_ns=*/2000);
+
+  for (uint64_t id = 1; id <= 3; ++id) {
+    collector.AddEvent(MakeApiEvent(id), /*is_auxiliary=*/false);
+  }
+  collector.Flush();
+  XSpace space;
+  collector.Export(&space);
+
+  EXPECT_THAT(space.warnings(), IsEmpty());
 }
 
 // Flush() buckets standalone events into per_device_collector_[0], but

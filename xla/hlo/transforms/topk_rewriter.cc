@@ -19,6 +19,7 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"
@@ -77,11 +78,53 @@ static bool HasIota(HloSortInstruction* sort, HloInstruction* data) {
   return false;
 }
 
-std::optional<int64_t> TopkRewriter::SortIsInTopK(HloInstruction* inst,
-                                                  ComparisonOrder* order,
-                                                  bool* is_stable_expanded) {
+// Returns the sort dimension index in `output_shape` when reshaping from
+// `input_shape` leaves `sort_dim` unmodified (only regrouping batch dimensions
+// or inserting/deleting unit dimensions), or `std::nullopt` otherwise.
+static std::optional<int64_t> GetReshapedSortDimension(
+    const Shape& input_shape, const Shape& output_shape, int64_t sort_dim) {
+  if (input_shape.is_dynamic() || output_shape.is_dynamic()) {
+    return std::nullopt;
+  }
+  std::optional<std::vector<int64_t>> unmodified_dims =
+      ShapeUtil::ReshapeLeavesDimensionsUnmodified(input_shape, output_shape,
+                                                   {sort_dim});
+  if (!unmodified_dims.has_value()) {
+    return std::nullopt;
+  }
+  return (*unmodified_dims)[0];
+}
+
+// Checks whether `slice` is a static, unstrided slice along `sort_dim` only
+// and returns its slice limit along `sort_dim` (the TopK `k`), or
+// `std::nullopt` otherwise.
+static std::optional<int64_t> MatchTopKSlice(const HloInstruction* slice,
+                                             int64_t sort_dim) {
+  if (slice->opcode() != HloOpcode::kSlice || slice->shape().is_dynamic()) {
+    return std::nullopt;
+  }
+  const int64_t rank = slice->slice_starts().size();
+  for (int64_t i = 0; i < rank; ++i) {
+    if (slice->slice_strides(i) != 1) {
+      // Strided slicing isn't supported.
+      return std::nullopt;
+    }
+    if (i != sort_dim &&
+        (slice->slice_starts(i) != 0 ||
+         slice->slice_limits(i) != slice->operand(0)->shape().dimensions(i))) {
+      // Slicing along a non-sort dimension isn't supported.
+      return std::nullopt;
+    }
+  }
+  return slice->slice_limits(sort_dim);
+}
+
+static std::optional<int64_t> MatchSortInTopK(HloInstruction* inst,
+                                              ComparisonOrder* order,
+                                              bool* is_stable_expanded,
+                                              bool allow_batch_reshape) {
   HloSortInstruction* sort = DynCast<HloSortInstruction>(inst);
-  if (sort == nullptr) {
+  if (sort == nullptr || sort->IsRoot()) {
     return std::nullopt;
   }
   if (sort->operand_count() != 1 && sort->operand_count() != 2) {
@@ -103,53 +146,62 @@ std::optional<int64_t> TopkRewriter::SortIsInTopK(HloInstruction* inst,
     *is_stable_expanded = matched->is_stable_expanded;
   }
   const int64_t sort_dim = sort->sort_dimension();
-
-  bool supported = true;
-  std::optional<int64_t> k;
-  for (HloInstruction* user : sort->users()) {
-    const HloInstruction* slice = user;
-    if (sort->operand_count() == 2) {
-      if (user->opcode() != HloOpcode::kGetTupleElement ||
-          user->user_count() != 1) {
-        supported = false;
-        break;
-      }
-      slice = user->users()[0];
-    }
-    if (slice->opcode() != HloOpcode::kSlice) {
-      // Non-slice user means we are not doing a TopK
-      supported = false;
-      break;
-    }
-    for (int64_t i = 0; i < slice->slice_starts().size(); ++i) {
-      if (slice->slice_strides(i) != 1) {
-        // Strided slicing isn't supported.
-        supported = false;
-        break;
-      }
-      if (i != sort_dim && (slice->slice_starts(i) != 0 ||
-                            slice->slice_limits(i) !=
-                                slice->operand(0)->shape().dimensions(i))) {
-        // Slicing along a non-sort dimension isn't supported.
-        supported = false;
-        break;
-      }
-    }
-    if (!supported) {
-      break;
-    }
-    if (k == std::nullopt) {
-      k = slice->slice_limits(sort_dim);
-    } else if (k != slice->slice_limits(sort_dim)) {
-      // Different k for the different operands isn't supported.
-      supported = false;
-      break;
-    }
-  }
-  if (k == std::nullopt || !supported) {
+  if (data->shape().dimensions(sort_dim) == 0) {
     return std::nullopt;
   }
+
+  std::optional<int64_t> k;
+  auto match_slice = [&](const HloInstruction* slice, int64_t slice_sort_dim) {
+    std::optional<int64_t> slice_k = MatchTopKSlice(slice, slice_sort_dim);
+    if (!slice_k.has_value()) {
+      return false;
+    }
+    if (!k.has_value()) {
+      k = slice_k;
+      return true;
+    }
+    // Different k for the different operands or slices isn't supported.
+    return *k == *slice_k;
+  };
+  for (const HloInstruction* user : sort->users()) {
+    const HloInstruction* stream_user = user;
+    if (sort->operand_count() == 2) {
+      if (user->opcode() != HloOpcode::kGetTupleElement ||
+          user->user_count() != 1 || user->IsRoot()) {
+        return std::nullopt;
+      }
+      stream_user = user->users()[0];
+    }
+    if (stream_user->opcode() == HloOpcode::kSlice) {
+      if (!match_slice(stream_user, sort_dim)) {
+        return std::nullopt;
+      }
+      continue;
+    }
+    if (!allow_batch_reshape || stream_user->opcode() != HloOpcode::kReshape ||
+        stream_user->IsRoot() || stream_user->user_count() == 0 ||
+        stream_user->HasControlDependencies()) {
+      return std::nullopt;
+    }
+    std::optional<int64_t> reshaped_sort_dim = GetReshapedSortDimension(
+        stream_user->operand(0)->shape(), stream_user->shape(), sort_dim);
+    if (!reshaped_sort_dim.has_value()) {
+      return std::nullopt;
+    }
+    for (const HloInstruction* slice : stream_user->users()) {
+      if (!match_slice(slice, *reshaped_sort_dim)) {
+        return std::nullopt;
+      }
+    }
+  }
   return k;
+}
+
+std::optional<int64_t> TopkRewriter::SortIsInTopK(HloInstruction* inst,
+                                                  ComparisonOrder* order,
+                                                  bool* is_stable_expanded) {
+  return MatchSortInTopK(inst, order, is_stable_expanded,
+                         /*allow_batch_reshape=*/false);
 }
 
 struct TopKCustomCall {
@@ -260,13 +312,19 @@ absl::StatusOr<HloInstruction*> TopkRewriter::TransformPatternToCustomCall(
     HloInstruction* inst) {
   // Check if sort is in TopK.
   ComparisonOrder order;
-  std::optional<int64_t> k = SortIsInTopK(inst, &order);
+  std::optional<int64_t> k =
+      MatchSortInTopK(inst, &order, /*is_stable_expanded=*/nullptr,
+                      /*allow_batch_reshape=*/true);
   if (!k) {
     return nullptr;
   }
 
   HloSortInstruction* sort = DynCast<HloSortInstruction>(inst);
   HloInstruction* data = sort->mutable_operand(0);
+  // TopK custom calls do not preserve bounded-dynamic dimensions.
+  if (data->shape().is_dynamic() || sort->shape().is_dynamic()) {
+    return nullptr;
+  }
   const PrimitiveType element_type = data->shape().element_type();
 
   if (element_type != F32 && element_type != BF16) {
@@ -278,6 +336,9 @@ absl::StatusOr<HloInstruction*> TopkRewriter::TransformPatternToCustomCall(
   if (sort_dim != 0 && sort_dim != data->shape().dimensions().size() - 1) {
     return nullptr;
   }
+  if (*k == 0) {
+    return nullptr;
+  }
 
   // Profitability check.
   if (is_profitable_to_convert_ && !is_profitable_to_convert_(sort, *k)) {
@@ -286,28 +347,47 @@ absl::StatusOr<HloInstruction*> TopkRewriter::TransformPatternToCustomCall(
 
   TopKCustomCall topkcc = CreateTopKCustomCall(sort, k.value(), order);
 
+  auto replace_stream_user = [&](HloInstruction* stream_user,
+                                 HloInstruction* topk_output) -> absl::Status {
+    if (stream_user->opcode() == HloOpcode::kSlice) {
+      return ReplaceSliceWithTopKOutput(stream_user, topk_output);
+    }
+    std::optional<int64_t> reshaped_sort_dim = GetReshapedSortDimension(
+        stream_user->operand(0)->shape(), stream_user->shape(), sort_dim);
+    CHECK(reshaped_sort_dim.has_value())
+        << "Expected batch-only reshape in TopkRewriter, got: "
+        << stream_user->ToString();
+    Shape reshaped_topk_shape = stream_user->shape();
+    reshaped_topk_shape.set_dimensions(*reshaped_sort_dim, *k);
+    HloInstruction* reshaped_topk = stream_user->AddInstruction(
+        HloInstruction::CreateReshape(reshaped_topk_shape, topk_output));
+    std::vector<HloInstruction*> reshape_users = stream_user->users();
+    for (HloInstruction* slice : reshape_users) {
+      ABSL_RETURN_IF_ERROR(ReplaceSliceWithTopKOutput(slice, reshaped_topk));
+    }
+    return absl::OkStatus();
+  };
+
   std::vector<HloInstruction*> sort_users = sort->users();
   for (HloInstruction* user : sort_users) {
     if (sort->operand_count() == 2) {
       HloInstruction* gte = user;
       std::vector<HloInstruction*> gte_users = gte->users();
-      for (HloInstruction* slice : gte_users) {
+      for (HloInstruction* gte_user : gte_users) {
         if (gte->tuple_index() == 0) {
-          ABSL_RETURN_IF_ERROR(
-              ReplaceSliceWithTopKOutput(slice, topkcc.value_gte));
+          ABSL_RETURN_IF_ERROR(replace_stream_user(gte_user, topkcc.value_gte));
         } else if (gte->tuple_index() == 1) {
-          ABSL_RETURN_IF_ERROR(
-              ReplaceSliceWithTopKOutput(slice, topkcc.index_gte));
+          ABSL_RETURN_IF_ERROR(replace_stream_user(gte_user, topkcc.index_gte));
         } else {
-          // The line below should be unreachable. SortIsInTopK() already checks
-          // that sort has either 1 or 2 operands. Reaching this line indicates
-          // a programming error (not a bad input), so crashing is OK.
+          // The line below should be unreachable. MatchSortInTopK() already
+          // checks that sort has either 1 or 2 operands. Reaching this line
+          // indicates a programming error (not a bad input), so crashing is OK.
           LOG(FATAL) << "Sort with more than 2 output isn't supported in "
                         "topk rewriter";
         }
       }
     } else {
-      ABSL_RETURN_IF_ERROR(ReplaceSliceWithTopKOutput(user, topkcc.value_gte));
+      ABSL_RETURN_IF_ERROR(replace_stream_user(user, topkcc.value_gte));
     }
   }
 
@@ -341,13 +421,77 @@ absl::StatusOr<bool> TopkRewriter::RunImpl(
   return changed;
 }
 
+namespace {
+
+constexpr int32_t kLow16BitsLimit = int32_t{1} << 16;
+
+bool HasSingleUserReadingOnlyTheValueOutput(const HloInstruction* inst) {
+  return inst->user_count() == 1 &&
+         inst->users().front()->opcode() == HloOpcode::kGetTupleElement &&
+         inst->users().front()->tuple_index() == 0;
+}
+
+bool CanUsePackedBf16Sort(const HloCustomCallInstruction* call,
+                          const HloComputation* comparator) {
+  if (call->operand_count() != 1 || comparator == nullptr) {
+    return false;
+  }
+  // If only values are used and the comparator takes only value parameters,
+  // DecomposeTopKFallback emits a 1-operand sort(bf16) without pack/unpack
+  // overhead.
+  if (HasSingleUserReadingOnlyTheValueOutput(call) &&
+      comparator->num_parameters() == 2) {
+    return false;
+  }
+  const Shape& input_shape = call->operand(0)->shape();
+  if (!input_shape.IsArray() || input_shape.is_dynamic() ||
+      input_shape.dimensions().empty() || input_shape.element_type() != BF16 ||
+      input_shape.dimensions().back() >= kLow16BitsLimit) {
+    return false;
+  }
+  if (!call->shape().IsTuple() || call->shape().is_dynamic() ||
+      call->shape().tuple_shapes().size() != 2) {
+    return false;
+  }
+  const Shape& values_shape = call->shape().tuple_shapes(0);
+  const Shape& indices_shape = call->shape().tuple_shapes(1);
+  if (!values_shape.IsArray() || !indices_shape.IsArray() ||
+      values_shape.element_type() != BF16 ||
+      indices_shape.element_type() != S32 ||
+      values_shape.dimensions().size() != input_shape.dimensions().size() ||
+      !ShapeUtil::SameDimensions(values_shape, indices_shape)) {
+    return false;
+  }
+  const int64_t last_dim = input_shape.dimensions().size() - 1;
+  if (values_shape.dimensions(last_dim) > input_shape.dimensions(last_dim)) {
+    return false;
+  }
+  for (int64_t i = 0; i < last_dim; ++i) {
+    if (values_shape.dimensions(i) != input_shape.dimensions(i)) {
+      return false;
+    }
+  }
+  if (hlo_instruction_utils::GetTopKOrder(call) != ComparisonOrder::kTotal) {
+    return false;
+  }
+  if (comparator->num_parameters() < 2 ||
+      comparator->parameter_instruction(0)->shape().element_type() != BF16 ||
+      comparator->parameter_instruction(1)->shape().element_type() != BF16) {
+    return false;
+  }
+  std::optional<NanSafeGtMatch> matched = MatchNanSafeGt(comparator);
+  return matched.has_value() && matched->order == ComparisonOrder::kTotal;
+}
+
+}  // namespace
+
 class TopkDecomposerVisitor : public DfsHloRewriteVisitor {
  public:
-  explicit TopkDecomposerVisitor(HloPredicate should_decompose)
-      : should_decompose_(should_decompose) {}
+  explicit TopkDecomposerVisitor(const TopkDecomposer::Options& options)
+      : options_(options) {}
 
   absl::Status HandleCustomCall(HloInstruction* inst) override {
-    if (should_decompose_ && !should_decompose_(inst)) {
+    if (options_.should_decompose && !options_.should_decompose(inst)) {
       return absl::OkStatus();
     }
     HloCustomCallInstruction* call = DynCast<HloCustomCallInstruction>(inst);
@@ -355,12 +499,16 @@ class TopkDecomposerVisitor : public DfsHloRewriteVisitor {
       return absl::OkStatus();
     }
     HloComputation* comparator = call->to_apply();
-    // TODO: Support packed BF16 sort for legacy custom calls if needed.
+    if (options_.enable_packed_bf16_sort &&
+        CanUsePackedBf16Sort(call, comparator)) {
+      return DecomposeTopKWithSorting(
+          call, call->shape().tuple_shapes(0).dimensions().back());
+    }
     return DecomposeTopKFallback(call, comparator);
   }
 
   absl::Status HandleTopK(HloInstruction* inst) override {
-    if (should_decompose_ && !should_decompose_(inst)) {
+    if (options_.should_decompose && !options_.should_decompose(inst)) {
       return absl::OkStatus();
     }
     auto* topk = DynCast<HloTopKInstruction>(inst);
@@ -368,10 +516,10 @@ class TopkDecomposerVisitor : public DfsHloRewriteVisitor {
     // Use packed BF16 sort optimization when applicable: BF16 input with
     // largest=true, both values and indices used, and the last dimension size
     // fits in 16 bits so indices can be packed.
-    constexpr int32_t kLow16BitsLimit = int32_t{1} << 16;
-    if (topk->largest() && topk->operand(0)->shape().element_type() == BF16 &&
+    if (options_.enable_packed_bf16_sort && topk->largest() &&
+        topk->operand(0)->shape().element_type() == BF16 &&
         topk->operand(0)->shape().dimensions().back() < kLow16BitsLimit) {
-      return DecomposeTopKWithSorting(topk);
+      return DecomposeTopKWithSorting(topk, topk->k());
     }
 
     ABSL_ASSIGN_OR_RETURN(HloComputation * comparator,
@@ -380,12 +528,6 @@ class TopkDecomposerVisitor : public DfsHloRewriteVisitor {
   }
 
  private:
-  bool HasSingleUserReadingOnlyTheValueOutput(HloInstruction* inst) {
-    return inst->user_count() == 1 &&
-           inst->users().front()->opcode() == HloOpcode::kGetTupleElement &&
-           inst->users().front()->tuple_index() == 0;
-  }
-
   absl::StatusOr<HloComputation*> CreateVariadicComparator(
       HloInstruction* inst) {
     HloTopKInstruction* topk = DynCast<HloTopKInstruction>(inst);
@@ -415,16 +557,12 @@ class TopkDecomposerVisitor : public DfsHloRewriteVisitor {
   // This implementation constructs HLO directly rather than going through
   // XlaBuilder to avoid generating SetDimensionSize instructions that are
   // incompatible with while loop bodies on some GPU backends.
-  absl::Status DecomposeTopKWithSorting(HloInstruction* call) {
+  absl::Status DecomposeTopKWithSorting(HloInstruction* call, int64_t k) {
     HloInstruction* input = call->mutable_operand(0);
     const Shape& input_shape = input->shape();
     int64_t rank = input_shape.dimensions().size();
     int64_t last_dim = rank - 1;
 
-    HloTopKInstruction* topk = DynCast<HloTopKInstruction>(call);
-    int64_t k = topk->k();
-
-    constexpr int32_t kLow16BitsLimit = int32_t{1} << 16;
     constexpr int32_t kLow16BitsMask = kLow16BitsLimit - 1;
     constexpr int32_t kHigh16BitsMask = ~kLow16BitsMask;
     constexpr int32_t kAllNonSignBits = 0x7fffffff;
@@ -594,14 +732,13 @@ class TopkDecomposerVisitor : public DfsHloRewriteVisitor {
   }
 
  private:
-  HloPredicate should_decompose_;
+  const TopkDecomposer::Options& options_;
 };
 
 absl::StatusOr<bool> TopkDecomposer::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
-  return TopkDecomposerVisitor(should_decompose_)
-      .RunOnModule(module, execution_threads);
+  return TopkDecomposerVisitor(options_).RunOnModule(module, execution_threads);
 }
 
 namespace {
@@ -612,10 +749,13 @@ class TopkDecomposerFactory : public HloPassFactory {
 
   absl::StatusOr<std::unique_ptr<HloPassInterface>> Create(
       const HloPassContext&, const HloPassOptions& options) const override {
-    return std::make_unique<TopkDecomposer>(
-        options.Get<bool>("only_topk_op").value_or(false)
-            ? HloPredicateIsOp<HloOpcode::kTopK>
-            : HloPredicate());
+    TopkDecomposer::Options decomposer_options;
+    if (options.Get<bool>("only_topk_op").value_or(false)) {
+      decomposer_options.should_decompose = HloPredicateIsOp<HloOpcode::kTopK>;
+    }
+    decomposer_options.enable_packed_bf16_sort =
+        options.Get<bool>("enable_packed_bf16_sort").value_or(true);
+    return std::make_unique<TopkDecomposer>(std::move(decomposer_options));
   }
 };
 

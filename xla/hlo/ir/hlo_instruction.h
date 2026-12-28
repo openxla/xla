@@ -430,7 +430,8 @@ class HloInstruction {
       const PrecisionConfig& precision_config,
       const SparsityConfig& sparsity_config = SparsityConfig(),
       const BlockScalingConfig& block_scaling_config = BlockScalingConfig(),
-      ConvolutionKind convolution_kind = CONVOLUTION_KIND_UNSET);
+      ConvolutionKind convolution_kind = CONVOLUTION_KIND_UNSET,
+      absl::Span<HloComputation* const> called_computations = {});
 
   // Creates an FFT op, of the type indicated by fft_type.
   static std::unique_ptr<HloInstruction> CreateFft(
@@ -2113,6 +2114,14 @@ class HloInstruction {
   }
   void set_raw_backend_config_string(std::string config_str);
 
+  // Returns an id of the current backend config contents. Every change of the
+  // backend config, including in place by MutateBackendConfig, yields a new id,
+  // so equal ids imply equal backend configs. See
+  // BackendConfigWrapper::content_id().
+  uint64_t backend_config_content_id() const {
+    return backend_config_->content_id();
+  }
+
   bool is_default_config() const { return is_default_config_; }
   void set_default_config() { is_default_config_ = true; }
 
@@ -2920,6 +2929,15 @@ std::string SparsityConfigToString(const SparsityConfig& sparsity_config);
 std::string BlockScalingConfigToString(
     const BlockScalingConfig& block_scaling_config);
 
+// Prints `block_scaling_config` in HLO text format. In kNameOnly mode prints
+// `scale_fn=%name` from `called_computations`; in body modes (such as Canonical
+// and Fingerprint) prints numeric `computation_idx` to preserve isomorphism.
+void PrintBlockScalingConfig(
+    Printer* absl_nonnull printer,
+    const BlockScalingConfig& block_scaling_config,
+    absl::Span<HloComputation* const> called_computations,
+    const HloPrintOptions& options);
+
 absl::StatusOr<RandomAlgorithm> StringToRandomAlgorithm(absl::string_view name);
 absl::StatusOr<RandomDistribution> StringToRandomDistribution(
     absl::string_view name);
@@ -3015,6 +3033,7 @@ bool HloPredicateIsNotOp(const HloInstruction* instruction) {
     case HloOpcode::kSort:
     case HloOpcode::kScan:
     case HloOpcode::kCustomCall:
+    case HloOpcode::kConvolution:
       return true;
     default:
       return false;

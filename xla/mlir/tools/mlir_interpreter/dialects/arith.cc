@@ -13,19 +13,22 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "xla/mlir/tools/mlir_interpreter/dialects/arith.h"
 
 #include <variant>  // NOLINT
 
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinAttributeInterfaces.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/Types.h"
 #include "mlir/Support/LLVM.h"
 #include "xla/mlir/tools/mlir_interpreter/dialects/comparators.h"
 #include "xla/mlir/tools/mlir_interpreter/dialects/cwise_math.h"
+#include "xla/mlir/tools/mlir_interpreter/dialects/util.h"
 #include "xla/mlir/tools/mlir_interpreter/framework/interpreter.h"
 #include "xla/mlir/tools/mlir_interpreter/framework/interpreter_value.h"
 #include "xla/mlir/tools/mlir_interpreter/framework/interpreter_value_util.h"
@@ -36,20 +39,21 @@ namespace mlir {
 namespace interpreter {
 namespace {
 
-InterpreterValue Bitcast(InterpreterState&, arith::BitcastOp op,
+InterpreterValue Bitcast(InterpreterState& state, arith::BitcastOp op,
                          const InterpreterValue& in) {
   Type ty = op->getResultTypes()[0];
   auto shaped_ty = dyn_cast<ShapedType>(ty);
-  auto result = DispatchScalarType(ty, [&](auto dummy) -> InterpreterValue {
-    TensorOrMemref<decltype(dummy)> result;
-    result.view = {};
-    if (shaped_ty) {
-      result.buffer = in.Clone().GetBuffer();
-    } else {
-      result.buffer = in.AsUnitTensor().GetBuffer();
-    }
-    return {result};
-  });
+  auto result =
+      state.DispatchScalarType(ty, [&](auto dummy) -> InterpreterValue {
+        TensorOrMemref<decltype(dummy)> result;
+        result.view = {};
+        if (shaped_ty) {
+          result.buffer = in.Clone().GetBuffer();
+        } else {
+          result.buffer = in.AsUnitTensor().GetBuffer();
+        }
+        return {result};
+      });
   if (!shaped_ty) {
     return result.ExtractElement({});
   }
@@ -59,41 +63,30 @@ InterpreterValue Bitcast(InterpreterState&, arith::BitcastOp op,
   return result;
 }
 
-InterpreterValue Constant(InterpreterState&, arith::ConstantOp constant) {
-  auto ty = constant->getResultTypes()[0];
-  auto shaped_ty = dyn_cast<ShapedType>(ty);
-  auto elem_ty = shaped_ty ? shaped_ty.getElementType() : ty;
-  return DispatchScalarType(elem_ty, [&](auto dummy) -> InterpreterValue {
-    using T = decltype(dummy);
-    if (shaped_ty) {
-      auto values = cast<DenseElementsAttr>(constant.getValue()).getValues<T>();
-      auto result = TensorOrMemref<T>::Empty(shaped_ty.getShape());
-      auto value_it = values.begin();
-      result.view.is_vector = isa<VectorType>(shaped_ty);
-      for (const auto& index : result.view.Indices(true)) {
-        result.at(index) = *value_it;
-        ++value_it;
-      }
-      return {result};
-    }
+InterpreterValue Constant(InterpreterState& state, arith::ConstantOp constant) {
+  auto value = constant.getValue();
+  if (auto elements = dyn_cast<ElementsAttr>(value)) {
+    return ElementsAttrToTensor(state, elements);
+  }
+  return state.DispatchScalarType(
+      constant->getResultTypes()[0], [&](auto dummy) -> InterpreterValue {
+        using T = decltype(dummy);
+        if (auto integer = mlir::dyn_cast<IntegerAttr>(value)) {
+          return {static_cast<T>(integer.getInt())};
+        }
+        if (auto float_value = mlir::dyn_cast<FloatAttr>(value)) {
+          return {static_cast<T>(float_value.getValueAsDouble())};
+        }
 
-    auto value = constant.getValue();
-    if (auto integer = mlir::dyn_cast<IntegerAttr>(value)) {
-      return {static_cast<T>(integer.getInt())};
-    }
-    if (auto float_value = mlir::dyn_cast<FloatAttr>(value)) {
-      return {static_cast<T>(float_value.getValueAsDouble())};
-    }
-
-    llvm_unreachable("unsupported constant type");
-  });
+        llvm_unreachable("unsupported constant type");
+      });
 }
 
 template <typename Op>
-InterpreterValue IntCast(InterpreterState&, Op op,
+InterpreterValue IntCast(InterpreterState& state, Op op,
                          const InterpreterValue& arg) {
   if (arg.IsTensor()) {
-    return DispatchScalarType(
+    return state.DispatchScalarType(
         op->getResultTypes()[0], [&](auto dummy) -> InterpreterValue {
           auto result = TensorOrMemref<decltype(dummy)>::EmptyLike(arg.View());
           for (const auto& index : result.view.Indices()) {
@@ -104,17 +97,17 @@ InterpreterValue IntCast(InterpreterState&, Op op,
         });
   }
 
-  return DispatchScalarType(
+  return state.DispatchScalarType(
       op->getResultTypes()[0], [&](auto dummy) -> InterpreterValue {
         return {static_cast<decltype(dummy)>(arg.AsInt())};
       });
 }
 
 template <typename Op>
-InterpreterValue FloatCast(InterpreterState&, Op op,
+InterpreterValue FloatCast(InterpreterState& state, Op op,
                            const InterpreterValue& arg) {
   if (arg.IsTensor()) {
-    return DispatchScalarType(
+    return state.DispatchScalarType(
         op->getResultTypes()[0], [&](auto dummy) -> InterpreterValue {
           auto result = TensorOrMemref<decltype(dummy)>::EmptyLike(arg.View());
           for (const auto& index : result.view.Indices()) {
@@ -125,7 +118,7 @@ InterpreterValue FloatCast(InterpreterState&, Op op,
         });
   }
 
-  return DispatchScalarType(
+  return state.DispatchScalarType(
       op->getResultTypes()[0], [&](auto dummy) -> InterpreterValue {
         return {static_cast<decltype(dummy)>(arg.AsDouble())};
       });
@@ -133,10 +126,10 @@ InterpreterValue FloatCast(InterpreterState&, Op op,
 
 llvm::SmallVector<InterpreterValue> UiToFP(
     MutableArrayRef<InterpreterValue> args, mlir::Operation* op,
-    InterpreterState&) {
+    InterpreterState& state) {
   if (args[0].IsTensor()) {
     auto ty = mlir::cast<ShapedType>(op->getResultTypes()[0]);
-    return {DispatchScalarType(
+    return {state.DispatchScalarType(
         ty.getElementType(), [&](auto dummy) -> InterpreterValue {
           auto result =
               TensorOrMemref<decltype(dummy)>::EmptyLike(args[0].View());
@@ -148,7 +141,7 @@ llvm::SmallVector<InterpreterValue> UiToFP(
         })};
   }
 
-  return {DispatchScalarType(
+  return {state.DispatchScalarType(
       op->getResultTypes()[0], [&](auto dummy) -> InterpreterValue {
         return {static_cast<decltype(dummy)>(args[0].AsUInt())};
       })};
@@ -258,54 +251,55 @@ struct ExtFFunctor : CwiseFloat {
   }
 };
 
-InterpreterValue ExtF(InterpreterState&, arith::ExtFOp op,
+InterpreterValue ExtF(InterpreterState& state, arith::ExtFOp op,
                       const InterpreterValue& in) {
-  return DispatchScalarType(
+  return state.DispatchScalarType(
       op->getResultTypes()[0], [&](auto dummy) -> InterpreterValue {
         return ApplyCwiseMap<ExtFFunctor<decltype(dummy)>>(in);
       });
 }
 
-REGISTER_MLIR_INTERPRETER_OP("arith.addf", ApplyCwiseBinaryMap<Plus>);
-REGISTER_MLIR_INTERPRETER_OP("arith.andi", ApplyCwiseBinaryMap<BitAnd>);
-REGISTER_MLIR_INTERPRETER_OP("arith.divf", ApplyCwiseBinaryMap<Divide>);
-REGISTER_MLIR_INTERPRETER_OP("arith.extui", UiToFP);
-REGISTER_MLIR_INTERPRETER_OP("arith.maxf", ApplyCwiseBinaryMap<Max>);
-REGISTER_MLIR_INTERPRETER_OP("arith.minf", ApplyCwiseBinaryMap<Min>);
-REGISTER_MLIR_INTERPRETER_OP("arith.mulf", ApplyCwiseBinaryMap<Multiply>);
-REGISTER_MLIR_INTERPRETER_OP("arith.negf", ApplyCwiseMap<Neg>);
-REGISTER_MLIR_INTERPRETER_OP("arith.ori", ApplyCwiseBinaryMap<BitOr>);
-REGISTER_MLIR_INTERPRETER_OP("arith.remf", ApplyCwiseBinaryMap<Remainder>);
-REGISTER_MLIR_INTERPRETER_OP("arith.subf", ApplyCwiseBinaryMap<Minus>);
-REGISTER_MLIR_INTERPRETER_OP("arith.uitofp", UiToFP);
-REGISTER_MLIR_INTERPRETER_OP("arith.xori", ApplyCwiseBinaryMap<BitXor>);
-REGISTER_MLIR_INTERPRETER_OP("arith.shrui",
-                             ApplyCwiseBinaryMap<ShiftRightLogical>);
-REGISTER_MLIR_INTERPRETER_OP("arith.shrsi",
-                             ApplyCwiseBinaryMap<ShiftRightArith>);
-REGISTER_MLIR_INTERPRETER_OP("arith.shli", ApplyCwiseBinaryMap<ShiftLeft>);
-
-// The float implementations support ints too.
-REGISTER_MLIR_INTERPRETER_OP("arith.addi", "arith.addf");
-REGISTER_MLIR_INTERPRETER_OP("arith.divsi", "arith.divf");
-REGISTER_MLIR_INTERPRETER_OP("arith.maxsi", "arith.maxf");
-REGISTER_MLIR_INTERPRETER_OP("arith.minsi", "arith.minf");
-REGISTER_MLIR_INTERPRETER_OP("arith.muli", "arith.mulf");
-REGISTER_MLIR_INTERPRETER_OP("arith.remsi", "arith.remf");
-REGISTER_MLIR_INTERPRETER_OP("arith.subi", "arith.subf");
-
-REGISTER_MLIR_INTERPRETER_OP(Bitcast);
-REGISTER_MLIR_INTERPRETER_OP(CmpF);
-REGISTER_MLIR_INTERPRETER_OP(CmpI);
-REGISTER_MLIR_INTERPRETER_OP(Constant);
-REGISTER_MLIR_INTERPRETER_OP(ExtF);
-REGISTER_MLIR_INTERPRETER_OP(FloatCast<arith::FPToSIOp>);
-REGISTER_MLIR_INTERPRETER_OP(IntCast<arith::ExtSIOp>);
-REGISTER_MLIR_INTERPRETER_OP(IntCast<arith::IndexCastOp>);
-REGISTER_MLIR_INTERPRETER_OP(IntCast<arith::SIToFPOp>);
-REGISTER_MLIR_INTERPRETER_OP(IntCast<arith::TruncIOp>);
-REGISTER_MLIR_INTERPRETER_OP(Select);
-
 }  // namespace
+
+void RegisterArithOps(OpRegistry& registry) {
+  registry.Register("arith.addf", ApplyCwiseBinaryMap<Plus>);
+  registry.Register("arith.andi", ApplyCwiseBinaryMap<BitAnd>);
+  registry.Register("arith.divf", ApplyCwiseBinaryMap<Divide>);
+  registry.Register("arith.extui", UiToFP);
+  registry.Register("arith.maxf", ApplyCwiseBinaryMap<Max>);
+  registry.Register("arith.minf", ApplyCwiseBinaryMap<Min>);
+  registry.Register("arith.mulf", ApplyCwiseBinaryMap<Multiply>);
+  registry.Register("arith.negf", ApplyCwiseMap<Neg>);
+  registry.Register("arith.ori", ApplyCwiseBinaryMap<BitOr>);
+  registry.Register("arith.remf", ApplyCwiseBinaryMap<Remainder>);
+  registry.Register("arith.subf", ApplyCwiseBinaryMap<Minus>);
+  registry.Register("arith.uitofp", UiToFP);
+  registry.Register("arith.xori", ApplyCwiseBinaryMap<BitXor>);
+  registry.Register("arith.shrui", ApplyCwiseBinaryMap<ShiftRightLogical>);
+  registry.Register("arith.shrsi", ApplyCwiseBinaryMap<ShiftRightArith>);
+  registry.Register("arith.shli", ApplyCwiseBinaryMap<ShiftLeft>);
+
+  // The float implementations support ints too.
+  registry.RegisterAlias("arith.addi", "arith.addf");
+  registry.RegisterAlias("arith.divsi", "arith.divf");
+  registry.RegisterAlias("arith.maxsi", "arith.maxf");
+  registry.RegisterAlias("arith.minsi", "arith.minf");
+  registry.RegisterAlias("arith.muli", "arith.mulf");
+  registry.RegisterAlias("arith.remsi", "arith.remf");
+  registry.RegisterAlias("arith.subi", "arith.subf");
+
+  registry.Register(Bitcast);
+  registry.Register(CmpF);
+  registry.Register(CmpI);
+  registry.Register(Constant);
+  registry.Register(ExtF);
+  registry.Register(FloatCast<arith::FPToSIOp>);
+  registry.Register(IntCast<arith::ExtSIOp>);
+  registry.Register(IntCast<arith::IndexCastOp>);
+  registry.Register(IntCast<arith::SIToFPOp>);
+  registry.Register(IntCast<arith::TruncIOp>);
+  registry.Register(Select);
+}
+
 }  // namespace interpreter
 }  // namespace mlir

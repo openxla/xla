@@ -28,7 +28,7 @@ limitations under the License.
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "tsl/platform/casts.h"
-#include "xla/backends/core/autotuner/profiler.h"
+#include "xla/core/autotuner/profiler.h"
 #include "xla/executable_run_options.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/literal.h"

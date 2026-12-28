@@ -1791,6 +1791,9 @@ Shape HloSharding::TileShape(const Shape& shape) const {
   if (!IsTiled()) {
     return shape;
   }
+  CHECK(!IsTuple());
+  CHECK(shape.IsArray());
+  CHECK_EQ(shape.dimensions().size(), TiledDataRank());
   Shape result_shape = shape;
   for (int64_t i = 0; i < TiledDataRank(); ++i) {
     result_shape.set_dimensions(
@@ -1803,6 +1806,9 @@ Shape HloSharding::TileShape(const Shape& shape, int64_t device) const {
   if (!IsTiled()) {
     return shape;
   }
+  CHECK(!IsTuple());
+  CHECK(shape.IsArray());
+  CHECK_EQ(shape.dimensions().size(), TiledDataRank());
 
   std::vector<int64_t> index = TileIndexForDevice(device);
   Shape result_shape = shape;

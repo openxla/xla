@@ -411,8 +411,6 @@ cc_library(
     deps = [
         ":gpu_kernel_registry",
         ":redzone_allocator_kernel",
-        "//xla:shape_util",
-        "//xla/service/gpu:stream_executor_util",
         "//xla/stream_executor:device_address",
         "//xla/stream_executor:device_address_allocator",
         "//xla/stream_executor:device_address_handle",
@@ -738,6 +736,7 @@ xla_test(
         "//xla/service:platform_util",
         "//xla/stream_executor:command_buffer",
         "//xla/stream_executor:device_address",
+        "//xla/stream_executor:device_description",
         "//xla/stream_executor:kernel",
         "//xla/stream_executor:kernel_args",
         "//xla/stream_executor:kernel_spec",
@@ -749,6 +748,7 @@ xla_test(
         "//xla/stream_executor:stream_executor_h",
         "//xla/stream_executor:trace_command_buffer_factory",
         "//xla/stream_executor/cuda:cuda_platform_id",
+        "//xla/stream_executor/rocm:rocm_compute_capability",
         "//xla/tsl/lib/core:status_test_util",
         "//xla/tsl/platform:statusor",
         "//xla/tsl/platform:test",
@@ -1043,32 +1043,6 @@ xla_test(
 )
 
 cc_library(
-    name = "elf_section_extraction",
-    srcs = ["elf_section_extraction.cc"],
-    hdrs = ["elf_section_extraction.h"],
-    deps = [
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:str_format",
-        "@llvm-project//llvm:Object",
-        "@llvm-project//llvm:Support",
-    ],
-)
-
-xla_cc_test(
-    name = "elf_section_extraction_test",
-    srcs = ["elf_section_extraction_test.cc"],
-    deps = [
-        ":elf_section_extraction",
-        "//xla/tsl/platform:statusor",
-        "@com_google_absl//absl/base",
-        "@com_google_absl//absl/strings:string_view",
-        "@com_google_googletest//:gtest_main",
-    ],
-)
-
-cc_library(
     name = "buffer_debug_log",
     srcs = ["buffer_debug_log.cc"],
     hdrs = ["buffer_debug_log.h"],
@@ -1205,16 +1179,6 @@ xla_test(
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
-    ],
-)
-
-cc_library(
-    name = "prefix_sum_kernel",
-    hdrs = ["prefix_sum_kernel.h"],
-    deps = [
-        "//xla:types",
-        "//xla/stream_executor:device_address",
-        "//xla/stream_executor:kernel",
     ],
 )
 

@@ -30,19 +30,19 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/strings/str_format.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/command.h"
 #include "xla/backends/gpu/runtime/kernel_thunk_utils.h"
 #include "xla/backends/gpu/runtime/per_device_state.h"
 #include "xla/backends/gpu/runtime/print_buffer_contents.h"
+#include "xla/backends/gpu/runtime/stream_executor_util.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/runtime/zeroed_outputs.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/runtime/buffer_use.h"
-#include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/launch_dimensions.h"
-#include "xla/service/gpu/stream_executor_util.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/shaped_slice.h"
 #include "xla/shape.h"
 #include "xla/stream_executor/command_buffer.h"
@@ -96,12 +96,6 @@ absl::StatusOr<ThunkProto> KernelThunk::ToProto() const {
   }
   kernel_proto->set_kernel_name(kernel_name_);
   *kernel_proto->mutable_launch_dimensions() = launch_dimensions_.ToProto();
-  // Forward-compatibility dual-write for runtimes up to 2 weeks older.
-  // TODO(akuegel): Remove after December 3, 2026.
-  if (launch_dimensions_.cluster_dims().has_value()) {
-    *kernel_proto->mutable_cluster_dim() =
-        launch_dimensions_.cluster_dims()->ToProto();
-  }
   kernel_proto->set_shmem_bytes(shmem_bytes_);
   kernel_proto->set_use_pdl(use_pdl_);
   *kernel_proto->mutable_tma_metadata() = tma_metadata_.ToProto();

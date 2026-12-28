@@ -343,6 +343,7 @@ cc_library(
     compatible_with = get_compatible_with_libtpu_portable(),
     deps = [
         ":annotate_host_compute_offload",
+        "//xla:frontend_attributes",
         "//xla:shape_tree",
         "//xla:shape_util",
         "//xla:side_effect_util",
@@ -350,6 +351,7 @@ cc_library(
         "//xla:util",
         "//xla:xla_data_proto_cc",
         "//xla/hlo/ir:hlo",
+        "//xla/hlo/ir:hlo_computation_utils",
         "//xla/hlo/pass:hlo_pass",
         "//xla/hlo/pass:hlo_pass_context",
         "//xla/hlo/pass:hlo_pass_options",
@@ -376,6 +378,23 @@ cc_library(
     alwayslink = True,
 )
 
+strict_cc_test(
+    name = "hlo_host_device_type_call_wrapper_test",
+    srcs = ["hlo_host_device_type_call_wrapper_test.cc"],
+    deps = [
+        ":hlo_host_device_type_call_wrapper",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/hlo/testlib:verified_hlo_module",
+        "//xla/service:memory_annotations_hdr",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cc_library(
     name = "host_compute_asyncifier",
     srcs = [
@@ -393,6 +412,7 @@ cc_library(
         "//xla/hlo/ir:hlo",
         "//xla/hlo/ir:hlo_computation_utils",
         "//xla/hlo/pass:hlo_pass",
+        "//xla/hlo/transforms/simplifiers:flatten_call_graph",
         "//xla/hlo/transforms/simplifiers:hlo_dce",
         "//xla/hlo/transforms/simplifiers:tuple_simplifier",
         "//xla/tsl/platform:errors",

@@ -18,6 +18,7 @@ limitations under the License.
 #include <gmock/gmock.h>
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -56,6 +57,7 @@ limitations under the License.
 #include "xla/shape_util.h"
 #include "xla/tests/hlo_pjrt_interpreter_reference_mixin.h"
 #include "xla/tests/hlo_pjrt_test_base.h"
+#include "xla/tests/literal_test_util.h"
 #include "xla/tests/xla_test_backend_predicates.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/protobuf/error_codes.pb.h"
@@ -624,6 +626,139 @@ ENTRY test {
                                        m::Op(), m::Op())));
 }
 
+TEST_F(DynamicPadderTest, RaggedDotPadsContractingDimension) {
+  const std::string hlo_text = R"(
+HloModule test
+ENTRY test {
+  lhs = f32[16,8] parameter(0)
+  rhs = f32[4,8,32] parameter(1)
+  group_sizes = s32[4] parameter(2)
+  k = s32[] parameter(3)
+  lhs_dynamic = f32[16,<=8] set-dimension-size(lhs, k), dimensions={1}
+  rhs_dynamic = f32[4,<=8,32] set-dimension-size(rhs, k), dimensions={1}
+  ROOT ragged-dot = f32[16,32] ragged-dot(lhs_dynamic, rhs_dynamic,
+      group_sizes), lhs_contracting_dims={1}, rhs_contracting_dims={1},
+      lhs_ragged_dims={0}, rhs_group_dims={0}
+}
+)";
+  module_ = GetHloModule(hlo_text);
+  ASSERT_OK(RunPadder().status());
+  const HloInstruction* ragged_dot =
+      module_->entry_computation()->root_instruction();
+  ASSERT_EQ(ragged_dot->opcode(), HloOpcode::kRaggedDot);
+  ExpectPadded(ragged_dot->operand(0));
+  ExpectPadded(ragged_dot->operand(1));
+  EXPECT_THAT(ragged_dot->operand(2), op::Parameter(2));
+}
+
+TEST_F(DynamicPadderTest, RaggedDotNoPadOnRaggedNonContractingDimension) {
+  const std::string hlo_text = R"(
+HloModule test
+ENTRY test {
+  lhs = f32[16,8] parameter(0)
+  rhs = f32[4,8,32] parameter(1)
+  group_sizes = s32[4] parameter(2)
+  m = s32[] parameter(3)
+  lhs_dynamic = f32[<=16,8] set-dimension-size(lhs, m), dimensions={0}
+  ragged-dot = f32[<=16,32] ragged-dot(lhs_dynamic, rhs, group_sizes),
+      lhs_contracting_dims={1}, rhs_contracting_dims={1},
+      lhs_ragged_dims={0}, rhs_group_dims={0}
+  ROOT negate = f32[<=16,32] negate(ragged-dot)
+}
+)";
+  module_ = GetHloModule(hlo_text);
+  ASSERT_OK(RunPadder().status());
+  const HloInstruction* ragged_dot =
+      module_->entry_computation()->root_instruction()->operand(0);
+  ASSERT_EQ(ragged_dot->opcode(), HloOpcode::kRaggedDot);
+  EXPECT_THAT(ragged_dot->operand(0), op::Parameter(0));
+  EXPECT_THAT(ragged_dot->operand(1), op::Parameter(1));
+  EXPECT_THAT(ragged_dot->operand(2), op::Parameter(2));
+}
+
+TEST_F(DynamicPadderTest, RaggedDotPadsNumberOfGroupsWithEmptyGroups) {
+  const std::string hlo_text = R"(
+HloModule test
+ENTRY test {
+  lhs = f32[16,8] parameter(0)
+  rhs = f32[4,8,32] parameter(1)
+  group_sizes = s32[4] parameter(2)
+  g = s32[] parameter(3)
+  group_sizes_dynamic = s32[<=4] set-dimension-size(group_sizes, g),
+      dimensions={0}
+  ROOT ragged-dot = f32[16,32] ragged-dot(lhs, rhs, group_sizes_dynamic),
+      lhs_contracting_dims={1}, rhs_contracting_dims={1},
+      lhs_ragged_dims={0}, rhs_group_dims={0}
+}
+)";
+  module_ = GetHloModule(hlo_text);
+  ASSERT_OK(RunPadder().status());
+  const HloInstruction* ragged_dot =
+      module_->entry_computation()->root_instruction();
+  ASSERT_EQ(ragged_dot->opcode(), HloOpcode::kRaggedDot);
+  EXPECT_THAT(ragged_dot->operand(0), op::Parameter(0));
+  EXPECT_THAT(ragged_dot->operand(1), op::Parameter(1));
+  // Padded groups are empty.
+  const HloInstruction* group_sizes = ragged_dot->operand(2);
+  ExpectPadded(group_sizes);
+  ASSERT_EQ(group_sizes->operand(2)->opcode(), HloOpcode::kBroadcast);
+  const HloInstruction* padding_value = group_sizes->operand(2)->operand(0);
+  ASSERT_EQ(padding_value->opcode(), HloOpcode::kConstant);
+  EXPECT_EQ(padding_value->literal(), LiteralUtil::Zero(S32));
+}
+
+TEST_F(DynamicPadderTest, RaggedDotPadsRhsGroupDimension) {
+  const std::string hlo_text = R"(
+HloModule test
+ENTRY test {
+  lhs = f32[16,8] parameter(0)
+  rhs = f32[4,8,32] parameter(1)
+  group_sizes = s32[4] parameter(2)
+  g = s32[] parameter(3)
+  rhs_dynamic = f32[<=4,8,32] set-dimension-size(rhs, g), dimensions={0}
+  ROOT ragged-dot = f32[16,32] ragged-dot(lhs, rhs_dynamic, group_sizes),
+      lhs_contracting_dims={1}, rhs_contracting_dims={1},
+      lhs_ragged_dims={0}, rhs_group_dims={0}
+}
+)";
+  module_ = GetHloModule(hlo_text);
+  ASSERT_OK(RunPadder().status());
+  const HloInstruction* ragged_dot =
+      module_->entry_computation()->root_instruction();
+  ASSERT_EQ(ragged_dot->opcode(), HloOpcode::kRaggedDot);
+  EXPECT_THAT(ragged_dot->operand(0), op::Parameter(0));
+  ExpectPadded(ragged_dot->operand(1));
+  EXPECT_THAT(ragged_dot->operand(2), op::Parameter(2));
+}
+
+TEST_F(DynamicPadderTest, RaggedDotPadsBatchedGroupSizes) {
+  const std::string hlo_text = R"(
+HloModule test
+ENTRY test {
+  lhs = f32[4,16,8] parameter(0)
+  rhs = f32[4,2,8,32] parameter(1)
+  group_sizes = s32[4,2] parameter(2)
+  b = s32[] parameter(3)
+  lhs_dynamic = f32[<=4,16,8] set-dimension-size(lhs, b), dimensions={0}
+  rhs_dynamic = f32[<=4,2,8,32] set-dimension-size(rhs, b), dimensions={0}
+  group_sizes_dynamic = s32[<=4,2] set-dimension-size(group_sizes, b),
+      dimensions={0}
+  ROOT ragged-dot = f32[<=4,16,32] ragged-dot(lhs_dynamic, rhs_dynamic,
+      group_sizes_dynamic), lhs_batch_dims={0}, rhs_batch_dims={0},
+      lhs_contracting_dims={2}, rhs_contracting_dims={2},
+      lhs_ragged_dims={1}, rhs_group_dims={1}
+}
+)";
+  module_ = GetHloModule(hlo_text);
+  ASSERT_OK(RunPadder().status());
+  const HloInstruction* ragged_dot =
+      module_->entry_computation()->root_instruction();
+  ASSERT_EQ(ragged_dot->opcode(), HloOpcode::kRaggedDot);
+  EXPECT_THAT(ragged_dot->operand(0), op::Parameter(0));
+  EXPECT_THAT(ragged_dot->operand(1), op::Parameter(1));
+  ExpectPadded(ragged_dot->operand(2));
+}
+
 TEST_F(DynamicPadderTest, PadToStaticForCustomCall) {
   const std::string hlo_text = R"(
 HloModule test
@@ -834,6 +969,36 @@ ENTRY main {
             ->root_instruction()
             ->shape()
             .is_dynamic_dimension(0));
+}
+
+TEST_F(DynamicPadderTest, CombineDynamicDimsUsesClosedFormGatherNoSort) {
+  const std::string hlo_text = R"hlo(
+HloModule CombineDynamicDimsNoSort
+ENTRY main {
+  p0 = f32[4,5,6] parameter(0)
+  d0 = s32[] parameter(1)
+  d1 = s32[] parameter(2)
+  d2 = s32[] parameter(3)
+  dyn0 = f32[<=4,5,6] set-dimension-size(p0, d0), dimensions={0}
+  dyn1 = f32[<=4,<=5,6] set-dimension-size(dyn0, d1), dimensions={1}
+  dyn2 = f32[<=4,<=5,<=6] set-dimension-size(dyn1, d2), dimensions={2}
+  ROOT r = f32[<=120] reshape(dyn2)
+})hlo";
+  module_ = GetHloModule(hlo_text);
+  ASSERT_OK(RunPadder().status());
+  bool found_gather = false;
+  int clamp_count = 0;
+  for (const HloInstruction* inst :
+       module_->entry_computation()->instructions()) {
+    EXPECT_NE(inst->opcode(), HloOpcode::kSort);
+    if (inst->opcode() == HloOpcode::kGather) {
+      found_gather = true;
+    } else if (inst->opcode() == HloOpcode::kClamp) {
+      ++clamp_count;
+    }
+  }
+  EXPECT_TRUE(found_gather);
+  EXPECT_EQ(clamp_count, 2);
 }
 
 TEST_F(DynamicPadderTest, ConcatToPad) {
@@ -1946,6 +2111,53 @@ ENTRY main {
   EXPECT_EQ(result, expected);
 }
 
+TEST_F(ExecutionTest, CombineDynamicDimsZeroAndOversizeRuntimeSize) {
+  const std::string hlo_text = R"hlo(
+HloModule CombineDynamicDimsEdgeCases
+
+update_s32 (lhs: s32[], rhs: s32[]) -> s32[] {
+  lhs = s32[] parameter(0)
+  rhs = s32[] parameter(1)
+  ROOT add = s32[] add(lhs, rhs)
+}
+
+ENTRY main {
+  p0 = s32[2,3,4] parameter(0)
+  d1 = s32[] parameter(1)
+  d2 = s32[] parameter(2)
+  dyn1 = s32[2,<=3,4] set-dimension-size(p0, d1), dimensions={1}
+  dyn2 = s32[2,<=3,<=4] set-dimension-size(dyn1, d2), dimensions={2}
+  reshaped = s32[<=24] reshape(dyn2)
+  init = s32[] constant(0)
+  ROOT reduce = s32[] reduce(reshaped, init), dimensions={0}, to_apply=update_s32
+})hlo";
+  Literal operand = LiteralUtil::CreateR3<int32_t>(
+      {{{1, 1, 0, 0}, {1, 1, 0, 0}, {1, 1, 0, 0}},
+       {{1, 1, 0, 0}, {1, 1, 0, 0}, {1, 1, 0, 0}}});
+  Literal zero = LiteralUtil::CreateR0<int32_t>(0);
+  Literal two = LiteralUtil::CreateR0<int32_t>(2);
+  Literal oversize = LiteralUtil::CreateR0<int32_t>(100);
+
+  // Runtime shape [2, 0, 2] -> empty output, sum = 0 (exercises d_i == 0).
+  {
+    auto module = GetHloModule(hlo_text);
+    ASSERT_OK_AND_ASSIGN(
+        Literal result,
+        PadAndExecute(std::move(module), {&operand, &zero, &two}));
+    EXPECT_EQ(result, LiteralUtil::CreateR0<int32_t>(0));
+  }
+
+  // Oversize runtime dim (d1 = 100 > bound 3) is clamped to [1, 3], keeping
+  // all gather indices in bounds and sampling only the live (k < 2) columns.
+  {
+    auto module = GetHloModule(hlo_text);
+    ASSERT_OK_AND_ASSIGN(
+        Literal result,
+        PadAndExecute(std::move(module), {&operand, &oversize, &two}));
+    EXPECT_EQ(result, LiteralUtil::CreateR0<int32_t>(24));
+  }
+}
+
 TEST_F(ExecutionTest, WhileLoopStack) {
   // Push into a dynamic sized stack with iteration number:
   // init:
@@ -2631,6 +2843,84 @@ ENTRY main {
   EXPECT_EQ(result, expected);
 }
 
+TEST_F(ExecutionTest, DynamicRaggedDotNonContracting) {
+  if (test::DeviceIs(test::kCpu)) {
+    GTEST_SKIP();
+  }
+  const std::string hlo_text = R"(
+HloModule DynamicRaggedDotNonContracting
+
+ENTRY main {
+  lhs = f32[4,2] parameter(0)
+  rhs = f32[3,2,2] parameter(1)
+  group_sizes = s32[3] parameter(2)
+  m = s32[] constant(3)
+  g = s32[] constant(2)
+  lhs_dyn = f32[<=4,2] set-dimension-size(lhs, m), dimensions={0}
+  rhs_dyn = f32[<=3,2,2] set-dimension-size(rhs, g), dimensions={0}
+  group_sizes_dyn = s32[<=3] set-dimension-size(group_sizes, g), dimensions={0}
+  ROOT ragged_dot = f32[<=4,2] ragged-dot(lhs_dyn, rhs_dyn, group_sizes_dyn),
+      lhs_contracting_dims={1}, rhs_contracting_dims={1},
+      lhs_ragged_dims={0}, rhs_group_dims={0}
+}
+)";
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  Literal lhs =
+      LiteralUtil::CreateR2<float>({{1, 2}, {3, 4}, {5, 6}, {nan, nan}});
+  Literal rhs = LiteralUtil::CreateR3<float>(
+      {{{1, 0}, {0, 1}}, {{2, 0}, {0, 2}}, {{nan, nan}, {nan, nan}}});
+  Literal group_sizes = LiteralUtil::CreateR1<int32_t>({1, 2, 1});
+  auto module = GetHloModule(hlo_text);
+
+  ASSERT_OK_AND_ASSIGN(
+      Literal result,
+      PadAndExecute(std::move(module), {&lhs, &rhs, &group_sizes},
+                    /*slice_dynamic_output=*/false));
+  result.SetDynamicSize(0, 3);
+  Literal expected = LiteralUtil::CreateR2<float>({{1, 2}, {6, 8}, {10, 12}});
+  EXPECT_TRUE(LiteralTestUtil::Near(expected, result.ToStatic(),
+                                    ErrorSpec{1e-4, 1e-4}));
+}
+
+TEST_F(ExecutionTest, DynamicRaggedDotContracting) {
+  if (test::DeviceIs(test::kCpu)) {
+    GTEST_SKIP();
+  }
+  const std::string hlo_text = R"(
+HloModule DynamicRaggedDotContracting
+
+ENTRY main {
+  lhs = f32[2,4] parameter(0)
+  rhs = f32[4,2] parameter(1)
+  group_sizes = s32[3] parameter(2)
+  k = s32[] constant(3)
+  g = s32[] constant(2)
+  lhs_dyn = f32[2,<=4] set-dimension-size(lhs, k), dimensions={1}
+  rhs_dyn = f32[<=4,2] set-dimension-size(rhs, k), dimensions={0}
+  group_sizes_dyn = s32[<=3] set-dimension-size(group_sizes, g), dimensions={0}
+  ROOT ragged_dot = f32[<=3,2,2] ragged-dot(lhs_dyn, rhs_dyn, group_sizes_dyn),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0},
+      lhs_ragged_dims={1}
+}
+)";
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  Literal lhs = LiteralUtil::CreateR2<float>({{1, 3, 4, nan}, {2, 5, 6, nan}});
+  Literal rhs =
+      LiteralUtil::CreateR2<float>({{1, 2}, {1, 0}, {0, 1}, {nan, nan}});
+  Literal group_sizes = LiteralUtil::CreateR1<int32_t>({1, 2, 1});
+  auto module = GetHloModule(hlo_text);
+
+  ASSERT_OK_AND_ASSIGN(
+      Literal result,
+      PadAndExecute(std::move(module), {&lhs, &rhs, &group_sizes},
+                    /*slice_dynamic_output=*/false));
+  result.SetDynamicSize(0, 2);
+  Literal expected =
+      LiteralUtil::CreateR3<float>({{{1, 2}, {2, 4}}, {{3, 4}, {5, 6}}});
+  EXPECT_TRUE(LiteralTestUtil::Near(expected, result.ToStatic(),
+                                    ErrorSpec{1e-4, 1e-4}));
+}
+
 namespace op = xla::testing::opcode_matchers;
 
 class HloDimensionSizeLegalizerTest : public HloTestBase {
@@ -2797,6 +3087,100 @@ TEST_F(DynamicPadderTest, ReplaceSetSizeIgnoresLayout) {
   EXPECT_THAT(RunPadder(), IsOkAndHolds(true));
   EXPECT_THAT(module_->entry_computation()->root_instruction(),
               op::Parameter(0));
+}
+
+TEST_F(DynamicPadderTest, DynamicSortStaticResultShape) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule DynamicSort
+
+    compare_gt (lhs: s32[], rhs: s32[]) -> pred[] {
+      lhs = s32[] parameter(0)
+      rhs = s32[] parameter(1)
+      ROOT compare = pred[] compare(lhs, rhs), direction=GT
+    }
+
+    ENTRY main {
+      param = s32[4] parameter(0)
+      size = s32[] parameter(1)
+      param_dynamic = s32[<=4] set-dimension-size(param, size), dimensions={0}
+      ROOT sort = s32[<=4] sort(param_dynamic),
+        dimensions={0}, to_apply=compare_gt
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(kHlo));
+  EXPECT_THAT(RunPadder(), IsOkAndHolds(true));
+  const HloInstruction* sort = FindInstruction(module_.get(), HloOpcode::kSort);
+  ASSERT_NE(sort, nullptr);
+  EXPECT_EQ(sort->shape(),
+            ShapeUtil::MakeTupleShape({ShapeUtil::MakeShape(S32, {4}),
+                                       ShapeUtil::MakeShape(PRED, {4})}));
+}
+
+TEST_F(DynamicPadderTest, DynamicTupleSortStaticResultShape) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule DynamicTupleSort
+
+    compare_gt (lhs: s32[], rhs: s32[], lhs_2: s32[], rhs_2: s32[]) -> pred[] {
+      lhs = s32[] parameter(0)
+      rhs = s32[] parameter(1)
+      lhs_2 = s32[] parameter(2)
+      rhs_2 = s32[] parameter(3)
+      ROOT compare = pred[] compare(lhs, rhs), direction=GT
+    }
+
+    ENTRY main {
+      param = s32[4] parameter(0)
+      size = s32[] parameter(1)
+      param_dynamic = s32[<=4] set-dimension-size(param, size), dimensions={0}
+      sort = (s32[<=4], s32[<=4]) sort(param_dynamic, param_dynamic),
+        dimensions={0}, to_apply=compare_gt
+      ROOT gte = s32[<=4] get-tuple-element(sort), index=0
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(kHlo));
+  EXPECT_THAT(RunPadder(), IsOkAndHolds(true));
+  const HloInstruction* sort = FindInstruction(module_.get(), HloOpcode::kSort);
+  ASSERT_NE(sort, nullptr);
+  EXPECT_EQ(sort->shape(),
+            ShapeUtil::MakeTupleShape({ShapeUtil::MakeShape(S32, {4}),
+                                       ShapeUtil::MakeShape(S32, {4}),
+                                       ShapeUtil::MakeShape(PRED, {4})}));
+}
+
+TEST_F(DynamicPadderTest, DynamicReshapeStaticShape) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule StaticDynamicReshape
+
+    ENTRY main {
+      p0 = f32[2,3] parameter(0)
+      d0 = s32[] constant(3)
+      d1 = s32[] constant(2)
+      ROOT dr = f32[3,2] dynamic-reshape(p0, d0, d1)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(kHlo));
+  EXPECT_THAT(RunPadder(), IsOkAndHolds(true));
+  EXPECT_THAT(module_->entry_computation()->root_instruction(),
+              op::Reshape(op::Parameter(0)));
+}
+
+TEST_F(DynamicPadderTest, DynamicConvolutionKernelGradStaticShape) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule StaticDynamicConvKernelGrad
+
+    ENTRY main {
+      activations = f32[1,4,4,1] parameter(0)
+      gradients = f32[1,4,4,1] parameter(1)
+      ROOT conv = f32[2,2,1,1] custom-call(activations, gradients),
+        window={size=4x4 pad=0_1x0_1},
+        dim_labels=f01b_i01o->01bf,
+        custom_call_target="DynamicConvolutionKernelGrad"
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(kHlo));
+  EXPECT_THAT(RunPadder(), IsOkAndHolds(true));
+  EXPECT_THAT(module_->entry_computation()->root_instruction(),
+              op::Convolution(op::Parameter(0), op::Parameter(1)));
 }
 
 }  // namespace

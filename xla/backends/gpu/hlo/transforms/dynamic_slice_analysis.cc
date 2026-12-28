@@ -33,6 +33,7 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/hlo/utils/dynamic_slicing_utils.h"
 #include "xla/hlo/evaluator/hlo_evaluator.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -42,7 +43,6 @@ limitations under the License.
 #include "xla/literal.h"
 #include "xla/literal_util.h"
 #include "xla/overflow_util.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -437,6 +437,19 @@ absl::StatusOr<std::optional<DynamicSliceDescriptor>> AnalyzeDynamicSlice(
   if (!strides) {
     VLOG(5) << "Failed to get byte strides: " << instr->name();
     return std::nullopt;
+  }
+
+  // A dimension whose stride is not a whole number of bytes (marked -1 for
+  // sub-byte types, e.g. s4[3,15] rows of 60 bits) has no byte offset, so
+  // this slice cannot be described. The annotation only enables an
+  // optimization, so bail out instead of failing compilation. Dimensions
+  // sliced at full extent always have offset 0 and are fine.
+  for (int32_t i = 0; i < static_cast<int32_t>(strides->size()); ++i) {
+    if ((*strides)[i] < 0 && !IsZeroOffset(instr, i)) {
+      VLOG(5) << "Non-byte-aligned dimension " << i
+              << " in slice: " << instr->name();
+      return std::nullopt;
+    }
   }
 
   // Step 4: For each dynamic offset operand, resolve it to either a primary

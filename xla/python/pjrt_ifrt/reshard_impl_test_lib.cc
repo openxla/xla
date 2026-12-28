@@ -16,6 +16,7 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <functional>
 #include <memory>
 #include <string>
@@ -171,12 +172,16 @@ class ReshardTest : public ReshardTestBase,
                         std::tuple<ReshardMethod, xla::PrimitiveType>> {};
 
 TEST_P(ReshardTest, BatchedWithDifferentSharding) {
+  if (client_->devices().size() < 8) {
+    GTEST_SKIP() << "This test requires at least 8 devices";
+  }
   const auto [method, primitive_type] = GetParam();
   TF_ASSERT_OK_AND_ASSIGN(const xla::Literal literal,
                           test_util::CreateIotaLiteral(primitive_type, {4, 8}));
 
-  TF_ASSERT_OK_AND_ASSIGN(const DeviceListRef src_device_list,
-                          client_->MakeDeviceList(client_->devices()));
+  TF_ASSERT_OK_AND_ASSIGN(
+      const DeviceListRef src_device_list,
+      client_->MakeDeviceList(client_->devices().subspan(0, 8)));
   std::vector<ArrayRef> src_arrays;
   for (int i = 0; i < 2; ++i) {
     TF_ASSERT_OK_AND_ASSIGN(
@@ -187,8 +192,9 @@ TEST_P(ReshardTest, BatchedWithDifferentSharding) {
                                 xla::HloSharding::IotaTile({4, 2}))));
   }
 
-  TF_ASSERT_OK_AND_ASSIGN(const DeviceListRef dst_device_list,
-                          client_->MakeDeviceList(client_->devices()));
+  TF_ASSERT_OK_AND_ASSIGN(
+      const DeviceListRef dst_device_list,
+      client_->MakeDeviceList(client_->devices().subspan(0, 8)));
   std::vector<ArraySpec> array_specs = {
       {
           /*dtype=*/src_arrays[0]->dtype(),
@@ -221,6 +227,9 @@ TEST_P(ReshardTest, BatchedWithDifferentSharding) {
 }
 
 TEST_P(ReshardTest, BatchedWithDifferentDeviceLists) {
+  if (client_->devices().size() < 8) {
+    GTEST_SKIP() << "This test requires at least 8 devices";
+  }
   const auto [method, primitive_type] = GetParam();
   TF_ASSERT_OK_AND_ASSIGN(const xla::Literal literal,
                           test_util::CreateIotaLiteral(primitive_type, {4, 8}));
@@ -287,6 +296,9 @@ TEST_P(ReshardTest, BatchedWithDifferentDeviceLists) {
 }
 
 TEST_P(ReshardTest, PoisonedInput) {
+  if (client_->devices().size() < 8) {
+    GTEST_SKIP() << "This test requires at least 8 devices";
+  }
   const auto [method, primitive_type] = GetParam();
   TF_ASSERT_OK_AND_ASSIGN(const xla::Literal literal,
                           test_util::CreateIotaLiteral(primitive_type, {4, 8}));
@@ -363,13 +375,17 @@ TEST_P(ReshardTest, DifferentDestinationLayout) {
   if (client_->platform_id() == xla::CpuId()) {
     GTEST_SKIP() << "PjRt CPU does not support custom layouts";
   }
+  if (client_->devices().size() < 8) {
+    GTEST_SKIP() << "This test requires at least 8 devices";
+  }
 
   const auto [method, primitive_type] = GetParam();
   TF_ASSERT_OK_AND_ASSIGN(const xla::Literal literal,
                           test_util::CreateIotaLiteral(primitive_type, {4, 8}));
 
-  TF_ASSERT_OK_AND_ASSIGN(const DeviceListRef src_device_list,
-                          client_->MakeDeviceList(client_->devices()));
+  TF_ASSERT_OK_AND_ASSIGN(
+      const DeviceListRef src_device_list,
+      client_->MakeDeviceList(client_->devices().subspan(0, 8)));
   TF_ASSERT_OK_AND_ASSIGN(
       ArrayRef src_array,
       test_util::MakeArrayFromLiteral(
@@ -377,8 +393,9 @@ TEST_P(ReshardTest, DifferentDestinationLayout) {
           HloSharding::Create(src_device_list, MemoryKind(),
                               xla::HloSharding::IotaTile({4, 2}))));
 
-  TF_ASSERT_OK_AND_ASSIGN(const DeviceListRef dst_device_list,
-                          client_->MakeDeviceList(client_->devices()));
+  TF_ASSERT_OK_AND_ASSIGN(
+      const DeviceListRef dst_device_list,
+      client_->MakeDeviceList(client_->devices().subspan(0, 8)));
 
   xla::Layout layout = xla::LayoutUtil::MakeAscendingLayout(2);
   if (auto ifrt_topology = client_->GetTopologyForDevices(dst_device_list);
@@ -542,13 +559,17 @@ class ReshardMemoryKindTest : public ReshardTestBase,
                                   std::tuple<ReshardMethod, MemoryKind>> {};
 
 TEST_P(ReshardMemoryKindTest, Int4) {
+  if (client_->devices().size() < 8) {
+    GTEST_SKIP() << "This test requires at least 8 devices";
+  }
   const auto& [method, memory_kind] = GetParam();
   TF_ASSERT_OK_AND_ASSIGN(
       const xla::Literal literal,
       test_util::CreateIotaLiteral(xla::PrimitiveType::S4, {4, 8}));
 
-  TF_ASSERT_OK_AND_ASSIGN(const DeviceListRef src_device_list,
-                          client_->MakeDeviceList(client_->devices()));
+  TF_ASSERT_OK_AND_ASSIGN(
+      const DeviceListRef src_device_list,
+      client_->MakeDeviceList(client_->devices().subspan(0, 8)));
   TF_ASSERT_OK_AND_ASSIGN(
       ArrayRef src_array,
       test_util::MakeArrayFromLiteral(
@@ -556,8 +577,9 @@ TEST_P(ReshardMemoryKindTest, Int4) {
           HloSharding::Create(src_device_list, memory_kind,
                               xla::HloSharding::IotaTile({4, 2}))));
 
-  TF_ASSERT_OK_AND_ASSIGN(const DeviceListRef dst_device_list,
-                          client_->MakeDeviceList(client_->devices()));
+  TF_ASSERT_OK_AND_ASSIGN(
+      const DeviceListRef dst_device_list,
+      client_->MakeDeviceList(client_->devices().subspan(0, 8)));
   ArraySpec dst_array_spec = {
       /*dtype=*/src_array->dtype(),
       /*shape=*/src_array->shape(),
@@ -579,13 +601,17 @@ TEST_P(ReshardMemoryKindTest, Int4) {
 }
 
 TEST_P(ReshardMemoryKindTest, Int64) {
+  if (client_->devices().size() < 8) {
+    GTEST_SKIP() << "This test requires at least 8 devices";
+  }
   const auto& [method, memory_kind] = GetParam();
   TF_ASSERT_OK_AND_ASSIGN(
       const xla::Literal literal,
       test_util::CreateIotaLiteral(xla::PrimitiveType::S64, {4, 8}));
 
-  TF_ASSERT_OK_AND_ASSIGN(const DeviceListRef src_device_list,
-                          client_->MakeDeviceList(client_->devices()));
+  TF_ASSERT_OK_AND_ASSIGN(
+      const DeviceListRef src_device_list,
+      client_->MakeDeviceList(client_->devices().subspan(0, 8)));
   TF_ASSERT_OK_AND_ASSIGN(
       ArrayRef src_array,
       test_util::MakeArrayFromLiteral(
@@ -593,8 +619,9 @@ TEST_P(ReshardMemoryKindTest, Int64) {
           HloSharding::Create(src_device_list, memory_kind,
                               xla::HloSharding::IotaTile({4, 2}))));
 
-  TF_ASSERT_OK_AND_ASSIGN(const DeviceListRef dst_device_list,
-                          client_->MakeDeviceList(client_->devices()));
+  TF_ASSERT_OK_AND_ASSIGN(
+      const DeviceListRef dst_device_list,
+      client_->MakeDeviceList(client_->devices().subspan(0, 8)));
   ArraySpec dst_array_spec = {
       /*dtype=*/src_array->dtype(),
       /*shape=*/src_array->shape(),
@@ -652,6 +679,19 @@ class ReshardParameterizedTest
 TEST_P(ReshardParameterizedTest, RoundTrip) {
   const auto& [method, param, src_memory_kind, dst_memory_kind,
                primitive_type] = GetParam();
+
+  const int num_devices = client_->devices().size();
+  int required_devices = 0;
+  for (const int index : param.src_device_indices) {
+    required_devices = std::max(required_devices, index + 1);
+  }
+  for (const int index : param.dst_device_indices) {
+    required_devices = std::max(required_devices, index + 1);
+  }
+  if (num_devices < required_devices) {
+    GTEST_SKIP() << "This test requires at least " << required_devices
+                 << " devices";
+  }
 
   absl::InlinedVector<Device*, 1> src_devices;
   src_devices.reserve(param.src_device_indices.size());
@@ -785,6 +825,22 @@ INSTANTIATE_TEST_SUITE_P(
                 /*src_device_indices=*/{0, 1, 2, 3, 4, 5, 6, 7},
                 /*dst_sharding=*/xla::HloSharding::IotaTile({2, 4}),
                 /*dst_device_indices=*/{0, 1, 2, 3, 4, 5, 6, 7},
+            },
+            ReshardTestParam{
+                /*name=*/"ReplicateToTile4Devices",
+                /*shape=*/Shape({4, 8}),
+                /*src_sharding=*/xla::HloSharding::Replicate(),
+                /*src_device_indices=*/{0, 1, 2, 3},
+                /*dst_sharding=*/xla::HloSharding::IotaTile({2, 2}),
+                /*dst_device_indices=*/{0, 1, 2, 3},
+            },
+            ReshardTestParam{
+                /*name=*/"TileToTile4Devices",
+                /*shape=*/Shape({4, 8}),
+                /*src_sharding=*/xla::HloSharding::IotaTile({2, 2}),
+                /*src_device_indices=*/{0, 1, 2, 3},
+                /*dst_sharding=*/xla::HloSharding::IotaTile({4, 1}),
+                /*dst_device_indices=*/{0, 1, 2, 3},
             }),
         AllMemoryKinds(), AllMemoryKinds(),
         testing::Values(xla::PrimitiveType::S32, xla::PrimitiveType::S64)),
@@ -867,6 +923,15 @@ INSTANTIATE_TEST_SUITE_P(
                 /*src_device_indices=*/{0, 1, 2, 3},
                 /*dst_sharding=*/xla::HloSharding::IotaTile({1, 1, 1, 1}),
                 /*dst_device_indices=*/{0},
+            },
+            ReshardTestParam{
+                /*name=*/"TileToPartialTile4Devices",
+                /*shape=*/Shape({4, 8}),
+                /*src_sharding=*/xla::HloSharding::IotaTile({2, 1}),
+                /*src_device_indices=*/{1, 0},
+                /*dst_sharding=*/
+                xla::HloSharding::PartialTile(xla::TileAssignment({1, 2, 2})),
+                /*dst_device_indices=*/{0, 1, 2, 3},
             }),
         AllMemoryKinds(), AllMemoryKinds(),
         testing::Values(xla::PrimitiveType::S32, xla::PrimitiveType::S64)),

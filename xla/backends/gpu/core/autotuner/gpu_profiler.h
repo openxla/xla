@@ -27,8 +27,8 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/time/time.h"
-#include "xla/backends/core/autotuner/profiler.h"
 #include "xla/backends/gpu/core/autotuner/redzone_buffers.h"
+#include "xla/core/autotuner/profiler.h"
 #include "xla/service/executable.h"
 #include "xla/service/shaped_buffer.h"
 #include "xla/stream_executor/device_address_allocator.h"
@@ -91,6 +91,11 @@ class GpuProfiler : public Profiler {
   absl::Status CheckOutputBuffer(ScopedShapedBuffer& output,
                                  ScopedShapedBuffer& reference,
                                  float rtol) override;
+
+  // Destroys the executable while holding a shared lock on the GPU mutex, so
+  // that unloading its device code does not overlap with a timed run on
+  // another thread. Does not take the lock if `executable` is null.
+  void DestroyExecutable(std::unique_ptr<Executable> executable) override;
 
  private:
   explicit GpuProfiler(

@@ -35,17 +35,17 @@ limitations under the License.
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/IR/MLIRContext.h"
 #include "tsl/platform/init_main.h"
-#include "xla/codegen/tiling/tiled_hlo.h"
-#include "xla/codegen/tiling/tiling_space.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/tiling_from_block_parameters.h"
 #include "xla/debug_options_flags.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
+#include "xla/hlo/analysis/tiling/tiled_hlo.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_traversal.h"
-#include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/tools/hlo_module_loader.h"
 #include "xla/tsl/util/command_line_flags.h"
 #include "xla/xla.pb.h"
@@ -53,8 +53,8 @@ limitations under the License.
 namespace xla::gpu {
 namespace {
 
-using ::xla::gpu::TiledHloComputation;
-using ::xla::gpu::TilingSpace;
+using ::xla::TiledHloComputation;
+using ::xla::TilingSpace;
 using ::xla::xtile::BlockLevelParameters;
 
 absl::StatusOr<llvm::SmallVector<int64_t>> ParseTileSizes(
@@ -78,11 +78,13 @@ absl::Status AssignTileSizesIfAvailable(
     std::optional<llvm::SmallVector<int64_t>> explicit_tile_sizes,
     std::unique_ptr<TilingSpace>& tiling_space) {
   if (explicit_tile_sizes.has_value()) {
-    if (explicit_tile_sizes->size() != tiling_space->num_dimensions()) {
+    const int64_t num_tiled_dims = tiling_space->num_parallel_dimensions() +
+                                   tiling_space->num_sequential_dimensions();
+    if (explicit_tile_sizes->size() != num_tiled_dims) {
       return absl::InvalidArgumentError(absl::StrCat(
           "Number of explicit tile sizes (", explicit_tile_sizes->size(),
-          ") does not match number of dimensions in TilingSpace (",
-          tiling_space->num_dimensions(), ")."));
+          ") does not match number of tiled dimensions in TilingSpace (",
+          num_tiled_dims, ")."));
     }
     return tiling_space->AssignTileSizes(*explicit_tile_sizes);
   }

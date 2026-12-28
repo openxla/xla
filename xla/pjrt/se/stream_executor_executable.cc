@@ -37,7 +37,9 @@ limitations under the License.
 #include "riegeli/bytes/string_writer.h"
 #include "riegeli/bytes/wrapping_reader.h"
 #include "riegeli/messages/parse_message.h"
+#include "xla/client/executable_build_options.h"
 #include "xla/client/local_client.h"
+#include "xla/debug_options_flags.h"
 #include "xla/layout.h"
 #include "xla/pjrt/compiled_memory_stats.h"
 #include "xla/pjrt/host_memory_spaces.h"
@@ -60,6 +62,7 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/stream_executor/abi/executable_abi_version.h"
 #include "xla/stream_executor/platform_id.h"
+#include "xla/tsl/concurrency/ref_count.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/util.h"
 #include "xla/util/split_proto/split_executable_and_options_writer.h"
@@ -358,10 +361,19 @@ StreamExecutorExecutable::GetOrLoadExecutable(LocalClient* client) {
     if (aot_executable == nullptr) {
       return absl::InternalError("No local executable");
     }
+    ExecutableBuildOptions build_options =
+        compile_options_.executable_build_options;
+    // Overlay runtime-configurable load-time flags onto a copy so stored
+    // `compile_options_` and round-trip serialization remain untouched. When
+    // `debug_options` is absent, `LocalClient::LoadInternal` already reads
+    // `GetDebugOptionsFromFlags()` directly.
+    if (build_options.has_debug_options()) {
+      ApplyLoadTimeDebugOptionsOverrides(
+          GetDebugOptionsFromFlags(), *build_options.mutable_debug_options());
+    }
     ABSL_ASSIGN_OR_RETURN(
         auto local_executable,
-        client->Load(std::move(aot_executable),
-                     compile_options_.executable_build_options));
+        client->Load(std::move(aot_executable), build_options));
     std::shared_ptr<LocalExecutable> shared_exec = std::move(local_executable);
     executables_ = shared_exec;
     local_client_ = client;
@@ -449,7 +461,7 @@ StreamExecutorExecutable::GetDefaultMemoryKind(
   }
 }
 
-absl::StatusOr<std::unique_ptr<StreamExecutorExecutable>>
+absl::StatusOr<tsl::RCReference<StreamExecutorExecutable>>
 StreamExecutorExecutable::Deserialize(riegeli::Any<riegeli::Reader*> reader,
                                       const PjRtTopologyDescription& topology,
                                       std::optional<CompileOptions> options) {
@@ -510,7 +522,7 @@ StreamExecutorExecutable::Deserialize(riegeli::Any<riegeli::Reader*> reader,
   std::string name = optimized_module->name();
   std::string fingerprint = optimized_module->GetFingerprint128();
 
-  return std::make_unique<StreamExecutorExecutable>(
+  return tsl::MakeRef<StreamExecutorExecutable>(
       platform_id, std::move(compile_options), std::move(aot_result),
       num_replicas, num_partitions, std::move(name), std::move(fingerprint),
       default_memory_space);

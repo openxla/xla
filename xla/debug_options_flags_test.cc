@@ -249,33 +249,32 @@ TEST(DebugOptions, EnableNcclSymmetricBuffersForCollectives) {
               1);
 
   DebugOptions options = GetDebugOptionsFromProtoAndFlags(&empty_options);
-  ASSERT_EQ(options.xla_enable_nccl_symmetric_buffers_for_collectives_size(),
-            4);
+  ASSERT_EQ(options.xla_gpu_use_symmetric_memory_for_collectives_size(), 4);
 
   {
     const auto& filter =
-        options.xla_enable_nccl_symmetric_buffers_for_collectives(0);
+        options.xla_gpu_use_symmetric_memory_for_collectives(0);
     EXPECT_EQ(filter.collective(), DebugOptions::ALLREDUCE);
     EXPECT_EQ(filter.max_size_bytes(), 1024);
     EXPECT_EQ(filter.op_type(), xla::F32);
   }
   {
     const auto& filter =
-        options.xla_enable_nccl_symmetric_buffers_for_collectives(1);
+        options.xla_gpu_use_symmetric_memory_for_collectives(1);
     EXPECT_EQ(filter.collective(), DebugOptions::ALLGATHER);
     EXPECT_EQ(filter.max_size_bytes(), 2048);
     EXPECT_EQ(filter.op_type(), xla::S32);
   }
   {
     const auto& filter =
-        options.xla_enable_nccl_symmetric_buffers_for_collectives(2);
+        options.xla_gpu_use_symmetric_memory_for_collectives(2);
     EXPECT_EQ(filter.collective(), DebugOptions::REDUCESCATTER);
     EXPECT_FALSE(filter.has_max_size_bytes());
     EXPECT_FALSE(filter.has_op_type());
   }
   {
     const auto& filter =
-        options.xla_enable_nccl_symmetric_buffers_for_collectives(3);
+        options.xla_gpu_use_symmetric_memory_for_collectives(3);
     EXPECT_EQ(filter.collective(), DebugOptions::ALLCOLLECTIVES);
     EXPECT_FALSE(filter.has_max_size_bytes());
     EXPECT_FALSE(filter.has_op_type());
@@ -418,6 +417,17 @@ TEST(DebugOptions, CollectiveKernelsFlagIncrementalRemove) {
               ElementsAre(DebugOptions::COLLECTIVE_KERNEL_ALL_GATHER));
 }
 
+TEST(DebugOptions, CollectivePeerOpRewritesFlagDefaultAndParsing) {
+  DebugOptions opts = DefaultDebugOptionsIgnoringFlags();
+  EXPECT_FALSE(opts.xla_gpu_experimental_collective_peer_op_rewrites());
+  std::vector<tsl::Flag> flags;
+  MakeDebugOptionsFlags(&flags, &opts);
+  std::vector<std::string> flag_args = {
+      "--xla_gpu_experimental_collective_peer_op_rewrites=true"};
+  EXPECT_TRUE(tsl::Flags::Parse(flag_args, flags));
+  EXPECT_TRUE(opts.xla_gpu_experimental_collective_peer_op_rewrites());
+}
+
 TEST(DebugOptions, CollectiveKernelsFlagNoDuplicates) {
   // Parsing the same value twice should not produce duplicates.
   DebugOptions opts;
@@ -430,6 +440,69 @@ TEST(DebugOptions, CollectiveKernelsFlagNoDuplicates) {
   }
   EXPECT_THAT(opts.xla_gpu_experimental_use_collective_kernels(),
               ElementsAre(DebugOptions::COLLECTIVE_KERNEL_ALL_REDUCE));
+}
+
+TEST(DebugOptions,
+     AllReduceOneShotKernelFlagFalseAfterClearingCollectiveKernels) {
+  DebugOptions opts = DefaultDebugOptionsIgnoringFlags();
+  ASSERT_THAT(opts.xla_gpu_experimental_use_collective_kernels(),
+              ElementsAre(DebugOptions::COLLECTIVE_KERNEL_ALL_REDUCE));
+  std::vector<tsl::Flag> flags;
+  MakeDebugOptionsFlags(&flags, &opts);
+  std::vector<std::string> flag_args = {
+      "--xla_gpu_experimental_use_collective_kernels=",
+      "--xla_gpu_unsupported_use_all_reduce_one_shot_kernel=false"};
+  EXPECT_TRUE(tsl::Flags::Parse(flag_args, flags));
+  EXPECT_THAT(flag_args, IsEmpty());
+  EXPECT_THAT(opts.xla_gpu_experimental_use_collective_kernels(), IsEmpty());
+}
+
+TEST(DebugOptions, AllReduceOneShotKernelFlagFalseRepeatedIsIdempotent) {
+  DebugOptions opts = DefaultDebugOptionsIgnoringFlags();
+  std::vector<tsl::Flag> flags;
+  MakeDebugOptionsFlags(&flags, &opts);
+  std::vector<std::string> flag_args = {
+      "--xla_gpu_unsupported_use_all_reduce_one_shot_kernel=false",
+      "--xla_gpu_unsupported_use_all_reduce_one_shot_kernel=false"};
+  EXPECT_TRUE(tsl::Flags::Parse(flag_args, flags));
+  EXPECT_THAT(flag_args, IsEmpty());
+  EXPECT_THAT(opts.xla_gpu_experimental_use_collective_kernels(), IsEmpty());
+}
+
+TEST(DebugOptions, AllReduceOneShotKernelFlagToggleAndIdempotentEnable) {
+  DebugOptions opts = DefaultDebugOptionsIgnoringFlags();
+  std::vector<tsl::Flag> flags;
+  MakeDebugOptionsFlags(&flags, &opts);
+  {
+    std::vector<std::string> flag_args = {
+        "--xla_gpu_unsupported_use_all_reduce_one_shot_kernel=false"};
+    EXPECT_TRUE(tsl::Flags::Parse(flag_args, flags));
+    EXPECT_THAT(flag_args, IsEmpty());
+    EXPECT_THAT(opts.xla_gpu_experimental_use_collective_kernels(), IsEmpty());
+  }
+  {
+    std::vector<std::string> flag_args = {
+        "--xla_gpu_unsupported_use_all_reduce_one_shot_kernel=true",
+        "--xla_gpu_unsupported_use_all_reduce_one_shot_kernel=true"};
+    EXPECT_TRUE(tsl::Flags::Parse(flag_args, flags));
+    EXPECT_THAT(flag_args, IsEmpty());
+    EXPECT_THAT(opts.xla_gpu_experimental_use_collective_kernels(),
+                ElementsAre(DebugOptions::COLLECTIVE_KERNEL_ALL_REDUCE));
+  }
+}
+
+TEST(DebugOptions, AllReduceOneShotKernelFlagFalsePreservesOtherKernels) {
+  DebugOptions opts;
+  std::vector<tsl::Flag> flags;
+  MakeDebugOptionsFlags(&flags, &opts);
+  std::vector<std::string> flag_args = {
+      "--xla_gpu_experimental_use_collective_kernels=ALL_REDUCE,ALL_GATHER",
+      "--xla_gpu_unsupported_use_all_reduce_one_shot_kernel=false",
+      "--xla_gpu_unsupported_use_all_reduce_one_shot_kernel=false"};
+  EXPECT_TRUE(tsl::Flags::Parse(flag_args, flags));
+  EXPECT_THAT(flag_args, IsEmpty());
+  EXPECT_THAT(opts.xla_gpu_experimental_use_collective_kernels(),
+              ElementsAre(DebugOptions::COLLECTIVE_KERNEL_ALL_GATHER));
 }
 
 // -------------------------------------------------------------------------
@@ -742,6 +815,163 @@ TEST(DebugOptions, DefaultToAlgDotBf16ExplicitlySetIndicator) {
 
   tsl::unsetenv("XLA_FLAGS");
   ResetFlagsFromEnvForTesting("XLA_FLAGS", &pargc, &pargv);
+}
+
+TEST(DebugOptions, ApplyLoadTimeDebugOptionsOverrides) {
+  DebugOptions target = DefaultDebugOptionsIgnoringFlags();
+  target.set_xla_llvm_enable_alias_scope_metadata(false);
+  target.set_xla_dump_to("/compile/dump");
+  target.set_xla_gpu_experimental_nccl_window_symmetric(false);
+  target.set_xla_gpu_experimental_explicit_launch_ordering(false);
+  target.set_xla_gpu_execution_warn_stuck_timeout("45s");
+  target.set_xla_gpu_execution_terminate_timeout("123s");
+  target.set_xla_gpu_device_execution_warn_stuck_timeout("90s");
+  target.set_xla_gpu_device_execution_terminate_timeout("456s");
+  target.set_xla_gpu_execution_progress_tracking(7);
+  target.set_xla_gpu_executable_warn_stuck_timeout_seconds(99);
+  target.set_xla_gpu_executable_terminate_timeout_seconds(199);
+
+  // Bare DebugOptions leaves every target field untouched.
+  ApplyLoadTimeDebugOptionsOverrides(DebugOptions(), target);
+  EXPECT_FALSE(target.xla_llvm_enable_alias_scope_metadata());
+  EXPECT_EQ(target.xla_dump_to(), "/compile/dump");
+  EXPECT_FALSE(target.xla_gpu_experimental_nccl_window_symmetric());
+  EXPECT_FALSE(target.xla_gpu_experimental_explicit_launch_ordering());
+  EXPECT_EQ(target.xla_gpu_execution_warn_stuck_timeout(), "45s");
+  EXPECT_EQ(target.xla_gpu_execution_terminate_timeout(), "123s");
+  EXPECT_EQ(target.xla_gpu_device_execution_warn_stuck_timeout(), "90s");
+  EXPECT_EQ(target.xla_gpu_device_execution_terminate_timeout(), "456s");
+  EXPECT_EQ(target.xla_gpu_execution_progress_tracking(), 7);
+  EXPECT_EQ(target.xla_gpu_executable_warn_stuck_timeout_seconds(), 99);
+  EXPECT_EQ(target.xla_gpu_executable_terminate_timeout_seconds(), 199);
+
+  // Explicit values overwrite all 10 load-time fields without touching others.
+  DebugOptions load_time;
+  load_time.set_xla_llvm_enable_alias_scope_metadata(true);
+  load_time.set_xla_dump_to("/serve/dump");
+  load_time.set_xla_gpu_experimental_nccl_window_symmetric(true);
+  load_time.set_xla_gpu_experimental_explicit_launch_ordering(true);
+  load_time.set_xla_gpu_execution_warn_stuck_timeout("150s");
+  load_time.set_xla_gpu_execution_terminate_timeout("300s");
+  load_time.set_xla_gpu_device_execution_warn_stuck_timeout("450s");
+  load_time.set_xla_gpu_device_execution_terminate_timeout("600s");
+  load_time.set_xla_gpu_execution_progress_tracking(5);
+  load_time.set_xla_gpu_executable_warn_stuck_timeout_seconds(15);
+  load_time.set_xla_gpu_executable_terminate_timeout_seconds(45);
+  ApplyLoadTimeDebugOptionsOverrides(load_time, target);
+
+  EXPECT_FALSE(target.xla_llvm_enable_alias_scope_metadata());
+  EXPECT_EQ(target.xla_dump_to(), "/serve/dump");
+  EXPECT_TRUE(target.xla_gpu_experimental_nccl_window_symmetric());
+  EXPECT_TRUE(target.xla_gpu_experimental_explicit_launch_ordering());
+  EXPECT_EQ(target.xla_gpu_execution_warn_stuck_timeout(), "150s");
+  EXPECT_EQ(target.xla_gpu_execution_terminate_timeout(), "300s");
+  EXPECT_EQ(target.xla_gpu_device_execution_warn_stuck_timeout(), "450s");
+  EXPECT_EQ(target.xla_gpu_device_execution_terminate_timeout(), "600s");
+  EXPECT_EQ(target.xla_gpu_execution_progress_tracking(), 5);
+  EXPECT_EQ(target.xla_gpu_executable_warn_stuck_timeout_seconds(), 15);
+  EXPECT_EQ(target.xla_gpu_executable_terminate_timeout_seconds(), 45);
+
+  // Sticky-enable flags are copied only when true (explicit `false` does not
+  // clear `true`).
+  DebugOptions disable_sticky;
+  disable_sticky.set_xla_gpu_experimental_nccl_window_symmetric(false);
+  disable_sticky.set_xla_gpu_experimental_explicit_launch_ordering(false);
+  ApplyLoadTimeDebugOptionsOverrides(disable_sticky, target);
+  EXPECT_TRUE(target.xla_gpu_experimental_nccl_window_symmetric());
+  EXPECT_TRUE(target.xla_gpu_experimental_explicit_launch_ordering());
+
+  // DefaultDebugOptionsIgnoringFlags() populates the 7 timeout/progress fields
+  // (replacing target values with defaults) while leaving `xla_dump_to` unset
+  // and sticky-enable flags unchanged when false.
+  const DebugOptions defaults = DefaultDebugOptionsIgnoringFlags();
+  ApplyLoadTimeDebugOptionsOverrides(defaults, target);
+  EXPECT_EQ(target.xla_dump_to(), "/serve/dump");
+  EXPECT_TRUE(target.xla_gpu_experimental_nccl_window_symmetric());
+  EXPECT_TRUE(target.xla_gpu_experimental_explicit_launch_ordering());
+  EXPECT_EQ(target.xla_gpu_execution_warn_stuck_timeout(),
+            defaults.xla_gpu_execution_warn_stuck_timeout());
+  EXPECT_EQ(target.xla_gpu_execution_terminate_timeout(),
+            defaults.xla_gpu_execution_terminate_timeout());
+  EXPECT_EQ(target.xla_gpu_device_execution_warn_stuck_timeout(),
+            defaults.xla_gpu_device_execution_warn_stuck_timeout());
+  EXPECT_EQ(target.xla_gpu_device_execution_terminate_timeout(),
+            defaults.xla_gpu_device_execution_terminate_timeout());
+  EXPECT_EQ(target.xla_gpu_execution_progress_tracking(),
+            defaults.xla_gpu_execution_progress_tracking());
+  EXPECT_EQ(target.xla_gpu_executable_warn_stuck_timeout_seconds(),
+            defaults.xla_gpu_executable_warn_stuck_timeout_seconds());
+  EXPECT_EQ(target.xla_gpu_executable_terminate_timeout_seconds(),
+            defaults.xla_gpu_executable_terminate_timeout_seconds());
+
+  // When target leaves `xla_gpu_experimental_nccl_window_symmetric` unset,
+  // defaults keep it unset while an explicit `false` at load time sets it.
+  DebugOptions unset_target = DefaultDebugOptionsIgnoringFlags();
+  EXPECT_FALSE(unset_target.has_xla_gpu_experimental_nccl_window_symmetric());
+  ApplyLoadTimeDebugOptionsOverrides(defaults, unset_target);
+  EXPECT_FALSE(unset_target.has_xla_gpu_experimental_nccl_window_symmetric());
+  ApplyLoadTimeDebugOptionsOverrides(disable_sticky, unset_target);
+  EXPECT_TRUE(unset_target.has_xla_gpu_experimental_nccl_window_symmetric());
+  EXPECT_FALSE(unset_target.xla_gpu_experimental_nccl_window_symmetric());
+}
+
+bool ParseExperimentalTilingOptionsFlag(const std::string& value,
+                                        DebugOptions& opts) {
+  std::vector<tsl::Flag> flags;
+  MakeDebugOptionsFlags(&flags, &opts);
+  std::vector<std::string> args = {"--xla_experimental_tiling_options=" +
+                                   value};
+  return tsl::Flags::Parse(args, flags);
+}
+
+TEST(DebugOptions, ExperimentalTilingOptionsFlagWiring) {
+  DebugOptions opts = DefaultDebugOptionsIgnoringFlags();
+  EXPECT_TRUE(ParseExperimentalTilingOptionsFlag("all", opts));
+  EXPECT_THAT(opts.xla_experimental_tiling_options(),
+              ElementsAre(DebugOptions::EXPERIMENTAL_TILING_OPTION_ALL));
+
+  EXPECT_TRUE(ParseExperimentalTilingOptionsFlag("-all", opts));
+  EXPECT_THAT(opts.xla_experimental_tiling_options(), IsEmpty());
+
+  EXPECT_TRUE(ParseExperimentalTilingOptionsFlag("+all", opts));
+  EXPECT_THAT(opts.xla_experimental_tiling_options(),
+              ElementsAre(DebugOptions::EXPERIMENTAL_TILING_OPTION_ALL));
+
+  EXPECT_TRUE(ParseExperimentalTilingOptionsFlag("ALL", opts));
+  EXPECT_THAT(opts.xla_experimental_tiling_options(),
+              ElementsAre(DebugOptions::EXPERIMENTAL_TILING_OPTION_ALL));
+
+  EXPECT_TRUE(ParseExperimentalTilingOptionsFlag(
+      "EXPERIMENTAL_TILING_OPTION_ALL", opts));
+  EXPECT_THAT(opts.xla_experimental_tiling_options(),
+              ElementsAre(DebugOptions::EXPERIMENTAL_TILING_OPTION_ALL));
+
+  EXPECT_TRUE(ParseExperimentalTilingOptionsFlag("low_padding", opts));
+  EXPECT_THAT(
+      opts.xla_experimental_tiling_options(),
+      ElementsAre(DebugOptions::EXPERIMENTAL_TILING_OPTION_LOW_PADDING));
+
+  EXPECT_TRUE(ParseExperimentalTilingOptionsFlag("new_config", opts));
+  EXPECT_THAT(opts.xla_experimental_tiling_options(),
+              ElementsAre(DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG));
+
+  EXPECT_TRUE(ParseExperimentalTilingOptionsFlag("gather", opts));
+  EXPECT_THAT(opts.xla_experimental_tiling_options(),
+              ElementsAre(DebugOptions::EXPERIMENTAL_TILING_OPTION_GATHER));
+
+  EXPECT_TRUE(ParseExperimentalTilingOptionsFlag("reduce_window", opts));
+  EXPECT_THAT(
+      opts.xla_experimental_tiling_options(),
+      ElementsAre(DebugOptions::EXPERIMENTAL_TILING_OPTION_REDUCE_WINDOW));
+
+  EXPECT_TRUE(ParseExperimentalTilingOptionsFlag("", opts));
+  EXPECT_THAT(opts.xla_experimental_tiling_options(), IsEmpty());
+}
+
+TEST(DebugOptions, ExperimentalTilingOptionsInvalidFlagReturnsFalse) {
+  DebugOptions opts = DefaultDebugOptionsIgnoringFlags();
+  EXPECT_FALSE(ParseExperimentalTilingOptionsFlag("unknown", opts));
+  EXPECT_FALSE(ParseExperimentalTilingOptionsFlag("unspecified", opts));
 }
 }  // namespace
 }  // namespace xla

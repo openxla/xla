@@ -55,6 +55,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_sharding.h"
 #include "xla/hlo/ir/stack_frames.h"
+#include "xla/hlo/parallel/hlo_parallel_utils.h"
 #include "xla/hlo/pass/hlo_pass_context.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
 #include "xla/hlo/pass/hlo_pass_options.h"
@@ -510,31 +511,40 @@ absl::Status runShardingPropagation(HloModule* hloModule,
 
 absl::StatusOr<bool> eraseInlineableAttrForShardyManualComputations(
     HloModule* module) {
-  bool changed = false;
+  std::vector<HloComputation*> calleesToRename;
+  absl::flat_hash_set<HloComputation*> seenCallees;
   for (HloComputation* computation : module->computations()) {
     for (HloInstruction* instruction : computation->instructions()) {
       if (instruction->opcode() == HloOpcode::kCall &&
           absl::StrContains(instruction->to_apply()->name(),
                             sdy::kManualComputationFuncName.str())) {
         if (std::optional<std::string> inlineable =
-                instruction->get_frontend_attribute(kXlaInlineableAttr)) {
+                instruction->get_frontend_attribute(
+                    parallel::kInlineableAttr)) {
           absl::string_view value = *inlineable;
-          TF_RET_CHECK(value == "false" || value == "xla_late" ||
+          TF_RET_CHECK(value == "false" ||
+                       value == parallel::kXlaLateInlinePolicy ||
                        value == "auto")
               << "Unexpected inlineable attribute value: " << value;
-          instruction->erase_frontend_attribute(kXlaInlineableAttr);
-          // TODO(b/436603025). CallInliner do not inline the Shardy related
-          // manual computations based on the callee name. We have to rename the
-          // callee to a name such that it can be inlined. If we can remove the
-          // special handling in CallInliner, we can remove this renaming.
-          module->SetAndUniquifyComputationName(instruction->to_apply(),
-                                                "inlineable_callee");
-          changed = true;
+          instruction->erase_frontend_attribute(parallel::kInlineableAttr);
+          HloComputation* callee = instruction->to_apply();
+          if (seenCallees.insert(callee).second) {
+            calleesToRename.push_back(callee);
+          }
         }
       }
     }
   }
-  return changed;
+  // TODO(b/436603025). CallInliner do not inline the Shardy related manual
+  // computations based on the callee name. We have to rename the callee to a
+  // name such that it can be inlined. If we can remove the special handling in
+  // CallInliner, we can remove this renaming. Rename in a second pass so every
+  // call site sharing a callee is visited before its name changes, preserving
+  // traversal order for deterministic uniquified names.
+  for (HloComputation* callee : calleesToRename) {
+    module->SetAndUniquifyComputationName(callee, "inlineable_callee");
+  }
+  return !calleesToRename.empty();
 }
 
 }  // namespace

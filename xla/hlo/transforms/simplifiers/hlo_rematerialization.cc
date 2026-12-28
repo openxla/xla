@@ -36,6 +36,7 @@ limitations under the License.
 #include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/log/vlog_is_on.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -2508,10 +2509,20 @@ absl::StatusOr<int64_t> CompressInstruction(
     place_before.push_back(instruction_list->GetItem(user));
   }
 
+  // Insert `compressed_item` after the latest placed user of `best` (or
+  // immediately after `best` if it has no placed users) so that `best` and
+  // `compressed` do not both remain live across all placed uses of `best`.
+  ItemList place_after = {best_item};
+  for (const HloRematItemUse& use : memory_tracker->GetItemUses(best_item)) {
+    if (use.user != compressed_item && use.user->placed) {
+      place_after.push_back(use.user);
+    }
+  }
+
   instruction_list->Denylist(compressed_item->instruction);
   instruction_list->Denylist(uncompressed_item->instruction);
   instruction_list->InsertBeforeInstructions(uncompressed_item, place_before);
-  instruction_list->InsertAfterInstructions(compressed_item, {best_item});
+  instruction_list->InsertAfterInstructions(compressed_item, place_after);
 
   // Net two instructions added.
   return 2;

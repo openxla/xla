@@ -33,11 +33,12 @@ namespace transpose_internal {
 enum class Transformation {
   kNone = 0,
   kF64ToEf57 = 1,
+  kEf57ToF64 = 2,
   // Internal-only transformations inferred from `dest_bits_per_element` /
   // `src_bits_per_element` (not part of the public
   // `TransposePlan::Transformation` enum).
-  kPackSubbyte = 2,
-  kUnpackSubbyte = 3,
+  kPackSubbyte = 3,
+  kUnpackSubbyte = 4,
 };
 
 enum class ChunkContiguity {
@@ -66,9 +67,11 @@ struct GroupBounds {
 
 // Represents one loop level in the planner's loop nest.
 //
-// Loops that decompose the same axis share a `group_id` indexing a parallel
-// `std::vector<GroupBounds>` and have strictly decreasing `unit_size` from
-// outermost to innermost.
+// Loops that decompose the same dimension share a `group_id` indexing a
+// parallel `std::vector<GroupBounds>` and appear in outer-to-inner tiling
+// order, with distinct `unit_size`s (usually decreasing, except on layouts
+// like 1D `(1024)(128)(4, 1)` where the 128-lane loop with `unit_size = 1`
+// sits outside the 4-row packing loop with `unit_size = 128`).
 //
 // For example, a dimension of size 13 with 2-level tiling `[8, 2]` turns into
 // three nested loops sharing `GroupBounds{valid=13, alloc=16}`:
@@ -85,19 +88,23 @@ struct Loop {
   int group_id = 0;
 
   // Number of elements along this group covered by a single iteration of this
-  // loop (strictly decreasing from outermost to innermost within a group; 1 at
-  // the innermost / untiled level).
+  // loop (distinct within a group; 1 for single-element steps).
   int64_t unit_size = 1;
 
   int64_t lda = 0;  // Stride in A for this loop.
   int64_t ldb = 0;  // Stride in B for this loop.
 
+  // True for the leading contiguous plane dimension kept unpartitioned across
+  // chunks when `num_chunk_planes > 1`.
+  bool is_plane = false;
+
   // Number of parallel threads to use for this loop.
   int64_t parallelism = -1;
 
-  // Chunk-partitioning alignment granularity for this loop (1 unless aligned
-  // to a cache line, ef57 float pair, or sub-byte byte boundary).
-  int64_t inc = 1;
+  // Minimum step size (in iterations) when partitioning this loop across chunks
+  // (1 unless constrained by cache-line, ef57 pair, sub-byte, or
+  // `chunk_alignment_bytes` boundaries).
+  int64_t chunk_step = 1;
 
   // Is this loop which should remain contiguous to ensure the requested
   // chunk contiguity?
@@ -122,6 +129,8 @@ struct PlanOptions {
   std::optional<int> dest_bits_per_element;
   int num_threads = 1;
   ChunkContiguity chunk_contiguity = ChunkContiguity::kNone;
+  bool chunk_leading_dim_as_planes = false;
+  int64_t chunk_alignment_bytes = 1;
   std::optional<uint8_t> tile_padding;
 };
 
@@ -159,6 +168,9 @@ struct FlattenedPlan {
   std::vector<int64_t> output_chunk_size_bytes;
   int64_t max_input_chunk_size_bytes = 0;
   int64_t max_output_chunk_size_bytes = 0;
+
+  int num_chunk_planes = 1;
+  int64_t chunk_plane_stride_bytes = 0;
 
   // Flattened preorder plan ops per chunk (indexed by chunk_id).
   absl::InlinedVector<std::vector<TransposeOp>, 1> chunk_ops;

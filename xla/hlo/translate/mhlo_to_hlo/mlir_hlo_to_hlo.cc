@@ -1371,8 +1371,10 @@ std::optional<xla::OpSharding> CreateOpShardingFromAttribute(
   return xla::ConvertSharding(shardingAttr.getValue());
 }
 
-// Extracts argument and result shardings from function.
-void ExtractShardingsFromFunction(
+// Extracts argument and result shardings from function. Returns
+// InvalidArgument if a Shardy sharding references a mesh that cannot be
+// resolved from the module's xla.sdy.meshes frontend attribute.
+absl::Status ExtractShardingsFromFunction(
     mlir::func::FuncOp function,
     llvm::SmallVectorImpl<std::optional<xla::OpSharding>>* arg_shardings,
     llvm::SmallVectorImpl<std::optional<xla::OpSharding>>* ret_shardings,
@@ -1399,8 +1401,10 @@ void ExtractShardingsFromFunction(
       // functions just use the OpShardings to populate the HloInstructionProto
       // sharding field.
     } else if (is_entry_function) {
-      if (auto sharding = xla::ExtractShardyArgShardingFromFrontendAttrs(
-              function, i, sdy_meshes)) {
+      ABSL_ASSIGN_OR_RETURN(std::optional<xla::OpSharding> sharding,
+                            xla::ExtractShardyArgShardingFromFrontendAttrs(
+                                function, i, sdy_meshes));
+      if (sharding.has_value()) {
         (*arg_shardings)[i] = sharding;
       }
     }
@@ -1417,12 +1421,15 @@ void ExtractShardingsFromFunction(
         (*ret_shardings)[i] = xla::ConvertSharding(sharding.getValue());
       }
     } else if (is_entry_function) {
-      if (auto sharding = xla::ExtractShardyResultShardingFromFrontendAttrs(
-              function, i, sdy_meshes)) {
+      ABSL_ASSIGN_OR_RETURN(std::optional<xla::OpSharding> sharding,
+                            xla::ExtractShardyResultShardingFromFrontendAttrs(
+                                function, i, sdy_meshes));
+      if (sharding.has_value()) {
         (*ret_shardings)[i] = sharding;
       }
     }
   }
+  return absl::OkStatus();
 }
 
 struct OpLoweringContext {
@@ -5932,8 +5939,11 @@ LogicalResult ConvertToHloModule::RunOnFunction(mlir::func::FuncOp f) {
       value_original_values_[f.getArgument(i)] = *arg_original_value_protos[i];
     }
   }
-  ExtractShardingsFromFunction(f, &arg_shardings, &ret_shardings,
-                               entry_function, this);
+  absl::Status shardings_status = ExtractShardingsFromFunction(
+      f, &arg_shardings, &ret_shardings, entry_function, this);
+  if (!shardings_status.ok()) {
+    return f.emitError(xla::ToStringRef(shardings_status.message()));
+  }
   xla::XlaComputationId computation;
   if (failed(LowerBasicBlockAsFunction(
           &f.front(), builder.get(), entry_function, false,
@@ -6489,11 +6499,20 @@ absl::Status ConvertMlirHloToHlo(mlir::ModuleOp module,
       *hlo_module.mutable_spmd_output_sharding() = *std::move(sharding);
     }
   }
-  if (auto input_output_alias =
-          module->getAttrOfType<mlir::ArrayAttr>(xla::kMhloInputOutputAlias)) {
-    if (std::optional<xla::HloInputOutputAliasProto> input_output_alias_proto =
-            xla::ConvertInputOutputAlias(input_output_alias.getValue())) {
-      *hlo_module.mutable_input_output_alias() = *input_output_alias_proto;
+  if (auto input_output_alias_attr =
+          module->getAttr(xla::kMhloInputOutputAlias)) {
+    auto input_output_alias =
+        mlir::dyn_cast<mlir::ArrayAttr>(input_output_alias_attr);
+    if (!input_output_alias) {
+      return absl::InvalidArgumentError(
+          "mhlo.input_output_alias must be an array attribute");
+    }
+    ABSL_ASSIGN_OR_RETURN(
+        std::optional<xla::HloInputOutputAliasProto> input_output_alias_proto,
+        xla::ConvertInputOutputAlias(input_output_alias.getValue()));
+    if (input_output_alias_proto) {
+      *hlo_module.mutable_input_output_alias() =
+          *std::move(input_output_alias_proto);
     }
   }
   if (auto spmd_parameters_sharding = module->getAttrOfType<mlir::ArrayAttr>(

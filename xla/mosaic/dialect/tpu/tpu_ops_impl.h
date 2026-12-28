@@ -25,8 +25,10 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/log/check.h"
+#include "absl/numeric/int128.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
+#include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
@@ -98,8 +100,9 @@ FailureOr<bool> isGather(Operation& op, MemorySpaceT source_memory_space,
 // which supplies the types and hooks they depend on as static members (see
 // `TpuDialectBindings` in tpu_ops.cc):
 //   - Type aliases: `DMASemaphoreType`, `EnqueueIndirectDMAOp`, `MemorySpace`,
-//     `MemorySpaceAttr`, `PackSubelementsOp`, `ReductionKind`,
-//     `SemaphoreType`, `TiledLayoutAttr` and `WaitIndirectDMAOp`.
+//     `MemorySpaceAttr`, `PackFormat`, `PackSubelementsOp`, `ReductionKind`,
+//     `SemaphoreType`, `SubelementPairing`, `TiledLayoutAttr` and
+//     `WaitIndirectDMAOp`.
 //   - Static hooks: `getTypeBitwidth`, `getElementTypeBitwidth`,
 //     `getMemRefType` and `HasMemorySpace`.
 // `MemorySpace` must provide `kAny`, `kHbm`, `kSmem`, `kVmem` and
@@ -110,9 +113,11 @@ struct OpVerifiers : private DialectBindings {
   using typename DialectBindings::EnqueueIndirectDMAOp;
   using typename DialectBindings::MemorySpace;
   using typename DialectBindings::MemorySpaceAttr;
+  using typename DialectBindings::PackFormat;
   using typename DialectBindings::PackSubelementsOp;
   using typename DialectBindings::ReductionKind;
   using typename DialectBindings::SemaphoreType;
+  using typename DialectBindings::SubelementPairing;
   using typename DialectBindings::TiledLayoutAttr;
   using typename DialectBindings::WaitIndirectDMAOp;
 
@@ -1193,9 +1198,9 @@ struct OpVerifiers : private DialectBindings {
     return verifyLoadOp(op);
   }
 
-  template <typename VectorLoadIdxOpT>
-  static LogicalResult verifyVectorLoadIdxOp(VectorLoadIdxOpT op) {
-    VectorType value_ty = op.getResult().getType();
+  template <typename IndexedOpT>
+  static LogicalResult verifyIndexedVectorIndices(IndexedOpT op,
+                                                  VectorType value_ty) {
     MemRefType ref_ty = op.getBase().getType();
     if (llvm::size(op.getIndices()) != ref_ty.getRank()) {
       return op.emitOpError(
@@ -1211,30 +1216,41 @@ struct OpVerifiers : private DialectBindings {
                << value_ty.getShape() << " elements in indices. Got "
                << index_ty.getShape() << " in index #" << i << ".";
       }
+    }
+    return success();
+  }
+
+  template <typename VectorLoadIdxOpT>
+  static LogicalResult verifyVectorLoadIdxOp(VectorLoadIdxOpT op) {
+    if (failed(verifyIndexedVectorIndices(op, op.getResult().getType()))) {
+      return failure();
     }
     return verifyLoadOp(op);
   }
 
   template <typename VectorStoreIdxOpT>
   static LogicalResult verifyVectorStoreIdxOp(VectorStoreIdxOpT op) {
-    VectorType value_ty = op.getValueToStore().getType();
-    MemRefType ref_ty = op.getBase().getType();
-    if (llvm::size(op.getIndices()) != ref_ty.getRank()) {
-      return op.emitOpError(
-                 "Expected one index vector for each dimension of the base "
-                 "memref with dimension: ")
-             << ref_ty.getRank() << ". Got: " << llvm::size(op.getIndices())
-             << ".";
-    }
-    for (const auto [i, index] : llvm::enumerate(op.getIndices())) {
-      VectorType index_ty = llvm::cast<VectorType>(index.getType());
-      if (index_ty.getShape() != value_ty.getShape()) {
-        return op.emitOpError("Expected ")
-               << value_ty.getShape() << " elements in indices. Got "
-               << index_ty.getShape() << " in index #" << i << ".";
-      }
+    if (failed(
+            verifyIndexedVectorIndices(op, op.getValueToStore().getType()))) {
+      return failure();
     }
     return verifyStoreOp(op);
+  }
+
+  template <typename VectorLoadStoreIdxAddOpT>
+  static LogicalResult verifyVectorLoadStoreIdxAddOp(
+      VectorLoadStoreIdxAddOpT op) {
+    VectorType value_ty = op.getResult().getType();
+    if (failed(verifyIndexedVectorIndices(op, value_ty))) {
+      return failure();
+    }
+    if (op.getMask() &&
+        op.getMask().getType().getShape() != value_ty.getShape()) {
+      return op.emitOpError("Expected mask shape to match result shape: (")
+             << value_ty.getShape() << "). Got: ("
+             << op.getMask().getType().getShape() << ").";
+    }
+    return verifyLoadOp(op);
   }
 
   template <typename ReinterpretCastOpT>
@@ -1567,6 +1583,12 @@ struct OpVerifiers : private DialectBindings {
       return op.emitOpError("Conv acc and result have different types: ")
              << acc_ty << " vs " << res_ty;
     }
+    if (auto float_ty = dyn_cast<FloatType>(lhs_ty.getElementType());
+        float_ty &&
+        !llvm::APFloat::semanticsHasZero(float_ty.getFloatSemantics())) {
+      return op.emitOpError("Expected lhs element type to support zero, got ")
+             << float_ty;
+    }
 
     const auto dnums = op.getDimensionNumbers();
     const int64_t num_spatial = dnums.getInputSpatialDimensions().size();
@@ -1725,11 +1747,11 @@ struct OpVerifiers : private DialectBindings {
       if (lhs_dil <= 0 || rhs_dil <= 0) {
         return op.emitOpError("Expected dilations to be positive");
       }
-      const int64_t dilated_input =
-          in_size == 0 ? 0 : (in_size - 1) * lhs_dil + 1;
-      const int64_t dilated_kernel =
-          kernel_size == 0 ? 0 : (kernel_size - 1) * rhs_dil + 1;
-      const int64_t padded_input = dilated_input + pad_low + pad_high;
+      const absl::int128 dilated_input =
+          absl::int128{in_size - 1} * lhs_dil + 1;
+      const absl::int128 dilated_kernel =
+          absl::int128{kernel_size - 1} * rhs_dil + 1;
+      const absl::int128 padded_input = dilated_input + pad_low + pad_high;
       if (padded_input < dilated_kernel) {
         return op.emitOpError(
             absl::StrFormat("Padded input spatial size (%d) must be at least "
@@ -1737,7 +1759,7 @@ struct OpVerifiers : private DialectBindings {
                             "(%d) for spatial dimension %d",
                             padded_input, dilated_kernel, i));
       }
-      const int64_t expected_out_size =
+      const absl::int128 expected_out_size =
           (padded_input - dilated_kernel) / stride + 1;
       if (acc_ty.getDimSize(out_dim) != expected_out_size) {
         return op.emitOpError(absl::StrFormat(
@@ -2280,8 +2302,9 @@ struct OpVerifiers : private DialectBindings {
 
   template <typename UnpackSubelementsOpT>
   static LogicalResult verifyUnpackSubelementsOp(UnpackSubelementsOpT op) {
-    const int packing_factor = getElementTypeBitwidth(op.getType()) /
-                               getElementTypeBitwidth(op.getSource().getType());
+    const int src_bitwidth = getElementTypeBitwidth(op.getSource().getType());
+    const int dst_bitwidth = getElementTypeBitwidth(op.getType());
+    const int packing_factor = dst_bitwidth / src_bitwidth;
     if (auto index = op.getIndex(); index >= packing_factor) {
       return op.emitOpError("Index must be between 0 and the packing factor (")
              << packing_factor << "), got " << index;
@@ -2291,6 +2314,13 @@ struct OpVerifiers : private DialectBindings {
       return op.emitOpError(
           "unsigned_integers can only be set when the source type is an "
           "integer");
+    }
+    if (op.getSubelementPairing() == SubelementPairing::kContiguous &&
+        (op.getPackFormat() != PackFormat::kInterleaved || src_bitwidth != 8 ||
+         dst_bitwidth != 16 || !op.getIntegerExtended())) {
+      return op.emitOpError(
+          "contiguous subelement_pairing is only supported for 8-bit to "
+          "16-bit interleaved unpacks with integer_extended = true");
     }
     return success();
   }
@@ -2562,6 +2592,53 @@ struct OpVerifiers : private DialectBindings {
                << i << " to have size " << expected_output_size << ", but got "
                << out_shape[i];
       }
+    }
+    return success();
+  }
+
+  template <typename TopKOpT>
+  static LogicalResult verifyTopKOp(TopKOpT op) {
+    VectorType in_ty = op.getInput().getType();
+    VectorType val_ty = op.getValues().getType();
+    VectorType idx_ty = op.getIndices().getType();
+    if (val_ty.getElementType() != in_ty.getElementType()) {
+      return op.emitOpError(
+          "Values result element type must match input element type");
+    }
+
+    // SameOperandsAndResultRank checks the following:
+    CHECK_EQ(in_ty.getRank(), val_ty.getRank());
+    CHECK_EQ(in_ty.getRank(), idx_ty.getRank());
+
+    const ArrayRef<int64_t> in_shape = in_ty.getShape();
+    const ArrayRef<int64_t> val_shape = val_ty.getShape();
+    const ArrayRef<int64_t> idx_shape = idx_ty.getShape();
+    const int64_t axis = op.getAxis();
+    if (axis < 0 || axis >= in_ty.getRank()) {
+      return op.emitOpError("Axis must be in [0, ")
+             << in_ty.getRank() << "), but got " << axis;
+    }
+    if (val_shape != idx_shape) {
+      return op.emitOpError("Values and indices result shapes must match");
+    }
+    const int64_t k = val_shape[axis];
+    if (k <= 0 || k > in_shape[axis]) {
+      return op.emitOpError("Top-k size must be in [1, ")
+             << in_shape[axis] << "], but got " << k;
+    }
+    for (int64_t i = 0; i < in_ty.getRank(); ++i) {
+      if (i != axis && val_shape[i] != in_shape[i]) {
+        return op.emitOpError("Expected output dimension ")
+               << i << " to have size " << in_shape[i] << ", but got "
+               << val_shape[i];
+      }
+    }
+    const int64_t max_index = in_shape[axis] - 1;
+    const unsigned idx_bitwidth = idx_ty.getElementTypeBitWidth();
+    if (static_cast<uint64_t>(max_index) > llvm::maxUIntN(idx_bitwidth)) {
+      return op.emitOpError("Reduction dimension size ")
+             << in_shape[axis] << " is too large for " << idx_bitwidth
+             << "-bit unsigned indices";
     }
     return success();
   }

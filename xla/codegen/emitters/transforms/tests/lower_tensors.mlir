@@ -381,7 +381,7 @@ func.func @atomic_rmw_i4(%in: tensor<8xi4>, %i: index) -> (tensor<8xi4>) {
 // CHECK-GPU:       %[[ZEXT_I32:.*]] = llvm.zext %[[MUL_4]] : i8 to i32
 // CHECK-GPU:       %[[ADD_19:.*]] = llvm.add %[[MUL_8]], %[[ZEXT_I32]] : i32
 // CHECK-GPU:       %[[SHL_20:.*]] = llvm.shl %[[C15_I32]], %[[ADD_19]] : i32
-// CHECK-GPU:       %[[XOR_21:.*]] = llvm.xor %[[C_NEG1_I32]], %[[SHL_20]] : i32
+// CHECK-GPU:       %[[XOR_21:.*]] = llvm.xor %[[SHL_20]], %[[C_NEG1_I32]] : i32
 // CHECK-GPU:       %[[LOADED_I32:.*]] = llvm.load %[[GEP_OFFSET]] atomic unordered <alignment = 4> : !llvm.ptr -> i32
 // CHECK-GPU:       %[[WHILE_RES:.*]] = scf.while (%[[ARG2:.*]] = %[[LOADED_I32]]) : (i32) -> i32 {
 // CHECK-GPU:         %[[LSHR:.*]] = llvm.lshr %[[ARG2]], %[[ADD_19]] : i32
@@ -409,7 +409,7 @@ func.func @atomic_rmw_i4(%in: tensor<8xi4>, %i: index) -> (tensor<8xi4>) {
 // CHECK-CPU:       %[[SHR_1:.*]] = arith.shrui %[[ARG1_I64]], %[[C1_I64]] : i64
 // CHECK-CPU:       %[[GEP_BASE:.*]] = llvm.getelementptr inbounds %[[ARG0]][0, %[[SHR_1]]] : (!llvm.ptr, i64) -> !llvm.ptr, !llvm.array<4 x i8>
 // CHECK-CPU-NEXT:  %[[SHL_MASK:.*]] = llvm.shl %[[C15_I8]], %[[MUL_4]] : i8
-// CHECK-CPU-NEXT:  %[[INV_MASK:.*]] = llvm.xor %[[C_NEG1_I8]], %[[SHL_MASK]] : i8
+// CHECK-CPU-NEXT:  %[[INV_MASK:.*]] = llvm.xor %[[SHL_MASK]], %[[C_NEG1_I8]] : i8
 // CHECK-CPU-NEXT:  %[[LOADED_I8:.*]] = llvm.load %[[GEP_BASE]] atomic monotonic <alignment = 1> : !llvm.ptr -> i8
 // CHECK-CPU-NEXT:  %[[WHILE_RES:.*]] = scf.while (%[[ARG2:.*]] = %[[LOADED_I8]]) : (i8) -> i8 {
 // CHECK-CPU-NEXT:    %[[LSHR:.*]] = llvm.lshr %[[ARG2]], %[[MUL_4]] : i8
@@ -557,7 +557,7 @@ func.func @i4_store(%arg: tensor<10xi4>, %v: i4, %i: index)
 // CHECK-GPU:     %[[TRUNC_I32:.*]] = llvm.trunc %[[AND_3]] : i64 to i32
 // CHECK-GPU:     %[[MUL_8:.*]] = llvm.mul %[[TRUNC_I32]], %[[C8_I32]] : i32
 // CHECK-GPU:     %[[SHL_255:.*]] = llvm.shl %[[C255_I32]], %[[MUL_8]] : i32
-// CHECK-GPU:     %[[XOR_NEG1_I32:.*]] = llvm.xor %[[C_NEG1_I32]], %[[SHL_255]] : i32
+// CHECK-GPU:     %[[XOR_NEG1_I32:.*]] = llvm.xor %[[SHL_255]], %[[C_NEG1_I32]] : i32
 // CHECK-GPU:     %[[LOADED_I32:.*]] = llvm.load %[[GEP_OFFSET]] atomic unordered <alignment = 4> : !llvm.ptr -> i32
 // CHECK-GPU:     %[[WHILE_RES:.*]] = scf.while (%[[INIT:.*]] = %[[LOADED_I32]]) : (i32) -> i32 {
 // CHECK-GPU:       %[[LSHR:.*]] = llvm.lshr %[[INIT]], %[[MUL_8]] : i32
@@ -812,21 +812,21 @@ func.func @aligned_cross_lane_vector_atomic_rmw_cas(
   }
   return %r : tensor<8xf32>
 }
-// CHECK-LABEL: @aligned_cross_lane_vector_atomic_rmw_cas
-// CHECK: %[[ADDR:.*]] = llvm.getelementptr inbounds
-// CHECK-GPU-NEXT: %[[INIT:.*]] = llvm.load %[[ADDR]] atomic unordered <alignment = 8> : !llvm.ptr -> i64
-// CHECK-CPU-NEXT: %[[INIT:.*]] = llvm.load %[[ADDR]] atomic monotonic <alignment = 8> : !llvm.ptr -> i64
+// CHECK-LABEL: @aligned_cross_lane_vector_atomic_rmw_cas(
+// CHECK-SAME: %[[ADDR:.*]]: !llvm.ptr
+// CHECK-GPU: %[[INIT:.*]] = llvm.load %[[ADDR]] atomic unordered <alignment = 8> : !llvm.ptr -> i64
+// CHECK-CPU: %[[INIT:.*]] = llvm.load %[[ADDR]] atomic monotonic <alignment = 8> : !llvm.ptr -> i64
 // CHECK-NEXT: scf.while (%{{.*}} = %[[INIT]]) : (i64) -> i64
 // CHECK: vector.from_elements %{{.*}}, %{{.*}} : vector<2xf32>
 // CHECK: llvm.cmpxchg %[[ADDR]], %{{.*}}, %{{.*}} monotonic monotonic : !llvm.ptr, i64
-// CHECK-GFX942-MI300-LABEL: @aligned_cross_lane_vector_atomic_rmw_cas
-// CHECK-GFX942-MI300: %[[ADDR:.*]] = llvm.getelementptr inbounds
-// CHECK-GFX942-MI300-NEXT: %[[INIT:.*]] = llvm.load %[[ADDR]] atomic syncscope("agent-one-as") monotonic <alignment = 8> : !llvm.ptr -> i64
+// CHECK-GFX942-MI300-LABEL: @aligned_cross_lane_vector_atomic_rmw_cas(
+// CHECK-GFX942-MI300-SAME: %[[ADDR:.*]]: !llvm.ptr
+// CHECK-GFX942-MI300: %[[INIT:.*]] = llvm.load %[[ADDR]] atomic syncscope("agent-one-as") monotonic <alignment = 8> : !llvm.ptr -> i64
 // CHECK-GFX942-MI300-NEXT: scf.while (%{{.*}} = %[[INIT]]) : (i64) -> i64
 // CHECK-GFX942-MI300: llvm.cmpxchg %[[ADDR]], %{{.*}}, %{{.*}} syncscope("agent-one-as") monotonic monotonic : !llvm.ptr, i64
-// CHECK-BMG-LABEL: @aligned_cross_lane_vector_atomic_rmw_cas
-// CHECK-BMG: %[[ADDR:.*]] = llvm.getelementptr inbounds
-// CHECK-BMG-NEXT: %[[INIT:.*]] = llvm.load %[[ADDR]] atomic unordered <alignment = 8> : !llvm.ptr -> i64
+// CHECK-BMG-LABEL: @aligned_cross_lane_vector_atomic_rmw_cas(
+// CHECK-BMG-SAME: %[[ADDR:.*]]: !llvm.ptr
+// CHECK-BMG: %[[INIT:.*]] = llvm.load %[[ADDR]] atomic unordered <alignment = 8> : !llvm.ptr -> i64
 // CHECK-BMG-NEXT: scf.while (%{{.*}} = %[[INIT]]) : (i64) -> i64
 // CHECK-BMG: llvm.cmpxchg %[[ADDR]], %{{.*}}, %{{.*}} monotonic monotonic : !llvm.ptr, i64
 
@@ -1138,9 +1138,7 @@ func.func @transfer_read_alignment(%arg0: tensor<8xi64> {llvm.align = 32 : index
 }
 // CHECK-LABEL: @transfer_read_alignment(
 // CHECK-SAME:  %[[ARG0:.*]]: !llvm.ptr
-// CHECK:           %[[GEP:.*]] = llvm.getelementptr inbounds %[[ARG0]][0, 0] :
-// CHECK-SAME:        !llvm.array<8 x i64>
-// CHECK:           %[[LOADED:.*]] = llvm.load %[[GEP]] <alignment = 32> : !llvm.ptr
+// CHECK:           %[[LOADED:.*]] = llvm.load %[[ARG0]] <alignment = 32> : !llvm.ptr
 // CHECK:           return %[[LOADED]] : vector<8xi64>
 
 // -----
@@ -1294,9 +1292,7 @@ func.func @transfer_write_alignment(%arg0: tensor<8xi64> {llvm.align = 32 : inde
 // CHECK-LABEL: @transfer_write_alignment(
 // CHECK-SAME:  %[[ARG0:.*]]: !llvm.ptr
 // CHECK-DAG:       %[[C0_I64:.*]] = arith.constant dense<0> : vector<8xi64>
-// CHECK:           %[[GEP:.*]] = llvm.getelementptr inbounds %[[ARG0]][0, 0] :
-// CHECK-SAME:        !llvm.array<8 x i64>
-// CHECK:           llvm.store %[[C0_I64]], %[[GEP]] <alignment = 32> : vector<8xi64>, !llvm.ptr
+// CHECK:           llvm.store %[[C0_I64]], %[[ARG0]] <alignment = 32> : vector<8xi64>, !llvm.ptr
 
 // -----
 
@@ -1338,10 +1334,8 @@ func.func @transfer_read_non_entry_block_arg(
 }
 // CHECK-LABEL: @transfer_read_non_entry_block_arg(
 // CHECK:         ^bb2(%[[BB0:.*]]: !llvm.ptr, %{{.*}}: !llvm.ptr, %{{.*}}: !llvm.ptr, %{{.*}}: !llvm.ptr, %[[BB4:.*]]: !llvm.ptr):
-// CHECK:           %[[GEP0:.*]] = llvm.getelementptr inbounds %[[BB0]][0, 0]
-// CHECK-NEXT:      llvm.load %[[GEP0]] <alignment = 8> : !llvm.ptr -> vector<8xi64>
-// CHECK:           %[[GEP4:.*]] = llvm.getelementptr inbounds %[[BB4]][0, 0]
-// CHECK-NEXT:      llvm.load %[[GEP4]] <alignment = 8> : !llvm.ptr -> vector<8xi64>
+// CHECK:           llvm.load %[[BB0]] <alignment = 8> : !llvm.ptr -> vector<8xi64>
+// CHECK-NEXT:      llvm.load %[[BB4]] <alignment = 8> : !llvm.ptr -> vector<8xi64>
 
 // -----
 
@@ -1766,4 +1760,20 @@ func.func @get_destination_buffer_through_atomic_store(
 // CHECK-CPU:     llvm.store %{{.*}}, %{{.*}} atomic monotonic <alignment = 4> : f32, !llvm.ptr
 // CHECK:         %[[GEP:.*]] = llvm.getelementptr inbounds %[[ARG0]][0, %{{.*}}] : (!llvm.ptr, i64) -> !llvm.ptr, !llvm.array<8 x f32>
 // CHECK:         llvm.store %{{.*}}, %[[GEP]] : f32, !llvm.ptr
+// CHECK:         return
+
+// -----
+
+func.func @f6_store(%arg: tensor<10xf6E2M3FN>, %v: f6E2M3FN, %i: index)
+    -> tensor<10xf6E2M3FN> {
+  %r = tensor.insert %v into %arg[%i] : tensor<10xf6E2M3FN>
+  return %r : tensor<10xf6E2M3FN>
+}
+
+// CHECK-LABEL: @f6_store(
+// CHECK-SAME:      %[[ARG0:.*]]: !llvm.ptr, %[[ARG1:.*]]: f6E2M3FN, %[[ARG2:.*]]: index) {
+// CHECK:         %[[GEP:.*]] = llvm.getelementptr inbounds %[[ARG0]][0, %{{.*}}] : (!llvm.ptr, i64) -> !llvm.ptr, !llvm.array<10 x i6>
+// CHECK:         %[[BITS:.*]] = arith.bitcast %[[ARG1]] : f6E2M3FN to i6
+// CHECK:         %[[EXT:.*]] = arith.extui %[[BITS]] : i6 to i8
+// CHECK:         llvm.store %[[EXT]], %[[GEP]] : i8, !llvm.ptr
 // CHECK:         return

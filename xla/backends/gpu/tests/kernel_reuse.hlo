@@ -1,4 +1,4 @@
-// RUN: hlo-opt %s --platform=gpu --stage=llvm-before-optimizations --xla_gpu_target_config_filename=%S/../target_config/specs/%{GPU}.txtpb --split-input-file | FileCheck --check-prefixes=CHECK,CHECK-%{PTX} %s
+// RUN: hlo-opt %s --platform=gpu --stage=llvm-before-optimizations --xla_gpu_target_config_filename=%S/../target_config/specs/%{GPU}.txtpb --split-input-file | FileCheck --check-prefixes=CHECK,CHECK-%{PTX},CHECK-%{GPU} --allow-unused-prefixes %s
 // RUN: hlo-opt %s --platform=gpu --stage=llvm-before-optimizations --xla_gpu_target_config_filename=%S/../target_config/specs/%{GPU}.txtpb --split-input-file | FileCheck --check-prefix=NOINV %s
 
 // Loads are not invariant over the whole program.
@@ -48,13 +48,28 @@ ENTRY main {
 
 // -----
 
-// All (Triton) fusions must reuse the same kernel:
+// All (Triton) fusions with matching PDL launch state reuse the same kernel.
+// Example: on Hopper+ (h100_sxm, b200), dot1 and dot2 each have a successor
+// fusion so both get PDL launch and share @triton_gemm_dot1; dot0 is last so
+// it gets its own kernel without launch_dependents. On older GPUs and ROCm,
+// all three share @triton_gemm_dot1.
 // CHECK-LABEL: target triple
 // CHECK-PTX-NOT: define ptx_kernel void
 // CHECK-GCN-NOT: define amdgpu_kernel void
 // CHECK-PTX: define ptx_kernel void @triton_gemm_dot1(
+// CHECK-h100_sxm: call void @llvm.nvvm.griddepcontrol.launch.dependents()
+// CHECK-h100_sxm-NOT: define ptx_kernel void
+// CHECK-h100_sxm: define ptx_kernel void @triton_gemm_dot0(
+// CHECK-h100_sxm-NOT: call void @llvm.nvvm.griddepcontrol.launch.dependents()
+// CHECK-h100_sxm-NOT: define ptx_kernel void
+// CHECK-b200: call void @llvm.nvvm.griddepcontrol.launch.dependents()
+// CHECK-b200-NOT: define ptx_kernel void
+// CHECK-b200: define ptx_kernel void @triton_gemm_dot0(
+// CHECK-b200-NOT: call void @llvm.nvvm.griddepcontrol.launch.dependents()
+// CHECK-b200-NOT: define ptx_kernel void
+// CHECK-a100_pcie_80-NOT: define ptx_kernel void
+// CHECK-a6000-NOT: define ptx_kernel void
 // CHECK-GCN: define amdgpu_kernel void @triton_gemm_dot1(
-// CHECK-PTX-NOT: define ptx_kernel void
 // CHECK-GCN-NOT: define amdgpu_kernel void
 
 HloModule t, is_scheduled=true
@@ -90,14 +105,28 @@ triton_gemm_dot1 {
     backend_config={sizes:[16]}
 }
 
+triton_gemm_dot2 {
+  parameter_1.2 = f16[15,19]{1,0} parameter(1)
+  parameter_0.2 = s8[19,17]{1,0} parameter(0)
+  a = f16[15,19]{1,0} copy(parameter_1.2)
+  c = f16[19,17]{1,0} convert(parameter_0.2)
+  b = f16[19,17]{1,0} copy(c)
+  ROOT dot2.1 = f16[15,17]{1,0} dot(a, b),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0},
+    backend_config={sizes:[16]}
+}
+
 ENTRY e {
+  p5 = s8[19,17]{1,0} parameter(5)
+  p4 = f16[15,19]{1,0} parameter(4)
   p3 = s8[19,17]{1,0} parameter(3)
   p2 = f16[15,19]{1,0} parameter(2)
   p1 = s8[19,17]{1,0} parameter(1)
   p0 = f16[15,19]{1,0} parameter(0)
   triton_gemm_dot1 = f16[15,17]{1,0} fusion(p3, p2), kind=kCustom, calls=triton_gemm_dot1, backend_config="{\"fusion_backend_config\": {kind: \"__triton_nested_gemm_fusion\", block_level_fusion_config: {\"output_tiles\":[{\"sizes\":[\"16\",\"16\"]}], \"num_stages\":\"4\", \"num_warps\":\"4\", \"num_ctas\":\"1\"}}}"
+  triton_gemm_dot2 = f16[15,17]{1,0} fusion(p5, p4), kind=kCustom, calls=triton_gemm_dot2, backend_config="{\"fusion_backend_config\": {kind: \"__triton_nested_gemm_fusion\", block_level_fusion_config: {\"output_tiles\":[{\"sizes\":[\"16\",\"16\"]}], \"num_stages\":\"4\", \"num_warps\":\"4\", \"num_ctas\":\"1\"}}}"
   triton_gemm_dot0 = f16[15,17]{1,0} fusion(p1, p0), kind=kCustom, calls=triton_gemm_dot0, backend_config="{\"fusion_backend_config\": {kind: \"__triton_nested_gemm_fusion\", block_level_fusion_config: {\"output_tiles\":[{\"sizes\":[\"16\",\"16\"]}], \"num_stages\":\"4\", \"num_warps\":\"4\", \"num_ctas\":\"1\"}}}"
-  ROOT tuple = (f16[15,17]{1,0}, f16[15,17]{1,0}) tuple(triton_gemm_dot0, triton_gemm_dot1)
+  ROOT tuple = (f16[15,17]{1,0}, f16[15,17]{1,0}, f16[15,17]{1,0}) tuple(triton_gemm_dot0, triton_gemm_dot1, triton_gemm_dot2)
 }
 
 // -----
@@ -105,10 +134,16 @@ ENTRY e {
 // We need 2 different kernels:
 // - @fusion_2's %arg0 must have align 16, because we are passing a module input
 // - @fusion_1's %arg0 must have align 256, because we are passing an internal buffer
+// When PDL is disabled (pre-Hopper and ROCm), all arguments are noalias and readonly 
+// (even the output) because we are not passing the same argument twice to the kernel.
+// When PDL is enabled, only the output is noalias.
 // CHECK-LABEL: target triple
 // CHECK-PTX-DAG: define ptx_kernel void @fusion_2(ptr noalias readonly align 16 dereferenceable(100) %{{.*}}, ptr noalias align 256 dereferenceable(100) %{{.*}})
 // CHECK-GCN-DAG: define amdgpu_kernel void @fusion_2(ptr noalias readonly align 16 dereferenceable(100) %{{.*}}, ptr noalias align 256 dereferenceable(100) %{{.*}})
-// CHECK-PTX-DAG: define ptx_kernel void @fusion_1(ptr noalias readonly align 256 dereferenceable(100) %{{.*}}, ptr noalias align 256 dereferenceable(100) %{{.*}})
+// CHECK-a100_pcie_80-DAG: define ptx_kernel void @fusion_1(ptr noalias readonly align 256 dereferenceable(100) %{{.*}}, ptr noalias align 256 dereferenceable(100) %{{.*}})
+// CHECK-a6000-DAG: define ptx_kernel void @fusion_1(ptr noalias readonly align 256 dereferenceable(100) %{{.*}}, ptr noalias align 256 dereferenceable(100) %{{.*}})
+// CHECK-h100_sxm-DAG: define ptx_kernel void @fusion_1(ptr align 256 dereferenceable(100) %{{.*}}, ptr noalias align 256 dereferenceable(100) %{{.*}})
+// CHECK-b200-DAG: define ptx_kernel void @fusion_1(ptr align 256 dereferenceable(100) %{{.*}}, ptr noalias align 256 dereferenceable(100) %{{.*}})
 // CHECK-GCN-DAG: define amdgpu_kernel void @fusion_1(ptr noalias readonly align 256 dereferenceable(100) %{{.*}}, ptr noalias align 256 dereferenceable(100) %{{.*}})
 // CHECK-PTX-NOT: define ptx_kernel void
 // CHECK-GCN-NOT: define amdgpu_kernel void
@@ -151,11 +186,19 @@ ENTRY main {
 
 // We need 2 different kernels:
 // The first has just 2 parameters (1 input, 1 output) and the second has 3 (2 input, 1 output).
-// All the parameters are noalias, because we are not passing the same argument twice to the kernel.
+// Output parameters are always noalias. Input parameters are also noalias and 
+// readonly when PDL is disabled (pre-Hopper and ROCm), because we are not
+// passing the same argument twice to the kernel.
 // CHECK-LABEL: target triple
-// CHECK-PTX-DAG: define ptx_kernel void @fusion_2(ptr noalias readonly align 256 dereferenceable(100) %{{.*}}, ptr noalias align 256 dereferenceable(100) %{{.*}})
+// CHECK-a100_pcie_80-DAG: define ptx_kernel void @fusion_2(ptr noalias readonly align 256 dereferenceable(100) %{{.*}}, ptr noalias align 256 dereferenceable(100) %{{.*}})
+// CHECK-a6000-DAG: define ptx_kernel void @fusion_2(ptr noalias readonly align 256 dereferenceable(100) %{{.*}}, ptr noalias align 256 dereferenceable(100) %{{.*}})
+// CHECK-h100_sxm-DAG: define ptx_kernel void @fusion_2(ptr align 256 dereferenceable(100) %{{.*}}, ptr noalias align 256 dereferenceable(100) %{{.*}})
+// CHECK-b200-DAG: define ptx_kernel void @fusion_2(ptr align 256 dereferenceable(100) %{{.*}}, ptr noalias align 256 dereferenceable(100) %{{.*}})
 // CHECK-GCN-DAG: define amdgpu_kernel void @fusion_2(ptr noalias readonly align 256 dereferenceable(100) %{{.*}}, ptr noalias align 256 dereferenceable(100) %{{.*}})
-// CHECK-PTX-DAG: define ptx_kernel void @fusion_1(ptr noalias readonly align 256 dereferenceable(100) %{{.*}}, ptr noalias readonly align 256 dereferenceable(100) %{{.*}}, ptr noalias align 256 dereferenceable(100) %{{.*}})
+// CHECK-a100_pcie_80-DAG: define ptx_kernel void @fusion_1(ptr noalias readonly align 256 dereferenceable(100) %{{.*}}, ptr noalias readonly align 256 dereferenceable(100) %{{.*}}, ptr noalias align 256 dereferenceable(100) %{{.*}})
+// CHECK-a6000-DAG: define ptx_kernel void @fusion_1(ptr noalias readonly align 256 dereferenceable(100) %{{.*}}, ptr noalias readonly align 256 dereferenceable(100) %{{.*}}, ptr noalias align 256 dereferenceable(100) %{{.*}})
+// CHECK-h100_sxm-DAG: define ptx_kernel void @fusion_1(ptr align 256 dereferenceable(100) %{{.*}}, ptr align 256 dereferenceable(100) %{{.*}}, ptr noalias align 256 dereferenceable(100) %{{.*}})
+// CHECK-b200-DAG: define ptx_kernel void @fusion_1(ptr align 256 dereferenceable(100) %{{.*}}, ptr align 256 dereferenceable(100) %{{.*}}, ptr noalias align 256 dereferenceable(100) %{{.*}})
 // CHECK-GCN-DAG: define amdgpu_kernel void @fusion_1(ptr noalias readonly align 256 dereferenceable(100) %{{.*}}, ptr noalias readonly align 256 dereferenceable(100) %{{.*}}, ptr noalias align 256 dereferenceable(100) %{{.*}})
 // CHECK-NOT: define void
 
@@ -194,14 +237,22 @@ ENTRY main {
 // -----
 
 // We need 2 different kernels:
-// In the first one we modify the input buffer in place, so it is not readonly.
-// In the others, we have a separate input and output buffer, so the input is
-// readonly.
+// In the first one we modify the input buffer in place, so input and output
+// merge into a single non-readonly parameter. In the others, input and output
+// use separate buffers (with `noalias readonly` on the input when PDL is
+// disabled).
+
 //
 // CHECK-LABEL: target triple
-// CHECK-PTX: define ptx_kernel void @fusion_2(ptr noalias align 256 dereferenceable(100) %{{.*}})
+// CHECK-a100_pcie_80: define ptx_kernel void @fusion_2(ptr noalias align 256 dereferenceable(100) %{{.*}})
+// CHECK-a6000: define ptx_kernel void @fusion_2(ptr noalias align 256 dereferenceable(100) %{{.*}})
+// CHECK-h100_sxm: define ptx_kernel void @fusion_2(ptr align 256 dereferenceable(100) %{{.*}})
+// CHECK-b200: define ptx_kernel void @fusion_2(ptr align 256 dereferenceable(100) %{{.*}})
 // CHECK-GCN: define amdgpu_kernel void @fusion_2(ptr noalias align 256 dereferenceable(100) %{{.*}})
-// CHECK-PTX: define ptx_kernel void @fusion(ptr noalias readonly align 256 dereferenceable(100) %{{.*}}, ptr noalias align 256 dereferenceable(100) %{{.*}})
+// CHECK-a100_pcie_80: define ptx_kernel void @fusion(ptr noalias readonly align 256 dereferenceable(100) %{{.*}}, ptr noalias align 256 dereferenceable(100) %{{.*}})
+// CHECK-a6000: define ptx_kernel void @fusion(ptr noalias readonly align 256 dereferenceable(100) %{{.*}}, ptr noalias align 256 dereferenceable(100) %{{.*}})
+// CHECK-h100_sxm: define ptx_kernel void @fusion(ptr align 256 dereferenceable(100) %{{.*}}, ptr noalias align 256 dereferenceable(100) %{{.*}})
+// CHECK-b200: define ptx_kernel void @fusion(ptr align 256 dereferenceable(100) %{{.*}}, ptr noalias align 256 dereferenceable(100) %{{.*}})
 // CHECK-GCN: define amdgpu_kernel void @fusion(ptr noalias readonly align 256 dereferenceable(100) %{{.*}}, ptr noalias align 256 dereferenceable(100) %{{.*}})
 // CHECK-PTX-NOT: define ptx_kernel void
 // CHECK-GCN-NOT: define amdgpu_kernel void

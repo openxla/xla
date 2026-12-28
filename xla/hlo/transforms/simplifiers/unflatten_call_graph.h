@@ -27,6 +27,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -43,10 +44,18 @@ class UnflattenCallGraph : public HloModulePass {
  public:
   explicit UnflattenCallGraph(
       HloPredicate should_unflatten_call = HloPredicateTrue)
-      : print_options_(HloPrintOptions::Canonical()
-                           .set_print_ids(false)
-                           .set_print_metadata(true)
-                           .set_print_backend_config(true)),
+      : print_options_(
+            HloPrintOptions::Canonical()
+                .set_print_ids(false)
+                .set_print_metadata(true)
+                .set_print_original_value(false)
+                // HloPrintOptions::Canonical() sets print_large_constants to
+                // false, which prints "{...}" for array constants with >10
+                // elements and all tuple constants. Print full constant
+                // literals so computations with differing large or tuple
+                // constants are not falsely merged.
+                .set_print_large_constants(true)
+                .set_print_backend_config(true)),
         should_unflatten_call_(std::move(should_unflatten_call)) {}
 
   absl::string_view name() const override { return "unflatten-call-graph"; }
@@ -55,8 +64,8 @@ class UnflattenCallGraph : public HloModulePass {
   // Struct to hold all call instructions and called computations in a module.
   struct HloCalls {
     // All callsites are guaranteed to be `kCall` instructions.
-    absl::flat_hash_set<HloInstruction*> call_sites;
-    absl::flat_hash_set<HloComputation*> targets;
+    std::vector<HloInstruction*> call_sites;
+    std::vector<HloComputation*> targets;
   };
 
   // Iterates through all instructions in the module's computations and
@@ -86,7 +95,7 @@ class UnflattenCallGraph : public HloModulePass {
   // Hashes computations to produce a fingerprint and hash value.
   // Uses canonical HLO text without IDs for stable, content-based hashing.
   absl::StatusOr<std::vector<ComputationHashResult>> HashComputations(
-      const absl::flat_hash_set<HloComputation*>& called_computations);
+      absl::Span<HloComputation* const> called_computations);
 
   // Verifies that computations with the same hash are identical to prevent
   // incorrect merging due to hash collisions, using progressively more

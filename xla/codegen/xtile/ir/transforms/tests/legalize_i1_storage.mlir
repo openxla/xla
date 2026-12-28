@@ -108,6 +108,15 @@ func.func @unlegalized_func_arg_i1_extract(%in: memref<4xi1>) -> tensor<4xi1> {
 
 // -----
 
+// The xtile layout on %in loads the xtile dialect, which brings in memref.
+func.func @unlegalized_func_arg_i1_reinterpret_cast(%in: memref<64xi1, #xtile.layout<[0]>>, %off: index) -> memref<32xi1, strided<[1], offset: ?>> {
+  // expected-error @+1 {{'memref.reinterpret_cast' op failed to legalize i1 reinterpret_cast}}
+  %r = memref.reinterpret_cast %in to offset: [%off], sizes: [32], strides: [1] : memref<64xi1, #xtile.layout<[0]>> to memref<32xi1, strided<[1], offset: ?>>
+  return %r : memref<32xi1, strided<[1], offset: ?>>
+}
+
+// -----
+
 func.func private @consume(memref<8x4xi1, strided<[1, 8]>>)
 
 xtile.entry_func @unhandled_i1_memref_consumer(%in: memref<4x8xi1>, %pid: index) {
@@ -115,4 +124,71 @@ xtile.entry_func @unhandled_i1_memref_consumer(%in: memref<4x8xi1>, %pid: index)
   %t = memref.transpose %in (d0, d1) -> (d1, d0) : memref<4x8xi1> to memref<8x4xi1, strided<[1, 8]>>
   func.call @consume(%t) : (memref<8x4xi1, strided<[1, 8]>>) -> ()
   xtile.return
+}
+
+// -----
+
+// CHECK-LABEL: xtile.entry_func @i1_reinterpret_cast(
+// CHECK-SAME:    %[[IN:[^:]+]]: memref<64xi8>, %[[TBL:[^:]+]]: memref<2xi64>, %[[PID:[^:]+]]: index)
+xtile.entry_func @i1_reinterpret_cast(%in: memref<64xi1>, %tbl: memref<2xi64>, %pid: index) {
+  // CHECK-NOT: builtin.unrealized_conversion_cast
+  // CHECK: %[[R0:.*]] = memref.reinterpret_cast %[[IN]] to offset: [%[[PID]]], sizes: [32], strides: [1] : memref<64xi8> to memref<32xi8, strided<[1], offset: ?>>
+  // CHECK: %[[S:.*]] = xtile.select_buffer %[[TBL]][%[[PID]]] : memref<2xi64> -> memref<64xi8>
+  // CHECK: %[[R1:.*]] = memref.reinterpret_cast %[[S]] to offset: [%[[PID]]], sizes: [32], strides: [1] : memref<64xi8> to memref<32xi8, strided<[1], offset: ?>>
+  // CHECK: xtile.insert %{{.*}} into %[[R1]]
+  %r0 = memref.reinterpret_cast %in to offset: [%pid], sizes: [32], strides: [1] : memref<64xi1> to memref<32xi1, strided<[1], offset: ?>>
+  %t0 = xtile.extract %r0[%pid] [4] [1] : memref<32xi1, strided<[1], offset: ?>> -> tensor<4xi1>
+  %s = xtile.select_buffer %tbl[%pid] : memref<2xi64> -> memref<64xi1>
+  %r1 = memref.reinterpret_cast %s to offset: [%pid], sizes: [32], strides: [1] : memref<64xi1> to memref<32xi1, strided<[1], offset: ?>>
+  xtile.insert %t0 into %r1[%pid] [4] [1] : tensor<4xi1> -> memref<32xi1, strided<[1], offset: ?>>
+  xtile.return
+}
+
+// -----
+
+// CHECK-LABEL: xtile.entry_func @i1_gather(
+// CHECK-SAME:    %[[IN:[^:]+]]: memref<16x8xi8>,
+// CHECK-SAME:    %[[IDX:[^:]+]]: memref<4xi32>,
+// CHECK-SAME:    %[[OUT:[^:]+]]: memref<4x4x1x4xi8>,
+// CHECK-SAME:    %[[PID:[^:]+]]: index)
+xtile.entry_func @i1_gather(
+    %in: memref<16x8xi1>,
+    %idx: memref<4xi32>,
+    %out: memref<4x4x1x4xi1>,
+    %pid: index) {
+  %c0 = arith.constant 0 : index
+  // CHECK-NOT: builtin.unrealized_conversion_cast
+  // CHECK-DAG: %[[ZERO:.*]] = arith.constant dense<0> : tensor<4x4x1x4xi8>
+  // CHECK: %[[TIDX:.*]] = xtile.extract %[[IDX]][%{{.*}}] [4] [1]
+  // CHECK: %[[LOAD:.*]] = xtile.gather %[[IN]][%[[TIDX]], %[[PID]] : tensor<4xi32>, index]
+  // CHECK-SAME: <strides = [1, 1], batch_bounds = [3, 4], index_batch_dims = [1], window_dims = [1], window_steps = [1]>
+  // CHECK-SAME: : memref<16x8xi8> -> tensor<4x4x1x4xi8>
+  // CHECK: %[[CMP:.*]] = arith.cmpi ne, %[[LOAD]], %[[ZERO]] : tensor<4x4x1x4xi8>
+  // CHECK: %[[EXT:.*]] = arith.extui %[[CMP]] : tensor<4x4x1x4xi1> to tensor<4x4x1x4xi8>
+  // CHECK: xtile.insert %[[EXT]] into %[[OUT]]
+  %tidx = xtile.extract %idx[%c0] [4] [1] : memref<4xi32> -> tensor<4xi32>
+  %tile = xtile.gather %in[%tidx, %pid : tensor<4xi32>, index] <
+    strides = [1, 1],
+    batch_bounds = [3, 4],
+    index_batch_dims = [1],
+    window_dims = [1],
+    window_steps = [1]
+  > : memref<16x8xi1> -> tensor<4x4x1x4xi1>
+  xtile.insert %tile into %out[%c0, %c0, %c0, %c0] [4, 4, 1, 4] [1, 1, 1, 1]
+    : tensor<4x4x1x4xi1> -> memref<4x4x1x4xi1>
+  xtile.return
+}
+
+// -----
+
+func.func @unlegalized_func_arg_i1_gather(
+    %in: memref<16xi1>, %off: index) -> tensor<4x4xi1> {
+  // expected-error @+1 {{'xtile.gather' op failed to legalize i1 gather}}
+  %tile = xtile.gather %in[%off : index] <
+    strides = [1],
+    batch_bounds = [3],
+    window_dims = [0],
+    window_steps = [1]
+  > : memref<16xi1> -> tensor<4x4xi1>
+  return %tile : tensor<4x4xi1>
 }

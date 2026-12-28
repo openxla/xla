@@ -23,6 +23,8 @@ limitations under the License.
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
+#include "xla/backends/gpu/hlo/utils/hlo_utils.h"
 #include "xla/backends/gpu/runtime/execution_stream_id.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -31,8 +33,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/service/collective_ops_utils.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/side_effect_util.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
@@ -61,9 +61,7 @@ bool IsLocalityAnnotation(absl::string_view annotation) {
 
 bool HasStreamAnnotation(const HloInstruction* instr,
                          absl::string_view annotation) {
-  auto it = instr->frontend_attributes().map().find(kXlaStreamAnnotationAttr);
-  return it != instr->frontend_attributes().map().end() &&
-         it->second == annotation;
+  return instr->get_frontend_attribute(kXlaStreamAnnotationAttr) == annotation;
 }
 
 bool IsMatchingLocalityAsyncPair(const HloInstruction* instr,
@@ -208,9 +206,7 @@ static absl::StatusOr<bool> AsynchronizeInstruction(HloInstruction* instr) {
           "Locality-domain stream annotation requires an existing kCall; got ",
           HloOpcodeString(instr->opcode()), " on ", instr->name()));
     }
-    auto inlineable_it = instr->frontend_attributes().map().find("inlineable");
-    if (inlineable_it == instr->frontend_attributes().map().end() ||
-        inlineable_it->second != "false") {
+    if (instr->get_frontend_attribute("inlineable") != "false") {
       return absl::InvalidArgumentError(absl::StrCat(
           "Locality-domain stream annotation requires a non-inlineable kCall "
           "with inlineable=\"false\": ",

@@ -30,15 +30,6 @@ package_group(
 )
 
 cc_library(
-    name = "device_spec",
-    hdrs = ["device_spec.h"],
-    deps = [
-        "//xla/stream_executor:device_description",
-        "//xla/tsl/platform:logging",
-    ],
-)
-
-cc_library(
     name = "kernel_emitter",
     hdrs = ["kernel_emitter.h"],
     deps = [
@@ -219,7 +210,7 @@ cc_library(
         "//xla/codegen/intrinsic:erf",
         "//xla/codegen/intrinsic:fpext",
         "//xla/codegen/intrinsic:fptrunc",
-        "//xla/codegen/intrinsic:log1p",
+        "//xla/codegen/intrinsic:intrinsic_list",
         "//xla/codegen/intrinsic:rsqrt",
         "//xla/codegen/intrinsic:string_interner",
         "//xla/codegen/intrinsic:tanh",

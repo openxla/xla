@@ -22,6 +22,7 @@ limitations under the License.
 #include <cstdint>
 
 #include "absl/status/status.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -70,6 +71,16 @@ CodegenDecision IsTritonSupportedInstructionForFusion(
 // This function has the same caveats as `IsTritonSupportedInstruction` as
 // defined in the present namespace.
 CodegenDecision IsTritonSupportedComputation(
+    const HloComputation& computation,
+    const se::GpuComputeCapability& gpu_compute_capability);
+
+// Same as `IsTritonSupportedComputation`, except it uses
+// `IsTritonSupportedInstructionForFusion` instead of
+// `IsTritonSupportedInstruction` to check instructions directly in
+// `computation` (nested `to_apply()` computations of ops such as `reduce`,
+// `scan`, `all-reduce`, and `reduce-scatter` still use the non-fusion check).
+// TODO(b/593322743): Remove alongside `IsTritonSupportedInstructionForFusion`.
+CodegenDecision IsTritonSupportedFusionComputation(
     const HloComputation& computation,
     const se::GpuComputeCapability& gpu_compute_capability);
 

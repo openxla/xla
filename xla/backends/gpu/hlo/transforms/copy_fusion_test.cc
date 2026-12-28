@@ -27,15 +27,16 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/ir/hlo_sharding.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/pattern_matcher_gmock.h"
 #include "xla/literal_util.h"
-#include "xla/service/gpu/gpu_device_info_for_tests.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/device_description.pb.h"
+#include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
@@ -413,11 +414,12 @@ TEST_F(CopyFusionTest, CopyFusionWithDynamicUpdateSliceNotInplace) {
   SCOPED_TRACE(module->ToString());
   const HloInstruction* root = module->entry_computation()->root_instruction();
   const HloInstruction* fusion = nullptr;
-  ASSERT_THAT(root, GmockMatch(m::Tuple(m::GetTupleElement(m::Fusion(&fusion)),
-                                        m::GetTupleElement())));
-  EXPECT_THAT(
-      fusion->fused_expression_root(),
-      GmockMatch(m::Tuple(m::DynamicUpdateSlice(), m::Negate(), m::Copy())));
+  ASSERT_THAT(root, GmockMatch(m::Tuple(
+                        m::Bitcast(m::GetTupleElement(m::Fusion(&fusion))),
+                        m::GetTupleElement())));
+  EXPECT_THAT(fusion->fused_expression_root(),
+              GmockMatch(m::Tuple(m::DynamicUpdateSlice(), m::Negate(),
+                                  m::Copy(m::DynamicUpdateSlice()))));
 }
 
 TEST_F(CopyFusionTest, CopyFusionTransposeAndThreeCopies) {
@@ -696,10 +698,111 @@ TEST_F(CopyFusionTest, CopyFusionBitcastConvertSameBitwidthIsFused) {
   EXPECT_TRUE(changed);
   const HloInstruction* root = module->entry_computation()->root_instruction();
   const HloInstruction* fusion = nullptr;
-  ASSERT_THAT(root, GmockMatch(m::Tuple(m::GetTupleElement(m::Fusion(&fusion)),
-                                        m::GetTupleElement())));
+  ASSERT_THAT(
+      root, GmockMatch(m::Tuple(m::GetTupleElement(m::Fusion(&fusion)),
+                                m::Bitcast(m::GetTupleElement(m::Fusion())))));
   EXPECT_THAT(fusion->fused_expression_root(),
-              GmockMatch(m::Tuple(m::Negate(), m::Copy(m::Bitcast()))));
+              GmockMatch(m::Tuple(m::Negate(), m::Copy(m::Negate()))));
+}
+
+TEST_F(CopyFusionTest, CopyFusionBitcastClearsIncompatibleShardingOnFusedCopy) {
+  ASSERT_OK_AND_ASSIGN(
+      auto module, ParseAndReturnVerifiedModule(absl::StrCat(kModulePrefix, R"(
+    fused_computation {
+      p0 = f32[16,32]{1,0} parameter(0)
+      ROOT neg = f32[16,32]{1,0} negate(p0)
+    }
+
+    ENTRY main {
+      p0 = f32[16,32]{1,0} parameter(0)
+      fusion = f32[16,32]{1,0} fusion(p0), kind=kLoop, calls=fused_computation
+      bitcast = f32[512]{0} bitcast(fusion)
+      copy = f32[512]{0} copy(bitcast), sharding={devices=[2]<=[2]}
+      ROOT t = (f32[16,32]{1,0}, f32[512]{0}) tuple(fusion, copy)
+    })")));
+  ASSERT_OK_AND_ASSIGN(bool changed, cf_.Run(module.get()));
+  EXPECT_TRUE(changed);
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  const HloInstruction* fusion = nullptr;
+  ASSERT_THAT(root,
+              GmockMatch(m::Tuple(m::GetTupleElement(m::Fusion(&fusion)),
+                                  m::Bitcast(m::GetTupleElement(m::Fusion()))
+                                      .WithSharding("{devices=[2]<=[2]}"))));
+  const HloInstruction* fused_copy = nullptr;
+  ASSERT_THAT(
+      fusion->fused_expression_root(),
+      GmockMatch(m::Tuple(m::Negate(), m::Copy(&fused_copy, m::Negate()))));
+  EXPECT_FALSE(fused_copy->has_sharding());
+}
+
+TEST_F(CopyFusionTest, CopyFusionShardedBitcastPropagatesCopySharding) {
+  ASSERT_OK_AND_ASSIGN(
+      auto module, ParseAndReturnVerifiedModule(absl::StrCat(kModulePrefix, R"(
+    fused_computation {
+      p0 = f32[16,32]{1,0} parameter(0)
+      ROOT neg = f32[16,32]{1,0} negate(p0)
+    }
+
+    ENTRY main {
+      p0 = f32[16,32]{1,0} parameter(0)
+      fusion = f32[16,32]{1,0} fusion(p0), kind=kLoop, calls=fused_computation
+      bitcast.1 = f32[512]{0} bitcast(fusion), sharding={replicated}
+      copy.1 = f32[512]{0} copy(bitcast.1), sharding={devices=[2]<=[2]}
+      bitcast.2 = f32[512]{0} bitcast(fusion), sharding={replicated}
+      copy.2 = f32[512]{0} copy(bitcast.2)
+      ROOT t = (f32[512]{0}, f32[512]{0}) tuple(copy.1, copy.2)
+    })")));
+  ASSERT_OK_AND_ASSIGN(bool changed, cf_.Run(module.get()));
+  EXPECT_TRUE(changed);
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  const HloInstruction* sharded_bitcast = nullptr;
+  const HloInstruction* unsharded_bitcast = nullptr;
+  ASSERT_THAT(
+      root,
+      GmockMatch(m::Tuple(
+          m::Bitcast(&sharded_bitcast, m::GetTupleElement(m::Fusion())),
+          m::Bitcast(&unsharded_bitcast, m::GetTupleElement(m::Fusion())))));
+  EXPECT_FALSE(unsharded_bitcast->has_sharding());
+  ASSERT_TRUE(sharded_bitcast->has_sharding());
+  EXPECT_EQ(sharded_bitcast->sharding().ToString(), "{devices=[2]<=[2]}");
+}
+
+TEST_F(CopyFusionTest, CopyFusionSkipsBitcastWithControlDependency) {
+  ASSERT_OK_AND_ASSIGN(
+      auto module, ParseAndReturnVerifiedModule(absl::StrCat(kModulePrefix, R"(
+    fused_computation {
+      p0 = f32[16,32]{1,0} parameter(0)
+      ROOT neg = f32[16,32]{1,0} negate(p0)
+    }
+
+    ENTRY main {
+      p0 = f32[16,32]{1,0} parameter(0)
+      fusion = f32[16,32]{1,0} fusion(p0), kind=kLoop, calls=fused_computation
+      bitcast = s32[16,32]{1,0} bitcast(fusion), control-predecessors={p0}
+      copy = s32[16,32]{1,0} copy(bitcast)
+      ROOT t = (f32[16,32]{1,0}, s32[16,32]{1,0}) tuple(fusion, copy)
+    })")));
+  ASSERT_OK_AND_ASSIGN(bool changed, cf_.Run(module.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(CopyFusionTest, CopyFusionSkipsRootBitcast) {
+  set_verifier_layout_sensitive(true);
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(
+                                        absl::StrCat(kModulePrefix, R"hlo(
+    fused_computation {
+      p0 = f32[16,32]{1,0} parameter(0)
+      ROOT neg = f32[16,32]{1,0} negate(p0)
+    }
+
+    ENTRY main {
+      p0 = f32[16,32]{1,0} parameter(0)
+      fusion = f32[16,32]{1,0} fusion(p0), kind=kLoop, calls=fused_computation
+      ROOT bitcast = s32[16,32]{1,0} bitcast(fusion)
+      copy = s32[16,32]{1,0} copy(bitcast)
+    })hlo")));
+  ASSERT_OK_AND_ASSIGN(bool changed, cf_.Run(module.get()));
+  EXPECT_FALSE(changed);
 }
 
 TEST_F(CopyFusionTest, CopyFusionBitcastConvertDifferentBitwidthIsNotFused) {
@@ -716,6 +819,79 @@ TEST_F(CopyFusionTest, CopyFusionBitcastConvertDifferentBitwidthIsNotFused) {
       bitcast = s8[16,32,4]{2,1,0} bitcast(fusion)
       copy = s8[16,32,4]{2,1,0} copy(bitcast)
       ROOT t = (f32[16,32]{1,0}, s8[16,32,4]{2,1,0}) tuple(fusion, copy)
+    })")));
+  ASSERT_OK_AND_ASSIGN(bool changed, cf_.Run(module.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(CopyFusionTest, CopyFusionSkipsMofWithWholeTupleUser) {
+  ASSERT_OK_AND_ASSIGN(
+      auto module, ParseAndReturnVerifiedModule(absl::StrCat(kModulePrefix, R"(
+    fused_computation {
+      p0 = f32[16,32]{1,0} parameter(0)
+      neg.0 = f32[16,32]{1,0} negate(p0)
+      neg.1 = f32[16,32]{1,0} negate(neg.0)
+      ROOT tuple = (f32[16,32]{1,0}, f32[16,32]{1,0}) tuple(neg.0, neg.1)
+    }
+
+    ENTRY entry {
+      p0 = f32[16,32]{1,0} parameter(0)
+      fusion = (f32[16,32]{1,0}, f32[16,32]{1,0}) fusion(p0), kind=kLoop, calls=fused_computation
+      gte.0 = f32[16,32]{1,0} get-tuple-element(fusion), index=0
+      copy.0 = f32[16,32]{1,0} copy(gte.0)
+      ROOT root = ((f32[16,32]{1,0}, f32[16,32]{1,0}), f32[16,32]{1,0}) tuple(fusion, copy.0)
+    })")));
+  ASSERT_OK_AND_ASSIGN(bool changed, cf_.Run(module.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(CopyFusionTest, CopyFusionSkipsRootFusion) {
+  ASSERT_OK_AND_ASSIGN(
+      auto module, ParseAndReturnVerifiedModule(absl::StrCat(kModulePrefix, R"(
+    fused_computation {
+      p0 = f32[16,32]{1,0} parameter(0)
+      ROOT neg = f32[16,32]{1,0} negate(p0)
+    }
+
+    ENTRY entry {
+      p0 = f32[16,32]{1,0} parameter(0)
+      ROOT fusion = f32[16,32]{1,0} fusion(p0), kind=kLoop, calls=fused_computation
+      copy = f32[16,32]{1,0} copy(fusion)
+    })")));
+  ASSERT_OK_AND_ASSIGN(bool changed, cf_.Run(module.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(CopyFusionTest, CopyFusionSkipsFusionWithOutputToOperandAliasing) {
+  ASSERT_OK_AND_ASSIGN(
+      auto module, ParseAndReturnVerifiedModule(absl::StrCat(kModulePrefix, R"(
+    fused_computation {
+      p0 = f32[16,32]{1,0} parameter(0)
+      ROOT neg = f32[16,32]{1,0} negate(p0)
+    }
+
+    ENTRY entry {
+      p0 = f32[16,32]{1,0} parameter(0)
+      fusion = f32[16,32]{1,0} fusion(p0), kind=kLoop, output_to_operand_aliasing={{}: (0, {})}, calls=fused_computation
+      copy = f32[16,32]{1,0} copy(fusion)
+      ROOT root = (f32[16,32]{1,0}, f32[16,32]{1,0}) tuple(fusion, copy)
+    })")));
+  ASSERT_OK_AND_ASSIGN(bool changed, cf_.Run(module.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(CopyFusionTest, CopyFusionSkipsNonMofTupleFusion) {
+  ASSERT_OK_AND_ASSIGN(
+      auto module, ParseAndReturnVerifiedModule(absl::StrCat(kModulePrefix, R"(
+    fused_computation {
+      ROOT p0 = (f32[16,32]{1,0}, f32[16,32]{1,0}) parameter(0)
+    }
+
+    ENTRY entry {
+      p0 = (f32[16,32]{1,0}, f32[16,32]{1,0}) parameter(0)
+      fusion = (f32[16,32]{1,0}, f32[16,32]{1,0}) fusion(p0), kind=kLoop, calls=fused_computation
+      gte = f32[16,32]{1,0} get-tuple-element(fusion), index=0
+      ROOT copy = f32[16,32]{1,0} copy(gte)
     })")));
   ASSERT_OK_AND_ASSIGN(bool changed, cf_.Run(module.get()));
   EXPECT_FALSE(changed);

@@ -35,7 +35,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/runtime/buffer_use.h"
 #include "xla/runtime/execution_graph.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/stream_executor/command_buffer.h"
 #include "xla/tsl/lib/gtl/int_type.h"
 
@@ -123,7 +123,9 @@ class CommandExecutor {
   // Records command creation into the command buffer. Command buffer must be
   // in create state. The next command sequence recorded into the same command
   // buffer must use returned commands as dependencies, to guarantee that it is
-  // correctly ordered after this command sequence.
+  // correctly ordered after this command sequence. If this executor contains no
+  // commands, `dependencies` is returned unchanged so subsequent executors
+  // remain ordered after predecessors.
   //
   // This Record function allows multiple CommandExecutor to be recorded into a
   // single command buffer. e.g. we can have Executor A, B, C to be recorded
@@ -240,8 +242,9 @@ class CommandExecutor {
   // Returns dependencies of the command with the given id.
   std::vector<const se::CommandBuffer::Command*> Dependencies(
       const Command::RecordParams& record_params,
-      se::CommandBuffer* command_buffer, CommandId id,
-      RecordId record_id) const;
+      se::CommandBuffer* command_buffer, CommandId id, RecordId record_id,
+      absl::Span<const se::CommandBuffer::Command* const> external_dependencies)
+      const;
 
   SynchronizationMode synchronization_mode_;
   CommandSequence commands_;

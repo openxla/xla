@@ -21,8 +21,6 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "absl/algorithm/container.h"
-#include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -66,7 +64,6 @@ limitations under the License.
 #include "xla/runtime/work_item.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/llvm_ir/llvm_util.h"
-#include "xla/service/shaped_slice.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/tsl/platform/errors.h"
@@ -84,7 +81,7 @@ DynamicUpdateSliceKernelEmitter::DynamicUpdateSliceKernelEmitter(
     const HloFusionSpec& fusion_spec, const BufferAssignment* buffer_assignment,
     KernelArguments::BufferAlignment buffer_alignment,
     WorkDimensions work_dimensions, absl::string_view entry_function_name,
-    BackendKind backend_kind)
+    BackendKind backend_kind, KernelArguments::Options kernel_arguments_options)
     : mlir_context_(mlir_context),
       fusion_(fusion),
       fusion_spec_(fusion_spec),
@@ -94,7 +91,8 @@ DynamicUpdateSliceKernelEmitter::DynamicUpdateSliceKernelEmitter(
       buffer_alignment_(std::move(buffer_alignment)),
       work_dimensions_(std::move(work_dimensions)),
       entry_function_name_(entry_function_name),
-      backend_kind_(backend_kind) {}
+      backend_kind_(backend_kind),
+      kernel_arguments_options_(kernel_arguments_options) {}
 
 absl::StatusOr<DynamicUpdateSliceKernelEmitter::KernelDefinition>
 DynamicUpdateSliceKernelEmitter::EmitKernelDefinition() {
@@ -109,7 +107,8 @@ DynamicUpdateSliceKernelEmitter::EmitKernelDefinition() {
   ABSL_ASSIGN_OR_RETURN(
       mlir::func::FuncOp entry_func,
       emitters::EmitKernelApi(*module, fusion_, buffer_assignment_,
-                              buffer_alignment_, entry_function_name_));
+                              buffer_alignment_, entry_function_name_,
+                              kernel_arguments_options_));
   SetBackendKind(&mlir_context_, entry_func, backend_kind_);
 
   emitters::PartitionedComputations computations(
@@ -121,7 +120,10 @@ DynamicUpdateSliceKernelEmitter::EmitKernelDefinition() {
   ABSL_RETURN_IF_ERROR(
       EmitEntryFunction(computations, call_targets, entry_func, fusion_));
 
-  ABSL_ASSIGN_OR_RETURN(auto kernel_spec, GetKernelSpec());
+  ABSL_ASSIGN_OR_RETURN(
+      KernelSpec kernel_spec,
+      GetKernelSpec(entry_function_name_, fusion_, buffer_assignment_,
+                    work_dimensions_, kernel_arguments_options_));
 
   return KernelDefinition(std::move(kernel_spec),
                           MlirKernelSource(std::move(module)));
@@ -146,50 +148,6 @@ IndexingMap DynamicUpdateSliceKernelEmitter::ComputeWorkItemIdToOutputIndexing(
     MLIRContext* mlir_context) {
   return GetDefaultWorkItemIndexingMap(work_dimensions, update_shape,
                                        mlir_context);
-}
-
-absl::StatusOr<KernelSpec> DynamicUpdateSliceKernelEmitter::GetKernelSpec()
-    const {
-  if (buffer_assignment_ == nullptr) {
-    return KernelSpec(entry_function_name_, work_dimensions_,
-                      KernelSpec::Buffers(), KernelSpec::Buffers(),
-                      absl::flat_hash_set<int64_t>());
-  }
-
-  KernelSpec::Buffers result_buffers;
-  for (ShapeUtil::IndexedShape& indexed :
-       ShapeUtil::GetLeafShapes(fusion_.shape())) {
-    ABSL_ASSIGN_OR_RETURN(
-        BufferAllocation::Slice slice,
-        buffer_assignment_->GetUniqueSlice(&fusion_, indexed.index));
-    result_buffers.push_back({slice, indexed.shape});
-  }
-
-  KernelSpec::Buffers argument_buffers;
-  absl::flat_hash_set<int64_t> invariant_arguments;
-  int64_t operand_index = 0;
-  for (HloInstruction* operand : fusion_.operands()) {
-    for (auto& indexed : ShapeUtil::GetLeafShapes(operand->shape())) {
-      ABSL_ASSIGN_OR_RETURN(
-          BufferAllocation::Slice slice,
-          buffer_assignment_->GetUniqueSlice(operand, indexed.index));
-
-      bool invariant = absl::c_none_of(
-          result_buffers, [&slice](const ShapedSlice& result_slice) {
-            return result_slice.slice.OverlapsWith(slice);
-          });
-      if (invariant) {
-        invariant_arguments.insert(operand_index);
-      }
-
-      argument_buffers.push_back({slice, indexed.shape});
-      ++operand_index;
-    }
-  }
-
-  return KernelSpec(entry_function_name_, work_dimensions_,
-                    std::move(argument_buffers), std::move(result_buffers),
-                    std::move(invariant_arguments));
 }
 
 absl::Status DynamicUpdateSliceKernelEmitter::EmitEntryFunction(

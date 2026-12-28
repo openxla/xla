@@ -289,6 +289,69 @@ int64_t HloCostAnalysis::FusionParameterReadBytes(
     }
     return 0;
   };
+  auto handle_pad = [this](const HloInstruction* hlo, const HloInstruction* pad,
+                           bool& seen_trivial_user) -> int64_t {
+    if (hlo != pad->operand(0) || pad->IsRoot() || pad->users().empty() ||
+        !hlo->shape().is_static()) {
+      if (!seen_trivial_user) {
+        seen_trivial_user = true;
+        return GetShapeSize(hlo->shape());
+      }
+      return 0;
+    }
+    int64_t pad_read_bytes = 0;
+    const PaddingConfig& config = pad->padding_config();
+    const int64_t rank = hlo->shape().dimensions().size();
+    const int64_t input_size = GetShapeSize(hlo->shape());
+    for (const HloInstruction* pad_user : pad->users()) {
+      if (pad_user->opcode() == HloOpcode::kSlice &&
+          pad_user->shape().is_static()) {
+        Shape read_shape = hlo->shape();
+        if (read_shape.has_layout()) {
+          read_shape.mutable_layout()->clear_split_configs();
+        }
+        bool empty_overlap = false;
+        for (int64_t d = 0; d < rank; ++d) {
+          const int64_t input_dim = hlo->shape().dimensions(d);
+          const PaddingConfig::PaddingConfigDimension& dim_cfg =
+              config.dimensions(d);
+          const int64_t low = dim_cfg.edge_padding_low();
+          const int64_t interior = dim_cfg.interior_padding();
+          const int64_t interior_span =
+              input_dim == 0 ? 0 : (input_dim - 1) * (interior + 1) + 1;
+          const int64_t overlap_start =
+              std::max<int64_t>(pad_user->slice_starts(d), low);
+          const int64_t overlap_limit =
+              std::min<int64_t>(pad_user->slice_limits(d), low + interior_span);
+          if (overlap_start >= overlap_limit) {
+            empty_overlap = true;
+            break;
+          }
+          const int64_t overlap_len = overlap_limit - overlap_start;
+          // Upper bound on elements read (ignores stride and interior phase
+          // alignment).
+          const int64_t read_dim = std::min({
+              CeilOfRatio(overlap_len, pad_user->slice_strides(d)),
+              CeilOfRatio(overlap_len, interior + 1),
+              input_dim,
+              pad_user->shape().dimensions(d),
+          });
+          read_shape.set_dimensions(d, read_dim);
+        }
+        if (!empty_overlap) {
+          pad_read_bytes += std::min({GetShapeSize(read_shape), input_size,
+                                      GetShapeSize(pad_user->shape())});
+        }
+      } else {
+        if (!seen_trivial_user) {
+          seen_trivial_user = true;
+          return input_size;
+        }
+        return 0;
+      }
+    }
+    return pad_read_bytes;
+  };
   int64_t size = 0;
   bool seen_trivial_user = false;
   for (const HloInstruction* user : hlo->users()) {
@@ -333,6 +396,9 @@ int64_t HloCostAnalysis::FusionParameterReadBytes(
         break;
       case HloOpcode::kDynamicUpdateSlice:
         size += handle_dynamic_update_slice(hlo, user, seen_trivial_user);
+        break;
+      case HloOpcode::kPad:
+        size += handle_pad(hlo, user, seen_trivial_user);
         break;
       case HloOpcode::kBroadcast:
       case HloOpcode::kReshape:
@@ -1756,13 +1822,18 @@ HloCostAnalysis::ProcessSubcomputation(HloComputation* computation) {
 
   ScopedTraversalState scoped_state(this);
 
-  // Reserve flat_hash_map buckets for existing plus new entries (visit_state_
-  // is keyed by unique_id(), not indexed by ID).
+  // Only reserve when capacity is actually insufficient; calling reserve()
+  // unconditionally after erasing `computation`'s entries above forces Swiss
+  // table rehashes when tombstones lowered `growth_left`.
   const size_t target_size =
       hlo_properties_.size() + computation->instruction_count();
-  ReserveVisitStates(static_cast<int>(
-      std::min<size_t>(target_size, std::numeric_limits<int>::max())));
-  hlo_properties_.reserve(target_size);
+  if (VisitStateCapacity() < target_size) {
+    ReserveVisitStates(static_cast<int>(
+        std::min<size_t>(target_size, std::numeric_limits<int>::max())));
+  }
+  if (hlo_properties_.capacity() < target_size) {
+    hlo_properties_.reserve(target_size);
+  }
 
   ABSL_RETURN_IF_ERROR(computation->Accept(this));
   Properties result = properties_sum_;

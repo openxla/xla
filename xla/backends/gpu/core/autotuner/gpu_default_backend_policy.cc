@@ -21,9 +21,10 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/status/statusor.h"
-#include "xla/backends/core/autotuner/backends.pb.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
-#include "xla/codegen/tiling/tiling_util.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
+#include "xla/core/autotuner/backends.pb.h"
+#include "xla/hlo/analysis/tiling/tiling_util.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -61,9 +62,9 @@ bool IsSlowLoopTransposeFusion(const HloFusionInstruction& fusion) {
   // We use the normalized logical transpose shape so it should be enough to
   // check that the minormost dimension's index within the result is smaller
   // than rank - 2, and that the new minormost dimension is swapped with it.
-  absl::StatusOr<ShapeUtil::NormalizedTranspose> normalized =
-      ShapeUtil::GetNormalizedLogicalTransposeShape(
-          root->operand(0)->shape(), root->shape(), root->dimensions());
+  absl::StatusOr<NormalizedTranspose> normalized =
+      GetNormalizedLogicalTransposeShape(root->operand(0)->shape(),
+                                         root->shape(), root->dimensions());
   if (!normalized.ok()) {
     return false;
   }

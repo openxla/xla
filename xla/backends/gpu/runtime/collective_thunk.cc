@@ -26,6 +26,7 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/base/call_once.h"
+#include "absl/base/casts.h"
 #include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
@@ -37,8 +38,10 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "tsl/profiler/lib/scoped_annotation.h"
 #include "xla/backends/gpu/collectives/gpu_clique_key.h"
+#include "xla/backends/gpu/collectives/gpu_communicator.h"
 #include "xla/backends/gpu/runtime/annotation.h"
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
+#include "xla/backends/gpu/runtime/collective_config.h"
 #include "xla/backends/gpu/runtime/collective_execution.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/backends/gpu/runtime/collective_thunk.pb.h"
@@ -47,7 +50,6 @@ limitations under the License.
 #include "xla/core/collectives/communicator.h"
 #include "xla/core/collectives/rank_id.h"
 #include "xla/debug_options_flags.h"
-#include "xla/hlo/ir/collective_op_group_mode.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/layout.h"
@@ -64,6 +66,7 @@ limitations under the License.
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/command_buffer.h"
+#include "xla/stream_executor/event.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
@@ -128,106 +131,6 @@ ShapeIndex GetCollectiveResultShapeIndex(const HloInstruction* collective,
 }
 
 }  // namespace
-
-// Returns if the collective communication operation is degenerate because all
-// the groups formed by the operation are singleton. A given op can be
-// degenerate under several conditions, corresponding to the modes supported
-// in GetParticipatingDevices().
-//   1. no channel id, use_global_device_ids = false:
-//         degenerate if replica_groups are singleton, or groups empty and
-//         replica_count == 1.
-//   2. channel_id is set, use_global_device_ids = false:
-//         degenerate if replica_groups are singleton and num_partitions == 1,
-//         or groups empty and num_replicas == 1 && num_partitions == 1.
-//   3. channel_id is set, use_global_device_ids = true (flattened-ids):
-//         degenerate if replica_groups are singleton (groups cannot be empty).
-//   4. no channel_id, no use_global_device_ids:
-//         identical to 1.
-//   5. channel_id is set, no use_global_device_ids:
-//         degenerate if replica_groups are singleton or group empty and
-//         num_partitions == 1 (since replica groups contain partition ids).
-//
-bool CollectiveConfig::IsDegenerate(int64_t replica_count,
-                                    int64_t partition_count) const {
-  bool groups_empty = replica_groups.empty();
-
-  // check if all replica_groups are singleton. If not, then the operation is
-  // not degenerate.
-  bool all_groups_singleton =
-      !groups_empty &&
-      absl::c_all_of(replica_groups, [](const ReplicaGroup& group) {
-        return group.replica_ids_size() == 1;
-      });
-
-  switch (group_mode) {
-    case CollectiveOpGroupMode::COLLECTIVE_OP_GROUP_MODE_CROSS_REPLICA:
-      return all_groups_singleton || (groups_empty && replica_count == 1);
-    case CollectiveOpGroupMode::COLLECTIVE_OP_GROUP_MODE_CROSS_PARTITION:
-      return all_groups_singleton || (groups_empty && partition_count == 1);
-    case CollectiveOpGroupMode::
-        COLLECTIVE_OP_GROUP_MODE_CROSS_REPLICA_AND_PARTITION:
-      return (all_groups_singleton && partition_count == 1) ||
-             (groups_empty && replica_count == 1 && partition_count == 1);
-    case CollectiveOpGroupMode::COLLECTIVE_OP_GROUP_MODE_FLATTENED_ID:
-      CHECK(!groups_empty)
-          << "replica groups cannot be empty if use_global_device_ids = true";
-      return all_groups_singleton;
-    default:
-      CHECK(0) << "Invalid collective op mode";
-      return false;
-  }
-}
-
-CollectiveConfigProto CollectiveConfig::ToProto() const {
-  CollectiveConfigProto proto;
-
-  proto.mutable_operand_element_type()->Assign(operand_element_type.begin(),
-                                               operand_element_type.end());
-  proto.mutable_replica_groups()->Assign(replica_groups.begin(),
-                                         replica_groups.end());
-
-  proto.set_group_mode(group_mode);
-  proto.set_use_symmetric_buffer(use_symmetric_buffer);
-
-  return proto;
-}
-
-CollectiveConfig CollectiveConfig::FromProto(
-    const CollectiveConfigProto& proto) {
-  CollectiveConfig config;
-
-  config.operand_element_type.reserve(proto.operand_element_type_size());
-  for (int element_type : proto.operand_element_type()) {
-    config.operand_element_type.push_back(
-        static_cast<PrimitiveType>(element_type));
-  }
-
-  config.replica_groups.assign(proto.replica_groups().begin(),
-                               proto.replica_groups().end());
-
-  config.group_mode = proto.group_mode();
-  config.use_symmetric_buffer = proto.use_symmetric_buffer();
-  return config;
-}
-
-CollectiveConfig GetCollectiveConfig(
-    const HloInstruction* hlo, std::optional<bool> use_global_device_ids) {
-  CollectiveConfig config;
-  config.operand_element_type.reserve(hlo->operands().size());
-  for (const HloInstruction* operand : hlo->operands()) {
-    config.operand_element_type.push_back(operand->shape().element_type());
-  }
-  config.replica_groups = hlo->replica_groups();
-
-  config.group_mode = GetCollectiveOpGroupMode(hlo->channel_id().has_value(),
-                                               use_global_device_ids)
-                          .value();
-
-  config.use_symmetric_buffer =
-      hlo->GetModule() && IsNcclSymmetricBuffersEnabledForCollective(
-                              hlo, hlo->GetModule()->config().debug_options());
-  return config;
-}
 
 CollectiveThunk::CollectiveThunk(Kind kind, ThunkInfo thunk_info,
                                  std::vector<Buffer> buffers,
@@ -511,8 +414,10 @@ absl::StatusOr<const se::CommandBuffer::Command*> CollectiveThunk::Record(
                       std::holds_alternative<RecordUpdate>(record_action)
                           ? GetInstructionAnnotation(profile_annotation())
                           : std::nullopt;
-                  return RunCollective(execute_params, clique_key, *stream,
-                                       comm);
+                  ExecuteParams record_execute_params = execute_params;
+                  record_execute_params.launch_ordering = nullptr;
+                  return RunCollective(record_execute_params, clique_key,
+                                       *stream, comm);
                 }));
         return absl::OkStatus();
       }));
@@ -573,6 +478,74 @@ absl::Status IsValidOperand(Shape shape, Thunk::Kind reduction_op) {
         primitive_util::LowercasePrimitiveTypeName(shape.element_type())));
   }
   return absl::OkStatus();
+}
+
+absl::StatusOr<bool> CollectiveThunk::CommSupportsLaunchCompletion(
+    const ExecuteParams& params, absl::Span<const Buffer> buffers) const {
+  if (absl::c_none_of(buffers,
+                      [](const Buffer& b) { return b.element_count > 0; })) {
+    return false;
+  }
+  ABSL_ASSIGN_OR_RETURN(GpuCliqueKey clique_key, GetCliqueKey(params));
+  ABSL_ASSIGN_OR_RETURN(
+      Communicator * comm,
+      params.collective_cliques->GetComm(
+          clique_key, params.collective_params->global_device_id));
+  auto* gpu_comm = absl::down_cast<GpuCommunicator*>(comm);
+  ABSL_ASSIGN_OR_RETURN(int32_t num_ranks, comm->NumRanks());
+  return num_ranks > 1 && gpu_comm->SupportsLaunchCompletion();
+}
+
+// The event must record after the last launch of this thunk. The launch order
+// inside one group is not the call order, so the event goes on one call that
+// launches alone after the group of the other calls.
+absl::Status LaunchInGroups(
+    GpuCommunicator& comm, absl::Span<const DeviceBufferPair> buffers,
+    absl::FunctionRef<absl::StatusOr<stream_executor::Event*>()>
+        take_launch_event,
+    absl::FunctionRef<absl::Status(int64_t, stream_executor::Event*)> launch) {
+  std::optional<int64_t> alone;  // the call that runs alone, with the event
+  auto others = [&]() -> absl::Status {
+    for (int64_t i = 0; i < buffers.size(); ++i) {
+      if (i != alone) {
+        ABSL_RETURN_IF_ERROR(launch(i, nullptr));
+      }
+    }
+    return absl::OkStatus();
+  };
+  if (buffers.empty()) {
+    return comm.GroupExecute(others).Await();
+  }
+  auto by_size = [](const DeviceBufferPair& a, const DeviceBufferPair& b) {
+    // Prefer non-zero-element buffers so `alone` never selects a zero-count
+    // call that NCCL skips without recording a launch-completion event.
+    if ((a.element_count > 0) != (b.element_count > 0)) {
+      return a.element_count == 0;
+    }
+    return a.source_buffer.size() < b.source_buffer.size();
+  };
+  int64_t max_idx = absl::c_max_element(buffers, by_size) - buffers.begin();
+  if (buffers[max_idx].element_count == 0) {
+    return comm.GroupExecute(others).Await();
+  }
+  ABSL_ASSIGN_OR_RETURN(int32_t num_ranks, comm.NumRanks());
+  if (num_ranks <= 1 || !comm.SupportsLaunchCompletion()) {
+    return comm.GroupExecute(others).Await();
+  }
+  ABSL_ASSIGN_OR_RETURN(stream_executor::Event * launch_event,
+                        take_launch_event());
+  // No event, launch the group directly.
+  if (launch_event == nullptr) {
+    return comm.GroupExecute(others).Await();
+  }
+  alone = max_idx;
+  // The other calls go first in their own group, skipped the alone call.
+  if (buffers.size() > 1) {
+    ABSL_RETURN_IF_ERROR(comm.GroupExecute(others).Await());
+  }
+  // The largest call goes alone.
+  return comm.GroupExecute([&] { return launch(*alone, launch_event); })
+      .Await();
 }
 
 }  // namespace xla::gpu

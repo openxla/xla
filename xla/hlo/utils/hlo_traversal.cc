@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 #include "xla/hlo/utils/hlo_traversal.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -25,6 +26,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/base/nullability.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/log/check.h"
@@ -81,32 +83,36 @@ void ResolveUsers(int64_t user_operand_index, const HloInstruction* user,
 
 const HloInstruction* ResolveOperand(const HloInstruction* operand,
                                      const HloFusionAdaptor& fusion_adaptor) {
-  // Deal with multi-output fusion operands, which are reached via a
-  // get-tuple-element op.
-  if (operand->opcode() == HloOpcode::kGetTupleElement &&
-      operand->operand(0)->opcode() == HloOpcode::kFusion) {
-    HloInstruction* root = operand->operand(0)->fused_expression_root();
-    if (root->opcode() == HloOpcode::kTuple &&
-        fusion_adaptor.ContainsInstruction(root)) {
-      return root->operand(operand->tuple_index());
-    }
+  switch (operand->opcode()) {
+    case HloOpcode::kGetTupleElement:
+      // Deal with multi-output fusion operands, which are reached via a
+      // get-tuple-element op.
+      if (operand->operand(0)->opcode() == HloOpcode::kFusion) {
+        HloInstruction* root = operand->operand(0)->fused_expression_root();
+        if (root->opcode() == HloOpcode::kTuple &&
+            fusion_adaptor.ContainsInstruction(root)) {
+          return root->operand(operand->tuple_index());
+        }
+      }
+      return operand;
+    case HloOpcode::kFusion:  // Not a nested fusion.
+      if (!fusion_adaptor.ContainsInstruction(operand) &&
+          fusion_adaptor.ContainsInstruction(
+              operand->fused_expression_root())) {
+        return operand->fused_expression_root();
+      }
+      return operand;
+    case HloOpcode::kParameter:
+      if (fusion_adaptor.ContainsInstruction(operand)) {
+        if (auto* fusion = operand->parent()->FusionInstruction()) {
+          return ResolveOperand(fusion->operand(operand->parameter_number()),
+                                fusion_adaptor);
+        }
+      }
+      return operand;
+    default:
+      return operand;
   }
-
-  if (!fusion_adaptor.ContainsInstruction(operand)) {
-    if (operand->opcode() == HloOpcode::kFusion &&  // Not a nested fusion.
-        fusion_adaptor.ContainsInstruction(operand->fused_expression_root())) {
-      return operand->fused_expression_root();
-    }
-    return operand;
-  }
-
-  if (operand->opcode() == HloOpcode::kParameter) {
-    if (auto* fusion = operand->parent()->FusionInstruction()) {
-      return ResolveOperand(fusion->operand(operand->parameter_number()),
-                            fusion_adaptor);
-    }
-  }
-  return operand;
 }
 }  // namespace
 
@@ -127,6 +133,11 @@ class HloFusionInstructionAdaptor {
       const = 0;
   // Returns the adapted instruction.
   virtual const HloInstruction& FusionInstruction() const = 0;
+  // Returns the wrapped fusion computation if this adaptor represents a single
+  // full fusion computation, or nullptr otherwise.
+  virtual const HloComputation* absl_nullable SingleComputation() const {
+    return nullptr;
+  }
   // Returns the single instruction or the instructions of the computations, in
   // post order.
   virtual absl::InlinedVector<HloInstructionAdaptor, 2>
@@ -238,6 +249,10 @@ class HloComputationFusion : public HloFusionInstructionAdaptor {
 
   const HloInstruction& FusionInstruction() const override {
     return *computation_->FusionInstruction();
+  }
+
+  const HloComputation* absl_nullable SingleComputation() const override {
+    return computation_;
   }
 
   absl::InlinedVector<HloInstructionAdaptor, 2> MakeInstructionPostOrder()
@@ -451,6 +466,13 @@ bool HloFusionAdaptor::ContainsInstruction(
   return absl::c_any_of(fusion_instructions_, [&](const auto& adaptor) {
     return adaptor->ContainsInstruction(instruction);
   });
+}
+
+const HloComputation* absl_nullable HloFusionAdaptor::SingleFusionComputation()
+    const {
+  return fusion_instructions_.size() == 1
+             ? fusion_instructions_[0]->SingleComputation()
+             : nullptr;
 }
 
 absl::InlinedVector<HloInstructionAdaptor, 2> HloFusionAdaptor::GetRoots()
@@ -733,25 +755,37 @@ void HloBfsTraversal(
     const std::function<TraversalResult(HloInstructionAdaptor node)>&
         visit_node,
     bool visit_operands) {
-  absl::flat_hash_set<HloInstructionAdaptor> visited;
-  std::queue<HloInstructionAdaptor> q;
+  absl::flat_hash_set<const HloInstruction*> visited;
+  absl::InlinedVector<HloInstructionAdaptor, 32> q;
+  size_t head = 0;
+  auto try_push = [&](const HloInstruction* instr) {
+    if (visited.insert(instr).second) {
+      q.emplace_back(*instr, &fusion);
+    }
+  };
   auto enqueue = [&](const HloInstructionAdaptor& node) {
-    const auto& adjacent_nodes =
+    if (visit_operands && node.opcode() != HloOpcode::kParameter) {
+      for (const HloInstruction* operand : node.instruction().operands()) {
+        const HloInstruction* resolved = ResolveOperand(operand, fusion);
+        if (fusion.ContainsInstruction(resolved)) {
+          try_push(resolved);
+        }
+      }
+      return;
+    }
+    const auto adjacent_nodes =
         visit_operands ? node.GetOperands() : node.GetUsers();
-    for (const auto& node : adjacent_nodes) {
-      if (fusion.ContainsInstruction(node) && visited.insert(node).second) {
-        q.push(node);
+    for (const auto& adj : adjacent_nodes) {
+      if (fusion.ContainsInstruction(adj)) {
+        try_push(&adj.instruction());
       }
     }
   };
-  for (auto root : roots) {
-    if (visited.insert(root).second) {
-      q.push(root);
-    }
+  for (const auto& root : roots) {
+    try_push(&root.instruction());
   }
-  while (!q.empty()) {
-    HloInstructionAdaptor node = q.front();
-    q.pop();
+  while (head < q.size()) {
+    HloInstructionAdaptor node = q[head++];
     switch (visit_node(node)) {
       case TraversalResult::kAdvance:
         enqueue(node);

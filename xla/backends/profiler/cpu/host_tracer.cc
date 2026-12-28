@@ -27,6 +27,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "tsl/profiler/lib/profiler_collection.h"
 #include "tsl/profiler/lib/profiler_interface.h"
+#include "tsl/profiler/lib/traceme.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
 #include "xla/tsl/profiler/backends/cpu/host_tracer_utils.h"
 #include "xla/tsl/profiler/backends/cpu/threadpool_listener.h"
@@ -229,8 +230,10 @@ std::unique_ptr<tsl::profiler::ProfilerInterface> CreateHostTracer(
   profilers.push_back(
       std::make_unique<HostTracer>(options.trace_level, options.filter_mask,
                                    options.enable_source_location));
-  profilers.push_back(
-      std::make_unique<tsl::profiler::ThreadpoolProfilerInterface>());
+  if ((options.filter_mask & tsl::profiler::kTraceMeDefaultFilterMask) != 0) {
+    profilers.push_back(
+        std::make_unique<tsl::profiler::ThreadpoolProfilerInterface>());
+  }
   return std::make_unique<tsl::profiler::ProfilerCollection>(
       std::move(profilers));
 }

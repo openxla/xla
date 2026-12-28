@@ -33,7 +33,9 @@ limitations under the License.
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "xla/backends/cpu/target_machine_options.h"
+#include "xla/backends/gpu/executable/gpu_executable.pb.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
+#include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 #include "xla/backends/gpu/runtime/annotation.h"
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_memory_cache.h"
@@ -52,8 +54,6 @@ limitations under the License.
 #include "xla/service/computation_layout.h"
 #include "xla/service/device_assignment.h"
 #include "xla/service/executable.h"
-#include "xla/service/gpu/gpu_executable.pb.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_module_executable.h"
@@ -70,6 +70,7 @@ limitations under the License.
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
+#include "xla/stream_executor/target_gpu_compute_capability.h"
 #include "xla/xla.pb.h"
 
 namespace xla {
@@ -147,6 +148,12 @@ class GpuExecutable : public HloModuleExecutable {
     // that build it lazily. This matches when the buffer assignment used to be
     // available through `Executable::hlo_proto()`.
     bool expose_buffer_assignment_proto = false;
+    // Target compute capability used to compile the executable. When unset,
+    // derived from `gpu_topology` (if it carries a `GpuTargetConfig`) or
+    // `device_description`.
+    // TODO(b/567074116): Remove once `gpu_topology` (with a `GpuTargetConfig`)
+    // is mandatory in `FromProto` and callers populate it instead.
+    std::optional<se::TargetGpuComputeCapability> target_compute_capability;
   };
 
   static absl::StatusOr<std::unique_ptr<GpuExecutable>> Create(Params params);
@@ -345,6 +352,7 @@ class GpuExecutable : public HloModuleExecutable {
   explicit GpuExecutable(
       std::shared_ptr<HloModule> debug_module, std::vector<uint8_t> binary,
       BinaryMap dnn_compiled_graphs, se::DeviceDescription device_description,
+      se::TargetGpuComputeCapability target_compute_capability,
       std::unique_ptr<ThunkExecutor> executable, std::string module_name,
       ProgramShape program_shape, std::vector<BufferAllocation> allocations,
       std::deque<BufferAllocation> thunk_pass_allocations,
@@ -399,8 +407,8 @@ class GpuExecutable : public HloModuleExecutable {
 
   BinaryMap dnn_compiled_graphs_;
 
-  // The GPU version for compute compatibility check.
-  se::GpuComputeCapability gpu_version_;
+  // The target compute capability for compatibility checks and serialization.
+  se::TargetGpuComputeCapability gpu_version_;
 
   // Number of usable locality domains recorded by the compile/PjRT device
   // description. Runtime provisioning also validates the executor count.
@@ -463,10 +471,10 @@ class GpuExecutable : public HloModuleExecutable {
   std::unique_ptr<GpuAliasInfo> alias_info_;
 
   // The DebugOptions used at run time. These are the compile-time options from
-  // the module config, with `xla_dump_to` and
-  // `xla_gpu_experimental_nccl_window_symmetric` taken from the load-time
-  // options for loaded executables (see `FromProto`). If the executable has no
-  // module config at all, these are the options passed to `Create`.
+  // the module config, with load-time overrides from
+  // `ApplyLoadTimeDebugOptionsOverrides` applied for loaded executables (see
+  // `FromProto`). If the executable has no module config at all, these are the
+  // options passed to `Create`.
   //
   // This is a copy taken in `Create`. Changing the module config after that
   // (e.g. through `HloModule::mutable_config()`) doesn't affect execution.

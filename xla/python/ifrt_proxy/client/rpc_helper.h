@@ -133,7 +133,8 @@ class RpcHelper {
       std::unique_ptr<RemapArraysRequest> req);
   ResponseFuture<BitcastArraysResponse> BitcastArrays(
       std::unique_ptr<BitcastArraysRequest> req);
-  void ReshardArrays(std::unique_ptr<ReshardArraysRequest> req);
+  ResponseFuture<ReshardArraysResponse> ReshardArrays(
+      std::unique_ptr<ReshardArraysRequest> req);
   void DisassembleIntoSingleDeviceArrays(
       std::unique_ptr<DisassembleIntoSingleDeviceArraysRequest> req);
   ResponseFuture<CopyToHostBufferResponse> CopyToHostBuffer(
@@ -171,10 +172,6 @@ class RpcHelper {
   ResponseFuture<LoadedExecutableFetchExecuteResultResponse>
   LoadedExecutableFetchExecuteResult(
       std::unique_ptr<LoadedExecutableFetchExecuteResultRequest> req);
-  ResponseFuture<LoadedExecutableDeleteResponse> LoadedExecutableDelete(
-      std::unique_ptr<LoadedExecutableDeleteRequest> req);
-  ResponseFuture<LoadedExecutableIsDeletedResponse> LoadedExecutableIsDeleted(
-      std::unique_ptr<LoadedExecutableIsDeletedRequest> req);
   ResponseFuture<LoadedExecutableDestructResponse> LoadedExecutableDestruct(
       std::unique_ptr<LoadedExecutableDestructRequest> req);
 

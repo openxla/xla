@@ -25,7 +25,6 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <utility>
-#include <variant>
 
 #include "absl/base/macros.h"
 #include "absl/container/flat_hash_map.h"
@@ -33,6 +32,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.pb.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/launch_dim.h"
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/stream_executor/semantic_version.h"
@@ -82,83 +82,6 @@ class ExecutionUnitDescription {
 
  private:
   absl::flat_hash_map<xla::PrimitiveType, RateInfo> rate_infos_;
-};
-
-class GpuComputeCapability {
- public:
-  GpuComputeCapability() = default;
-  GpuComputeCapability(const CudaComputeCapability& compute_capability)
-      : compute_capability_(compute_capability) {}
-  explicit GpuComputeCapability(const RocmComputeCapability& compute_capability)
-      : compute_capability_(compute_capability) {}
-  explicit GpuComputeCapability(
-      const OneAPIComputeCapability& compute_capability)
-      : compute_capability_(compute_capability) {}
-
-  GpuComputeCapability& operator=(
-      const CudaComputeCapability& compute_capability) {
-    compute_capability_ = compute_capability;
-    return *this;
-  }
-
-  GpuComputeCapability& operator=(
-      const RocmComputeCapability& compute_capability) {
-    compute_capability_ = compute_capability;
-    return *this;
-  }
-
-  GpuComputeCapability& operator=(
-      const OneAPIComputeCapability& compute_capability) {
-    compute_capability_ = compute_capability;
-    return *this;
-  }
-
-  bool IsCuda() const {
-    return std::holds_alternative<CudaComputeCapability>(compute_capability_);
-  }
-
-  bool IsRocm() const {
-    return std::holds_alternative<RocmComputeCapability>(compute_capability_);
-  }
-
-  bool IsOneAPI() const {
-    return std::holds_alternative<OneAPIComputeCapability>(compute_capability_);
-  }
-
-  const CudaComputeCapability* cuda_compute_capability() const {
-    return std::get_if<CudaComputeCapability>(&compute_capability_);
-  }
-
-  const RocmComputeCapability* rocm_compute_capability() const {
-    return std::get_if<RocmComputeCapability>(&compute_capability_);
-  }
-
-  const OneAPIComputeCapability* oneapi_compute_capability() const {
-    return std::get_if<OneAPIComputeCapability>(&compute_capability_);
-  }
-
-  std::string ToString() const {
-    if (auto ptr = cuda_compute_capability()) {
-      return ptr->ToString();
-    }
-    if (auto ptr = oneapi_compute_capability()) {
-      return ptr->ToString();
-    }
-    return rocm_compute_capability()->ToString();
-  }
-
-  GpuComputeCapabilityProto ToProto() const;
-
-  static absl::StatusOr<GpuComputeCapability> FromProto(
-      const GpuComputeCapabilityProto& proto);
-
-  friend bool operator==(const GpuComputeCapability&,
-                         const GpuComputeCapability&) = default;
-
- private:
-  std::variant<CudaComputeCapability, RocmComputeCapability,
-               OneAPIComputeCapability>
-      compute_capability_;
 };
 
 // Information about NVLink/UALink.
@@ -331,6 +254,10 @@ class DeviceDescription {
   // reads/writes to/from the device's own memory, not for transfers between the
   // host and device.)
   int64_t memory_bandwidth() const { return memory_bandwidth_; }
+
+  // Returns the memory bus width in bits. Absent when it was not discovered or
+  // is missing from an older target description. A reported zero is preserved.
+  std::optional<int64_t> memory_bus_width() const { return memory_bus_width_; }
 
   // Returns the device's memory clock rate in GHz.
   float mem_clock_ghz() const { return mem_clock_ghz_; }
@@ -525,6 +452,9 @@ class DeviceDescription {
   void set_device_memory_size(int64_t value) { device_memory_size_ = value; }
   void set_l2_cache_size(int64_t value) { l2_cache_size_ = value; }
   void set_memory_bandwidth(int64_t value) { memory_bandwidth_ = value; }
+  void set_memory_bus_width(std::optional<int64_t> value) {
+    memory_bus_width_ = value;
+  }
   void set_pcie_bandwidth(int64_t value) { pcie_bandwidth_ = value; }
   void set_mem_clock_ghz(float value) { mem_clock_ghz_ = value; }
 
@@ -634,6 +564,7 @@ class DeviceDescription {
   int64_t l2_cache_size_ = kUninitialized<int64_t>;
 
   int64_t memory_bandwidth_ = kUninitialized<int64_t>;
+  std::optional<int64_t> memory_bus_width_;
   int64_t pcie_bandwidth_ = kUninitialized<int64_t>;
   float mem_clock_ghz_ = kUninitialized<float>;
 

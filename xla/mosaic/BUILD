@@ -31,6 +31,7 @@ cc_library(
     name = "tpu_dialect",
     srcs = [
         "dialect/tpu/tpu_dialect.cc",
+        "dialect/tpu/tpu_matmul_ops_verify.inc",
         "dialect/tpu/tpu_ops.cc",
         "dialect/tpu/util.cc",
     ],
@@ -96,6 +97,7 @@ cc_library(
         "//xla:shape_util",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/numeric:int128",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
         "@llvm-project//llvm:Support",
@@ -107,7 +109,10 @@ cc_library(
 
 cc_library(
     name = "tpu_serde_pass",
-    srcs = ["dialect/tpu/transforms/serde.cc"],
+    srcs = [
+        "dialect/tpu/transforms/serde.cc",
+        "dialect/tpu/transforms/tpu_matmul_serde.inc",
+    ],
     hdrs = ["dialect/tpu/transforms/serde.h"],
     compatible_with = get_compatible_with_libtpu_portable(),
     deps = [

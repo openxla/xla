@@ -69,10 +69,41 @@ cc_library(
 )
 
 cc_library(
+    name = "target_constants",
+    hdrs = ["target_constants.h"],
+)
+
+cc_library(
     name = "ptx_version_util",
     srcs = ["ptx_version_util.cc"],
     hdrs = ["ptx_version_util.h"],
     deps = ["//xla/stream_executor:semantic_version"],
+)
+
+cc_library(
+    name = "nvptx_compilation_target",
+    srcs = ["nvptx_compilation_target.cc"],
+    hdrs = ["nvptx_compilation_target.h"],
+    tags = [
+        "cuda-only",
+        "gpu",
+    ],
+    deps = [
+        "//xla:util",
+        "//xla/stream_executor:semantic_version",
+        "//xla/stream_executor/cuda:cuda_compute_capability",
+        "@com_google_absl//absl/base",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@llvm-project//llvm:MC",
+        "@llvm-project//llvm:NVPTXInfo",  # buildcleaner: keep
+        "@llvm-project//llvm:NVPTXUtilsAndDesc",  # buildcleaner: keep
+        "@llvm-project//llvm:Support",
+        "@llvm-project//llvm:TargetParser",
+    ],
 )
 
 cc_library(
@@ -85,11 +116,12 @@ cc_library(
     ],
     deps = [
         ":load_ir_module",
+        ":nvptx_compilation_target",
         ":nvptx_libdevice_path",
         ":target_lowering",
         "//xla:util",
         "//xla:xla_proto_cc",
-        "//xla/service/gpu:metrics",
+        "//xla/backends/gpu/core:metrics",
         "//xla/service/llvm_ir:llvm_command_line_options",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor:semantic_version",
@@ -109,7 +141,6 @@ cc_library(
         "@llvm-project//llvm:Core",
         "@llvm-project//llvm:IPO",
         "@llvm-project//llvm:Linker",
-        "@llvm-project//llvm:MC",
         "@llvm-project//llvm:NVPTXCodeGen",  # buildcleaner: keep
         "@llvm-project//llvm:ObjCARC",  # buildcleaner: keep
         "@llvm-project//llvm:Passes",
@@ -127,6 +158,7 @@ py_binary(
     name = "generate_amdgpu_device_lib_data_tool",
     srcs = ["generate_amdgpu_device_lib_data_tool.py"],
     strict_deps = True,
+    type_checking = False,
 )
 
 genrule(
@@ -286,6 +318,24 @@ cc_library(
 )
 
 xla_cc_test(
+    name = "nvptx_compilation_target_test",
+    size = "small",
+    srcs = ["nvptx_compilation_target_test.cc"],
+    tags = [
+        "cuda-only",
+        "gpu",
+    ],
+    deps = [
+        ":nvptx_compilation_target",
+        "//xla/stream_executor:semantic_version",
+        "//xla/stream_executor/cuda:cuda_compute_capability",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:TargetParser",
+    ],
+)
+
+xla_cc_test(
     name = "nvptx_backend_test",
     size = "small",
     srcs = ["nvptx_backend_test.cc"],
@@ -295,6 +345,7 @@ xla_cc_test(
     ],
     deps = [
         ":nvptx_backend",
+        ":nvptx_compilation_target",
         ":ptx_version_util",
         "//xla:xla_proto_cc",
         "//xla/stream_executor:device_description",
@@ -305,7 +356,6 @@ xla_cc_test(
         "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest_main",
         "@llvm-project//llvm:Core",
-        "@llvm-project//llvm:Support",
         "@llvm-project//llvm:TargetParser",
     ],
 )
@@ -365,6 +415,38 @@ xla_cc_test(
         "@llvm-project//llvm:ir_headers",
         "@tsl//tsl/platform:path",
         "@tsl//tsl/platform:test",
+    ],
+)
+
+xla_cc_test(
+    name = "amdgpu_backend_test",
+    size = "small",
+    srcs = ["amdgpu_backend_test.cc"],
+    data = [
+        "tests_data/amdgpu_xla_loop_fusion.ll",
+    ],
+    tags = if_google([
+        "notap",
+        "manual",
+        "nobuilder",
+    ]) + [
+        "gpu",
+        "rocm-only",
+    ],
+    deps = [
+        ":amdgpu_backend",
+        ":load_ir_module",
+        "//xla:debug_options_flags",
+        "//xla:xla_proto_cc",
+        "//xla/stream_executor:device_description",
+        "//xla/stream_executor/rocm:rocm_compute_capability",
+        "//xla/tsl/platform:test",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:Core",
+        "@llvm-project//llvm:Support",
+        "@tsl//tsl/platform:path",
     ],
 )
 

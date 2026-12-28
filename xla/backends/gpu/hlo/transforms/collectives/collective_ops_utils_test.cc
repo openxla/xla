@@ -19,13 +19,17 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
+#include <vector>
 
 #include "absl/log/check.h"
+#include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -34,20 +38,23 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/parser/hlo_parser.h"
+#include "xla/runtime/device_id.h"
 #include "xla/service/device_assignment.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/gpu_device_info_for_tests.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/device_description.pb.h"
+#include "xla/stream_executor/gpu_device_info_for_tests.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla::gpu {
 namespace {
 
 using ::absl_testing::IsOk;
 using ::absl_testing::IsOkAndHolds;
+using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
+using ::testing::HasSubstr;
 using ::testing::Not;
 using ::testing::Test;
 
@@ -1224,6 +1231,214 @@ TEST(IsCollectiveFusionTest, MatchesSyncAndAsyncCollectiveFusions) {
       IsCollectiveFusion(*entry->GetInstructionWithName("other_start")));
   EXPECT_FALSE(
       IsCollectiveFusion(*entry->GetInstructionWithName("other_done")));
+}
+
+std::vector<ReplicaGroup> CreateFakeReplicaGroups(int64_t num_devices) {
+  ReplicaGroup group;
+  for (int64_t i = 0; i < num_devices; ++i) {
+    group.add_replica_ids(i);
+  }
+  return {group};
+}
+
+se::DeviceDescription WithActiveLinks(se::DeviceDescription device_info,
+                                      int active_links) {
+  se::DeviceInterconnectInfo interconnect_info =
+      device_info.device_interconnect_info();
+  interconnect_info.active_links = active_links;
+  device_info.set_device_interconnect_info(interconnect_info);
+  return device_info;
+}
+
+TEST(ValidateCollectiveKernelDeviceAndGroupTest, AcceptsHopperCudaDevice) {
+  se::DeviceDescription device_info = TestGpuDeviceInfo::H100SXMDeviceInfo();
+  std::vector<ReplicaGroup> replica_groups = CreateFakeReplicaGroups(2);
+
+  absl::Status status = ValidateCollectiveKernelDeviceAndGroup(
+      device_info, /*num_devices=*/2, /*is_local=*/true, replica_groups,
+      CollectiveKernelRocmSupport::kAllowed);
+
+  EXPECT_THAT(status, IsOk());
+}
+
+TEST(ValidateCollectiveKernelDeviceAndGroupTest, RejectsNonHopperCudaDevice) {
+  se::DeviceDescription device_info = TestGpuDeviceInfo::A100SXMDeviceInfo();
+  std::vector<ReplicaGroup> replica_groups = CreateFakeReplicaGroups(2);
+
+  absl::Status status = ValidateCollectiveKernelDeviceAndGroup(
+      device_info, /*num_devices=*/2, /*is_local=*/true, replica_groups,
+      CollectiveKernelRocmSupport::kAllowed);
+
+  EXPECT_THAT(status, StatusIs(absl::StatusCode::kUnimplemented,
+                               HasSubstr("requires CUDA compute capability >= "
+                                         "9.0")));
+}
+
+TEST(ValidateCollectiveKernelDeviceAndGroupTest,
+     AcceptsSupportedRocmDeviceWhenAllowed) {
+  se::DeviceDescription device_info =
+      WithActiveLinks(TestGpuDeviceInfo::AMDMI300DeviceInfo(), 7);
+  std::vector<ReplicaGroup> replica_groups = CreateFakeReplicaGroups(2);
+
+  absl::Status status = ValidateCollectiveKernelDeviceAndGroup(
+      device_info, /*num_devices=*/2, /*is_local=*/true, replica_groups,
+      CollectiveKernelRocmSupport::kAllowed);
+
+  EXPECT_THAT(status, IsOk());
+}
+
+TEST(ValidateCollectiveKernelDeviceAndGroupTest,
+     RejectsRocmDeviceWhenDisallowed) {
+  se::DeviceDescription device_info =
+      WithActiveLinks(TestGpuDeviceInfo::AMDMI300DeviceInfo(), 7);
+  std::vector<ReplicaGroup> replica_groups = CreateFakeReplicaGroups(2);
+
+  absl::Status status = ValidateCollectiveKernelDeviceAndGroup(
+      device_info, /*num_devices=*/2, /*is_local=*/true, replica_groups,
+      CollectiveKernelRocmSupport::kDisallowed);
+
+  EXPECT_THAT(status, StatusIs(absl::StatusCode::kUnimplemented,
+                               HasSubstr("requires CUDA compute capability >= "
+                                         "9.0")));
+}
+
+TEST(ValidateCollectiveKernelDeviceAndGroupTest,
+     RejectsGfx90aWithoutPeerVisibleAtomics) {
+  se::DeviceDescription device_info =
+      WithActiveLinks(TestGpuDeviceInfo::AMDMI210DeviceInfo(), 7);
+  std::vector<ReplicaGroup> replica_groups = CreateFakeReplicaGroups(2);
+
+  absl::Status status = ValidateCollectiveKernelDeviceAndGroup(
+      device_info, /*num_devices=*/2, /*is_local=*/true, replica_groups,
+      CollectiveKernelRocmSupport::kAllowed);
+
+  EXPECT_THAT(status,
+              StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("gfx90a")));
+}
+
+TEST(ValidateCollectiveKernelDeviceAndGroupTest,
+     RejectsDeviceWithoutActiveLinks) {
+  se::DeviceDescription device_info =
+      WithActiveLinks(TestGpuDeviceInfo::H100SXMDeviceInfo(), 0);
+  std::vector<ReplicaGroup> replica_groups = CreateFakeReplicaGroups(2);
+
+  absl::Status status = ValidateCollectiveKernelDeviceAndGroup(
+      device_info, /*num_devices=*/2, /*is_local=*/true, replica_groups,
+      CollectiveKernelRocmSupport::kAllowed);
+
+  EXPECT_THAT(status, StatusIs(absl::StatusCode::kUnimplemented,
+                               HasSubstr("NVLink/UALink")));
+}
+
+TEST(ValidateCollectiveKernelDeviceAndGroupTest, RejectsEmptyReplicaGroups) {
+  se::DeviceDescription device_info = TestGpuDeviceInfo::H100SXMDeviceInfo();
+
+  absl::Status status = ValidateCollectiveKernelDeviceAndGroup(
+      device_info, /*num_devices=*/2, /*is_local=*/true, /*replica_groups=*/{},
+      CollectiveKernelRocmSupport::kAllowed);
+
+  EXPECT_THAT(
+      status,
+      StatusIs(absl::StatusCode::kUnimplemented,
+               HasSubstr("Replica groups must be explicitly provided")));
+}
+
+TEST(ValidateCollectiveKernelDeviceAndGroupTest, RejectsNonLocalGroups) {
+  se::DeviceDescription device_info = TestGpuDeviceInfo::H100SXMDeviceInfo();
+  std::vector<ReplicaGroup> replica_groups = CreateFakeReplicaGroups(2);
+
+  absl::Status status = ValidateCollectiveKernelDeviceAndGroup(
+      device_info, /*num_devices=*/2, /*is_local=*/false, replica_groups,
+      CollectiveKernelRocmSupport::kAllowed);
+
+  EXPECT_THAT(status,
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("Cross-host symmetric memory collectives")));
+}
+
+TEST(ValidateCollectiveKernelDeviceAndGroupTest, RejectsZeroDeviceCount) {
+  se::DeviceDescription device_info = TestGpuDeviceInfo::H100SXMDeviceInfo();
+  std::vector<ReplicaGroup> replica_groups = CreateFakeReplicaGroups(2);
+
+  absl::Status status = ValidateCollectiveKernelDeviceAndGroup(
+      device_info, /*num_devices=*/0, /*is_local=*/true, replica_groups,
+      CollectiveKernelRocmSupport::kAllowed);
+
+  EXPECT_THAT(status,
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("require a positive number of devices")));
+}
+
+TEST(ValidateCollectiveKernelDeviceAndGroupTest, RejectsNegativeDeviceCount) {
+  se::DeviceDescription device_info = TestGpuDeviceInfo::H100SXMDeviceInfo();
+  std::vector<ReplicaGroup> replica_groups = CreateFakeReplicaGroups(2);
+
+  absl::Status status = ValidateCollectiveKernelDeviceAndGroup(
+      device_info, /*num_devices=*/-2, /*is_local=*/true, replica_groups,
+      CollectiveKernelRocmSupport::kAllowed);
+
+  EXPECT_THAT(status,
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("require a positive number of devices")));
+}
+
+TEST(ValidateCollectiveKernelDeviceAndGroupTest, RejectsInt64MinDeviceCount) {
+  se::DeviceDescription device_info = TestGpuDeviceInfo::H100SXMDeviceInfo();
+  std::vector<ReplicaGroup> replica_groups = CreateFakeReplicaGroups(2);
+
+  absl::Status status = ValidateCollectiveKernelDeviceAndGroup(
+      device_info, std::numeric_limits<int64_t>::min(), /*is_local=*/true,
+      replica_groups, CollectiveKernelRocmSupport::kAllowed);
+
+  EXPECT_THAT(status,
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("require a positive number of devices")));
+}
+
+TEST(ValidateCollectiveKernelDeviceAndGroupTest, RejectsSingleDeviceGroup) {
+  se::DeviceDescription device_info = TestGpuDeviceInfo::H100SXMDeviceInfo();
+  std::vector<ReplicaGroup> replica_groups = CreateFakeReplicaGroups(1);
+
+  absl::Status status = ValidateCollectiveKernelDeviceAndGroup(
+      device_info, /*num_devices=*/1, /*is_local=*/true, replica_groups,
+      CollectiveKernelRocmSupport::kAllowed);
+
+  EXPECT_THAT(
+      status,
+      StatusIs(absl::StatusCode::kUnimplemented,
+               HasSubstr("Degenerate collectives with a single device")));
+}
+
+TEST(ValidateCollectiveKernelDeviceAndGroupTest,
+     RejectsNonPowerOfTwoDeviceCount) {
+  se::DeviceDescription device_info = TestGpuDeviceInfo::H100SXMDeviceInfo();
+  std::vector<ReplicaGroup> replica_groups = CreateFakeReplicaGroups(3);
+
+  absl::Status status = ValidateCollectiveKernelDeviceAndGroup(
+      device_info, /*num_devices=*/3, /*is_local=*/true, replica_groups,
+      CollectiveKernelRocmSupport::kAllowed);
+
+  EXPECT_THAT(status, StatusIs(absl::StatusCode::kUnimplemented,
+                               HasSubstr("only supported for power of 2")));
+}
+
+TEST(IsLocalReplicaGroupTest, HandlesSubSliceStridedCrossSliceAndEdgeCases) {
+  EXPECT_TRUE(IsLocalReplicaGroup(
+      /*num_devices_per_host=*/8, {GlobalDeviceId(0), GlobalDeviceId(1),
+                                   GlobalDeviceId(2), GlobalDeviceId(3)}));
+  EXPECT_TRUE(IsLocalReplicaGroup(
+      /*num_devices_per_host=*/8, {GlobalDeviceId(8), GlobalDeviceId(9),
+                                   GlobalDeviceId(10), GlobalDeviceId(11)}));
+  EXPECT_FALSE(IsLocalReplicaGroup(
+      /*num_devices_per_host=*/8,
+      {GlobalDeviceId(0), GlobalDeviceId(2), GlobalDeviceId(4),
+       GlobalDeviceId(6), GlobalDeviceId(8), GlobalDeviceId(10),
+       GlobalDeviceId(12), GlobalDeviceId(14)}));
+  EXPECT_FALSE(IsLocalReplicaGroup(/*num_devices_per_host=*/8, {}));
+  EXPECT_FALSE(IsLocalReplicaGroup(/*num_devices_per_host=*/0,
+                                   {GlobalDeviceId(0), GlobalDeviceId(1)}));
+  EXPECT_FALSE(IsLocalReplicaGroup(/*num_devices_per_host=*/-1,
+                                   {GlobalDeviceId(0), GlobalDeviceId(1)}));
 }
 
 }  // namespace

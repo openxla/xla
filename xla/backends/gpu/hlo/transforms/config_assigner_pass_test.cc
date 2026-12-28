@@ -38,12 +38,6 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "mlir/IR/MLIRContext.h"
 #include "tsl/platform/path.h"
-#include "xla/backends/core/autotuner/backends.pb.h"
-#include "xla/backends/core/autotuner/codegen_backend.h"
-#include "xla/backends/core/autotuner/config_assigner.h"
-#include "xla/backends/core/autotuner/in_memory_store.h"
-#include "xla/backends/core/autotuner/profiler.h"
-#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/core/autotuner/autotuner_cache.h"
 #include "xla/backends/gpu/core/autotuner/block_level_emitter.h"
@@ -51,16 +45,22 @@ limitations under the License.
 #include "xla/backends/gpu/core/autotuner/cudnn.h"
 #include "xla/backends/gpu/core/autotuner/native_emitter.h"
 #include "xla/backends/gpu/core/autotuner/triton.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/gpu_compiler.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/nvptx_compiler.h"
+#include "xla/core/autotuner/backends.pb.h"
+#include "xla/core/autotuner/codegen_backend.h"
+#include "xla/core/autotuner/config_assigner.h"
+#include "xla/core/autotuner/in_memory_store.h"
+#include "xla/core/autotuner/profiler.h"
+#include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/platform_util.h"
 #include "xla/shape.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
@@ -85,6 +85,7 @@ using ::testing::Ge;
 using ::testing::IsEmpty;
 using ::testing::IsSupersetOf;
 using ::testing::Not;
+using ::testing::UnorderedElementsAre;
 using ::tsl::proto_testing::EqualsProto;
 
 se::StreamExecutor* GpuExecutor() {
@@ -1720,6 +1721,23 @@ TEST_F(ConfigAssignerPassTest, ForceConfigPropagatesToConfigAssignerOptions) {
   auto options =
       GetConfigAssignerOptions(debug_options, /*is_deviceless=*/false);
   EXPECT_EQ(options.force_config, forced_config);
+}
+
+TEST_F(ConfigAssignerPassTest,
+       CostModelTilingDefaultSetsBackendsToPreferEstimatedConfigs) {
+  DebugOptions debug_options = GetDebugOptionsForTest();
+  debug_options.set_xla_gpu_experimental_cost_model_gemm_tiling_default(false);
+  EXPECT_THAT(GetConfigAssignerOptions(debug_options, /*is_deviceless=*/false)
+                  .backends_to_prefer_estimated_configs,
+              IsEmpty());
+
+  debug_options.set_xla_gpu_experimental_cost_model_gemm_tiling_default(true);
+  EXPECT_THAT(GetConfigAssignerOptions(debug_options, /*is_deviceless=*/false)
+                  .backends_to_prefer_estimated_configs,
+              UnorderedElementsAre(autotuner::Backend::TRITON,
+                                   autotuner::Backend::CUBLASLT_FISSION,
+                                   autotuner::Backend::HIPBLASLT_FISSION,
+                                   autotuner::Backend::CUDNN_FISSION));
 }
 
 TEST_F(ConfigAssignerPassTest,

@@ -22,7 +22,9 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/base/attributes.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
@@ -33,7 +35,6 @@ limitations under the License.
 #include "xla/pjrt/host_memory_allocator.h"
 #include "xla/pjrt/raw_buffer.h"
 #include "xla/pjrt/raw_pjrt_client.h"
-#include "xla/pjrt/strided_gather.h"
 #include "xla/runtime/device_id.h"
 #include "xla/tsl/concurrency/async_value.h"
 #include "xla/tsl/concurrency/async_value_ref.h"
@@ -103,6 +104,38 @@ class SwapRawBuffer : public CommonPjRtRawBufferImpl {
 
   absl::Status ValidateSlice(int64_t offset, int64_t slice_size) const;
 
+  // Returns a direct host span covering `[offset, offset + size)` if that range
+  // is valid and lies completely within a single underlying chunk, or
+  // `std::nullopt` if out of bounds or straddling a chunk boundary. The
+  // returned span points into `storage_` and remains valid only while `*this`
+  // is alive.
+  std::optional<absl::Span<uint8_t>> GetContiguousSpan(
+      int64_t offset, int64_t size) ABSL_ATTRIBUTE_LIFETIME_BOUND;
+
+  // Synchronously copies `size` bytes from `src` into `[offset, offset + size)`
+  // across the underlying chunks.
+  absl::Status CopyFromHostSync(const void* src, int64_t offset, int64_t size);
+
+  // Synchronously zeroes `[offset, offset + size)` across the underlying
+  // chunks.
+  absl::Status ZeroSync(int64_t offset, int64_t size);
+
+  // Synchronously copies `size` bytes from `[offset, offset + size)` across the
+  // underlying chunks into `dst`.
+  absl::Status CopyToHostSync(void* dst, int64_t offset, int64_t size) const;
+
+  // Synchronously copies `size` bytes from `[src_offset, src_offset + size)` of
+  // this buffer into `[dst_offset, dst_offset + size)` of `dst`.
+  absl::Status CopyToSwapSync(SwapRawBuffer& dst, int64_t src_offset,
+                              int64_t dst_offset, int64_t size) const;
+
+  // Invokes `fn(chunk, rel_offset)` for each contiguous underlying chunk
+  // sub-range covering `[offset, offset + size)`. Returns an error if the range
+  // is out of bounds.
+  absl::Status ForEachChunk(
+      int64_t offset, int64_t size,
+      absl::FunctionRef<void(absl::Span<uint8_t>, int64_t)> fn);
+
   absl::StatusOr<PjRtRawBufferRef> Slice(int64_t offset, int64_t size) override;
 
   absl::StatusOr<PjRtDeviceEventRef> CopyRawHostToDeviceAndReturnEvent(
@@ -127,29 +160,18 @@ class SwapRawBuffer : public CommonPjRtRawBufferImpl {
 
   void ScheduleCopyTo(
       PjRtDeviceEventRefVector transfer_dependency_events,
-      PjRtRawBufferRef dst_raw_buffer,
+      PjRtDeviceEventRefVector control_deps, PjRtRawBufferRef dst_raw_buffer,
       PjRtDeviceEventPromiseRef definition_event_promise,
       PjRtDeviceEventPromiseRef src_usage_event_promise,
       absl::AnyInvocable<void(absl::Status) &&> allocation_event) override;
-
-  void ScheduleCopySliceTo(
-      PjRtDeviceEventRefVector transfer_dependency_events,
-      const StridedGather& gather, PjRtRawBufferRef dst_raw_buffer,
-      PjRtDeviceEventPromiseRef definition_event_promise,
-      PjRtDeviceEventPromiseRef src_usage_event_promise,
-      absl::AnyInvocable<void(absl::Status) &&> allocation_event) override;
-
-  void ScheduleUpdateSlice(
-      PjRtDeviceEventRefVector transfer_dependency_events,
-      const StridedGather& gather, PjRtRawBufferRef src_raw_buffer,
-      PjRtDeviceEventPromiseRef definition_event_promise,
-      PjRtDeviceEventPromiseRef src_usage_event_promise) override;
 
   // Schedules a direct chunked copy from `src_raw_buffer` into `this` swap
-  // buffer without allocating a contiguous host bounce buffer.
+  // buffer without allocating a contiguous host bounce buffer. Errors in
+  // `transfer_dependency_events` fail the copy; errors in `control_deps` are
+  // ignored.
   void ScheduleCopyFrom(
       PjRtDeviceEventRefVector transfer_dependency_events,
-      PjRtRawBufferRef src_raw_buffer,
+      PjRtDeviceEventRefVector control_deps, PjRtRawBufferRef src_raw_buffer,
       PjRtDeviceEventPromiseRef definition_event_promise,
       PjRtDeviceEventPromiseRef src_usage_event_promise,
       absl::AnyInvocable<void(absl::Status) &&> allocation_event);

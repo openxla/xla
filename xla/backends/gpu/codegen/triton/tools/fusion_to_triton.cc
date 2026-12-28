@@ -30,15 +30,16 @@ limitations under the License.
 #include "tsl/platform/init_main.h"
 #include "xla/backends/gpu/codegen/triton/triton_kernel_source.h"
 #include "xla/backends/gpu/codegen/triton/xtile_compiler.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
+#include "xla/codegen/xtile/tiling_from_block_parameters.h"
 #include "xla/debug_options_flags.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instructions.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/gpu_device_info_for_tests.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/tools/hlo_module_loader.h"
 #include "xla/tsl/util/command_line_flags.h"
 #include "xla/util.h"
@@ -68,9 +69,10 @@ absl::Status RealMain(absl::string_view input_file) {
     return absl::InvalidArgumentError(
         "Fusion backend config must have block_level_fusion_config.");
   }
-  BlockLevelParameters block_level_parameters =
-      BlockLevelParameters::FromBlockLevelFusionConfig(
-          backend_config.block_level_fusion_config());
+  ABSL_ASSIGN_OR_RETURN(BlockLevelParameters block_level_parameters,
+                        xtile::ParseAndVerifyBlockLevelParameters(
+                            *fusion_instr->fused_instructions_computation(),
+                            backend_config.block_level_fusion_config()));
 
   stream_executor::DeviceDescription device_info =
       TestGpuDeviceInfo::RTXA6000DeviceInfo();

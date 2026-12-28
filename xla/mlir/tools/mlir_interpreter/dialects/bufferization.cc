@@ -16,9 +16,8 @@ limitations under the License.
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 
 // clang-format erroneously puts the Bufferization header above.
-#include <algorithm>  // NOLINT
-#include <cstdint>    // NOLINT
-#include <optional>   // NOLINT
+#include <cstdint>   // NOLINT
+#include <optional>  // NOLINT
 
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/Support/LLVM.h"
@@ -42,7 +41,7 @@ InterpreterValue ToMemref(InterpreterState&, bufferization::ToBufferOp,
 }
 
 InterpreterValue AllocTensor(
-    InterpreterState&, bufferization::AllocTensorOp alloc,
+    InterpreterState& state, bufferization::AllocTensorOp alloc,
     ArrayRef<int64_t> dynamic_sizes, std::optional<InterpreterValue> copy,
     const std::optional<InterpreterValue>& /*sizeHint*/) {
   auto ty = mlir::cast<mlir::ShapedType>(alloc->getResultTypes().front());
@@ -51,21 +50,10 @@ InterpreterValue AllocTensor(
   if (copy) {
     return copy->Clone();
   }
-  return InterpreterValue::MakeTensor(ty.getElementType(), shape);
-}
-
-InterpreterValue Clone(InterpreterState& state, bufferization::CloneOp,
-                       const InterpreterValue& in) {
-  if (auto* stats = state.GetOptions().stats) {
-    stats->heap_size += in.GetBuffer()->GetByteSize();
-    stats->peak_heap_size = std::max(stats->peak_heap_size, stats->heap_size);
-    ++stats->num_allocations;
-  }
-  return in.Clone();
+  return state.MakeTensor(ty.getElementType(), shape);
 }
 
 REGISTER_MLIR_INTERPRETER_OP(AllocTensor);
-REGISTER_MLIR_INTERPRETER_OP(Clone);
 REGISTER_MLIR_INTERPRETER_OP(ToMemref);
 REGISTER_MLIR_INTERPRETER_OP(ToTensor);
 

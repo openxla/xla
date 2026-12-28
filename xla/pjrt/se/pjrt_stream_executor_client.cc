@@ -170,6 +170,7 @@ limitations under the License.
 #include "xla/stream_executor/abi/executable_abi_version.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/device_address_allocator.h"
+#include "xla/stream_executor/gpu/locality_domain_memory.h"
 #include "xla/stream_executor/integrations/tf_allocator_adapter.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/tsl/concurrency/async_value_ref.h"
@@ -328,10 +329,13 @@ PjRtStreamExecutorRawClient::PjRtStreamExecutorRawClient(
     host_memory_allocator_ = std::make_unique<BasicHostMemoryAllocator>(
         std::make_unique<CpuAllocator>());
   }
+  c_host_memory_allocator_ =
+      WrapHostMemoryAllocator(host_memory_allocator_.get());
   if (!async_work_runner_) {
     async_work_runner_ = MakeUnboundedAsyncWorkRunner(
         "pjrt_async_work_runner", {/*stack_size=*/512 * 1024});
   }
+  c_async_work_runner_ = WrapAsyncWorkRunner(async_work_runner_.get());
   for (const auto& state : local_device_states_) {
     CHECK(state != nullptr);
     local_device_states_by_id_[state->local_device_id()] = state.get();
@@ -381,6 +385,30 @@ void StallStreamOnError(LocalDeviceState* local_device, se::Stream* stream) {
   }
 }
 
+std::optional<int64_t> LocalityDomainMemorySpaceFromKindId(int kind_id) {
+  static const auto* const kKindIdToMemorySpace = []() {
+    auto* map = new absl::flat_hash_map<int, int64_t>();
+    map->reserve(se::gpu::kMaxLocalityDomains);
+    for (int64_t domain = 0; domain < se::gpu::kMaxLocalityDomains; ++domain) {
+      absl::StatusOr<int> domain_kind_id =
+          se::gpu::LocalityDomainMemoryKindId(domain);
+      absl::StatusOr<int64_t> memory_space =
+          se::gpu::EncodeLocalityDomainMemorySpace(domain);
+      CHECK_OK(domain_kind_id);
+      CHECK_OK(memory_space);
+      CHECK(map->emplace(*domain_kind_id, *memory_space).second)
+          << "Duplicate PjRT memory-space kind-id for locality domain "
+          << domain;
+    }
+    return map;
+  }();
+  auto it = kKindIdToMemorySpace->find(kind_id);
+  if (it == kKindIdToMemorySpace->end()) {
+    return std::nullopt;
+  }
+  return it->second;
+}
+
 }  // namespace
 
 absl::StatusOr<PjRtRawBufferRef> PjRtStreamExecutorRawClient::AllocateRawBuffer(
@@ -401,9 +429,14 @@ absl::StatusOr<PjRtRawBufferRef> PjRtStreamExecutorRawClient::AllocateRawBuffer(
   ABSL_ASSIGN_OR_RETURN(
       LocalDeviceState * local_device,
       GetLocalDeviceState(LocalDeviceId(memory_space->local_device_id)));
-  auto layout_memory_space = Layout::kDefaultMemorySpace;
+  int64_t layout_memory_space = Layout::kDefaultMemorySpace;
   if (memory_space->memory_kind_id == PinnedHostMemorySpace::kKindId) {
     layout_memory_space = Layout::kHostMemorySpace;
+  } else if (std::optional<int64_t> locality_memory_space =
+                 LocalityDomainMemorySpaceFromKindId(
+                     memory_space->memory_kind_id);
+             locality_memory_space.has_value()) {
+    layout_memory_space = *locality_memory_space;
   } else if (memory_space->memory_kind_id !=
              PjRtStreamExecutorMemorySpace::kDefaultKindId) {
     return absl::InvalidArgumentError(
@@ -1419,7 +1452,7 @@ PjRtStreamExecutorRawLoadedExecutable::Execute(
       raw_client_->gpu_run_options();
   const GpuMultiSliceConfig* multi_slice_config =
       options.multi_slice_config != nullptr
-          ? dynamic_cast<const GpuMultiSliceConfig*>(options.multi_slice_config)
+          ? options.multi_slice_config->down_cast<GpuMultiSliceConfig>()
           : raw_client_->multi_slice_config();
   std::shared_ptr<gpu::GpuExecutableRunOptions> launch_gpu_run_options;
   if (gpu_run_options && !options.incarnations.empty() &&
@@ -2055,7 +2088,7 @@ absl::StatusOr<PjRtExecutableRef> PjRtStreamExecutorRawClient::CompileInternal(
       auto default_memory_space,
       StreamExecutorExecutable::GetDefaultMemoryKind(target_topology));
 
-  return std::make_unique<StreamExecutorExecutable>(
+  return tsl::MakeRef<StreamExecutorExecutable>(
       target_topology.platform_id(), std::move(input_options),
       xla_dump_hlo_unoptimized_snapshots
           ? std::make_optional(computation.proto())
@@ -2173,10 +2206,14 @@ absl::StatusOr<PjRtExecutableRef> PjRtStreamExecutorRawClient::CrossCompile(
 }
 
 absl::Status PjRtStreamExecutorExecutableLoadState::Preload(
-    PjRtExecutable* executable) {
-  return absl::down_cast<StreamExecutorExecutable*>(executable)
-      ->GetOrLoadExecutable(raw_client_->client())
-      .status();
+    PjRtExecutableInterface* executable) {
+  auto* se_executable = executable != nullptr
+                            ? executable->down_cast<StreamExecutorExecutable>()
+                            : nullptr;
+  if (se_executable == nullptr) {
+    return absl::InvalidArgumentError("Expected StreamExecutorExecutable.");
+  }
+  return se_executable->GetOrLoadExecutable(raw_client_->client()).status();
 }
 
 absl::StatusOr<PjRtExecutableLoadStateRef>
@@ -2186,9 +2223,9 @@ PjRtStreamExecutorRawClient::MakeLoadState(const LoadOptions& load_options) {
 
 tsl::AsyncValueRef<PjRtExecutable>
 PjRtStreamExecutorRawClient::ToAsyncExecutable(
-    std::shared_ptr<PjRtExecutable> executable) const {
-  return tsl::MakeAvailableAsyncValueRef(
-      std::static_pointer_cast<StreamExecutorExecutable>(executable));
+    PjRtExecutableRef executable) const {
+  return ToAsyncExecutableForType<StreamExecutorExecutable>(
+      std::move(executable), "StreamExecutorExecutable");
 }
 
 std::pair<tsl::AsyncValueRef<PjRtExecutable>,

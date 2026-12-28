@@ -86,12 +86,11 @@ int main(int argc, char* argv[]) {
       tsl::Flag("symbol_reference", &options.repo_options.symbol_id,
                 "Symbol ID to look up in a SymbolRepository. Overrides "
                 "--module_file."),
-      tsl::Flag(
-          "optimized_symbol_reference",
-          &options.repo_options.optimized_symbol_id,
-          "Optimized symbol ID to look up in a SymbolRepository. Overrides "
-          "--autotune_results_path. Any autotuning results that are present "
-          "will be used as long as autotuning is enabled in XLA_FLAGS."),
+      tsl::Flag("optimized_symbol_reference",
+                &options.repo_options.optimized_symbol_id,
+                "Optimized symbol ID to look up in a SymbolRepository for CPU "
+                "target machine options when --symbol_reference does not "
+                "provide them."),
 
       tsl::Flag("use_attached_device", &options.gpu_options.use_attached_device,
                 "Whether to use the attached GPU or not. Overrides the "
@@ -133,6 +132,15 @@ int main(int argc, char* argv[]) {
                 "The number of partitions."),
       tsl::Flag("num_replicas", &options.num_replicas,
                 "The number of replicas."),
+      tsl::Flag(
+          "gpu_topology", &options.gpu_options.gpu_topology,
+          "Target GPU topology for AOT compilation: either an inline spec "
+          "([<platform>:]<slices>x<hosts_per_slice>x<gpus_per_host>, where a "
+          "slice is an fast-interconnect(NVlink) domain, e.g. 'gb300:1x2x4') "
+          "or "
+          "a GpuTopologyProto file. This is needed for multi-host "
+          "modules otherwise the topology is derived from the module which "
+          "assumes a single host."),
       tsl::Flag(
           "target_platform_version",
           &options.gpu_options.target_platform_version,

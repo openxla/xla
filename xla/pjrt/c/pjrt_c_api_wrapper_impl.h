@@ -24,6 +24,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/base/call_once.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
@@ -122,15 +123,12 @@ struct PJRT_ExecuteContext {
   std::shared_ptr<xla::ExecuteContext> execute_context;
 };
 
-struct PJRT_Executable {
-  // Must be shared_ptr so that we can share with PJRT_LoadedExecutable.
-  std::shared_ptr<xla::PjRtExecutable> shared_executable;
-  xla::PjRtExecutable* executable;
-
-  absl::StatusOr<std::string> fingerprint;
-
+struct PJRT_Executable_LocalState {
   // Used to synchronize concurrent setting of cached values.
   mutable absl::Mutex mutex;
+
+  bool fingerprint_ran ABSL_GUARDED_BY(mutex) = false;
+  absl::StatusOr<std::string> fingerprint;
 
   // Cost analysis properties and name strings are populated after cost analysis
   // has been run. These are returned from cost analysis calls, and do not
@@ -174,11 +172,8 @@ struct PJRT_Executable {
   std::vector<const char*> parameter_memory_kinds;
   std::vector<size_t> parameter_memory_kind_sizes;
 
-  explicit PJRT_Executable(std::shared_ptr<xla::PjRtExecutable> executable);
-  explicit PJRT_Executable(xla::PjRtExecutable* executable);
-
-  const xla::PjRtExecutable* get() const { return executable; }
-  xla::PjRtExecutable* get() { return executable; }
+  PJRT_Executable_LocalState();
+  ~PJRT_Executable_LocalState();
 };
 
 struct PJRT_LoadedExecutable {
@@ -191,9 +186,17 @@ struct PJRT_LoadedExecutable {
   std::vector<PJRT_Device*> addressable_devices;
   absl::StatusOr<std::vector<PJRT_LogicalDeviceIds>>
       addressable_device_logical_ids;
+  mutable absl::once_flag is_portable_once;
+  mutable absl::StatusOr<bool> is_portable = false;
 
   PJRT_LoadedExecutable(std::shared_ptr<xla::PjRtLoadedExecutable> executable,
                         PJRT_Client* client);
+  PJRT_LoadedExecutable(const PJRT_LoadedExecutable&) = delete;
+  PJRT_LoadedExecutable& operator=(const PJRT_LoadedExecutable&) = delete;
+
+  // Returns whether the executable was compiled as portable, caching the
+  // GetCompileOptions() lookup on first call.
+  absl::StatusOr<bool> IsPortable() const;
 
   const xla::PjRtLoadedExecutable* get() const { return executable.get(); }
   xla::PjRtLoadedExecutable* get() { return executable.get(); }

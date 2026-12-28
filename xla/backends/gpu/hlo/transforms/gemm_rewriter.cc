@@ -44,7 +44,13 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "tsl/platform/ml_dtypes.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
+#include "xla/backends/gpu/hlo/utils/dot_utils.h"
+#include "xla/backends/gpu/hlo/utils/ragged_dot_utils.h"
+#include "xla/backends/gpu/libraries/cublas/cublas_support_utils.h"
+#include "xla/backends/gpu/libraries/cublas/gemm_config.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/evaluator/hlo_evaluator.h"
 #include "xla/hlo/ir/dfs_hlo_visitor_with_default.h"
@@ -60,10 +66,6 @@ limitations under the License.
 #include "xla/primitive_util.h"
 #include "xla/service/algorithm_util.h"
 #include "xla/service/decision.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/cublas_cudnn.h"
-#include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/matmul_utils.h"
 #include "xla/service/hlo_creation_utils.h"
 #include "xla/service/matmul_indexing_utils.h"
 #include "xla/service/pattern_matcher.h"
@@ -898,23 +900,23 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
       case GemmRewriterOptions::DType::kNonFp8Only: {
         if (gemm_backend_config.precision_config().algorithm() ==
             PrecisionConfig::ALG_DOT_BF16_BF16_F32) {
-          ABSL_RETURN_IF_ERROR(TurnDotIntoConvertAndDotForBF16BF16F32(
-              instr, gemm_backend_config, gpu_backend_config));
-        } else {
-          // Rewrite non-FP8 GEMMs into a cublas or cublasLT Custom Call.
-          ABSL_ASSIGN_OR_RETURN(
-              absl::string_view gemm_custom_call_target,
-              GetNonFp8GemmCustomCallTarget(*instr, gemm_backend_config));
-          const Shape& output_shape = instr->shape();
-          HloInstruction* gemm_call =
-              instr->AddInstruction(HloInstruction::CreateCustomCall(
-                  output_shape,
-                  {instr->mutable_operand(0), instr->mutable_operand(1)},
-                  gemm_custom_call_target));
-          ABSL_RETURN_IF_ERROR(
-              gemm_call->set_backend_config(gpu_backend_config));
-          ABSL_RETURN_IF_ERROR(ReplaceInstruction(instr, gemm_call));
+          ABSL_RETURN_IF_ERROR(ConvertOperandsTo(instr, BF16));
+          gemm_backend_config.mutable_precision_config()->clear_algorithm();
         }
+        ABSL_RETURN_IF_ERROR(WidenHalfOperandsIfUnsupportedByCublasLt(
+            instr, gemm_backend_config));
+        // Rewrite non-FP8 GEMMs into a cublas or cublasLT Custom Call.
+        ABSL_ASSIGN_OR_RETURN(
+            absl::string_view gemm_custom_call_target,
+            GetNonFp8GemmCustomCallTarget(*instr, gemm_backend_config));
+        const Shape& output_shape = instr->shape();
+        HloInstruction* gemm_call =
+            instr->AddInstruction(HloInstruction::CreateCustomCall(
+                output_shape,
+                {instr->mutable_operand(0), instr->mutable_operand(1)},
+                gemm_custom_call_target));
+        ABSL_RETURN_IF_ERROR(gemm_call->set_backend_config(gpu_backend_config));
+        ABSL_RETURN_IF_ERROR(ReplaceInstruction(instr, gemm_call));
       } break;
     };
     return absl::OkStatus();
@@ -1059,30 +1061,6 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
     fusion_instr->set_metadata(ragged_dot->metadata());
 
     return ReplaceWithNewInstruction(ragged_dot, std::move(fusion_instr));
-  }
-
-  absl::Status TurnDotIntoConvertAndDotForBF16BF16F32(
-      HloInstruction* instr, GemmBackendConfig& gemm_backend_config,
-      GpuBackendConfig& gpu_backend_config) {
-    auto lhs_shape = instr->operand(0)->shape();
-    lhs_shape.set_element_type(BF16);
-    auto lhs_convert = instr->mutable_operand(0)->AddInstruction(
-        HloInstruction::CreateConvert(lhs_shape, instr->mutable_operand(0)));
-    auto rhs_shape = instr->operand(1)->shape();
-    rhs_shape.set_element_type(BF16);
-    auto rhs_convert = instr->mutable_operand(1)->AddInstruction(
-        HloInstruction::CreateConvert(rhs_shape, instr->mutable_operand(1)));
-    gemm_backend_config.mutable_precision_config()->clear_algorithm();
-    ABSL_ASSIGN_OR_RETURN(
-        absl::string_view gemm_custom_call_target,
-        GetNonFp8GemmCustomCallTarget(*instr, gemm_backend_config));
-    const Shape& output_shape = instr->shape();
-    HloInstruction* gemm_call =
-        instr->AddInstruction(HloInstruction::CreateCustomCall(
-            output_shape, {lhs_convert, rhs_convert}, gemm_custom_call_target));
-    ABSL_RETURN_IF_ERROR(gemm_call->set_backend_config(gpu_backend_config));
-    ABSL_RETURN_IF_ERROR(ReplaceInstruction(instr, gemm_call));
-    return absl::OkStatus();
   }
 
   absl::Status HandleMultiply(HloInstruction* instr) override {
@@ -1249,6 +1227,23 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
         return absl::OkStatus();
       }
     }
+    // Only match a GEMM whose epilogue can accept a matrix bias (`beta == 0`
+    // and DEFAULT/BIAS epilogue). Otherwise `m::AddAnyOrder` can bind to a
+    // left operand that already has `beta == 1` (e.g. `add(dV+dK, dQ)` in
+    // split-KV backward), bail inside `FuseMatrixBiasAdd`, and skip the
+    // symmetric `beta == 0` sibling (`dQ`).
+    auto can_fuse_matrix_bias = [](const HloInstruction* hlo) {
+      absl::StatusOr<GpuBackendConfig> gpu_cfg =
+          hlo->backend_config<GpuBackendConfig>();
+      if (!gpu_cfg.ok()) {
+        return false;
+      }
+      const GemmBackendConfig* gemm_cfg = GetGemmBackendConfig(*gpu_cfg);
+      return gemm_cfg != nullptr && gemm_cfg->beta() == 0 &&
+             (gemm_cfg->epilogue() == GemmBackendConfig::DEFAULT ||
+              gemm_cfg->epilogue() == GemmBackendConfig::BIAS);
+    };
+
     // Attempt to elide broadcast and fuse addition of a vector bias into
     // *batched* GEMM as a matrix bias addition using FuseMatrixBiasAdd.
     // add(bitcast(gemm(a, b)), broadcast(bias)) ->
@@ -1258,7 +1253,8 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
     if (Match(instr,
               m::AddAnyOrder(
                   m::Bitcast(CublasLtMatmulMaybeF8OrGrouped(&existing_gemm)
-                                 .WithOneUser())
+                                 .WithOneUser()
+                                 .WithPredicate(can_fuse_matrix_bias))
                       .WithOneUser(),
                   m::Broadcast(&bias, m::Op()).WithOneUser()))) {
       ABSL_ASSIGN_OR_RETURN(
@@ -1287,12 +1283,12 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
     // The last stage of the transform may fail (because of any of the checks in
     // FuseMatrixBiasAdd), but if so that's okay -- we'll have done a useless
     // transformation, but it doesn't hurt anything.
-    if (Match(
-            instr,
-            m::AddAnyOrder(
-                m::Bitcast(CublasLtMatmulMaybeF8(&existing_gemm).WithOneUser())
-                    .WithOneUser(),
-                m::Op(&bias).WithPredicate(is_not_broadcast)))) {
+    if (Match(instr, m::AddAnyOrder(
+                         m::Bitcast(CublasLtMatmulMaybeF8(&existing_gemm)
+                                        .WithOneUser()
+                                        .WithPredicate(can_fuse_matrix_bias))
+                             .WithOneUser(),
+                         m::Op(&bias).WithPredicate(is_not_broadcast)))) {
       HloInstruction* new_bitcast =
           MakeBitcastHlo(bias, existing_gemm->shape(), &bias->metadata());
       ABSL_ASSIGN_OR_RETURN(HloInstruction * new_add,
@@ -1311,8 +1307,12 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
     if (Match(instr,
               m::AddAnyOrder(
                   m::AnyOf<HloInstruction>(
-                      CublasLtMatmul(&existing_gemm).WithOneUser(),
-                      m::Convert(CublasLtMatmul(&existing_gemm).WithOneUser())
+                      CublasLtMatmul(&existing_gemm)
+                          .WithOneUser()
+                          .WithPredicate(can_fuse_matrix_bias),
+                      m::Convert(CublasLtMatmul(&existing_gemm)
+                                     .WithOneUser()
+                                     .WithPredicate(can_fuse_matrix_bias))
                           .WithOneUser()),
                   m::Op(&bias).WithPredicate(is_not_broadcast)))) {
       ABSL_ASSIGN_OR_RETURN(GpuBackendConfig gpu_backend_config,
@@ -1342,15 +1342,16 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
 
     HloInstruction* optional_bitcast_matrix = nullptr;
     HloInstruction* optional_slice_matrix = nullptr;
-    if (Match(instr,
-              m::AddAnyOrder(
-                  OptionalBitcast(&optional_bitcast_matrix,
-                                  OptionalSlice(&optional_slice_matrix,
-                                                CublasLtMatmulMaybeF8OrGrouped(
-                                                    &existing_gemm)
-                                                    .WithOneUser()))
-                      .WithOneUser(),
-                  m::Op(&bias).WithPredicate(is_not_broadcast)))) {
+    if (Match(instr, m::AddAnyOrder(
+                         OptionalBitcast(
+                             &optional_bitcast_matrix,
+                             OptionalSlice(
+                                 &optional_slice_matrix,
+                                 CublasLtMatmulMaybeF8OrGrouped(&existing_gemm)
+                                     .WithOneUser()
+                                     .WithPredicate(can_fuse_matrix_bias)))
+                             .WithOneUser(),
+                         m::Op(&bias).WithPredicate(is_not_broadcast)))) {
       // The matrix bias must not be FP8, see
       // https://docs.nvidia.com/cuda/cublas/index.html.
       if (!IsF8Type(bias)) {
@@ -3028,31 +3029,32 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
     };
 
     const TypeCombinations extended_type_combinations = {
-        // Type combinations not supported only by mi200
+        // hipBLASLt may lack MI200 kernels for these before ROCm 10 (HIP 7.15).
         {ComputationType::kF32, DataType::kFloat, PrimitiveType::BF16,
          PrimitiveType::BF16, DataType::kFloat},
         {ComputationType::kF32, DataType::kFloat, PrimitiveType::F16,
          PrimitiveType::F16, DataType::kFloat}};
 
-    const bool is_cuda = gpu_version_.IsCuda();
     const bool is_rocm = gpu_version_.IsRocm();
     const bool is_mi200 =
         is_rocm && gpu_version_.rocm_compute_capability()->gfx9_mi200();
 
+    // core type combinations
     if (absl::c_linear_search(core_type_combinations,
                               std::make_tuple(compute_type, scale_type, a_dtype,
                                               b_dtype, output_dtype))) {
       return true;
     }
 
-    if ((is_cuda || !is_mi200) &&
-        absl::c_linear_search(extended_type_combinations,
-                              std::make_tuple(compute_type, scale_type, a_dtype,
-                                              b_dtype, output_dtype))) {
-      return true;
+    // extended type combinations
+    if (is_mi200 &&
+        toolkit_version_ < stream_executor::SemanticVersion{7, 15, 0}) {
+      return false;
     }
-
-    return false;
+    return absl::c_linear_search(
+        extended_type_combinations,
+        std::make_tuple(compute_type, scale_type, a_dtype, b_dtype,
+                        output_dtype));
   }
 
   absl::StatusOr<bool> GemmIsSupportedByCublasLt(
@@ -3099,6 +3101,40 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
     return gemm_config.rhs_layout.num_cols <= kMaxDimensionSize;
   }
 
+  // Converts both operands of `instr` to `type`.
+  absl::Status ConvertOperandsTo(HloInstruction* instr, PrimitiveType type) {
+    for (int i = 0; i < 2; ++i) {
+      Shape shape = instr->operand(i)->shape();
+      shape.set_element_type(type);
+      HloInstruction* convert = instr->AddInstruction(
+          HloInstruction::CreateConvert(shape, instr->mutable_operand(i)));
+      ABSL_RETURN_IF_ERROR(instr->ReplaceOperandWith(i, convert));
+    }
+    return absl::OkStatus();
+  }
+
+  // Converts the operands of a BF16 x BF16 -> F32 or F16 x F16 -> F32 dot to
+  // F32 if cublasLt does not support these types, which can be the case for
+  // hipBLASLt on MI200 before ROCm 10.0. The conversion is exact and the dot
+  // accumulates in F32 either way, so the result does not change.
+  absl::Status WidenHalfOperandsIfUnsupportedByCublasLt(
+      HloInstruction* instr, const GemmBackendConfig& gemm_backend_config) {
+    const PrimitiveType operand_type =
+        instr->operand(0)->shape().element_type();
+    if (instr->shape().element_type() != F32 ||
+        (operand_type != BF16 && operand_type != F16) ||
+        instr->operand(1)->shape().element_type() != operand_type) {
+      return absl::OkStatus();
+    }
+    ABSL_ASSIGN_OR_RETURN(
+        bool types_are_supported,
+        TypesAreSupportedByCublasLt(*instr, gemm_backend_config));
+    if (types_are_supported) {
+      return absl::OkStatus();
+    }
+    return ConvertOperandsTo(instr, F32);
+  }
+
   // Turns an F8 dot into an F16 dot, converting operands to F16 (or BF16) and
   // converting the output back to F8.
   absl::StatusOr<HloInstruction*> TurnF8DotIntoF16Dot(HloInstruction* instr) {
@@ -3118,6 +3154,7 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
               operand_f16_shape, instr->mutable_operand(i)));
       ABSL_RETURN_IF_ERROR(instr->ReplaceOperandWith(i, convert));
     }
+    MarkAsChanged();
 
     // If output is F8, change output to F16 and then convert it back to F8
     if (IsF8Type(instr)) {

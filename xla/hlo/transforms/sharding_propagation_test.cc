@@ -11156,6 +11156,26 @@ ENTRY %entry {
               op::Sharding("{{devices=[4]0,1,2,3},{devices=[4]0,1,2,3}}"));
 }
 
+TEST_F(ShardingPropagationTest, ShuffleRotateForwardPass) {
+  const char* const hlo_string = R"(
+HloModule module
+ENTRY %shuffle_rotate {
+  %param0 = f32[8,12]{1,0} parameter(0), sharding={devices=[1,4]0,1,2,3}
+  %shuffle = f32[8,12]{1,0} shuffle(%param0), dimensions={1}, mode=rotate, shifts={2}
+  ROOT %copy = f32[8,12]{1,0} copy(%shuffle)
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(std::ignore,
+                       ShardingPropagation(/*is_spmd=*/true,
+                                           /*propagate_metadata=*/true)
+                           .Run(module.get()));
+  XLA_VLOG_LINES(1, module->ToString());
+  HloInstruction* instruction = FindInstruction(module.get(), "shuffle");
+  ASSERT_NE(instruction, nullptr);
+  EXPECT_THAT(instruction, op::Sharding("{devices=[1,4]0,1,2,3}"));
+}
+
 TEST_F(ShardingPropagationTest, PropagateToParametersNotEnabled1) {
   const char* const hlo_string = R"(
 HloModule module
@@ -12509,6 +12529,72 @@ ENTRY e {
   EXPECT_THAT(FindInstruction(module.get(), "add"), op::NoSharding());
   EXPECT_THAT(FindInstruction(module.get(), "mul"),
               op::Sharding("{devices=[2]<=[2]}"));
+}
+
+TEST_F(ShardingPropagationTest, ReshapeOfBroadcastAmbiguousSizeOneDim) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule m, num_partitions=4
+
+ENTRY e {
+  p0 = f32[1,1,72] parameter(0), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  bcast = f32[2,1,1,72] broadcast(p0), dimensions={1,2,3}
+  reshape = f32[2,1,72] reshape(bcast)
+  ROOT out = f32[2,1,72] copy(reshape), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+})hlo";
+  {
+    HloModuleConfig config = GetModuleConfigForTest();
+    config.mutable_debug_options().set_xla_enable_enzyme_comms_opt(true);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kHlo, config));
+    ASSERT_OK_AND_ASSIGN(
+        bool changed,
+        ShardingPropagation(/*is_spmd=*/true, /*propagate_metadata=*/false)
+            .Run(module.get()));
+    EXPECT_TRUE(changed);
+    EXPECT_THAT(FindInstruction(module.get(), "bcast"),
+                op::Sharding("{devices=[1,1,2,2]<=[2,2]T(1,0)}"));
+    EXPECT_THAT(FindInstruction(module.get(), "reshape"),
+                op::Sharding("{devices=[1,2,2]<=[2,2]T(1,0)}"));
+  }
+  {
+    // Without `xla_enable_enzyme_comms_opt`, preserve the default propagation.
+    HloModuleConfig config = GetModuleConfigForTest();
+    config.mutable_debug_options().set_xla_enable_enzyme_comms_opt(false);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kHlo, config));
+    ASSERT_OK_AND_ASSIGN(
+        bool changed,
+        ShardingPropagation(/*is_spmd=*/true, /*propagate_metadata=*/false)
+            .Run(module.get()));
+    EXPECT_TRUE(changed);
+    EXPECT_THAT(FindInstruction(module.get(), "bcast"),
+                op::Sharding("{devices=[1,2,1,2]<=[2,2]T(1,0)}"));
+  }
+}
+
+TEST_F(ShardingPropagationTest, ReshapeOfBroadcastMismatchedUserFallsBack) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule m, num_partitions=4
+
+ENTRY e {
+  p0 = f32[1,1,72] parameter(0), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  bcast = f32[2,1,1,72] broadcast(p0), dimensions={1,2,3}
+  reshape = f32[2,1,72] reshape(bcast)
+  ROOT out = f32[2,1,72] copy(reshape), sharding={devices=[2,1,2]<=[4]}
+})hlo";
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options().set_xla_enable_enzyme_comms_opt(true);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo, config));
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      ShardingPropagation(/*is_spmd=*/true, /*propagate_metadata=*/false)
+          .Run(module.get()));
+  EXPECT_TRUE(changed);
+  // Forward broadcast sharding does not match user sharding, so fall back to
+  // backward reshape propagation.
+  EXPECT_THAT(FindInstruction(module.get(), "bcast"),
+              op::Sharding("{devices=[2,1,1,2]<=[4]}"));
 }
 
 }  // namespace

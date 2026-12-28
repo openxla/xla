@@ -41,7 +41,6 @@ limitations under the License.
 #include "xla/service/custom_call_status.h"
 #include "xla/service/executable.h"
 #include "xla/service/hlo.pb.h"
-#include "xla/service/hlo_execution_profile.h"
 #include "xla/service/hlo_module_executable.h"
 #include "xla/service/hlo_profile_printer_data.pb.h"
 #include "xla/service/hlo_value.h"
@@ -169,6 +168,15 @@ class CpuExecutable : public HloModuleExecutable {
 
   const std::string& data_layout() const { return data_layout_; }
 
+  const std::optional<CompilationResultProto::SanitizerOptions>&
+  sanitizer_options() const {
+    return sanitizer_options_;
+  }
+  void set_sanitizer_options(
+      CompilationResultProto::SanitizerOptions sanitizer_options) {
+    sanitizer_options_ = std::move(sanitizer_options);
+  }
+
  private:
   // Creates an array suitable for passing as the "buffer_table" argument to the
   // JIT compiled function pointer.
@@ -256,6 +264,7 @@ class CpuExecutable : public HloModuleExecutable {
 
   TargetMachineOptions target_machine_options_;
   std::string data_layout_;
+  std::optional<CompilationResultProto::SanitizerOptions> sanitizer_options_;
 
   CpuExecutable(std::unique_ptr<HloModule> hlo_module,
                 std::unique_ptr<BufferAssignment> assignment,

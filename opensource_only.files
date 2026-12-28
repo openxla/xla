@@ -4,6 +4,8 @@ tensorflow/compiler/xla/internal/package_groups.bzl:
 tensorflow/compiler/xla/megascale/package_groups.bzl:
 tensorflow/compiler/xla/mlir_hlo/WORKSPACE:
 tensorflow/compiler/xla/mosaic/dialect/tpu/tpu_matmul_ops.td:
+tensorflow/compiler/xla/mosaic/dialect/tpu/tpu_matmul_ops_verify.inc:
+tensorflow/compiler/xla/mosaic/dialect/tpu/transforms/tpu_matmul_serde.inc:
 tensorflow/compiler/xla/package_groups.bzl:
 tensorflow/compiler/xla/pjrt/cpu/package_groups.bzl:
 tensorflow/compiler/xla/pjrt/gpu/package_groups.bzl:
@@ -72,6 +74,7 @@ xla/third_party/eigen3/LICENSE:
 xla/third_party/eigen3/eigen_archive.BUILD:
 xla/third_party/gpus/check_cuda_libs.py:
 xla/third_party/gpus/compiler_common_tools.bzl:
+xla/third_party/gpus/create_rocm_dir_from_spack.py:
 xla/third_party/gpus/crosstool/BUILD.rocm.tpl:
 xla/third_party/gpus/crosstool/BUILD.sycl.tpl:
 xla/third_party/gpus/crosstool/BUILD.tpl:

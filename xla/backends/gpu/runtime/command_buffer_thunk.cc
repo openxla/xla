@@ -46,7 +46,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/sequential_thunk.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/device_address.h"
@@ -270,8 +270,8 @@ absl::Status CommandBufferThunk::Initialize(const InitializeParams& params) {
       /*recv_device_memory_function=*/nullptr, params.custom_options,
       params.ffi_execution_context,
       /*additional_compute_streams=*/{}, params.execution_scoped_state,
-      /*mock_collectives=*/false, /*execution_id=*/0,
-      /*rng_seed=*/0, params.persistent_alloc_indices);
+      /*mock_collectives=*/false, /*execution_id=*/0, /*rng_seed=*/0,
+      params.persistent_alloc_indices, params.locality_domain_streams);
 
   // If command buffer is in `kCreate` state it means that command buffer
   // sequence was never recorded into it. We initialize all command buffers

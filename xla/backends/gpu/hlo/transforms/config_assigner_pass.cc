@@ -34,25 +34,29 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "mlir/IR/MLIRContext.h"
-#include "xla/backends/core/autotuner/autotune_cache_store.h"
-#include "xla/backends/core/autotuner/autotuner.h"
-#include "xla/backends/core/autotuner/autotuner_cache_interface.h"
-#include "xla/backends/core/autotuner/backends.pb.h"
-#include "xla/backends/core/autotuner/codegen_backend.h"
-#include "xla/backends/core/autotuner/codegen_orchestrator.h"
-#include "xla/backends/core/autotuner/config_assigner.h"
-#include "xla/backends/core/autotuner/directory_store.h"
-#include "xla/backends/core/autotuner/hlo_extractor.h"
-#include "xla/backends/core/autotuner/in_memory_store.h"
-#include "xla/backends/core/autotuner/profiler.h"
-#include "xla/backends/core/autotuner/tiered_cache.h"
-#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
 #include "xla/backends/gpu/core/autotuner/factory.h"
 #include "xla/backends/gpu/core/autotuner/gpu_default_backend_policy.h"
 #include "xla/backends/gpu/core/autotuner/gpu_profiler.h"
 #include "xla/backends/gpu/core/autotuner/legacy_cache.h"
-#include "xla/backends/gpu/cost_model/gpu_indexing_performance_model.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_indexing_performance_model.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
+#include "xla/backends/gpu/libraries/cublas/cublas_support_utils.h"
+#include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
+#include "xla/core/autotuner/autotune_cache_store.h"
+#include "xla/core/autotuner/autotuner.h"
+#include "xla/core/autotuner/autotuner_cache_interface.h"
+#include "xla/core/autotuner/backends.pb.h"
+#include "xla/core/autotuner/codegen_backend.h"
+#include "xla/core/autotuner/codegen_orchestrator.h"
+#include "xla/core/autotuner/config_assigner.h"
+#include "xla/core/autotuner/directory_store.h"
+#include "xla/core/autotuner/hlo_extractor.h"
+#include "xla/core/autotuner/in_memory_store.h"
+#include "xla/core/autotuner/profiler.h"
+#include "xla/core/autotuner/tiered_cache.h"
+#include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -61,9 +65,6 @@ limitations under the License.
 #include "xla/pjrt/distributed/key_value_store_interface.h"
 #include "xla/service/compiler.h"
 #include "xla/service/decision.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/cublas_cudnn.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/stream_executor/device_address_allocator.h"
 #include "xla/stream_executor/device_description.h"
@@ -373,9 +374,17 @@ ConfigAssigner::Options GetConfigAssignerOptions(
       !debug_options.xla_gpu_exclude_nondeterministic_ops() &&
       debug_options.xla_gpu_autotune_level() > 0 && !is_deviceless;
 
-  options.prefer_estimated_configs =
-      debug_options.xla_gpu_experimental_cost_model_gemm_tiling_default() &&
-      !debug_options.xla_gpu_exhaustive_tiling_search();
+  // The flag covers GEMM tilings, so only the GEMM backends are listed to avoid
+  // picking up estimates from other backends.
+  if (debug_options.xla_gpu_experimental_cost_model_gemm_tiling_default() &&
+      !debug_options.xla_gpu_exhaustive_tiling_search()) {
+    options.backends_to_prefer_estimated_configs = {
+        autotuner::Backend::TRITON,
+        autotuner::Backend::CUBLASLT_FISSION,
+        autotuner::Backend::HIPBLASLT_FISSION,
+        autotuner::Backend::CUDNN_FISSION,
+    };
+  }
 
   // Like the other autotune cache fields, the new field takes precedence when
   // it is set, so that it can also override the deprecated one to false.
@@ -536,6 +545,7 @@ std::vector<autotuner::Backend> GetEnabledBackendTypes(
   }
 
   if (!EnsureTritonSupportsComputeCapability(gpu_version).ok()) {
+    disabled_autotune_backends.push_back(autotuner::Backend::TRITON);
     disabled_autotune_backends.push_back(
         autotuner::Backend::BLOCK_LEVEL_EMITTER);
   }

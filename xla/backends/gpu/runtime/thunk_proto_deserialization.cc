@@ -65,6 +65,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/ragged_all_to_all_thunk.h"
 #include "xla/backends/gpu/runtime/recv_thunk.h"
 #include "xla/backends/gpu/runtime/replica_id_thunk.h"
+#include "xla/backends/gpu/runtime/rng_get_and_update_state_thunk.h"
 #include "xla/backends/gpu/runtime/rng_seed_thunk.h"
 #include "xla/backends/gpu/runtime/select_k_thunk_proto_deserialization.h"
 #include "xla/backends/gpu/runtime/send_thunk.h"
@@ -74,11 +75,12 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/triangular_solve_thunk.h"
 #include "xla/backends/gpu/runtime/while_thunk.h"
 #include "xla/hlo/ir/hlo_module.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/stream_executor.h"
+#include "xla/stream_executor/target_gpu_compute_capability.h"
 #include "xla/util.h"
 #include "xla/xla.pb.h"
 
@@ -111,7 +113,8 @@ absl::StatusOr<std::unique_ptr<Thunk>> DeserializeThunkProtoImpl(
     HostExecuteAsyncEventsMap& host_executable_async_events_map,
     std::shared_ptr<HostSendRecvAsyncEvents>& host_send_recv_async_events,
     AsyncExecutionMap& async_execution_map,
-    const se::GpuComputeCapability& gpu_compute_capability,
+    std::shared_ptr<RngState>& rng_state,
+    const se::TargetGpuComputeCapability& target_compute_capability,
     const std::optional<stream_executor::KernelLoaderSpec::SymbolResolver>&
         symbol_resolver,
     const std::optional<xla::cpu::TargetMachineOptions>&
@@ -124,8 +127,9 @@ absl::StatusOr<std::unique_ptr<Thunk>> DeserializeThunkProtoImpl(
     return DeserializeThunkProtoImpl(
         thunk_proto, buffer_allocations, hlo_module, platform_name,
         host_executable_async_events_map, host_send_recv_async_events,
-        async_execution_map, gpu_compute_capability, symbol_resolver,
-        cpu_target_machine_options, gpu_topology, runtime_debug_options);
+        async_execution_map, rng_state, target_compute_capability,
+        symbol_resolver, cpu_target_machine_options, gpu_topology,
+        runtime_debug_options);
   };
 
   switch (thunk_proto.impl_case()) {
@@ -221,8 +225,8 @@ absl::StatusOr<std::unique_ptr<Thunk>> DeserializeThunkProtoImpl(
             return DeserializeThunkProtoImpl(
                 thunk_proto, custom_allocations, hlo_module, platform_name,
                 host_executable_async_events_map, host_send_recv_async_events,
-                async_execution_map, gpu_compute_capability, symbol_resolver,
-                cpu_target_machine_options, gpu_topology,
+                async_execution_map, rng_state, target_compute_capability,
+                symbol_resolver, cpu_target_machine_options, gpu_topology,
                 runtime_debug_options);
           };
       return DynamicSliceFusionV2Thunk::FromProto(
@@ -238,7 +242,7 @@ absl::StatusOr<std::unique_ptr<Thunk>> DeserializeThunkProtoImpl(
       }
       return CustomCallThunk::FromProto(
           std::move(thunk_info), cc_proto, buffer_allocations, hlo_module,
-          platform_name, gpu_compute_capability, cpu_target_machine_options);
+          platform_name, target_compute_capability, cpu_target_machine_options);
     }
     case ThunkProto::kHostExecuteStartThunk:
       return HostExecuteStartThunk::FromProto(
@@ -254,7 +258,7 @@ absl::StatusOr<std::unique_ptr<Thunk>> DeserializeThunkProtoImpl(
     case ThunkProto::kSelectKThunk:
       return DeserializeSelectKThunkProto(
           std::move(thunk_info), thunk_proto.select_k_thunk(),
-          buffer_allocations, platform_name, gpu_compute_capability);
+          buffer_allocations, platform_name, target_compute_capability);
     case ThunkProto::kHostSendThunk:
       return HostSendThunk::FromProto(
           std::move(thunk_info), thunk_proto.host_send_thunk(),
@@ -351,6 +355,21 @@ absl::StatusOr<std::unique_ptr<Thunk>> DeserializeThunkProtoImpl(
       return RngSeedThunk::FromProto(std::move(thunk_info),
                                      thunk_proto.rng_seed_thunk(),
                                      buffer_allocations);
+    case ThunkProto::kRngGetAndUpdateStateThunk: {
+      std::shared_ptr<RngState> state = rng_state;
+      if (state == nullptr) {
+        state = std::make_shared<RngState>(
+            gpu_topology.has_value() ? gpu_topology->num_devices_per_host()
+                                     : 0);
+      }
+      ABSL_ASSIGN_OR_RETURN(std::unique_ptr<RngGetAndUpdateStateThunk> thunk,
+                            RngGetAndUpdateStateThunk::FromProto(
+                                std::move(thunk_info),
+                                thunk_proto.rng_get_and_update_state_thunk(),
+                                buffer_allocations, state));
+      rng_state = std::move(state);
+      return thunk;
+    }
     default:
       std::optional<absl::string_view> unsupported_thunk_type =
           GetStoredThunkTypeName(thunk_proto);
@@ -374,7 +393,7 @@ absl::StatusOr<ThunkSequence> DeserializeThunkSequenceProto(
     const ThunkSequenceProto& thunk_sequence_proto,
     absl::Span<const BufferAllocation> buffer_allocations,
     const HloModule* absl_nullable hlo_module, absl::string_view platform_name,
-    const se::GpuComputeCapability& gpu_compute_capability,
+    const se::TargetGpuComputeCapability& target_compute_capability,
     const std::optional<GpuTopology>& gpu_topology,
     const DebugOptions& runtime_debug_options,
     const std::optional<stream_executor::KernelLoaderSpec::SymbolResolver>&
@@ -384,6 +403,7 @@ absl::StatusOr<ThunkSequence> DeserializeThunkSequenceProto(
   HostExecuteAsyncEventsMap host_executable_async_events_map;
   std::shared_ptr<HostSendRecvAsyncEvents> host_send_recv_async_events;
   AsyncExecutionMap async_execution_map;
+  std::shared_ptr<RngState> rng_state;
   ThunkSequence sequence;
   for (const ThunkProto& thunk_proto : thunk_sequence_proto.thunks()) {
     ABSL_ASSIGN_OR_RETURN(
@@ -391,8 +411,9 @@ absl::StatusOr<ThunkSequence> DeserializeThunkSequenceProto(
         DeserializeThunkProtoImpl(
             thunk_proto, buffer_allocations, hlo_module, platform_name,
             host_executable_async_events_map, host_send_recv_async_events,
-            async_execution_map, gpu_compute_capability, symbol_resolver,
-            cpu_target_machine_options, gpu_topology, runtime_debug_options));
+            async_execution_map, rng_state, target_compute_capability,
+            symbol_resolver, cpu_target_machine_options, gpu_topology,
+            runtime_debug_options));
     sequence.push_back(std::move(thunk));
   }
   return sequence;

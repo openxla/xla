@@ -18,22 +18,56 @@ limitations under the License.
 
 #include <cstdint>
 
+#include "absl/base/nullability.h"
 #include "absl/status/statusor.h"
 #include "llvm/ADT/SmallVector.h"
-#include "xla/codegen/tiling/tiling_space.h"
+#include "mlir/IR/MLIRContext.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
+#include "xla/hlo/analysis/tiling/tiled_hlo.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
+#include "xla/hlo/ir/hlo_computation.h"
+#include "xla/hlo/utils/hlo_traversal.h"
 
 namespace xla::xtile {
 
-// Returns concrete tiles sizes tiling space dimensions - in the order of
-// dimensions in the tiling space.
-// Sizes are returned "as is", i.e. they are not rounded up to the next power
-// of 2.
+// Returns concrete tile sizes for the dimensions of `tiling_space`, in
+// tiling space order. Sizes are returned "as is", i.e. they are not rounded
+// up to the next power of 2. Returns InvalidArgumentError if any configured
+// tile size is non-positive (a zero-sized sequential dimension without an
+// explicit config still falls back to its dimension size).
+//
+// Returns an `InvalidArgument` error if `block_level_parameters.tiling` is
+// set; use the `TilingConfig` overload instead.
 absl::StatusOr<llvm::SmallVector<int64_t>> GetTilingSpaceConcreteSizes(
-    const ::xla::gpu::TilingSpace& tiling_space,
+    const ::xla::TilingSpace& tiling_space,
     const xla::xtile::BlockLevelParameters& block_level_parameters,
     bool enable_same_shape_multi_output_fusion);
+
+// Returns concrete tile sizes for the dimensions of `tiling_space`, in
+// tiling space order, extracted from `tiling_config` (not rounded up to the
+// next power of 2).
+//
+// Requires that `tiling_space` was created from `fusion_body`.
+absl::StatusOr<llvm::SmallVector<int64_t>> GetTilingSpaceConcreteSizes(
+    const ::xla::TilingSpace& tiling_space, const TilingConfig& tiling_config,
+    const HloComputation& fusion_body);
+
+// Verifies `config` against `fusion_body` (rejecting mixed legacy and
+// `TilingConfig` fields) and converts the proto to `BlockLevelParameters`.
+absl::StatusOr<BlockLevelParameters> ParseAndVerifyBlockLevelParameters(
+    const HloComputation& fusion_body, const BlockLevelFusionConfig& config);
+
+// Creates a `TilingSpace` for `fusion`, extracts and pads concrete tile sizes
+// from `block_level_parameters`, and tiles `fusion`. Uses `TilingConfig` when
+// `block_level_parameters.tiling` is set (requiring
+// `--xla_experimental_tiling_options=new_config`) and the legacy path
+// otherwise. `mlir_context` must outlive the returned `TiledHloComputation`.
+absl::StatusOr<TiledHloComputation> TileFusionFromBlockParameters(
+    const HloFusionAdaptor& fusion,
+    const BlockLevelParameters& block_level_parameters,
+    bool enable_same_shape_multi_output_fusion,
+    mlir::MLIRContext* absl_nonnull mlir_context);
 
 }  // namespace xla::xtile
 

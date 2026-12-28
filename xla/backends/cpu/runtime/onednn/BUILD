@@ -17,6 +17,7 @@ load("//xla/tsl:tsl.bzl", "tsl_copts")
 load("//xla/tsl:tsl.default.bzl", "get_compatible_with_portable")
 load(
     "//xla/tsl/mkl:graph.bzl",
+    "onednn_cc_library",
     "onednn_cc_test",
     "onednn_graph_cc_library",
     "onednn_graph_cc_test",
@@ -69,7 +70,7 @@ onednn_graph_cc_library(
         "//xla/backends/cpu/runtime:thunk",
         "//xla/runtime:buffer_use",
         "//xla/runtime:object_pool",
-        "//xla/service:buffer_assignment",
+        "//xla/service:buffer_allocation",
         "//xla/stream_executor:device_address",
         "//xla/tsl/concurrency:async_value",
         "//xla/tsl/mkl:onednn",
@@ -133,7 +134,7 @@ onednn_graph_cc_test(
     ],
 )
 
-cc_library(
+onednn_cc_library(
     name = "onednn_op_thunk",
     srcs = ["onednn_op_thunk.cc"],
     hdrs = ["onednn_op_thunk.h"],
@@ -142,15 +143,15 @@ cc_library(
     deps = [
         ":onednn_threadpool",
         "//xla:shape_util",
+        "//xla/backends/cpu/libraries/onednn:onednn_config_proto_cc",
+        "//xla/backends/cpu/libraries/onednn:onednn_convolution",
+        "//xla/backends/cpu/libraries/onednn:onednn_layer_norm",
+        "//xla/backends/cpu/libraries/onednn:onednn_matmul",
+        "//xla/backends/cpu/libraries/onednn:onednn_memory_util",
+        "//xla/backends/cpu/libraries/onednn:onednn_softmax",
         "//xla/backends/cpu/runtime:thunk",
         "//xla/runtime:buffer_use",
-        "//xla/service:buffer_assignment",
-        "//xla/service/cpu:onednn_config_proto_cc",
-        "//xla/service/cpu:onednn_convolution",
-        "//xla/service/cpu:onednn_layer_norm",
-        "//xla/service/cpu:onednn_matmul",
-        "//xla/service/cpu:onednn_memory_util",
-        "//xla/service/cpu:onednn_softmax",
+        "//xla/service:buffer_allocation",
         "//xla/stream_executor:device_address",
         "//xla/tsl/concurrency:async_value",
         "//xla/tsl/mkl:onednn",

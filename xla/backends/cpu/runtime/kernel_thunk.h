@@ -39,7 +39,7 @@ limitations under the License.
 #include "xla/backends/cpu/runtime/thunk.h"
 #include "xla/codegen/kernel_spec.h"
 #include "xla/runtime/work_group.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/tsl/concurrency/async_value_ref.h"
 
 namespace xla::cpu {
@@ -156,6 +156,10 @@ class KernelThunk : public KernelThunkBase {
   // (0, 0, 0). This is a fast path for small host kernels that have just one
   // workgroup.
   bool call_once_;
+
+  // Cached from `params.function_library->is_msan_instrumented()` inside
+  // `kernel_init_flag_`.
+  bool is_msan_instrumented_ = false;
 
   // Lazily loaded host kernel corresponding to `kernel_name_`.
   absl::once_flag kernel_init_flag_;

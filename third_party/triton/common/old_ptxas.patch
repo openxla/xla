@@ -12,6 +12,8 @@ Workarounds for older ptxas versions (such as PTXAS 8.7 in CUDA 12.8):
    -O2/-O3 by collapsing to 32 registers and clobbering a shared-memory offset
    register before `IMAD.SHL`, producing misaligned `LDS.64` addresses (fixed
    in ptxas >= 12.9).
+4. Skips `test_fence_sync_restrict_ptx` cases whose required `ptx_version`
+   exceeds what the available `ptxas` supports (e.g., PTX 9.4 on ptxas 9.2).
 
 --- a/python/test/unit/language/test_compile_only.py
 +++ b/python/test/unit/language/test_compile_only.py
@@ -24,10 +26,21 @@ Workarounds for older ptxas versions (such as PTXAS 8.7 in CUDA 12.8):
  @pytest.mark.parametrize("rows", [2, 4096])
  def test_tensor_descriptor_template_compile_only(arch, rows):
  
+@@ -123,6 +123,9 @@ def _fence_sync_restrict_source(kind):
+     ("async_release_read", "fence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster", 94),
+ ])
+ def test_fence_sync_restrict_ptx(kind, instruction, ptx_version):
++    from triton.backends.nvidia.compiler import get_ptxas, ptx_get_version
++    if ptx_get_version(get_ptxas(90).version) < ptx_version:
++        pytest.skip(f"ptxas {get_ptxas(90).version} does not support PTX {ptx_version}")
+     compiled = triton.compile(_fence_sync_restrict_source(kind), target=GPUTarget("cuda", 90, 32),
+                               options={"num_ctas": 2, "ptx_version": ptx_version})
+     assert re.findall(r"\bfence\.[^;\s]*sync_restrict[^;\s]*", compiled.asm["ptx"]) == [instruction]
+ 
 
 --- a/python/test/unit/language/test_core.py
 +++ b/python/test/unit/language/test_core.py
-@@ -5435,6 +5435,14 @@ def test_dot3d(B, num_warps, M, N, K, BLOCK_M, BLOCK_N, in_dtype_str, out_dtype_
+@@ -5587,6 +5587,14 @@ def test_dot3d(B, num_warps, M, N, K, BLOCK_M, BLOCK_N, in_dtype_str, out_dtype_
          triton.cdiv(M, BLOCK_M),
          triton.cdiv(N, BLOCK_N),
      )
@@ -42,7 +55,7 @@ Workarounds for older ptxas versions (such as PTXAS 8.7 in CUDA 12.8):
      kernel[grid](
          x_tri,
          y_tri,
-@@ -5455,6 +5463,7 @@ def test_dot3d(B, num_warps, M, N, K, BLOCK_M, BLOCK_N, in_dtype_str, out_dtype_
+@@ -5607,6 +5615,7 @@ def test_dot3d(B, num_warps, M, N, K, BLOCK_M, BLOCK_N, in_dtype_str, out_dtype_
          INPUT_PRECISION=input_precision,
          out_dtype=out_dtype,
          num_warps=num_warps,
@@ -147,7 +160,7 @@ Workarounds for older ptxas versions (such as PTXAS 8.7 in CUDA 12.8):
 
 --- a/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/LoadStoreOpToLLVM.cpp
 +++ b/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/LoadStoreOpToLLVM.cpp
-@@ -190,12 +190,9 @@ struct LoadStoreConversionBase {
+@@ -191,12 +191,9 @@ struct LoadStoreConversionBase {
      auto pointeeBitWidth = triton::getPointeeBitWidth(tensorTy);
      LDBG("getVectorSize contiguity = " << contiguity << " pointeeBitWidth = "
                                         << pointeeBitWidth);

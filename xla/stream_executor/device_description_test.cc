@@ -17,11 +17,12 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <optional>
 #include <string>
 
 #include "absl/status/status_matchers.h"
 #include "xla/backends/gpu/target_config/target_config.h"
-#include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.pb.h"
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/stream_executor/semantic_version.h"
@@ -165,6 +166,19 @@ TEST(RocmComputeCapability, Accessors) {
   EXPECT_TRUE(RocmComputeCapability{"gfx1250-strict"}.has_tdm_support());
   EXPECT_FALSE(RocmComputeCapability{"gfx942"}.has_tdm_support());
   EXPECT_FALSE(RocmComputeCapability{"gfx1201"}.has_tdm_support());
+  EXPECT_TRUE(RocmComputeCapability{"gfx1250"}.has_cluster_support());
+  EXPECT_TRUE(RocmComputeCapability{"gfx1250-strict"}.has_cluster_support());
+  EXPECT_FALSE(RocmComputeCapability{"gfx950"}.has_cluster_support());
+  EXPECT_FALSE(RocmComputeCapability{"gfx1201"}.has_cluster_support());
+  EXPECT_TRUE(RocmComputeCapability{"gfx1250"}.has_cluster_multicast_support());
+  EXPECT_TRUE(
+      RocmComputeCapability{"gfx1250:xnack-"}.has_cluster_multicast_support());
+  EXPECT_FALSE(
+      RocmComputeCapability{"gfx1250-strict"}.has_cluster_multicast_support());
+  EXPECT_FALSE(RocmComputeCapability{"gfx950"}.has_cluster_multicast_support());
+  EXPECT_EQ(RocmComputeCapability{"gfx1250"}.max_cluster_size(), 16);
+  EXPECT_EQ(RocmComputeCapability{"gfx1250-strict"}.max_cluster_size(), 16);
+  EXPECT_EQ(RocmComputeCapability{"gfx950"}.max_cluster_size(), 1);
 
   EXPECT_TRUE(RocmComputeCapability{"gfx942"}.has_peer_visible_atomics());
   EXPECT_TRUE(RocmComputeCapability{"gfx950"}.has_peer_visible_atomics());
@@ -174,17 +188,6 @@ TEST(RocmComputeCapability, Accessors) {
   EXPECT_FALSE(RocmComputeCapability{"gfx1250"}.has_peer_visible_atomics());
   EXPECT_FALSE(
       RocmComputeCapability{"gfx1250-strict"}.has_peer_visible_atomics());
-}
-
-TEST(GpuComputeCapability, ProtoConversion) {
-  EXPECT_THAT(
-      GpuComputeCapability::FromProto(
-          GpuComputeCapability(CudaComputeCapability::Volta()).ToProto()),
-      IsOkAndHolds(GpuComputeCapability(CudaComputeCapability::Volta())));
-  EXPECT_THAT(
-      GpuComputeCapability::FromProto(
-          GpuComputeCapability(RocmComputeCapability("gfx908")).ToProto()),
-      IsOkAndHolds(GpuComputeCapability(RocmComputeCapability("gfx908"))));
 }
 
 TEST(ExecutionUnitDescription, ProtoConversion) {
@@ -226,6 +229,34 @@ TEST(DeviceDescription, OversizedSharedMemoryPerBlockProtoConversion) {
 
   EXPECT_EQ(from_proto.oversized_shared_memory_per_block(),
             desc.oversized_shared_memory_per_block());
+}
+
+TEST(DeviceDescription, MemoryBusWidthPresenceAndProtoConversion) {
+  for (std::optional<int64_t> width :
+       {std::optional<int64_t>(), std::optional<int64_t>(0),
+        std::optional<int64_t>(5120)}) {
+    DeviceDescription desc;
+    desc.set_memory_bus_width(width);
+    GpuDeviceInfoProto proto = desc.ToProto();
+    EXPECT_EQ(proto.has_memory_bus_width(), width.has_value());
+    ASSERT_OK_AND_ASSIGN(DeviceDescription decoded,
+                         DeviceDescription::FromProto(proto));
+    EXPECT_EQ(decoded.memory_bus_width(), width);
+    EXPECT_EQ(decoded, desc);
+    EXPECT_EQ(desc.DeviceSpecificFieldsCleared().memory_bus_width(), width);
+  }
+}
+
+TEST(DeviceDescription, MemoryBusWidthEqualityIsExact) {
+  DeviceDescription absent;
+  DeviceDescription zero;
+  zero.set_memory_bus_width(0);
+  DeviceDescription known;
+  known.set_memory_bus_width(5120);
+  EXPECT_NE(absent, zero);
+  EXPECT_NE(absent, known);
+  EXPECT_NE(zero, known);
+  EXPECT_EQ(known, known);
 }
 
 TEST(DeviceDescription, ProtoConversion) {

@@ -33,6 +33,7 @@ limitations under the License.
 #include "xla/primitive_util.h"
 #include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/device_address.h"
+#include "xla/stream_executor/event.h"
 #include "xla/stream_executor/gpu/gpu_kernel_registry.h"
 #include "xla/stream_executor/gpu/ragged_all_to_all_device_kernel.h"
 #include "xla/stream_executor/gpu/ragged_all_to_all_kernel.h"
@@ -77,10 +78,14 @@ absl::StatusOr<RaggedAllToAllLaunchParams> ComputeRaggedAllToAllLaunchParams(
   int64_t num_updates_per_block = 1;
   int64_t num_block_clusters = num_updates_per_output;
 
-  // Decide how many updates should each block process. In the kernel, N blocks
-  // process N updates. This is done to reduce imbalance in data transfer per
-  // block if updates happen to be unevenly distributed. The numbers were
-  // chosen empirically in Sep 2025 and can change in the future.
+  // Decide how many updates should each group of blocks process. In the
+  // kernel, a group of blocks shares N updates. This is done to reduce
+  // imbalance in data transfer per block if updates happen to be unevenly
+  // distributed. The numbers were chosen empirically in Sep 2025 and can change
+  // in the future.
+  //
+  // The kernel relies on `num_block_clusters * num_updates_per_block` being
+  // equal to `num_updates_per_output`.
   const int64_t max_num_updates_per_block =
       std::min<int64_t>(CeilOfRatio<int64_t>(num_input_rows, 16), 64);
 
@@ -90,11 +95,29 @@ absl::StatusOr<RaggedAllToAllLaunchParams> ComputeRaggedAllToAllLaunchParams(
     num_updates_per_block *= 2;
   }
 
+  // A few updates can contain the entire activation for a peer, so the number
+  // of updates alone gives too few blocks for a large copy. Size each group
+  // from the input instead: about one block per `kVectorsPerBlock` vectors,
+  // assuming the input is spread evenly over the groups, and roughly
+  // `kMaxBlocks` blocks in total. A group never has fewer blocks than updates,
+  // which the kernel requires.
+  int64_t blocks_per_group = num_updates_per_block;
+  const int64_t num_groups = num_outputs * num_block_clusters;
+  if (num_groups > 0) {
+    constexpr int64_t kVectorsPerBlock = 4 * kThreads;
+    constexpr int64_t kMaxBlocks = 128;
+    const int64_t vectors = num_input_rows * num_vectorized_row_elements;
+    blocks_per_group =
+        std::max(blocks_per_group,
+                 std::min(CeilOfRatio(vectors, num_groups * kVectorsPerBlock),
+                          CeilOfRatio(kMaxBlocks, num_groups)));
+  }
+
   return RaggedAllToAllLaunchParams{
       vector_size_bytes,
       num_vectorized_row_elements,
       se::ThreadDim(kThreads, 1, 1),
-      se::BlockDim(num_outputs, num_block_clusters, num_updates_per_block),
+      se::BlockDim(num_outputs, num_block_clusters, blocks_per_group),
   };
 }
 
@@ -125,6 +148,17 @@ bool IsRaggedAllToAllKernelSupported(int64_t num_outputs,
          primitive_util::BitWidth(element_type) % 8 == 0;
 }
 
+absl::StatusOr<se::BlockDim> GetRaggedAllToAllBlockDim(
+    PrimitiveType element_type, int64_t num_outputs,
+    int64_t num_updates_per_output, int64_t num_input_rows,
+    int64_t num_row_elements) {
+  ABSL_ASSIGN_OR_RETURN(RaggedAllToAllLaunchParams params,
+                        ComputeRaggedAllToAllLaunchParams(
+                            element_type, num_outputs, num_updates_per_output,
+                            num_input_rows, num_row_elements));
+  return params.block_dims;
+}
+
 absl::Status RunRaggedAllToAllKernel(
     se::Stream* stream, PrimitiveType element_type,
     se::DeviceAddressBase input_buffer,
@@ -133,7 +167,7 @@ absl::Status RunRaggedAllToAllKernel(
     se::DeviceAddressBase send_sizes_buffer,
     se::DeviceAddressBase output_offsets_buffer, int64_t num_outputs,
     int64_t num_updates_per_output, int64_t num_input_rows,
-    int64_t num_row_elements) {
+    int64_t num_row_elements, se::Event* launch_completion_event) {
   ABSL_ASSIGN_OR_RETURN(RaggedAllToAllLaunchParams params,
                         ComputeRaggedAllToAllLaunchParams(
                             element_type, num_outputs, num_updates_per_output,
@@ -146,10 +180,11 @@ absl::Status RunRaggedAllToAllKernel(
                 se::gpu::RaggedAllToAllKernel<decltype(vector_size)::value>>(
                 stream->parent());
       }));
-  return kernel.Launch(
-      params.thread_dims, params.block_dims, stream, input_buffer, output_ptrs,
-      input_offsets_buffer, send_sizes_buffer, output_offsets_buffer,
-      num_updates_per_output, params.num_vectorized_row_elements);
+  return kernel.LaunchWithCompletionEvent(
+      params.thread_dims, params.block_dims, stream, launch_completion_event,
+      input_buffer, output_ptrs, input_offsets_buffer, send_sizes_buffer,
+      output_offsets_buffer, num_updates_per_output,
+      params.num_vectorized_row_elements);
 }
 
 bool IsRaggedAllToAllWithSymmetricMemoryKernelSupported(
@@ -183,16 +218,16 @@ absl::Status RunRaggedAllToAllWithSymmetricMemoryKernel(
     se::DeviceAddressBase send_sizes_buffer,
     se::DeviceAddressBase output_offsets_buffer, int64_t num_outputs,
     int64_t num_updates_per_output, int64_t num_input_rows,
-    int64_t num_row_elements) {
+    int64_t num_row_elements, se::Event* launch_completion_event) {
   ABSL_ASSIGN_OR_RETURN(RaggedAllToAllLaunchParams params,
                         ComputeRaggedAllToAllLaunchParams(
                             element_type, num_outputs, num_updates_per_output,
                             num_input_rows, num_row_elements));
-  return kernel.Launch(
-      params.thread_dims, params.block_dims, stream, input_buffer,
-      output_ptrs_symmetric_memory, output_sym_offset, input_offsets_buffer,
-      send_sizes_buffer, output_offsets_buffer, num_updates_per_output,
-      params.num_vectorized_row_elements);
+  return kernel.LaunchWithCompletionEvent(
+      params.thread_dims, params.block_dims, stream, launch_completion_event,
+      input_buffer, output_ptrs_symmetric_memory, output_sym_offset,
+      input_offsets_buffer, send_sizes_buffer, output_offsets_buffer,
+      num_updates_per_output, params.num_vectorized_row_elements);
 }
 
 absl::StatusOr<const se::CommandBuffer::Command*>
@@ -241,7 +276,8 @@ absl::Status LaunchDeviceKernel(
     se::DeviceAddressBase output_offsets_buffer,
     int64_t num_updates_per_replica, int64_t num_row_elements,
     int64_t input_buffer_offset_bytes, int64_t output_buffer_offset_bytes,
-    int32_t local_write_cost, int32_t remote_write_cost, bool cft_granted) {
+    int32_t local_write_cost, int32_t remote_write_cost, bool cft_granted,
+    se::Event* launch_completion_event) {
   using KernelTrait = se::gpu::RaggedAllToAllDeviceKernel<kVectorSize>;
 
   ABSL_ASSIGN_OR_RETURN(
@@ -249,12 +285,12 @@ absl::Status LaunchDeviceKernel(
       se::gpu::GpuKernelRegistry::GetGlobalRegistry().LoadKernel<KernelTrait>(
           executor));
 
-  return kernel.Launch(thread_dims, block_dims, stream, dev_comm, send_win,
-                       recv_win, input_offsets_buffer, send_sizes_buffer,
-                       output_offsets_buffer, num_updates_per_replica,
-                       num_row_elements, input_buffer_offset_bytes,
-                       output_buffer_offset_bytes, local_write_cost,
-                       remote_write_cost, cft_granted);
+  return kernel.LaunchWithCompletionEvent(
+      thread_dims, block_dims, stream, launch_completion_event, dev_comm,
+      send_win, recv_win, input_offsets_buffer, send_sizes_buffer,
+      output_offsets_buffer, num_updates_per_replica, num_row_elements,
+      input_buffer_offset_bytes, output_buffer_offset_bytes, local_write_cost,
+      remote_write_cost, cft_granted);
 }
 
 }  // namespace
@@ -268,7 +304,8 @@ absl::Status RunDeviceRaggedAllToAllKernel(
     int64_t num_updates_per_replica, int64_t num_row_elements,
     int64_t cta_count, int64_t input_buffer_offset_bytes,
     int64_t output_buffer_offset_bytes, int32_t local_write_cost,
-    int32_t remote_write_cost, bool cft_granted) {
+    int32_t remote_write_cost, bool cft_granted,
+    se::Event* launch_completion_event) {
   se::StreamExecutor* executor = stream->parent();
   static constexpr size_t kThreadsPerCta = 512;
 
@@ -289,7 +326,7 @@ absl::Status RunDeviceRaggedAllToAllKernel(
         input_offsets_buffer, send_sizes_buffer, output_offsets_buffer,
         num_updates_per_replica, num_vectorized_row_elements,
         input_buffer_offset_bytes, output_buffer_offset_bytes, local_write_cost,
-        remote_write_cost, cft_granted);
+        remote_write_cost, cft_granted, launch_completion_event);
   };
 
   switch (vector_size_bytes) {

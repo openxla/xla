@@ -27,20 +27,30 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
+#include "absl/strings/substitute.h"
 #include "absl/types/span.h"
 #include "tsl/platform/regexp.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/tests/collective_ops_e2e_test_base.h"
 #include "xla/error_spec.h"
+#include "xla/hlo/ir/hlo_computation.h"
+#include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_sharding.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/literal.h"
-#include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/hlo_module_config.h"
+#include "xla/shape_util.h"
 #include "xla/tests/literal_test_util.h"
 #include "xla/tests/test_utils.h"
 #include "xla/tsl/platform/test.h"
+#include "xla/types.h"
+#include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
@@ -244,6 +254,182 @@ class CollectiveOpsTestE2EShardedUnsharded : public CollectiveOpsE2ETestBase {
     }
   }
 };
+
+// Counts instructions with `opcode` in every computation of `module`. This
+// includes the instructions wrapped by async collectives.
+int64_t CountOpcode(const HloModule& module, HloOpcode opcode) {
+  int64_t count = 0;
+  for (const HloComputation* computation : module.computations()) {
+    for (const HloInstruction* instruction : computation->instructions()) {
+      if (instruction->opcode() == opcode) {
+        ++count;
+      }
+    }
+  }
+  return count;
+}
+
+// Fills a floating-point tensor with small integers that depend on the rank,
+// the operand and every index. Products and sums stay below 256, so both
+// accumulation orders are exact, and a wrong shard or sender order changes the
+// result.
+absl::StatusOr<Literal> MakeGradientInput(absl::Span<const int64_t> dims,
+                                          int rank, int operand,
+                                          PrimitiveType type) {
+  Literal input = Literal::CreateFromShape(ShapeUtil::MakeShape(BF16, dims));
+  ABSL_RETURN_IF_ERROR(
+      input.Populate<bfloat16>([&](absl::Span<const int64_t> index) {
+        int64_t value = 11 * rank + 5 * operand;
+        for (int64_t i = 0; i < index.size(); ++i) {
+          value += index[i] * ((2 * i + 3 * rank + operand) % 6 + 1);
+        }
+        return bfloat16(static_cast<float>(value % 7 - 3));
+      }));
+  return input.Convert(type);
+}
+
+struct GradientType {
+  PrimitiveType type;
+  absl::string_view name;
+  int64_t features;
+};
+
+class DotReduceScatterRewriterExecutionTest
+    : public CollectiveOpsE2ETestBase,
+      public ::testing::WithParamInterface<GradientType> {
+ protected:
+  // The baseline needs space for the full gradient and its shard.
+  DotReduceScatterRewriterExecutionTest()
+      : CollectiveOpsE2ETestBase(/*memory_size=*/512 * kMB,
+                                 /*collectives_memory_size=*/0) {}
+};
+
+// Runs the gradient with and without
+// `xla_gpu_experimental_dot_reduce_scatter_rewrite` and expects identical
+// shards. The operand layouts cover a batch or contracting dimension that is
+// not leading, a free dimension before the contracting dimensions, and several
+// contracting dimensions whose order differs between the operands.
+TEST_P(DotReduceScatterRewriterExecutionTest, MatchesReduceScatter) {
+  if (device_count() < 2) {
+    GTEST_SKIP() << "Test requires two GPUs";
+  }
+  const auto [element_type, type_name, features] = GetParam();
+  struct Case {
+    absl::string_view name;
+    std::vector<int64_t> lhs_dims;
+    std::vector<int64_t> rhs_dims;
+    absl::string_view dot_dimensions;
+  };
+  const std::vector<Case> cases = {
+      {"canonical",
+       {9, 2, features},
+       {9, 2, features},
+       "lhs_batch_dims={0}, rhs_batch_dims={0}, lhs_contracting_dims={1}, "
+       "rhs_contracting_dims={1}"},
+      {"permuted_batch_and_contracting",
+       {2, 9, features},
+       {features, 2, 9},
+       "lhs_batch_dims={1}, rhs_batch_dims={2}, lhs_contracting_dims={0}, "
+       "rhs_contracting_dims={1}"},
+      {"free_first_two_contracting",
+       {features, 9, 2, 3},
+       {3, 9, features, 2},
+       "lhs_batch_dims={1}, rhs_batch_dims={1}, lhs_contracting_dims={2,3}, "
+       "rhs_contracting_dims={3,0}"},
+  };
+  // Use a bandwidth-sized gradient and copy a sample of each shard to the host.
+  constexpr absl::string_view hlo = R"(
+HloModule gradients, num_partitions=2
+
+sum {
+  a = $5[] parameter(0)
+  b = $5[] parameter(1)
+  ROOT c = $5[] add(a, b)
+}
+ENTRY main {
+  x = $5[$0] parameter(0)
+  g = $5[$1] parameter(1)
+  product = $5[9,$6,$6] dot(x, g), $2
+  shard = $5[$3] reduce-scatter(product), dimensions={$4}, replica_groups={{0,1}}, channel_id=1, use_global_device_ids=true, to_apply=sum
+  ROOT sample = $5[9,4,4] slice(shard), slice={[0:9], [0:$7:$8], [0:$7:$8]}
+})";
+
+  HloModuleConfig baseline_config =
+      GetModuleConfigForTest(/*replica_count=*/1, /*num_partitions=*/2);
+  // Keep the baseline independent of XLA_FLAGS, which may enable the rewrite.
+  baseline_config.mutable_debug_options()
+      .set_xla_gpu_experimental_dot_reduce_scatter_rewrite(false);
+  HloModuleConfig rewritten_config = baseline_config;
+  rewritten_config.mutable_debug_options()
+      .set_xla_gpu_experimental_dot_reduce_scatter_rewrite(true);
+
+  for (const Case& test_case : cases) {
+    // Inputs differ per rank so that sender ordering is observable.
+    std::vector<std::vector<Literal>> inputs(2);
+    std::vector<std::vector<Literal*>> args(2);
+    for (int rank = 0; rank < 2; ++rank) {
+      ASSERT_OK_AND_ASSIGN(
+          Literal lhs,
+          MakeGradientInput(test_case.lhs_dims, rank, 0, element_type));
+      ASSERT_OK_AND_ASSIGN(
+          Literal rhs,
+          MakeGradientInput(test_case.rhs_dims, rank, 1, element_type));
+      inputs[rank].push_back(std::move(lhs));
+      inputs[rank].push_back(std::move(rhs));
+      for (Literal& input : inputs[rank]) {
+        args[rank].push_back(&input);
+      }
+    }
+    for (int axis : {1, 2}) {
+      SCOPED_TRACE(absl::StrCat(test_case.name, " scatter axis ", axis));
+      const std::string shard_dims =
+          axis == 1 ? absl::StrCat("9,", features / 2, ",", features)
+                    : absl::StrCat("9,", features, ",", features / 2);
+      const int64_t sample_stride = features / 8;
+      const std::string text = absl::Substitute(
+          hlo, absl::StrJoin(test_case.lhs_dims, ","),
+          absl::StrJoin(test_case.rhs_dims, ","), test_case.dot_dimensions,
+          shard_dims, axis, type_name, features, 3 * sample_stride + 1,
+          sample_stride);
+      ASSERT_OK_AND_ASSIGN(auto baseline,
+                           ParseAndReturnVerifiedModule(text, baseline_config));
+      ASSERT_OK_AND_ASSIGN(
+          auto rewritten, ParseAndReturnVerifiedModule(text, rewritten_config));
+      ASSERT_OK_AND_ASSIGN(ExecutionResult expected,
+                           ExecuteReplicated(std::move(baseline), args));
+      ASSERT_OK_AND_ASSIGN(ExecutionResult actual,
+                           ExecuteReplicated(std::move(rewritten), args));
+
+      // The flag must replace the reduce-scatter with the operand exchanges.
+      EXPECT_GT(
+          CountOpcode(*expected.optimized_module, HloOpcode::kReduceScatter),
+          0);
+      EXPECT_EQ(
+          CountOpcode(*actual.optimized_module, HloOpcode::kReduceScatter), 0);
+      EXPECT_GT(CountOpcode(*actual.optimized_module, HloOpcode::kAllToAll), 0);
+      EXPECT_GT(CountOpcode(*actual.optimized_module, HloOpcode::kAllGather),
+                0);
+
+      ASSERT_EQ(expected.results.size(), 2);
+      ASSERT_EQ(actual.results.size(), 2);
+      for (int rank = 0; rank < 2; ++rank) {
+        EXPECT_TRUE(LiteralTestUtil::Equal(expected.results[rank],
+                                           actual.results[rank]));
+      }
+    }
+  }
+}
+
+// Scale the feature sizes to keep the gradient between 272.25 and 288 MiB.
+INSTANTIATE_TEST_SUITE_P(
+    FloatingPoint, DotReduceScatterRewriterExecutionTest,
+    ::testing::Values(GradientType{BF16, "bf16", 4096},
+                      GradientType{F16, "f16", 4096},
+                      GradientType{F32, "f32", 2816},
+                      GradientType{F64, "f64", 2048}),
+    [](const ::testing::TestParamInfo<GradientType>& info) {
+      return std::string(info.param.name);
+    });
 
 TEST_F(CollectiveOpsTestE2EShardedUnsharded, DotBatchAndBatch) {
   const std::string hlo_text = R"(

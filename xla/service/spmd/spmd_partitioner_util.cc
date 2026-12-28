@@ -35,6 +35,7 @@ limitations under the License.
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
@@ -62,6 +63,8 @@ limitations under the License.
 #include "xla/service/spmd/spmd_partitioner_util_internal.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/shuffle.h"
+#include "xla/status_macros.h"
 #include "xla/util.h"
 #include "xla/window_util.h"
 #include "xla/xla_data.pb.h"
@@ -448,6 +451,14 @@ HloInstruction* GetInGroupPartitionId(
     HloInstruction* partition_id,
     const hlo_sharding_util::DeviceGroupTileAssignment& device_groups,
     SpmdBuilder* b) {
+  if (device_groups.num_devices_per_group() == 1) {
+    return b->AddInstruction(
+        HloInstruction::CreateConstant(LiteralUtil::Zero(U32)));
+  }
+  if (device_groups.num_groups() == 1 && device_groups.has_iota() &&
+      device_groups.iota()->reshape_dims().size() == 1) {
+    return partition_id;
+  }
   std::vector<uint32_t> in_group_ids(device_groups.num_total_devices());
   for (uint32_t i = 0; i < device_groups.num_groups(); ++i) {
     for (uint32_t j = 0; j < device_groups.num_devices_per_group(); ++j) {
@@ -1465,9 +1476,18 @@ HloInstruction* ExchangeHaloCompact(
     HloInstruction* pad_value, int64_t dim, const HloSharding& sharding,
     HloInstruction* shard_ordinal,
     const SPMDCollectiveOpsCreator& collective_ops_creator,
-    int64_t* next_channel_id, SpmdBuilder* b) {
+    int64_t* next_channel_id, SpmdBuilder* b, int64_t wrap_low,
+    int64_t wrap_high) {
   int64_t input_shard_size = hlo->shape().dimensions(dim);
   int64_t shard_count = sharding.dimension(dim);
+  const int64_t base_size = base_shape.dimensions(dim);
+  const bool wrap = wrap_low > 0 || wrap_high > 0;
+  CHECK_GE(wrap_low, 0);
+  CHECK_GE(wrap_high, 0);
+  CHECK_LE(wrap_low, base_size);
+  CHECK_LE(wrap_high, base_size);
+  // The halos of a wrap are contiguous only if no shard has padding.
+  CHECK(!wrap || base_size % input_shard_size == 0);
   auto grouped =
       hlo_sharding_util::GroupShardingOnAllDimsExcept(sharding, {dim});
   auto g_creator = GetPerGroupCollectiveOpsCreator(collective_ops_creator,
@@ -1498,6 +1518,9 @@ HloInstruction* ExchangeHaloCompact(
     const int64_t limit =
         (i + 1) * input_shard_size + right_halo_size_function.Calculate(i);
     max_window_size = std::max(max_window_size, limit - start);
+    // The halo that follows left padding has to start at a shard boundary.
+    CHECK(start >= -wrap_low || limit <= -wrap_low ||
+          wrap_low % input_shard_size == 0);
     while (next_start < limit) {
       Halo& halo = halos[i].emplace_back();
       halo.my_index = i;
@@ -1507,10 +1530,10 @@ HloInstruction* ExchangeHaloCompact(
         halo.start += input_shard_size;
       }
       int64_t size = limit - next_start;
-      if (next_start < 0 || next_start >= base_shape.dimensions(dim)) {
-        if (next_start < 0) {
-          // Left padding bounded by offset zero.
-          size = std::min(size, 0 - next_start);
+      if (next_start < -wrap_low || next_start >= base_size + wrap_high) {
+        if (next_start < -wrap_low) {
+          // Left padding bounded by the start of the wrapped base.
+          size = std::min(size, -wrap_low - next_start);
         }
         VLOG(3) << "Halo for shard i " << i << ": pad, size " << size;
         halo.limit = halo.start + size;
@@ -1519,8 +1542,13 @@ HloInstruction* ExchangeHaloCompact(
         continue;
       }
       size = std::min(input_shard_size - halo.start, size);
+      if (next_start >= base_size) {
+        // Right wrap bounded by its end.
+        size = std::min(size, base_size + wrap_high - next_start);
+      }
       halo.limit = halo.start + size;
-      int64_t shard = next_start / input_shard_size;
+      // The elements of a wrap are at the other end of the base.
+      int64_t shard = (next_start + base_size) % base_size / input_shard_size;
       halo.halo_at_shard = shard;
       // To be assigned.
       halo.cp_idx = kSelfShard;
@@ -1589,6 +1617,21 @@ HloInstruction* ExchangeHaloCompact(
                                  halos[b.first][b.second].halo_offset;
                         });
   }
+  // A wrap sends the ends of the base to far shards in narrow halos, which the
+  // order above puts ahead of the wide halos of the same src. The halos of a
+  // wrap are therefore grouped widest first.
+  std::vector<Halo*> widest_first_halos;
+  if (wrap) {
+    for (const auto& dst_halos : src_to_dst) {
+      for (const auto& [shard, halo_idx] : dst_halos) {
+        widest_first_halos.push_back(&halos[shard][halo_idx]);
+      }
+    }
+    src_to_dst.clear();
+    absl::c_stable_sort(widest_first_halos, [](const Halo* a, const Halo* b) {
+      return a->limit - a->start > b->limit - b->start;
+    });
+  }
 
   // Build collective permutes with distinct src/dst values.
   // A list of [<cp, offset_in_shard>].
@@ -1623,6 +1666,27 @@ HloInstruction* ExchangeHaloCompact(
       limit = std::max(limit, halo.limit);
       next_dst_idx[i] += 1;
     }
+    std::vector<bool> src_seen(shard_count, false);
+    std::vector<Halo*> delayed_halos;
+    for (Halo* halo : widest_first_halos) {
+      // Delay this halo if there is src or dst collision, or if it widens the
+      // range by more than half of its size.
+      const int64_t widening = std::max(limit, halo->limit) -
+                               std::min(start, halo->start) - (limit - start);
+      if (src_seen[halo->halo_at_shard] || dst_seen[halo->my_index] ||
+          (!source_target_pairs.empty() &&
+           2 * widening > halo->limit - halo->start)) {
+        delayed_halos.push_back(halo);
+        continue;
+      }
+      halo->cp_idx = cps.size();
+      src_seen[halo->halo_at_shard] = true;
+      dst_seen[halo->my_index] = true;
+      source_target_pairs.emplace_back(halo->halo_at_shard, halo->my_index);
+      start = std::min(start, halo->start);
+      limit = std::max(limit, halo->limit);
+    }
+    widest_first_halos = std::move(delayed_halos);
     if (source_target_pairs.empty()) {
       break;
     }
@@ -1817,8 +1881,7 @@ HloInstruction* ExchangeHaloCompact(
                             right_halo_size_function.Calculate(i) +
                             input_shard_size;
     int64_t high_padding = right_halo_size_function.Calculate(i) +
-                           input_shard_size * (i + 1) -
-                           base_shape.dimensions(dim);
+                           input_shard_size * (i + 1) - base_size - wrap_high;
     if (high_padding > 0) {
       non_padding_limits[i] -= high_padding;
     }
@@ -2163,7 +2226,7 @@ bool IsNanSafeGt(HloComputation* comp) {
 std::optional<int64_t> GetKValueInTopKWhenPartitionSortDim(
     HloInstruction* hlo) {
   HloSortInstruction* sort = DynCast<HloSortInstruction>(hlo);
-  if (sort == nullptr || sort->operand_count() != 2) {
+  if (sort == nullptr || sort->operand_count() != 2 || sort->IsRoot()) {
     return std::nullopt;
   }
   if (!IsNanSafeGt(sort->to_apply())) {
@@ -2189,7 +2252,8 @@ std::optional<int64_t> GetKValueInTopKWhenPartitionSortDim(
   bool supported = true;
   std::optional<int64_t> k;
   for (HloInstruction* gte : sort->users()) {
-    if (gte->opcode() != HloOpcode::kGetTupleElement) {
+    if (gte->opcode() != HloOpcode::kGetTupleElement || gte->IsRoot() ||
+        gte->user_count() != 1) {
       supported = false;
       break;
     }
@@ -2548,8 +2612,6 @@ PartitionedHlo::PartitioningState CreatePerGroupPartitioningState(
   auto result = state;
   result.collective_ops_creator = GetPerGroupCollectiveOpsCreator(
       state.collective_ops_creator, device_groups);
-  result.partition_id =
-      GetInGroupPartitionId(state.partition_id, device_groups, b);
 
   std::string key;
   // If the device groups are an iota, use the iota string as the key.
@@ -2570,6 +2632,14 @@ PartitionedHlo::PartitioningState CreatePerGroupPartitioningState(
     grouped_cache = std::make_unique<PartitionedHlo::ReshardCache>();
   }
   result.reshard_cache = grouped_cache.get();
+
+  HloInstruction*& cached_partition_id =
+      grouped_cache->in_group_partition_id_cache[{b, state.partition_id}];
+  if (cached_partition_id == nullptr) {
+    cached_partition_id =
+        GetInGroupPartitionId(state.partition_id, device_groups, b);
+  }
+  result.partition_id = cached_partition_id;
   return result;
 }
 
@@ -2855,12 +2925,41 @@ HloSharding CanonicalizeSharding(const HloSharding& sharding) {
   return HloSharding(HloSharding::ToNamedSharding(sharding));
 }
 
-std::optional<int64_t> FindRotateRightPattern(const HloInstruction* concat) {
-  if (concat->operand_count() != 2) {
+std::optional<RotateRightPatternMatch> FindRotateRightPattern(
+    const HloInstruction* inst) {
+  if (!inst->has_sharding() || !inst->sharding().IsTiled()) {
     return std::nullopt;
   }
-  const HloInstruction* lhs = SkipCopyOperands(concat->operand(0));
-  const HloInstruction* rhs = SkipCopyOperands(concat->operand(1));
+  if (inst->opcode() == HloOpcode::kShuffle) {
+    auto* shuffle = Cast<HloShuffleInstruction>(inst);
+    if (shuffle->mode() != ShuffleMode::kRotate) {
+      return std::nullopt;
+    }
+    if (shuffle->operand(0)->has_sharding() &&
+        shuffle->operand(0)->sharding().IsReplicated()) {
+      return std::nullopt;
+    }
+    for (int64_t i = 0; i < shuffle->dimensions().size(); ++i) {
+      int64_t dim = shuffle->dimensions()[i];
+      if (shuffle->sharding().dimension(dim) > 1) {
+        int64_t dim_size = shuffle->shape().dimensions(dim);
+        if (dim_size <= 0) {
+          continue;
+        }
+        int64_t left_shift =
+            shuffle::NormalizeShift(shuffle->rotate().shifts(i), dim_size);
+        int64_t right_shift = (dim_size - left_shift) % dim_size;
+        return RotateRightPatternMatch{/*dim=*/dim, /*amount=*/right_shift,
+                                       /*rotate_dim_idx=*/i};
+      }
+    }
+    return std::nullopt;
+  }
+  if (inst->opcode() != HloOpcode::kConcatenate || inst->operand_count() != 2) {
+    return std::nullopt;
+  }
+  const HloInstruction* lhs = SkipCopyOperands(inst->operand(0));
+  const HloInstruction* rhs = SkipCopyOperands(inst->operand(1));
   if (!lhs || !rhs) {
     return std::nullopt;
   }
@@ -2871,16 +2970,52 @@ std::optional<int64_t> FindRotateRightPattern(const HloInstruction* concat) {
     return std::nullopt;
   }
   const HloInstruction* to_rotate = lhs->operand(0);
-  if (!ShapeUtil::Compatible(to_rotate->shape(), concat->shape()) ||
-      concat->sharding() != to_rotate->sharding()) {
+  if (!ShapeUtil::Compatible(to_rotate->shape(), inst->shape()) ||
+      inst->sharding() != to_rotate->sharding()) {
     return std::nullopt;
   }
-  const int64_t dim = concat->concatenate_dimension();
+  const int64_t dim = inst->concatenate_dimension();
+  if (inst->sharding().dimension(dim) == 1) {
+    return std::nullopt;
+  }
   if (lhs->slice_strides(dim) != 1 || rhs->slice_strides(dim) != 1 ||
       lhs->slice_starts(dim) != rhs->slice_limits(dim)) {
     return std::nullopt;
   }
-  return lhs->shape().dimensions(dim);
+  return RotateRightPatternMatch{/*dim=*/dim,
+                                 /*amount=*/lhs->shape().dimensions(dim),
+                                 /*rotate_dim_idx=*/-1};
+}
+
+absl::StatusOr<HloInstruction*> PopRotateDimension(HloInstruction* shuffle_inst,
+                                                   int64_t rotate_dim_idx) {
+  auto* shuffle = Cast<HloShuffleInstruction>(shuffle_inst);
+  TF_RET_CHECK(shuffle->mode() == ShuffleMode::kRotate);
+  TF_RET_CHECK(rotate_dim_idx >= 0 &&
+               rotate_dim_idx < shuffle->dimensions().size());
+  shuffle->mutable_dimensions()->erase(shuffle->mutable_dimensions()->begin() +
+                                       rotate_dim_idx);
+  shuffle->mutable_rotate()->mutable_shifts()->erase(
+      shuffle->mutable_rotate()->mutable_shifts()->begin() + rotate_dim_idx);
+
+  if (shuffle->dimensions().empty()) {
+    HloInstruction* operand = shuffle->mutable_operand(0);
+    for (HloInstruction* ctrl_pred : shuffle->control_predecessors()) {
+      if (ctrl_pred != operand) {
+        ABSL_RETURN_IF_ERROR(ctrl_pred->AddControlDependencyTo(operand));
+      }
+    }
+    for (HloInstruction* ctrl_succ : shuffle->control_successors()) {
+      if (ctrl_succ != operand) {
+        ABSL_RETURN_IF_ERROR(operand->AddControlDependencyTo(ctrl_succ));
+      }
+    }
+    ABSL_RETURN_IF_ERROR(shuffle->DropAllControlDeps());
+    ABSL_RETURN_IF_ERROR(shuffle->ReplaceAllUsesWith(operand));
+    ABSL_RETURN_IF_ERROR(shuffle->parent()->RemoveInstruction(shuffle));
+    return operand;
+  }
+  return shuffle;
 }
 
 std::optional<PadWithWrapPattern> FindPadWithWrapPattern(

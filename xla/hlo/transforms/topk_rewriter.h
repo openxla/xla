@@ -50,7 +50,8 @@ class TopkRewriter : public HloModulePass {
       HloModule* module,
       const absl::flat_hash_set<absl::string_view>& execution_threads) override;
 
-  // Check if the sort instruction is in TopK.
+  // Checks if the sort instruction is in TopK with direct slice users
+  // (excluding intermediate batch-only reshapes).
   std::optional<int64_t> SortIsInTopK(HloInstruction* inst,
                                       ComparisonOrder* order = nullptr,
                                       bool* is_stable_expanded = nullptr);
@@ -81,10 +82,19 @@ class TopkRewriter : public HloModulePass {
 
 class TopkDecomposer : public HloModulePass {
  public:
-  absl::string_view name() const override { return "topk-decomposer"; }
+  struct Options {
+    HloPredicate should_decompose;
+    // When true, packs BF16 values and 16-bit indices into a single S32 operand
+    // for sorting (N < 65,536). Set to false to fall back to a standard sort
+    // decomposition so downstream passes such as TopkRewriter can match it.
+    bool enable_packed_bf16_sort = true;
+  };
 
   explicit TopkDecomposer(HloPredicate should_decompose = {})
-      : should_decompose_(should_decompose) {}
+      : options_{std::move(should_decompose)} {}
+  explicit TopkDecomposer(Options options) : options_(std::move(options)) {}
+
+  absl::string_view name() const override { return "topk-decomposer"; }
 
  protected:
   absl::StatusOr<bool> RunImpl(
@@ -92,7 +102,7 @@ class TopkDecomposer : public HloModulePass {
       const absl::flat_hash_set<absl::string_view>& execution_threads) override;
 
  private:
-  HloPredicate should_decompose_;
+  Options options_;
 };
 
 }  // namespace xla

@@ -829,7 +829,7 @@ static absl::StatusOr<PjRtExecutableRef> InitializeArgsAndCompileAot(
 
   RETURN_STATUS_IF_PJRT_ERROR(c_api->PJRT_Compile(&args), c_api);
   PjRtExecutableRef ret =
-      std::make_unique<PjRtCApiExecutable>(c_api, args.executable);
+      tsl::MakeRef<PjRtCApiExecutable>(c_api, args.executable);
   return ret;
 }
 
@@ -890,8 +890,9 @@ PjRtCApiClient::LoadSerializedExecutable(absl::string_view serialized,
         load_options.computation_origin->size();
   }
   if (load_options.multi_slice_config != nullptr) {
-    auto* c_api_config = dynamic_cast<const pjrt::PjRtCApiMultiSliceConfig*>(
-        load_options.multi_slice_config);
+    const auto* c_api_config =
+        load_options.multi_slice_config
+            ->down_cast<pjrt::PjRtCApiMultiSliceConfig>();
     if (c_api_config == nullptr) {
       return absl::InvalidArgumentError(
           "PjRtCApiClient only supports PjRtCApiMultiSliceConfig.");
@@ -920,15 +921,21 @@ PjRtCApiClient::LoadSerializedExecutable(absl::string_view serialized,
 
 ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> PjRtCApiClient::Load(
-    std::shared_ptr<PjRtExecutable> executable,
-    const LoadOptions& load_options) {
+    PjRtExecutableRef executable, const LoadOptions& load_options) {
   if (pjrt_c_api()->PJRT_Client_Load == nullptr) {
     return absl::UnimplementedError(
         "PJRT_Client_Load not available in this version of "
         "the PjRT plugin");
   }
 
-  auto c_executable = std::static_pointer_cast<PjRtCApiExecutable>(executable);
+  if (executable == nullptr) {
+    return absl::InvalidArgumentError("executable cannot be null");
+  }
+  auto* c_executable = executable->down_cast<PjRtCApiExecutable>();
+  if (c_executable == nullptr) {
+    return absl::InvalidArgumentError(
+        "PjRtCApiClient::Load expects a PjRtCApiExecutable");
+  }
 
   PJRT_Client_Load_Args load_args;
   load_args.struct_size = PJRT_Client_Load_Args_STRUCT_SIZE;
@@ -1707,7 +1714,6 @@ PjRtCApiClient::CrossHostReceiveBuffers(
 class PjRtCApiAsyncHostToDeviceTransferManager
     : public PjRtClient::AsyncHostToDeviceTransferManager {
  public:
-  ABSL_ATTRIBUTE_NO_SANITIZE_CFI
   PjRtCApiAsyncHostToDeviceTransferManager(
       PjRtCApiClient* client,
       PJRT_AsyncHostToDeviceTransferManager* c_transfer_manager)
@@ -2303,7 +2309,6 @@ PjRtCApiDevice::CreateAsyncTrackingEvent(absl::string_view description) const {
   return std::make_unique<PjRtCApiAsyncTrackingEvent>(api, args.event);
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 PjRtCApiAsyncTrackingEvent::PjRtCApiAsyncTrackingEvent(
     const PJRT_Api* c_api, PJRT_AsyncTrackingEvent* event)
     : c_api_(c_api), event_(event) {}
@@ -2394,7 +2399,6 @@ absl::string_view PjRtCApiMemorySpace::ToString() const {
 
 // ------------------------------- Executables ---------------------------------
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 PjRtCApiExecutable::PjRtCApiExecutable(const PJRT_Api* c_api,
                                        PJRT_Executable* executable)
     : c_api_(c_api),
@@ -3014,8 +3018,7 @@ PjRtCApiLoadedExecutable::PjRtCApiLoadedExecutable(
   args.executable = nullptr;
   pjrt::LogFatalIfPjrtError(
       pjrt_c_api()->PJRT_LoadedExecutable_GetExecutable(&args), pjrt_c_api());
-  executable_ =
-      std::make_unique<PjRtCApiExecutable>(pjrt_c_api(), args.executable);
+  executable_ = tsl::MakeRef<PjRtCApiExecutable>(pjrt_c_api(), args.executable);
   InitDevices();
   InitDeviceAssignment();
 }
@@ -3461,10 +3464,13 @@ PjRtCApiLoadedExecutable::GetCommonExecuteArgs(
       options.use_major_to_minor_data_layout_for_callbacks;
   args.options->multi_slice_config = nullptr;
   if (options.multi_slice_config != nullptr) {
-    args.options->multi_slice_config =
-        absl::down_cast<const pjrt::PjRtCApiMultiSliceConfig*>(
-            options.multi_slice_config)
-            ->get();
+    const auto* c_api_config =
+        options.multi_slice_config->down_cast<pjrt::PjRtCApiMultiSliceConfig>();
+    if (c_api_config == nullptr) {
+      return absl::InvalidArgumentError(
+          "PjRtCApiClient only supports PjRtCApiMultiSliceConfig.");
+    }
+    args.options->multi_slice_config = c_api_config->get();
   }
   for (auto i : options.non_donatable_input_indices) {
     non_donatable_input_indices_storage.push_back(i);
@@ -3799,7 +3805,6 @@ bool PjRtCApiLoadedExecutable::IsDeleted() const {
 
 // ---------------------------------- Buffers ----------------------------------
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 PjRtCApiBuffer::PjRtCApiBuffer(PjRtCApiClient* client, PJRT_Buffer* buffer)
     : client_(client),
       buffer_(buffer, ::pjrt::MakeBufferDeleter(client->pjrt_c_api())),
@@ -5504,7 +5509,6 @@ absl::StatusOr<std::unique_ptr<PjRtPhaseCompiler>> GetCApiPhaseCompiler() {
   return GetCApiPhaseCompiler(device_types[0]);
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 PjRtCApiRuntimeAbiVersion::PjRtCApiRuntimeAbiVersion(
     PJRT_RuntimeAbiVersion* c_abi_version, const PJRT_Api* c_api,
     const PJRT_AbiVersion_Extension* extension)
@@ -5584,7 +5588,6 @@ PjRtPlatformId PjRtCApiRuntimeAbiVersion::platform_id() const {
   return args.platform_id;
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 PjRtCApiExecutableAbiVersion::PjRtCApiExecutableAbiVersion(
     PJRT_ExecutableAbiVersion* c_abi_version, const PJRT_Api* c_api,
     const PJRT_AbiVersion_Extension* extension)

@@ -22,14 +22,16 @@ limitations under the License.
 
 #include "absl/base/attributes.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/SmallVector.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/runtime/device_id.h"
 #include "xla/service/device_assignment.h"
-#include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/shape.h"
@@ -108,6 +110,12 @@ int64_t GetCollectiveKernelDomainSize(
     const GpuTopology& gpu_topology, const DebugOptions& debug_options,
     std::optional<DebugOptions::CollectiveOpType> op_type);
 
+// Returns true if `devices` is non-empty, `num_devices_per_host` is positive,
+// and all devices reside on the same host / fast-interconnect domain
+// (`device.value() / num_devices_per_host` is identical for every device).
+bool IsLocalReplicaGroup(int64_t num_devices_per_host,
+                         absl::Span<const GlobalDeviceId> devices);
+
 // Returns true if all replicas in every replica group of the collective
 // are located on the same host (node).
 bool IsAllReplicasLocal(int64_t gpus_per_host,
@@ -172,6 +180,20 @@ bool IsTritonTwoShotAllGather(const HloInstruction& instr);
 absl::StatusOr<absl::flat_hash_set<HloOpcode>> OpcodesForTritonCollectives(
     const DebugOptions& debug_options);
 
+// Controls whether ROCm devices with peer-visible atomics are accepted by
+// `ValidateCollectiveKernelDeviceAndGroup`.
+enum class CollectiveKernelRocmSupport {
+  kDisallowed,
+  kAllowed,
+};
+
+// Validates common device, interconnect, locality, replica-group, and
+// device-count preconditions for symmetric-memory collective kernels.
+absl::Status ValidateCollectiveKernelDeviceAndGroup(
+    const se::DeviceDescription& device_info, int64_t num_devices,
+    bool is_local, absl::Span<const ReplicaGroup> replica_groups,
+    CollectiveKernelRocmSupport rocm_support);
+
 // Heuristic maximum warps per block across collective kernels.
 // Triton expects a power of 2 for num_warps.
 inline constexpr int64_t kMaxCollectiveWarpsPerBlock = 16;
@@ -212,7 +234,7 @@ absl::StatusOr<llvm::SmallVector<int64_t>> GetCollectiveOutputTile(
 // `instr` (see GetCollectiveOutputTile). Each output is tiled independently
 // using `num_blocks / num_devices` programs per rank; for variadic collectives,
 // smaller outputs get padded with masked-out blocks by
-// `GetIndexWiseVariadicSchedule`.
+// `GetIndependentOutputsSchedule`.
 absl::StatusOr<std::vector<llvm::SmallVector<int64_t>>>
 GetCollectiveOutputTiles(const HloInstruction& instr, int64_t collective_dim,
                          int64_t num_devices, int32_t num_blocks);

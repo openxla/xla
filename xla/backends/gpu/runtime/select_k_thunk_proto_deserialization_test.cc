@@ -21,11 +21,12 @@ limitations under the License.
 #include <vector>
 
 #include "xla/backends/gpu/runtime/custom_call_thunk.h"
+#include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
-#include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/ir_emission_utils.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/target_gpu_compute_capability.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/util/proto/parse_text_proto.h"
 
@@ -60,7 +61,7 @@ TEST(SelectKThunkProtoDeserializationTest, SelectKThunkBackwardCompatibility) {
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<Thunk> deserialized,
       DeserializeSelectKThunkProto(thunk_info, proto, buffer_allocations,
-                                   "CUDA", se::GpuComputeCapability()));
+                                   "CUDA", se::TargetGpuComputeCapability()));
   EXPECT_EQ(deserialized->kind(), Thunk::kCustomCall);
   const auto* custom_call_thunk =
       dynamic_cast<const CustomCallThunk*>(deserialized.get());

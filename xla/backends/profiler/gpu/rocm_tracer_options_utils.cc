@@ -56,6 +56,7 @@ constexpr absl::string_view kUnimplementedOnRocm[] = {
     "gpu_enable_nvtx_tracking",
     "gpu_aggregated_tracing",
     "gpu_enable_cupti_activity_graph_trace",
+    "gpu_enable_cupti_graph_updates_trace",
     "gpu_pm_sample_counters",
     "gpu_pm_sample_interval_us",
     "gpu_pm_sample_buffer_size_per_gpu_mb",
@@ -230,17 +231,13 @@ RocmTracerOptionDiagnostics UpdateRocmTracerOptionsFromProfilerOptions(
     } else {
       collector_options.num_gpus = static_cast<uint32_t>(*value);
       if (*value < device_count) {
-        // RocmTraceCollectorImpl::Flush() numbers devices from the lowest
-        // device id among the collected events, not from GPU 0.
         diagnostics.warnings.push_back(KeyMessage(
             "gpu_num_chips_to_profile_per_task",
             absl::StrCat(
                 "is ", *value, ". All ", device_count,
                 " GPUs are still traced, so tracing overhead is unchanged. "
-                "After collection, only events from ",
-                *value,
-                " consecutive GPU ids are kept, starting at the lowest id "
-                "that recorded an event; the rest are dropped.")));
+                "After collection, only events from GPU ids below ",
+                *value, " are kept; the rest are dropped.")));
       }
     }
   }
