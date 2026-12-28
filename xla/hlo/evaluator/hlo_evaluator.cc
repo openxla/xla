@@ -1762,8 +1762,15 @@ std::vector<int64_t> HloEvaluator::GetS64Indices(
         [&](auto primitive_type_constant) -> int64_t {
           if constexpr (primitive_util::IsIntegralType(
                             primitive_type_constant)) {
-            return static_cast<int64_t>(
-                index.GetFirstElement<NativeTypeOf<primitive_type_constant>>());
+            using NativeT = NativeTypeOf<primitive_type_constant>;
+            const NativeT value = index.GetFirstElement<NativeT>();
+            // Saturate u64 values that don't fit in int64_t. Wrapping them to
+            // negative would make callers clamp the start to 0.
+            if constexpr (std::is_same_v<NativeT, uint64_t>) {
+              return std::min<uint64_t>(value,
+                                        std::numeric_limits<int64_t>::max());
+            }
+            return static_cast<int64_t>(value);
           }
           LOG(FATAL) << "GetS64Indices: unhandled primitive type for "
                      << PrimitiveType_Name(index.shape().element_type());
