@@ -192,10 +192,9 @@ absl::StatusOr<tsl::profiler::ConsumeResult> PluginTracer::Consume() {
       !profiler_api_->consume) {
     return absl::UnimplementedError("consume not implemented by plugin");
   }
-  PLUGIN_Profiler_Consume_Args args;
+  PLUGIN_Profiler_Consume_Args args{};
   args.struct_size = PLUGIN_Profiler_Consume_Args_STRUCT_SIZE;
   args.profiler = profiler_;
-  args.result = nullptr;
 
   PLUGIN_Profiler_Error* error = tsl::NoCfiCall(profiler_api_->consume, &args);
   if (error != nullptr) {
@@ -221,6 +220,7 @@ absl::StatusOr<tsl::profiler::ConsumeResult> PluginTracer::Consume() {
 
   tsl::profiler::ConsumeResult result;
   result.data = std::move(handle);
+  result.estimated_size_bytes = args.estimated_size_bytes;
   return result;
 }
 
