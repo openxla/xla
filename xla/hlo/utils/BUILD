@@ -33,6 +33,37 @@ cc_library(
 )
 
 cc_library(
+    name = "hlo_passthrough_utils",
+    srcs = ["hlo_passthrough_utils.cc"],
+    hdrs = ["hlo_passthrough_utils.h"],
+    deps = [
+        "//xla:status_macros",
+        "//xla/hlo/analysis:hlo_reachability",
+        "//xla/hlo/ir:hlo",
+        "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+xla_cc_test(
+    name = "hlo_passthrough_utils_test",
+    srcs = ["hlo_passthrough_utils_test.cc"],
+    deps = [
+        ":hlo_passthrough_utils",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/hlo/testlib:test",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "sort_utils",
     srcs = ["sort_utils.cc"],
     hdrs = ["sort_utils.h"],
