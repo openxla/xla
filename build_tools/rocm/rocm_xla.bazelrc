@@ -27,8 +27,8 @@ build:rocm_rbe --bes_results_url="https://internal.actinolite.cluster.engflow.co
 build:rocm_rbe --host_platform="@local_config_rocm//rocm:linux_x64"
 build:rocm_rbe --extra_execution_platforms="@local_config_rocm//rocm:linux_x64"
 build:rocm_rbe --platforms="@local_config_rocm//rocm:linux_x64"
-build:rocm_rbe --tls_client_certificate="/data/temp-rbe-cert.crt"
-build:rocm_rbe --tls_client_key="/data/temp-rbe-cert.key"
+build:rocm_rbe --credential_helper=internal.actinolite.cluster.engflow.com=%workspace%/build_tools/rocm/engflow_credential_helper.py
+build:rocm_rbe --credential_helper=actinolite.cluster.engflow.com=%workspace%/build_tools/rocm/engflow_credential_helper.py
 # Link locally: large links exceed EngFlow's action input/output limits.
 build:rocm_rbe --strategy=CppLink=local
 
