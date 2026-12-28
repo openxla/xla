@@ -13,6 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <string>
@@ -172,8 +173,55 @@ TEST_F(GpuUnrollingTest, UnrollMultiOutputFusion) {
       ROOT fusion = (f32[20000,20000]{1,0}, f32[20000,20000]{1,0}) fusion(p0, p1), kind=kLoop,
                                                    calls=fused_computation
     })";
-  auto hlo_module =
-      ParseAndReturnVerifiedModule(kMultiOutputFusionModule, config).value();
+  ASSERT_OK_AND_ASSIGN(auto hlo_module, ParseAndReturnVerifiedModule(
+                                            kMultiOutputFusionModule, config));
+
+  const int unroll = GetExpectedUnrollFactor(device_description());
+  EXPECT_OK(CompileAndVerifyIr(std::move(hlo_module),
+                               absl::Substitute(MakePlatformSpecificLlvm(R"(
+; CHECK-LABEL: @{{[a-z_]*}}fusion
+; CHECK-NOT: load float
+; CHECK-NOT: store float
+; CHECK: load <$0 x float>
+; CHECK: load <4 x float>
+; CHECK: STORE_v$0FLOAT
+; CHECK: STORE_v$0FLOAT
+      )"),
+                                                unroll),
+                               /*match_optimized_ir=*/true));
+}
+
+TEST_F(GpuUnrollingTest, UnrollThreeOutputFusionFallsBackToDefault) {
+  HloModuleConfig config;
+  auto debug_options = GpuPjRtCodegenTest::GetDebugOptionsForTest();
+  debug_options.add_xla_disable_hlo_passes("layout-assignment");
+  // Force the native loop emitter to verify its unrolling IR.
+  debug_options.clear_xla_config_assigner_backends();
+  debug_options.add_xla_config_assigner_backends(
+      autotuner::Backend::NATIVE_EMITTER);
+  config.set_debug_options(debug_options);
+
+  const char* const kThreeOutputFusionModule = R"(
+    HloModule test_module
+
+    fused_computation {
+      p0.param_0 = f32[20000,20000]{1,0} parameter(0)
+      p1.param_1 = f32[20000,20000]{1,0} parameter(1)
+      add = f32[20000,20000]{1,0} add(p0.param_0, p1.param_1)
+      mul = f32[20000,20000]{1,0} multiply(p0.param_0, p1.param_1)
+      sub = f32[20000,20000]{1,0} subtract(p0.param_0, p1.param_1)
+      ROOT tuple = (f32[20000,20000]{1,0}, f32[20000,20000]{1,0}, f32[20000,20000]{1,0})
+          tuple(add, mul, sub)
+    }
+
+    ENTRY BroadcastIntoAdd {
+      p0 = f32[20000,20000]{1,0} parameter(0)
+      p1 = f32[20000,20000]{1,0} parameter(1)
+      ROOT fusion = (f32[20000,20000]{1,0}, f32[20000,20000]{1,0}, f32[20000,20000]{1,0})
+          fusion(p0, p1), kind=kLoop, calls=fused_computation
+    })";
+  ASSERT_OK_AND_ASSIGN(auto hlo_module, ParseAndReturnVerifiedModule(
+                                            kThreeOutputFusionModule, config));
 
   EXPECT_OK(CompileAndVerifyIr(std::move(hlo_module),
                                absl::Substitute(MakePlatformSpecificLlvm(R"(
@@ -182,6 +230,7 @@ TEST_F(GpuUnrollingTest, UnrollMultiOutputFusion) {
 ; CHECK-NOT: store float
 ; CHECK: load <4 x float>
 ; CHECK: load <4 x float>
+; CHECK: STORE_v$0FLOAT
 ; CHECK: STORE_v$0FLOAT
 ; CHECK: STORE_v$0FLOAT
       )"),

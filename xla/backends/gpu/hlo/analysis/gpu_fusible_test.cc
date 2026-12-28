@@ -2428,6 +2428,283 @@ ENTRY main {
               Optional(32));
 }
 
+TEST_F(GpuFusibleTest, MaxUnrollFactorBlackwellTwoOutputLoopAndScalarParam) {
+  se::DeviceDescription b200 = B200WithCUDA129();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule test_module
+
+two_output_loop {
+  p0 = bf16[2048,2048]{1,0} parameter(0)
+  p1 = bf16[2048,2048]{1,0} parameter(1)
+  idx = s32[] parameter(2)
+  idx1 = s32[1]{0} parameter(3)
+  idx_f = bf16[] convert(idx)
+  idx_b = bf16[2048,2048]{1,0} broadcast(idx_f), dimensions={}
+  idx1_s = s32[] reshape(idx1)
+  idx1_f = bf16[] convert(idx1_s)
+  idx1_b = bf16[2048,2048]{1,0} broadcast(idx1_f), dimensions={}
+  add = bf16[2048,2048]{1,0} add(p0, idx_b)
+  mul = bf16[2048,2048]{1,0} multiply(p1, idx1_b)
+  ROOT out = (bf16[2048,2048]{1,0}, bf16[2048,2048]{1,0}) tuple(add, mul)
+}
+
+three_output_loop {
+  p0 = bf16[2048,2048]{1,0} parameter(0)
+  p1 = bf16[2048,2048]{1,0} parameter(1)
+  a = bf16[2048,2048]{1,0} add(p0, p1)
+  m = bf16[2048,2048]{1,0} multiply(p0, p1)
+  s = bf16[2048,2048]{1,0} subtract(p0, p1)
+  ROOT out = (bf16[2048,2048]{1,0}, bf16[2048,2048]{1,0}, bf16[2048,2048]{1,0}) tuple(a, m, s)
+}
+
+two_output_transpose {
+  p0 = bf16[256,256]{1,0} parameter(0)
+  p1 = bf16[256,256]{1,0} parameter(1)
+  t0 = bf16[256,256]{1,0} transpose(p0), dimensions={1,0}
+  t1 = bf16[256,256]{1,0} transpose(p1), dimensions={1,0}
+  ROOT out = (bf16[256,256]{1,0}, bf16[256,256]{1,0}) tuple(t0, t1)
+}
+
+ENTRY main {
+  p0 = bf16[2048,2048]{1,0} parameter(0)
+  p1 = bf16[2048,2048]{1,0} parameter(1)
+  idx = s32[] parameter(2)
+  idx1 = s32[1]{0} parameter(3)
+  t0 = bf16[256,256]{1,0} parameter(4)
+  t1 = bf16[256,256]{1,0} parameter(5)
+  f2 = (bf16[2048,2048]{1,0}, bf16[2048,2048]{1,0}) fusion(p0, p1, idx, idx1),
+      kind=kLoop, calls=two_output_loop
+  f3 = (bf16[2048,2048]{1,0}, bf16[2048,2048]{1,0}, bf16[2048,2048]{1,0})
+      fusion(p0, p1), kind=kLoop, calls=three_output_loop
+  ft = (bf16[256,256]{1,0}, bf16[256,256]{1,0}) fusion(t0, t1),
+      kind=kInput, calls=two_output_transpose
+  ROOT r = tuple(f2, f3, ft)
+}
+)"));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  HloFusionAnalysis a2 = HloFusionAnalysis::Create(*root->operand(0), b200);
+  HloFusionAnalysis a3 = HloFusionAnalysis::Create(*root->operand(1), b200);
+  HloFusionAnalysis at = HloFusionAnalysis::Create(*root->operand(2), b200);
+  // 2-output bf16 kLoop with s32[]/s32[1] effective-scalar params gets
+  // unroll=16.
+  EXPECT_EQ(MaxUnrollFactor(&a2), 16);
+  // 3-output kLoop falls back to default unroll=4.
+  EXPECT_EQ(MaxUnrollFactor(&a3), 4);
+  // 2-output transpose stays at default unroll=4.
+  EXPECT_EQ(MaxUnrollFactor(&at), 4);
+}
+
+TEST_F(GpuFusibleTest, MaxUnrollFactorTwoOutputEdgeCases) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule test_module
+
+two_output_bf16 {
+  p0 = bf16[2048,2048]{1,0} parameter(0)
+  p1 = bf16[2048,2048]{1,0} parameter(1)
+  add = bf16[2048,2048]{1,0} add(p0, p1)
+  mul = bf16[2048,2048]{1,0} multiply(p0, p1)
+  ROOT out = (bf16[2048,2048]{1,0}, bf16[2048,2048]{1,0}) tuple(add, mul)
+}
+
+two_output_s8 {
+  p0 = s8[2048,2048]{1,0} parameter(0)
+  p1 = s8[2048,2048]{1,0} parameter(1)
+  add = s8[2048,2048]{1,0} add(p0, p1)
+  sub = s8[2048,2048]{1,0} subtract(p0, p1)
+  ROOT out = (s8[2048,2048]{1,0}, s8[2048,2048]{1,0}) tuple(add, sub)
+}
+
+two_output_mixed_wide {
+  p0 = bf16[2048,2048]{1,0} parameter(0)
+  p1 = f64[2048,2048]{1,0} parameter(1)
+  a = bf16[2048,2048]{1,0} negate(p0)
+  b = f64[2048,2048]{1,0} negate(p1)
+  ROOT out = (bf16[2048,2048]{1,0}, f64[2048,2048]{1,0}) tuple(a, b)
+}
+
+two_output_concat {
+  p0 = bf16[256,256]{1,0} parameter(0)
+  p1 = bf16[256,256]{1,0} parameter(1)
+  c0 = bf16[256,512]{1,0} concatenate(p0, p1), dimensions={1}
+  c1 = bf16[256,512]{1,0} concatenate(p1, p0), dimensions={1}
+  ROOT out = (bf16[256,512]{1,0}, bf16[256,512]{1,0}) tuple(c0, c1)
+}
+
+ENTRY main {
+  p0 = bf16[2048,2048]{1,0} parameter(0)
+  p1 = bf16[2048,2048]{1,0} parameter(1)
+  in_s0 = s8[2048,2048]{1,0} parameter(2)
+  in_s1 = s8[2048,2048]{1,0} parameter(3)
+  w0 = f64[2048,2048]{1,0} parameter(4)
+  cp0 = bf16[256,256]{1,0} parameter(5)
+  cp1 = bf16[256,256]{1,0} parameter(6)
+  f_bf16 = (bf16[2048,2048]{1,0}, bf16[2048,2048]{1,0}) fusion(p0, p1),
+      kind=kLoop, calls=two_output_bf16
+  f_s8 = (s8[2048,2048]{1,0}, s8[2048,2048]{1,0}) fusion(in_s0, in_s1),
+      kind=kLoop, calls=two_output_s8
+  f_mixed = (bf16[2048,2048]{1,0}, f64[2048,2048]{1,0}) fusion(p0, w0),
+      kind=kLoop, calls=two_output_mixed_wide
+  f_concat = (bf16[256,512]{1,0}, bf16[256,512]{1,0}) fusion(cp0, cp1),
+      kind=kInput, calls=two_output_concat
+  ROOT r = tuple(f_bf16, f_s8, f_mixed, f_concat)
+}
+)"));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  se::DeviceDescription h100 = TestGpuDeviceInfo::H100SXMDeviceInfo();
+  se::DeviceDescription b200_pre129 = TestGpuDeviceInfo::B200SXMDeviceInfo();
+  b200_pre129.set_compile_time_toolkit_version(se::SemanticVersion(12, 8, 0));
+  se::DeviceDescription b200 = B200WithCUDA129();
+
+  // H100 keeps default unroll=4 for 2-output bf16 kLoop.
+  HloFusionAnalysis a_h100 = HloFusionAnalysis::Create(*root->operand(0), h100);
+  EXPECT_EQ(MaxUnrollFactor(&a_h100), 4);
+  // Blackwell with CUDA < 12.9 gets 128-bit vector width (128 / 16 = 8).
+  HloFusionAnalysis a_pre129 =
+      HloFusionAnalysis::Create(*root->operand(0), b200_pre129);
+  EXPECT_EQ(MaxUnrollFactor(&a_pre129), 8);
+  // 2-output s8 kLoop is capped at 16 (not 32) on Blackwell CUDA 12.9+.
+  HloFusionAnalysis a_s8 = HloFusionAnalysis::Create(*root->operand(1), b200);
+  EXPECT_EQ(MaxUnrollFactor(&a_s8), 16);
+  // Mixed wide (bf16, f64) 2-output kLoop stays at default unroll=4.
+  HloFusionAnalysis a_mixed =
+      HloFusionAnalysis::Create(*root->operand(2), b200);
+  EXPECT_EQ(MaxUnrollFactor(&a_mixed), 4);
+  // 2-output kConcatenate keeps single-output unroll gate (default 4).
+  HloFusionAnalysis a_concat =
+      HloFusionAnalysis::Create(*root->operand(3), b200);
+  EXPECT_EQ(MaxUnrollFactor(&a_concat), 4);
+}
+
+TEST_F(GpuFusibleTest, MaxUnrollFactorWideAndFloatScalarsStillThrottle) {
+  se::DeviceDescription b200 = B200WithCUDA129();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule test_module
+
+two_output_with_f64_scalar {
+  p0 = bf16[2048,2048]{1,0} parameter(0)
+  p1 = bf16[2048,2048]{1,0} parameter(1)
+  s64_f = f64[] parameter(2)
+  sf = bf16[] convert(s64_f)
+  sb = bf16[2048,2048]{1,0} broadcast(sf), dimensions={}
+  add = bf16[2048,2048]{1,0} add(p0, sb)
+  mul = bf16[2048,2048]{1,0} multiply(p1, sb)
+  ROOT out = (bf16[2048,2048]{1,0}, bf16[2048,2048]{1,0}) tuple(add, mul)
+}
+
+two_output_with_s64_scalar {
+  p0 = bf16[2048,2048]{1,0} parameter(0)
+  p1 = bf16[2048,2048]{1,0} parameter(1)
+  idx = s64[] parameter(2)
+  sf = bf16[] convert(idx)
+  sb = bf16[2048,2048]{1,0} broadcast(sf), dimensions={}
+  add = bf16[2048,2048]{1,0} add(p0, sb)
+  mul = bf16[2048,2048]{1,0} multiply(p1, sb)
+  ROOT out = (bf16[2048,2048]{1,0}, bf16[2048,2048]{1,0}) tuple(add, mul)
+}
+
+two_output_with_f32_scalar {
+  p0 = bf16[2048,2048]{1,0} parameter(0)
+  p1 = bf16[2048,2048]{1,0} parameter(1)
+  scale = f32[] parameter(2)
+  sf = bf16[] convert(scale)
+  sb = bf16[2048,2048]{1,0} broadcast(sf), dimensions={}
+  add = bf16[2048,2048]{1,0} add(p0, sb)
+  mul = bf16[2048,2048]{1,0} multiply(p1, sb)
+  ROOT out = (bf16[2048,2048]{1,0}, bf16[2048,2048]{1,0}) tuple(add, mul)
+}
+
+single_output_with_f64_scalar {
+  p0 = bf16[2048,2048]{1,0} parameter(0)
+  s64_f = f64[] parameter(1)
+  sf = bf16[] convert(s64_f)
+  sb = bf16[2048,2048]{1,0} broadcast(sf), dimensions={}
+  ROOT add = bf16[2048,2048]{1,0} add(p0, sb)
+}
+
+ENTRY main {
+  p0 = bf16[2048,2048]{1,0} parameter(0)
+  p1 = bf16[2048,2048]{1,0} parameter(1)
+  s_f64 = f64[] parameter(2)
+  s_s64 = s64[] parameter(3)
+  s_f32 = f32[] parameter(4)
+  f_f64 = (bf16[2048,2048]{1,0}, bf16[2048,2048]{1,0})
+      fusion(p0, p1, s_f64), kind=kLoop, calls=two_output_with_f64_scalar
+  f_s64 = (bf16[2048,2048]{1,0}, bf16[2048,2048]{1,0})
+      fusion(p0, p1, s_s64), kind=kLoop, calls=two_output_with_s64_scalar
+  f_f32 = (bf16[2048,2048]{1,0}, bf16[2048,2048]{1,0})
+      fusion(p0, p1, s_f32), kind=kLoop, calls=two_output_with_f32_scalar
+  f1_f64 = bf16[2048,2048]{1,0}
+      fusion(p0, s_f64), kind=kLoop, calls=single_output_with_f64_scalar
+  ROOT r = tuple(f_f64, f_s64, f_f32, f1_f64)
+}
+)"));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  HloFusionAnalysis a_f64 = HloFusionAnalysis::Create(*root->operand(0), b200);
+  HloFusionAnalysis a_s64 = HloFusionAnalysis::Create(*root->operand(1), b200);
+  HloFusionAnalysis a_f32 = HloFusionAnalysis::Create(*root->operand(2), b200);
+  HloFusionAnalysis a1_f64 = HloFusionAnalysis::Create(*root->operand(3), b200);
+  EXPECT_EQ(MaxUnrollFactor(&a_f64), 4);
+  EXPECT_EQ(MaxUnrollFactor(&a_s64), 4);
+  EXPECT_EQ(MaxUnrollFactor(&a_f32), 8);
+  EXPECT_EQ(MaxUnrollFactor(&a1_f64), 8);
+
+  // On Blackwell with CUDA < 12.9 (`max_vector_bit_width == 128`), mixed
+  // `(bf16, f32)` 2-output fusions stay at unroll=4 instead of clamping up to
+  // 8 (which would exceed the 128-bit vector width).
+  se::DeviceDescription b200_pre129 = b200;
+  b200_pre129.set_compile_time_toolkit_version(
+      stream_executor::SemanticVersion(12, 8, 0));
+  HloFusionAnalysis a_f32_pre129 =
+      HloFusionAnalysis::Create(*root->operand(2), b200_pre129);
+  EXPECT_EQ(MaxUnrollFactor(&a_f32_pre129), 4);
+}
+
+TEST_F(GpuFusibleTest, MaxUnrollFactorRespectsLowMaxUnrollFlagCap) {
+  se::DeviceDescription b200 = B200WithCUDA129();
+  const char* hlo = R"(
+HloModule test_module
+
+two_output_bf16 {
+  p0 = bf16[1024] parameter(0)
+  p1 = bf16[1024] parameter(1)
+  a = bf16[1024] add(p0, p1)
+  b = bf16[1024] multiply(p0, p1)
+  ROOT out = (bf16[1024], bf16[1024]) tuple(a, b)
+}
+
+one_output_bf16 {
+  p0 = bf16[1024] parameter(0)
+  ROOT out = bf16[1024] negate(p0)
+}
+
+ENTRY main {
+  p0 = bf16[1024] parameter(0)
+  p1 = bf16[1024] parameter(1)
+  f2 = (bf16[1024], bf16[1024]) fusion(p0, p1), kind=kLoop, calls=two_output_bf16
+  f1 = bf16[1024] fusion(p0), kind=kLoop, calls=one_output_bf16
+  ROOT t = ((bf16[1024], bf16[1024]), bf16[1024]) tuple(f2, f1)
+}
+)";
+  for (const auto& [flag_cap, expected] :
+       std::vector<std::pair<int64_t, int64_t>>{
+           {4, 4}, {6, 4}, {8, 8}, {16, 16}}) {
+    HloModuleConfig cfg = GetModuleConfigForTest();
+    cfg.mutable_debug_options().set_xla_gpu_experimental_max_unroll_factor(
+        flag_cap);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                         ParseAndReturnVerifiedModule(hlo, cfg));
+    const HloInstruction* root =
+        module->entry_computation()->root_instruction();
+    HloFusionAnalysis a2 = HloFusionAnalysis::Create(*root->operand(0), b200);
+    HloFusionAnalysis a1 = HloFusionAnalysis::Create(*root->operand(1), b200);
+    EXPECT_EQ(MaxUnrollFactor(&a2), expected) << "flag_cap=" << flag_cap;
+    EXPECT_EQ(MaxUnrollFactor(&a1), expected) << "flag_cap=" << flag_cap;
+  }
+}
+
 }  // namespace
 }  // namespace gpu
 }  // namespace xla
