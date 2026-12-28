@@ -197,6 +197,11 @@ class HloRematerialization : public HloPassInterface {
     // never read an operand after its storage is overwritten: they run before
     // the overwrite or, for array operands, read a copy saved before it.
     const AliasInfo* alias_info = nullptr;
+
+    // Optional predicate identifying transparent passthrough instructions for
+    // dataflow and alias analysis. See
+    // HloDataflowAnalysis::PassthroughPredicate for requirements.
+    HloDataflowAnalysis::PassthroughPredicate is_passthrough = nullptr;
   };
 
   explicit HloRematerialization(
