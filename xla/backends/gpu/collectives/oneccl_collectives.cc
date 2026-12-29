@@ -132,6 +132,61 @@ OnecclCollectives::CreateCommunicators(
   ABSL_RETURN_IF_ERROR(status);
   return comms;
 }
+
+absl::StatusOr<std::vector<std::unique_ptr<Communicator>>>
+OnecclCollectives::SplitCommunicators(
+    absl::Span<const Communicator* const> comms, int32_t color,
+    absl::Span<const RankId> keys, const Collectives::Config& config,
+    absl::Span<const DeviceRank> ranks) {
+  auto rank_formatter = [](std::string* str, RankId rank) {
+    absl::StrAppend(str, rank.value());
+  };
+
+  VLOG(1) << absl::StreamFormat(
+      "Split %d NCCL communicators using color %d and keys: [%s]", comms.size(),
+      color, absl::StrJoin(keys, ",", rank_formatter));
+
+  if (keys.size() != comms.size()) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Number of keys (%d) must match number of communicators (%d)",
+        keys.size(), comms.size()));
+  }
+
+  const auto& gpu_config =
+      tsl::down_cast<const GpuCollectives::Config&>(config);
+
+  onecclConfig_t comm_config = AsOnecclConfig(gpu_config);
+
+  auto make_comm = [&](int i) -> absl::StatusOr<onecclComm_t> {
+    onecclComm_t split_comm;
+    XLA_ONECCL_RETURN_IF_ERROR(onecclCommSplit(
+        Cast(comms[i]), color, keys[i].value(), &split_comm, &comm_config));
+    return split_comm;
+  };
+  std::vector<std::unique_ptr<Communicator>> split_comms(comms.size());
+  absl::Status status;
+  absl::once_flag once;
+  {
+    tsl::thread::ThreadPool pool(tsl::Env::Default(),
+                                 "SplitOnecclCommunicators", comms.size());
+    for (size_t i = 0; i < comms.size(); ++i) {
+      pool.Schedule([&, i]() {
+        absl::StatusOr<std::unique_ptr<OnecclCommunicator>> comm =
+            OnecclCommunicator::Create(std::bind(make_comm, i),
+                                       gpu_config.async_execution);
+
+        if (!comm.ok()) {
+          absl::call_once(once, [&] { status = comm.status(); });
+          return;
+        }
+        split_comms[i] = *std::move(comm);
+      });
+    }
+  }
+  ABSL_RETURN_IF_ERROR(status);
+  return split_comms;
+}
+
 }  // namespace xla::gpu
 
 XLA_COLLECTIVES_REGISTER("SYCL", "oneccl", 100,
