@@ -527,6 +527,7 @@ cc_library(
         ":shape_inference",
         "//xla:status_macros",
         "//xla:util",
+        "//xla:xla_data_proto_cc",
         "//xla/hlo/ir:hlo",
         "@com_google_absl//absl/status:status_macros",
     ],

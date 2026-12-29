@@ -145,7 +145,8 @@ bool SpatialIsContracting(int64_t lhs_spatial_size, int64_t rhs_spatial_size,
 absl::StatusOr<std::unique_ptr<HloInstruction>>
 CreateShardedConvForDotGeneralConvolution(
     const HloInstruction& conv, const DotConvolutionDimsInfo& dot_dnums,
-    HloInstruction* sharded_lhs_hlo, HloInstruction* sharded_rhs_hlo) {
+    HloInstruction* sharded_lhs_hlo, HloInstruction* sharded_rhs_hlo,
+    PrimitiveType output_type) {
   CHECK_EQ(conv.opcode(), HloOpcode::kConvolution);
   const auto& conv_dnums = conv.convolution_dimension_numbers();
   auto window = conv.window();
@@ -187,7 +188,9 @@ CreateShardedConvForDotGeneralConvolution(
           /*feature_group_count=*/conv.feature_group_count(),
           /*batch_group_count=*/conv.batch_group_count(), window, conv_dnums,
           conv.sparsity_config(),
-          /*preferred_element_type=*/conv.shape().element_type()));
+          /*preferred_element_type=*/output_type != PRIMITIVE_TYPE_INVALID
+              ? output_type
+              : conv.shape().element_type()));
   *sharded_conv_shape.mutable_layout() = conv.shape().layout();
   std::vector<HloInstruction*> operands(conv.operands().begin(),
                                         conv.operands().end());

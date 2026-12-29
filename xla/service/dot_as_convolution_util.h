@@ -21,6 +21,7 @@ limitations under the License.
 #include <vector>
 
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla {
 namespace dot_as_convolution_util {
@@ -74,7 +75,8 @@ DotConvolutionDimsInfo ParseConvolutionDimsInfo(const HloInstruction* conv);
 absl::StatusOr<std::unique_ptr<HloInstruction>>
 CreateShardedConvForDotGeneralConvolution(
     const HloInstruction& conv, const DotConvolutionDimsInfo& dot_dnums,
-    HloInstruction* sharded_lhs_hlo, HloInstruction* sharded_rhs_hlo);
+    HloInstruction* sharded_lhs_hlo, HloInstruction* sharded_rhs_hlo,
+    PrimitiveType output_type = PRIMITIVE_TYPE_INVALID);
 
 // Check if a spatial dim is parallel batch dimension.
 // A parallel batch dimension in DotGeneral is represented as a spatial
