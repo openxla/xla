@@ -56,7 +56,6 @@ namespace {
 
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
-using ::mlir::MLIRContext;
 using ::testing::Contains;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
@@ -84,8 +83,6 @@ MATCHER_P(MatchString, expected, "") {
 
 class TilingSpaceTest : public HloHardwareIndependentTestBase {
  public:
-  TilingSpaceTest() { RegisterSymbolicExprStorage(&mlir_context_); }
-
   HloInstruction* ParseAndGetRoot(absl::string_view hlo_string) {
     auto module_or = ParseAndReturnVerifiedModule(hlo_string);
     CHECK_OK(module_or);
@@ -97,10 +94,10 @@ class TilingSpaceTest : public HloHardwareIndependentTestBase {
       absl::string_view hlo_string) {
     HloInstruction* root = ParseAndGetRoot(hlo_string);
     auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-    return TilingSpace::Create(*fusion_adaptor, &mlir_context_);
+    return TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_);
   }
 
-  MLIRContext mlir_context_;
+  SymbolicExprContext symbolic_expr_context_;
   std::unique_ptr<VerifiedHloModule> module_;
 };
 
@@ -113,8 +110,9 @@ TEST_F(TilingSpaceTest, SingleOutputParallelDim) {
       }
   )");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   EXPECT_THAT(*tiling_space, MatchString(R"(
     Dimensions:
         0 type: parallel size: 1000 dim ID:0
@@ -140,8 +138,9 @@ TEST_F(TilingSpaceTest, SingleOutputContractionDim) {
     }
   )");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   EXPECT_THAT(*tiling_space, MatchString(R"(
     Dimensions:
       0 type: parallel size: 16 dim ID:0
@@ -180,8 +179,9 @@ TEST_F(TilingSpaceTest, SingleOutputReductionDim) {
     }
   )");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   EXPECT_THAT(*tiling_space, MatchString(R"(
     Dimensions:
       0 type: parallel size: 150 dim ID:0
@@ -224,8 +224,9 @@ TEST_F(TilingSpaceTest, SingleOutputScanDim) {
     }
   )");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   EXPECT_THAT(*tiling_space, MatchString(R"(
     Dimensions:
       0 type: sequential size: 150 dim ID:0
@@ -262,8 +263,9 @@ TEST_F(TilingSpaceTest, VariadicReduce) {
   )");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
 
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   EXPECT_THAT(*tiling_space, MatchString(R"(
     Dimensions:
       0 type: parallel size: 10 dim ID:0 hlo:
@@ -295,8 +297,9 @@ TEST_F(TilingSpaceTest, DynamicSlice) {
   )");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
 
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   EXPECT_THAT(*tiling_space, MatchString(R"(
     Dimensions:
         0 type: parallel size: 1 dim ID:0
@@ -355,7 +358,7 @@ TEST_F(TilingSpaceTest, DynamicUpdateSlice) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   EXPECT_THAT(*tiling_space, MatchString(R"(
     Dimensions:
         0 type: parallel size: 1 dim ID:0
@@ -390,7 +393,7 @@ TEST_F(TilingSpaceTest, DynamicUpdateSliceRankZero) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   EXPECT_THAT(*tiling_space, MatchString(R"(
     Dimensions:
     Root tiles:
@@ -429,8 +432,9 @@ TEST_F(TilingSpaceTest, TwoOutputsParallelDims) {
       .mutable_debug_options()
       .set_xla_gpu_unsupported_enable_triton_multi_output_fusion(true);
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   EXPECT_THAT(*tiling_space, MatchString(R"(
     Dimensions:
         0 type: parallel size: 10 dim ID:0
@@ -479,7 +483,7 @@ TEST_F(TilingSpaceTest, TwoOutputsEqualShapesParallelDims) {
       .set_xla_gpu_experimental_enable_same_shape_multi_output_fusion(false);
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
   EXPECT_THAT(
-      TilingSpace::Create(*fusion_adaptor, &mlir_context_),
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_),
       StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("multiple roots")));
 }
 
@@ -560,7 +564,7 @@ TEST_F(TilingSpaceTest, BareVariadicAllGatherRootIsRejected) {
     }
   )");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  EXPECT_THAT(TilingSpace::Create(*fusion_adaptor, &mlir_context_),
+  EXPECT_THAT(TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("Unsupported root shape")));
 }
@@ -591,8 +595,9 @@ TEST_F(TilingSpaceTest, VariadicAllGatherGetsPerOutputDimensions) {
     }
   )");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   const HloInstruction* ag =
       root->fused_instructions_computation()->GetInstructionWithName("ag");
   EXPECT_TRUE(tiling_space->HasPerOutputTiles(
@@ -646,8 +651,9 @@ TEST_F(TilingSpaceTest, AllGatherTwoShotBoundsRootTileToShardSize) {
     }
   )");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   constexpr absl::string_view kExpected = R"(
     Dimensions:
         0 type: parallel size: 8 dim ID:0
@@ -665,7 +671,7 @@ TEST_F(TilingSpaceTest, AllGatherTwoShotBoundsRootTileToShardSize) {
   )";
   EXPECT_THAT(*tiling_space, MatchString(kExpected));
 
-  mlir::MLIRContext cloned_ctx;
+  SymbolicExprContext cloned_ctx;
   std::unique_ptr<TilingSpace> cloned = tiling_space->Clone(&cloned_ctx);
   EXPECT_THAT(*cloned, MatchString(kExpected));
 }
@@ -687,7 +693,7 @@ TEST_F(TilingSpaceTest, AllGatherTwoShotWithNonElementwiseEpilogueIsRejected) {
     }
   )");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  EXPECT_THAT(TilingSpace::Create(*fusion_adaptor, &mlir_context_),
+  EXPECT_THAT(TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_),
               StatusIs(absl::StatusCode::kUnimplemented,
                        HasSubstr("could not be located in the tiling space")));
 }
@@ -716,8 +722,9 @@ TEST_F(TilingSpaceTest,
     }
   )");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   const HloInstruction* ag =
       root->fused_instructions_computation()->GetInstructionWithName("ag");
   EXPECT_EQ(tiling_space->GetDimensionInfo(*ag, 0).id, TiledDimId(0));
@@ -755,8 +762,9 @@ TEST_F(TilingSpaceTest,
     }
   )");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   EXPECT_EQ(tiling_space->num_dimensions(), 6);
   EXPECT_EQ(tiling_space->num_parallel_dimensions(), 4);
 }
@@ -788,8 +796,9 @@ TEST_F(TilingSpaceTest,
     }
   )");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   EXPECT_EQ(tiling_space->num_dimensions(), 6);
   EXPECT_EQ(tiling_space->num_parallel_dimensions(), 4);
   EXPECT_THAT(RunFileCheck(tiling_space->ToString(), R"(
@@ -828,8 +837,9 @@ TEST_F(TilingSpaceTest,
     }
   )");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   EXPECT_EQ(tiling_space->num_dimensions(), 3);
   EXPECT_EQ(tiling_space->num_parallel_dimensions(), 2);
   EXPECT_THAT(*tiling_space, MatchString(R"(
@@ -874,8 +884,9 @@ TEST_F(TilingSpaceSameShapeMultiOutputTest,
     }
   )");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   EXPECT_THAT(*tiling_space, MatchString(R"(
     Dimensions:
         0 type: parallel size: 10 dim ID:0
@@ -915,8 +926,9 @@ TEST_F(TilingSpaceSameShapeMultiOutputTest, TwoOutputsEqualShapesParallelDims) {
     }
   )");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   EXPECT_THAT(*tiling_space, MatchString(R"(
     Dimensions:
         0 type: parallel size: 10 dim ID:0
@@ -960,8 +972,9 @@ TEST_F(TilingSpaceSameShapeMultiOutputTest, TwoInPlaceDynamicUpdateSliceRoots) {
     }
   )");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   EXPECT_THAT(*tiling_space, MatchString(R"(
     Dimensions:
         0 type: parallel size: 4 dim ID:0
@@ -996,8 +1009,9 @@ class TilingSpaceSimplifyExpressionsTest : public TilingSpaceTest {
     )");
 
     auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-    ASSERT_OK_AND_ASSIGN(tiling_space_,
-                         TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+    ASSERT_OK_AND_ASSIGN(
+        tiling_space_,
+        TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
 
     // Assign concrete tile sizes of [16, 2].
     // Dimension 0 (100) / 16 = 7 blocks (tid_0 in [0, 6]).
@@ -1006,7 +1020,7 @@ class TilingSpaceSimplifyExpressionsTest : public TilingSpaceTest {
   }
 
   SymbolicExpr ParseExpr(absl::string_view expr_str) {
-    return ParseSymbolicExpr(expr_str, &mlir_context_, /*num_dims=*/2);
+    return ParseSymbolicExpr(expr_str, &symbolic_expr_context_, /*num_dims=*/2);
   }
 
   std::unique_ptr<TilingSpace> tiling_space_;
@@ -1144,8 +1158,9 @@ TEST_F(TilingSpaceTest, ClonePerformsDeepCopies) {
     }
   )");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto original_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto original_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
 
   std::unique_ptr<TilingSpace> cloned_space = original_space->Clone();
   ASSERT_NE(cloned_space, nullptr);
@@ -1154,7 +1169,8 @@ TEST_F(TilingSpaceTest, ClonePerformsDeepCopies) {
   EXPECT_EQ(cloned_space->num_parallel_dimensions(),
             original_space->num_parallel_dimensions());
   EXPECT_EQ(cloned_space->num_rt_vars(), original_space->num_rt_vars());
-  EXPECT_EQ(cloned_space->mlir_context(), original_space->mlir_context());
+  EXPECT_EQ(cloned_space->symbolic_expr_context(),
+            original_space->symbolic_expr_context());
   EXPECT_EQ(cloned_space->IsSymbolic(), original_space->IsSymbolic());
 
   // Dimensions deep copied.
@@ -1209,8 +1225,9 @@ TEST_F(TilingSpaceTest, CloneAssignsIndependentTileSizes) {
       }
   )");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto original_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto original_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
 
   std::unique_ptr<TilingSpace> cloned_space = original_space->Clone();
   ASSERT_NE(cloned_space, nullptr);
@@ -1251,8 +1268,10 @@ TEST_F(TilingSpaceTest, CloneIntoAnotherContextRebindsRootTiles) {
       }
   )");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
+  mlir::MLIRContext source_context;
   ASSERT_OK_AND_ASSIGN(auto original_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+                       TilingSpace::Create(*fusion_adaptor, &source_context));
+  EXPECT_EQ(original_space->mlir_context(), &source_context);
 
   mlir::MLIRContext target_context;
   std::unique_ptr<TilingSpace> cloned_space =
@@ -1320,8 +1339,9 @@ TEST_F(TilingSpaceTest,
   ASSERT_OK(module.status());
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
       module.value()->entry_computation()->root_instruction());
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   std::unique_ptr<TilingSpace> cloned = space->Clone();
   const HloComputation* comp = module.value()
                                    ->entry_computation()
@@ -1376,8 +1396,9 @@ TEST_F(TilingSpaceTest, GetCandidateTilings) {
       }
   )");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK_AND_ASSIGN(auto valid_tilings, tiling_space->GetCandidateTilings());
   EXPECT_THAT(valid_tilings, ElementsAre(ElementsAre(1, 1), ElementsAre(1, 2),
                                          ElementsAre(1, 4), ElementsAre(2, 1),
@@ -1426,7 +1447,7 @@ TEST_F(TilingSpaceTest,
                                                             type0, type1));
     auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
     absl::StatusOr<std::unique_ptr<TilingSpace>> tiling_space =
-        TilingSpace::Create(*fusion_adaptor, &mlir_context_);
+        TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_);
     if (!tiling_space.ok()) {
       return tiling_space.status();
     }
@@ -1471,8 +1492,9 @@ TEST_F(TilingSpaceTest, ScanWithElementwiseEpiloguePropagatesDimensions) {
   const HloInstruction* exp = root->fused_expression_root();
   const HloInstruction* scan = exp->operand(0)->operand(0);
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   EXPECT_EQ(tiling_space->GetDimensionInfo(*scan, 0).type,
             TilingSpace::DimensionSemantics::kParallel);
   EXPECT_EQ(tiling_space->GetDimensionInfo(*scan, 1).type,
@@ -1515,8 +1537,9 @@ TEST_F(TilingSpaceTest, ScanWithProducerConsumerEpiloguePropagatesDimensions) {
           "scan");
   auto fusion_adaptor =
       HloFusionAdaptor::ForProducerConsumer(scan_fusion, epilogue_fusion);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   EXPECT_EQ(tiling_space->GetDimensionInfo(*scan, 0).type,
             TilingSpace::DimensionSemantics::kParallel);
   EXPECT_EQ(tiling_space->GetDimensionInfo(*scan, 1).type,
@@ -1548,7 +1571,7 @@ TEST_F(TilingSpaceTest, ScanWithNonElementwiseEpilogueIsRejected) {
     }
   )");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  EXPECT_THAT(TilingSpace::Create(*fusion_adaptor, &mlir_context_),
+  EXPECT_THAT(TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_),
               StatusIs(absl::StatusCode::kUnimplemented,
                        HasSubstr("could not be located in the tiling space")));
 }
@@ -1565,8 +1588,9 @@ TEST_F(TilingSpaceTest, GatherSingleIndexedDimCreatesRTVar) {
     }
   )");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   EXPECT_THAT(*tiling_space, MatchString(R"(
     Dimensions:
         0 type: parallel size: 32 dim ID:0
@@ -1595,7 +1619,7 @@ TEST_F(TilingSpaceTest, GatherMultiIndexedDimIsRejected) {
   )");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
   EXPECT_THAT(
-      TilingSpace::Create(*fusion_adaptor, &mlir_context_),
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_),
       StatusIs(absl::StatusCode::kUnimplemented,
                HasSubstr("Only gather with a single indexed dimension")));
 }
@@ -1614,7 +1638,7 @@ TEST_F(TilingSpaceTest, GatherBatchingDimsIsRejected) {
   )");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
   EXPECT_THAT(
-      TilingSpace::Create(*fusion_adaptor, &mlir_context_),
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_),
       StatusIs(absl::StatusCode::kUnimplemented,
                HasSubstr("Only gather with a single indexed dimension")));
 }
@@ -1635,8 +1659,9 @@ TEST_F(TilingSpaceTest, ReduceWindowRegistersParallelAndWindowDims) {
     }
   )hlo");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   EXPECT_THAT(*tiling_space, MatchString(R"(
     Dimensions:
         0 type: parallel size: 4 dim ID:0
@@ -1678,8 +1703,8 @@ TEST_F(TilingSpaceTest,
   ASSERT_EQ(tiling_space->num_dimensions(), 3);
   EXPECT_THAT(tiling_space->ExpandTileSizes({2, 4}), ElementsAre(2, 1, 4));
 
-  SymbolicExpr v1 = CreateDimExpr(1, &mlir_context_);
-  SymbolicExpr v2 = CreateDimExpr(2, &mlir_context_);
+  SymbolicExpr v1 = CreateDimExpr(1, &symbolic_expr_context_);
+  SymbolicExpr v2 = CreateDimExpr(2, &symbolic_expr_context_);
   // Reference the kWindowIndex dim v1 to verify it is expanded to 1.
   tiling_space->AddConstraint(ConstraintExpression({v1, Interval{1, 1}}));
   tiling_space->AddConstraint(ConstraintExpression({v2, Interval{1, 2}}));
@@ -1714,8 +1739,9 @@ TEST_F(TilingSpaceTest, ReduceWindowBaseDilationIsSupported) {
     }
   )hlo");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   EXPECT_THAT(*tiling_space, MatchString(R"(
     Dimensions:
         0 type: parallel size: 14 dim ID:0 hlo: %rw = f32[14,7]{1,0} reduce-window(%operand, %init), window={size=2x2 lhs_dilate=2x1}, to_apply=%add
@@ -1743,8 +1769,9 @@ TEST_F(TilingSpaceTest, ReduceWindowReversalIsSupported) {
     }
   )hlo");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   EXPECT_THAT(*tiling_space, MatchString(R"(
     Dimensions:
         0 type: parallel size: 7 dim ID:0 hlo: %rw = f32[7,7]{1,0} reduce-window(%operand, %init), window={size=2x2 rhs_reversal=1x0}, to_apply=%add
@@ -1777,8 +1804,9 @@ TEST_F(TilingSpaceTest, VariadicReduceWindowIsSupported) {
     }
   )hlo");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   EXPECT_THAT(*tiling_space, MatchString(R"(
     Dimensions:
         0 type: parallel size: 7 dim ID:0 hlo: %rw = (f32[7]{0}, f32[7]{0}) reduce-window(%p0, %p1, %c0, %c0), window={size=2}, to_apply=%add_pair
@@ -1816,8 +1844,9 @@ TEST_F(TilingSpaceTest, InteriorVariadicReduceWindowIsSupported) {
     }
   )hlo");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   EXPECT_THAT(*tiling_space, MatchString(R"(
     Dimensions:
         0 type: parallel size: 7 dim ID:0 hlo: %gte = f32[7]{0} get-tuple-element(%rw), index=0
@@ -1849,11 +1878,13 @@ TEST_F(TilingSpaceTest, IsSatisfiedByChecksAddedConstraints) {
       ROOT exp = f32[2,12] exponential(p0)
     }
   )hlo"));
-  SymbolicExpr v1 = CreateDimExpr(1, &mlir_context_);
+  SymbolicExpr v1 = CreateDimExpr(1, &symbolic_expr_context_);
   tiling_space->AddConstraint(ConstraintExpression(
-      {CreateSymbolicConstant(24, &mlir_context_) % v1, Interval{0, 0}}));
+      {CreateSymbolicConstant(24, &symbolic_expr_context_) % v1,
+       Interval{0, 0}}));
   tiling_space->AddConstraint(ConstraintExpression(
-      {CreateSymbolicConstant(40, &mlir_context_) % v1, Interval{0, 0}}));
+      {CreateSymbolicConstant(40, &symbolic_expr_context_) % v1,
+       Interval{0, 0}}));
   ASSERT_FALSE(tiling_space->constraints().empty());
 
   EXPECT_TRUE(tiling_space->IsSatisfiedBy({2, 8}));
@@ -1871,12 +1902,14 @@ TEST_F(TilingSpaceTest, GetCandidateTilingsFiltersByConstraints) {
       ROOT exp = f32[2,12] exponential(p0)
     }
   )hlo"));
-  SymbolicExpr v1 = CreateDimExpr(1, &mlir_context_);
+  SymbolicExpr v1 = CreateDimExpr(1, &symbolic_expr_context_);
   // v1 must divide both 24 and 40 (gcd = 8), leaving {1, 2, 4, 8}.
   tiling_space->AddConstraint(ConstraintExpression(
-      {CreateSymbolicConstant(24, &mlir_context_) % v1, Interval{0, 0}}));
+      {CreateSymbolicConstant(24, &symbolic_expr_context_) % v1,
+       Interval{0, 0}}));
   tiling_space->AddConstraint(ConstraintExpression(
-      {CreateSymbolicConstant(40, &mlir_context_) % v1, Interval{0, 0}}));
+      {CreateSymbolicConstant(40, &symbolic_expr_context_) % v1,
+       Interval{0, 0}}));
 
   EXPECT_THAT(tiling_space->GetCandidateTilings(),
               IsOkAndHolds(ElementsAre(ElementsAre(1, 1), ElementsAre(1, 2),
@@ -1893,11 +1926,13 @@ TEST_F(TilingSpaceTest, GetCandidateTilingsWithCallbackFiltersByConstraints) {
       ROOT exp = f32[2,12] exponential(p0)
     }
   )hlo"));
-  SymbolicExpr v1 = CreateDimExpr(1, &mlir_context_);
+  SymbolicExpr v1 = CreateDimExpr(1, &symbolic_expr_context_);
   tiling_space->AddConstraint(ConstraintExpression(
-      {CreateSymbolicConstant(24, &mlir_context_) % v1, Interval{0, 0}}));
+      {CreateSymbolicConstant(24, &symbolic_expr_context_) % v1,
+       Interval{0, 0}}));
   tiling_space->AddConstraint(ConstraintExpression(
-      {CreateSymbolicConstant(40, &mlir_context_) % v1, Interval{0, 0}}));
+      {CreateSymbolicConstant(40, &symbolic_expr_context_) % v1,
+       Interval{0, 0}}));
 
   EXPECT_THAT(tiling_space->GetCandidateTilings(
                   [](const TilingSpace::DimensionInfo& dim) {
@@ -1916,11 +1951,13 @@ TEST_F(TilingSpaceTest, AssignTileSizesRejectsInvalidTilingsWithoutMutating) {
       ROOT exp = f32[2,12] exponential(p0)
     }
   )hlo"));
-  SymbolicExpr v1 = CreateDimExpr(1, &mlir_context_);
+  SymbolicExpr v1 = CreateDimExpr(1, &symbolic_expr_context_);
   tiling_space->AddConstraint(ConstraintExpression(
-      {CreateSymbolicConstant(24, &mlir_context_) % v1, Interval{0, 0}}));
+      {CreateSymbolicConstant(24, &symbolic_expr_context_) % v1,
+       Interval{0, 0}}));
   tiling_space->AddConstraint(ConstraintExpression(
-      {CreateSymbolicConstant(40, &mlir_context_) % v1, Interval{0, 0}}));
+      {CreateSymbolicConstant(40, &symbolic_expr_context_) % v1,
+       Interval{0, 0}}));
 
   EXPECT_THAT(tiling_space->AssignTileSizes({2, 0}),
               StatusIs(absl::StatusCode::kInvalidArgument,
@@ -1959,8 +1996,8 @@ TEST_F(TilingSpaceTest, FormatsMultiFactorConstraints) {
       ROOT exp = f32[2,12] exponential(p0)
     }
   )hlo"));
-  SymbolicExpr v0 = CreateDimExpr(0, &mlir_context_);
-  SymbolicExpr v1 = CreateDimExpr(1, &mlir_context_);
+  SymbolicExpr v0 = CreateDimExpr(0, &symbolic_expr_context_);
+  SymbolicExpr v1 = CreateDimExpr(1, &symbolic_expr_context_);
   tiling_space->AddConstraint(ConstraintExpression({v0, Interval{1, 2}}));
   tiling_space->AddConstraint(ConstraintExpression({v1, Interval{2, 2}}) ||
                               ConstraintExpression({v1, Interval{4, 4}}));
@@ -1984,11 +2021,13 @@ TEST_F(TilingSpaceTest, ClonePreservesConstraints) {
       ROOT exp = f32[2,12] exponential(p0)
     }
   )hlo"));
-  SymbolicExpr v1 = CreateDimExpr(1, &mlir_context_);
+  SymbolicExpr v1 = CreateDimExpr(1, &symbolic_expr_context_);
   tiling_space->AddConstraint(ConstraintExpression(
-      {CreateSymbolicConstant(24, &mlir_context_) % v1, Interval{0, 0}}));
+      {CreateSymbolicConstant(24, &symbolic_expr_context_) % v1,
+       Interval{0, 0}}));
   tiling_space->AddConstraint(ConstraintExpression(
-      {CreateSymbolicConstant(40, &mlir_context_) % v1, Interval{0, 0}}));
+      {CreateSymbolicConstant(40, &symbolic_expr_context_) % v1,
+       Interval{0, 0}}));
 
   auto cloned = tiling_space->Clone();
   EXPECT_TRUE(cloned->IsSatisfiedBy({2, 8}));
@@ -2013,14 +2052,16 @@ TEST_F(TilingSpaceTest, ConstraintsHandleReplicaDimensions) {
     }
   )hlo");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   // Dimensions are: 0 (parallel, 8), 1 (parallel, 16), 2 (replica, 4).
   ASSERT_EQ(tiling_space->num_dimensions(), 3);
-  SymbolicExpr v1 = CreateDimExpr(1, &mlir_context_);
-  SymbolicExpr v2 = CreateDimExpr(2, &mlir_context_);
+  SymbolicExpr v1 = CreateDimExpr(1, &symbolic_expr_context_);
+  SymbolicExpr v2 = CreateDimExpr(2, &symbolic_expr_context_);
   tiling_space->AddConstraint(ConstraintExpression(
-      {CreateSymbolicConstant(4, &mlir_context_) % v1, Interval{0, 0}}));
+      {CreateSymbolicConstant(4, &symbolic_expr_context_) % v1,
+       Interval{0, 0}}));
   // Reference the kReplica dim v2 to verify it is expanded to 1.
   tiling_space->AddConstraint(ConstraintExpression({v2, Interval{1, 1}}));
 
@@ -2046,11 +2087,13 @@ TEST_F(TilingSpaceTest,
     }
   )hlo");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
-  SymbolicExpr v1 = CreateDimExpr(1, &mlir_context_);
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
+  SymbolicExpr v1 = CreateDimExpr(1, &symbolic_expr_context_);
   tiling_space->AddConstraint(ConstraintExpression(
-      {CreateSymbolicConstant(16, &mlir_context_) % v1, Interval{0, 0}}));
+      {CreateSymbolicConstant(16, &symbolic_expr_context_) % v1,
+       Interval{0, 0}}));
 
   EXPECT_THAT(tiling_space->GetCandidateTilings(),
               IsOkAndHolds(ElementsAre(ElementsAre(1, 1), ElementsAre(1, 2),
@@ -2073,8 +2116,8 @@ TEST_F(TilingSpaceTest, GetCandidateTilingsPrunesSingleDimAndDefersMultiDim) {
       ROOT exp = f32[2,8] exponential(p0)
     }
   )hlo"));
-  SymbolicExpr v0 = CreateDimExpr(0, &mlir_context_);
-  SymbolicExpr v1 = CreateDimExpr(1, &mlir_context_);
+  SymbolicExpr v0 = CreateDimExpr(0, &symbolic_expr_context_);
+  SymbolicExpr v1 = CreateDimExpr(1, &symbolic_expr_context_);
   tiling_space->AddConstraint(ConstraintExpression({v1, Interval{2, 8}}));
   tiling_space->AddConstraint(ConstraintExpression({v0 * v1, Interval{1, 8}}));
 
@@ -2093,7 +2136,7 @@ TEST_F(TilingSpaceTest,
       ROOT exp = f32[8,12] exponential(p0)
     }
   )hlo"));
-  SymbolicExpr v0 = CreateDimExpr(0, &mlir_context_);
+  SymbolicExpr v0 = CreateDimExpr(0, &symbolic_expr_context_);
   // Dimension 0 has size 8, so candidates are {1, 2, 4, 8}; none fall in [5,
   // 7].
   tiling_space->AddConstraint(ConstraintExpression({v0, Interval{5, 7}}));
@@ -2137,7 +2180,7 @@ TEST_F(TilingSpaceTest,
       ROOT exp = f32[2,12] exponential(p0)
     }
   )hlo"));
-  SymbolicExpr v0 = CreateDimExpr(0, &mlir_context_);
+  SymbolicExpr v0 = CreateDimExpr(0, &symbolic_expr_context_);
   tiling_space->AddConstraint(ConstraintExpression({v0, Interval{-4, 4}}));
 
   llvm::SmallVector<TiledDimId> queried_dims;
@@ -2181,8 +2224,8 @@ TEST_F(TilingSpaceTest,
       ROOT exp = f32[4,4] exponential(p0)
     }
   )hlo"));
-  SymbolicExpr v0 = CreateDimExpr(0, &mlir_context_);
-  SymbolicExpr v1 = CreateDimExpr(1, &mlir_context_);
+  SymbolicExpr v0 = CreateDimExpr(0, &symbolic_expr_context_);
+  SymbolicExpr v1 = CreateDimExpr(1, &symbolic_expr_context_);
   tiling_space->AddConstraint((ConstraintExpression({v0, Interval{1, 1}}) &&
                                ConstraintExpression({v1, Interval{1, 1}})) ||
                               ConstraintExpression({v1, Interval{4, 4}}));
@@ -2208,8 +2251,8 @@ TEST_F(TilingSpaceTest, GetCandidateTilingsSkipsReplicaDimensionDuringPruning) {
   )hlo"));
   // Dimensions are: 0 (parallel, 2), 1 (parallel, 4), 2 (replica, 4).
   ASSERT_EQ(tiling_space->num_dimensions(), 3);
-  SymbolicExpr v1 = CreateDimExpr(1, &mlir_context_);
-  SymbolicExpr v2 = CreateDimExpr(2, &mlir_context_);
+  SymbolicExpr v1 = CreateDimExpr(1, &symbolic_expr_context_);
+  SymbolicExpr v2 = CreateDimExpr(2, &symbolic_expr_context_);
   tiling_space->AddConstraint(ConstraintExpression({v1, Interval{1, 2}}));
   tiling_space->AddConstraint(ConstraintExpression({v2, Interval{1, 1}}));
 
@@ -2247,8 +2290,9 @@ TEST_F(TilingSpaceTest, ExpandTileSizesInsertsOnesForReplicaDimensions) {
     }
   )hlo");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   // Dimensions are: 0 (parallel, 2), 1 (parallel, 4), 2 (replica, 4),
   // 3 (sequential, 16).
   ASSERT_EQ(tiling_space->num_dimensions(), 4);
@@ -2267,11 +2311,11 @@ TEST_F(TilingSpaceTest,
   )hlo"));
   tiling_space->AddConstraint(ConstraintExpression::GetAlwaysSatisfied());
   tiling_space->AddConstraint(ConstraintExpression(
-      {CreateSymbolicConstant(1, &mlir_context_), Interval{1, 1}}));
+      {CreateSymbolicConstant(1, &symbolic_expr_context_), Interval{1, 1}}));
   EXPECT_THAT(tiling_space->constraints(), IsEmpty());
 
   tiling_space->AddConstraint(ConstraintExpression::GetUnsatisfiable());
-  SymbolicExpr v0 = CreateDimExpr(0, &mlir_context_);
+  SymbolicExpr v0 = CreateDimExpr(0, &symbolic_expr_context_);
   tiling_space->AddConstraint(ConstraintExpression({v0, Interval{1, 2}}));
   ASSERT_EQ(tiling_space->constraints().size(), 1);
   EXPECT_FALSE(tiling_space->constraints()[0].is_satisfiable());
@@ -2286,8 +2330,8 @@ TEST_F(TilingSpaceTest,
       ROOT exp = f32[2,12] exponential(p0)
     }
   )hlo"));
-  SymbolicExpr v = CreateDimExpr(0, &mlir_context_);
-  SymbolicExpr c = CreateSymbolicConstant(1, &mlir_context_);
+  SymbolicExpr v = CreateDimExpr(0, &symbolic_expr_context_);
+  SymbolicExpr c = CreateSymbolicConstant(1, &symbolic_expr_context_);
   ConstraintExpression original =
       ConstraintExpression({v + c, Interval{2, 2}}) ||
       ConstraintExpression({v + c, Interval{3, 3}}) ||
@@ -2311,8 +2355,8 @@ TEST_F(TilingSpaceTest,
       ROOT exp = f32[2,12] exponential(p0)
     }
   )hlo"));
-  SymbolicExpr v0 = CreateDimExpr(0, &mlir_context_);
-  SymbolicExpr v1 = CreateDimExpr(1, &mlir_context_);
+  SymbolicExpr v0 = CreateDimExpr(0, &symbolic_expr_context_);
+  SymbolicExpr v1 = CreateDimExpr(1, &symbolic_expr_context_);
   tiling_space->AddConstraint(ConstraintExpression({v1, Interval{1, 1}}) ||
                               ConstraintExpression({v1, Interval{4, 4}}));
   tiling_space->AddConstraint(ConstraintExpression({v0, Interval{1, 2}}));
@@ -2334,15 +2378,16 @@ TEST_F(TilingSpaceTest,
     }
   )hlo");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
 
   // Add 12 independent 3-clause disjunctions (3^12 = 531,441 if flattened via
   // Cartesian product). Each disjunction constrains one of the 4 dimensions to
   // {1, 2, 4} using distinct expressions so they are not deduplicated.
   for (int i = 0; i < 12; ++i) {
-    SymbolicExpr v = CreateDimExpr(i % 4, &mlir_context_);
-    SymbolicExpr c = CreateSymbolicConstant(i + 1, &mlir_context_);
+    SymbolicExpr v = CreateDimExpr(i % 4, &symbolic_expr_context_);
+    SymbolicExpr c = CreateSymbolicConstant(i + 1, &symbolic_expr_context_);
     ConstraintExpression disjunction =
         ConstraintExpression({v + c, Interval{1 + i + 1, 1 + i + 1}}) ||
         ConstraintExpression({v + c, Interval{2 + i + 1, 2 + i + 1}}) ||
@@ -2351,8 +2396,8 @@ TEST_F(TilingSpaceTest,
   }
   // Also add single-clause constraints restricting dim 0 to <= 2 and dim 1
   // to [2, 4], and verify that single-clause constraints are merged at index 0.
-  SymbolicExpr v0 = CreateDimExpr(0, &mlir_context_);
-  SymbolicExpr v1 = CreateDimExpr(1, &mlir_context_);
+  SymbolicExpr v0 = CreateDimExpr(0, &symbolic_expr_context_);
+  SymbolicExpr v1 = CreateDimExpr(1, &symbolic_expr_context_);
   tiling_space->AddConstraint(ConstraintExpression({v0, Interval{1, 2}}));
   tiling_space->AddConstraint(ConstraintExpression({v1, Interval{2, 4}}));
 
@@ -2392,8 +2437,9 @@ TEST_F(TilingSpaceTest, WindowDimsCloneAndSimplify) {
     }
   )hlo");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
 
   EXPECT_EQ(space->num_dimensions(), 2);
   EXPECT_EQ(space->num_parallel_dimensions(), 1);
@@ -2415,8 +2461,8 @@ TEST_F(TilingSpaceTest, WindowDimsCloneAndSimplify) {
   // and SimplifyExpressions uses kWindowIndex bounds [0, 2] (e.g. tid_1 / 4 ==
   // 0).
   ASSERT_OK(cloned->AssignTileSizes({4}));
-  SymbolicExpr tid1 = CreateDimExpr(/*id=*/1, &mlir_context_);
-  SymbolicExpr c4 = CreateSymbolicConstant(4, &mlir_context_);
+  SymbolicExpr tid1 = CreateDimExpr(/*id=*/1, &symbolic_expr_context_);
+  SymbolicExpr c4 = CreateSymbolicConstant(4, &symbolic_expr_context_);
   auto simplified = cloned->SimplifyExpressions({tid1.floorDiv(c4)});
   EXPECT_FALSE(simplified.is_known_empty);
   ASSERT_EQ(simplified.expressions.size(), 1);
@@ -2432,8 +2478,9 @@ TEST_F(TilingSpaceTest, MultiTileRTVarsClone) {
     }
   )hlo");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
 
   space->AppendRTVar(root, /*operand_id=*/0, root->operand(0),
                      /*upper_bound=*/10,
@@ -2517,8 +2564,9 @@ TEST_F(TilingSpaceTest, ScatterWithMultipleIndexDims) {
     }
   )hlo");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   EXPECT_THAT(RunFileCheck(tiling_space->ToString(), R"(
     CHECK:      Dimensions:
     CHECK-NEXT:   0 type: sequential size: 16 dim ID:0
@@ -2588,8 +2636,9 @@ TEST_F(TilingSpaceTest,
     }
   )hlo");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   EXPECT_THAT(RunFileCheck(tiling_space->ToString(), R"(
     CHECK:      Dimensions:
     CHECK-NEXT:   0 type: sequential size: 16 dim ID:0
@@ -2624,7 +2673,7 @@ TEST_F(TilingSpaceTest, ScatterClonePreservesRtOffsetAndUpperBound) {
         scatter_dims_to_operand_dims={0}, index_vector_dim=1, to_apply=add_fn
     }
   )hlo"));
-  mlir::MLIRContext target_context;
+  SymbolicExprContext target_context;
   std::unique_ptr<TilingSpace> cloned = tiling_space->Clone(&target_context);
   EXPECT_THAT(RunFileCheck(cloned->ToString(), R"(
     CHECK:      Root tiles:
@@ -2632,9 +2681,12 @@ TEST_F(TilingSpaceTest, ScatterClonePreservesRtOffsetAndUpperBound) {
     CHECK-NOT:    1 root tile:
   )"),
               IsOkAndHolds(true));
-  EXPECT_EQ(cloned->tiled_roots()[0].dim_tiles()[0].offset.GetContext(),
-            &target_context);
-  EXPECT_EQ(cloned->tiled_roots()[0].dim_tiles()[0].upper_bound.GetContext(),
+  EXPECT_EQ(
+      cloned->tiled_roots()[0].dim_tiles()[0].offset.GetSymbolicExprContext(),
+      &target_context);
+  EXPECT_EQ(cloned->tiled_roots()[0]
+                .dim_tiles()[0]
+                .upper_bound.GetSymbolicExprContext(),
             &target_context);
 }
 
@@ -2665,7 +2717,7 @@ TEST_F(TilingSpaceTest, NonRootScatterIsRejected) {
   const HloInstruction* fusion =
       module->entry_computation()->root_instruction();
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
-  EXPECT_THAT(TilingSpace::Create(*fusion_adaptor, &mlir_context_),
+  EXPECT_THAT(TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_),
               StatusIs(absl::StatusCode::kUnimplemented,
                        HasSubstr("sole fusion root")));
 }
@@ -2685,11 +2737,12 @@ TEST_F(TilingSpaceTest, ExplicitAnchorSingleRootMatchesDefault) {
   const HloInstruction* root = fusion->fused_expression_root();
   std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
       HloFusionAdaptor::ForInstruction(fusion);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> default_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> default_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> anchored_space,
-      TilingSpace::Create(*fusion_adaptor, &mlir_context_, root));
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_, root));
   EXPECT_EQ(anchored_space->ToString(), default_space->ToString());
 }
 
@@ -2723,11 +2776,12 @@ TEST_F(TilingSpaceTest, ExplicitAnchorVariadicReduceRootMatchesDefault) {
   ASSERT_TRUE(root->shape().IsTuple());
   std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
       HloFusionAdaptor::ForInstruction(fusion);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> default_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> default_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> anchored_space,
-      TilingSpace::Create(*fusion_adaptor, &mlir_context_, root));
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_, root));
   EXPECT_EQ(anchored_space->ToString(), default_space->ToString());
 }
 
@@ -2753,13 +2807,14 @@ TEST_F(TilingSpaceSameShapeMultiOutputTest,
   const HloInstruction* root1 = tuple_root->operand(1);
   std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
       HloFusionAdaptor::ForInstruction(fusion);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> default_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> default_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   for (const HloInstruction* anchor : {root0, root1}) {
     SCOPED_TRACE(anchor->name());
     ASSERT_OK_AND_ASSIGN(
         std::unique_ptr<TilingSpace> anchored_space,
-        TilingSpace::Create(*fusion_adaptor, &mlir_context_, anchor));
+        TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_, anchor));
     EXPECT_EQ(anchored_space->ToString(), default_space->ToString());
   }
 }
@@ -2791,9 +2846,10 @@ TEST_F(TilingSpaceTest, ExplicitAnchorRejectsMultiRootIndependentOutputs) {
 
   for (const HloInstruction* anchor : {gte0, tuple_root, ag}) {
     SCOPED_TRACE(anchor->name());
-    EXPECT_THAT(TilingSpace::Create(*fusion_adaptor, &mlir_context_, anchor),
-                StatusIs(absl::StatusCode::kInvalidArgument,
-                         HasSubstr("independent outputs")));
+    EXPECT_THAT(
+        TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_, anchor),
+        StatusIs(absl::StatusCode::kInvalidArgument,
+                 HasSubstr("independent outputs")));
   }
 }
 
@@ -2826,17 +2882,20 @@ TEST_F(TilingSpaceTest, ExplicitAnchorRejectsInvalidAnchors) {
   std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
       HloFusionAdaptor::ForInstruction(fusion);
 
-  EXPECT_THAT(TilingSpace::Create(*fusion_adaptor, &mlir_context_, tuple_root),
-              StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("cannot be a tuple instruction")));
   EXPECT_THAT(
-      TilingSpace::Create(*fusion_adaptor, &mlir_context_, internal_add),
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_, tuple_root),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("cannot be a tuple instruction")));
+  EXPECT_THAT(
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_,
+                          internal_add),
       StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("Non-root anchor")));
-  EXPECT_THAT(TilingSpace::Create(*fusion_adaptor, &mlir_context_, outside),
-              StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("not in the fusion")));
   EXPECT_THAT(
-      TilingSpace::Create(*fusion_adaptor, &mlir_context_, root0),
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_, outside),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("not in the fusion")));
+  EXPECT_THAT(
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_, root0),
       StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("multiple roots")));
 }
 
@@ -2863,12 +2922,13 @@ TEST_F(TilingSpaceTest, ExplicitAnchorAcceptsSubgraphBoundaryRoot) {
   ASSERT_FALSE(subgraph->ContainsInstruction(neg));
 
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> default_space,
-                       TilingSpace::Create(*subgraph, &mlir_context_));
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> anchored_space,
-                       TilingSpace::Create(*subgraph, &mlir_context_, neg));
+                       TilingSpace::Create(*subgraph, &symbolic_expr_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> anchored_space,
+      TilingSpace::Create(*subgraph, &symbolic_expr_context_, neg));
   EXPECT_EQ(anchored_space->ToString(), default_space->ToString());
 
-  EXPECT_THAT(TilingSpace::Create(*subgraph, &mlir_context_, exp),
+  EXPECT_THAT(TilingSpace::Create(*subgraph, &symbolic_expr_context_, exp),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("not in the fusion")));
 }
@@ -2886,8 +2946,8 @@ TEST_F(TilingSpaceTest, ToStringFormatsSymbolicExprWithSpaceVarNames) {
   ASSERT_EQ(space->num_dimensions(), 2);
   ASSERT_EQ(space->num_rt_vars(), 2);
 
-  SymbolicExpr expr =
-      ParseSymbolicExpr("d0 * s1 + s2", &mlir_context_, /*num_dims=*/2);
+  SymbolicExpr expr = ParseSymbolicExpr("d0 * s1 + s2", &symbolic_expr_context_,
+                                        /*num_dims=*/2);
   EXPECT_EQ(space->ToString(expr), "tid_0 * ts_1 + rt_0");
   EXPECT_EQ(space->ToString(SymbolicExpr()), "null");
 }
@@ -2904,8 +2964,8 @@ TEST_F(TilingSpaceTest, BuildIndexingMapUsesConcreteDimensionAndRtVarBounds) {
   )hlo"));
   ASSERT_OK(space->AssignTileSizes({4}));
 
-  SymbolicExpr expr =
-      ParseSymbolicExpr("d0 * s0 + s1", &mlir_context_, /*num_dims=*/1);
+  SymbolicExpr expr = ParseSymbolicExpr("d0 * s0 + s1", &symbolic_expr_context_,
+                                        /*num_dims=*/1);
   EXPECT_THAT(space->BuildIndexingMap({expr}), MatchIndexingMap(R"(
     (d0)[s0]{rt0} -> (d0 * s0 + rt0),
     domain:
@@ -2914,9 +2974,10 @@ TEST_F(TilingSpaceTest, BuildIndexingMapUsesConcreteDimensionAndRtVarBounds) {
     rt0 in [0, 6]
   )"));
 
-  SymbolicExpr d0 = ParseSymbolicExpr("d0", &mlir_context_, /*num_dims=*/1);
+  SymbolicExpr d0 =
+      ParseSymbolicExpr("d0", &symbolic_expr_context_, /*num_dims=*/1);
   SymbolicExpr d0_plus_rt0 =
-      ParseSymbolicExpr("d0 + s1", &mlir_context_, /*num_dims=*/1);
+      ParseSymbolicExpr("d0 + s1", &symbolic_expr_context_, /*num_dims=*/1);
   EXPECT_THAT(space->BuildIndexingMap({expr}, {{d0, Interval{1, 1}},
                                                {d0_plus_rt0, Interval{2, 5}}}),
               MatchIndexingMap(R"(
@@ -2963,8 +3024,9 @@ TEST_F(TilingSpaceSameShapeMultiOutputTest,
       module_->entry_computation()->GetInstructionWithName("producer");
   auto fusion_adaptor = HloFusionAdaptor::ForProducerConsumer(
       producer, consumer, /*with_extra_outputs=*/false);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   EXPECT_FALSE(tiling_space->HasPerOutputTiles());
   EXPECT_EQ(tiling_space->num_dimensions(), 2);
 }

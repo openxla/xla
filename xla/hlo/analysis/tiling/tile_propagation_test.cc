@@ -35,7 +35,7 @@ limitations under the License.
 #include "absl/strings/substitute.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/SmallVector.h"
-#include "mlir/IR/MLIRContext.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/symbolic_map.h"
@@ -57,7 +57,6 @@ namespace {
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::llvm::SmallVector;
-using ::mlir::MLIRContext;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
@@ -78,7 +77,7 @@ class TilePropagationTest : public HloHardwareIndependentTestBase {
       absl::string_view hlo_text, absl::Span<const int64_t> tile_sizes = {}) {
     HloInstruction* slice = ParseAndGetRoot(hlo_text);
     absl::StatusOr<std::unique_ptr<TilingSpace>> space = TilingSpace::Create(
-        *HloFusionAdaptor::ForInstruction(slice), &mlir_context_);
+        *HloFusionAdaptor::ForInstruction(slice), &symbolic_expr_context_);
     if (!space.ok()) return space.status();
     if (!tile_sizes.empty()) {
       if (absl::Status s = (*space)->AssignTileSizes(tile_sizes); !s.ok()) {
@@ -127,7 +126,7 @@ class TilePropagationTest : public HloHardwareIndependentTestBase {
     const HloInstruction* reshape = pad->operand(0);
     absl::StatusOr<std::unique_ptr<TilingSpace>> tiling_space =
         TilingSpace::Create(*HloFusionAdaptor::ForInstruction(fusion),
-                            &mlir_context_);
+                            &symbolic_expr_context_);
     if (!tiling_space.ok()) {
       return tiling_space.status();
     }
@@ -149,7 +148,7 @@ class TilePropagationTest : public HloHardwareIndependentTestBase {
                                     std::move(*reshape_operands)};
   }
 
-  mlir::MLIRContext mlir_context_;
+  SymbolicExprContext symbolic_expr_context_;
   std::unique_ptr<VerifiedHloModule> module_;
 };
 
@@ -165,7 +164,7 @@ TEST_F(TilePropagationTest, CanPropagateToInputsOfElementwiseOp) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   EXPECT_THAT(PropagateTileToInput(
                   *tiling_space, *root,
                   GetTestTile(*tiling_space, root->shape().dimensions()), 0),
@@ -195,7 +194,7 @@ TEST_F(TilePropagationTest, CanPropagateToOutputsOfElementwiseOp) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   constexpr absl::string_view kExpected = R"(
     0) (tid_0, tid_1)
       -> offsets [tid_0 * ts_0, tid_1 * ts_1]
@@ -227,7 +226,7 @@ TEST_F(TilePropagationTest, CanPropagateToInputsOfClampWithScalarBounds) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   EXPECT_THAT(PropagateTileToInput(
                   *tiling_space, *root,
                   GetTestTile(*tiling_space, root->shape().dimensions()), 0),
@@ -263,7 +262,7 @@ TEST_F(TilePropagationTest, CanPropagateToOutputsOfClampWithScalarBounds) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   EXPECT_THAT(
       PropagateTileToOutput(
           *tiling_space, *root,
@@ -307,7 +306,7 @@ TEST_F(TilePropagationTest, CanPropagateToInputsOfAllReduceOp) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   EXPECT_THAT(PropagateTileToInput(
                   *tiling_space, *root,
                   GetTestTile(*tiling_space, root->shape().dimensions()), 0),
@@ -331,7 +330,7 @@ TEST_F(TilePropagationTest, CanPropagateToInputsOfAllGatherOp) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   EXPECT_THAT(PropagateTileToInput(
                   *tiling_space, *root,
                   GetTestTile(*tiling_space, root->shape().dimensions()), 0),
@@ -373,7 +372,7 @@ TEST_F(TilePropagationTest, CanPropagateToInputsOfVariadicAllGatherOp) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   const HloInstruction* ag =
       root->fused_instructions_computation()->GetInstructionWithName("ag");
   ASSERT_EQ(tiling_space->tiled_roots().size(), 2);
@@ -448,7 +447,7 @@ TEST_F(TilePropagationTest, PropagateTilesToInputsForVariadicReduce) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({4, 16}));
   const OpTile& root_tile = tiling_space->tiled_roots()[0];
 
@@ -503,7 +502,7 @@ TEST_F(TilePropagationTest, CanPropagateFromVariadicAllGatherToDotProducers) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(fusion),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   ASSERT_OK_AND_ASSIGN(
       Tiles ag_op0,
       PropagateTileToInput(*tiling_space, *ag, tiling_space->tiled_roots()[0],
@@ -590,7 +589,7 @@ TEST_F(TilePropagationTest,
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({1, 4, 1}));
   const HloInstruction* ag =
       root->fused_instructions_computation()->GetInstructionWithName("ag");
@@ -636,7 +635,7 @@ TEST_F(TilePropagationTest, VariadicAllGatherRejectsOutOfRangeOutputIndex) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   const HloInstruction* ag =
       root->fused_instructions_computation()->GetInstructionWithName("ag");
   EXPECT_THAT(
@@ -664,9 +663,9 @@ TEST_F(TilePropagationTest, AllGatherKeepsTileConstraints) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   OpTile output_tile = tiling_space->tiled_roots()[0];
-  const SymbolicExpr tid_1 = CreateSymbolicVariable(1, &mlir_context_);
+  const SymbolicExpr tid_1 = CreateSymbolicVariable(1, &symbolic_expr_context_);
   output_tile.AddConstraint(tid_1, Interval{0, 1});
   ASSERT_OK_AND_ASSIGN(
       Tiles operand_tiles,
@@ -693,7 +692,7 @@ TEST_F(TilePropagationTest, CanPropagateToInputsOfReduceScatterOp) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root,
                                    tiling_space->tiled_roots()[0], 0),
               IsOkAndHolds(MatchToString(R"(
@@ -729,7 +728,7 @@ TEST_F(TilePropagationTest, CanPropagateFromReduceScatterToDotOp) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(fusion),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   ASSERT_OK_AND_ASSIGN(auto rs_operands,
                        PropagateTileToInput(*tiling_space, *root,
                                             tiling_space->tiled_roots()[0], 0));
@@ -765,7 +764,7 @@ TEST_F(TilePropagationTest, CanPropagateToInputsOfReduceScatterOpScatterDim1) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root,
                                    tiling_space->tiled_roots()[0], 0),
               IsOkAndHolds(MatchToString(R"(
@@ -793,7 +792,7 @@ TEST_F(TilePropagationTest, ReduceScatterRejectsNonUnitScatterStride) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   // GetTestTile assigns stride = index + 1 = 2 on dimension 1. Symbolic
   // propagation records `ts_1 == 1` and canonicalizes the scatter dimension's
   // stride to 1, since any valid tiling under that constraint has unit stride.
@@ -814,11 +813,11 @@ TEST_F(TilePropagationTest, ReduceScatterRejectsNonUnitScatterStride) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> concrete_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   ASSERT_OK(concrete_space->AssignTileSizes({128, 64}));
   OpTile strided_tile = concrete_space->tiled_roots()[0];
   SmallVector<DimTile> dim_tiles(strided_tile.dim_tiles());
-  dim_tiles[1].stride = CreateSymbolicConstant(2, &mlir_context_);
+  dim_tiles[1].stride = CreateSymbolicConstant(2, &symbolic_expr_context_);
   EXPECT_THAT(
       PropagateTileToInput(*concrete_space, *root,
                            strided_tile.CloneWithNewDims(std::move(dim_tiles)),
@@ -842,14 +841,14 @@ TEST_F(TilePropagationTest, ReduceScatterCanonicalizesStrideForSizeOneTile) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({128, 1}));
   OpTile tile = tiling_space->tiled_roots()[0];
 
   // Positive stride > 1 on a size-1 tile is canonicalized to 1 before scaling
   // size to num_replicas.
   SmallVector<DimTile> strided_dims(tile.dim_tiles());
-  strided_dims[1].stride = CreateSymbolicConstant(2, &mlir_context_);
+  strided_dims[1].stride = CreateSymbolicConstant(2, &symbolic_expr_context_);
   EXPECT_THAT(
       PropagateTileToInput(*tiling_space, *root,
                            tile.CloneWithNewDims(std::move(strided_dims)), 0),
@@ -879,11 +878,11 @@ TEST_F(TilePropagationTest,
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({128, 1}));
   OpTile tile = tiling_space->tiled_roots()[0];
   SmallVector<DimTile> strided_dims(tile.dim_tiles());
-  strided_dims[1].stride = CreateSymbolicConstant(2, &mlir_context_);
+  strided_dims[1].stride = CreateSymbolicConstant(2, &symbolic_expr_context_);
   EXPECT_THAT(
       PropagateTileToInput(*tiling_space, *root,
                            tile.CloneWithNewDims(std::move(strided_dims)), 0),
@@ -913,13 +912,13 @@ TEST_F(TilePropagationTest,
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   OpTile tile = tiling_space->tiled_roots()[0];
   SmallVector<DimTile> dim_tiles(tile.dim_tiles());
   // Use `ts_0` as a symbolic stride on the scatter dimension (whose size is
   // `ts_1`).
   dim_tiles[1].stride = CreateSymbolExpr(
-      /*symbol_id=*/0, &mlir_context_);
+      /*symbol_id=*/0, &symbolic_expr_context_);
   EXPECT_THAT(
       PropagateTileToInput(*tiling_space, *root,
                            tile.CloneWithNewDims(std::move(dim_tiles)), 0),
@@ -956,11 +955,11 @@ TEST_F(TilePropagationTest,
     ASSERT_OK_AND_ASSIGN(
         std::unique_ptr<TilingSpace> tiling_space,
         TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                            &mlir_context_));
+                            &symbolic_expr_context_));
     OpTile tile = tiling_space->tiled_roots()[0];
     SmallVector<DimTile> dim_tiles(tile.dim_tiles());
-    dim_tiles[1].size = CreateSymbolicConstant(1, &mlir_context_);
-    dim_tiles[1].stride = CreateSymbolicConstant(2, &mlir_context_);
+    dim_tiles[1].size = CreateSymbolicConstant(1, &symbolic_expr_context_);
+    dim_tiles[1].stride = CreateSymbolicConstant(2, &symbolic_expr_context_);
     EXPECT_THAT(
         PropagateTileToInput(*tiling_space, *root,
                              tile.CloneWithNewDims(std::move(dim_tiles)), 0),
@@ -979,11 +978,11 @@ TEST_F(TilePropagationTest,
     ASSERT_OK_AND_ASSIGN(
         std::unique_ptr<TilingSpace> tiling_space,
         TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                            &mlir_context_));
+                            &symbolic_expr_context_));
     OpTile tile = tiling_space->tiled_roots()[0];
     SmallVector<DimTile> dim_tiles(tile.dim_tiles());
-    dim_tiles[1].size = CreateSymbolicConstant(1, &mlir_context_);
-    dim_tiles[1].stride = CreateDimExpr(0, &mlir_context_);
+    dim_tiles[1].size = CreateSymbolicConstant(1, &symbolic_expr_context_);
+    dim_tiles[1].stride = CreateDimExpr(0, &symbolic_expr_context_);
     EXPECT_THAT(
         PropagateTileToInput(*tiling_space, *root,
                              tile.CloneWithNewDims(std::move(dim_tiles)), 0),
@@ -1018,12 +1017,12 @@ TEST_F(TilePropagationTest,
     ASSERT_OK_AND_ASSIGN(
         std::unique_ptr<TilingSpace> tiling_space,
         TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                            &mlir_context_));
+                            &symbolic_expr_context_));
     OpTile tile = tiling_space->tiled_roots()[0];
     SmallVector<DimTile> dim_tiles(tile.dim_tiles());
-    dim_tiles[1].size = CreateDimExpr(0, &mlir_context_);
+    dim_tiles[1].size = CreateDimExpr(0, &symbolic_expr_context_);
     dim_tiles[1].stride = CreateSymbolExpr(
-        /*symbol_id=*/0, &mlir_context_);
+        /*symbol_id=*/0, &symbolic_expr_context_);
     ASSERT_OK(PropagateTileToInput(
         *tiling_space, *root, tile.CloneWithNewDims(std::move(dim_tiles)), 0));
     EXPECT_TRUE(tiling_space->IsSatisfiedBy({2, 64}));
@@ -1033,10 +1032,10 @@ TEST_F(TilePropagationTest,
     ASSERT_OK_AND_ASSIGN(
         std::unique_ptr<TilingSpace> tiling_space,
         TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                            &mlir_context_));
+                            &symbolic_expr_context_));
     OpTile tile = tiling_space->tiled_roots()[0];
     SmallVector<DimTile> dim_tiles(tile.dim_tiles());
-    dim_tiles[1].stride = CreateDimExpr(0, &mlir_context_);
+    dim_tiles[1].stride = CreateDimExpr(0, &symbolic_expr_context_);
     ASSERT_OK(PropagateTileToInput(
         *tiling_space, *root, tile.CloneWithNewDims(std::move(dim_tiles)), 0));
     EXPECT_TRUE(tiling_space->IsSatisfiedBy({128, 64}));
@@ -1059,7 +1058,7 @@ TEST_F(TilePropagationTest, ReduceScatterRejectsTileCrossingShards) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   // Operand tile 32 * 2 = 64: block 1 reads rows [64, 128), crossing 96.
   ASSERT_OK(tiling_space->AssignTileSizes({32, 256}));
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root,
@@ -1095,7 +1094,7 @@ TEST_F(TilePropagationTest, CanPropagateToInputsOfVariadicReduceScatterOp) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   const HloInstruction* rs =
       root->fused_instructions_computation()->GetInstructionWithName("rs");
   ASSERT_EQ(tiling_space->tiled_roots().size(), 2);
@@ -1159,7 +1158,7 @@ TEST_F(TilePropagationTest, CanPropagateFromVariadicReduceScatterToDotOps) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(fusion),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   ASSERT_OK_AND_ASSIGN(
       Tiles rs_operand_0,
       PropagateTileToInput(*tiling_space, *rs, tiling_space->tiled_roots()[0],
@@ -1226,7 +1225,7 @@ TEST_F(TilePropagationTest, VariadicReduceScatterRejectsOutOfRangeOutputIndex) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   const HloInstruction* rs =
       root->fused_instructions_computation()->GetInstructionWithName("rs");
   EXPECT_THAT(
@@ -1263,7 +1262,7 @@ TEST_F(TilePropagationTest, VariadicReduceScatterChecksShardBoundaryPerOutput) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   const HloInstruction* rs =
       root->fused_instructions_computation()->GetInstructionWithName("rs");
   // Output 0: operand tile 32 * 2 = 64 rows; block 1 reads rows [64, 128),
@@ -1290,7 +1289,7 @@ TEST_F(TilePropagationTest, CanPropagateToInputOfBroadcastOp) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   EXPECT_THAT(PropagateTileToInput(
                   *tiling_space, *root,
                   GetTestTile(*tiling_space, root->shape().dimensions()), 0),
@@ -1314,7 +1313,7 @@ TEST_F(TilePropagationTest, CanPropagateToOutputOfBroadcastOp) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   EXPECT_THAT(
       PropagateTileToOutput(
           *tiling_space, *root,
@@ -1340,7 +1339,7 @@ TEST_F(TilePropagationTest, CanPropagateThroughBitcastTransposeOp) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   EXPECT_THAT(PropagateTileToInput(
                   *tiling_space, *root,
                   GetTestTile(*tiling_space, root->shape().dimensions()), 0),
@@ -1376,7 +1375,7 @@ TEST_F(TilePropagationTest, CanNotPropagateThroughBitcastReshapeOp) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({2, 2, 2}));
   EXPECT_THAT(PropagateTileToInput(
                   *tiling_space, *root,
@@ -1395,7 +1394,7 @@ TEST_F(TilePropagationTest, CanNotPropagateThroughBitcastTrtInput) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({2, 2, 2}));
   EXPECT_THAT(PropagateTileToInput(
                   *tiling_space, *root,
@@ -1414,7 +1413,7 @@ TEST_F(TilePropagationTest, AllowSymbolicTilingOfRehsapeButRejectsConcrete) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
 
   EXPECT_OK(PropagateTileToInput(*tiling_space, *root,
                                  tiling_space->tiled_roots()[0], 0));
@@ -1429,7 +1428,7 @@ TEST_F(TilePropagationTest, AllowSymbolicTilingOfRehsapeButRejectsConcrete) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> concrete_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   ASSERT_OK(concrete_space->AssignTileSizes({10}));
   OpTile input_tile = concrete_space->tiled_roots()[0];
   input_tile.Simplify();
@@ -1450,7 +1449,7 @@ TEST_F(TilePropagationTest, CanPropagateToInputsOfConcatenateOp) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   EXPECT_THAT(PropagateTileToInput(
                   *tiling_space, *root,
                   GetTestTile(*tiling_space, root->shape().dimensions()), 0),
@@ -1516,7 +1515,7 @@ TEST_F(TilePropagationTest, CanPropagateToOutputsOfConcatenateOp) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
 
   // Operand 0
   EXPECT_THAT(
@@ -1575,10 +1574,10 @@ TEST_F(TilePropagationTest,
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   OpTile tile = GetTestTile(*tiling_space, root->shape().dimensions());
   llvm::SmallVector<SymbolicExpr, 1> upper_bounds{
-      CreateSymbolicConstant(25, &mlir_context_)};
+      CreateSymbolicConstant(25, &symbolic_expr_context_)};
   tile = OpTile{*tiling_space, tile.offsets(), tile.sizes(), tile.strides(),
                 upper_bounds};
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root, tile, 0),
@@ -1618,10 +1617,10 @@ TEST_F(TilePropagationTest,
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   OpTile tile = GetTestTile(*tiling_space, root->shape().dimensions());
   llvm::SmallVector<SymbolicExpr, 1> upper_bounds{
-      CreateDimExpr(0, &mlir_context_) * 30};
+      CreateDimExpr(0, &symbolic_expr_context_) * 30};
   tile = OpTile{*tiling_space, tile.offsets(), tile.sizes(), tile.strides(),
                 upper_bounds};
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root, tile, 0),
@@ -1659,7 +1658,7 @@ TEST_F(TilePropagationTest, CanPropagateToInputsOfPadOpWithEdgePadding) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   EXPECT_THAT(PropagateTileToInput(
                   *tiling_space, *root,
                   GetTestTile(*tiling_space, root->shape().dimensions()),
@@ -1687,7 +1686,7 @@ TEST_F(TilePropagationTest, CanNotPropagateToInputsOfPadOpWithInteriorPadding) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   EXPECT_THAT(PropagateTileToInput(
                   *tiling_space, *root,
                   GetTestTile(*tiling_space, root->shape().dimensions()),
@@ -1708,7 +1707,7 @@ TEST_F(TilePropagationTest,
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   EXPECT_THAT(PropagateTileToInput(
                   *tiling_space, *root,
                   GetTestTile(*tiling_space, root->shape().dimensions()),
@@ -1737,11 +1736,11 @@ TEST_F(TilePropagationTest,
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   OpTile output_tile = GetTestTile(*tiling_space, root->shape().dimensions());
   SmallVector<DimTile> dim_tiles(output_tile.dim_tiles().begin(),
                                  output_tile.dim_tiles().end());
-  dim_tiles[0].upper_bound = CreateDimExpr(0, &mlir_context_) * 10;
+  dim_tiles[0].upper_bound = CreateDimExpr(0, &symbolic_expr_context_) * 10;
   OpTile symbolic_ub_tile = output_tile.CloneWithNewDims(std::move(dim_tiles));
 
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root, symbolic_ub_tile,
@@ -1769,14 +1768,14 @@ TEST_F(TilePropagationTest, PadOpPreservesTighterConsumerUpperBound) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   OpTile output_tile = GetTestTile(*tiling_space, root->shape().dimensions());
   SmallVector<DimTile> dim_tiles(output_tile.dim_tiles().begin(),
                                  output_tile.dim_tiles().end());
   // Dim 0: upper bound 8 - low_pad 4 = 4 (< operand_dim 10).
-  dim_tiles[0].upper_bound = CreateSymbolicConstant(8, &mlir_context_);
+  dim_tiles[0].upper_bound = CreateSymbolicConstant(8, &symbolic_expr_context_);
   // Dim 1: upper bound 2 - low_pad 4 = -2 -> clamped to 0.
-  dim_tiles[1].upper_bound = CreateSymbolicConstant(2, &mlir_context_);
+  dim_tiles[1].upper_bound = CreateSymbolicConstant(2, &symbolic_expr_context_);
   OpTile tighter_tile = output_tile.CloneWithNewDims(std::move(dim_tiles));
 
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root, tighter_tile,
@@ -1810,8 +1809,9 @@ TEST_F(TilePropagationTest, PadOpCanonicalizesChainedOffsets) {
   const HloInstruction* pad2 = fused->root_instruction();
   const HloInstruction* pad1 = pad2->operand(0);
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK_AND_ASSIGN(Tiles pad2_operands,
                        PropagateTileToInput(*tiling_space, *pad2,
                                             tiling_space->tiled_roots()[0], 0));
@@ -1838,7 +1838,7 @@ TEST_F(TilePropagationTest, CanPropagateToInputsOfTransposeOp) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   EXPECT_THAT(PropagateTileToInput(
                   *tiling_space, *root,
                   GetTestTile(*tiling_space, root->shape().dimensions()), 0),
@@ -1862,7 +1862,7 @@ TEST_F(TilePropagationTest, CanPropagateToOutputOfTransposeOp) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   EXPECT_THAT(
       PropagateTileToOutput(
           *tiling_space, *root,
@@ -1888,7 +1888,7 @@ TEST_F(TilePropagationTest, CanPropagateToInputsOfSliceOp) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   EXPECT_THAT(PropagateTileToInput(
                   *tiling_space, *root,
                   GetTestTile(*tiling_space, root->shape().dimensions()), 0),
@@ -1916,7 +1916,7 @@ TEST_F(TilePropagationTest, CanPropagateToInputsOfDynSliceOp) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   OpTile tile = GetTestTile(*tiling_space, root->shape().dimensions());
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root, tile, 0),
               IsOkAndHolds(MatchToString(R"(
@@ -1958,7 +1958,7 @@ TEST_F(TilePropagationTest, CanPropagateToInputsOfDynUpdateSliceOp) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(fusion),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   OpTile tile = GetTestTile(*tiling_space, root->shape().dimensions());
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root, tile, 0),
               IsOkAndHolds(MatchToString(R"(
@@ -2023,7 +2023,7 @@ TEST_F(TilePropagationTest, CanPropagateToInputsOfInPlaceDynUpdateSliceOp) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root,
                                    tiling_space->tiled_roots()[0], 0),
               IsOkAndHolds(MatchToString(R"(
@@ -2094,7 +2094,7 @@ TEST_F(TilePropagationTest,
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(fusion),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   OpTile tile = GetTestTile(*tiling_space, root->shape().dimensions());
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root, tile, 0),
               IsOkAndHolds(MatchToString(R"(
@@ -2139,16 +2139,19 @@ TEST_F(TilePropagationTest,
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(fusion),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   OpTile base_tile = GetTestTile(*tiling_space, root->shape().dimensions());
   llvm::SmallVector<DimTile> dim_tiles(base_tile.dim_tiles());
   // Tighter consumer upper bounds than base_dim:
   // dim 0: ub=10, offset=6 -> min(10 - 6, 8) = 4
   // dim 1: ub=10, offset=15 -> max(min(10 - 15, 8), 0) = 0
   // dim 2: ub=25, offset=rt_2 -> max(min(25 - rt_2, 8), 0)
-  dim_tiles[0].upper_bound = CreateSymbolicConstant(10, &mlir_context_);
-  dim_tiles[1].upper_bound = CreateSymbolicConstant(10, &mlir_context_);
-  dim_tiles[2].upper_bound = CreateSymbolicConstant(25, &mlir_context_);
+  dim_tiles[0].upper_bound =
+      CreateSymbolicConstant(10, &symbolic_expr_context_);
+  dim_tiles[1].upper_bound =
+      CreateSymbolicConstant(10, &symbolic_expr_context_);
+  dim_tiles[2].upper_bound =
+      CreateSymbolicConstant(25, &symbolic_expr_context_);
   OpTile tight_tile = base_tile.CloneWithNewDims(std::move(dim_tiles));
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root, tight_tile, 0),
               IsOkAndHolds(MatchToString(R"(
@@ -2192,10 +2195,10 @@ TEST_F(TilePropagationTest,
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(fusion),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   OpTile base_tile = GetTestTile(*tiling_space, root->shape().dimensions());
   llvm::SmallVector<DimTile> dim_tiles(base_tile.dim_tiles());
-  dim_tiles[0].upper_bound = CreateDimExpr(0, &mlir_context_) * 10;
+  dim_tiles[0].upper_bound = CreateDimExpr(0, &symbolic_expr_context_) * 10;
   OpTile sym_ub_tile = base_tile.CloneWithNewDims(std::move(dim_tiles));
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root, sym_ub_tile, 0),
               IsOkAndHolds(MatchToString(R"(
@@ -2226,7 +2229,7 @@ TEST_F(TilePropagationTest, CanPropagateToInputsOfDynUpdateSliceOpRankZero) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root,
                                    tiling_space->tiled_roots()[0], 0),
               IsOkAndHolds(MatchToString(R"(
@@ -2251,7 +2254,7 @@ TEST_F(TilePropagationTest, CanPropagateToInputsOfDotOp) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   OpTile tile = GetTestTile(*tiling_space, root->shape().dimensions());
   tile = OpTile{*tiling_space, tile.offsets(), tile.sizes(), tile.strides(),
                 tile.upper_bounds()};
@@ -2305,7 +2308,7 @@ TEST_F(TilePropagationTest, CanPropagateToInputsForScaledDotOp) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   OpTile tile = GetTestTile(*tiling_space, root->shape().dimensions());
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root, tile, 0),
               IsOkAndHolds(MatchToString(R"(
@@ -2346,7 +2349,7 @@ TEST_F(TilePropagationTest, CanPropagateReplicaIdThroughBroadcast) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
 
   ASSERT_OK_AND_ASSIGN(
       auto tiled_ag_operands,
@@ -2403,7 +2406,7 @@ TEST_F(TilePropagationTest, AllGatherTwoShotPropagatesIdentityShardTile) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   const HloInstruction* ag =
       root->fused_instructions_computation()->GetInstructionWithName("ag");
   ASSERT_EQ(tiling_space->tiled_roots().size(), 1);
@@ -2431,7 +2434,7 @@ TEST_F(TilePropagationTest, CanPropagateToInputOfAllToAllOp) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
 
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root,
                                    tiling_space->tiled_roots()[0], 0),
@@ -2478,7 +2481,7 @@ TEST_F(TilePropagationTest, AllToAllRejectsNonUnitSplitStride) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   // GetTestTile assigns stride = index + 1 = 2 on dimension 1. Symbolic
   // propagation records `ts_1 == 1` and canonicalizes the split dimension's
   // stride to 1, since any valid tiling under that constraint has unit stride.
@@ -2505,11 +2508,11 @@ TEST_F(TilePropagationTest, AllToAllRejectsNonUnitSplitStride) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> concrete_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   ASSERT_OK(concrete_space->AssignTileSizes({10, 16, 5}));
   OpTile strided_tile = concrete_space->tiled_roots()[0];
   SmallVector<DimTile> dim_tiles(strided_tile.dim_tiles());
-  dim_tiles[1].stride = CreateSymbolicConstant(2, &mlir_context_);
+  dim_tiles[1].stride = CreateSymbolicConstant(2, &symbolic_expr_context_);
   EXPECT_THAT(
       PropagateTileToInput(*concrete_space, *root,
                            strided_tile.CloneWithNewDims(std::move(dim_tiles)),
@@ -2528,13 +2531,13 @@ TEST_F(TilePropagationTest, AllToAllCanonicalizesStrideForSizeOneTile) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({10, 1, 5}));
   OpTile tile = tiling_space->tiled_roots()[0];
 
   // Positive stride > 1 on a size-1 tile is canonicalized to 1.
   SmallVector<DimTile> strided_dims(tile.dim_tiles());
-  strided_dims[1].stride = CreateSymbolicConstant(2, &mlir_context_);
+  strided_dims[1].stride = CreateSymbolicConstant(2, &symbolic_expr_context_);
   EXPECT_THAT(
       PropagateTileToInput(*tiling_space, *root,
                            tile.CloneWithNewDims(std::move(strided_dims)), 0),
@@ -2564,11 +2567,11 @@ TEST_F(TilePropagationTest, AllToAllSymbolicCanonicalizesStrideForSizeOneTile) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   OpTile tile = tiling_space->tiled_roots()[0];
   SmallVector<DimTile> strided_dims(tile.dim_tiles());
-  strided_dims[1].size = CreateSymbolicConstant(1, &mlir_context_);
-  strided_dims[1].stride = CreateSymbolicConstant(2, &mlir_context_);
+  strided_dims[1].size = CreateSymbolicConstant(1, &symbolic_expr_context_);
+  strided_dims[1].stride = CreateSymbolicConstant(2, &symbolic_expr_context_);
   EXPECT_THAT(
       PropagateTileToInput(*tiling_space, *root,
                            tile.CloneWithNewDims(std::move(strided_dims)), 0),
@@ -2600,7 +2603,7 @@ TEST_F(TilePropagationTest, AllToAllRejectsTileCrossingShards) {
     ASSERT_OK_AND_ASSIGN(
         std::unique_ptr<TilingSpace> tiling_space,
         TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                            &mlir_context_));
+                            &symbolic_expr_context_));
     // Shard size on dimension 1 is 32, which is not divisible by tile size 24.
     ASSERT_OK(tiling_space->AssignTileSizes({10, 24, 5}));
     EXPECT_THAT(PropagateTileToInput(*tiling_space, *root,
@@ -2611,7 +2614,7 @@ TEST_F(TilePropagationTest, AllToAllRejectsTileCrossingShards) {
     ASSERT_OK_AND_ASSIGN(
         std::unique_ptr<TilingSpace> tiling_space,
         TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                            &mlir_context_));
+                            &symbolic_expr_context_));
     ASSERT_OK(tiling_space->AssignTileSizes({10, 16, 5}));
     OpTile unaligned_tile = tiling_space->tiled_roots()[0];
     SmallVector<DimTile> dim_tiles(unaligned_tile.dim_tiles());
@@ -2642,7 +2645,7 @@ TEST_F(TilePropagationTest, CanPropagateToInputsOfReduceOp) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
 
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root,
                                    tiling_space->tiled_roots()[0], 0),
@@ -2688,7 +2691,7 @@ TEST_F(TilePropagationTest, CanPropagateToOutputOfReduceOp) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   EXPECT_THAT(
       PropagateTileToOutput(
           *tiling_space, *root,
@@ -2728,8 +2731,7 @@ TEST_F(TilePropagationTest, CanPropagateToInputsOfVariadicReduceOp) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
-  MLIRContext mlir_context;
+                          &symbolic_expr_context_));
   OpTile tile = GetTestTile(*tiling_space, GetFirstShape(root).dimensions());
   tile = OpTile{*tiling_space, tile.offsets(), tile.sizes(), tile.strides(),
                 tile.upper_bounds()};
@@ -2760,7 +2762,7 @@ TEST_F(TilePropagationTest, ConcatenateOpSupportsShiftedConstantBaseOffset) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   OpTile tile = GetTestTile(*tiling_space, root->shape().dimensions());
 
   // Symbolic tiling.
@@ -2797,7 +2799,7 @@ TEST_F(TilePropagationTest,
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   EXPECT_OK(tiling_space->AssignTileSizes({5}));
 
   const OpTile& root_tile = tiling_space->tiled_roots()[0];
@@ -2841,11 +2843,12 @@ TEST_F(TilePropagationTest, ConcatenateAcceptsNegativeAlignedOperandZero) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   EXPECT_OK(tiling_space->AssignTileSizes({16}));
 
   const OpTile& root_tile = tiling_space->tiled_roots()[0];
-  SymbolicExpr shifted_offset = CreateDimExpr(0, &mlir_context_) * 16 - 16;
+  SymbolicExpr shifted_offset =
+      CreateDimExpr(0, &symbolic_expr_context_) * 16 - 16;
   llvm::SmallVector<SymbolicExpr, 1> offsets{shifted_offset};
   OpTile shifted_tile{*tiling_space, offsets, root_tile.sizes(),
                       root_tile.strides(), root_tile.upper_bounds()};
@@ -2872,11 +2875,12 @@ TEST_F(TilePropagationTest, ConcatenateAcceptsNegativeMultiTileAlignedOffset) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   EXPECT_OK(tiling_space->AssignTileSizes({16}));
 
   const OpTile& root_tile = tiling_space->tiled_roots()[0];
-  SymbolicExpr shifted_offset = CreateDimExpr(0, &mlir_context_) * 16 - 32;
+  SymbolicExpr shifted_offset =
+      CreateDimExpr(0, &symbolic_expr_context_) * 16 - 32;
   llvm::SmallVector<SymbolicExpr, 1> offsets{shifted_offset};
   OpTile shifted_tile{*tiling_space, offsets, root_tile.sizes(),
                       root_tile.strides(), root_tile.upper_bounds()};
@@ -2902,11 +2906,12 @@ TEST_F(TilePropagationTest, ConcatenateRejectsNegativeMisalignedOffset) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   EXPECT_OK(tiling_space->AssignTileSizes({16}));
 
   const OpTile& root_tile = tiling_space->tiled_roots()[0];
-  SymbolicExpr shifted_offset = CreateDimExpr(0, &mlir_context_) * 16 - 4;
+  SymbolicExpr shifted_offset =
+      CreateDimExpr(0, &symbolic_expr_context_) * 16 - 4;
   llvm::SmallVector<SymbolicExpr, 1> offsets{shifted_offset};
   OpTile shifted_tile{*tiling_space, offsets, root_tile.sizes(),
                       root_tile.strides(), root_tile.upper_bounds()};
@@ -2939,11 +2944,12 @@ TEST_F(TilePropagationTest, ConcatenateNegativeOffsetVerdictIsPeriodic) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   EXPECT_OK(tiling_space->AssignTileSizes({16}));
 
   const OpTile& root_tile = tiling_space->tiled_roots()[0];
-  SymbolicExpr shifted_offset = CreateDimExpr(0, &mlir_context_) * 16 - 20;
+  SymbolicExpr shifted_offset =
+      CreateDimExpr(0, &symbolic_expr_context_) * 16 - 20;
   llvm::SmallVector<SymbolicExpr, 1> offsets{shifted_offset};
   OpTile shifted_tile{*tiling_space, offsets, root_tile.sizes(),
                       root_tile.strides(), root_tile.upper_bounds()};
@@ -2975,11 +2981,12 @@ TEST_F(TilePropagationTest, ConcatenateRejectsNegativeAlignedBadInteriorSize) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   EXPECT_OK(tiling_space->AssignTileSizes({16}));
 
   const OpTile& root_tile = tiling_space->tiled_roots()[0];
-  SymbolicExpr shifted_offset = CreateDimExpr(0, &mlir_context_) * 16 - 16;
+  SymbolicExpr shifted_offset =
+      CreateDimExpr(0, &symbolic_expr_context_) * 16 - 16;
   llvm::SmallVector<SymbolicExpr, 1> offsets{shifted_offset};
   OpTile shifted_tile{*tiling_space, offsets, root_tile.sizes(),
                       root_tile.strides(), root_tile.upper_bounds()};
@@ -3002,11 +3009,12 @@ TEST_F(TilePropagationTest, ConcatenateRejectsNonPositiveTileSize) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   EXPECT_OK(tiling_space->AssignTileSizes({16}));
 
   const OpTile& root_tile = tiling_space->tiled_roots()[0];
-  SmallVector<SymbolicExpr, 1> sizes{CreateSymbolicConstant(0, &mlir_context_)};
+  SmallVector<SymbolicExpr, 1> sizes{
+      CreateSymbolicConstant(0, &symbolic_expr_context_)};
   OpTile zero_size_tile{*tiling_space, root_tile.offsets(), sizes,
                         root_tile.strides(), root_tile.upper_bounds()};
 
@@ -3028,13 +3036,13 @@ TEST_F(TilePropagationTest, ConcatenateRejectsNonPositiveTileSizeSymbolic) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   ASSERT_TRUE(tiling_space->IsSymbolic());
 
   const OpTile& root_tile = tiling_space->tiled_roots()[0];
   for (int64_t bad_size : {0, -4}) {
     SmallVector<SymbolicExpr, 1> sizes{
-        CreateSymbolicConstant(bad_size, &mlir_context_)};
+        CreateSymbolicConstant(bad_size, &symbolic_expr_context_)};
     OpTile bad_size_tile{*tiling_space, root_tile.offsets(), sizes,
                          root_tile.strides(), root_tile.upper_bounds()};
     EXPECT_THAT(
@@ -3057,7 +3065,7 @@ TEST_F(TilePropagationTest, ConcatenateRejectsInvalidStride) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({4}));
   const OpTile& root_tile = tiling_space->tiled_roots()[0];
 
@@ -3067,28 +3075,29 @@ TEST_F(TilePropagationTest, ConcatenateRejectsInvalidStride) {
                   root_tile.upper_bounds()};
   };
 
-  EXPECT_THAT(PropagateTileToInput(
-                  *tiling_space, *root,
-                  make_tile_with_stride(CreateDimExpr(0, &mlir_context_)), 0),
-              StatusIs(absl::StatusCode::kFailedPrecondition,
-                       HasSubstr("is not a constant.")));
+  EXPECT_THAT(
+      PropagateTileToInput(
+          *tiling_space, *root,
+          make_tile_with_stride(CreateDimExpr(0, &symbolic_expr_context_)), 0),
+      StatusIs(absl::StatusCode::kFailedPrecondition,
+               HasSubstr("is not a constant.")));
 
   for (int64_t bad_stride : {0, -2}) {
     EXPECT_THAT(
         PropagateTileToInput(*tiling_space, *root,
                              make_tile_with_stride(CreateSymbolicConstant(
-                                 bad_stride, &mlir_context_)),
+                                 bad_stride, &symbolic_expr_context_)),
                              0),
         StatusIs(absl::StatusCode::kFailedPrecondition,
                  HasSubstr(absl::StrCat("The tile stride ", bad_stride,
                                         " must be positive."))));
   }
 
-  EXPECT_THAT(PropagateTileToInput(
-                  *tiling_space, *root,
-                  make_tile_with_stride(CreateSymbolicConstant(
-                      std::numeric_limits<int64_t>::max(), &mlir_context_)),
-                  0),
+  EXPECT_THAT(PropagateTileToInput(*tiling_space, *root,
+                                   make_tile_with_stride(CreateSymbolicConstant(
+                                       std::numeric_limits<int64_t>::max(),
+                                       &symbolic_expr_context_)),
+                                   0),
               StatusIs(absl::StatusCode::kFailedPrecondition,
                        HasSubstr("overflows int64_t.")));
 }
@@ -3167,7 +3176,7 @@ TEST_F(TilePropagationTest, ConcatenateUnalignedRejectsInvalidSizeAndStride) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({4}));
   const OpTile& root_tile = tiling_space->tiled_roots()[0];
 
@@ -3176,9 +3185,9 @@ TEST_F(TilePropagationTest, ConcatenateUnalignedRejectsInvalidSizeAndStride) {
         *tiling_space, root_tile.offsets(), SmallVector<SymbolicExpr, 1>{size},
         SmallVector<SymbolicExpr, 1>{stride}, root_tile.upper_bounds()};
   };
-  SymbolicExpr c4 = CreateSymbolicConstant(4, &mlir_context_);
-  SymbolicExpr c1 = CreateSymbolicConstant(1, &mlir_context_);
-  SymbolicExpr dim0 = CreateDimExpr(0, &mlir_context_);
+  SymbolicExpr c4 = CreateSymbolicConstant(4, &symbolic_expr_context_);
+  SymbolicExpr c1 = CreateSymbolicConstant(1, &symbolic_expr_context_);
+  SymbolicExpr dim0 = CreateDimExpr(0, &symbolic_expr_context_);
 
   EXPECT_THAT(
       PropagateTileToInput(*tiling_space, *root, make_tile(dim0, c1), 0),
@@ -3187,7 +3196,7 @@ TEST_F(TilePropagationTest, ConcatenateUnalignedRejectsInvalidSizeAndStride) {
   EXPECT_THAT(
       PropagateTileToInput(
           *tiling_space, *root,
-          make_tile(CreateSymbolicConstant(0, &mlir_context_), c1), 0),
+          make_tile(CreateSymbolicConstant(0, &symbolic_expr_context_), c1), 0),
       StatusIs(absl::StatusCode::kFailedPrecondition,
                HasSubstr("The tile size 0 must be a positive constant.")));
   EXPECT_THAT(
@@ -3197,14 +3206,14 @@ TEST_F(TilePropagationTest, ConcatenateUnalignedRejectsInvalidSizeAndStride) {
   EXPECT_THAT(
       PropagateTileToInput(
           *tiling_space, *root,
-          make_tile(c4, CreateSymbolicConstant(0, &mlir_context_)), 0),
+          make_tile(c4, CreateSymbolicConstant(0, &symbolic_expr_context_)), 0),
       StatusIs(absl::StatusCode::kFailedPrecondition,
                HasSubstr("The tile stride 0 must be a positive constant.")));
   EXPECT_THAT(PropagateTileToInput(
                   *tiling_space, *root,
                   make_tile(c4, CreateSymbolicConstant(
                                     std::numeric_limits<int64_t>::max(),
-                                    &mlir_context_)),
+                                    &symbolic_expr_context_)),
                   0),
               StatusIs(absl::StatusCode::kFailedPrecondition,
                        HasSubstr("overflows int64_t.")));
@@ -3227,7 +3236,7 @@ TEST_F(TilePropagationTest,
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   ASSERT_TRUE(tiling_space->IsSymbolic());
   ASSERT_OK_AND_ASSIGN(
       Tiles operands,
@@ -3260,7 +3269,7 @@ TEST_F(TilePropagationTest, CanPropagateToInputOfScanOp) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   const HloInstruction* scan = root->operand(0);
 
   // Create a tile for an array output (output_index = 0)
@@ -3306,7 +3315,7 @@ TEST_F(TilePropagationTest, CanPropagateToInputOfScanOp2D) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   const HloInstruction* scan = root->operand(0);
 
   // Create a tile for a 2D array output (output_index = 0)
@@ -3349,7 +3358,7 @@ TEST_F(TilePropagationTest, CanPropagateToOutputOfScanOp) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   const HloInstruction* scan = root->operand(0);
 
   // Create a tile for an array input (input_index = 0)
@@ -3395,7 +3404,7 @@ TEST_F(TilePropagationTest, CanPropagateToOutputOfScanOp2D) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   const HloInstruction* scan = root->operand(0);
 
   // Create a tile for a 2D array input (input_index = 0)
@@ -3428,7 +3437,7 @@ TEST_F(TilePropagationTest, CanPropagateToGetTupleElementOp) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
 
   OpTile tile = GetTestTile(*tiling_space, {4});
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root, tile, 0),
@@ -3463,7 +3472,7 @@ TEST_F(TilePropagationTest, FailsToPropagateToConcatenateThroughBitcast) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
 
   std::vector<int64_t> test_sizes(tiling_space->num_dimensions(), 1);
   test_sizes[1] = 2;
@@ -3522,7 +3531,7 @@ TEST_F(TilePropagationTest, CanPropagateToInputsOfRaggedDotOpNonContracting) {
   ASSERT_OK_AND_ASSIGN(
       auto tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
 
   // Verify TilingSpace structure.
   EXPECT_EQ(tiling_space->num_dimensions(), 4);
@@ -3606,7 +3615,7 @@ TEST_F(TilePropagationTest, CanPropagateToInputsOfRaggedDotOpContracting) {
   ASSERT_OK_AND_ASSIGN(
       auto tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
 
   // Verify TilingSpace structure.
   EXPECT_EQ(tiling_space->num_dimensions(), 4);
@@ -3680,7 +3689,7 @@ TEST_F(TilePropagationTest, CanPropagateTileThroughGatherOp) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   EXPECT_EQ(tiling_space->num_dimensions(), 3);
   EXPECT_EQ(tiling_space->num_rt_vars(), 1);
 
@@ -3730,7 +3739,7 @@ TEST_F(TilePropagationTest, GatherBatchVarTileSizeGreaterThanOneProducesBatch) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({4, 4, 256}));
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root,
                                    tiling_space->tiled_roots()[0], 0),
@@ -3762,7 +3771,7 @@ TEST_F(TilePropagationTest, GatherUnsignedIndicesIsRejected) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({1, 4, 256}));
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root,
                                    tiling_space->tiled_roots()[0], 0),
@@ -3785,7 +3794,7 @@ TEST_F(TilePropagationTest, GatherSubByteOperandIsRejected) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({1, 4, 256}));
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root,
                                    tiling_space->tiled_roots()[0], 0),
@@ -3808,7 +3817,7 @@ TEST_F(TilePropagationTest, GatherSubByteIndicesIsRejected) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({1, 2, 256}));
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root,
                                    tiling_space->tiled_roots()[0], 0),
@@ -3831,7 +3840,7 @@ TEST_F(TilePropagationTest, CanPropagateTileThroughGatherWithCollapsedDim) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({1, 256}));
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root,
                                    tiling_space->tiled_roots()[0], 0),
@@ -3864,7 +3873,7 @@ TEST_F(TilePropagationTest,
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({1, 4, 8}));
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root,
                                    tiling_space->tiled_roots()[0], 0),
@@ -3906,8 +3915,9 @@ TEST_F(TilePropagationTest,
   const HloInstruction* slice = fused->root_instruction();
   const HloInstruction* gather = slice->operand(0);
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({1, 4, 256}));
   ASSERT_OK_AND_ASSIGN(Tiles slice_operands,
                        PropagateTileToInput(*tiling_space, *slice,
@@ -3953,8 +3963,9 @@ TEST_F(TilePropagationTest,
   const HloInstruction* cat = fused->root_instruction();
   const HloInstruction* gather = cat->operand(1);
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({1, 4, 256}));
   ASSERT_OK_AND_ASSIGN(Tiles cat_operands,
                        PropagateTileToInput(*tiling_space, *cat,
@@ -4004,8 +4015,9 @@ TEST_F(TilePropagationTest, GatherBatchedProducersTransposeCwiseBroadcast) {
   const HloInstruction* tr = add->operand(0);
   const HloInstruction* bcast = add->operand(1);
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({4, 2, 32}));
 
   ASSERT_OK_AND_ASSIGN(Tiles gather_operands,
@@ -4070,8 +4082,9 @@ TEST_F(TilePropagationTest,
   const HloInstruction* gather = fused->root_instruction();
   const HloInstruction* reshape = gather->operand(0);
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({4, 32}));
   ASSERT_OK_AND_ASSIGN(Tiles gather_operands,
                        PropagateTileToInput(*tiling_space, *gather,
@@ -4112,8 +4125,9 @@ TEST_F(TilePropagationTest,
   const HloInstruction* gather = fused->root_instruction();
   const HloInstruction* reshape = gather->operand(0);
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({4, 10, 32}));
   ASSERT_OK_AND_ASSIGN(Tiles gather_operands,
                        PropagateTileToInput(*tiling_space, *gather,
@@ -4153,8 +4167,9 @@ TEST_F(TilePropagationTest, MultiTilePropagatesThroughMergeReshapeOnOffsetDim) {
   const HloInstruction* gather = fused->root_instruction();
   const HloInstruction* reshape = gather->operand(0);
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({4, 32}));
   ASSERT_OK_AND_ASSIGN(Tiles gather_operands,
                        PropagateTileToInput(*tiling_space, *gather,
@@ -4195,8 +4210,9 @@ TEST_F(TilePropagationTest,
   const HloInstruction* gather = fused->root_instruction();
   const HloInstruction* reshape = gather->operand(0);
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({4, 32}));
   ASSERT_OK_AND_ASSIGN(Tiles gather_operands,
                        PropagateTileToInput(*tiling_space, *gather,
@@ -4237,8 +4253,9 @@ TEST_F(TilePropagationTest,
   const HloInstruction* gather = fused->root_instruction();
   const HloInstruction* indices_reshape = gather->operand(1);
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({4, 32}));
   ASSERT_OK_AND_ASSIGN(Tiles gather_operands,
                        PropagateTileToInput(*tiling_space, *gather,
@@ -4279,8 +4296,9 @@ TEST_F(TilePropagationTest,
   const HloInstruction* gather = fused->root_instruction();
   const HloInstruction* reshape = gather->operand(0);
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({4, 4, 32}));
   ASSERT_OK_AND_ASSIGN(Tiles gather_operands,
                        PropagateTileToInput(*tiling_space, *gather,
@@ -4316,8 +4334,9 @@ TEST_F(TilePropagationTest,
   const HloInstruction* slice = reshape->operand(0);
   const HloInstruction* gather = slice->operand(0);
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK_AND_ASSIGN(Tiles reshape_operands,
                        PropagateTileToInput(*tiling_space, *reshape,
                                             tiling_space->tiled_roots()[0], 0));
@@ -4357,8 +4376,9 @@ TEST_F(TilePropagationTest,
     }
   )hlo");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> symbolic_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> symbolic_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   EXPECT_THAT(PropagateTileToInput(*symbolic_space, *root,
                                    symbolic_space->tiled_roots()[0], 0),
               IsOkAndHolds(MatchToString(R"(
@@ -4374,8 +4394,9 @@ TEST_F(TilePropagationTest,
             upper bounds []
   )")));
 
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> concrete_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> concrete_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(concrete_space->AssignTileSizes({4, 8}));
   EXPECT_THAT(PropagateTileToInput(*concrete_space, *root,
                                    concrete_space->tiled_roots()[0], 0),
@@ -4410,8 +4431,9 @@ TEST_F(TilePropagationTest,
     }
   )hlo");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({4, 8}));
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root,
                                    tiling_space->tiled_roots()[0], 0),
@@ -4462,8 +4484,9 @@ TEST_F(TilePropagationTest,
   const HloInstruction* gather = reshape->operand(0);
 
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({1, 4, 1, 512}));
   ASSERT_OK_AND_ASSIGN(Tiles rw_operands,
                        PropagateTileToInput(*tiling_space, *rw,
@@ -4511,8 +4534,9 @@ TEST_F(TilePropagationTest,
   const HloInstruction* bcast = add->operand(1);
 
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({4, 8}));
   ASSERT_OK_AND_ASSIGN(Tiles rw_operands,
                        PropagateTileToInput(*tiling_space, *rw,
@@ -4550,8 +4574,9 @@ TEST_F(TilePropagationTest, CanPropagateTileThroughScatterOp) {
     }
   )hlo");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({4, 1, 32}));
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root,
                                    tiling_space->tiled_roots()[0], 0),
@@ -4599,8 +4624,9 @@ TEST_F(TilePropagationTest, CanPropagateTileThroughVariadicScatterOp) {
     }
   )hlo");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({4, 1, 32}));
   EXPECT_THAT(
       PropagateTilesToInputs(*tiling_space, *root, tiling_space->tiled_roots()),
@@ -4650,8 +4676,9 @@ TEST_F(TilePropagationTest,
     }
   )hlo");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({1}));
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root,
                                    tiling_space->tiled_roots()[0], 0),
@@ -4686,11 +4713,12 @@ TEST_F(TilePropagationTest,
     }
   )hlo");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   OpTile output_tile = tiling_space->tiled_roots()[0];
   SmallVector<DimTile> dim_tiles(output_tile.dim_tiles());
-  dim_tiles[0].stride = CreateDimExpr(0, &mlir_context_) + 1;
+  dim_tiles[0].stride = CreateDimExpr(0, &symbolic_expr_context_) + 1;
   EXPECT_THAT(PropagateTileToInput(
                   *tiling_space, *root,
                   output_tile.CloneWithNewDims(std::move(dim_tiles)), 0),
@@ -4731,8 +4759,9 @@ TEST_F(TilePropagationTest, ReduceWindowNestedWindowDimsPropagates) {
   const HloInstruction* rw1 = fused->root_instruction();
   const HloInstruction* rw0 = rw1->operand(0);
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK_AND_ASSIGN(Tiles rw1_operands,
                        PropagateTileToInput(*tiling_space, *rw1,
                                             tiling_space->tiled_roots()[0], 0));
@@ -4768,8 +4797,9 @@ TEST_F(TilePropagationTest, ReduceWindowWithIndexTensorRTVarPropagates) {
     }
   )hlo");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_EQ(tiling_space->num_dimensions(), 2);
   const HloInstruction* indices =
       module_->entry_computation()->GetInstructionWithName("indices");
@@ -4779,7 +4809,8 @@ TEST_F(TilePropagationTest, ReduceWindowWithIndexTensorRTVarPropagates) {
   OpTile output_tile = tiling_space->tiled_roots()[0];
   SmallVector<DimTile> dim_tiles(output_tile.dim_tiles());
   // D = 2 (tid_0 parallel, tid_1 window), so rt_0 is symbol index 2.
-  dim_tiles[0].offset = CreateSymbolExpr(/*symbol_id=*/2, &mlir_context_);
+  dim_tiles[0].offset =
+      CreateSymbolExpr(/*symbol_id=*/2, &symbolic_expr_context_);
   EXPECT_THAT(PropagateTileToInput(
                   *tiling_space, *root,
                   output_tile.CloneWithNewDims(std::move(dim_tiles)), 0),
@@ -4818,8 +4849,9 @@ TEST_F(TilePropagationTest, ReduceWindowVariadicIsRejected) {
     }
   )hlo");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root,
                                    tiling_space->tiled_roots()[0], 0),
               StatusIs(absl::StatusCode::kUnimplemented,
@@ -4842,8 +4874,9 @@ TEST_F(TilePropagationTest, ReduceWindowBaseDilationIsRejected) {
     }
   )hlo");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   EXPECT_THAT(
       PropagateTileToInput(*tiling_space, *root, tiling_space->tiled_roots()[0],
                            0),
@@ -4868,8 +4901,9 @@ TEST_F(TilePropagationTest, ReduceWindowReversalIsRejected) {
     }
   )hlo");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   EXPECT_THAT(
       PropagateTileToInput(*tiling_space, *root, tiling_space->tiled_roots()[0],
                            0),
@@ -4889,7 +4923,7 @@ TEST_F(TilePropagationTest, CanPropagateToInputsOfReverseOp) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   EXPECT_THAT(PropagateTileToInput(
                   *tiling_space, *root,
                   GetTestTile(*tiling_space, root->shape().dimensions()), 0),
@@ -4913,7 +4947,7 @@ TEST_F(TilePropagationTest, CanPropagateToOutputsOfReverseOp) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   OpTile input_tile = GetTestTile(*tiling_space, root->shape().dimensions());
   ASSERT_OK_AND_ASSIGN(
       Tiles output_tiles,
@@ -4957,8 +4991,9 @@ TEST_F(TilePropagationTest, ReverseOfConcatenateRejectsMisalignedInteriorOp) {
   const HloInstruction* rev = fused->root_instruction();
   const HloInstruction* cat = rev->operand(0);
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({8}));
   ASSERT_OK_AND_ASSIGN(Tiles rev_operands,
                        PropagateTileToInput(*tiling_space, *rev,
@@ -4987,8 +5022,9 @@ TEST_F(TilePropagationTest, ReverseOfConcatenateRejectsMisalignedBaseOperand) {
   const HloInstruction* rev = fused->root_instruction();
   const HloInstruction* cat = rev->operand(0);
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({8}));
   ASSERT_OK_AND_ASSIGN(Tiles rev_operands,
                        PropagateTileToInput(*tiling_space, *rev,
@@ -5018,8 +5054,9 @@ TEST_F(TilePropagationTest,
   const HloInstruction* rev = fused->root_instruction();
   const HloInstruction* cat = rev->operand(0);
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({8}));
   ASSERT_OK_AND_ASSIGN(Tiles rev_operands,
                        PropagateTileToInput(*tiling_space, *rev,
@@ -5068,8 +5105,9 @@ TEST_F(TilePropagationTest,
   const HloInstruction* rev = slice->operand(0);
   const HloInstruction* cat = rev->operand(0);
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({8}));
   ASSERT_OK_AND_ASSIGN(Tiles slice_operands,
                        PropagateTileToInput(*tiling_space, *slice,
@@ -5117,8 +5155,9 @@ TEST_F(TilePropagationTest,
   const HloInstruction* rev = fused->root_instruction();
   const HloInstruction* reshape = rev->operand(0);
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({8}));
   ASSERT_OK_AND_ASSIGN(Tiles rev_operands,
                        PropagateTileToInput(*tiling_space, *rev,
@@ -5145,8 +5184,9 @@ TEST_F(TilePropagationTest, ReverseOfCollapseReshapeAllowsNegativeInnerOffset) {
   const HloInstruction* rev = fused->root_instruction();
   const HloInstruction* reshape = rev->operand(0);
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({1, 8}));
   ASSERT_OK_AND_ASSIGN(Tiles rev_operands,
                        PropagateTileToInput(*tiling_space, *rev,
@@ -5181,8 +5221,9 @@ TEST_F(TilePropagationTest,
   const HloInstruction* reshape = pad->operand(0);
   std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
       HloFusionAdaptor::ForInstruction(fusion);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({2, 4}));
   ASSERT_OK_AND_ASSIGN(Tiles pad_operands,
                        PropagateTileToInput(*tiling_space, *pad,
@@ -5253,8 +5294,9 @@ TEST_F(TilePropagationTest, DynamicSliceOfReverseOfReshapeUsesRtVarBounds) {
   const HloInstruction* rev = ds->operand(0);
   const HloInstruction* reshape = rev->operand(0);
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({1}));
   ASSERT_OK_AND_ASSIGN(Tiles ds_operands,
                        PropagateTileToInput(*tiling_space, *ds,
@@ -5287,8 +5329,9 @@ TEST_F(TilePropagationTest,
   const HloInstruction* rev = cat->operand(0);
   const HloInstruction* reshape = rev->operand(0);
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({8}));
   ASSERT_OK_AND_ASSIGN(Tiles cat_operands,
                        PropagateTileToInput(*tiling_space, *cat,
@@ -5323,8 +5366,9 @@ TEST_F(TilePropagationTest,
   const HloInstruction* rev = cat->operand(0);
   const HloInstruction* reshape = rev->operand(0);
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({8}));
   ASSERT_OK_AND_ASSIGN(Tiles slice_operands,
                        PropagateTileToInput(*tiling_space, *slice,
@@ -5352,7 +5396,7 @@ TEST_P(CollectivesRejectNegativeOffsetTest, RejectsNegativeOffset) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({4}));
   OpTile output_tile = tiling_space->tiled_roots()[0];
   SmallVector<DimTile> dim_tiles(output_tile.dim_tiles().begin(),
@@ -5438,7 +5482,7 @@ TEST_P(SplitMergeReshapeTest,
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(dot),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({64, test_case.tile_width, 64}));
 
   ASSERT_OK_AND_ASSIGN(
