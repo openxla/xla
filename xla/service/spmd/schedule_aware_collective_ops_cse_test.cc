@@ -575,7 +575,7 @@ ENTRY entry {
 }
 
 TEST_F(CollectiveOpsCseTest,
-       NoCseDynamicUpdateSliceAllReduceDifferentToApplyComputations) {
+       CseDynamicUpdateSliceAllReduceDifferentToApplyComputations) {
   absl::string_view hlo_string = R"(
 HloModule module
 or_comp_1 {
@@ -588,6 +588,11 @@ or_comp_2 {
   rhs = pred[] parameter(1)
   ROOT or = pred[] or(lhs, rhs)
 }
+// CHECK-LABEL: ENTRY %entry
+// CHECK: %[[DUS:.*]] = pred[6]{0} dynamic-update-slice(
+// CHECK: %[[AR1:.*]] = pred[6]{0} all-reduce(%[[DUS]]), channel_id=80,
+// CHECK-SAME: to_apply=%or_comp_1
+// CHECK: ROOT %tuple = (pred[6]{0}, pred[6]{0}) tuple(%[[AR1]], %[[AR1]])
 ENTRY entry {
   zero = pred[] constant(false)
   bcast = pred[6]{0} broadcast(zero), dimensions={}
@@ -598,6 +603,39 @@ ENTRY entry {
     channel_id=80, use_global_device_ids=true, to_apply=or_comp_1
   ar2 = pred[6]{0} all-reduce(dus), replica_groups={{0,1}},
     channel_id=90, use_global_device_ids=true, to_apply=or_comp_2
+  ROOT tuple = (pred[6]{0}, pred[6]{0}) tuple(ar1, ar2)
+})";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  ScheduleAwareCollectiveOpsCSE pass(/*distance_threshold=*/100,
+                                     /*for_replicas=*/false);
+  EXPECT_THAT(pass.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(RunFileCheck(module->ToString(), hlo_string), IsOkAndHolds(true));
+}
+
+TEST_F(CollectiveOpsCseTest,
+       NoCseDynamicUpdateSliceAllReduceDifferentReductionOps) {
+  absl::string_view hlo_string = R"(
+HloModule module
+or_comp {
+  lhs = pred[] parameter(0)
+  rhs = pred[] parameter(1)
+  ROOT or = pred[] or(lhs, rhs)
+}
+and_comp {
+  lhs = pred[] parameter(0)
+  rhs = pred[] parameter(1)
+  ROOT and = pred[] and(lhs, rhs)
+}
+ENTRY entry {
+  zero = pred[] constant(false)
+  bcast = pred[6]{0} broadcast(zero), dimensions={}
+  update = pred[3]{0} parameter(0)
+  idx = s32[] parameter(1)
+  dus = pred[6]{0} dynamic-update-slice(bcast, update, idx)
+  ar1 = pred[6]{0} all-reduce(dus), replica_groups={{0,1}},
+    channel_id=80, use_global_device_ids=true, to_apply=or_comp
+  ar2 = pred[6]{0} all-reduce(dus), replica_groups={{0,1}},
+    channel_id=90, use_global_device_ids=true, to_apply=and_comp
   ROOT tuple = (pred[6]{0}, pred[6]{0}) tuple(ar1, ar2)
 })";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
