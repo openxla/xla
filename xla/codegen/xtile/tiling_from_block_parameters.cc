@@ -125,6 +125,21 @@ bool IsSupportedSizingAnchor(const HloInstruction& root, AnchorRef ref) {
          absl::c_linear_search(root.operands(), ref.instruction);
 }
 
+absl::Status ValidateSupportedSizingAnchor(const HloInstruction& root,
+                                           const TilingConfig::Anchor& anchor,
+                                           AnchorRef ref) {
+  // TODO(b/599286037): Allow non-root sizing anchors once anchor tile
+  // propagation to fusion roots is supported.
+  if (!IsSupportedSizingAnchor(root, ref)) {
+    return Unimplemented(
+        "Sizing anchor '%s' is not supported; only the fusion root "
+        "(output 0 for non-tuple roots) or output 0 of an operand of a "
+        "tuple root is supported.",
+        anchor.instruction());
+  }
+  return absl::OkStatus();
+}
+
 // Returns the unique sizing anchor instruction for `tiling_config` (unwrapping
 // `kTuple` anchors to the selected operand), or nullptr for scalar roots or
 // multi-anchor configs such as variadic collectives.
@@ -149,6 +164,8 @@ absl::StatusOr<const HloInstruction* absl_nullable> ResolveSizingAnchor(
   ABSL_ASSIGN_OR_RETURN(
       AnchorRef ref,
       ResolveAnchorRef(fusion_body, sizing_anchor->instruction()));
+  ABSL_RETURN_IF_ERROR(ValidateSupportedSizingAnchor(
+      *fusion_body.root_instruction(), *sizing_anchor, ref));
   if (ref.instruction->opcode() == HloOpcode::kTuple) {
     return ref.instruction->operand(*ref.output_index);
   }
@@ -233,15 +250,8 @@ absl::StatusOr<llvm::SmallVector<int64_t>> GetTilingSpaceConcreteSizesImpl(
     ABSL_ASSIGN_OR_RETURN(AnchorRef ref,
                           ResolveAnchorRef(fusion_body, anchor.instruction()));
     if (!anchor.output().empty()) {
-      // TODO(b/599284276): Allow non-root sizing anchors once TilingSpace
-      // supports internal anchor seeding.
-      if (!IsSupportedSizingAnchor(*fusion_body.root_instruction(), ref)) {
-        return Unimplemented(
-            "Sizing anchor '%s' is not supported; only the fusion root "
-            "(output 0 for non-tuple roots) or output 0 of an operand of a "
-            "tuple root is supported.",
-            anchor.instruction());
-      }
+      ABSL_RETURN_IF_ERROR(ValidateSupportedSizingAnchor(
+          *fusion_body.root_instruction(), anchor, ref));
       sizing_anchors.push_back(
           SizingAnchor{ref.output_index.value_or(0), &anchor});
     }

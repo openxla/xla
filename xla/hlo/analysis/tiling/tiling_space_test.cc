@@ -96,6 +96,20 @@ class TilingSpaceTest : public HloHardwareIndependentTestBase {
     return TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_);
   }
 
+  DebugOptions& debug_options() {
+    return module_->mutable_config().mutable_debug_options();
+  }
+
+  absl::StatusOr<std::unique_ptr<TilingSpace>> CreateTilingSpaceWithAnchor(
+      absl::string_view anchor_name, absl::string_view hlo_string) {
+    HloInstruction* root = ParseAndGetRoot(hlo_string);
+    const HloInstruction* anchor =
+        root->fused_instructions_computation()->GetInstructionWithName(
+            anchor_name);
+    return TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                               &symbolic_expr_context_, anchor);
+  }
+
   SymbolicExprContext symbolic_expr_context_;
   std::unique_ptr<VerifiedHloModule> module_;
 };
@@ -993,6 +1007,20 @@ TEST_F(TilingSpaceSameShapeMultiOutputTest, TwoInPlaceDynamicUpdateSliceRoots) {
            offsets [tid_0 * ts_0, tid_1 * ts_1] sizes [ts_0, ts_1]
            strides [1, 1] upper bounds [4, 32]
   )"));
+
+  debug_options()
+      .set_xla_gpu_experimental_enable_same_shape_multi_output_fusion(false);
+  debug_options().add_xla_experimental_tiling_options(
+      DebugOptions::EXPERIMENTAL_TILING_OPTION_MULTI_OUTPUT);
+  const HloInstruction* dus0 = FindInstruction(module_.get(), "dus0");
+  ASSERT_OK_AND_ASSIGN(
+      auto anchored,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_, dus0));
+  EXPECT_THAT(anchored->tiled_roots(), IsEmpty());
+  ASSERT_TRUE(anchored->anchor_tile().has_value());
+  EXPECT_EQ(anchored->anchor_tile()->instruction, dus0);
+  EXPECT_THAT(anchored->anchor_tile()->tile.ToString(false),
+              HasSubstr("upper bounds [4, 32]"));
 }
 
 class TilingSpaceSimplifyExpressionsTest : public TilingSpaceTest {
@@ -2735,6 +2763,12 @@ TEST_F(TilingSpaceTest, NonRootScatterIsRejected) {
   EXPECT_THAT(TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_),
               StatusIs(absl::StatusCode::kUnimplemented,
                        HasSubstr("sole fusion root")));
+  auto scatter_root =
+      HloFusionAdaptor::ForSubgraph({FindInstruction(module.get(), "s")}, {});
+  EXPECT_THAT(TilingSpace::Create(*scatter_root, &symbolic_expr_context_,
+                                  FindInstruction(module.get(), "updates")),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("Scatter batch dimension")));
 }
 
 TEST_F(TilingSpaceTest, ExplicitAnchorSingleRootMatchesDefault) {
@@ -2904,7 +2938,7 @@ TEST_F(TilingSpaceTest, ExplicitAnchorRejectsInvalidAnchors) {
   EXPECT_THAT(
       TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_,
                           internal_add),
-      StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("Non-root anchor")));
+      StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("multiple roots")));
   EXPECT_THAT(
       TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_, outside),
       StatusIs(absl::StatusCode::kInvalidArgument,
@@ -2912,6 +2946,281 @@ TEST_F(TilingSpaceTest, ExplicitAnchorRejectsInvalidAnchors) {
   EXPECT_THAT(
       TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_, root0),
       StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("multiple roots")));
+
+  debug_options().add_xla_experimental_tiling_options(
+      DebugOptions::EXPERIMENTAL_TILING_OPTION_MULTI_OUTPUT);
+  EXPECT_THAT(
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_, nullptr),
+      StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("multiple roots")));
+  for (const HloInstruction* anchor : {root0, internal_add}) {
+    SCOPED_TRACE(anchor->name());
+    ASSERT_OK_AND_ASSIGN(
+        auto space,
+        TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_, anchor));
+    EXPECT_THAT(space->tiled_roots(), IsEmpty());
+    ASSERT_TRUE(space->anchor_tile().has_value());
+    EXPECT_EQ(space->anchor_tile()->instruction, anchor);
+  }
+}
+
+TEST_F(TilingSpaceTest, AnchorMultiOutputOptionWithSameShapeRoots) {
+  HloInstruction* fusion = ParseAndGetRoot(R"hlo(
+    f {
+      p0 = f32[10,8] parameter(0)
+      add = f32[10,8] add(p0, p0)
+      neg = f32[10,8] negate(add)
+      exp = f32[10,8] exponential(add)
+      ROOT t = (f32[10,8], f32[10,8]) tuple(neg, exp)
+    }
+    ENTRY e {
+      p0 = f32[10,8] parameter(0)
+      ROOT fusion = (f32[10,8], f32[10,8]) fusion(p0), kind=kLoop, calls=f
+    }
+  )hlo");
+  const HloInstruction* root0 = fusion->fused_expression_root()->operand(0);
+  const HloInstruction* internal_add = FindInstruction(module_.get(), "add");
+  auto adaptor = HloFusionAdaptor::ForInstruction(fusion);
+
+  debug_options()
+      .set_xla_gpu_experimental_enable_same_shape_multi_output_fusion(true);
+  EXPECT_THAT(
+      TilingSpace::Create(*adaptor, &symbolic_expr_context_, internal_add),
+      StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("multiple roots")));
+
+  debug_options().add_xla_experimental_tiling_options(
+      DebugOptions::EXPERIMENTAL_TILING_OPTION_MULTI_OUTPUT);
+  for (const HloInstruction* anchor :
+       {static_cast<const HloInstruction*>(nullptr), root0}) {
+    ASSERT_OK_AND_ASSIGN(
+        auto space,
+        TilingSpace::Create(*adaptor, &symbolic_expr_context_, anchor));
+    EXPECT_EQ(space->tiled_roots().size(), 2);
+    EXPECT_FALSE(space->anchor_tile().has_value());
+  }
+  ASSERT_OK_AND_ASSIGN(
+      auto internal_space,
+      TilingSpace::Create(*adaptor, &symbolic_expr_context_, internal_add));
+  EXPECT_THAT(internal_space->tiled_roots(), IsEmpty());
+  ASSERT_TRUE(internal_space->anchor_tile().has_value());
+  EXPECT_EQ(internal_space->anchor_tile()->instruction, internal_add);
+
+  debug_options()
+      .set_xla_gpu_experimental_enable_same_shape_multi_output_fusion(false);
+  EXPECT_THAT(
+      TilingSpace::Create(*adaptor, &symbolic_expr_context_, nullptr),
+      StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("multiple roots")));
+  ASSERT_OK_AND_ASSIGN(
+      auto root_space,
+      TilingSpace::Create(*adaptor, &symbolic_expr_context_, root0));
+  EXPECT_THAT(root_space->tiled_roots(), IsEmpty());
+  ASSERT_TRUE(root_space->anchor_tile().has_value());
+  EXPECT_EQ(root_space->anchor_tile()->instruction, root0);
+}
+
+TEST_F(TilingSpaceTest, InternalDotAnchorBelowTransposeAndSlice) {
+  ASSERT_OK_AND_ASSIGN(auto space, CreateTilingSpaceWithAnchor("dot", R"hlo(
+    f {
+      p0 = f32[4,3] parameter(0)
+      p1 = f32[3,2] parameter(1)
+      dot = f32[4,2] dot(p0, p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+      tr = f32[2,4] transpose(dot), dimensions={1,0}
+      ROOT sl = f32[1,3] slice(tr), slice={[0:1], [0:3]}
+    }
+    ENTRY e {
+      p0 = f32[4,3] parameter(0)
+      p1 = f32[3,2] parameter(1)
+      ROOT fusion = f32[1,3] fusion(p0, p1), kind=kCustom, calls=f
+    }
+  )hlo"));
+  EXPECT_THAT(*space, MatchString(R"(
+    Dimensions:
+      0 type: parallel size: 4 dim ID:0 hlo: %dot = f32[4,2]{1,0} dot(%p0, %p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+      1 type: parallel size: 2 dim ID:1 hlo: %dot = f32[4,2]{1,0} dot(%p0, %p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+      2 type: sequential size: 3 dim ID:2 hlo: %dot = f32[4,2]{1,0} dot(%p0, %p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    Root tiles:
+    Anchor tile:
+      hlo: %dot = f32[4,2]{1,0} dot(%p0, %p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+      tile: offsets [tid_0 * ts_0, tid_1 * ts_1] sizes [ts_0, ts_1] strides [1, 1] upper bounds [4, 2]
+  )"));
+  ASSERT_OK_AND_ASSIGN(auto candidates, space->GetCandidateTilings());
+  EXPECT_EQ(candidates.size(), 18);
+  EXPECT_THAT(candidates, Contains(ElementsAre(4, 2, 3)));
+
+  SymbolicExprContext target_context;
+  auto cloned = space->Clone(&target_context);
+  EXPECT_EQ(cloned->ToString(), space->ToString());
+  ASSERT_TRUE(cloned->anchor_tile().has_value());
+  EXPECT_EQ(&cloned->anchor_tile()->tile.tiling_space(), cloned.get());
+  for (const DimTile& dt : cloned->anchor_tile()->tile.dim_tiles()) {
+    EXPECT_EQ(dt.offset.GetSymbolicExprContext(), &target_context);
+    EXPECT_EQ(dt.size.GetSymbolicExprContext(), &target_context);
+    EXPECT_EQ(dt.stride.GetSymbolicExprContext(), &target_context);
+    EXPECT_EQ(dt.upper_bound.GetSymbolicExprContext(), &target_context);
+  }
+  ASSERT_OK(space->AssignTileSizes({2, 2, 3}));
+  EXPECT_THAT(space->anchor_tile()->tile, MatchString(R"(
+    (tid_0, tid_1, tid_2)
+      -> offsets [tid_0 * 2, 0] sizes [2, 2] strides [1, 1] upper bounds [4, 2]
+  )"));
+  EXPECT_EQ(space->Clone()->ToString(), space->ToString());
+}
+
+TEST_F(TilingSpaceTest, InternalScalarReduceAnchorHasRankZeroTile) {
+  ASSERT_OK_AND_ASSIGN(auto space, CreateTilingSpaceWithAnchor("red", R"hlo(
+    add {
+      a = f32[] parameter(0)
+      b = f32[] parameter(1)
+      ROOT sum = f32[] add(a, b)
+    }
+    f {
+      p0 = f32[16] parameter(0)
+      c0 = f32[] constant(0)
+      red = f32[] reduce(p0, c0), dimensions={0}, to_apply=add
+      ROOT bcast = f32[8,16] broadcast(red), dimensions={}
+    }
+    ENTRY e {
+      p0 = f32[16] parameter(0)
+      ROOT fusion = f32[8,16] fusion(p0), kind=kCustom, calls=f
+    }
+  )hlo"));
+  EXPECT_THAT(*space, MatchString(R"(
+    Dimensions:
+      0 type: sequential size: 16 dim ID:0 hlo: %red = f32[] reduce(%p0, %c0), dimensions={0}, to_apply=%add
+    Root tiles:
+    Anchor tile:
+      hlo: %red = f32[] reduce(%p0, %c0), dimensions={0}, to_apply=%add
+      tile: offsets [] sizes [] strides [] upper bounds []
+  )"));
+}
+
+TEST_F(TilingSpaceTest, InternalVariadicReduceAnchorSharesDimensions) {
+  ASSERT_OK_AND_ASSIGN(auto space, CreateTilingSpaceWithAnchor("red", R"hlo(
+    add_pair {
+      a0 = f32[] parameter(0)
+      a1 = f32[] parameter(1)
+      b0 = f32[] parameter(2)
+      b1 = f32[] parameter(3)
+      sum0 = f32[] add(a0, b0)
+      sum1 = f32[] add(a1, b1)
+      ROOT pair = (f32[], f32[]) tuple(sum0, sum1)
+    }
+    f {
+      p0 = f32[32,10] parameter(0)
+      c0 = f32[] constant(0)
+      red = (f32[10], f32[10]) reduce(p0, p0, c0, c0), dimensions={0}, to_apply=add_pair
+      gte0 = f32[10] get-tuple-element(red), index=0
+      gte1 = f32[10] get-tuple-element(red), index=1
+      ROOT sum = f32[10] add(gte0, gte1)
+    }
+    ENTRY e {
+      p0 = f32[32,10] parameter(0)
+      ROOT fusion = f32[10] fusion(p0), kind=kCustom, calls=f
+    }
+  )hlo"));
+  EXPECT_THAT(*space, MatchString(R"(
+    Dimensions:
+      0 type: parallel size: 10 dim ID:0 hlo: %red = (f32[10]{0}, f32[10]{0}) reduce(%p0, %p0, %c0, %c0), dimensions={0}, to_apply=%add_pair
+      1 type: sequential size: 32 dim ID:1 hlo: %red = (f32[10]{0}, f32[10]{0}) reduce(%p0, %p0, %c0, %c0), dimensions={0}, to_apply=%add_pair
+    Root tiles:
+    Anchor tile:
+      hlo: %red = (f32[10]{0}, f32[10]{0}) reduce(%p0, %p0, %c0, %c0), dimensions={0}, to_apply=%add_pair
+      tile: offsets [tid_0 * ts_0] sizes [ts_0] strides [1] upper bounds [10]
+  )"));
+}
+
+TEST_F(TilingSpaceTest, InternalAndParameterAnchorsBelowInPlaceDus) {
+  HloInstruction* fusion = ParseAndGetRoot(R"hlo(
+    f {
+      src = s32[64,32] parameter(0)
+      p1 = s32[8,16] parameter(1)
+      neg = s32[8,16] negate(p1)
+      upd = s32[4,32] reshape(neg)
+      c0 = s32[] constant(0)
+      ROOT dus = s32[64,32] dynamic-update-slice(src, upd, c0, c0)
+    }
+    ENTRY e {
+      src = s32[64,32] parameter(0)
+      p1 = s32[8,16] parameter(1)
+      ROOT fusion = s32[64,32] fusion(src, p1), kind=kCustom, calls=f
+    }
+  )hlo");
+  HloComputation* body = fusion->fused_instructions_computation();
+  auto adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(auto default_space,
+                       TilingSpace::Create(*adaptor, &symbolic_expr_context_));
+  ASSERT_EQ(default_space->dimensions()[0].dimension_size, 4);
+  for (absl::string_view name : {"neg", "p1"}) {
+    SCOPED_TRACE(name);
+    const HloInstruction* anchor = body->GetInstructionWithName(name);
+    ASSERT_OK_AND_ASSIGN(
+        auto space,
+        TilingSpace::Create(*adaptor, &symbolic_expr_context_, anchor));
+    EXPECT_THAT(space->tiled_roots(), IsEmpty());
+    ASSERT_TRUE(space->anchor_tile().has_value());
+    EXPECT_EQ(space->anchor_tile()->instruction, anchor);
+    EXPECT_THAT(space->anchor_tile()->tile.ToString(false),
+                HasSubstr("upper bounds [8, 16]"));
+  }
+}
+
+TEST_F(TilingSpaceTest, InternalExpAnchorBeforeReduceCandidates) {
+  ASSERT_OK_AND_ASSIGN(auto space, CreateTilingSpaceWithAnchor("exp", R"hlo(
+    add {
+      a = f32[] parameter(0)
+      b = f32[] parameter(1)
+      ROOT sum = f32[] add(a, b)
+    }
+    f {
+      p0 = f32[6,10] parameter(0)
+      c0 = f32[] constant(0)
+      exp = f32[6,10] exponential(p0)
+      ROOT red = f32[6] reduce(exp, c0), dimensions={1}, to_apply=add
+    }
+    ENTRY e {
+      p0 = f32[6,10] parameter(0)
+      ROOT fusion = f32[6] fusion(p0), kind=kCustom, calls=f
+    }
+  )hlo"));
+  ASSERT_TRUE(space->anchor_tile().has_value());
+  EXPECT_EQ(space->anchor_tile()->instruction,
+            FindInstruction(module_.get(), "exp"));
+  EXPECT_THAT(space->GetCandidateTilings(),
+              IsOkAndHolds(Contains(ElementsAre(6, 10, 10))));
+}
+
+TEST_F(TilingSpaceTest, ScanWithoutOutputsReturnsInvalidArgument) {
+  HloInstruction* fusion = ParseAndGetRoot(R"hlo(
+    add {
+      p0 = f32[128] parameter(0)
+      p1 = f32[128] parameter(1)
+      ROOT sum = f32[128] add(p0, p1)
+    }
+    f {
+      p0 = f32[8,128] parameter(0)
+      init = f32[128] parameter(1)
+      scan = f32[128] scan(p0, init), dimensions={0}, num_carries=1,
+        is_associative=true, to_apply=add
+      ROOT neg = f32[128] negate(scan)
+    }
+    ENTRY e {
+      p0 = f32[8,128] parameter(0)
+      init = f32[128] parameter(1)
+      ROOT fusion = f32[128] fusion(p0, init), kind=kCustom, calls=f
+    }
+  )hlo");
+  for (const HloInstruction* root :
+       {fusion, FindInstruction(module_.get(), "scan")}) {
+    EXPECT_THAT(TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                                    &symbolic_expr_context_),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("Scan without outputs")));
+  }
+}
+
+TEST_F(TilingSpaceTest, UnsupportedTokenShapeReturnsInvalidArgument) {
+  EXPECT_THAT(CreateTilingSpace("ENTRY e { ROOT tok = token[] after-all() }"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Unsupported root shape")));
 }
 
 TEST_F(TilingSpaceTest, ExplicitAnchorAcceptsSubgraphBoundaryRoot) {

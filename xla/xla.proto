@@ -183,6 +183,9 @@ message DebugOptions {
     // Enables concatenate tiles that span multiple operands in pre-formed
     // Triton/XTile fusions (fusion formation still enforces alignment).
     EXPERIMENTAL_TILING_OPTION_UNALIGNED_CONCATENATE = 7;
+    // Enables general multi-output fusion support in tiling. Currently covers
+    // only TilingSpace creation from an anchor.
+    EXPERIMENTAL_TILING_OPTION_MULTI_OUTPUT = 8;
   }
 
   //--------------------------------------------------------------------------//

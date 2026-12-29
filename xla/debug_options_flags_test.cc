@@ -1011,6 +1011,11 @@ TEST(DebugOptions, ExperimentalTilingOptionsFlagWiring) {
   EXPECT_THAT(opts.xla_experimental_tiling_options(),
               ElementsAre(DebugOptions::EXPERIMENTAL_TILING_OPTION_SCATTER));
 
+  EXPECT_TRUE(ParseExperimentalTilingOptionsFlag("multi_output", opts));
+  EXPECT_THAT(
+      opts.xla_experimental_tiling_options(),
+      ElementsAre(DebugOptions::EXPERIMENTAL_TILING_OPTION_MULTI_OUTPUT));
+
   EXPECT_TRUE(ParseExperimentalTilingOptionsFlag("", opts));
   EXPECT_THAT(opts.xla_experimental_tiling_options(), IsEmpty());
 }

@@ -790,6 +790,14 @@ void TiledHloRegion::SortInstructionsPostOrder() {
 
 /*static*/ absl::StatusOr<TiledHloComputation> TiledHloComputation::Tile(
     const HloFusionAdaptor& fusion, std::unique_ptr<TilingSpace> tiling_space) {
+  // TODO(b/599286037): Propagate the anchor tile to the fusion roots so
+  // `tiled_roots()` is populated. Before removing this check, update
+  // `BlockLevelParametersForTiling` to handle non-root anchors.
+  if (tiling_space->tiled_roots().empty()) {
+    return absl::UnimplementedError(
+        "TilingSpace has no root tiles; anchor-seeded tiling is not "
+        "implemented yet.");
+  }
   llvm::SmallVector<std::pair<const HloInstruction*, xla::OpTile>, 4>
       tiled_roots;
   tiled_roots.reserve(fusion.GetRoots().size());

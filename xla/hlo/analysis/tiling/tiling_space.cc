@@ -103,12 +103,12 @@ bool HasInstructionWithIndependentOutputs(
   });
 }
 
-absl::Status ValidateAnchor(const HloFusionAdaptor& fusion,
-                            absl::Span<const HloInstructionAdaptor> roots,
-                            bool has_independent_outputs,
-                            const HloInstruction* absl_nullable anchor) {
+absl::StatusOr<bool> ValidateAnchor(
+    const HloFusionAdaptor& fusion,
+    absl::Span<const HloInstructionAdaptor> roots, bool has_independent_outputs,
+    const HloInstruction* absl_nullable anchor) {
   if (anchor == nullptr) {
-    return absl::OkStatus();
+    return false;
   }
   if (has_independent_outputs) {
     return absl::InvalidArgumentError(
@@ -129,15 +129,13 @@ absl::Status ValidateAnchor(const HloFusionAdaptor& fusion,
         return &root.instruction() == anchor;
       });
   if (is_root) {
-    return absl::OkStatus();
+    return true;
   }
   if (!fusion.ContainsInstruction(anchor)) {
     return absl::InvalidArgumentError(
         absl::StrCat("Anchor ", anchor->name(), " is not in the fusion."));
   }
-  // TODO(b/599284276): Support internal anchor seeding.
-  return absl::UnimplementedError(absl::StrCat(
-      "Non-root anchor ", anchor->name(), " is not supported yet."));
+  return false;
 }
 
 bool IsTiledDimension(TilingSpace::DimensionSemantics type) {
@@ -504,7 +502,14 @@ void TilingSpace::ProcessRaggedDot(const HloInstruction& hlo) {
 
 // Ensure scan dimensions are sequential within the thread block.
 absl::Status TilingSpace::ProcessScan(const HloInstruction& hlo) {
-  auto scan = Cast<HloScanInstruction>(&hlo);
+  const auto* scan = Cast<HloScanInstruction>(&hlo);
+  const Shape& scan_shape = hlo.shape();
+  const int64_t num_results =
+      scan_shape.IsTuple() ? scan_shape.tuple_shapes().size() : 1;
+  if (num_results <= scan->num_carries()) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Scan without outputs is not supported: ", hlo.ToString()));
+  }
   int64_t scan_dim_idx = scan->scan_dimension();
 
   auto it = hlo_to_dimension_.find(std::make_pair(&hlo, scan_dim_idx));
@@ -595,6 +600,11 @@ absl::Status TilingSpace::ProcessScatter(const HloInstruction& hlo) {
         "Scatter with empty scatter_dims_to_operand_dims is not supported in ",
         scatter->ToString()));
   }
+  if (!HasDimension(hlo, 0)) {
+    return absl::UnimplementedError(
+        absl::StrCat("Scatter batch dimension of ", hlo.name(),
+                     " could not be located in the tiling space."));
+  }
   const Shape& operand_shape = scatter->scatter_operands()[0]->shape();
   const Shape& updates_shape = scatter->scatter_updates()[0]->shape();
   for (auto [idx, scattered_dim] :
@@ -663,6 +673,12 @@ std::string TilingSpace::ToString() const {
   ss << "Root tiles:\n";
   for (const auto& [index, tile] : llvm::enumerate(tiled_roots_)) {
     ss << index << " root tile: " << tile.ToString(/*print_variables=*/false)
+       << "\n";
+  }
+  if (anchor_tile_.has_value()) {
+    ss << "Anchor tile:\n"
+       << "hlo: " << HloPtrToString(anchor_tile_->instruction) << "\n"
+       << "tile:" << anchor_tile_->tile.ToString(/*print_variables=*/false)
        << "\n";
   }
   if (!IsUnconstrained()) {
@@ -805,6 +821,10 @@ absl::Status TilingSpace::AssignTileSizes(
     tiled_root.Replace(replacement_map);
     tiled_root.Simplify();
   }
+  if (anchor_tile_.has_value()) {
+    anchor_tile_->tile.Replace(replacement_map);
+    anchor_tile_->tile.Simplify();
+  }
   return absl::OkStatus();
 }
 
@@ -826,18 +846,19 @@ const Shape& GetRootTilingShape(const HloInstruction& root_hlo,
 }  // namespace
 
 absl::Status TilingSpace::InitializeDimensions(
-    absl::Span<const HloInstructionAdaptor> roots) {
+    absl::Span<const HloInstructionAdaptor> roots, bool is_in_place_dus) {
   TF_RET_CHECK(dimensions_.empty()) << "Already initialized.";
-  const bool is_in_place_dus =
-      !roots.empty() && CanTileDynamicUpdateSliceInPlace(roots[0].parent());
 
   for (const auto& root : roots) {
     const Shape& root_shape = root.shape();
     const HloInstruction& root_hlo = root.instruction();
-    if (!root_shape.IsArray() && root.opcode() != HloOpcode::kReduce &&
-        root.opcode() != HloOpcode::kReduceWindow &&
-        root.opcode() != HloOpcode::kScan &&
-        root.opcode() != HloOpcode::kScatter) {
+    if (!root_shape.IsArray() &&
+        (!root_shape.IsTuple() || root_shape.tuple_shapes().empty() ||
+         !root_shape.tuple_shapes(0).IsArray() ||
+         (root.opcode() != HloOpcode::kReduce &&
+          root.opcode() != HloOpcode::kReduceWindow &&
+          root.opcode() != HloOpcode::kScan &&
+          root.opcode() != HloOpcode::kScatter))) {
       return absl::InvalidArgumentError(
           absl::StrCat("Unsupported root shape ", root_shape.ToString(),
                        " for root ", root_hlo.ToString()));
@@ -861,7 +882,7 @@ absl::Status TilingSpace::InitializeDimensions(
 }
 
 absl::Status TilingSpace::InitializeDimensionsForSameShapeMultiOutputFusion(
-    absl::Span<const HloInstructionAdaptor> roots) {
+    absl::Span<const HloInstructionAdaptor> roots, bool is_in_place_dus) {
   TF_RET_CHECK(dimensions_.empty()) << "Already initialized.";
   TF_RET_CHECK(!roots.empty()) << "Roots cannot be empty.";
   TF_RET_CHECK(
@@ -876,7 +897,7 @@ absl::Status TilingSpace::InitializeDimensionsForSameShapeMultiOutputFusion(
   const HloInstructionAdaptor& first_root = roots[0];
   absl::Span<const HloInstructionAdaptor> rest_roots = roots.subspan(1);
 
-  ABSL_RETURN_IF_ERROR(InitializeDimensions({first_root}));
+  ABSL_RETURN_IF_ERROR(InitializeDimensions({first_root}, is_in_place_dus));
 
   // Propagate the dimensions from the first root to the rest of the roots.
   // We can reuse the first root's `dimensions_` because all roots have the
@@ -920,21 +941,45 @@ absl::StatusOr<std::unique_ptr<TilingSpace>> TilingSpace::Create(
   const bool has_independent_outputs =
       roots.size() > 1 && HasInstructionWithIndependentOutputs(fusion, roots);
 
-  ABSL_RETURN_IF_ERROR(
+  ABSL_ASSIGN_OR_RETURN(
+      const bool is_root_anchor,
       ValidateAnchor(fusion, roots, has_independent_outputs, anchor));
 
-  if (roots.size() == 1 || has_independent_outputs) {
-    ABSL_RETURN_IF_ERROR(tiling_space->InitializeDimensions(roots));
-  } else if (
+  const bool is_same_shape_mof =
+      roots.size() > 1 &&
       IsSameShapeMultiOutputFusion(roots, Shape::Equal().IgnoreElementType()) &&
       debug_options
-          .xla_gpu_experimental_enable_same_shape_multi_output_fusion()) {
-    ABSL_RETURN_IF_ERROR(
-        tiling_space->InitializeDimensionsForSameShapeMultiOutputFusion(roots));
+          .xla_gpu_experimental_enable_same_shape_multi_output_fusion();
+  const bool can_tile_dus_in_place = CanTileDynamicUpdateSliceInPlace(fusion);
+  const bool seed_from_anchor =
+      anchor != nullptr &&
+      !(is_root_anchor && (roots.size() == 1 || is_same_shape_mof));
+
+  if (!seed_from_anchor) {
+    if (roots.size() == 1 || has_independent_outputs) {
+      ABSL_RETURN_IF_ERROR(
+          tiling_space->InitializeDimensions(roots, can_tile_dus_in_place));
+    } else if (is_same_shape_mof) {
+      ABSL_RETURN_IF_ERROR(
+          tiling_space->InitializeDimensionsForSameShapeMultiOutputFusion(
+              roots, can_tile_dus_in_place));
+    } else {
+      // TODO(b/502910372): Support arbitrary multi-output fusions.
+      return absl::UnimplementedError(
+          "TilingSpace does not support fusions with multiple roots.");
+    }
   } else {
-    // TODO(b/502910372): Support arbitrary multi-output fusions.
-    return absl::UnimplementedError(
-        "TilingSpace does not support fusions with multiple roots.");
+    if (roots.size() > 1 &&
+        !IsExperimentalTilingOptionEnabled(
+            roots.back().instruction(),
+            DebugOptions::EXPERIMENTAL_TILING_OPTION_MULTI_OUTPUT)) {
+      // TODO(b/502910372): Support arbitrary multi-output fusions.
+      return absl::UnimplementedError(
+          "TilingSpace does not support fusions with multiple roots.");
+    }
+    ABSL_RETURN_IF_ERROR(tiling_space->InitializeDimensions(
+        {HloInstructionAdaptor{*anchor, &fusion}},
+        is_root_anchor && can_tile_dus_in_place));
   }
 
   // Iterator in reversed post-order (use-before-def).
@@ -952,9 +997,30 @@ absl::StatusOr<std::unique_ptr<TilingSpace>> TilingSpace::Create(
     }
   }
 
-  // Second pass: Create the root tiles now that
+  // Second pass: Create the root tiles (or the anchor tile) now that
   // `tiling_space->num_dimensions()` is known.
-  const bool is_in_place_dus = CanTileDynamicUpdateSliceInPlace(fusion);
+  auto build_default_dim_tiles = [&](const HloInstruction& instr,
+                                     bool is_in_place_dus) {
+    absl::Span<const int64_t> dims =
+        GetRootTilingShape(instr, is_in_place_dus).dimensions();
+    llvm::SmallVector<DimTile> dim_tiles;
+    dim_tiles.reserve(dims.size());
+    for (auto [index, dim] : llvm::enumerate(dims)) {
+      const DimensionInfo& dim_info =
+          tiling_space->GetDimensionInfo(instr, index);
+      dim_tiles.push_back(tiling_space->GetDefaultRootDimTile(dim_info, dim));
+    }
+    return dim_tiles;
+  };
+
+  if (seed_from_anchor) {
+    tiling_space->anchor_tile_.emplace(AnchorTile{
+        anchor, OpTile{*tiling_space,
+                       build_default_dim_tiles(
+                           *anchor, is_root_anchor && can_tile_dus_in_place)}});
+    return tiling_space;
+  }
+
   for (const HloInstructionAdaptor& root : roots) {
     llvm::SmallVector<DimTile> dim_tiles;
     if (root.opcode() == HloOpcode::kScatter) {
@@ -987,14 +1053,8 @@ absl::StatusOr<std::unique_ptr<TilingSpace>> TilingSpace::Create(
             dim_tiles[scattered_dim].upper_bound + rt_offset;
       }
     } else {
-      absl::Span<const int64_t> dims =
-          GetRootTilingShape(root.instruction(), is_in_place_dus).dimensions();
-      dim_tiles.reserve(dims.size());
-      for (auto [index, dim] : llvm::enumerate(dims)) {
-        const DimensionInfo& dim_info =
-            tiling_space->GetDimensionInfo(root.instruction(), index);
-        dim_tiles.push_back(tiling_space->GetDefaultRootDimTile(dim_info, dim));
-      }
+      dim_tiles =
+          build_default_dim_tiles(root.instruction(), can_tile_dus_in_place);
     }
     OpTile root_tile{*tiling_space, std::move(dim_tiles)};
     const Shape& root_shape = root.shape();
@@ -1015,7 +1075,7 @@ std::unique_ptr<TilingSpace> TilingSpace::Clone(
   const bool rebind =
       target_context != nullptr && target_context != symbolic_expr_context_;
   if (rebind) {
-    // Only the default root tiles of a symbolic space can be rebuilt in another
+    // Only the default tiles of a symbolic space can be rebuilt in another
     // context. Constraints hold expressions of this space's context, so they
     // must be trivial.
     CHECK(is_symbolic_) << "Cloning into another SymbolicExprContext is only "
@@ -1049,26 +1109,32 @@ std::unique_ptr<TilingSpace> TilingSpace::Clone(
     }
   }
 
-  cloned->tiled_roots_.reserve(tiled_roots_.size());
-  for (const auto& root_tile : tiled_roots_) {
+  auto clone_tile = [&](const OpTile& tile) {
     if (!rebind) {
-      cloned->tiled_roots_.push_back(
-          root_tile.CloneWithNewTilingSpace(*cloned));
-      continue;
+      return tile.CloneWithNewTilingSpace(*cloned);
     }
-    // Rebind each symbolic root dim tile's expressions into `target_context`
+    // Rebind each symbolic dim tile's expressions into `target_context`
     // directly so expressions referencing runtime variables (e.g. scatter root
     // tiles) preserve their offsets and upper bounds.
     llvm::SmallVector<DimTile> dim_tiles;
-    dim_tiles.reserve(root_tile.dim_tiles().size());
-    for (const DimTile& dim_tile : root_tile.dim_tiles()) {
+    dim_tiles.reserve(tile.dim_tiles().size());
+    for (const DimTile& dim_tile : tile.dim_tiles()) {
       dim_tiles.push_back(
           DimTile{RebindSymbolicExpr(dim_tile.offset, target_context),
                   RebindSymbolicExpr(dim_tile.size, target_context),
                   RebindSymbolicExpr(dim_tile.stride, target_context),
                   RebindSymbolicExpr(dim_tile.upper_bound, target_context)});
     }
-    cloned->tiled_roots_.push_back(OpTile{*cloned, std::move(dim_tiles)});
+    return OpTile{*cloned, std::move(dim_tiles)};
+  };
+
+  cloned->tiled_roots_.reserve(tiled_roots_.size());
+  for (const auto& root_tile : tiled_roots_) {
+    cloned->tiled_roots_.push_back(clone_tile(root_tile));
+  }
+  if (anchor_tile_.has_value()) {
+    cloned->anchor_tile_.emplace(
+        AnchorTile{anchor_tile_->instruction, clone_tile(anchor_tile_->tile)});
   }
 
   cloned->dim_vars_indexing_ = dim_vars_indexing_;
