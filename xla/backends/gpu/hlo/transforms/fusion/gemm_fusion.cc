@@ -40,7 +40,6 @@ limitations under the License.
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
 #include "xla/backends/gpu/codegen/triton/triton_gemm_config.h"
 #include "xla/backends/gpu/core/autotuner/triton/triton_configs.h"
@@ -51,6 +50,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/convert_triton_gemm_config.h"
 #include "xla/backends/gpu/hlo/utils/dot_utils.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/shape_tracker.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/tiling/tile.h"
@@ -764,7 +764,8 @@ absl::Status RemoveEdgeBitcasts(HloInstruction* fusion,
 // that we know they will be divisiable by 2. Specifically, extract the
 // variables for block_m, block_n, block_k.
 llvm::DenseMap<SymbolicExpr, SymbolicExpr> BuildEvenBlockSizeReplacements(
-    const TiledHloInstruction& tiled_dot, mlir::MLIRContext& mlir_context) {
+    const TiledHloInstruction& tiled_dot,
+    SymbolicExprContext& symbolic_expr_context) {
   const DotDimensionNumbers& dim_numbers =
       tiled_dot.hlo()->dot_dimension_numbers();
   llvm::DenseMap<SymbolicExpr, SymbolicExpr> even_variable_replacements;
@@ -775,7 +776,7 @@ llvm::DenseMap<SymbolicExpr, SymbolicExpr> BuildEvenBlockSizeReplacements(
         << "Expected exactly one tiling variable for non-batch dot dimension: "
         << dim_tile.size.ToString();
     VariableID var = *vars.begin();
-    SymbolicExpr var_expr = CreateSymbolicVariable(var, &mlir_context);
+    SymbolicExpr var_expr = CreateSymbolicVariable(var, &symbolic_expr_context);
     even_variable_replacements[var_expr] = var_expr * 2;
   };
 
@@ -841,8 +842,10 @@ bool AnyInstructionHasUntileableS4MinorDimension(
 // fusion.
 // TODO(b/514309966): Fix tiling to handle this case and remove this check.
 FusionDecision CanUnpackS4ParametersInFusion(
-    const HloFusionAdaptor& fusion_adaptor, mlir::MLIRContext& mlir_context) {
-  auto tiling_space = TilingSpace::Create(fusion_adaptor, &mlir_context);
+    const HloFusionAdaptor& fusion_adaptor,
+    SymbolicExprContext& symbolic_expr_context) {
+  absl::StatusOr<std::unique_ptr<TilingSpace>> tiling_space =
+      TilingSpace::Create(fusion_adaptor, &symbolic_expr_context);
   if (!tiling_space.ok()) {
     return FusionDecision::Forbid(tiling_space.status().message());
   }
@@ -861,7 +864,7 @@ FusionDecision CanUnpackS4ParametersInFusion(
   const TiledHloInstruction* tiled_dot = tiled_computation->roots()[0];
 
   llvm::DenseMap<SymbolicExpr, SymbolicExpr> replacement_map =
-      BuildEvenBlockSizeReplacements(*tiled_dot, mlir_context);
+      BuildEvenBlockSizeReplacements(*tiled_dot, symbolic_expr_context);
 
   // Parameters may live at any nesting level: inside the dot's region, or
   // hoisted out of it if their tile does not depend on the contracting loop.
@@ -874,10 +877,11 @@ FusionDecision CanUnpackS4ParametersInFusion(
   return FusionDecision::Allow();
 }
 
-FusionDecision CanTile(mlir::MLIRContext& mlir_context,
+FusionDecision CanTile(SymbolicExprContext& symbolic_expr_context,
                        const HloFusionAdaptor& fusion,
                        const se::DeviceDescription& device_description) {
-  auto ts = TilingSpace::Create(fusion, &mlir_context);
+  absl::StatusOr<std::unique_ptr<TilingSpace>> ts =
+      TilingSpace::Create(fusion, &symbolic_expr_context);
   if (!ts.ok()) {
     return FusionDecision::Forbid(
         absl::StrCat("Failed to create tiling space: ", ts.status().message()));
@@ -905,7 +909,7 @@ FusionDecision CanTile(mlir::MLIRContext& mlir_context,
        GetDefaultTritonConfigs(device_description.gpu_compute_capability())) {
     absl::StatusOr<xtile::BlockLevelParameters> params =
         FindBlockLevelParameters(fusion, &dot->instruction(), config,
-                                 &mlir_context, device_description);
+                                 &symbolic_expr_context, device_description);
     if (params.ok()) {
       return FusionDecision::Allow();
     }
@@ -915,7 +919,7 @@ FusionDecision CanTile(mlir::MLIRContext& mlir_context,
 }
 
 // Returns true if fusing `producer` into `consumer` is possible and supported.
-FusionDecision CanFuse(mlir::MLIRContext& mlir_context,
+FusionDecision CanFuse(SymbolicExprContext& symbolic_expr_context,
                        HloInstruction* producer, HloInstruction* consumer,
                        const se::DeviceDescription& device_description) {
   // If the candidate is not a user of the fusion, we have already fused the
@@ -927,7 +931,7 @@ FusionDecision CanFuse(mlir::MLIRContext& mlir_context,
   if (HloPredicateIsOp<HloOpcode::kParameter>(producer)) {
     return FusionDecision::Forbid("Cannot fuse parameter.");
   }
-  return CanTile(mlir_context,
+  return CanTile(symbolic_expr_context,
                  *HloFusionAdaptor::ForProducerConsumer(producer, consumer),
                  device_description);
 }
@@ -1352,7 +1356,7 @@ FusionDecision ShouldFuseUser(const HloInstruction* user,
 
 // Attempts to fuse all candidates and their operands into the fusion.
 absl::Status FuseOperandsBFS(
-    mlir::MLIRContext& mlir_context, FusionSearchSpace& search_space,
+    SymbolicExprContext& symbolic_expr_context, FusionSearchSpace& search_space,
     std::queue<std::pair<HloInstruction*, std::optional<TrackerInfo>>>& queue,
     HloInstruction* fusion) {
   while (!queue.empty()) {
@@ -1380,8 +1384,9 @@ absl::Status FuseOperandsBFS(
               << " due to profitability decision: " << decision.Explain();
       continue;
     }
-    if (FusionDecision decision = CanFuse(mlir_context, candidate, fusion,
-                                          search_space.device_description());
+    if (FusionDecision decision =
+            CanFuse(symbolic_expr_context, candidate, fusion,
+                    search_space.device_description());
         !decision.IsAllowed()) {
       VLOG(5) << "Not fusing operand: " << candidate->ToString()
               << " due to tileability decision: " << decision.Explain();
@@ -1406,7 +1411,7 @@ absl::Status FuseOperandsBFS(
 // then it will also attempt to fuse its operands. Returns the new fusion as the
 // only way to fuse a user is to create a new fusion.
 absl::StatusOr<HloInstruction*> FuseUserAndOperands(
-    mlir::MLIRContext& mlir_context, FusionSearchSpace& search_space,
+    SymbolicExprContext& symbolic_expr_context, FusionSearchSpace& search_space,
     HloInstruction* fusion, HloInstruction* user) {
   int64_t operand_count = fusion->operand_count();
   HloInstruction* new_fusion =
@@ -1421,8 +1426,8 @@ absl::StatusOr<HloInstruction*> FuseUserAndOperands(
     for (HloInstruction* operand : new_fusion->operands()) {
       queue.push({operand, std::nullopt});
     }
-    ABSL_RETURN_IF_ERROR(
-        FuseOperandsBFS(mlir_context, search_space, queue, new_fusion));
+    ABSL_RETURN_IF_ERROR(FuseOperandsBFS(symbolic_expr_context, search_space,
+                                         queue, new_fusion));
   }
   return new_fusion;
 }
@@ -1470,8 +1475,8 @@ absl::StatusOr<std::variant<Fusion, FusionDecision>> CreateTileableFusion(
   HloInstruction* original_dot = fusion_search_space.original_dot();
   HloInstruction* dot =
       fusion_search_space.original_to_fused().at(original_dot);
-  mlir::MLIRContext mlir_context;
-  if (!CanTile(mlir_context, *HloFusionAdaptor::ForInstruction(dot),
+  SymbolicExprContext symbolic_expr_context;
+  if (!CanTile(symbolic_expr_context, *HloFusionAdaptor::ForInstruction(dot),
                device_description)) {
     return FusionDecision::Forbid("Cannot tile the dot instruction.");
   }
@@ -1503,8 +1508,8 @@ absl::StatusOr<std::variant<Fusion, FusionDecision>> CreateTileableFusion(
   HloInstruction* original_output = original_dot;
 
   // BFS of operands until we cannot tile.
-  ABSL_RETURN_IF_ERROR(
-      FuseOperandsBFS(mlir_context, fusion_search_space, queue, fusion));
+  ABSL_RETURN_IF_ERROR(FuseOperandsBFS(symbolic_expr_context,
+                                       fusion_search_space, queue, fusion));
 
   bool prologue_has_s4 = absl::c_any_of(
       fusion->fused_instructions_computation()->parameter_instructions(),
@@ -1514,7 +1519,7 @@ absl::StatusOr<std::variant<Fusion, FusionDecision>> CreateTileableFusion(
   // Before creating the epilogue, check if we can tile the dot's S4 prologue.
   if (prologue_has_s4) {
     if (FusionDecision decision = CanUnpackS4ParametersInFusion(
-            *HloFusionAdaptor::ForInstruction(fusion), mlir_context);
+            *HloFusionAdaptor::ForInstruction(fusion), symbolic_expr_context);
         !decision.IsAllowed()) {
       return decision;
     }
@@ -1549,7 +1554,7 @@ absl::StatusOr<std::variant<Fusion, FusionDecision>> CreateTileableFusion(
       break;
     }
     if (FusionDecision decision =
-            CanFuse(mlir_context, fusion, user, device_description);
+            CanFuse(symbolic_expr_context, fusion, user, device_description);
         !decision.IsAllowed()) {
       VLOG(5) << "Not fusing user: " << user->ToString()
               << " due to tileability decision: " << decision.Explain();
@@ -1558,8 +1563,8 @@ absl::StatusOr<std::variant<Fusion, FusionDecision>> CreateTileableFusion(
     VLOG(5) << "Fusing user into epilogue: " << user->ToString();
     epilogue_tracker = ComputeUserTracker(user, std::move(epilogue_tracker));
     ABSL_ASSIGN_OR_RETURN(
-        fusion,
-        FuseUserAndOperands(mlir_context, fusion_search_space, fusion, user));
+        fusion, FuseUserAndOperands(symbolic_expr_context, fusion_search_space,
+                                    fusion, user));
     original_output = original_user;
   }
 

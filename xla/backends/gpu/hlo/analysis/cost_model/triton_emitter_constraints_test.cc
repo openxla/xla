@@ -30,7 +30,7 @@ limitations under the License.
 #include "absl/status/status_matchers.h"
 #include "absl/strings/substitute.h"
 #include "absl/types/span.h"
-#include "mlir/IR/MLIRContext.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing/symbolic_map.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/tiling/scheduling.h"
@@ -67,8 +67,9 @@ class VerifyTritonConstraintsTest : public HloHardwareIndependentTestBase {
     HloInstruction* root = module->entry_computation()->root_instruction();
     std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
         HloFusionAdaptor::ForInstruction(root);
-    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> tiling_space,
-                          TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+    ABSL_ASSIGN_OR_RETURN(
+        std::unique_ptr<TilingSpace> tiling_space,
+        TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
     return CheckTiling(*fusion_adaptor, std::move(tiling_space), tile_sizes,
                        num_tiles_per_pid);
   }
@@ -101,7 +102,7 @@ class VerifyTritonConstraintsTest : public HloHardwareIndependentTestBase {
     return absl::OkStatus();
   }
 
-  mlir::MLIRContext mlir_context_;
+  SymbolicExprContext symbolic_expr_context_;
   se::DeviceDescription device_description_ =
       TestGpuDeviceInfo::RTXA6000DeviceInfo();
 };
@@ -488,8 +489,9 @@ ENTRY entry_computation {
   std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
       HloFusionAdaptor::ForInstruction(
           module->entry_computation()->root_instruction());
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   // 16 total tiles: num_pids == 16 at num_tiles_per_pid=1, 8 at 2.
   ASSERT_OK(tiling_space->AssignTileSizes({16, 16}));
   ASSERT_OK_AND_ASSIGN(
@@ -600,7 +602,7 @@ ENTRY entry_computation {
       HloFusionAdaptor::ForInstruction(fusion);
 
   auto make_space = [&]() {
-    auto space = std::make_unique<TilingSpace>(&mlir_context_);
+    auto space = std::make_unique<TilingSpace>(&symbolic_expr_context_);
     space->AppendDimension(dot, /*dim_position=*/0, /*dim_size=*/64,
                            TilingSpace::DimensionSemantics::kParallel);
     space->AppendDimension(dot, /*dim_position=*/1, /*dim_size=*/64,
@@ -608,10 +610,11 @@ ENTRY entry_computation {
     space->AppendDimension(dot, /*dim_position=*/2, /*dim_size=*/512,
                            TilingSpace::DimensionSemantics::kSequential);
     space->AppendRootTile(OpTile(
-        *space, {GetDefaultDimTile(TiledDimId(0),
-                                   CreateSymbolExpr(0, &mlir_context_), 32),
-                 GetDefaultDimTile(TiledDimId(1),
-                                   CreateSymbolExpr(1, &mlir_context_), 64)}));
+        *space,
+        {GetDefaultDimTile(TiledDimId(0),
+                           CreateSymbolExpr(0, &symbolic_expr_context_), 32),
+         GetDefaultDimTile(TiledDimId(1),
+                           CreateSymbolExpr(1, &symbolic_expr_context_), 64)}));
     return space;
   };
 
@@ -682,7 +685,7 @@ ENTRY entry_computation {
         HloFusionAdaptor::ForInstruction(fusion);
 
     auto make_space = [&]() {
-      auto space = std::make_unique<TilingSpace>(&mlir_context_);
+      auto space = std::make_unique<TilingSpace>(&symbolic_expr_context_);
       space->AppendDimension(abs_inst, /*dim_position=*/0, /*dim_size=*/64,
                              TilingSpace::DimensionSemantics::kParallel);
       space->AppendDimension(abs_inst, /*dim_position=*/1, /*dim_size=*/32,
@@ -691,12 +694,14 @@ ENTRY entry_computation {
                              TilingSpace::DimensionSemantics::kSequential);
       space->AppendDimension(col_sum, /*dim_position=*/1, /*dim_size=*/64,
                              TilingSpace::DimensionSemantics::kSequential);
-      OpTile row_tile(
-          *space, {GetDefaultDimTile(TiledDimId(0),
-                                     CreateSymbolExpr(0, &mlir_context_), 64)});
-      OpTile col_tile(
-          *space, {GetDefaultDimTile(TiledDimId(1),
-                                     CreateSymbolExpr(1, &mlir_context_), 32)});
+      OpTile row_tile(*space,
+                      {GetDefaultDimTile(
+                          TiledDimId(0),
+                          CreateSymbolExpr(0, &symbolic_expr_context_), 64)});
+      OpTile col_tile(*space,
+                      {GetDefaultDimTile(
+                          TiledDimId(1),
+                          CreateSymbolExpr(1, &symbolic_expr_context_), 32)});
       if (reverse_roots) {
         space->AppendRootTile(std::move(col_tile));
         space->AppendRootTile(std::move(row_tile));
@@ -763,7 +768,7 @@ ENTRY entry_computation {
 class VerifySubsetOfTritonConstraintsTest
     : public HloHardwareIndependentTestBase {
  protected:
-  mlir::MLIRContext mlir_context_;
+  SymbolicExprContext symbolic_expr_context_;
   se::DeviceDescription device_description_ =
       TestGpuDeviceInfo::RTXA6000DeviceInfo();
 };
@@ -806,8 +811,9 @@ TEST_F(VerifySubsetOfTritonConstraintsTest, RejectsDotTileExceedingMMALimit) {
   )"));
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
       module->entry_computation()->root_instruction());
-  ASSERT_OK_AND_ASSIGN(auto space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
 
   // Tile sizes [16, 16, 512] has contracting tile 512 > 256 (MMA limit).
   Decision invalid_decision = VerifySubsetOfTritonConstraints(
@@ -874,8 +880,9 @@ TEST_F(VerifySubsetOfTritonConstraintsTest, HandlesReplicaDimensions) {
   std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
       HloFusionAdaptor::ForInstruction(
           module->entry_computation()->root_instruction());
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_EQ(space->num_dimensions(), 4);
 
   // Dimensions are [kParallel(8), kParallel(16), kReplica(4),
@@ -928,7 +935,7 @@ ENTRY entry_computation {
       module->entry_computation()->root_instruction()->fused_expression_root();
   const HloInstruction* dot = slice->operand(0);
 
-  auto space = std::make_unique<TilingSpace>(&mlir_context_);
+  auto space = std::make_unique<TilingSpace>(&symbolic_expr_context_);
   space->AppendDimension(dot, /*dim_position=*/0, /*dim_size=*/32,
                          TilingSpace::DimensionSemantics::kParallel);
   space->AppendDimension(dot, /*dim_position=*/1, /*dim_size=*/256,
