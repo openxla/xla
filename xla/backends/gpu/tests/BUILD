@@ -779,6 +779,7 @@ xla_test(
     backends = GPU_DEFAULT_BACKENDS,
     deps = [
         "//xla:error_spec",
+        "//xla:literal",
         "//xla:literal_util",
         "//xla/tests:hlo_pjrt_interpreter_reference_mixin",
         "//xla/tests:hlo_pjrt_test_base",

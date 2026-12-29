@@ -251,9 +251,11 @@ TEST_F(CublasSupportUtilsTest, RejectsUnsupportedOperandOutputTypeCombinations) 
        }) {
     ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
     auto* root = module->entry_computation()->root_instruction();
-    EXPECT_THAT(IsCublasSupportedMatMul(*root, /*allow_matrix_vector_multiplication=*/false,
-                                        /*is_normalized=*/false),
-                absl_testing::IsOkAndHolds(false))
+    EXPECT_THAT(
+        IsCublasSupportedMatMul(*root,
+                                /*allow_matrix_vector_multiplication=*/false,
+                                /*is_normalized=*/false),
+        absl_testing::IsOkAndHolds(false))
         << hlo_string;
   }
 }
@@ -298,9 +300,11 @@ TEST_F(CublasSupportUtilsTest, AcceptsSupportedOperandOutputTypeCombinations) {
        }) {
     ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
     auto* root = module->entry_computation()->root_instruction();
-    EXPECT_THAT(IsCublasSupportedMatMul(*root, /*allow_matrix_vector_multiplication=*/false,
-                                        /*is_normalized=*/false),
-                absl_testing::IsOkAndHolds(true))
+    EXPECT_THAT(
+        IsCublasSupportedMatMul(*root,
+                                /*allow_matrix_vector_multiplication=*/false,
+                                /*is_normalized=*/false),
+        absl_testing::IsOkAndHolds(true))
         << hlo_string;
   }
 }
