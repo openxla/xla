@@ -1110,6 +1110,36 @@ ENTRY main {
   RunTest(hlo_text, {&operand, &scatter_indices, &updates0, &updates1});
 }
 
+TEST_F(ScatterTest, VariadicUniqueIndicesPreservesUntouchedRows) {
+  constexpr char hlo_text[] = R"(
+HloModule variadic_scatter
+
+combine {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  u = f32[] parameter(2)
+  v = f32[] parameter(3)
+  sum = f32[] add(a, u)
+  mx = f32[] maximum(b, v)
+  ROOT out = (f32[], f32[]) tuple(sum, mx)
+}
+
+ENTRY main {
+  x = f32[3,2] opt-barrier(f32[3,2] constant({{1,2},{3,4},{5,6}}))
+  i = s32[2,1] opt-barrier(s32[2,1] constant({{0},{2}}))
+  u = f32[2,2] opt-barrier(f32[2,2] constant({{1,2},{3,4}}))
+  v = f32[2,2] opt-barrier(f32[2,2] constant({{7,8},{30,40}}))
+  a = f32[3,2] negate(x)
+  b = f32[3,2] multiply(x, x)
+  ROOT out = (f32[3,2], f32[3,2]) scatter(a, b, i, u, v),
+    update_window_dims={1}, inserted_window_dims={0},
+    scatter_dims_to_operand_dims={0}, index_vector_dim=1,
+    indices_are_sorted=true, unique_indices=true, to_apply=combine
+}
+)";
+  RunTest(hlo_text, {});
+}
+
 TEST_F(ScatterTest, TensorFlowScatter_Max_F32) {
   const std::string hlo_text = R"(
 HloModule TensorFlowScatter_Max_F32
