@@ -61,7 +61,7 @@ void SetDefaultLayoutToContainer(T* minor_to_major) {
 // number of dimensions.
 Layout CreateDefaultLayoutForRank(int64_t num_dims) {
   Layout layout;
-  DimensionVector* minor_to_major = layout.mutable_minor_to_major();
+  StoredDimensionVector* minor_to_major = layout.mutable_minor_to_major();
   minor_to_major->resize(num_dims, 0);
   SetDefaultLayoutToContainer(minor_to_major);
   return layout;
@@ -118,7 +118,7 @@ Layout CreateDefaultLayoutForRank(int64_t num_dims) {
 
 /* static */ Layout LayoutUtil::MakeAscendingLayout(int64_t num_dims) {
   Layout layout;
-  DimensionVector* minor_to_major = layout.mutable_minor_to_major();
+  StoredDimensionVector* minor_to_major = layout.mutable_minor_to_major();
   minor_to_major->resize(num_dims);
   absl::c_iota(*minor_to_major, 0);
   return layout;

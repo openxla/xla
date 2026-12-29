@@ -15,11 +15,16 @@ limitations under the License.
 
 #include "xla/shape.h"
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/hash/hash_testing.h"
 #include "absl/log/check.h"
 #include "absl/strings/str_cat.h"
@@ -29,6 +34,7 @@ limitations under the License.
 #include "xla/tsl/lib/core/status_test_util.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/platform/test_benchmark.h"
+#include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
@@ -346,6 +352,100 @@ TEST_F(ShapeTest, IgnoreSplitsComparison) {
   EXPECT_TRUE(Shape::Equal().IgnoreSplitConfigInLayout()(shape, other_shape));
 }
 
+TEST(Shape, StoredDimensionVectorInlineCapacity) {
+  EXPECT_EQ(StoredDimensionVector().capacity(), 4);
+  if constexpr (sizeof(void*) == 8) {
+    EXPECT_EQ(sizeof(StoredDimensionVector), 40);
+    EXPECT_LE(sizeof(Shape), 224);
+  }
+}
+
+// Size of the last allocation made through `SizeRecordingAllocator`.
+size_t last_allocation_bytes = 0;
+
+// Stateless, like `std::allocator`, so that it adds nothing to the shared_ptr
+// control block.
+template <typename T>
+struct SizeRecordingAllocator {
+  using value_type = T;
+  SizeRecordingAllocator() = default;
+  template <typename U>
+  explicit SizeRecordingAllocator(const SizeRecordingAllocator<U>&) {}
+  T* allocate(size_t n) {
+    last_allocation_bytes = n * sizeof(T);
+    return std::allocator<T>().allocate(n);
+  }
+  void deallocate(T* p, size_t n) { std::allocator<T>().deallocate(p, n); }
+  template <typename U>
+  bool operator==(const SizeRecordingAllocator<U>&) const {
+    return true;
+  }
+};
+
+// `HloInstruction` allocates its shape together with a shared_ptr control
+// block. Keep that allocation within 256 bytes, a common malloc size class.
+TEST(Shape, SharedShapeAllocationFitsIn256Bytes) {
+  auto shape = std::allocate_shared<Shape>(SizeRecordingAllocator<Shape>());
+  RecordProperty("shared_shape_bytes", absl::StrCat(last_allocation_bytes));
+  EXPECT_GE(last_allocation_bytes, sizeof(Shape));
+  EXPECT_LE(last_allocation_bytes, 256);
+}
+
+// Ranks on both sides of the inline capacity of `Shape` and `Layout`.
+class ShapeRankTest : public ::testing::TestWithParam<int> {
+ protected:
+  // Returns f32[2,3,...]{0,1,...} with GetParam() dimensions.
+  static Shape MakeRankedShape() {
+    std::vector<int64_t> dimensions(GetParam());
+    absl::c_iota(dimensions, 2);
+    std::vector<int64_t> minor_to_major(GetParam());
+    absl::c_iota(minor_to_major, 0);
+    return ShapeUtil::MakeShapeWithDenseLayout(F32, dimensions, minor_to_major);
+  }
+};
+
+TEST_P(ShapeRankTest, CopyIsIndependentOfSource) {
+  const Shape original = MakeRankedShape();
+  Shape source = original;
+  const Shape copy = source;
+  Shape assigned;
+  assigned = source;
+  source.set_dimensions(0, 100);
+  source.mutable_layout()->set_minor_to_major(0, 50);
+  EXPECT_EQ(copy, original);
+  EXPECT_EQ(assigned, original);
+}
+
+TEST_P(ShapeRankTest, MovePreservesValue) {
+  const Shape original = MakeRankedShape();
+  Shape source = original;
+  Shape moved = std::move(source);
+  EXPECT_EQ(moved, original);
+  Shape assigned = ShapeUtil::MakeShape(S32, {7});
+  assigned = std::move(moved);
+  EXPECT_EQ(assigned, original);
+}
+
+TEST_P(ShapeRankTest, AppendAndDeleteDimension) {
+  const Shape original = MakeRankedShape();
+  Shape shape = original;
+  ShapeUtil::AppendMajorDimension(5, &shape);
+  EXPECT_EQ(shape.dimensions().size(), GetParam() + 1);
+  EXPECT_NE(shape, original);
+  shape.DeleteDimension(GetParam());
+  EXPECT_EQ(shape, original);
+}
+
+TEST_P(ShapeRankTest, ProtoRoundTrip) {
+  const Shape original = MakeRankedShape();
+  ASSERT_OK_AND_ASSIGN(const Shape parsed,
+                       Shape::FromProto(original.ToProto()));
+  EXPECT_EQ(parsed, original);
+}
+
+INSTANTIATE_TEST_SUITE_P(Ranks, ShapeRankTest,
+                         ::testing::Values(1, 3, 4, 5, 6, 7, 9));
+
 TEST_F(ShapeTest, SupportsAbslHash) {
   EXPECT_TRUE(absl::VerifyTypeImplementsAbslHashCorrectly(
       {opaque_, token_, scalar_, scalar_with_tile_, matrix_, matrix2_,
@@ -435,6 +535,20 @@ BENCHMARK(BM_ShapeCopy)
     ->ArgPair(1000, 1)
     ->ArgPair(100000, 0)
     ->ArgPair(100000, 1);
+
+// Copies a shape with `range(0)` dimensions and `range(1)` tiles.
+void BM_ShapeCopyByRank(::testing::benchmark::State& state) {
+  const std::vector<int64_t> dimensions(state.range(0), 2);
+  Shape shape = ShapeUtil::MakeShape(F32, dimensions);
+  for (int i = 0; i < state.range(1); ++i) {
+    *shape.mutable_layout()->add_tiles() = Tile({2, 1});
+  }
+  for (auto s : state) {
+    Shape copy = shape;
+    benchmark::DoNotOptimize(copy);
+  }
+}
+BENCHMARK(BM_ShapeCopyByRank)->ArgsProduct({{2, 3, 4, 5, 6, 7}, {0, 1, 2}});
 
 void BM_ArrayShapeEqual(::testing::benchmark::State& state) {
   auto a = ShapeUtil::MakeShape(F32, {1, 2, 3});
