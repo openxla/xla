@@ -296,6 +296,9 @@ CallInliner::Inline(HloInstruction* call, bool propagate_metadata) {
     call->erase_frontend_attribute("composite.attributes");
     call->erase_frontend_attribute("composite.version");
   }
+  // Remove the call-site inlining policy before inlining so it does not leak
+  // onto the replacement root (a non-call op or a surviving inner kCall).
+  call->erase_frontend_attribute(parallel::kInlineableAttr);
 
   const auto& callees = call->called_computations();
   TF_RET_CHECK(callees.size() == 1);
