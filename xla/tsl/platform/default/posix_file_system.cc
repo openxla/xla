@@ -30,6 +30,7 @@ limitations under the License.
 #include "absl/strings/cord.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "tsl/platform/path.h"
 #include "xla/tsl/platform/file_statistics.h"
 #include "xla/tsl/platform/file_system.h"
 
@@ -391,6 +392,68 @@ absl::Status PosixFileSystem::DeleteDir(const std::string& name) {
     result = IOError(name, errno);
   }
   return result;
+}
+
+// Deletes the directory `name` in the directory `parent_fd`, and everything in
+// it. `path` is only used in error messages: the content is accessed relative
+// to the open directory, so that nothing outside of it can be deleted, even if
+// a directory is replaced by a symbolic link at the same time.
+static absl::Status DeleteDirectoryAt(int parent_fd, const char* name,
+                                      const std::string& path,
+                                      int64_t* undeleted_files,
+                                      int64_t* undeleted_dirs) {
+  absl::Status ret;
+  int fd =
+      openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  DIR* d = fd < 0 ? nullptr : fdopendir(fd);
+  if (d == nullptr) {
+    ret = IOError(path, errno);
+    if (fd >= 0) close(fd);
+  } else {
+    while (struct dirent* entry = readdir(d)) {
+      absl::string_view basename = entry->d_name;
+      if (basename == "." || basename == "..") continue;
+      const std::string child_path = io::JoinPath(path, basename);
+      struct stat sbuf;
+      if (fstatat(fd, entry->d_name, &sbuf, AT_SYMLINK_NOFOLLOW) == 0 &&
+          S_ISDIR(sbuf.st_mode)) {
+        ret.Update(DeleteDirectoryAt(fd, entry->d_name, child_path,
+                                     undeleted_files, undeleted_dirs));
+      } else if (unlinkat(fd, entry->d_name, 0) != 0) {
+        ret.Update(IOError(child_path, errno));
+        ++*undeleted_files;
+      }
+    }
+    closedir(d);
+  }
+  if (unlinkat(parent_fd, name, AT_REMOVEDIR) != 0) {
+    ret.Update(IOError(path, errno));
+    ++*undeleted_dirs;
+  }
+  return ret;
+}
+
+absl::Status PosixFileSystem::DeleteRecursively(const std::string& dirname,
+                                                int64_t* undeleted_files,
+                                                int64_t* undeleted_dirs) {
+  CHECK_NOTNULL(undeleted_files);
+  CHECK_NOTNULL(undeleted_dirs);
+
+  *undeleted_files = 0;
+  *undeleted_dirs = 0;
+  const std::string path = TranslateName(dirname);
+  struct stat sbuf;
+  if (lstat(path.c_str(), &sbuf) != 0) {
+    ++*undeleted_dirs;
+    return absl::NotFoundError(absl::StrCat(dirname, " not found"));
+  }
+  if (!S_ISDIR(sbuf.st_mode)) {
+    absl::Status s = DeleteFile(dirname);
+    if (!s.ok()) ++*undeleted_files;
+    return s;
+  }
+  return DeleteDirectoryAt(AT_FDCWD, path.c_str(), dirname, undeleted_files,
+                           undeleted_dirs);
 }
 
 absl::Status PosixFileSystem::GetFileSize(const std::string& fname,

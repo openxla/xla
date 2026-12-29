@@ -64,6 +64,11 @@ class PosixFileSystem : public FileSystem {
 
   absl::Status DeleteDir(const std::string& name) override;
 
+  // Deletes symbolic links and not what they point to.
+  absl::Status DeleteRecursively(const std::string& dirname,
+                                 int64_t* undeleted_files,
+                                 int64_t* undeleted_dirs) override;
+
   absl::Status GetFileSize(const std::string& fname, uint64_t* size) override;
 
   absl::Status RenameFile(const std::string& src,

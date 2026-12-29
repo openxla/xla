@@ -464,6 +464,22 @@ tsl_cc_test(
 )
 
 tsl_cc_test(
+    name = "delete_recursively_test",
+    size = "small",
+    srcs = ["delete_recursively_test.cc"],
+    # Uses symlink().
+    tags = ["no_windows"],
+    deps = [
+        ":env",
+        "//xla/tsl/testing:temporary_directory",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
+        "@tsl//tsl/platform:path",
+    ],
+)
+
+tsl_cc_test(
     name = "writable_file_seek_test",
     size = "small",
     srcs = ["writable_file_seek_test.cc"],
