@@ -1,0 +1,48 @@
+// RUN: fusion_to_triton --xla_experimental_tiling_options=gather,unaligned_concatenate %s | FileCheck %s
+// RUN: triton_test_correctness --abs_error_bound=1e-5 --rel_error_bound=1e-5 --xla_experimental_tiling_options=gather,unaligned_concatenate %s
+
+fusion {
+  a = f32[3,4]{1,0} parameter(0)
+  b = f32[5,4]{1,0} parameter(1)
+  cat = f32[8,4]{1,0} concatenate(a, b), dimensions={0}
+  indices = s32[6,1]{1,0} parameter(2)
+  ROOT g = f32[6,4]{1,0} gather(cat, indices),
+    offset_dims={1}, collapsed_slice_dims={0}, start_index_map={0},
+    index_vector_dim=1, slice_sizes={1,4}
+}
+
+ENTRY main {
+  a = f32[3,4]{1,0} parameter(0)
+  b = f32[5,4]{1,0} parameter(1)
+  indices = s32[6,1]{1,0} parameter(2)
+  ROOT triton_fusion = f32[6,4]{1,0} fusion(a, b, indices), kind=kCustom,
+    calls=fusion, backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["4","4"]}],
+          "num_warps":"1",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+}
+
+// CHECK-LABEL: xtile.entry_func @triton_fn
+// CHECK-SAME: (%[[A:[^:]+]]: memref<3x4xf32>, %[[B:[^:]+]]: memref<5x4xf32>,
+// CHECK-SAME: %[[IDX:[^:]+]]: memref<6x1xi32>,
+// CHECK-SAME: %[[OUT:[^:]+]]: memref<6x4xf32>
+// CHECK-NOT: xtile.concatenate
+// CHECK-NOT: xtile.batch
+// CHECK-NOT: scf.if
+//
+// CHECK: arith.cmpi slt, %{{.*}}, %{{.*}} : tensor<4xi64>
+//
+// CHECK: %[[GA:.*]] = xtile.gather %[[A]]
+// CHECK-SAME: memref<3x4xf32> -> tensor<4x1x4xf32>
+//
+// CHECK: %[[GB:.*]] = xtile.gather %[[B]]
+// CHECK-SAME: memref<5x4xf32> -> tensor<4x1x4xf32>
+//
+// CHECK: arith.select %{{.*}}, %[[GA]], %[[GB]]
+// CHECK-SAME: : tensor<4x1x4xi1>, tensor<4x1x4xf32>
+//
+// CHECK: xtile.insert %{{.*}} into %[[OUT]]

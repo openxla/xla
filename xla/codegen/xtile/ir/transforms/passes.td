@@ -103,6 +103,7 @@ def LowerBatchPass : Pass<"xtile-lower-batch", "mlir::ModuleOp"> {
   }];
   let dependentDialects = [
     "mlir::arith::ArithDialect",
+    "mlir::scf::SCFDialect",
     "mlir::stablehlo::StablehloDialect",
     "mlir::tensor::TensorDialect",
     "xla::XlaDialect",
