@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <ostream>
@@ -60,6 +61,33 @@ using llvm::SmallVector;
 SymbolicExpr GetLhs(SymbolicExpr e) { return e.GetLHS(); }
 
 SymbolicExpr GetRhs(SymbolicExpr e) { return e.GetRHS(); }
+
+constexpr int64_t kInt64Min = std::numeric_limits<int64_t>::min();
+constexpr int64_t kInt64Max = std::numeric_limits<int64_t>::max();
+
+// An end of a range at the limits of `int64_t` is saturated: the exact end can
+// be beyond it.
+bool IsSaturated(int64_t end) { return end == kInt64Min || end == kInt64Max; }
+
+// Returns true if the range contains exactly one value, and this value is
+// known.
+bool IsExactPoint(Interval range) {
+  return range.IsPoint() && !IsSaturated(range.lower);
+}
+
+// Returns true if an end of `before` that is not open is saturated in `after`.
+// Only the ends `lower == INT64_MIN` and `upper == INT64_MAX` are open.
+bool LosesExactEnd(Interval before, Interval after) {
+  return (before.lower != kInt64Min && IsSaturated(after.lower)) ||
+         (before.upper != kInt64Max && IsSaturated(after.upper));
+}
+
+// Returns true if each value in `lhs` is known to be at most each value in
+// `rhs`.
+bool AlwaysLe(Interval lhs, Interval rhs) {
+  return lhs.upper < rhs.lower ||
+         (lhs.upper == rhs.lower && !IsSaturated(lhs.upper));
+}
 
 // Rewrites summands in arbitrarily nested sums (e.g, ((a+b)+c)) by applying
 // `fn` to each one. In the example, the result is fn(a)+fn(b)+fn(c).
@@ -294,13 +322,12 @@ SymbolicExprSimplifier::SplitSumForDivisor(SymbolicExpr sum, int64_t divisor) {
 }
 
 SymbolicExpr SymbolicExprSimplifier::RewriteMod(SymbolicExpr mod) {
-  auto rhs = range_evaluator_->ComputeExpressionRange(mod.GetRHS());
-
-  // The logic below assumes we have a constant RHS.
-  if (!rhs.IsPoint()) {
+  // The logic below assumes we have a constant non-negative RHS.
+  std::optional<int64_t> mod_c = GetConstantRhs(mod, SymbolicExprType::kMod);
+  if (!mod_c.has_value() || *mod_c < 0) {
     return mod;
   }
-  int64_t m = rhs.lower;
+  int64_t m = *mod_c;
   // Can only happen in cases where it doesn't matter, return 0.
   if (m == 0) {
     return zero_;
@@ -310,9 +337,13 @@ SymbolicExpr SymbolicExprSimplifier::RewriteMod(SymbolicExpr mod) {
   auto lhs = range_evaluator_->ComputeExpressionRange(lhs_simplified);
 
   // Offset to add to lhs so the lower bound is between 0 and m-1.
-  int64_t offset = llvm::divideFloorSigned(lhs.lower, m) * -m;
+  int64_t offset = 0;
+  int64_t shifted_upper = 0;
   // If there's no chance of wraparound, we can replace the mod with an add.
-  if (lhs.upper + offset < m) {
+  if (!IsSaturated(lhs.lower) && !IsSaturated(lhs.upper) &&
+      !llvm::MulOverflow(llvm::divideFloorSigned(lhs.lower, m), -m, offset) &&
+      !llvm::AddOverflow(lhs.upper, offset, shifted_upper) &&
+      shifted_upper < m) {
     return lhs_simplified + offset;
   }
 
@@ -329,8 +360,10 @@ SymbolicExpr SymbolicExprSimplifier::RewriteMod(SymbolicExpr mod) {
 
   int64_t extracted_constant = 0;
   auto new_lhs = MapSummands(lhs_simplified, [&](SymbolicExpr expr) {
-    if (expr.GetType() == SymbolicExprType::kConstant) {
-      extracted_constant += expr.GetValue();
+    int64_t sum = 0;
+    if (expr.GetType() == SymbolicExprType::kConstant &&
+        !llvm::AddOverflow(extracted_constant, expr.GetValue(), sum)) {
+      extracted_constant = sum;
       return zero_;
     }
     if (auto multiplier = GetConstantRhs(expr, SymbolicExprType::kMul);
@@ -340,8 +373,7 @@ SymbolicExpr SymbolicExprSimplifier::RewriteMod(SymbolicExpr mod) {
     return expr;
   });
 
-  int64_t count = llvm::divideFloorSigned(extracted_constant, m);
-  int64_t rem = extracted_constant - count * m;
+  int64_t rem = llvm::mod(extracted_constant, m);
   if (rem != 0) {
     new_lhs = new_lhs + rem;
   }
@@ -374,9 +406,12 @@ SymbolicExpr SymbolicExprSimplifier::SimplifyModDiv(SymbolicExpr dividend,
 SymbolicExpr SymbolicExprSimplifier::SimplifyDivDiv(SymbolicExpr dividend,
                                                     int64_t divisor) {
   // The inner divisor here can be negative.
+  int64_t product = 0;
   if (auto inner_divisor =
-          GetConstantRhs(dividend, SymbolicExprType::kFloorDiv)) {
-    return GetLhs(dividend).floorDiv(divisor * *inner_divisor);
+          GetConstantRhs(dividend, SymbolicExprType::kFloorDiv);
+      inner_divisor && *inner_divisor != 0 &&
+      !llvm::MulOverflow(divisor, *inner_divisor, product)) {
+    return GetLhs(dividend).floorDiv(product);
   }
   return nullptr;
 }
@@ -399,7 +434,7 @@ SymbolicExpr SymbolicExprSimplifier::SimplifySumDiv(SymbolicExpr dividend,
       int64_t val = expr.GetValue();
       int64_t count = llvm::divideFloorSigned(val, divisor);
       if (count != 0) {
-        int64_t remainder = val - count * divisor;
+        int64_t remainder = llvm::mod(val, divisor);
         extracted =
             extracted + CreateSymbolicConstant(
                             count, range_evaluator_->GetSymbolicExprContext());
@@ -427,7 +462,7 @@ SymbolicExpr SymbolicExprSimplifier::SimplifySumDiv(SymbolicExpr dividend,
           range_evaluator_->HasConstraints()
               ? not_multiplied.Canonicalize(canonicalize_cache_)
               : not_multiplied);
-      if (no_multiplier_range.IsPoint() && no_multiplier_range.lower != 0) {
+      if (IsExactPoint(no_multiplier_range) && no_multiplier_range.lower != 0) {
         multiplier_divisor_gcd =
             std::gcd(no_multiplier_range.lower, multiplier_divisor_gcd);
         if (multiplier_divisor_gcd != 1) {
@@ -460,15 +495,21 @@ SymbolicExpr SymbolicExprSimplifier::SimplifySumDiv(SymbolicExpr dividend,
       ++num_inner_divisors;
     }
   });
-  if (num_inner_divisors == 1) {
-    new_dividend = MapSummands(new_dividend, [&](SymbolicExpr summand) {
-      if (auto inner_divisor =
-              GetConstantRhs(summand, SymbolicExprType::kFloorDiv)) {
+  int64_t merged_divisor = 0;
+  if (num_inner_divisors == 1 && *inner_divisor != 0 &&
+      !llvm::MulOverflow(divisor, *inner_divisor, merged_divisor)) {
+    SymbolicExpr merged = MapSummands(new_dividend, [&](SymbolicExpr summand) {
+      if (GetConstantRhs(summand, SymbolicExprType::kFloorDiv)) {
         return GetLhs(summand);
       }
       return summand * *inner_divisor;
     });
-    divisor *= *inner_divisor;
+    // The larger dividend must not overflow if the original one does not.
+    if (!LosesExactEnd(range_evaluator_->ComputeExpressionRange(new_dividend),
+                       range_evaluator_->ComputeExpressionRange(merged))) {
+      new_dividend = merged;
+      divisor = merged_divisor;
+    }
   }
 
   if (new_dividend != dividend) {
@@ -480,7 +521,7 @@ SymbolicExpr SymbolicExprSimplifier::SimplifySumDiv(SymbolicExpr dividend,
 SymbolicExpr SymbolicExprSimplifier::RewriteFloorDiv(SymbolicExpr div) {
   auto rhs_range = range_evaluator_->ComputeExpressionRange(div.GetRHS());
   auto lhs_simplified = SimplifyOnce(div.GetLHS());
-  if (!rhs_range.IsPoint()) {
+  if (!IsExactPoint(rhs_range)) {
     return lhs_simplified.floorDiv(SimplifyOnce(div.GetRHS()));
   }
 
@@ -509,7 +550,7 @@ SymbolicExpr SymbolicExprSimplifier::RewriteMul(SymbolicExpr mul) {
   auto rhs_range = range_evaluator_->ComputeExpressionRange(mul.GetRHS());
 
   // The logic below assumes we have a constant RHS.
-  if (!rhs_range.IsPoint()) {
+  if (!IsExactPoint(rhs_range)) {
     return mul;
   }
 
@@ -535,7 +576,7 @@ std::optional<int64_t> SymbolicExprSimplifier::GetConstantRhs(
     return std::nullopt;
   }
   auto bound = range_evaluator_->ComputeExpressionRange(expr.GetRHS());
-  if (!bound.IsPoint()) {
+  if (!IsExactPoint(bound)) {
     return std::nullopt;
   }
   return bound.lower;
@@ -548,6 +589,11 @@ SymbolicExpr SymbolicExprSimplifier::RewriteSum(SymbolicExpr sum) {
   SmallVector<std::pair<SymbolicExpr, int64_t /*multiplier*/>> mods;
   SmallVector<std::pair<SymbolicExpr, int64_t /*multiplier*/>> divs;
   llvm::SmallDenseMap<SymbolicExpr, int64_t /* multiplier */> summands;
+  bool overflow = false;
+  auto add_summand = [&](SymbolicExpr expr, int64_t multiplier) {
+    int64_t& total = summands[expr];
+    overflow |= llvm::AddOverflow(total, multiplier, total);
+  };
   VisitSummands(sum, [&](SymbolicExpr expr) {
     SymbolicExpr simplified = SimplifyOnce(expr);
     auto [lhs, multiplier] = ExtractMultiplier(simplified);
@@ -556,7 +602,7 @@ SymbolicExpr SymbolicExprSimplifier::RewriteSum(SymbolicExpr sum) {
     } else if (lhs.GetType() == SymbolicExprType::kFloorDiv) {
       divs.push_back({lhs, multiplier});
     } else {
-      summands[lhs] += multiplier;
+      add_summand(lhs, multiplier);
     }
   });
 
@@ -573,7 +619,7 @@ SymbolicExpr SymbolicExprSimplifier::RewriteSum(SymbolicExpr sum) {
     for (int mod_i = 0; mod_i < mods.size(); ++mod_i) {
       auto [mod, mod_mul] = mods[mod_i];
       auto mod_c = GetConstantRhs(mod, SymbolicExprType::kMod);
-      if (!mod_c) {
+      if (!mod_c || *mod_c <= 0 || mod_mul == 0) {
         continue;
       }
 
@@ -589,11 +635,13 @@ SymbolicExpr SymbolicExprSimplifier::RewriteSum(SymbolicExpr sum) {
         if (simplified_div != div) {
           continue;
         }
-        if ((div_mul % mod_mul) || (div_mul / mod_mul) != mod_c) {
+        int64_t expected_div_mul = 0;
+        if (llvm::MulOverflow(mod_mul, *mod_c, expected_div_mul) ||
+            div_mul != expected_div_mul) {
           continue;
         }
 
-        summands[GetLhs(mod)] += mod_mul;
+        add_summand(GetLhs(mod), mod_mul);
         divs[div_i].first = nullptr;
         mods[mod_i].first = nullptr;
         break;
@@ -608,13 +656,13 @@ SymbolicExpr SymbolicExprSimplifier::RewriteSum(SymbolicExpr sum) {
         continue;
       }
       auto div_c = GetConstantRhs(div, SymbolicExprType::kFloorDiv);
-      if (!div_c || *div_c < 0 || (div_mul % *div_c)) {
+      if (!div_c || *div_c <= 0 || (div_mul % *div_c)) {
         continue;
       }
 
       int64_t b = div_mul / *div_c;
       auto x = GetLhs(div);
-      VisitSummands(x, [&](SymbolicExpr summand) { summands[summand] += b; });
+      VisitSummands(x, [&](SymbolicExpr summand) { add_summand(summand, b); });
       mods.push_back({x % *div_c, -b});
       // Erase the div.
       divs[div_i].first = nullptr;
@@ -623,13 +671,17 @@ SymbolicExpr SymbolicExprSimplifier::RewriteSum(SymbolicExpr sum) {
 
   for (auto [expr, mul] : mods) {
     if (expr) {
-      summands[expr] += mul;
+      add_summand(expr, mul);
     }
   }
   for (auto [expr, mul] : divs) {
     if (expr) {
-      summands[expr] += mul;
+      add_summand(expr, mul);
     }
+  }
+
+  if (overflow) {
+    return sum;
   }
 
   SmallVector<SymbolicExpr, 4> expanded_summands;
@@ -653,7 +705,7 @@ SymbolicExpr SymbolicExprSimplifier::SimplifyOnce(SymbolicExpr expr) {
       if (simplify_point_dimensions_ ==
           IndexingMap::SimplifyPointDimensions::kReplace) {
         Interval bounds = range_evaluator_->ComputeExpressionRange(expr);
-        if (bounds.IsPoint()) {
+        if (IsExactPoint(bounds)) {
           return CreateSymbolicConstant(
               bounds.lower, range_evaluator_->GetSymbolicExprContext());
         }
@@ -671,7 +723,7 @@ SymbolicExpr SymbolicExprSimplifier::SimplifyOnce(SymbolicExpr expr) {
   if (simplify_point_dimensions_ ==
       IndexingMap::SimplifyPointDimensions::kReplace) {
     Interval bounds = range_evaluator_->ComputeExpressionRange(expr);
-    if (bounds.IsPoint()) {
+    if (IsExactPoint(bounds)) {
       result = CreateSymbolicConstant(
           bounds.lower, range_evaluator_->GetSymbolicExprContext());
       simplify_once_cache_[expr] = result;
@@ -687,9 +739,9 @@ SymbolicExpr SymbolicExprSimplifier::SimplifyOnce(SymbolicExpr expr) {
       }
       auto lhs_range = range_evaluator_->ComputeExpressionRange(expr.GetLHS());
       auto rhs_range = range_evaluator_->ComputeExpressionRange(expr.GetRHS());
-      if (lhs_range.upper <= rhs_range.lower) {
+      if (AlwaysLe(lhs_range, rhs_range)) {
         result = expr.GetLHS();
-      } else if (rhs_range.upper <= lhs_range.lower) {
+      } else if (AlwaysLe(rhs_range, lhs_range)) {
         result = expr.GetRHS();
       }
       break;
@@ -701,9 +753,9 @@ SymbolicExpr SymbolicExprSimplifier::SimplifyOnce(SymbolicExpr expr) {
       }
       auto lhs_range = range_evaluator_->ComputeExpressionRange(expr.GetLHS());
       auto rhs_range = range_evaluator_->ComputeExpressionRange(expr.GetRHS());
-      if (lhs_range.lower >= rhs_range.upper) {
+      if (AlwaysLe(rhs_range, lhs_range)) {
         result = expr.GetLHS();
-      } else if (rhs_range.lower >= lhs_range.upper) {
+      } else if (AlwaysLe(lhs_range, rhs_range)) {
         result = expr.GetRHS();
       }
       break;
@@ -729,10 +781,15 @@ SymbolicExpr SymbolicExprSimplifier::SimplifyOnce(SymbolicExpr expr) {
 
 SymbolicExpr SymbolicExprSimplifier::Simplify(SymbolicExpr expr) {
   while (true) {
-    SymbolicExpr canonical = expr.Canonicalize(canonicalize_cache_);
-    SymbolicExpr simplified = SimplifyOnce(canonical);
-    if (simplified == canonical) {
-      return canonical;
+    std::optional<SymbolicExpr> canonical =
+        expr.TryCanonicalize(canonicalize_cache_);
+    // Without a canonical form, the rewrites below could repeat forever.
+    if (!canonical.has_value()) {
+      return expr;
+    }
+    SymbolicExpr simplified = SimplifyOnce(*canonical);
+    if (simplified == *canonical) {
+      return simplified;
     }
     expr = simplified;
   }
@@ -756,10 +813,13 @@ bool SymbolicExprSimplifier::SimplifyAddConstraint(SymbolicExpr* add,
   }
 
   auto rhs_range = range_evaluator_->ComputeExpressionRange(GetRhs(*add));
-  if (rhs_range.IsPoint()) {
+  if (IsExactPoint(rhs_range)) {
+    Interval shifted = *range - rhs_range;
+    if (LosesExactEnd(*range, shifted)) {
+      return false;
+    }
     *add = GetLhs(*add);
-    range->lower -= rhs_range.lower;
-    range->upper -= rhs_range.lower;
+    *range = shifted;
     return true;
   }
 
@@ -779,12 +839,14 @@ bool SymbolicExprSimplifier::SimplifyAddConstraint(SymbolicExpr* add,
       Interval{range->upper, range->upper} - not_multiplied_range;
   // Case 1: `not_multiplied` does not cross a multiple of `|gcd|` at either
   // bound, so `multiplied * gcd` can be constrained directly to
-  // `[lower_diff.upper, upper_diff.lower]`.
-  if (llvm::divideCeilSigned(lower_diff.lower, abs_gcd) ==
-          llvm::divideCeilSigned(lower_diff.upper, abs_gcd) &&
-      upper_diff.FloorDiv(abs_gcd).IsPoint()) {
+  // `[lower_diff.upper, upper_diff.lower]`. An open bound stays open.
+  const bool lower_is_open = range->lower == kInt64Min;
+  const bool upper_is_open = range->upper == kInt64Max;
+  if ((lower_is_open || IsExactPoint((-lower_diff).FloorDiv(abs_gcd))) &&
+      (upper_is_open || IsExactPoint(upper_diff.FloorDiv(abs_gcd)))) {
     *add = multiplied * multiplier_gcd;
-    *range = Interval{lower_diff.upper, upper_diff.lower};
+    *range = Interval{lower_is_open ? kInt64Min : lower_diff.upper,
+                      upper_is_open ? kInt64Max : upper_diff.lower};
     return true;
   }
 
@@ -797,16 +859,27 @@ bool SymbolicExprSimplifier::SimplifyAddConstraint(SymbolicExpr* add,
   // `mul_val = q_min * |gcd|` is feasible, so decompose into
   // `multiplied * gcd == mul_val` and a remainder constraint on
   // `not_multiplied`.
+  if (!feasible_multiplied.IsFeasible()) {
+    *range = Interval{0, -1};
+    return true;
+  }
+  if (IsSaturated(feasible_multiplied.lower) ||
+      IsSaturated(feasible_multiplied.upper)) {
+    return false;
+  }
   int64_t q_min = llvm::divideCeilSigned(feasible_multiplied.lower, abs_gcd);
   int64_t q_max = llvm::divideFloorSigned(feasible_multiplied.upper, abs_gcd);
-  if (!feasible_multiplied.IsFeasible() || q_min > q_max) {
+  if (q_min > q_max) {
     *range = Interval{0, -1};
     return true;
   }
   if (q_min == q_max) {
     int64_t mul_val = q_min * abs_gcd;
     SymbolicExpr rem_expr = not_multiplied;
-    Interval rem_range{range->lower - mul_val, range->upper - mul_val};
+    Interval rem_range = *range - Interval{mul_val, mul_val};
+    if (LosesExactEnd(*range, rem_range)) {
+      return false;
+    }
     SimplifyConstraintRange(&rem_expr, &rem_range);
     pending_constraints_.push_back({rem_expr, rem_range});
     *add = multiplied * multiplier_gcd;
@@ -832,34 +905,40 @@ bool SymbolicExprSimplifier::SimplifyConstraintRangeOnce(SymbolicExpr* expr,
       SymbolicExpr lhs = expr->GetLHS();
       CHECK(lhs);
       auto rhs_range = range_evaluator_->ComputeExpressionRange(expr->GetRHS());
-      if (!rhs_range.IsPoint()) {
+      if (!IsExactPoint(rhs_range) || rhs_range.lower == 0) {
         return false;
       }
       int64_t rhs_cst = rhs_range.lower;
+      // For a negative `rhs_cst`, the negated range must keep all ends.
+      if (rhs_cst < 0 && -(-*range) != *range) {
+        return false;
+      }
       switch (expr->GetType()) {
         case SymbolicExprType::kMul: {
           int64_t factor = rhs_cst;
           if (factor < 0) {
             factor *= -1;
-            range->lower *= -1;
-            range->upper *= -1;
-            std::swap(range->lower, range->upper);
+            *range = -*range;
           }
-          range->lower = llvm::divideCeilSigned(range->lower, factor);
-          range->upper = llvm::divideFloorSigned(range->upper, factor);
+          if (range->lower != kInt64Min) {
+            range->lower = llvm::divideCeilSigned(range->lower, factor);
+          }
+          if (range->upper != kInt64Max) {
+            range->upper = llvm::divideFloorSigned(range->upper, factor);
+          }
           *expr = lhs;
           return true;
         }
         case SymbolicExprType::kFloorDiv: {
-          int64_t divisor = rhs_cst;
-          if (divisor < 0) {
-            divisor *= -1;
-            range->lower *= -1;
-            range->upper *= -1;
-            std::swap(range->lower, range->upper);
+          Interval quotient = rhs_cst < 0 ? -*range : *range;
+          Interval divisor = rhs_cst < 0 ? -rhs_range : rhs_range;
+          constexpr Interval kOne{1, 1};
+          Interval scaled{(quotient * divisor).lower,
+                          ((quotient + kOne) * divisor - kOne).upper};
+          if (LosesExactEnd(quotient, scaled)) {
+            return false;
           }
-          range->lower *= divisor;
-          range->upper = (range->upper + 1) * divisor - 1;
+          *range = scaled;
           *expr = lhs;
           return true;
         }
@@ -871,11 +950,12 @@ bool SymbolicExprSimplifier::SimplifyConstraintRangeOnce(SymbolicExpr* expr,
   }
 }
 
-// Repeatedly simplifies the range of the constraint.
+// Repeatedly simplifies the range of the constraint. Stops if the range becomes
+// empty, because the expression does not change then.
 bool SymbolicExprSimplifier::SimplifyConstraintRange(SymbolicExpr* expr,
                                                      Interval* range) {
   bool is_simplified = false;
-  while (SimplifyConstraintRangeOnce(expr, range)) {
+  while (range->IsFeasible() && SimplifyConstraintRangeOnce(expr, range)) {
     is_simplified = true;
   }
   return is_simplified;
@@ -1204,10 +1284,11 @@ bool IndexingMap::ConstraintsSatisfied(
     return false;
   }
   for (auto& [expr, range] : constraints_) {
-    int64_t expr_value =
-        ReplaceDimsAndSymbols(expr, dim_const_exprs, symbol_const_exprs)
-            .GetValue();
-    if (expr_value < range.lower || expr_value > range.upper) {
+    SymbolicExpr value =
+        ReplaceDimsAndSymbols(expr, dim_const_exprs, symbol_const_exprs);
+    // An overflow can leave the value non-constant.
+    if (value.GetType() != SymbolicExprType::kConstant ||
+        !range.Contains(value.GetValue())) {
       return false;
     }
   }
@@ -1291,7 +1372,12 @@ Interval RangeEvaluator::ComputeExpressionRange(SymbolicExpr expr) {
       break;
     case SymbolicExprType::kMod: {
       CHECK(rhs.IsPoint()) << "RHS of mod must be a constant";
-      int64_t m = rhs.lower;
+      CHECK_NE(rhs.lower, 0) << "Modulo by zero";
+      if (!IsExactPoint(rhs)) {
+        result = {0, kInt64Max};
+        break;
+      }
+      int64_t m = std::abs(rhs.lower);
       if (0 <= lhs.lower && lhs.upper < m) {
         result = lhs;
       } else {
@@ -1301,11 +1387,9 @@ Interval RangeEvaluator::ComputeExpressionRange(SymbolicExpr expr) {
     }
     case SymbolicExprType::kFloorDiv: {
       CHECK(rhs.IsPoint()) << "RHS of floor_div must be a constant";
-      int64_t d = rhs.lower;
-      // TODO(jreiffers): Implement saturating semantics.
-      int64_t a = llvm::divideFloorSigned(lhs.lower, d);
-      int64_t b = llvm::divideFloorSigned(lhs.upper, d);
-      result = {std::min(a, b), std::max(a, b)};
+      CHECK_NE(rhs.lower, 0) << "Division by zero";
+      result = IsExactPoint(rhs) ? lhs.FloorDiv(rhs.lower)
+                                 : Interval{kInt64Min, kInt64Max};
       break;
     }
     case SymbolicExprType::kMin:
@@ -1314,8 +1398,14 @@ Interval RangeEvaluator::ComputeExpressionRange(SymbolicExpr expr) {
     case SymbolicExprType::kMax:
       result = lhs.max(rhs);
       break;
+    case SymbolicExprType::kCeilDiv:
+      // Canonicalization rewrites `ceildiv` by a constant, unless it overflows.
+      CHECK(rhs.IsPoint()) << "RHS of ceil_div must be a constant";
+      CHECK_NE(rhs.lower, 0) << "Division by zero";
+      result = IsExactPoint(rhs) ? -((-lhs).FloorDiv(rhs.lower))
+                                 : Interval{kInt64Min, kInt64Max};
+      break;
     default:
-      // We don't use ceildiv, so we don't support it.
       LOG(FATAL) << "Unsupported expression type: "
                  << static_cast<int>(expr.GetType());
   }
@@ -1510,7 +1600,8 @@ SymbolicExprSimplifier::SplitSumByGcd(SymbolicExpr sum) {
   std::optional<int64_t> multiplier_gcd = std::nullopt;
   SymbolicExpr no_multiplier = zero_;
   VisitSummands(sum, [&](SymbolicExpr expr) {
-    if (auto multiplier = GetConstantRhs(expr, SymbolicExprType::kMul)) {
+    if (auto multiplier = GetConstantRhs(expr, SymbolicExprType::kMul);
+        multiplier && *multiplier != 0) {
       if (multiplier_gcd.has_value()) {
         multiplier_gcd = std::gcd(*multiplier_gcd, *multiplier);
       } else {
@@ -1520,7 +1611,9 @@ SymbolicExprSimplifier::SplitSumByGcd(SymbolicExpr sum) {
   });
 
   // If nothing had a multiplier, or the GCD was 1, there's nothing to split.
-  if (multiplier_gcd.value_or(1) == 1) {
+  // The other rewrites do not accept a saturated factor, for example the GCD of
+  // `INT64_MIN + 1` with itself.
+  if (multiplier_gcd.value_or(1) == 1 || IsSaturated(*multiplier_gcd)) {
     return {zero_, 1, sum};
   }
 
@@ -1832,7 +1925,9 @@ bool IndexingMap::MergeModConstraints() {
     llvm::MapVector<int64_t, llvm::SmallVector<SymbolicExpr, 2>> mod_groups;
     for (const auto& binop : binops) {
       Interval mod_result = constraints_[binop];
-      if (mod_result.IsPoint()) {
+      Interval divisor = range_evaluator.ComputeExpressionRange(binop.GetRHS());
+      if (IsExactPoint(mod_result) && IsExactPoint(divisor) &&
+          divisor.lower > 0) {
         mod_groups[mod_result.lower].push_back(binop);
       }
     }
@@ -1850,10 +1945,18 @@ bool IndexingMap::MergeModConstraints() {
     for (const auto& [res, ops] : mod_groups) {
       // Calculate least common multiple for the divisors.
       int64_t div = 1;
+      bool overflow = false;
       for (const auto& op : ops) {
         int64_t rhs_value =
             range_evaluator.ComputeExpressionRange(op.GetRHS()).lower;
-        div = std::lcm(div, rhs_value);
+        overflow |=
+            llvm::MulOverflow(div, rhs_value / std::gcd(div, rhs_value), div);
+        if (overflow) {
+          break;
+        }
+      }
+      if (overflow) {
+        continue;
       }
       // Replace multiple constraints with a merged one.
       if (ops.size() > 1) {
@@ -1869,10 +1972,20 @@ bool IndexingMap::MergeModConstraints() {
       // reaching a "sharp limit".
       if (interval_to_update != nullptr) {
         Interval old = *interval_to_update;
-        const int64_t lo =
-            old.lower + llvm::mod(res - llvm::mod(old.lower, div), div);
-        const int64_t hi =
-            old.upper - llvm::mod(llvm::mod(old.upper, div) - res, div);
+        // An end stays as it is if it is open or if the new value overflows.
+        int64_t lo = old.lower;
+        int64_t hi = old.upper;
+        int64_t diff = 0;
+        if (old.lower != kInt64Min &&
+            (llvm::SubOverflow(res, llvm::mod(old.lower, div), diff) ||
+             llvm::AddOverflow(old.lower, llvm::mod(diff, div), lo))) {
+          lo = old.lower;
+        }
+        if (old.upper != kInt64Max &&
+            (llvm::SubOverflow(llvm::mod(old.upper, div), res, diff) ||
+             llvm::SubOverflow(old.upper, llvm::mod(diff, div), hi))) {
+          hi = old.upper;
+        }
         if (lo > hi) {
           ResetToKnownEmpty();
           return true;
@@ -1994,7 +2107,7 @@ bool IndexingMap::RescaleSymbols() {
   llvm::DenseMap<SymbolicExpr, SymbolicExpr> to_replace;
 
   for (const auto& [expr, range] : constraints_) {
-    if (range.lower != range.upper) {
+    if (!IsExactPoint(range)) {
       continue;
     }
     auto shift_value = range.lower;
@@ -2031,13 +2144,27 @@ bool IndexingMap::RescaleSymbols() {
       continue;
     }
 
-    to_replace[symbol_expr] = constant_expr * symbol_expr + shift_value;
-    to_delete.insert(expr);
-
     auto& symbol_range =
         range_vars_[GetSymbolIndex(symbol_expr, GetDimensionCount())].bounds;
-    symbol_range.lower = (symbol_range.lower - shift_value) / scaling_factor;
-    symbol_range.upper = (symbol_range.upper - shift_value) / scaling_factor;
+    Interval shifted = symbol_range - Interval{shift_value, shift_value};
+    if (LosesExactEnd(symbol_range, shifted)) {
+      continue;
+    }
+    // An open bound stays open.
+    if (shifted.lower != kInt64Min) {
+      shifted.lower = llvm::divideCeilSigned(shifted.lower, scaling_factor);
+    }
+    if (shifted.upper != kInt64Max) {
+      shifted.upper = llvm::divideFloorSigned(shifted.upper, scaling_factor);
+    }
+    if (!shifted.IsFeasible()) {
+      ResetToKnownEmpty();
+      return true;
+    }
+    symbol_range = shifted;
+
+    to_replace[symbol_expr] = constant_expr * symbol_expr + shift_value;
+    to_delete.insert(expr);
   }
 
   if (to_delete.empty()) {
