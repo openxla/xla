@@ -58,9 +58,9 @@ bazel_dep(name = "rules_ml_toolchain")
 # echo "sha256-${HASH}"
 archive_override(
     module_name = "rules_ml_toolchain",
-    integrity = "sha512-iSQCObe6cCQsGAVgGGCToq9yfABIZgCIBZSu0oR3JPzQbHzCYJH1E1oQ36qUiGqs2GaRW3UmRtF2SnyuFon/sA==",
-    strip_prefix = "rules_ml_toolchain-685d0cf7b5d3eb068bbc4877e259e8801e9e9dc2",
-    urls = ["https://github.com/google-ml-infra/rules_ml_toolchain/archive/685d0cf7b5d3eb068bbc4877e259e8801e9e9dc2.tar.gz"],
+    integrity = "sha256-GbCXQ5QZccqfF4Rz11wyBgPw8Nk6GFhxmGL7qac0Wbc=",
+    strip_prefix = "rules_ml_toolchain-353654764ca6468093834c9ed900d6b64bf9a52c",
+    urls = ["https://github.com/google-ml-infra/rules_ml_toolchain/archive/353654764ca6468093834c9ed900d6b64bf9a52c.tar.gz"],
 )
 
 # TODO: Upstream the patch?
@@ -352,7 +352,7 @@ use_repo(local_clang_configure, "local_config_clang")
 rocm_configure = use_extension("//third_party/extensions:rocm_configure.bzl", "rocm_configure_ext")
 use_repo(rocm_configure, "local_config_rocm")
 
-# Sets up the ROCm distribution from ML_TOOLCHAIN_HIPCC_ROCM_DISTRO_URL/HASH or ROCM_PATH.
+# Sets up the ROCm distribution from ROCM_DISTRO_URL/HASH or ROCM_PATH.
 rocm_hermetic = use_extension("@rules_ml_toolchain//extensions:rocm_hermetic_download.bzl", "rocm_hermetic_download_ext")
 use_repo(rocm_hermetic, "config_rocm_hipcc", "rocm_hermetic_dist")
 

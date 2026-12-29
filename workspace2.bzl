@@ -184,9 +184,8 @@ def _tf_toolchains():
     tensorrt_configure(name = "local_config_tensorrt")
     python_configure(name = "local_config_python")
 
-    # Without url and sha256 or rocm_path this is an empty distribution; ROCm
-    # builds are only supported with Bzlmod, where rocm_hermetic_download_ext
-    # reads them from the environment.
+    # Uses ROCM_PATH or downloads ROCM_DISTRO_URL, which has a default; ROCm
+    # builds are only supported with Bzlmod.
     rocm_hermetic_download(name = "rocm_hermetic_dist")
     rocm_configure(
         name = "local_config_rocm",
