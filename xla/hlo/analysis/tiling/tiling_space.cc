@@ -617,6 +617,16 @@ const Shape& GetFirstShape(const HloInstruction* instr, int64_t index) {
 
 // Propagate dimensions from get-tuple-element to its operand.
 void TilingSpace::ProcessGetTupleElement(const HloInstruction& hlo) {
+  if (const auto* scan = DynCast<HloScanInstruction>(hlo.operand(0))) {
+    const int64_t num_outputs =
+        static_cast<int64_t>(scan->shape().tuple_shapes().size()) -
+        scan->num_carries();
+    if (hlo.tuple_index() >= num_outputs) {
+      // Carries do not have the scan dimension, so their dimensions do not map
+      // to the dimensions of the scan outputs.
+      return;
+    }
+  }
   const int64_t offset =
       GetResultDimensionOffset(*hlo.operand(0), hlo.tuple_index());
   for (int64_t i = 0; i < hlo.shape().dimensions().size(); ++i) {
