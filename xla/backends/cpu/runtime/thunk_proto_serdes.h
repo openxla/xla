@@ -16,8 +16,10 @@ limitations under the License.
 #ifndef XLA_BACKENDS_CPU_RUNTIME_THUNK_PROTO_SERDES_H_
 #define XLA_BACKENDS_CPU_RUNTIME_THUNK_PROTO_SERDES_H_
 
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -27,6 +29,7 @@ limitations under the License.
 #include "xla/backends/cpu/runtime/serdes_base.h"
 #include "xla/backends/cpu/runtime/thunk.h"
 #include "xla/backends/cpu/runtime/thunk.pb.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/runtime/resource_use.h"
 #include "xla/service/buffer_allocation.h"
@@ -67,12 +70,26 @@ class ThunkSequenceSerDesProtobuf : public SerDesBase<ThunkSequence> {
   const std::vector<std::shared_ptr<Resource>>* parent_resources_;
 };
 
+// Per-call HLO state shared across nested thunk sequences during a single
+// `ThunkSequenceSerDesProtobuf::FromProto` call. `computations_by_id` is
+// populated lazily by thunk deserializers that resolve instructions by unique
+// ID, keeping `thunk_proto_serdes_impl` from traversing `HloModule` and
+// avoiding work for sequences without such thunks.
+struct HloDeserializationContext {
+  const HloModule* hlo_module = nullptr;
+  // Keyed by `HloComputation::unique_id()`. Values are non-const because
+  // `HloComputation::GetInstructionWithLocalId` is non-const.
+  std::optional<absl::flat_hash_map<int64_t, HloComputation*>>
+      computations_by_id;
+};
+
 // Registry for Thunk serialization/deserialization.
 class ThunkSerDesRegistry {
  public:
   using ToProtoFn = std::function<absl::Status(const Thunk&, ThunkProto&)>;
   using FromProtoFn = std::function<absl::StatusOr<std::unique_ptr<Thunk>>(
-      const ThunkProto&, const std::vector<BufferAllocation>&, const HloModule*,
+      const ThunkProto&, const std::vector<BufferAllocation>&,
+      HloDeserializationContext&,
       const std::vector<std::shared_ptr<Resource>>*)>;
 
   static ThunkSerDesRegistry& Get();

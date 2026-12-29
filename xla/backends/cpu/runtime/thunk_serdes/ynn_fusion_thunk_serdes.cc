@@ -16,12 +16,12 @@ limitations under the License.
 #include "xla/backends/cpu/runtime/thunk_serdes/ynn_fusion_thunk_serdes.h"
 
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <utility>
 #include <vector>
 
 #include "absl/base/casts.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
@@ -76,10 +76,34 @@ absl::Status YnnFusionThunkToProto(const Thunk& thunk, ThunkProto& proto) {
   return absl::OkStatus();
 }
 
+const HloInstruction* FindInstructionByUniqueId(
+    HloDeserializationContext& hlo_context, int64_t instruction_id) {
+  const HloModule* hlo_module = hlo_context.hlo_module;
+  const int32_t parent_id = HloInstruction::CalculateParentId(instruction_id);
+  const int32_t local_id = HloInstruction::CalculateLocalId(instruction_id);
+  if (hlo_module->has_entry_computation() &&
+      hlo_module->entry_computation()->unique_id() == parent_id) {
+    return hlo_module->entry_computation()->GetInstructionWithLocalId(local_id);
+  }
+  if (!hlo_context.computations_by_id.has_value()) {
+    absl::flat_hash_map<int64_t, HloComputation*>& index =
+        hlo_context.computations_by_id.emplace();
+    index.reserve(hlo_module->computation_count());
+    for (HloComputation* computation : hlo_module->computations()) {
+      index.try_emplace(computation->unique_id(), computation);
+    }
+  }
+  auto it = hlo_context.computations_by_id->find(parent_id);
+  if (it == hlo_context.computations_by_id->end()) {
+    return nullptr;
+  }
+  return it->second->GetInstructionWithLocalId(local_id);
+}
+
 absl::StatusOr<std::unique_ptr<Thunk>> YnnFusionThunkFromProto(
     const ThunkProto& proto,
     const std::vector<BufferAllocation>& buffer_allocations,
-    const HloModule* hlo_module,
+    HloDeserializationContext& hlo_context,
     const std::vector<std::shared_ptr<Resource>>* resources) {
   const YnnFusionThunkProto& ynn_fusion_proto = proto.ynn_fusion_thunk();
 
@@ -89,21 +113,13 @@ absl::StatusOr<std::unique_ptr<Thunk>> YnnFusionThunkFromProto(
 
   ABSL_ASSIGN_OR_RETURN(Thunk::Info info, ThunkInfoFromProto(proto.info()));
 
-  if (hlo_module == nullptr) {
+  if (hlo_context.hlo_module == nullptr) {
     return Internal(
         "HLO module is required for YnnFusionThunk deserialization");
   }
 
-  const HloInstruction* hlo = std::invoke([&]() -> const HloInstruction* {
-    for (const HloComputation* computation : hlo_module->computations()) {
-      for (const HloInstruction* instruction : computation->instructions()) {
-        if (instruction->unique_id() == ynn_fusion_proto.instruction_id()) {
-          return instruction;
-        }
-      }
-    }
-    return nullptr;
-  });
+  const HloInstruction* hlo =
+      FindInstructionByUniqueId(hlo_context, ynn_fusion_proto.instruction_id());
 
   if (hlo == nullptr) {
     return Internal(

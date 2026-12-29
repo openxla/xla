@@ -13,6 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 
+load("//xla:xla.default.bzl", "xla_cc_test")
 load("//xla/tsl:tsl.bzl", "internal_visibility", "tsl_copts")
 load("//xla/tsl/mkl:build_defs.bzl", "if_onednn_async")
 load("//xla/tsl/mkl:graph.bzl", "onednn_cc_test")
@@ -42,7 +43,6 @@ cc_library(
         "//xla/backends/cpu/runtime:thunk_proto_cc",
         "//xla/backends/cpu/runtime:thunk_proto_serdes_impl",
         "//xla/backends/cpu/runtime:thunk_proto_serdes_utils",
-        "//xla/hlo/ir:hlo",
         "//xla/runtime:resource_use",
         "//xla/service:buffer_allocation",
         "//xla/tsl/platform:errors",
@@ -67,7 +67,6 @@ cc_library(
         "//xla/backends/cpu/runtime:thunk_proto_cc",
         "//xla/backends/cpu/runtime:thunk_proto_serdes_impl",
         "//xla/backends/cpu/runtime:thunk_proto_serdes_utils",
-        "//xla/hlo/ir:hlo",
         "//xla/runtime:resource_use",
         "//xla/service:buffer_allocation",
         "//xla/tsl/platform:errors",
@@ -92,7 +91,6 @@ cc_library(
         "//xla/backends/cpu/runtime:thunk_proto_cc",
         "//xla/backends/cpu/runtime:thunk_proto_serdes_impl",
         "//xla/backends/cpu/runtime:thunk_proto_serdes_utils",
-        "//xla/hlo/ir:hlo",
         "//xla/runtime:resource_use",
         "//xla/service:buffer_allocation",
         "//xla/tsl/platform:errors",
@@ -129,6 +127,7 @@ cc_library(
         "//xla/tsl/platform:errors",
         "//xla/tsl/platform:statusor",
         "@com_google_absl//absl/base",
+        "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/functional:any_invocable",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
@@ -138,6 +137,41 @@ cc_library(
         "@tsl//tsl/platform:casts",
     ],
     alwayslink = 1,
+)
+
+xla_cc_test(
+    name = "ynn_fusion_thunk_serdes_test",
+    srcs = ["ynn_fusion_thunk_serdes_test.cc"],
+    deps = [
+        ":ynn_fusion_thunk_serdes",
+        "//xla:literal",
+        "//xla:literal_util",
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
+        "//xla/backends/cpu/runtime:buffer_allocations",
+        "//xla/backends/cpu/runtime:call_thunk",
+        "//xla/backends/cpu/runtime:conditional_thunk",
+        "//xla/backends/cpu/runtime:thunk",
+        "//xla/backends/cpu/runtime:thunk_proto_cc",
+        "//xla/backends/cpu/runtime:thunk_proto_serdes_impl",
+        "//xla/backends/cpu/runtime:thunk_testlib",
+        "//xla/backends/cpu/runtime:while_thunk",
+        "//xla/backends/cpu/runtime/ynnpack:ynn_fusion_thunk",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/parser:hlo_parser",
+        "//xla/runtime:resource_use",
+        "//xla/service:buffer_allocation",
+        "//xla/tsl/concurrency:async_value",
+        "//xla/tsl/platform:env",
+        "@com_google_absl//absl/base",
+        "@com_google_absl//absl/base:no_destructor",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
 )
 
 cc_library(
@@ -157,7 +191,6 @@ cc_library(
         "//xla/backends/cpu/runtime:thunk_proto_serdes_impl",
         "//xla/backends/cpu/runtime:thunk_proto_serdes_utils",
         "//xla/core/collectives:reduction_kind",
-        "//xla/hlo/ir:hlo",
         "//xla/runtime:resource_use",
         "//xla/service:buffer_allocation",
         "//xla/tsl/platform:errors",
@@ -185,7 +218,6 @@ cc_library(
         "//xla/backends/cpu/runtime:thunk_proto_cc",
         "//xla/backends/cpu/runtime:thunk_proto_serdes_impl",
         "//xla/backends/cpu/runtime:thunk_proto_serdes_utils",
-        "//xla/hlo/ir:hlo",
         "//xla/runtime:resource_use",
         "//xla/service:buffer_allocation",
         "//xla/tsl/platform:errors",
@@ -272,7 +304,6 @@ cc_library(
         "//xla/backends/cpu/runtime:thunk_proto_cc",
         "//xla/backends/cpu/runtime:thunk_proto_serdes_impl",
         "//xla/backends/cpu/runtime:thunk_proto_serdes_utils",
-        "//xla/hlo/ir:hlo",
         "//xla/runtime:resource_use",
         "//xla/service:buffer_allocation",
         "//xla/tsl/platform:errors",

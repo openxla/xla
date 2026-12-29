@@ -40,7 +40,6 @@ limitations under the License.
 #include "xla/backends/cpu/runtime/thunk_proto_serdes.h"
 #include "xla/backends/cpu/runtime/thunk_proto_serdes_utils.h"
 #include "xla/core/collectives/reduction_kind.h"
-#include "xla/hlo/ir/hlo_module.h"
 #include "xla/runtime/resource_use.h"
 #include "xla/service/buffer_allocation.h"
 #include "xla/tsl/platform/errors.h"
@@ -376,7 +375,7 @@ absl::StatusOr<std::unique_ptr<ReduceScatterThunk>> ReduceScatterThunkFromProto(
 absl::StatusOr<std::unique_ptr<Thunk>> CollectiveThunkFromProto(
     const ThunkProto& proto,
     const std::vector<BufferAllocation>& buffer_allocations,
-    const HloModule* hlo_module,
+    HloDeserializationContext& hlo_context,
     const std::vector<std::shared_ptr<Resource>>* resources) {
   if (resources == nullptr) {
     return Internal("CollectiveThunk serdes requires resources.");

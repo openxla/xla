@@ -185,30 +185,30 @@ class ThunkSerDesProtobuf : public SerDesBase<Thunk> {
  public:
   // Buffer allocations and resources are not needed for serialization.
   explicit ThunkSerDesProtobuf(
-      const HloModule* hlo_module = nullptr,
+      HloDeserializationContext* hlo_context = nullptr,
       const std::vector<BufferAllocation>* buffer_allocations = nullptr,
       const std::vector<std::shared_ptr<Resource>>* thunk_resources = nullptr);
   absl::StatusOr<std::string> Serialize(const Thunk& thunk) override;
   absl::StatusOr<std::unique_ptr<Thunk>> Deserialize(
       const std::string& serialized) override;
-
- protected:
-  absl::StatusOr<ThunkProto> ToProto(const Thunk& thunk) const;
   absl::StatusOr<std::unique_ptr<Thunk>> FromProto(
       const ThunkProto& proto) const;
 
+ protected:
+  absl::StatusOr<ThunkProto> ToProto(const Thunk& thunk) const;
+
  private:
-  const HloModule* hlo_module_;
+  HloDeserializationContext* hlo_context_;
   const std::vector<BufferAllocation>* buffer_allocations_;
 
   const std::vector<std::shared_ptr<Resource>>* thunk_resources_;
 };
 
 ThunkSerDesProtobuf::ThunkSerDesProtobuf(
-    const HloModule* hlo_module,
+    HloDeserializationContext* hlo_context,
     const std::vector<BufferAllocation>* buffer_allocations,
     const std::vector<std::shared_ptr<Resource>>* thunk_resources)
-    : hlo_module_(hlo_module),
+    : hlo_context_(hlo_context),
       buffer_allocations_(buffer_allocations),
       thunk_resources_(thunk_resources) {}
 
@@ -537,16 +537,19 @@ absl::StatusOr<ThunkProto> ThunkSerDesProtobuf::ToProto(
   return proto;
 }
 
+static absl::StatusOr<std::unique_ptr<ThunkSequence>> ThunkSequenceFromProto(
+    const ThunkSequenceProto& proto, HloDeserializationContext& hlo_context,
+    const std::vector<BufferAllocation>* buffer_allocations,
+    const std::vector<std::shared_ptr<Resource>>* parent_resources);
+
 static absl::StatusOr<std::unique_ptr<CallThunk>> CallThunkFromProto(
-    const ThunkProto& proto, const HloModule* hlo_module,
+    const ThunkProto& proto, HloDeserializationContext& hlo_context,
     const std::vector<BufferAllocation>* buffer_allocations,
     const std::vector<std::shared_ptr<Resource>>* thunk_resources) {
-  ThunkSequenceSerDesProtobuf thunk_sequence_serdes(
-      hlo_module, buffer_allocations, thunk_resources);
-
   ABSL_ASSIGN_OR_RETURN(
       std::unique_ptr<ThunkSequence> call_sequence,
-      thunk_sequence_serdes.FromProto(proto.call_thunk().called_sequence()));
+      ThunkSequenceFromProto(proto.call_thunk().called_sequence(), hlo_context,
+                             buffer_allocations, thunk_resources));
   ABSL_ASSIGN_OR_RETURN(Thunk::Info info, ThunkInfoFromProto(proto.info()));
 
   return CallThunk::Create(std::move(info), std::move(*call_sequence));
@@ -554,18 +557,16 @@ static absl::StatusOr<std::unique_ptr<CallThunk>> CallThunkFromProto(
 
 static absl::StatusOr<std::unique_ptr<ConditionalThunk>>
 ConditionalThunkFromProto(
-    const ThunkProto& proto, const HloModule* hlo_module,
+    const ThunkProto& proto, HloDeserializationContext& hlo_context,
     const std::vector<BufferAllocation>* buffer_allocations,
     const std::vector<std::shared_ptr<Resource>>* thunk_resources) {
-  ThunkSequenceSerDesProtobuf thunk_sequence_serdes(
-      hlo_module, buffer_allocations, thunk_resources);
-
   std::vector<ThunkSequence> branch_sequences;
   for (const ThunkSequenceProto& branch_sequence_proto :
        proto.conditional_thunk().branch_sequences()) {
     ABSL_ASSIGN_OR_RETURN(
         std::unique_ptr<ThunkSequence> branch_sequence,
-        thunk_sequence_serdes.FromProto(branch_sequence_proto));
+        ThunkSequenceFromProto(branch_sequence_proto, hlo_context,
+                               buffer_allocations, thunk_resources));
     branch_sequences.push_back(std::move(*branch_sequence));
   }
   ABSL_ASSIGN_OR_RETURN(Thunk::Info info, ThunkInfoFromProto(proto.info()));
@@ -807,18 +808,17 @@ static absl::StatusOr<std::unique_ptr<TopKThunk>> TopKThunkFromProto(
 }
 
 static absl::StatusOr<std::unique_ptr<WhileThunk>> WhileThunkFromProto(
-    const ThunkProto& proto, const HloModule* hlo_module,
+    const ThunkProto& proto, HloDeserializationContext& hlo_context,
     const std::vector<BufferAllocation>* buffer_allocations,
     const std::vector<std::shared_ptr<Resource>>* thunk_resources) {
-  ThunkSequenceSerDesProtobuf thunk_sequence_serdes(
-      hlo_module, buffer_allocations, thunk_resources);
-
   ABSL_ASSIGN_OR_RETURN(
       std::unique_ptr<ThunkSequence> cond_sequence,
-      thunk_sequence_serdes.FromProto(proto.while_thunk().cond_sequence()));
+      ThunkSequenceFromProto(proto.while_thunk().cond_sequence(), hlo_context,
+                             buffer_allocations, thunk_resources));
   ABSL_ASSIGN_OR_RETURN(
       std::unique_ptr<ThunkSequence> body_sequence,
-      thunk_sequence_serdes.FromProto(proto.while_thunk().body_sequence()));
+      ThunkSequenceFromProto(proto.while_thunk().body_sequence(), hlo_context,
+                             buffer_allocations, thunk_resources));
 
   ABSL_ASSIGN_OR_RETURN(Thunk::Info info, ThunkInfoFromProto(proto.info()));
 
@@ -882,6 +882,7 @@ static absl::StatusOr<std::unique_ptr<RngSeedThunk>> RngSeedThunkFromProto(
 
 absl::StatusOr<std::unique_ptr<Thunk>> ThunkSerDesProtobuf::FromProto(
     const ThunkProto& proto) const {
+  CHECK(hlo_context_ != nullptr);
   CHECK(buffer_allocations_ != nullptr);
   CHECK(thunk_resources_ != nullptr);
   ABSL_ASSIGN_OR_RETURN(Thunk::Kind kind, ProtoThunkToThunkKind(proto));
@@ -895,17 +896,17 @@ absl::StatusOr<std::unique_ptr<Thunk>> ThunkSerDesProtobuf::FromProto(
 
   auto from_proto_fn_or = ThunkSerDesRegistry::Get().GetFromProtoFn(kind);
   if (from_proto_fn_or.ok()) {
-    return (*from_proto_fn_or)(proto, *buffer_allocations_, hlo_module_,
+    return (*from_proto_fn_or)(proto, *buffer_allocations_, *hlo_context_,
                                thunk_resources_);
   }
 
   switch (kind) {
     case Thunk::Kind::kCall:
-      return CallThunkFromProto(proto, hlo_module_, buffer_allocations_,
+      return CallThunkFromProto(proto, *hlo_context_, buffer_allocations_,
                                 thunk_resources_);
     case Thunk::Kind::kConditional:
-      return ConditionalThunkFromProto(proto, hlo_module_, buffer_allocations_,
-                                       thunk_resources_);
+      return ConditionalThunkFromProto(proto, *hlo_context_,
+                                       buffer_allocations_, thunk_resources_);
     case Thunk::Kind::kInfeed:
       return InfeedThunkFromProto(proto, *buffer_allocations_);
     case Thunk::Kind::kKernel:
@@ -920,7 +921,7 @@ absl::StatusOr<std::unique_ptr<Thunk>> ThunkSerDesProtobuf::FromProto(
     case Thunk::Kind::kTopK:
       return TopKThunkFromProto(proto, *buffer_allocations_);
     case Thunk::Kind::kWhile:
-      return WhileThunkFromProto(proto, hlo_module_, buffer_allocations_,
+      return WhileThunkFromProto(proto, *hlo_context_, buffer_allocations_,
                                  thunk_resources_);
     case Thunk::Kind::kPartitionId:
       return PartitionIdThunkFromProto(proto, *buffer_allocations_);
@@ -962,7 +963,8 @@ ThunkSequenceSerDesProtobuf::Deserialize(const std::string& serialized) {
 
 absl::StatusOr<ThunkSequenceProto> ThunkSequenceSerDesProtobuf::ToProto(
     const ThunkSequence& thunk_sequence) const {
-  ThunkSerDesProtobuf thunk_serdes(hlo_module_, buffer_allocations_);
+  ThunkSerDesProtobuf thunk_serdes(/*hlo_context=*/nullptr,
+                                   buffer_allocations_);
   ThunkSequenceProto proto;
   proto.mutable_thunks()->Reserve(thunk_sequence.size());
 
@@ -1030,8 +1032,10 @@ static absl::StatusOr<std::shared_ptr<Resource>> GetOrCreateResourceFromProto(
   return CreateResourceFromProto(proto);
 }
 
-absl::StatusOr<std::unique_ptr<ThunkSequence>>
-ThunkSequenceSerDesProtobuf::FromProto(const ThunkSequenceProto& proto) const {
+static absl::StatusOr<std::unique_ptr<ThunkSequence>> ThunkSequenceFromProto(
+    const ThunkSequenceProto& proto, HloDeserializationContext& hlo_context,
+    const std::vector<BufferAllocation>* buffer_allocations,
+    const std::vector<std::shared_ptr<Resource>>* parent_resources) {
   auto thunk_sequence = std::make_unique<ThunkSequence>();
 
   // For every thunk we store a list of resources that are used by the thunk.
@@ -1042,7 +1046,7 @@ ThunkSequenceSerDesProtobuf::FromProto(const ThunkSequenceProto& proto) const {
     ABSL_ASSIGN_OR_RETURN(
         std::shared_ptr<Resource> resource,
         GetOrCreateResourceFromProto(resource_users_proto.resource(),
-                                     parent_resources_));
+                                     parent_resources));
     for (size_t user : resource_users_proto.thunk_indices()) {
       thunk_resources[user].push_back(resource);
     }
@@ -1050,13 +1054,20 @@ ThunkSequenceSerDesProtobuf::FromProto(const ThunkSequenceProto& proto) const {
 
   size_t thunk_index = 0;
   for (const ThunkProto& thunk_proto : proto.thunks()) {
-    ThunkSerDesProtobuf thunk_serdes(hlo_module_, buffer_allocations_,
+    ThunkSerDesProtobuf thunk_serdes(&hlo_context, buffer_allocations,
                                      &thunk_resources[thunk_index++]);
     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<Thunk> thunk,
                           thunk_serdes.FromProto(thunk_proto));
     thunk_sequence->push_back(std::move(thunk));
   }
   return thunk_sequence;
+}
+
+absl::StatusOr<std::unique_ptr<ThunkSequence>>
+ThunkSequenceSerDesProtobuf::FromProto(const ThunkSequenceProto& proto) const {
+  HloDeserializationContext hlo_context{hlo_module_};
+  return ThunkSequenceFromProto(proto, hlo_context, buffer_allocations_,
+                                parent_resources_);
 }
 
 }  // namespace xla::cpu
