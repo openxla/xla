@@ -22,7 +22,8 @@ namespace xla::gpu {
 
 // Returns true if the current build includes a CUBIN or policy-compatible PTX
 // entry for CUB sort kernels targeting `cc`.
-bool IsCubSortTargetCompiled(const stream_executor::CudaComputeCapability& cc);
+bool IsCubSortTargetCompiled(
+    const stream_executor::DeviceCudaComputeCapability& cc);
 
 }  // namespace xla::gpu
 
