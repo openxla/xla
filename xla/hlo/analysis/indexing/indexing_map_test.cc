@@ -19,6 +19,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -28,6 +29,8 @@ limitations under the License.
 #include <vector>
 
 #include "absl/hash/hash_testing.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/MapVector.h"
@@ -45,8 +48,26 @@ limitations under the License.
 namespace xla {
 namespace {
 
+using ::testing::_;
 using ::testing::AnyOf;
 using ::testing::ElementsAre;
+using ::testing::Pair;
+
+constexpr int64_t kInt64Min = std::numeric_limits<int64_t>::min();
+constexpr int64_t kInt64Max = std::numeric_limits<int64_t>::max();
+constexpr int64_t kTwoPow62 = int64_t{1} << 62;
+
+std::string ReplaceLargeConstants(absl::string_view str) {
+  return absl::StrReplaceAll(
+      str, {
+               {"{{INT64_MIN}}", absl::StrCat(kInt64Min)},
+               {"{{INT64_MAX}}", absl::StrCat(kInt64Max)},
+               {"{{INT64_MAX-2}}", absl::StrCat(kInt64Max - 2)},
+               {"{{2^62}}", absl::StrCat(kTwoPow62)},
+               {"{{2^62+1}}", absl::StrCat(kTwoPow62 + 1)},
+               {"{{2^62+6}}", absl::StrCat(kTwoPow62 + 6)},
+           });
+}
 
 class IndexingMapTest : public HloHardwareIndependentTestBase {
  public:
@@ -888,7 +909,7 @@ TEST_F(IndexingMapTest,
                           (d0)[s0] -> (d0),
                           domain:
                           d0 in [0, 99],
-                          s0 in [15, 35]
+                          s0 in [13, 33]
                         )"));
 }
 
@@ -2380,6 +2401,366 @@ TEST_F(IndexingMapTest, Simplify_DivAndModConstrainedMultiSummandTail) {
     d2 in [0, 3],
     d1 + d2 in [3, 3]
   )"));
+}
+
+TEST_F(IndexingMapTest, ConstraintsSatisfiedRejectsOverflow) {
+  constexpr int64_t kTwoPow40 = int64_t{1} << 40;
+  IndexingMap map = Parse(R"(
+    (d0) -> (d0), domain: d0 in [0, 1099511627776],
+    d0 * 1099511627776 in [0, 100])");
+  EXPECT_TRUE(map.ConstraintsSatisfied(
+      {CreateSymbolicConstant(0, &symbolic_expr_context_)}, {}));
+  // As `int64_t`, `2^40 * 2^40` wraps to 0.
+  EXPECT_FALSE(map.ConstraintsSatisfied(
+      {CreateSymbolicConstant(kTwoPow40, &symbolic_expr_context_)}, {}));
+}
+
+TEST_F(IndexingMapTest, SimplifyKeepsOverflowingExpressionWithCeilDiv) {
+  IndexingMap map = Parse(R"(
+    (d0, d1) -> (d0 * 4611686018427387904 + d0 * 4611686018427387904
+                 + d1 ceildiv 2),
+    domain: d0 in [0, 5], d1 in [0, 9],
+    d0 * 4611686018427387904 + d0 * 4611686018427387904
+      + d1 ceildiv 2 in [1, 5])");
+  SymbolicExpr expr = map.GetSymbolicMap().GetResult(0);
+  map.Simplify();
+  EXPECT_EQ(map.GetSymbolicMap().GetResult(0), expr);
+  // The constraint holds only for `d0 = 0` and `d1 ceildiv 2 >= 1`.
+  EXPECT_EQ(map.GetDimensionBound(0), (Interval{0, 0}));
+  EXPECT_EQ(map.GetDimensionBound(1), (Interval{1, 9}));
+}
+
+TEST_F(IndexingMapTest, RangeEvaluatorCeilDiv) {
+  constexpr int64_t kInt64Min = std::numeric_limits<int64_t>::min();
+  constexpr int64_t kInt64Max = std::numeric_limits<int64_t>::max();
+  IndexingMap map = Parse(R"(
+    (d0, d1, d2) -> (d0), domain: d0 in [-7, 9], d1 in [-8, 8],
+    d2 in [-9223372036854775807, -9223372036854775807])");
+  RangeEvaluator range_evaluator(map, &symbolic_expr_context_);
+  SymbolicExpr d0 = CreateDimExpr(0, &symbolic_expr_context_);
+  SymbolicExpr d1 = CreateDimExpr(1, &symbolic_expr_context_);
+  SymbolicExpr d2 = CreateDimExpr(2, &symbolic_expr_context_);
+  SymbolicExpr min = CreateSymbolicConstant(kInt64Min, &symbolic_expr_context_);
+  EXPECT_EQ(range_evaluator.ComputeExpressionRange(d0.ceilDiv(4)),
+            (Interval{-1, 3}));
+  EXPECT_EQ(range_evaluator.ComputeExpressionRange(d0.ceilDiv(-4)),
+            (Interval{-2, 2}));
+  EXPECT_EQ(range_evaluator.ComputeExpressionRange(d1.ceilDiv(4)),
+            (Interval{-2, 2}));
+  EXPECT_EQ(range_evaluator.ComputeExpressionRange(d1.ceilDiv(-4)),
+            (Interval{-2, 2}));
+  EXPECT_EQ(range_evaluator.ComputeExpressionRange(d2.ceilDiv(2)),
+            (Interval{kInt64Min, kInt64Min / 2 + 1}));
+  EXPECT_EQ(range_evaluator.ComputeExpressionRange(min.ceilDiv(-1)),
+            (Interval{kInt64Max, kInt64Max}));
+}
+
+TEST_F(IndexingMapTest, SimplifyOverflowingFloorDivByMinusOne) {
+  // The dividend is `d0 * INT64_MIN`.
+  IndexingMap map = Parse(R"(
+    (d0) -> (d0), domain: d0 in [0, 1],
+    (d0 * -4611686018427387904 * 2) floordiv -1 in [0, 9223372036854775807])");
+  EXPECT_EQ(map.GetConstraintsCount(), 1);
+  map.Simplify();
+  EXPECT_FALSE(map.IsKnownEmpty());
+  EXPECT_EQ(map.GetConstraintsCount(), 0);
+}
+
+TEST_F(IndexingMapTest, SimplifyKeepsResultWithLargeValues) {
+  for (absl::string_view str : {
+           // Both values can be larger than `INT64_MAX`.
+           "(d0, d1) -> (d0 + d1), "
+           "domain: d0 in [{{2^62}}, {{2^62+6}}], "
+           "d1 in [{{2^62}}, {{2^62+6}}]",
+           "(d0, d1, d2) -> (min(d0 + d1, d2 * 4)), "
+           "domain: d0 in [{{2^62}}, {{2^62+6}}], "
+           "d1 in [{{2^62}}, {{2^62+6}}], "
+           "d2 in [0, {{2^62}}]",
+           "(d0, d1, d2) -> (max(d0 + d1, d2 * 4)), "
+           "domain: d0 in [{{2^62}}, {{2^62+6}}], "
+           "d1 in [{{2^62}}, {{2^62+6}}], "
+           "d2 in [0, {{2^62}}]",
+           // The new dividend overflows.
+           "(d0, d1) -> ((d0 floordiv 16777216 + d1) floordiv 1024), "
+           "domain: d0 in [0, 33554432], d1 in [0, 1099511627776]",
+           // The divisor is not known exactly.
+           "(d0, d1) -> (d0 floordiv d1), domain: d0 in [0, 9], "
+           "d1 in [{{INT64_MAX}}, {{INT64_MAX}}]",
+           // The `min` is `d0`, but the sum of the coefficients overflows.
+           "(d0, d1) -> (min(d0, d1) * {{2^62}} "
+           "+ d0 * {{2^62}}), domain: d0 in [0, 1], d1 in [2, 3]",
+           // The range of the operand of `mod` is not known exactly.
+           "(d0) -> ((d0 * -4) mod 5), domain: d0 in [0, {{2^62}}]",
+           "(d0) -> (d0 mod 4), "
+           "domain: d0 in [{{INT64_MIN}}, {{INT64_MAX}}]",
+           // The product of the divisors overflows.
+           "(d0) -> ((d0 floordiv 4294967296) floordiv 4294967296), "
+           "domain: d0 in [-5, 5]",
+       }) {
+    std::string expanded = ReplaceLargeConstants(str);
+    SCOPED_TRACE(expanded);
+    IndexingMap map = Parse(expanded);
+    SymbolicExpr expr = map.GetSymbolicMap().GetResult(0);
+    ASSERT_EQ(expr.Canonicalize(), expr);
+    map.Simplify();
+    EXPECT_EQ(map.GetSymbolicMap().GetResult(0), expr);
+  }
+}
+
+TEST_F(IndexingMapTest, SimplifyDivModOfSumWithInt64Min) {
+  // `-2^62 * 2` is `INT64_MIN`.
+  for (absl::string_view str : {
+           "(d0) -> ((d0 + -{{2^62}} * 2) mod 3)",
+           "(d0) -> ((d0 + -{{2^62}} * 2) floordiv 3)",
+       }) {
+    std::string expanded = ReplaceLargeConstants(str);
+    SCOPED_TRACE(expanded);
+    IndexingMap map = Parse(expanded + ", domain: d0 in [0, 9]");
+    SymbolicExpr expr = map.GetSymbolicMap().GetResult(0);
+    map.Simplify();
+    EXPECT_NE(map.GetSymbolicMap().GetResult(0), expr);
+    EXPECT_EQ(map.GetSymbolicMap().GetResult(0).SafeEvaluate({5}),
+              expr.SafeEvaluate({5}));
+  }
+}
+
+TEST_F(IndexingMapTest, SimplifyKeepsInnerDivisionByZero) {
+  IndexingMap map = Parse(R"(
+    (d0, d1) -> ((d0 floordiv d1) floordiv 4),
+    domain: d0 in [0, 9], d1 in [0, 0])");
+  SymbolicExpr expr = map.GetSymbolicMap().GetResult(0);
+  map.Simplify(IndexingMap::SimplifyPointDimensions::kPreserve);
+  EXPECT_EQ(map.GetSymbolicMap().GetResult(0), expr);
+
+  IndexingMap sum_map = Parse(R"(
+    (d0, d1) -> ((d0 floordiv d1 + 4) floordiv 4),
+    domain: d0 in [0, 9], d1 in [0, 0])");
+  sum_map.Simplify(IndexingMap::SimplifyPointDimensions::kPreserve);
+  SymbolicExpr d0 = CreateDimExpr(0, &symbolic_expr_context_);
+  SymbolicExpr d1 = CreateDimExpr(1, &symbolic_expr_context_);
+  EXPECT_EQ(sum_map.GetSymbolicMap().GetResult(0),
+            d0.floorDiv(d1).floorDiv(4) + 1);
+}
+
+TEST_F(IndexingMapTest, SimplifyDivDivWithUnboundedVariable) {
+  IndexingMap map = Parse(ReplaceLargeConstants(R"(
+    (d0) -> ((d0 floordiv 2) floordiv 3),
+    domain: d0 in [{{INT64_MIN}}, {{INT64_MAX}}])"));
+  map.Simplify();
+  EXPECT_EQ(map.GetSymbolicMap().GetResult(0),
+            CreateDimExpr(0, &symbolic_expr_context_).floorDiv(6));
+}
+
+TEST_F(IndexingMapTest, RangeEvaluatorSaturatedRanges) {
+  IndexingMap map = Parse(ReplaceLargeConstants(R"(
+    (d0, d1) -> (d0), domain: d0 in [0, 9],
+    d1 in [{{INT64_MAX}}, {{INT64_MAX}}])"));
+  RangeEvaluator range_evaluator(map, &symbolic_expr_context_);
+  SymbolicExpr d0 = CreateDimExpr(0, &symbolic_expr_context_);
+  SymbolicExpr d1 = CreateDimExpr(1, &symbolic_expr_context_);
+  auto range = [&](SymbolicExpr expr) {
+    return range_evaluator.ComputeExpressionRange(expr);
+  };
+  EXPECT_EQ(range((d0 * -(int64_t{1} << 60)).floorDiv(9)),
+            (Interval{kInt64Min, 0}));
+  EXPECT_EQ(range(d0 % -4), (Interval{0, 3}));
+  EXPECT_EQ(range(d0 % d1), (Interval{0, kInt64Max}));
+  EXPECT_EQ(range(d0.floorDiv(d1)), (Interval{kInt64Min, kInt64Max}));
+  EXPECT_EQ(range(d0.ceilDiv(d1)), (Interval{kInt64Min, kInt64Max}));
+}
+
+TEST_F(IndexingMapTest, SimplifyConstraintsKeepsOpenEnds) {
+  struct TestCase {
+    absl::string_view constraint;
+    int64_t upper;
+  };
+  for (const TestCase& test : {
+           TestCase{"(d0 + d1) floordiv 2 in [{{INT64_MIN}}, 2]", 5},
+           TestCase{"min(d0, d1) * -2 in [-12, {{INT64_MAX}}]", 6},
+           TestCase{"d0 * 2 + d1 * 2 + 8 in [{{INT64_MIN}}, 20]", 6},
+       }) {
+    std::string constraint = ReplaceLargeConstants(test.constraint);
+    SCOPED_TRACE(constraint);
+    IndexingMap map =
+        Parse("(d0, d1) -> (d0 + d1), domain: d0 in [0, 9], d1 in [0, 9], " +
+              constraint);
+    map.Simplify();
+    EXPECT_FALSE(map.IsKnownEmpty());
+    EXPECT_THAT(map.GetSymbolicConstraints(),
+                ElementsAre(Pair(_, Interval{kInt64Min, test.upper})));
+  }
+}
+
+TEST_F(IndexingMapTest, SimplifyConstraintsWithLargeValues) {
+  struct TestCase {
+    absl::string_view domain;
+    Interval d0_bound;
+    int64_t constraints_count;
+  };
+  for (const TestCase& test : {
+           TestCase{
+               "d0 in [0, 9], d1 in [0, 2], d0 mod -4 in [1, 3]", {0, 9}, 1},
+           // `d0 * 2^62` is saturated.
+           TestCase{"d0 in [0, 9], d1 in [0, 2], d0 * {{2^62}} + d1 "
+                    "in [{{2^62}}, {{INT64_MAX}}]",
+                    {1, 9},
+                    0},
+           TestCase{"d0 in [0, 9], d1 in [0, 2], d0 * {{2^62}} + d1 "
+                    "in [{{2^62+1}}, {{INT64_MAX}}]",
+                    {0, 9},
+                    1},
+           // An end of the constraint does not fit in `int64_t` after a shift,
+           // a division by a negative factor or a multiplication by a divisor.
+           TestCase{"d0 in [0, {{INT64_MAX}}], d1 in [0, 2], "
+                    "d0 - 5 in [{{INT64_MAX}}, {{INT64_MAX}}]",
+                    {0, kInt64Max},
+                    1},
+           TestCase{"d0 in [0, 9], d1 in [0, 2], d0 * {{2^62}} + 9 "
+                    "in [-{{INT64_MAX}}, 9]",
+                    {0, 9},
+                    1},
+           TestCase{"d0 in [0, {{2^62}}], d1 in [0, 2], "
+                    "d0 * -2 in [-{{INT64_MAX}}, 0]",
+                    {0, kTwoPow62},
+                    1},
+           TestCase{"d0 in [0, {{INT64_MAX}}], d1 in [0, 2], "
+                    "(d0 + d1) floordiv 2 "
+                    "in [{{INT64_MAX}}, {{INT64_MAX}}]",
+                    {0, kInt64Max},
+                    1},
+           TestCase{"d0 in [0, {{INT64_MAX}}], d1 in [0, 2], "
+                    "(d0 + d1) floordiv -2 "
+                    "in [-{{INT64_MAX}}, -{{INT64_MAX}}]",
+                    {0, kInt64Max},
+                    1},
+           TestCase{"d0 in [{{INT64_MIN}}, 9], d1 in [0, 2], "
+                    "d0 * 3 + d1 in [{{INT64_MIN}}, 20]",
+                    {kInt64Min, 6},
+                    0},
+           // The gcd of the factors is `INT64_MAX`.
+           TestCase{"d0 in [0, 9], d1 in [0, 2], "
+                    "(d0 + d1) * -{{INT64_MAX}} in [-10, 10]",
+                    {0, 9},
+                    1},
+           // The factor `d1` is 0, and the other factor is `INT64_MAX`.
+           TestCase{"d0 in [0, 9], d1 in [0, 0], "
+                    "d0 * d1 + (d0 * {{INT64_MAX}} + d0) in [0, 10]",
+                    {0, 9},
+                    1},
+           // The factor is `INT64_MIN`.
+           TestCase{"d0 in [0, 9], d1 in [0, 2], "
+                    "(d0 * -{{2^62}} * 2) floordiv -1 in [0, 10]",
+                    {0, 9},
+                    1},
+       }) {
+    std::string domain = ReplaceLargeConstants(test.domain);
+    SCOPED_TRACE(domain);
+    IndexingMap map = Parse("(d0, d1) -> (d0, d1), domain: " + domain);
+    map.Simplify();
+    EXPECT_FALSE(map.IsKnownEmpty());
+    EXPECT_EQ(map.GetDimensionBound(0), test.d0_bound);
+    EXPECT_EQ(map.GetConstraintsCount(), test.constraints_count);
+  }
+}
+
+TEST_F(IndexingMapTest, SimplifyConstraintsFloorDivNegativeDivisor) {
+  constexpr int64_t kInt64Min = std::numeric_limits<int64_t>::min();
+  constexpr int64_t kInt64Max = std::numeric_limits<int64_t>::max();
+  struct TestCase {
+    absl::string_view constraint;
+    Interval d0_bound;
+    int64_t constraints_count;
+  };
+  for (const TestCase& test : {
+           TestCase{"d0 floordiv -2 in [-1, -1]", {1, 2}, 0},
+           TestCase{"d0 floordiv -3 in [-1, 1]", {-5, 3}, 0},
+           TestCase{"d0 floordiv -2 in [-9223372036854775808, -1]",
+                    {1, kInt64Max},
+                    0},
+           TestCase{"d0 floordiv -2 in [-1, 9223372036854775807]",
+                    {kInt64Min, 2},
+                    0},
+           TestCase{"d0 floordiv -2 in [-9223372036854775807, 0]",
+                    {kInt64Min, kInt64Max},
+                    1},
+           TestCase{"d0 floordiv -2 in [-9223372036854775808, "
+                    "-9223372036854775807]",
+                    {kInt64Min, kInt64Max},
+                    1},
+       }) {
+    SCOPED_TRACE(test.constraint);
+    IndexingMap map = Parse(
+        "(d0) -> (d0), domain: d0 in [-9223372036854775808, "
+        "9223372036854775807], " +
+        std::string(test.constraint));
+    map.Simplify();
+    EXPECT_FALSE(map.IsKnownEmpty());
+    EXPECT_EQ(map.GetDimensionBound(0), test.d0_bound);
+    EXPECT_EQ(map.GetConstraintsCount(), test.constraints_count);
+  }
+}
+
+TEST_F(IndexingMapTest, SimplifyStopsAtInfeasibleConstraint) {
+  IndexingMap map = Parse(R"(
+    (d0) -> (d0), domain: d0 in [0, 100], d0 * d0 + d0 * -2 in [0, 2],
+    min(d0, d0) in [7, 8])");
+  map.Simplify();
+  EXPECT_TRUE(map.IsKnownEmpty());
+}
+
+TEST_F(IndexingMapTest, MergeModConstraintsWithLargeValues) {
+  struct TestCase {
+    absl::string_view domain;
+    Interval d0_bound;
+    int64_t constraints_count;
+  };
+  for (const TestCase& test : {
+           TestCase{"d0 in [1, 20], d0 mod -4 in [0, 0], d0 mod 6 in [0, 0]",
+                    {6, 18},
+                    2},
+           // An open bound stays open.
+           TestCase{"d0 in [{{INT64_MIN}}, 10], d0 mod 4 in [1, 1]",
+                    {kInt64Min, 9},
+                    1},
+           TestCase{"d0 in [3, {{INT64_MAX}}], d0 mod 4 in [0, 0]",
+                    {4, kInt64Max},
+                    1},
+           // The next multiple of 4 is `2^63`.
+           TestCase{"d0 in [{{INT64_MAX-2}}, {{INT64_MAX}}], "
+                    "d0 mod 4 in [0, 0]",
+                    {kInt64Max - 2, kInt64Max},
+                    1},
+           // The least common multiple overflows.
+           TestCase{"d0 in [0, {{2^62}}], "
+                    "d0 mod 1099511627776 in [0, 0], d0 mod 16777217 in [0, 0]",
+                    {0, kTwoPow62},
+                    2},
+       }) {
+    std::string domain = ReplaceLargeConstants(test.domain);
+    SCOPED_TRACE(domain);
+    IndexingMap map = Parse("(d0) -> (d0), domain: " + domain);
+    map.Simplify();
+    EXPECT_EQ(map.GetDimensionBound(0), test.d0_bound);
+    EXPECT_EQ(map.GetConstraintsCount(), test.constraints_count);
+  }
+}
+
+TEST_F(IndexingMapTest, RescaleSymbols_NoMultipleInBounds) {
+  // The constraints are not merged, because the least common multiple
+  // overflows.
+  IndexingMap map = Parse(R"(
+    ()[s0] -> (s0), domain: s0 in [1, 2], s0 mod 1099511627776 in [0, 0],
+    s0 mod 16777217 in [0, 0])");
+  EXPECT_TRUE(map.RescaleSymbols());
+  EXPECT_TRUE(map.IsKnownEmpty());
+}
+
+TEST_F(IndexingMapTest, RescaleSymbols_KeepsOpenBound) {
+  IndexingMap map = Parse(ReplaceLargeConstants(R"(
+    ()[s0] -> (s0), domain: s0 in [{{INT64_MIN}}, 10],
+    s0 mod 4 in [1, 1])"));
+  EXPECT_TRUE(map.RescaleSymbols());
+  EXPECT_EQ(map.GetSymbolBound(0), (Interval{kInt64Min, 2}));
 }
 
 }  // namespace
