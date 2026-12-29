@@ -70,7 +70,7 @@ class ConcurrentVector {
     DCHECK_LT(index, state.size);
     // .data() is a workaround for libc++ assertions in operator[], which will
     // cause data race when container is resized from another thread.
-    return all_allocated_elements_.data()[state.last_allocated].data()[index];
+    return all_allocated_elements_.data()[state.last_allocated][index];
   }
 
   absl::Span<const T> ToConstSpan() const {

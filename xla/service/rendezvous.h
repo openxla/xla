@@ -326,7 +326,7 @@ absl::StatusOr<std::shared_ptr<R>> Rendezvous(
 
   // std::vector::operator[] creates data races, so we rely on data pointer
   // here and when we create an absl::Span below.
-  *(state->values.data() + id) = &value;
+  state->values[id] = &value;
 
   // Use a second atomic to safely publish values without data races.
   if constexpr (!std::is_same_v<R, std::nullopt_t>) {
