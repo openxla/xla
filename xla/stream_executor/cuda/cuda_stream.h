@@ -25,10 +25,12 @@ limitations under the License.
 #include <variant>
 
 #include "absl/base/call_once.h"
+#include "absl/base/thread_annotations.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/mutex.h"
 #include "third_party/gpus/cuda/include/cuda.h"
 #include "xla/stream_executor/cuda/cuda_event.h"
 #include "xla/stream_executor/cuda/cuda_executor.h"
@@ -57,9 +59,11 @@ enum class CudaStreamType {
 class CudaStream : public StreamCommon {
  public:
   class CaptureHandle;
-  absl::Status WaitFor(Stream* other) override;
+  absl::Status WaitFor(Stream* other) override
+      ABSL_LOCKS_EXCLUDED(wait_and_launch_mu_);
   absl::Status RecordEvent(Event* event) override;
-  absl::Status WaitFor(Event* event) override;
+  absl::Status WaitFor(Event* event) override
+      ABSL_LOCKS_EXCLUDED(wait_and_launch_mu_);
 
   absl::Status Memset32(DeviceAddressBase* location, uint32_t pattern,
                         uint64_t size) override;
@@ -118,6 +122,14 @@ class CudaStream : public StreamCommon {
   // ordinary CUDA stream. Capture streams inherit this exact context from
   // their source stream.
   const GreenContext* green_context() const { return green_context_; }
+
+  // Guards cuStreamWaitEvent and cuGraphLaunch on `stream_handle_` against
+  // concurrent driver calls on the same CUstream.
+  // Callers must treat this as a strict leaf lock and must not acquire other
+  // StreamExecutor locks or invoke callbacks while holding it.
+  absl::Mutex& wait_and_launch_mutex() ABSL_LOCK_RETURNED(wait_and_launch_mu_) {
+    return wait_and_launch_mu_;
+  }
 
   // RAII Handle for capturing a CUDA graph.
   // Captures must be ended manually for errors to be propagated.
@@ -183,6 +195,8 @@ class CudaStream : public StreamCommon {
   std::atomic<uint32_t> tsan_proxy_{false};
   std::unique_ptr<HostCallbackRegistry::RegistryHandle>
       callback_registry_handle_;
+  // Serializes cuStreamWaitEvent and cuGraphLaunch on `stream_handle_`.
+  absl::Mutex wait_and_launch_mu_;
 };
 }  // namespace gpu
 
