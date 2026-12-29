@@ -16,11 +16,19 @@
 """Module extension for rocm."""
 
 load("@rules_ml_toolchain//gpu/rocm:hipcc_configure.bzl", "hipcc_configure")
+load("@rules_ml_toolchain//gpu/rocm:rocm_hermetic_download.bzl", "rocm_hermetic_download")
 load("//third_party/gpus:rocm_configure.bzl", "rocm_configure")
+load("//third_party/gpus:rocm_distro.bzl", "ROCM_DISTRO_HASH", "ROCM_DISTRO_URL")
 
 def _rocm_configure_ext_impl(mctx):
-    # The ROCm distribution (@rocm_hermetic_dist) and config_rocm_hipcc come
-    # from rules_ml_toolchain's rocm_hermetic_download_ext.
+    # Root modules override rules_ml_toolchain's @rocm_hermetic_dist with this
+    # repository, so that its ROCm toolchain uses XLA's default distribution:
+    #   override_repo(rocm_hermetic, rocm_hermetic_dist = "xla_rocm_dist")
+    rocm_hermetic_download(
+        name = "xla_rocm_dist",
+        url = ROCM_DISTRO_URL,
+        sha256 = ROCM_DISTRO_HASH,
+    )
     rocm_configure(
         name = "local_config_rocm",
         rocm_dist = "@rocm_hermetic_dist//:rocm_root",

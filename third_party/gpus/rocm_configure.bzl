@@ -15,7 +15,8 @@
 
 The ROCm distribution itself is not set up here: it comes from the `rocm_dist`
 attribute, by default `@rocm_hermetic_dist` from rules_ml_toolchain, which
-downloads it from `ROCM_DISTRO_URL` or symlinks `ROCM_PATH`.
+downloads it from `ROCM_DISTRO_URL` or symlinks `ROCM_PATH`. XLA's default
+distribution is set in `rocm_distro.bzl`.
 """
 
 load(

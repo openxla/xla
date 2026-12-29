@@ -350,10 +350,12 @@ local_clang_configure = use_extension("@rules_ml_toolchain//extensions:local_cla
 use_repo(local_clang_configure, "local_config_clang")
 
 rocm_configure = use_extension("//third_party/extensions:rocm_configure.bzl", "rocm_configure_ext")
-use_repo(rocm_configure, "local_config_rocm")
+use_repo(rocm_configure, "local_config_rocm", "xla_rocm_dist")
 
-# Sets up the ROCm distribution from ROCM_DISTRO_URL/HASH or ROCM_PATH.
+# Sets up the ROCm distribution, by default the one of
+# third_party/gpus/rocm_distro.bzl.
 rocm_hermetic = use_extension("@rules_ml_toolchain//extensions:rocm_hermetic_download.bzl", "rocm_hermetic_download_ext")
+override_repo(rocm_hermetic, rocm_hermetic_dist = "xla_rocm_dist")
 use_repo(rocm_hermetic, "config_rocm_hipcc", "rocm_hermetic_dist")
 
 tensorrt_configure = use_extension("//third_party/extensions:tensorrt_configure.bzl", "tensorrt_configure_ext")

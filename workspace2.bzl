@@ -47,6 +47,7 @@ load("//third_party/fxdiv:workspace.bzl", fxdiv = "repo")
 load("//third_party/gemmlowp:workspace.bzl", gemmlowp = "repo")
 load("//third_party/gloo:workspace.bzl", gloo = "repo")
 load("//third_party/gpus:rocm_configure.bzl", "rocm_configure")
+load("//third_party/gpus:rocm_distro.bzl", "ROCM_DISTRO_HASH", "ROCM_DISTRO_URL")
 load("//third_party/highway:workspace.bzl", highway = "repo")
 load("//third_party/highwayhash:workspace.bzl", highwayhash = "repo")
 load("//third_party/hwloc:workspace.bzl", hwloc = "repo")
@@ -184,9 +185,12 @@ def _tf_toolchains():
     tensorrt_configure(name = "local_config_tensorrt")
     python_configure(name = "local_config_python")
 
-    # Uses ROCM_PATH or downloads ROCM_DISTRO_URL, which has a default; ROCm
-    # builds are only supported with Bzlmod.
-    rocm_hermetic_download(name = "rocm_hermetic_dist")
+    # ROCm builds are only supported with Bzlmod.
+    rocm_hermetic_download(
+        name = "rocm_hermetic_dist",
+        url = ROCM_DISTRO_URL,
+        sha256 = ROCM_DISTRO_HASH,
+    )
     rocm_configure(
         name = "local_config_rocm",
         rocm_dist = "@rocm_hermetic_dist//:rocm_root",
