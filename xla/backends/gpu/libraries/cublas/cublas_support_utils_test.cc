@@ -197,7 +197,8 @@ TEST_F(CublasSupportUtilsTest,
               absl_testing::IsOkAndHolds(true));
 }
 
-TEST_F(CublasSupportUtilsTest, RejectsUnsupportedOperandOutputTypeCombinations) {
+TEST_F(CublasSupportUtilsTest,
+       RejectsUnsupportedOperandOutputTypeCombinations) {
   for (const char* hlo_string : {
            R"(
   HloModule t

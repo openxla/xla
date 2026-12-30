@@ -134,9 +134,8 @@ absl::StatusOr<bool> IsCublasSupportedMatMul(
     case BF16:
       return (lhs_type == BF16 && rhs_type == BF16) || both_f8;
     case F32:
-      return (lhs_type == rhs_type &&
-              (lhs_type == F32 || lhs_type == F16 || lhs_type == BF16 ||
-               lhs_type == S8)) ||
+      return (lhs_type == rhs_type && (lhs_type == F32 || lhs_type == F16 ||
+                                       lhs_type == BF16 || lhs_type == S8)) ||
              both_f8;
     case F64:
       return lhs_type == F64 && rhs_type == F64;

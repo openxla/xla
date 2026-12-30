@@ -3618,10 +3618,10 @@ TEST_F(ParameterizedGemmRewriteTest, GemmTypeCombinationCheck) {
     // results.
     std::vector<std::tuple<absl::string_view, absl::string_view, bool>>
         more_type_combinations = {
-            {"s8", "bf16", true},  {"s8", "f16", true},  {"s8", "f64", true},
-            {"s32", "f32", true},  {"s32", "f64", true}, {"f16", "bf16", true},
-            {"f16", "f64", true},  {"bf16", "f16", true},
-            {"bf16", "f64", true}, {"f32", "f64", true},
+            {"s8", "bf16", true}, {"s8", "f16", true},   {"s8", "f64", true},
+            {"s32", "f32", true}, {"s32", "f64", true},  {"f16", "bf16", true},
+            {"f16", "f64", true}, {"bf16", "f16", true}, {"bf16", "f64", true},
+            {"f32", "f64", true},
             // Not suported in hipblaslt
             // {"s8", "c64", false},
             // {"s8", "c128", false},
@@ -3635,7 +3635,7 @@ TEST_F(ParameterizedGemmRewriteTest, GemmTypeCombinationCheck) {
             // {"f32", "c128", false},
             // {"f64", "c64", false},
             // {"f64", "c128", false},
-    };
+        };
     type_combinations.insert(type_combinations.end(),
                              more_type_combinations.begin(),
                              more_type_combinations.end());
