@@ -33,7 +33,6 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
 #include "absl/time/time.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/autotune_results.pb.h"
 #include "xla/autotuning.pb.h"
 #include "xla/core/autotuner/codegen_backend.h"
@@ -258,10 +257,11 @@ std::unique_ptr<HloPassPipeline> GetCublasRewriterPipeline(
 std::unique_ptr<GpuCodegenBackend> CreateCublasLtBackend(
     se::StreamExecutor* stream_executor, const DebugOptions* debug_options,
     Compiler* compiler, const Compiler::GpuTargetConfig* target_config,
-    mlir::MLIRContext* mlir_context = nullptr) {
+    SymbolicExprContextPool* symbolic_expr_context_pool) {
 #if GOOGLE_CUDA
-  return std::make_unique<CublasLtBackend>(
-      stream_executor, debug_options, compiler, target_config, mlir_context);
+  return std::make_unique<CublasLtBackend>(stream_executor, debug_options,
+                                           compiler, target_config,
+                                           symbolic_expr_context_pool);
 #elif TENSORFLOW_USE_ROCM
   return std::make_unique<HipblasLtBackend>(stream_executor, debug_options,
                                             compiler, target_config);
@@ -285,7 +285,7 @@ struct FissionTestParams {
   // Factory function to create the underlying codegen backend.
   std::function<std::unique_ptr<GpuCodegenBackend>(
       se::StreamExecutor*, const DebugOptions*, Compiler*,
-      const Compiler::GpuTargetConfig*, mlir::MLIRContext*)>
+      const Compiler::GpuTargetConfig*, SymbolicExprContextPool*)>
       backend_factory;
   // Substrings expected to be in the module after ApplyConfig.
   std::function<std::vector<std::string>(
@@ -303,12 +303,11 @@ class FissionTest : public HloHardwareIndependentTestBase,
   std::unique_ptr<Compiler> compiler_;
   Compiler::GpuTargetConfig target_config_;
   se::DeviceDescription device_description_;
-  mlir::MLIRContext mlir_context_;
   std::unique_ptr<HloPassPipeline> rewriter_pipeline_;
-  std::unique_ptr<GpuCodegenBackend> base_codegen_backend_;
-  GpuAliasInfo alias_info_;
   SymbolicExprContextPool symbolic_expr_context_pool_ =
       CreateSymbolicExprContextPool();
+  std::unique_ptr<GpuCodegenBackend> base_codegen_backend_;
+  GpuAliasInfo alias_info_;
   std::unique_ptr<FissionBackend> fission_backend_;
 
   FissionTest()
@@ -322,7 +321,7 @@ class FissionTest : public HloHardwareIndependentTestBase,
         rewriter_pipeline_(GetParam().pipeline_factory(device_description_)),
         base_codegen_backend_(GetParam().backend_factory(
             stream_executor_, &debug_options_, compiler_.get(), &target_config_,
-            &mlir_context_)),
+            &symbolic_expr_context_pool_)),
         alias_info_(device_description_),
         fission_backend_(std::make_unique<FissionBackend>(
             &debug_options_, compiler_.get(), &target_config_,
@@ -410,7 +409,7 @@ TEST_P(FissionTest, GetSupportedConfigsWithNullStreamExecutor) {
   std::unique_ptr<GpuCodegenBackend> backend_without_stream_executor =
       GetParam().backend_factory(/*stream_executor=*/nullptr, &debug_options_,
                                  compiler_.get(), &target_config_,
-                                 &mlir_context_);
+                                 &symbolic_expr_context_pool_);
   std::unique_ptr<HloPassPipeline> rewriter_pipeline =
       GetParam().pipeline_factory(device_description_);
   FissionBackend fission_backend_without_stream_executor(
@@ -528,7 +527,6 @@ class CublasFissionBackendTest : public HloHardwareIndependentTestBase {
   std::unique_ptr<Compiler> compiler_;
   Compiler::GpuTargetConfig target_config_;
   se::DeviceDescription device_description_;
-  mlir::MLIRContext mlir_context_;
   GpuAliasInfo alias_info_;
   SymbolicExprContextPool symbolic_expr_context_pool_ =
       CreateSymbolicExprContextPool();
@@ -547,7 +545,7 @@ class CublasFissionBackendTest : public HloHardwareIndependentTestBase {
             &debug_options_, compiler_.get(), &target_config_,
             CreateCublasLtBackend(stream_executor_, &debug_options_,
                                   compiler_.get(), &target_config_,
-                                  &mlir_context_),
+                                  &symbolic_expr_context_pool_),
             GetCublasRewriterPipeline(device_description_), &alias_info_,
             &symbolic_expr_context_pool_, stream_executor_)) {}
 
@@ -1122,7 +1120,8 @@ TEST_F(CublasFissionBackendTest, EstimateConfigsWorksWithoutDevice) {
   FissionBackend deviceless_fission(
       &debug_options_, compiler_.get(), &target_config_,
       CreateCublasLtBackend(/*stream_executor=*/nullptr, &debug_options_,
-                            compiler_.get(), &target_config_, &mlir_context_),
+                            compiler_.get(), &target_config_,
+                            &symbolic_expr_context_pool_),
       GetCublasRewriterPipeline(device_description_), &alias_info_,
       &symbolic_expr_context_pool_, /*stream_executor=*/nullptr);
   EXPECT_THAT(deviceless_fission.EstimateConfigs(fusion, {&gemm_config}),
