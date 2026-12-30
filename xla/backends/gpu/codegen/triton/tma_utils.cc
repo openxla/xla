@@ -18,6 +18,7 @@ limitations under the License.
 #include <cstdint>
 
 #include "absl/log/check.h"
+#include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -30,8 +31,11 @@ limitations under the License.
 namespace xla::gpu {
 
 using ::llvm::SmallVector;
-using mlir::triton::xla::SwizzleMode;
+using ::mlir::triton::xla::FloatOobFill;
+using ::mlir::triton::xla::SwizzleMode;
 using ::stream_executor::gpu::TmaDescriptor;
+
+namespace {
 
 TmaDescriptor::TmaSwizzle GetTmaSwizzleMode(SwizzleMode swizzle_mode) {
   switch (swizzle_mode) {
@@ -46,6 +50,19 @@ TmaDescriptor::TmaSwizzle GetTmaSwizzleMode(SwizzleMode swizzle_mode) {
   }
 }
 
+TmaDescriptor::TmaFloatOobFill GetTmaFloatOobFill(FloatOobFill float_oob_fill) {
+  switch (float_oob_fill) {
+    case FloatOobFill::kNone:
+      return TmaDescriptor::TmaFloatOobFill::kNone;
+    case FloatOobFill::kNanRequestZeroFma:
+      return TmaDescriptor::TmaFloatOobFill::kNanRequestZeroFma;
+  }
+  LOG(FATAL) << "Unexpected FloatOobFill value: "
+             << static_cast<int>(float_oob_fill);
+}
+
+}  // namespace
+
 // Returns a TmaDescriptor for a tensor to be emitted in Triton.
 //
 // This function follows the defaults and logic found in fillTMADescriptor in
@@ -53,7 +70,8 @@ TmaDescriptor::TmaSwizzle GetTmaSwizzleMode(SwizzleMode swizzle_mode) {
 absl::StatusOr<TmaDescriptor> CreateTmaDescriptor(
     llvm::ArrayRef<int64_t> global_shape, llvm::ArrayRef<int64_t> tile_shape,
     llvm::ArrayRef<int64_t> tile_strides, llvm::ArrayRef<int64_t> layout,
-    int element_byte_size, TmaDescriptor::TmaSwizzle swizzle_mode) {
+    int element_byte_size, TmaDescriptor::TmaSwizzle swizzle_mode,
+    TmaDescriptor::TmaFloatOobFill float_oob_fill) {
   if (global_shape.size() != tile_shape.size()) {
     return absl::InvalidArgumentError(
         "global_shape and tile_shape must have the same size");
@@ -126,17 +144,18 @@ absl::StatusOr<TmaDescriptor> CreateTmaDescriptor(
       auto tma_desc,
       TmaDescriptor::Create(global_dims, global_strides, box_dims,
                             element_strides, element_byte_size, interleave,
-                            swizzle_mode, l2_promotion));
+                            swizzle_mode, l2_promotion, float_oob_fill));
   return tma_desc;
 }
 
 absl::StatusOr<TmaDescriptor> CreateTmaDescriptor(
     llvm::ArrayRef<int64_t> global_shape, llvm::ArrayRef<int64_t> tile_shape,
     llvm::ArrayRef<int64_t> tile_strides, llvm::ArrayRef<int64_t> layout,
-    int element_byte_size, SwizzleMode swizzle_mode) {
+    int element_byte_size, SwizzleMode swizzle_mode,
+    FloatOobFill float_oob_fill) {
   return CreateTmaDescriptor(global_shape, tile_shape, tile_strides, layout,
-                             element_byte_size,
-                             GetTmaSwizzleMode(swizzle_mode));
+                             element_byte_size, GetTmaSwizzleMode(swizzle_mode),
+                             GetTmaFloatOobFill(float_oob_fill));
 }
 
 }  // namespace xla::gpu
