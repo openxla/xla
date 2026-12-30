@@ -49,6 +49,10 @@ struct SpaceToBatchController {
   // batch, so that downstream passes can lower the 2D convolution using a
   // spatial-minor layout instead.
   int64_t disable_backprop_filter_propagation_max_batch_size = 0;
+  // When true, do not retroactively space to batch unbatched activations solely
+  // to convert a backprop filter convolution whose gradient was space to
+  // batched.
+  bool disable_backprop_filter_activation_space_to_batch = false;
   // Optional predicate to leave selected convolutions untouched by both
   // initial conversion and downstream propagation. Always called with a non
   // null original `HloOpcode::kConvolution` instruction at most once per visit.

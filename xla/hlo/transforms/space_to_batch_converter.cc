@@ -1432,10 +1432,7 @@ bool ConvolutionVisitor::CanPropagate(HloInstruction* consumer,
     }
 
     if (!old_to_new_instrs_.contains(activations)) {
-      // When `should_skip_conv` is set (for example, spatial minor stems kept
-      // unbatched), do not retroactively space to batch an unbatched activation
-      // tensor solely to convert a strided backprop filter conv.
-      if (ctrl_.should_skip_conv != nullptr) {
+      if (ctrl_.disable_backprop_filter_activation_space_to_batch) {
         return false;
       }
       const int64_t lhs_batch = activations->shape().dimensions(
