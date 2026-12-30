@@ -1146,6 +1146,9 @@ Tiles PropagateTileToInputForDotOp(const TilingSpace& tiling_space,
 OpTile ComputeTileForScale(const Shape& scale_shape, const Shape& operand_shape,
                            const OpTile& operand_tile,
                            SymbolicExprContext* ctx) {
+  if (scale_shape.dimensions().empty()) {
+    return operand_tile.CloneWithNewDims({});
+  }
   SmallVector<DimTile> scale_dim_tiles;
   scale_dim_tiles.reserve(scale_shape.dimensions().size());
   for (auto [dim, operand_dim_tile] :
