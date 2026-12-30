@@ -23,6 +23,7 @@ limitations under the License.
 #include <memory>
 
 #include "absl/types/span.h"
+#include "third_party/gloop/util/gtl/c_memset.h"
 #include "tsl/platform/numa.h"
 #include "xla/stream_executor/cuda/cuda_device_allocator.h"
 #include "xla/stream_executor/device_address.h"
@@ -98,7 +99,7 @@ TEST_P(CudaHostAllocatorTest, MemcpyRoundTrip) {
   ASSERT_OK(stream->Memcpy(&device_addr, host_span.data(), kSize));
 
   // Zero the host buffer and copy back from device.
-  std::memset(host_span.data(), 0, kSize);
+  gtl::c_memset_n(host_span, 0, kSize);
   ASSERT_OK(stream->Memcpy(host_span.data(), device_addr, kSize));
   ASSERT_OK(stream->BlockHostUntilDone());
 
