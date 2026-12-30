@@ -331,3 +331,29 @@ ENTRY e {
   ROOT sort_fusion = (s32[8192]{0}, s32[8192]{0}) fusion(p0),
     kind=kCustom, calls=sort_fusion_comp
 }
+
+// -----
+
+// Under PDL on SM90+, a mutable producer operand to `__gpu$MergeSorted` must
+// omit `noalias` and `readonly` while a read-only entry parameter keeps them.
+// CHECK-LABEL: define ptx_kernel void @merge_sorted(
+// CHECK-SAME: ptr noalias readonly align {{[0-9]+}} dereferenceable(64) %{{.*}}, ptr noalias readonly align {{[0-9]+}} dereferenceable(64) %{{.*}}, ptr noalias align {{[0-9]+}} dereferenceable(128) %{{.*}}, ptr noalias align {{[0-9]+}} dereferenceable(128) %{{.*}})
+// CHECK-NOT: call void @llvm.nvvm.griddepcontrol.wait()
+// CHECK-SM90-LABEL: define ptx_kernel void @merge_sorted(
+// CHECK-SM90-SAME: ptr align {{[0-9]+}} dereferenceable(64) %{{.*}}, ptr noalias readonly align {{[0-9]+}} dereferenceable(64) %{{.*}}, ptr noalias align {{[0-9]+}} dereferenceable(128) %{{.*}}, ptr noalias align {{[0-9]+}} dereferenceable(128) %{{.*}})
+// CHECK-SM90: call void @llvm.nvvm.griddepcontrol.wait()
+
+HloModule m_merge_sorted_pdl, is_scheduled=true
+
+merge_producer_comp {
+  p0 = f32[16]{0} parameter(0)
+  ROOT neg = f32[16]{0} negate(p0)
+}
+
+ENTRY e {
+  p0 = f32[16]{0} parameter(0)
+  p1 = f32[16]{0} parameter(1)
+  merge_producer = f32[16]{0} fusion(p0), kind=kLoop, calls=merge_producer_comp
+  ROOT merge_sorted = (f32[32]{0}, s32[32]{0}) custom-call(merge_producer, p1),
+    custom_call_target="__gpu$MergeSorted"
+}
