@@ -57,6 +57,7 @@ limitations under the License.
 #include "xla/core/autotuner/in_memory_store.h"
 #include "xla/core/autotuner/profiler.h"
 #include "xla/core/mlir_context_pool.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -124,7 +125,7 @@ class ConfigAssignerPassTest : public HloHardwareIndependentTestBase {
     auto get_backends_fn =
         [backends =
              std::make_shared<std::vector<std::unique_ptr<CodegenBackend>>>(
-                 std::move(backends))]() mutable {
+                 std::move(backends))](SymbolicExprContextPool*) mutable {
           return std::move(*backends);
         };
     return ConfigAssignerPass::Create(
@@ -141,15 +142,16 @@ class ConfigAssignerPassTest : public HloHardwareIndependentTestBase {
                                       se::StreamExecutor* stream_executor) {
     GpuCompiler::GpuTargetConfig target_config(stream_executor_);
     const DebugOptions& debug_options = module->config().debug_options();
-    auto get_backends_fn = [&] {
-      std::vector<std::unique_ptr<CodegenBackend>> backends;
-      backends.push_back(std::make_unique<NativeEmitterBackend>(
-          &debug_options, &compiler_, &target_config));
-      backends.push_back(std::make_unique<BlockLevelEmitterBackend>(
-          &debug_options, &compiler_, compiler_.ShapeSizeBytesFunction(),
-          &target_config));
-      return backends;
-    };
+    auto get_backends_fn =
+        [&](SymbolicExprContextPool* symbolic_expr_context_pool) {
+          std::vector<std::unique_ptr<CodegenBackend>> backends;
+          backends.push_back(std::make_unique<NativeEmitterBackend>(
+              &debug_options, &compiler_, &target_config));
+          backends.push_back(std::make_unique<BlockLevelEmitterBackend>(
+              &debug_options, &compiler_, compiler_.ShapeSizeBytesFunction(),
+              &target_config, symbolic_expr_context_pool));
+          return backends;
+        };
     ABSL_ASSIGN_OR_RETURN(
         std::unique_ptr<ConfigAssignerPass> pass,
         ConfigAssignerPass::Create(
@@ -307,7 +309,9 @@ TEST_F(ConfigAssignerPassTest, CublasGemmIsAutotuned) {
   auto get_backends_fn =
       [backends =
            std::make_shared<std::vector<std::unique_ptr<CodegenBackend>>>(
-               std::move(backends))]() mutable { return std::move(*backends); };
+               std::move(backends))](SymbolicExprContextPool*) mutable {
+        return std::move(*backends);
+      };
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<ConfigAssignerPass> pass,
       ConfigAssignerPass::Create(
@@ -351,7 +355,7 @@ TEST_F(ConfigAssignerPassTest, CublasGemmIsAutotunedAndCached) {
     auto get_backends_fn =
         [backends =
              std::make_shared<std::vector<std::unique_ptr<CodegenBackend>>>(
-                 std::move(backends))]() mutable {
+                 std::move(backends))](SymbolicExprContextPool*) mutable {
           return std::move(*backends);
         };
     ASSERT_OK_AND_ASSIGN(
@@ -398,7 +402,7 @@ TEST_F(ConfigAssignerPassTest, CublasGemmIsAutotunedAndCached) {
     auto get_backends_fn2 =
         [backends2 =
              std::make_shared<std::vector<std::unique_ptr<CodegenBackend>>>(
-                 std::move(backends2))]() mutable {
+                 std::move(backends2))](SymbolicExprContextPool*) mutable {
           return std::move(*backends2);
         };
     ASSERT_OK_AND_ASSIGN(
@@ -450,7 +454,7 @@ TEST_F(ConfigAssignerPassTest, CublasGemmIsAutotunedWithCacheOnly) {
     auto get_backends_fn =
         [backends =
              std::make_shared<std::vector<std::unique_ptr<CodegenBackend>>>(
-                 std::move(backends))]() mutable {
+                 std::move(backends))](SymbolicExprContextPool*) mutable {
           return std::move(*backends);
         };
     ASSERT_OK_AND_ASSIGN(
@@ -482,7 +486,7 @@ TEST_F(ConfigAssignerPassTest, CublasGemmIsAutotunedWithCacheOnly) {
     auto get_backends_fn2 =
         [backends2 =
              std::make_shared<std::vector<std::unique_ptr<CodegenBackend>>>(
-                 std::move(backends2))]() mutable {
+                 std::move(backends2))](SymbolicExprContextPool*) mutable {
           return std::move(*backends2);
         };
     ASSERT_OK_AND_ASSIGN(
@@ -523,7 +527,7 @@ class AutotuneCacheFlagsTest : public ConfigAssignerPassTest {
     auto get_backends_fn =
         [backends =
              std::make_shared<std::vector<std::unique_ptr<CodegenBackend>>>(
-                 std::move(backends))]() mutable {
+                 std::move(backends))](SymbolicExprContextPool*) mutable {
           return std::move(*backends);
         };
     ABSL_ASSIGN_OR_RETURN(
@@ -648,7 +652,9 @@ TEST_F(ConfigAssignerPassTest, DevicelessUsesDefaultConfigIfNoCache) {
   auto get_backends_fn =
       [backends =
            std::make_shared<std::vector<std::unique_ptr<CodegenBackend>>>(
-               std::move(backends))]() mutable { return std::move(*backends); };
+               std::move(backends))](SymbolicExprContextPool*) mutable {
+        return std::move(*backends);
+      };
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<ConfigAssignerPass> pass,
       ConfigAssignerPass::Create(
@@ -689,7 +695,9 @@ TEST_F(ConfigAssignerPassTest, AutotuneLevel0UsesDefaultConfig) {
   auto get_backends_fn =
       [backends =
            std::make_shared<std::vector<std::unique_ptr<CodegenBackend>>>(
-               std::move(backends))]() mutable { return std::move(*backends); };
+               std::move(backends))](SymbolicExprContextPool*) mutable {
+        return std::move(*backends);
+      };
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<ConfigAssignerPass> pass,
       ConfigAssignerPass::Create(
@@ -810,7 +818,9 @@ ENTRY %main (arg0: f32[100,100], arg1: f32[100,100]) -> f32[100,100] {
   auto get_backends_fn =
       [backends =
            std::make_shared<std::vector<std::unique_ptr<CodegenBackend>>>(
-               std::move(backends))]() mutable { return std::move(*backends); };
+               std::move(backends))](SymbolicExprContextPool*) mutable {
+        return std::move(*backends);
+      };
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<ConfigAssignerPass> pass,
       ConfigAssignerPass::Create(
@@ -1162,6 +1172,8 @@ TEST_F(AutotunerFlagsTest, GetEnabledBackendsRespectsDeterminism) {
   mlir::MLIRContext mlir_context;
   RegisterSymbolicExprStorage(&mlir_context);
   MlirContextPool mlir_context_pool(CreateMlirContext);
+  SymbolicExprContextPool symbolic_expr_context_pool =
+      CreateSymbolicExprContextPool();
 
   auto get_enabled_backends = [&]() {
     return ConfigAssignerPass::CreateBackends(
@@ -1172,7 +1184,8 @@ TEST_F(AutotunerFlagsTest, GetEnabledBackendsRespectsDeterminism) {
         debug_options, &mlir_context,
         /*shape_size_fn=*/[](const Shape&) { return 0; }, &compiler_,
         stream_executor_->GetPlatform()->id(),
-        /*thread_pool=*/nullptr, &mlir_context_pool);
+        /*thread_pool=*/nullptr, &mlir_context_pool,
+        &symbolic_expr_context_pool);
   };
 
   ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<CodegenBackend>> backends,
@@ -1207,6 +1220,8 @@ TEST_F(AutotunerFlagsTest, GetEnabledBackendsRespectsTensorIrFlag) {
   mlir::MLIRContext mlir_context;
   RegisterSymbolicExprStorage(&mlir_context);
   MlirContextPool mlir_context_pool(CreateMlirContext);
+  SymbolicExprContextPool symbolic_expr_context_pool =
+      CreateSymbolicExprContextPool();
 
   {
     DebugOptions debug_options = GetDebugOptionsForTest();
@@ -1222,7 +1237,8 @@ TEST_F(AutotunerFlagsTest, GetEnabledBackendsRespectsTensorIrFlag) {
             debug_options, &mlir_context,
             /*shape_size_fn=*/[](const Shape&) { return 0; }, &compiler_,
             stream_executor_->GetPlatform()->id(),
-            /*thread_pool=*/nullptr, &mlir_context_pool));
+            /*thread_pool=*/nullptr, &mlir_context_pool,
+            &symbolic_expr_context_pool));
 
     for (const auto& backend : backends) {
       EXPECT_NE(backend->backend(), autotuner::Backend::TENSOR_IR);
@@ -1243,7 +1259,8 @@ TEST_F(AutotunerFlagsTest, GetEnabledBackendsRespectsTensorIrFlag) {
             debug_options, &mlir_context,
             /*shape_size_fn=*/[](const Shape&) { return 0; }, &compiler_,
             stream_executor_->GetPlatform()->id(),
-            /*thread_pool=*/nullptr, &mlir_context_pool));
+            /*thread_pool=*/nullptr, &mlir_context_pool,
+            &symbolic_expr_context_pool));
 
     bool has_tensor_ir = false;
     for (const auto& backend : backends) {
@@ -1262,6 +1279,8 @@ TEST_F(AutotunerFlagsTest, GetEnabledBackendsTreatsEmptyListLikeDefaultList) {
   mlir::MLIRContext mlir_context;
   RegisterSymbolicExprStorage(&mlir_context);
   MlirContextPool mlir_context_pool(CreateMlirContext);
+  SymbolicExprContextPool symbolic_expr_context_pool =
+      CreateSymbolicExprContextPool();
 
   DebugOptions debug_options = GetDebugOptionsForTest();
   debug_options.set_xla_gpu_experimental_enable_tensor_ir(false);
@@ -1277,7 +1296,8 @@ TEST_F(AutotunerFlagsTest, GetEnabledBackendsTreatsEmptyListLikeDefaultList) {
             debug_options, &mlir_context,
             /*shape_size_fn=*/[](const Shape&) { return 0; }, &compiler_,
             stream_executor_->GetPlatform()->id(),
-            /*thread_pool=*/nullptr, &mlir_context_pool));
+            /*thread_pool=*/nullptr, &mlir_context_pool,
+            &symbolic_expr_context_pool));
     std::vector<autotuner::Backend> result;
     for (const auto& backend : backends) {
       result.push_back(backend->backend());
@@ -1330,7 +1350,9 @@ TEST_F(ConfigAssignerPassTest, CublasLtSelectFirstConfig) {
   auto get_backends_fn =
       [backends =
            std::make_shared<std::vector<std::unique_ptr<CodegenBackend>>>(
-               std::move(backends))]() mutable { return std::move(*backends); };
+               std::move(backends))](SymbolicExprContextPool*) mutable {
+        return std::move(*backends);
+      };
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<ConfigAssignerPass> pass,
       ConfigAssignerPass::Create(
@@ -1401,10 +1423,12 @@ TEST_F(ConfigAssignerPassTest, TritonSelectFirstConfig) {
   mlir::MLIRContext mlir_context;
   RegisterSymbolicExprStorage(&mlir_context);
   MlirContextPool mlir_context_pool(CreateMlirContext);
+  SymbolicExprContextPool symbolic_expr_context_pool =
+      CreateSymbolicExprContextPool();
 
   auto triton_backend = std::make_unique<TritonBackend>(
       &module->config().debug_options(), &compiler_, &target_config,
-      &alias_info, &mlir_context_pool);
+      &alias_info, &mlir_context_pool, &symbolic_expr_context_pool);
 
   auto fusion = module->entry_computation()->GetInstructionWithName("fusion");
   ASSERT_OK_AND_ASSIGN(auto supported_configs,
@@ -1417,7 +1441,9 @@ TEST_F(ConfigAssignerPassTest, TritonSelectFirstConfig) {
   auto get_backends_fn =
       [backends =
            std::make_shared<std::vector<std::unique_ptr<CodegenBackend>>>(
-               std::move(backends))]() mutable { return std::move(*backends); };
+               std::move(backends))](SymbolicExprContextPool*) mutable {
+        return std::move(*backends);
+      };
 
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<ConfigAssignerPass> pass,
@@ -1495,7 +1521,9 @@ TEST_F(ConfigAssignerPassTest, CudnnSelectFirstConfig) {
   auto get_backends_fn =
       [backends =
            std::make_shared<std::vector<std::unique_ptr<CodegenBackend>>>(
-               std::move(backends))]() mutable { return std::move(*backends); };
+               std::move(backends))](SymbolicExprContextPool*) mutable {
+        return std::move(*backends);
+      };
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<ConfigAssignerPass> pass,
       ConfigAssignerPass::Create(
@@ -1592,7 +1620,9 @@ TEST_F(ConfigAssignerPassTest, CudnnNonGemmFusionSelectedForUntaggedFusion) {
   auto get_backends_fn =
       [backends =
            std::make_shared<std::vector<std::unique_ptr<CodegenBackend>>>(
-               std::move(backends))]() mutable { return std::move(*backends); };
+               std::move(backends))](SymbolicExprContextPool*) mutable {
+        return std::move(*backends);
+      };
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<ConfigAssignerPass> pass,
       ConfigAssignerPass::Create(
@@ -1828,7 +1858,7 @@ class DeterministicCacheIsolationTest
     auto get_backends_fn =
         [backends =
              std::make_shared<std::vector<std::unique_ptr<CodegenBackend>>>(
-                 std::move(backends))]() mutable {
+                 std::move(backends))](SymbolicExprContextPool*) mutable {
           return std::move(*backends);
         };
     ABSL_ASSIGN_OR_RETURN(

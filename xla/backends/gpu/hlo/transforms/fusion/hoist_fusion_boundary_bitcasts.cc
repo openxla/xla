@@ -307,8 +307,6 @@ absl::Status RecalculateOptimalTilingIfTiled(
 absl::StatusOr<bool> HoistFusionBoundaryBitcasts::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
-  SymbolicExprContextPool symbolic_expr_context_pool =
-      CreateSymbolicExprContextPool();
   bool has_changed = false;
 
   for (HloComputation* computation :
@@ -332,7 +330,7 @@ absl::StatusOr<bool> HoistFusionBoundaryBitcasts::RunImpl(
 
     ABSL_RETURN_IF_ERROR(RecalculateOptimalTilingIfTiled(
         fusion_instruction, device_info_, shape_size_, thread_pool_,
-        symbolic_expr_context_pool));
+        *symbolic_expr_context_pool_));
     has_changed = true;
   }
 

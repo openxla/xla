@@ -37,6 +37,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/fusion/hoist_fusion_boundary_bitcasts.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/analysis/alias_info.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -87,11 +88,13 @@ class PriorityFusionTest : public HloHardwareIndependentTestBase {
 
   se::DeviceDescription device_info_ = TestGpuDeviceInfo::RTXA6000DeviceInfo();
   AliasInfo alias_info_;
+  SymbolicExprContextPool symbolic_expr_context_pool_ =
+      CreateSymbolicExprContextPool();
   PriorityFusion priority_fusion_ = [this] {
     GpuHloCostAnalysis::Options options;
     options.count_multiple_input_accesses = true;
     return PriorityFusion(/*thread_pool=*/nullptr, device_info_, &alias_info_,
-                          options);
+                          options, &symbolic_expr_context_pool_);
   }();
 };
 
@@ -132,7 +135,8 @@ TEST_F(PriorityFusionTest, ParallelTilingSearchMatchesSerialTilingSearch) {
   GpuHloCostAnalysis::Options options;
   options.count_multiple_input_accesses = true;
   PriorityFusion parallel_priority_fusion(&thread_pool, device_info_,
-                                          &alias_info_, options);
+                                          &alias_info_, options,
+                                          &symbolic_expr_context_pool_);
   ASSERT_OK_AND_ASSIGN(bool parallel_changed,
                        parallel_priority_fusion.Run(parallel_module.get()));
 
@@ -1648,7 +1652,8 @@ TEST_F(HerolessPriorityFusionTest, MultipleMultiOutputFusionCandidates) {
   GpuHloCostAnalysis::Options options;
   options.count_multiple_input_accesses = true;
   PriorityFusion priority_fusion_with_thread_pool{
-      /*thread_pool=*/&pool, device_info_, &alias_info_, options};
+      /*thread_pool=*/&pool, device_info_, &alias_info_, options,
+      &symbolic_expr_context_pool_};
   module->mutable_config()
       .mutable_debug_options()
       .set_xla_gpu_unsupported_enable_triton_multi_output_fusion(true);
@@ -1705,7 +1710,8 @@ ENTRY main.4 {
   // TODO: b/482345867 - The goal is to eventually reduce this to 1.
   GpuHloCostAnalysis::Options options;
   options.count_multiple_input_accesses = true;
-  PriorityFusion priority_fusion(nullptr, device_info_, &alias_info_, options);
+  PriorityFusion priority_fusion(nullptr, device_info_, &alias_info_, options,
+                                 &symbolic_expr_context_pool_);
   HloModuleConfig config;
   config.set_debug_options(GetDebugOptionsForTest());
   config.mutable_debug_options()
@@ -1741,8 +1747,11 @@ class PriorityFusionRocmMemoryBandwidthTest
 
     GpuHloCostAnalysis::Options options;
     options.count_multiple_input_accesses = true;
+    SymbolicExprContextPool symbolic_expr_context_pool =
+        CreateSymbolicExprContextPool();
     PriorityFusion priority_fusion(/*thread_pool=*/nullptr, device_info,
-                                   &alias_info_, options);
+                                   &alias_info_, options,
+                                   &symbolic_expr_context_pool);
 
     auto module = ParseAndReturnVerifiedModule(hlo).value();
     EXPECT_THAT(priority_fusion.Run(module.get()),
@@ -1824,7 +1833,8 @@ ENTRY entry {
 
   GpuHloCostAnalysis::Options options;
   options.count_multiple_input_accesses = true;
-  PriorityFusion priority_fusion(nullptr, device_info_, &alias_info_, options);
+  PriorityFusion priority_fusion(nullptr, device_info_, &alias_info_, options,
+                                 &symbolic_expr_context_pool_);
   RunAndFilecheckHloRewrite(kHlo, std::move(priority_fusion), R"(
 CHECK: %fused_computation{{.*}} (
 CHECK: scan(
@@ -1900,7 +1910,8 @@ TEST_F(PriorityFusionTest, DoesNotRevisitCostAnalysisForUnmodifiedOperands) {
 
   internal_shape_size_calls = 0;
   PriorityFusion priority_fusion(/*thread_pool=*/nullptr, device_info_,
-                                 &alias_info_, options);
+                                 &alias_info_, options,
+                                 &symbolic_expr_context_pool_);
   EXPECT_THAT(priority_fusion.Run(module.get()),
               absl_testing::IsOkAndHolds(true));
 
@@ -1965,7 +1976,8 @@ ENTRY entry {
 TEST_F(HerolessPriorityFusionTest, FuseSoftmaxProducerIntoScanFusionDim128) {
   GpuHloCostAnalysis::Options options;
   options.count_multiple_input_accesses = true;
-  PriorityFusion priority_fusion(nullptr, device_info_, &alias_info_, options);
+  PriorityFusion priority_fusion(nullptr, device_info_, &alias_info_, options,
+                                 &symbolic_expr_context_pool_);
   RunAndFilecheckHloRewrite(
       absl::Substitute(kSoftmaxProducerIntoScanFusionHlo, 128),
       std::move(priority_fusion), R"(
@@ -1981,7 +1993,8 @@ TEST_F(HerolessPriorityFusionTest,
        DoNotFuseSoftmaxProducerIntoScanFusionDim4096) {
   GpuHloCostAnalysis::Options options;
   options.count_multiple_input_accesses = true;
-  PriorityFusion priority_fusion(nullptr, device_info_, &alias_info_, options);
+  PriorityFusion priority_fusion(nullptr, device_info_, &alias_info_, options,
+                                 &symbolic_expr_context_pool_);
   RunAndFilecheckHloRewrite(
       absl::Substitute(kSoftmaxProducerIntoScanFusionHlo, 4096),
       std::move(priority_fusion), R"(
@@ -2030,7 +2043,8 @@ ENTRY entry {
 
   GpuHloCostAnalysis::Options options;
   options.count_multiple_input_accesses = true;
-  PriorityFusion priority_fusion(nullptr, device_info_, &alias_info_, options);
+  PriorityFusion priority_fusion(nullptr, device_info_, &alias_info_, options,
+                                 &symbolic_expr_context_pool_);
   RunAndFilecheckHloRewrite(kHlo, std::move(priority_fusion), R"(
 CHECK: %fused_computation (
 CHECK: iota()
@@ -2073,7 +2087,8 @@ ENTRY entry {
 
   GpuHloCostAnalysis::Options options;
   options.count_multiple_input_accesses = true;
-  PriorityFusion priority_fusion(nullptr, device_info_, &alias_info_, options);
+  PriorityFusion priority_fusion(nullptr, device_info_, &alias_info_, options,
+                                 &symbolic_expr_context_pool_);
   RunAndFilecheckHloRewrite(kHlo, std::move(priority_fusion), R"(
 CHECK: %scan_fusion (
 CHECK: broadcast(
@@ -2121,7 +2136,8 @@ ENTRY entry {
 
   GpuHloCostAnalysis::Options options;
   options.count_multiple_input_accesses = true;
-  PriorityFusion priority_fusion(nullptr, device_info_, &alias_info_, options);
+  PriorityFusion priority_fusion(nullptr, device_info_, &alias_info_, options,
+                                 &symbolic_expr_context_pool_);
   RunAndFilecheckHloRewrite(kHlo, std::move(priority_fusion), R"(
 CHECK: %fused_computation (
 CHECK: iota()
@@ -2164,7 +2180,8 @@ ENTRY entry {
 
   GpuHloCostAnalysis::Options options;
   options.count_multiple_input_accesses = true;
-  PriorityFusion priority_fusion(nullptr, device_info_, &alias_info_, options);
+  PriorityFusion priority_fusion(nullptr, device_info_, &alias_info_, options,
+                                 &symbolic_expr_context_pool_);
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseAndReturnVerifiedModule(kHlo));
   EXPECT_THAT(priority_fusion.Run(module.get()),
@@ -2214,7 +2231,8 @@ ENTRY entry {
 
   GpuHloCostAnalysis::Options options;
   options.count_multiple_input_accesses = true;
-  PriorityFusion priority_fusion(nullptr, device_info_, &alias_info_, options);
+  PriorityFusion priority_fusion(nullptr, device_info_, &alias_info_, options,
+                                 &symbolic_expr_context_pool_);
   RunAndFilecheckHloRewrite(kHlo, std::move(priority_fusion), R"(
 CHECK: %scan_fusion (
 CHECK: broadcast(
@@ -2330,7 +2348,7 @@ ENTRY main {
   GpuHloCostAnalysis::Options options;
   options.count_multiple_input_accesses = true;
   PriorityFusion priority_fusion(nullptr, b200_device_info, &alias_info_,
-                                 options);
+                                 options, &symbolic_expr_context_pool_);
   RunAndFilecheckHloRewrite(kHloText, std::move(priority_fusion), R"(
 CHECK: ENTRY %main
 CHECK-DAG: %[[ALPHA:.*]] = bf16[4,10240]{1,0} parameter(0)
@@ -2393,7 +2411,7 @@ ENTRY main {
   GpuHloCostAnalysis::Options options;
   options.count_multiple_input_accesses = true;
   PriorityFusion priority_fusion(nullptr, b200_device_info, &alias_info_,
-                                 options);
+                                 options, &symbolic_expr_context_pool_);
   RunAndFilecheckHloRewrite(kHloText, std::move(priority_fusion), R"(
 CHECK: ENTRY %main
 CHECK-DAG: %[[ALPHA:.*]] = bf16[4,10240]{1,0} parameter(0)
@@ -2554,7 +2572,7 @@ ENTRY main {
   GpuHloCostAnalysis::Options options;
   options.count_multiple_input_accesses = true;
   PriorityFusion priority_fusion(nullptr, b200_device_info, &alias_info_,
-                                 options);
+                                 options, &symbolic_expr_context_pool_);
   RunAndFilecheckHloRewrite(kHloText, std::move(priority_fusion), R"(
 CHECK: ENTRY %main
 CHECK-DAG: %[[ALPHA:.*]] = bf16[4,10240]{1,0} parameter(0)
@@ -2640,7 +2658,8 @@ ENTRY main {
   // and output shapes match and the buffer can be updated in place.
   ASSERT_THAT(HloDCE().Run(module.get()), absl_testing::IsOk());
   ASSERT_THAT(HoistFusionBoundaryBitcasts(device_info_,
-                                          HloCostAnalysis::DefaultShapeSize)
+                                          HloCostAnalysis::DefaultShapeSize,
+                                          &symbolic_expr_context_pool_)
                   .Run(module.get()),
               absl_testing::IsOk());
   ASSERT_THAT(CopyInsertion(&alias_info_).Run(module.get()),
