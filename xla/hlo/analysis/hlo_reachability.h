@@ -16,10 +16,12 @@ limitations under the License.
 #ifndef XLA_HLO_ANALYSIS_HLO_REACHABILITY_H_
 #define XLA_HLO_ANALYSIS_HLO_REACHABILITY_H_
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <queue>
 #include <utility>
 #include <vector>
 
@@ -31,6 +33,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/tsl/lib/math/math_util.h"
 
 namespace xla {
 
@@ -117,10 +120,12 @@ class HloReachabilityMap {
 
   // Bulk update reachabilities for multiple instructions. All works if new
   // predecessors are added to the instructions, but not removed. to_update is a
-  // map from instruction to new predecessors.
+  // map from instruction to new predecessors. Requires the map to be
+  // transitively closed for the graph without the new edges, and the new edges
+  // to already be present in the HLO graph.
   void UpdateMultipleInstructions(
-      absl::flat_hash_map<const HloInstruction*,
-                          absl::flat_hash_set<const HloInstruction*>>
+      const absl::flat_hash_map<const HloInstruction*,
+                                absl::flat_hash_set<const HloInstruction*>>&
           to_update);
 
   // Update reachability map given left and right are going to be merged into a
@@ -197,6 +202,8 @@ class HloReachabilityMap {
    public:
     using Word = uint64_t;
     static constexpr uint64_t kBits = sizeof(Word) * 8;
+    // Chunk size (64 bytes = 1 cache line) used for dirty-chunk propagation.
+    static constexpr size_t kWordsPerChunk = 8;
 
     BitSet() : ptr_(nullptr), words_(0) {}
     // Create a BitSet view of "num_bits" starting at "ptr".  The memory backing
@@ -215,6 +222,12 @@ class HloReachabilityMap {
     void Set(Index index) {
       DCHECK(index >= 0 && index < words_ * kBits);
       ptr_[index / kBits] |= 1ull << (index % kBits);
+    }
+
+    // Clears the bit at the given index.
+    void Clear(Index index) {
+      DCHECK_LT(index, words_ * kBits);
+      ptr_[index / kBits] &= ~(Word{1} << (index % kBits));
     }
 
     // Sets this bit-set to union of this bit-set and `other`.
@@ -254,6 +267,68 @@ class HloReachabilityMap {
         changed_accumulator |= (~ai & bi);
       }
       return changed_accumulator;
+    }
+
+    // Same as OrUpdate over chunk range [chunk_begin, chunk_end), where each
+    // chunk covers kWordsPerChunk words (or fewer for the final partial chunk).
+    // Sets bit `c` in `dirty_chunks` for every chunk `c` that gained at least
+    // one bit.
+    bool OrUpdateChunks(const BitSet& other, size_t chunk_begin,
+                        size_t chunk_end, BitSet dirty_chunks) {
+      DCHECK_EQ(words_, other.words_);
+      DCHECK_LE(chunk_end, tsl::MathUtil::CeilOfRatio(words_, kWordsPerChunk));
+      if (ptr_ == other.ptr_ || chunk_begin >= chunk_end) {
+        return false;
+      }
+      Word* __restrict a = ptr_;
+      const Word* __restrict b = other.ptr_;
+      const size_t full_chunks = words_ / kWordsPerChunk;
+      const size_t full_end = std::min(chunk_end, full_chunks);
+      bool any_changed = false;
+
+      for (size_t c = chunk_begin; c < full_end; ++c) {
+        Word* __restrict ac = a + c * kWordsPerChunk;
+        const Word* __restrict bc = b + c * kWordsPerChunk;
+        // Stage writes in a local buffer so unchanged cache lines are not
+        // dirtied.
+        Word out[kWordsPerChunk];
+        Word chunk_changed = 0;
+        for (size_t i = 0; i < kWordsPerChunk; ++i) {
+          const Word ai = ac[i];
+          const Word bi = bc[i];
+          out[i] = ai | bi;
+          chunk_changed |= ~ai & bi;
+        }
+        if (chunk_changed != 0) {
+          std::memcpy(ac, out, sizeof(out));
+          dirty_chunks.Set(static_cast<Index>(c));
+          any_changed = true;
+        }
+      }
+
+      if (chunk_end > full_chunks) {
+        const size_t c = full_chunks;
+        const size_t word_begin = c * kWordsPerChunk;
+        const size_t tail_words = words_ - word_begin;
+        DCHECK_GT(tail_words, 0);
+        DCHECK_LT(tail_words, kWordsPerChunk);
+        Word* __restrict ac = a + word_begin;
+        const Word* __restrict bc = b + word_begin;
+        Word out[kWordsPerChunk];
+        Word chunk_changed = 0;
+        for (size_t i = 0; i < tail_words; ++i) {
+          const Word ai = ac[i];
+          const Word bi = bc[i];
+          out[i] = ai | bi;
+          chunk_changed |= ~ai & bi;
+        }
+        if (chunk_changed != 0) {
+          std::memcpy(ac, out, tail_words * sizeof(Word));
+          dirty_chunks.Set(static_cast<Index>(c));
+          any_changed = true;
+        }
+      }
+      return any_changed;
     }
 
     // Same as operator|=, but only updates the words in the given diff.
@@ -299,6 +374,7 @@ class HloReachabilityMap {
     size_t NumBytes() const {
       return NumWords() * sizeof(Word) / sizeof(uint8_t);
     }
+    absl::Span<Word> Words() const { return absl::MakeSpan(ptr_, words_); }
 
     // Sets the bitvector to all zeros.
     void SetToZero() { memset(ptr_, 0, NumBytes()); }
@@ -312,6 +388,17 @@ class HloReachabilityMap {
    private:
     Word* ptr_;
     size_t words_;  // Number of bits in the set.
+  };
+
+  struct PendingRow {
+    Index index;
+    const HloInstruction* instruction;
+  };
+
+  struct PendingRowGreaterIndex {
+    bool operator()(const PendingRow& a, const PendingRow& b) const {
+      return a.index > b.index;
+    }
   };
 
   // Allocates the matrix for `instructions`. Without `should_fill_with_zeros`
@@ -372,6 +459,7 @@ class HloReachabilityMap {
   static constexpr Index kValueAbsent = static_cast<Index>(-1);
   static constexpr int64_t kComputationIdAbsent = -1;
 
+  size_t num_rows_;
   size_t words_per_bitset_;
   size_t total_words_;  // Total allocated words in bit_storage_
   std::vector<std::unique_ptr<BitSet::Word[]>> bit_storage_;
@@ -386,6 +474,16 @@ class HloReachabilityMap {
   std::vector<std::pair<size_t, BitSet::Word>> tmp_changed_words_;
   std::vector<uintptr_t> tmp_worklist_;
   std::vector<Index> tmp_indices_to_update_;
+
+  // Scratch buffers used by UpdateMultipleInstructions, retained across calls
+  // to avoid repeated allocations. Every popped row clears its dirty mask and
+  // worklist membership bit, so masks and membership bits are all zero and the
+  // pending worklist is empty between calls.
+  std::vector<BitSet::Word> tmp_dirty_masks_;
+  std::vector<BitSet::Word> tmp_in_worklist_;
+  std::priority_queue<PendingRow, std::vector<PendingRow>,
+                      PendingRowGreaterIndex>
+      tmp_pending_rows_;
 };
 
 }  // namespace xla
