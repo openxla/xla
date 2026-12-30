@@ -90,6 +90,7 @@ limitations under the License.
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/shape_inference.h"
 #include "xla/service/spmd/custom_call_handler.h"
+#include "xla/service/spmd/halo_shard_aligner.h"
 #include "xla/service/spmd/shardy/constants.h"
 #include "xla/service/spmd/spmd_partitioner_util.h"
 #include "xla/shape.h"
@@ -10567,6 +10568,10 @@ absl::Status SpmdPartitioner::PreprocessHlos(
         }
       }
     }
+  }
+  if (module->config().debug_options().xla_enable_enzyme_comms_opt()) {
+    ABSL_RETURN_IF_ERROR(
+        HaloShardAligner().Run(module, execution_threads).status());
   }
   return absl::OkStatus();
 }
