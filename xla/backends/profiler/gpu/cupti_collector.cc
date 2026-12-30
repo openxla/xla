@@ -847,8 +847,13 @@ std::optional<CommandBufferRegistryKey> GetCommandBufferRegistryKey(
                                     CudaGraphKeySpace::kTemplateGraph};
   }
   // TODO(b/483450622): Delete once CUDA < 13.4 support is retired.
-  if (event.graph_id != 0 && event.graph_node_id != 0) {
-    return CommandBufferRegistryKey{event.graph_id, event.graph_node_id,
+  // On CUDA 13.2-13.3 late-attach, CUPTI leaves graphId == 0 on conditional
+  // body nodes while still packing exec_id in the upper 32 bits of graphNodeId.
+  const uint32_t graph_id =
+      event.graph_id != 0 ? event.graph_id
+                          : static_cast<uint32_t>(event.graph_node_id >> 32);
+  if (graph_id != 0 && event.graph_node_id != 0) {
+    return CommandBufferRegistryKey{graph_id, event.graph_node_id,
                                     CudaGraphKeySpace::kPre134ExecGraph};
   }
   return std::nullopt;
