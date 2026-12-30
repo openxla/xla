@@ -18,14 +18,17 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
 
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "xla/autotuning.pb.h"
+#include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
 #include "xla/hlo/evaluator/hlo_evaluator.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -871,11 +874,115 @@ ENTRY e {
 
   EXPECT_THAT(GemmFusion(device_info_).Run(module.get()), IsOkAndHolds(true));
   // Shared operands, including the scalar offsets, are not duplicated.
-  // TODO(b/339814210): Don't count scalar parameters towards dot fusion
-  // parameter limit.
   EXPECT_THAT(module->entry_computation()->root_instruction(),
               GmockMatch((m::Fusion(m::Parameter(), m::Parameter(),
                                     m::Parameter(), m::Parameter()))));
+}
+
+TEST_F(GemmFusionTest, ScalarParametersDoNotCountTowardsParameterLimit) {
+  static_assert(GemmFusion::kMaxParameterPerDotOperand == 4,
+                "We have to update this test.");
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+ENTRY e {
+  p0 = f32[2,2,64,2] parameter(0)
+  p1 = f32[2,2,64,2] parameter(1)
+  idx0 = s32[] parameter(2)
+  idx1 = s32[] parameter(3)
+  idx2 = s32[] parameter(4)
+  idx3 = s32[] parameter(5)
+  idx4 = s32[] parameter(6)
+  idx5 = s32[] parameter(7)
+  idx6 = s32[] parameter(8)
+  idx7 = s32[] parameter(9)
+  ds0 = f32[1,1,64,2] dynamic-slice(p0, idx0, idx1, idx2, idx3),
+        dynamic_slice_sizes={1,1,64,2}
+  a = f32[64,2] reshape(ds0)
+  ds1 = f32[1,1,64,2] dynamic-slice(p1, idx4, idx5, idx6, idx7),
+        dynamic_slice_sizes={1,1,64,2}
+  b = f32[64,2] reshape(ds1)
+  ROOT d = f16[64,64] dot(a, b),
+           lhs_contracting_dims={1}, rhs_contracting_dims={1}
+})"));
+
+  EXPECT_THAT(GemmFusion(device_info_).Run(module.get()), IsOkAndHolds(true));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_EQ(root->opcode(), HloOpcode::kFusion);
+  // 2 non-scalar tensor parameters + 8 scalar dynamic-slice offsets = 10 > 8.
+  EXPECT_EQ(root->operand_count(), 10);
+}
+
+TEST_F(GemmFusionTest, TotalParametersRespectMaxOperandsAndOutputsPerFusion) {
+  std::string hlo = R"(
+ENTRY e {
+  p0 = f32[2,64,2] parameter(0)
+  p1 = f32[64,2] parameter(1)
+  c0 = s32[] constant(0)
+)";
+  const int64_t num_scalar_params = MaxOperandsAndOutputsPerFusion() + 5;
+  for (int64_t i = 0; i < num_scalar_params; ++i) {
+    absl::StrAppend(&hlo, "  idx", i, " = s32[] parameter(", i + 2, ")\n");
+  }
+  absl::StrAppend(&hlo, "  sum0 = s32[] add(idx0, idx1)\n");
+  for (int64_t i = 2; i < num_scalar_params; ++i) {
+    absl::StrAppend(&hlo, "  sum", i - 1, " = s32[] add(sum", i - 2, ", idx", i,
+                    ")\n");
+  }
+  absl::StrAppend(
+      &hlo, "  ds = f32[1,64,2] dynamic-slice(p0, sum", num_scalar_params - 2,
+      ", c0, c0), dynamic_slice_sizes={1,64,2}\n"
+      "  a = f32[64,2] reshape(ds)\n"
+      "  ROOT d = f16[64,64] dot(a, p1),\n"
+      "           lhs_contracting_dims={1}, rhs_contracting_dims={1}\n"
+      "}");
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hlo));
+
+  EXPECT_THAT(GemmFusion(device_info_).Run(module.get()), IsOkAndHolds(true));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_EQ(root->opcode(), HloOpcode::kFusion);
+  EXPECT_LE(root->operand_count() + 1, MaxOperandsAndOutputsPerFusion());
+  EXPECT_EQ(root->operand_count(), MaxOperandsAndOutputsPerFusion() - 1);
+}
+
+TEST_F(GemmFusionTest, EpilogueFusionRespectsMaxOperandsAndOutputsPerFusion) {
+  std::string hlo = R"(
+ENTRY e {
+  p0 = f32[2,64,2] parameter(0)
+  p1 = f32[64,2] parameter(1)
+  bias = f16[64,64] parameter(2)
+)";
+  const int64_t num_scalar_params = MaxOperandsAndOutputsPerFusion() - 3;
+  for (int64_t i = 0; i < num_scalar_params; ++i) {
+    absl::StrAppend(&hlo, "  idx", i, " = s32[] parameter(", i + 3, ")\n");
+  }
+  absl::StrAppend(&hlo, "  sum0 = s32[] add(idx0, idx1)\n");
+  for (int64_t i = 2; i < num_scalar_params; ++i) {
+    absl::StrAppend(&hlo, "  sum", i - 1, " = s32[] add(sum", i - 2, ", idx", i,
+                    ")\n");
+  }
+  absl::StrAppend(
+      &hlo,
+      "  c0 = s32[] constant(0)\n"
+      "  ds = f32[1,64,2] dynamic-slice(p0, sum",
+      num_scalar_params - 2,
+      ", c0, c0), dynamic_slice_sizes={1,64,2}\n"
+      "  a = f32[64,2] reshape(ds)\n"
+      "  d = f16[64,64] dot(a, p1),\n"
+      "          lhs_contracting_dims={1}, rhs_contracting_dims={1}\n"
+      "  ROOT out = f16[64,64] add(d, bias)\n"
+      "}");
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hlo));
+
+  EXPECT_THAT(GemmFusion(device_info_).Run(module.get()), IsOkAndHolds(true));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  // Prologue already has 95 operands (2 tensor + 93 scalar), so fusing `out`
+  // with `bias` would reach 96 operands + 1 output = 97 > 96.
+  EXPECT_EQ(root->opcode(), HloOpcode::kAdd);
+  EXPECT_EQ(root->operand(0)->opcode(), HloOpcode::kFusion);
+  EXPECT_EQ(root->operand(0)->operand_count(),
+            MaxOperandsAndOutputsPerFusion() - 1);
 }
 
 TEST_F(GemmFusionTest, DynamicSliceOfNonMajorFragmentsIsFused) {
