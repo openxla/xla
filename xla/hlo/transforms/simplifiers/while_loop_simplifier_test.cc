@@ -2602,5 +2602,152 @@ TEST_F(WhileLoopSimplifierTest, AsyncChainWithoutSideEffectIsDead) {
   EXPECT_THAT(FindFirstWhile(m.get()), While(Tuple(Constant())));
 }
 
+TEST_F(WhileLoopSimplifierTest,
+       OnlyConstantsInLoopCarryWithSideEffectInBodyNotSimplified) {
+  constexpr absl::string_view kHlo = R"hlo(
+  HloModule Test
+  body {
+    param = (s32[1]) parameter(0)
+    val = s32[1] get-tuple-element(param), index=0
+    tok = token[] after-all()
+    out = token[] outfeed(val, tok)
+    a = s32[1] constant({0})
+    ROOT tuple = (s32[1]) tuple(a)
+  }
+  cond {
+    param = (s32[1]) parameter(0)
+    ROOT c = pred[] constant(true)
+  }
+  ENTRY main {
+    a = s32[1] constant({0})
+    init = (s32[1]) tuple(a)
+    ROOT loop = (s32[1]) while(init), condition=cond, body=body
+  }
+  )hlo";
+
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kHlo));
+  EXPECT_THAT(WhileLoopSimplifier().Run(m.get()),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(m->entry_computation()->root_instruction(), op::While());
+}
+
+TEST_F(WhileLoopSimplifierTest,
+       OnlyConstantsInLoopCarryWithSideEffectInCondNotSimplified) {
+  constexpr absl::string_view kHlo = R"hlo(
+  HloModule Test
+  body {
+    param = (s32[1]) parameter(0)
+    a = s32[1] constant({0})
+    ROOT tuple = (s32[1]) tuple(a)
+  }
+  cond {
+    param = (s32[1]) parameter(0)
+    tok = token[] after-all()
+    in = (pred[], token[]) infeed(tok)
+    ROOT c = pred[] get-tuple-element(in), index=0
+  }
+  ENTRY main {
+    a = s32[1] constant({0})
+    init = (s32[1]) tuple(a)
+    ROOT loop = (s32[1]) while(init), condition=cond, body=body
+  }
+  )hlo";
+
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kHlo));
+  EXPECT_THAT(WhileLoopSimplifier().Run(m.get()),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(m->entry_computation()->root_instruction(), op::While());
+}
+
+TEST_F(WhileLoopSimplifierTest, OnlyConstantsInLoopCarryWithSendNotSimplified) {
+  constexpr absl::string_view kHlo = R"hlo(
+  HloModule Test
+  body {
+    param = (s32[]) parameter(0)
+    a = s32[] constant(0)
+    tok = token[] after-all()
+    send = (s32[], u32[], token[]) send(a, tok), channel_id=1
+    send-done = token[] send-done(send), channel_id=1
+    ROOT tuple = (s32[]) tuple(a)
+  }
+  cond {
+    param = (s32[]) parameter(0)
+    ROOT c = pred[] constant(false)
+  }
+  ENTRY main {
+    a = s32[] constant(0)
+    init = (s32[]) tuple(a)
+    ROOT loop = (s32[]) while(init), condition=cond, body=body
+  }
+  )hlo";
+
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kHlo));
+  EXPECT_THAT(WhileLoopSimplifier().Run(m.get()),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(m->entry_computation()->root_instruction(), op::While());
+}
+
+TEST_F(WhileLoopSimplifierTest,
+       ControlDependentLoopWithPartialConstantCarryNotSimplified) {
+  constexpr absl::string_view kHlo = R"hlo(
+  HloModule Test
+  body {
+    param = (s32[], s32[]) parameter(0)
+    i = s32[] get-tuple-element(param), index=0
+    one = s32[] constant(1)
+    next_i = s32[] add(i, one)
+    c = s32[] constant(42)
+    ROOT tuple = (s32[], s32[]) tuple(next_i, c)
+  }
+  cond {
+    param = (s32[], s32[]) parameter(0)
+    i = s32[] get-tuple-element(param), index=0
+    ten = s32[] constant(10)
+    ROOT lt = pred[] compare(i, ten), direction=LT
+  }
+  ENTRY main {
+    zero = s32[] constant(0)
+    c = s32[] constant(42)
+    ctrl = s32[] parameter(0)
+    init = (s32[], s32[]) tuple(zero, c)
+    ROOT loop = (s32[], s32[]) while(init), condition=cond, body=body,
+      control-predecessors={ctrl}
+  }
+  )hlo";
+
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kHlo));
+  EXPECT_THAT(WhileLoopSimplifier().Run(m.get()),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(m->entry_computation()->root_instruction(), op::While());
+}
+
+TEST_F(WhileLoopSimplifierTest,
+       ControlDependentLoopWithOnlyConstantsInCarryNotSimplified) {
+  constexpr absl::string_view kHlo = R"hlo(
+  HloModule Test
+  body {
+    param = (s32[1]) parameter(0)
+    a = s32[1] constant({0})
+    ROOT tuple = (s32[1]) tuple(a)
+  }
+  cond {
+    param = (s32[1]) parameter(0)
+    ROOT c = pred[] constant(true)
+  }
+  ENTRY main {
+    a = s32[1] constant({0})
+    ctrl = s32[] parameter(0)
+    init = (s32[1]) tuple(a)
+    ROOT loop = (s32[1]) while(init), condition=cond, body=body,
+      control-predecessors={ctrl}
+  }
+  )hlo";
+
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kHlo));
+  EXPECT_THAT(WhileLoopSimplifier().Run(m.get()),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(m->entry_computation()->root_instruction(), op::While());
+}
+
 }  // namespace
 }  // namespace xla
