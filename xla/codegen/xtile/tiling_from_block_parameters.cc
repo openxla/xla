@@ -413,12 +413,10 @@ absl::StatusOr<llvm::SmallVector<int64_t>> GetTilingSpaceConcreteSizes(
                                 dim.hlo->backend_config<xla::xtile::Tile>());
           // For reductions/dots, sequential (reduction/contracting) dimensions
           // are indexed after output dimensions in TilingSpace, so their index
-          // in config.sizes is offset by output_rank. For scans and scatters,
-          // config.sizes contains only the single sequential dimension at index
-          // 0.
+          // in config.sizes is offset by output_rank. For scans, config.sizes
+          // contains only the single sequential dimension at index 0.
           int64_t config_dim_idx = 0;
-          if (dim.hlo->opcode() != HloOpcode::kScan &&
-              dim.hlo->opcode() != HloOpcode::kScatter) {
+          if (dim.hlo->opcode() != HloOpcode::kScan) {
             int64_t output_rank = GetFirstShape(dim.hlo).dimensions().size();
             config_dim_idx = dim.dim_position - output_rank;
           }

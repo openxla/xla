@@ -851,8 +851,6 @@ absl::Status TilingSpace::InitializeDimensions(
         if (index == scan->scan_dimension()) {
           dim_type = DimensionSemantics::kSequential;
         }
-      } else if (root.opcode() == HloOpcode::kScatter && index == 0) {
-        dim_type = DimensionSemantics::kSequential;
       }
       AppendDimension(&root_hlo, index, dim, dim_type);
     }

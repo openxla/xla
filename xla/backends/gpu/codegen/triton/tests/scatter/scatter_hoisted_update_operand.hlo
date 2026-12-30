@@ -20,7 +20,7 @@ fusion {
 }
 // CHECK: xtile.entry_func @triton_fn(
 // CHECK: xtile.extract
-// CHECK: scf.for
+// CHECK-NOT: scf.for
 // CHECK: xtile.scatter
 
 ENTRY main {
@@ -33,9 +33,8 @@ ENTRY main {
       "fusion_backend_config":{
         "kind":"__triton",
         "block_level_fusion_config":{
-          "output_tiles":[{"sizes":["1","8"]}],
-          "sequential_tile_sizes":["4"],
-          "num_warps":"4",
+          "output_tiles":[{"sizes":["4","1","8"]}],
+                    "num_warps":"4",
           "num_ctas":"1",
           "num_stages":"1"}}}
 }

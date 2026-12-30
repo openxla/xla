@@ -3395,8 +3395,8 @@ absl::Status EmitScatterOp(ImplicitLocOpBuilder& b, ValueRange values,
 }
 
 // Emits a simplified scatter root with `scatter_dims_to_operand_dims` non-empty
-// by looping over the sequential updates dim 0 and emitting `xtile.scatter`
-// directly into `output_buffers` on each iteration.
+// by emitting `xtile.scatter` directly into `output_buffers` for the current
+// parallel batch tile (updates dim 0) and window tile.
 absl::Status EmitIndexedScatterRoot(EmitterContext& emitter_ctx,
                                     const TiledHloInstruction& tiled_scatter,
                                     ValueRange output_buffers) {
@@ -3465,7 +3465,7 @@ absl::Status EmitIndexedScatterRoot(EmitterContext& emitter_ctx,
   const TilingSpace& space = tile.tiling_space();
   const TilingSpace::DimensionInfo& batch_dim =
       space.GetDimensionInfo(*scatter, /*dim_position=*/0);
-  TF_RET_CHECK(batch_dim.type == TilingSpace::DimensionSemantics::kSequential);
+  TF_RET_CHECK(batch_dim.type == TilingSpace::DimensionSemantics::kParallel);
   TF_RET_CHECK(batch_dim.tile_size.has_value());
   const int64_t num_updates = batch_dim.dimension_size;
   const int64_t batch_tile_size = *batch_dim.tile_size;
@@ -3486,16 +3486,8 @@ absl::Status EmitIndexedScatterRoot(EmitterContext& emitter_ctx,
     dim_to_scatter_idx[scattered_dim] = static_cast<int64_t>(k);
   }
 
-  const int64_t loop_count = CeilOfRatio(num_updates, batch_tile_size);
+  const int64_t num_batch_tiles = CeilOfRatio(num_updates, batch_tile_size);
   const int64_t remainder = num_updates % batch_tile_size;
-  auto for_op = mlir::scf::ForOp::create(
-      b, MakeIndex(b, 0), MakeIndex(b, loop_count), MakeIndex(b, 1));
-  mlir::OpBuilder::InsertionGuard guard(b);
-  b.setInsertionPointToStart(for_op.getBody());
-  Value iv = for_op.getInductionVar();
-  ABSL_ASSIGN_OR_RETURN(ScopedMapBinding<SequentialDimValueMap> iv_binding,
-                        emitter_ctx.MapSymbolIdToSequentialDimValueScoped(
-                            batch_dim.id, iv, Interval{0, loop_count - 1}));
 
   // Emit `indices` and `updates`; skip `scatter_operands` because they are
   // aliased to `output_buffers` and updated in-place by `xtile.scatter`.
@@ -3521,20 +3513,25 @@ absl::Status EmitIndexedScatterRoot(EmitterContext& emitter_ctx,
   SmallVector<Value> index_components = ExtractIndexComponents(
       b, indices_val, index_vector_dim, num_indices, {padded_batch_size});
 
+  SymbolicExprContext* symbolic_expr_context = tile.symbolic_expr_context();
   Value batch_mask;
   if (remainder != 0 || batch_tile_size < padded_batch_size) {
     Type i32_type = b.getI32Type();
-    const int64_t last_iter_valid =
+    const int64_t last_tile_valid =
         remainder != 0 ? remainder : batch_tile_size;
     Value valid_vec;
-    if (loop_count == 1 || remainder == 0) {
+    if (num_batch_tiles == 1 || remainder == 0) {
       valid_vec =
-          CreateConst(b, i32_type, last_iter_valid, {padded_batch_size});
+          CreateConst(b, i32_type, last_tile_valid, {padded_batch_size});
     } else {
-      Value is_tail = arith::CmpIOp::create(b, arith::CmpIPredicate::sge, iv,
-                                            MakeIndex(b, loop_count - 1));
+      ABSL_ASSIGN_OR_RETURN(SmallVector<Value> batch_tile_indices,
+                            emitter_ctx.EvaluateTilingParameters({CreateDimExpr(
+                                batch_dim.id.value(), symbolic_expr_context)}));
+      Value is_tail = arith::CmpIOp::create(b, arith::CmpIPredicate::sge,
+                                            batch_tile_indices[0],
+                                            MakeIndex(b, num_batch_tiles - 1));
       Value valid_count = arith::SelectOp::create(
-          b, is_tail, CreateConst(b, i32_type, last_iter_valid),
+          b, is_tail, CreateConst(b, i32_type, last_tile_valid),
           CreateConst(b, i32_type, batch_tile_size));
       valid_vec = Splat(b, valid_count, {padded_batch_size});
     }
@@ -3542,7 +3539,6 @@ absl::Status EmitIndexedScatterRoot(EmitterContext& emitter_ctx,
                                        Iota(b, padded_batch_size), valid_vec);
   }
 
-  SymbolicExprContext* symbolic_expr_context = tile.symbolic_expr_context();
   SmallVector<Value> offsets;
   offsets.reserve(dest_rank);
   for (int64_t d = 0; d < dest_rank; ++d) {
