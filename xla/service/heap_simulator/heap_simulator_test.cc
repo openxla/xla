@@ -568,6 +568,65 @@ ENTRY main {
   EXPECT_EQ(tracker.OffsetAt(fusion, {}), tracker.OffsetAt(out, {}));
 }
 
+TEST_F(HeapSimulatorTest, CanShareOperandConsumedThroughBitcast) {
+  const char* const hlo_text = R"(
+HloModule CanShareOperandConsumedThroughBitcast
+
+ENTRY main {
+  param = f32[4] parameter(0)
+  mul = f32[4] negate(param)
+  bc = f32[2,2] bitcast(mul)
+  neg = f32[2,2] negate(bc)
+  ROOT out = f32[2,2] exponential(neg)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+  HloInstruction* param = FindInstruction(module.get(), "param");
+  HloInstruction* mul = FindInstruction(module.get(), "mul");
+  HloInstruction* bc = FindInstruction(module.get(), "bc");
+  HloInstruction* neg = FindInstruction(module.get(), "neg");
+  HloInstruction* out = FindInstruction(module.get(), "out");
+
+  HeapSimulatorTracker tracker(std::move(module), {param, mul, bc, neg, out});
+  EXPECT_EQ(tracker.OffsetAt(mul, {}), tracker.OffsetAt(neg, {}));
+  EXPECT_EQ(tracker.OffsetAt(neg, {}), tracker.OffsetAt(out, {}));
+}
+
+TEST_F(HeapSimulatorTest, CanShareOperandConsumedThroughGetTupleElement) {
+  const char* const hlo_text = R"(
+HloModule CanShareOperandConsumedThroughGetTupleElement
+
+fused_pair {
+  p0 = f32[4] parameter(0)
+  a = f32[4] negate(p0)
+  b = f32[4] exponential(p0)
+  ROOT t = (f32[4], f32[4]) tuple(a, b)
+}
+
+ENTRY main {
+  param = f32[4] parameter(0)
+  fusion = (f32[4], f32[4]) fusion(param), kind=kLoop, calls=fused_pair
+  gte0 = f32[4] get-tuple-element(fusion), index=0
+  gte1 = f32[4] get-tuple-element(fusion), index=1
+  neg0 = f32[4] negate(gte0)
+  ROOT out = (f32[4], f32[4]) tuple(neg0, gte1)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+  HloInstruction* param = FindInstruction(module.get(), "param");
+  HloInstruction* fusion = FindInstruction(module.get(), "fusion");
+  HloInstruction* gte0 = FindInstruction(module.get(), "gte0");
+  HloInstruction* gte1 = FindInstruction(module.get(), "gte1");
+  HloInstruction* neg0 = FindInstruction(module.get(), "neg0");
+  HloInstruction* out = FindInstruction(module.get(), "out");
+
+  HeapSimulatorTracker tracker(std::move(module),
+                               {param, fusion, gte0, gte1, neg0, out});
+  EXPECT_EQ(tracker.OffsetAt(fusion, {0}), tracker.OffsetAt(neg0, {}));
+}
+
 class CanShareWithSameShapeAliasInfo : public AliasInfo {
  public:
   std::optional<bool> MayAlias(const HloInstruction* operand, const ShapeIndex&,
