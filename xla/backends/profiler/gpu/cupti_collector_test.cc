@@ -22,6 +22,7 @@ limitations under the License.
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1223,6 +1224,96 @@ TEST(CuptiCollectorTest,
   ASSERT_EQ(gpu_plane->lines_size(), 1);
   EXPECT_EQ(gpu_plane->lines(0).id(), 31);
   EXPECT_EQ(gpu_plane->lines(0).events_size(), 2);
+}
+
+TEST(CuptiCollectorTest, AggregatedTracingDropsEventsAfterTracingEndTime) {
+  CuptiTracerCollectorOptions options;
+  options.num_gpus = 1;
+  options.aggregated_tracing = true;
+  std::unique_ptr<CuptiTraceCollector> collector =
+      CreateCuptiCollector(options, /*start_walltime_ns=*/0,
+                           /*start_gputime_ns=*/100);
+  collector->SetTracingEndTimeNs(500);
+
+  // Before start_gputime_ns_: dropped.
+  collector->AddEvent(MakeAggregatedKernelEvent(
+      "kernel1", "Thunk:#hlo_op=foo#", /*start_time_ns=*/50,
+      /*end_time_ns=*/90, /*correlation_id=*/1));
+  // Inside [100, 500]: kept (100 ns + 150 ns = 250 ns).
+  collector->AddEvent(MakeAggregatedKernelEvent(
+      "kernel1", "Thunk:#hlo_op=foo#", /*start_time_ns=*/150,
+      /*end_time_ns=*/250, /*correlation_id=*/2));
+  collector->AddEvent(MakeAggregatedKernelEvent(
+      "kernel1", "Thunk:#hlo_op=foo#", /*start_time_ns=*/300,
+      /*end_time_ns=*/450, /*correlation_id=*/3));
+  // Straddles tracing_end_time_ns_: dropped.
+  collector->AddEvent(MakeAggregatedKernelEvent(
+      "kernel1", "Thunk:#hlo_op=foo#", /*start_time_ns=*/480,
+      /*end_time_ns=*/550, /*correlation_id=*/4));
+  // After tracing_end_time_ns_: dropped.
+  collector->AddEvent(MakeAggregatedKernelEvent(
+      "kernel1", "Thunk:#hlo_op=foo#", /*start_time_ns=*/600,
+      /*end_time_ns=*/700, /*correlation_id=*/5));
+  // Inverted timestamps: dropped even when end_time_ns <= tracing_end_time_ns_.
+  collector->AddEvent(MakeAggregatedKernelEvent(
+      "kernel1", "Thunk:#hlo_op=foo#", /*start_time_ns=*/600,
+      /*end_time_ns=*/0, /*correlation_id=*/6));
+  collector->AddEvent(MakeAggregatedKernelEvent(
+      "kernel1", "Thunk:#hlo_op=foo#", /*start_time_ns=*/350,
+      /*end_time_ns=*/200, /*correlation_id=*/7));
+
+  XSpace space;
+  collector->Export(&space, /*end_gpu_ns=*/500);
+
+  const tensorflow::profiler::XPlane* gpu_plane =
+      tsl::profiler::FindPlaneWithName(space, tsl::profiler::GpuPlaneName(0));
+  ASSERT_NE(gpu_plane, nullptr);
+  ASSERT_EQ(gpu_plane->lines_size(), 1);
+  ASSERT_EQ(gpu_plane->lines(0).events_size(), 1);
+  EXPECT_EQ(gpu_plane->lines(0).events(0).num_occurrences(), 2);
+  EXPECT_EQ(gpu_plane->lines(0).events(0).duration_ps(), 250000);
+}
+
+TEST(CuptiCollectorTest, ExportRecordsTotalProfileDurationPsOnGpuPlanes) {
+  CuptiTracerCollectorOptions options;
+  options.num_gpus = 2;
+  options.aggregated_tracing = true;
+  std::unique_ptr<CuptiTraceCollector> collector =
+      CreateCuptiCollector(options, /*start_walltime_ns=*/0,
+                           /*start_gputime_ns=*/1000);
+  collector->AddEvent(MakeAggregatedKernelEvent(
+      "kernel1", "Thunk:#hlo_op=foo#", /*start_time_ns=*/1500,
+      /*end_time_ns=*/2500, /*correlation_id=*/1));
+
+  {
+    XSpace space;
+    collector->Export(&space, /*end_gpu_ns=*/11000);
+    for (int gpu = 0; gpu < 2; ++gpu) {
+      const tensorflow::profiler::XPlane* gpu_plane =
+          tsl::profiler::FindPlaneWithName(space,
+                                           tsl::profiler::GpuPlaneName(gpu));
+      ASSERT_NE(gpu_plane, nullptr);
+      tsl::profiler::XPlaneVisitor visitor(gpu_plane, {},
+                                           {tsl::profiler::FindStatType});
+      std::optional<tsl::profiler::XStatVisitor> stat =
+          visitor.GetStat(tsl::profiler::StatType::kTotalProfileDurationPs);
+      ASSERT_TRUE(stat.has_value());
+      EXPECT_EQ(stat->UintValue(), 10000000);
+    }
+  }
+
+  for (uint64_t end_gpu_ns : {uint64_t{1000}, uint64_t{0}}) {
+    XSpace space;
+    collector->Export(&space, end_gpu_ns);
+    const tensorflow::profiler::XPlane* gpu_plane =
+        tsl::profiler::FindPlaneWithName(space, tsl::profiler::GpuPlaneName(0));
+    ASSERT_NE(gpu_plane, nullptr);
+    tsl::profiler::XPlaneVisitor visitor(gpu_plane, {},
+                                         {tsl::profiler::FindStatType});
+    EXPECT_FALSE(
+        visitor.GetStat(tsl::profiler::StatType::kTotalProfileDurationPs)
+            .has_value());
+  }
 }
 
 }  // namespace

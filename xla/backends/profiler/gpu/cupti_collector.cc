@@ -470,13 +470,19 @@ class PerDeviceCollector {
     graph_launch_streams_[correlation_id] = stream_id;
   }
 
-  void AddDeviceEvent(CuptiTracerEvent&& event, bool aggregated_tracing) {
+  void AddDeviceEvent(CuptiTracerEvent&& event, bool aggregated_tracing,
+                      std::optional<uint64_t> tracing_end_time_ns) {
     absl::MutexLock l(m_);
     if (IsCudaGraphLaunchCallback(event)) {
       graph_launch_streams_[event.correlation_id] = event.stream_id;
     }
     if (aggregated_tracing && event.type != CuptiTracerEventType::Environment) {
-      if (event.start_time_ns < start_gpu_ns_) {
+      if (event.start_time_ns > event.end_time_ns ||
+          event.start_time_ns < start_gpu_ns_) {
+        return;
+      }
+      if (tracing_end_time_ns.has_value() &&
+          event.end_time_ns > *tracing_end_time_ns) {
         return;
       }
       if (event.annotation.empty()) {
@@ -1105,7 +1111,8 @@ class CuptiTraceCollectorImpl : public CuptiTraceCollector {
       }
     }
     per_device_collector_[event.device_id].AddDeviceEvent(
-        std::move(event), options_.aggregated_tracing);
+        std::move(event), options_.aggregated_tracing,
+        options_.aggregated_tracing ? tracing_end_time_ns() : std::nullopt);
   }
   void OnEventsDropped(const std::string& reason,
                        uint32_t num_events) override {
@@ -1165,6 +1172,12 @@ class CuptiTraceCollectorImpl : public CuptiTraceCollector {
       num_events += per_device_collector_[device_ordinal].Flush(
           end_gpu_ns, &device_plane, &host_plane, &nvtx_plane,
           options_.aggregated_tracing);
+      if (end_gpu_ns > start_gpu_ns_) {
+        device_plane.SetOrAddStatValue(
+            *device_plane.GetOrCreateStatMetadata(
+                GetStatTypeStr(StatType::kTotalProfileDurationPs)),
+            tsl::profiler::NanoToPico(end_gpu_ns - start_gpu_ns_));
+      }
       NormalizeTimeStamps(&device_plane, start_walltime_ns_);
     }
     NormalizeTimeStamps(&host_plane, start_walltime_ns_);

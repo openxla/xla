@@ -1424,83 +1424,9 @@ void CuptiTracer::Disable() {
   }
 
   if (using_v2_subscriber_api_) {
-    // Preserve an end timestamp before a fatal CUPTI error can trigger the
-    // error manager's teardown.
-    absl::StatusOr<uint64_t> tracing_end_time_ns = GetTimestampForSubscriber();
-
-    // Synchronize while the V2 subscriber and its registered CUPTI state are
-    // still live. This lets the final timestamp cover synchronized work.
-    if (!cupti_interface_->Disabled()) {
-      cupti_driver_api_hook_->SyncAndFlush().IgnoreError();
-    }
-
-    if (!cupti_interface_->Disabled()) {
-      // Prefer the post-synchronization timestamp, but retain the earlier
-      // valid value when the final V2 timestamp query fails.
-      absl::StatusOr<uint64_t> final_timestamp_ns = GetTimestampForSubscriber();
-      if (final_timestamp_ns.ok()) {
-        tracing_end_time_ns = *final_timestamp_ns;
-      } else {
-        LOG(WARNING) << "Unable to read final CUPTI V2 tracing end timestamp: "
-                     << final_timestamp_ns.status();
-      }
-    }
-
-    // A fatal final timestamp error makes CuptiErrorManager undo the
-    // registered CUPTI operations, including unsubscribe. Do not manually
-    // tear down those operations after that happens.
-    if (!cupti_interface_->Disabled()) {
-      DisableApiTracing(/*unsubscribe=*/false).IgnoreError();
-      DisableActivityTracing().IgnoreError();
-    }
-
-    if (tracing_end_time_ns.ok()) {
-      collector_->SetTracingEndTimeNs(*tracing_end_time_ns);
-    } else {
-      LOG(WARNING) << "Unable to read a CUPTI V2 tracing end timestamp: "
-                   << tracing_end_time_ns.status();
-    }
-
-    // Process callback events first because they populate AnnotationMap.
-    // Activity events then use that map to attach annotations to GPU events.
-    collector_->OnTracerCollectedCallbackData(
-        GatherCallbackAnnotationsAndEvents(/*stop_recording=*/true),
-        IsCallbackApiEventsRequired());
-
-    if (cupti_interface_->Disabled()) {
-      // A fatal teardown error runs CuptiErrorManager's undo stack, which
-      // already unsubscribed this session's subscriber.
-      api_tracing_enabled_ = false;
-      activity_tracing_enabled_ = false;
-      activity_buffers_.reset();
-      ClearSubscriberState();
-    } else {
-      if (activity_buffers_) {
-        auto cached_buffers = activity_buffers_->PopCachedBuffers();
-        activity_buffers_.reset();
-        collector_->OnTracerCachedActivityBuffers(std::move(cached_buffers));
-      }
-      DisableApiTracing(/*unsubscribe=*/true).IgnoreError();
-    }
-    cupti_interface_->CleanUp();
-    Finalize().IgnoreError();
+    DisableV2Subscriber();
   } else {
-    DisableApiTracing(/*unsubscribe=*/true).IgnoreError();
-    DisableActivityTracing().IgnoreError();
-    cupti_interface_->CleanUp();
-    Finalize().IgnoreError();
-    cupti_driver_api_hook_->SyncAndFlush().IgnoreError();
-    collector_->SetTracingEndTimeNs(GetTimestamp());
-
-    collector_->OnTracerCollectedCallbackData(
-        GatherCallbackAnnotationsAndEvents(/*stop_recording=*/true),
-        IsCallbackApiEventsRequired());
-
-    if (activity_buffers_) {
-      auto cached_buffers = activity_buffers_->PopCachedBuffers();
-      activity_buffers_.reset();
-      collector_->OnTracerCachedActivityBuffers(std::move(cached_buffers));
-    }
+    DisableV1Subscriber();
   }
 
   if (cupti_dropped_activity_event_count_ > 0) {
@@ -1519,6 +1445,109 @@ void CuptiTracer::Disable() {
           << ::stream_executor::gpu::CudaGraphAnnotationRegistry::Default()
                  .GetStats();
   ResetSessionState();
+}
+
+void CuptiTracer::RecordTracingEndTime(
+    const absl::StatusOr<uint64_t>& tracing_end_time_ns,
+    absl::string_view api_version) {
+  if (tracing_end_time_ns.ok()) {
+    collector_->SetTracingEndTimeNs(*tracing_end_time_ns);
+  } else {
+    LOG(WARNING) << "Unable to read a CUPTI " << api_version
+                 << " tracing end timestamp: " << tracing_end_time_ns.status();
+  }
+}
+
+void CuptiTracer::DisableV2Subscriber() {
+  // Preserve an end timestamp before a fatal CUPTI error can trigger the
+  // error manager's teardown.
+  absl::StatusOr<uint64_t> tracing_end_time_ns = GetTimestampForSubscriber();
+
+  // Synchronize while the V2 subscriber and its registered CUPTI state are
+  // still live. This lets the final timestamp cover synchronized work.
+  if (!cupti_interface_->Disabled()) {
+    cupti_driver_api_hook_->SyncAndFlush().IgnoreError();
+  }
+
+  if (!cupti_interface_->Disabled()) {
+    // Prefer the post-synchronization timestamp, but retain the earlier
+    // valid value when the final V2 timestamp query fails.
+    absl::StatusOr<uint64_t> final_timestamp_ns = GetTimestampForSubscriber();
+    if (final_timestamp_ns.ok()) {
+      tracing_end_time_ns = *final_timestamp_ns;
+    } else {
+      LOG(WARNING) << "Unable to read final CUPTI V2 tracing end timestamp: "
+                   << final_timestamp_ns.status();
+    }
+  }
+
+  // A fatal final timestamp error makes CuptiErrorManager undo the
+  // registered CUPTI operations, including unsubscribe. Do not manually
+  // tear down those operations after that happens.
+  if (!cupti_interface_->Disabled()) {
+    DisableApiTracing(/*unsubscribe=*/false).IgnoreError();
+    DisableActivityTracing().IgnoreError();
+  }
+
+  RecordTracingEndTime(tracing_end_time_ns, "V2");
+
+  // Process callback events first because they populate AnnotationMap.
+  // Activity events then use that map to attach annotations to GPU events.
+  collector_->OnTracerCollectedCallbackData(
+      GatherCallbackAnnotationsAndEvents(/*stop_recording=*/true),
+      IsCallbackApiEventsRequired());
+
+  if (cupti_interface_->Disabled()) {
+    // A fatal teardown error runs CuptiErrorManager's undo stack, which
+    // already unsubscribed this session's subscriber.
+    ResetTracingStateAfterFatalCuptiTeardown();
+  } else {
+    if (activity_buffers_) {
+      auto cached_buffers = activity_buffers_->PopCachedBuffers();
+      activity_buffers_.reset();
+      collector_->OnTracerCachedActivityBuffers(std::move(cached_buffers));
+    }
+    DisableApiTracing(/*unsubscribe=*/true).IgnoreError();
+  }
+  cupti_interface_->CleanUp();
+  Finalize().IgnoreError();
+}
+
+void CuptiTracer::DisableV1Subscriber() {
+  // Synchronize devices before reading the V1 end timestamp so synchronized
+  // GPU work stays inside the profiling window. Capture the timestamp before
+  // DisableApiTracing(), DisableActivityTracing(), and Finalize() so
+  // post-stop flush latency does not inflate the reported GPU window and a
+  // GetTimestamp() failure cannot trigger double teardown via
+  // CuptiErrorManager's undo stack.
+  if (!cupti_interface_->Disabled()) {
+    cupti_driver_api_hook_->SyncAndFlush().IgnoreError();
+  }
+  absl::StatusOr<uint64_t> tracing_end_time_ns = GetTimestampForSubscriber();
+  if (!cupti_interface_->Disabled()) {
+    DisableApiTracing(/*unsubscribe=*/true).IgnoreError();
+  }
+  if (!cupti_interface_->Disabled()) {
+    DisableActivityTracing().IgnoreError();
+  }
+  if (cupti_interface_->Disabled()) {
+    ResetTracingStateAfterFatalCuptiTeardown();
+  }
+  cupti_interface_->CleanUp();
+  if (!cupti_interface_->Disabled()) {
+    Finalize().IgnoreError();
+  }
+  RecordTracingEndTime(tracing_end_time_ns, "V1");
+
+  collector_->OnTracerCollectedCallbackData(
+      GatherCallbackAnnotationsAndEvents(/*stop_recording=*/true),
+      IsCallbackApiEventsRequired());
+
+  if (activity_buffers_) {
+    auto cached_buffers = activity_buffers_->PopCachedBuffers();
+    activity_buffers_.reset();
+    collector_->OnTracerCachedActivityBuffers(std::move(cached_buffers));
+  }
 }
 
 // Generate default callback ids list that tracer needs to enable them.
@@ -2057,6 +2086,13 @@ void CuptiTracer::ClearSubscriberState() {
   subscriber_prepared_for_current_session_ = false;
 }
 
+void CuptiTracer::ResetTracingStateAfterFatalCuptiTeardown() {
+  api_tracing_enabled_ = false;
+  activity_tracing_enabled_ = false;
+  activity_buffers_.reset();
+  ClearSubscriberState();
+}
+
 absl::Status CuptiTracer::UnsubscribeAndClearSubscriber() {
   if (subscriber_ != nullptr) {
     RETURN_IF_CUPTI_ERROR(Unsubscribe(subscriber_));
@@ -2077,22 +2113,30 @@ absl::Status CuptiTracer::UnsubscribeAndClearSubscriber() {
 }
 
 absl::StatusOr<uint64_t> CuptiTracer::GetTimestampForSubscriber() const {
-  if (!subscriber_is_v2_) {
-    return CuptiTracer::GetTimestamp();
+  if (cupti_interface_ == nullptr || cupti_interface_->Disabled()) {
+    return absl::FailedPreconditionError("CUPTI tracer is disabled");
   }
-  DCHECK_NE(subscriber_, nullptr);
-  DCHECK_NE(cupti_interface_, nullptr);
-
-  uint64_t tsc;
-  CUptiResult timestamp_status =
-      cupti_interface_->GetTimestampV2(subscriber_, &tsc);
+  uint64_t tsc = 0;
+  CUptiResult timestamp_status = CUPTI_SUCCESS;
+  if (subscriber_is_v2_) {
+    DCHECK_NE(subscriber_, nullptr);
+    timestamp_status = cupti_interface_->GetTimestampV2(subscriber_, &tsc);
+  } else {
+    timestamp_status = cupti_interface_->GetTimestamp(&tsc);
+  }
   if (timestamp_status == CUPTI_SUCCESS) {
     return tsc;
   }
-  return absl::InternalError(absl::StrCat(
-      "CUPTI V2 GetTimestamp failed for the subscriber with status ",
-      static_cast<int>(timestamp_status), " (",
-      GetCuptiErrorString(cupti_interface_, timestamp_status), ")"));
+  std::string message = absl::StrCat(
+      subscriber_is_v2_ ? "CUPTI V2 GetTimestamp failed for the subscriber"
+                        : "CUPTI V1 GetTimestamp failed",
+      " with status ", static_cast<int>(timestamp_status));
+  if (!cupti_interface_->Disabled()) {
+    absl::StrAppend(&message, " (",
+                    GetCuptiErrorString(cupti_interface_, timestamp_status),
+                    ")");
+  }
+  return absl::InternalError(message);
 }
 
 // Resource callback happens logically inside a driver API call's enter/exit.

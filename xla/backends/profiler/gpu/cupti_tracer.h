@@ -26,6 +26,7 @@ limitations under the License.
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 #include "third_party/gpus/cuda/extras/CUPTI/include/cupti_activity.h"
 #include "third_party/gpus/cuda/extras/CUPTI/include/cupti_callbacks.h"
 #include "third_party/gpus/cuda/extras/CUPTI/include/cupti_driver_cbid.h"
@@ -222,8 +223,13 @@ class CuptiTracer {
   absl::Status DisableApiTracing(bool unsubscribe);
   absl::Status DisableActivityTracing();
   absl::Status Finalize();
+  void DisableV1Subscriber();
+  void DisableV2Subscriber();
+  void RecordTracingEndTime(const absl::StatusOr<uint64_t>& tracing_end_time_ns,
+                            absl::string_view api_version);
   // Clears local bookkeeping without unsubscribing from CUPTI.
   void ClearSubscriberState();
+  void ResetTracingStateAfterFatalCuptiTeardown();
   void ResetSessionState();
   absl::Status UnsubscribeAndClearSubscriber();
   void ConfigureActivityUnifiedMemoryCounter(bool enable);
