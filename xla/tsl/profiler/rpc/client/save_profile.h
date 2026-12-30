@@ -16,6 +16,9 @@ limitations under the License.
 #ifndef XLA_TSL_PROFILER_RPC_CLIENT_SAVE_PROFILE_H_
 #define XLA_TSL_PROFILER_RPC_CLIENT_SAVE_PROFILE_H_
 
+#include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <ostream>
 #include <string>
 #include <vector>
@@ -51,11 +54,14 @@ absl::Status SaveGzippedToolData(const std::string& repository_root,
 
 // Saves multiple XSpace chunks sequentially into a single Riegeli file
 // at <repository_root>/<run>/<host>.xplane.riegeli where each XSpace is written
-// as a separate record.
+// as a separate record. If a chunk exceeds `max_chunk_bytes` (default 2 GiB
+// protobuf limit), writes it plane by plane; any single plane over the limit is
+// omitted and noted in the trace's errors.
 absl::Status SaveXSpaceChunks(
     absl::string_view repository_root, absl::string_view run,
     absl::string_view host,
-    const std::vector<tensorflow::profiler::XSpace>& xspaces);
+    const std::vector<tensorflow::profiler::XSpace>& xspaces,
+    size_t max_chunk_bytes = std::numeric_limits<int32_t>::max());
 
 // Save XSpace to <repository_root>/<run>/<host>_<port>.<kXPlanePb>.
 absl::Status SaveXSpace(const std::string& repository_root,
