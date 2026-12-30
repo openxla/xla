@@ -80,6 +80,8 @@ limitations under the License.
 #include "xla/service/spmd/shardy/sdy_round_trip/pipelines.h"
 #include "xla/service/spmd/shardy/stablehlo_round_trip/stablehlo_export.h"
 #include "xla/service/spmd/shardy/utils.h"
+#include "xla/tpu_ctl/ir/xla_tpu_ctl_dialect.h"
+#include "xla/tpu_ctl/transforms/export_to_stablehlo.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/util.h"
@@ -119,6 +121,7 @@ void RegisterAllHloDialects(mlir::DialectRegistry& registry) {
   mlir::mhlo::registerAllMhloDialects(registry);
   mlir::sdy::registerAllDialects(registry);
   mlir::stablehlo::registerAllDialects(registry);
+  registry.insert<xla::tpu_ctl::XlaTpuCtlDialect>();
 }
 
 absl::Status MlirToXlaComputation(
@@ -155,6 +158,7 @@ absl::Status MlirToXlaComputation(
         exec_build_options->debug_options().xla_enable_hlo_sharding_v3();
     xla::sdy::addSdyRoundTripExportPipeline(pm, /*keepMeshesInlined=*/false,
                                             enable_hlo_sharding_v3);
+    xla::tpu_ctl::addXlaTpuCtlExportPipeline(pm);
 
     // CHLO -> MHLO for high level ops (TopK, Erf, RaggedDot, etc.)
     // CHLO -> StableHLO otherwise
@@ -357,6 +361,9 @@ absl::Status SerializeToRiegeli(mlir::ModuleOp mlir_module,
   if (!allow_mixed_serialization) {
     xla::sdy::addSdyRoundTripExportPipeline(pm);
   }
+  // Always export xla_tpu_ctl ops because xla_tpu_ctl is not a versioned
+  // portable dialect; this is a no op when the module contains none.
+  xla::tpu_ctl::addXlaTpuCtlExportPipeline(pm);
   pm.addPass(mlir::stablehlo_ext::createChloPreserveHighLevelOpsPass());
   pm.addNestedPass<mlir::func::FuncOp>(
       mlir::stablehlo::createChloLegalizeToStablehloPass());
