@@ -142,15 +142,15 @@ float BuiltinF16ToF32(XlaF16ABIType hf) {
 // built with compiler-rt (that also defines these symbols) we don't get a
 // duplicate definition linker error.  Making these symbols weak also ensures
 // that the compiler-rt definitions "win", but that isn't essential.
-XlaF16ABIType ABSL_ATTRIBUTE_WEAK __gnu_f2h_ieee(float float_value) {
+ABSL_ATTRIBUTE_WEAK XlaF16ABIType __gnu_f2h_ieee(float float_value) {
   return xla::cpu::BuiltinF32ToF16(float_value);
 }
 
-float ABSL_ATTRIBUTE_WEAK __gnu_h2f_ieee(XlaF16ABIType hf) {
+ABSL_ATTRIBUTE_WEAK float __gnu_h2f_ieee(XlaF16ABIType hf) {
   return xla::cpu::BuiltinF16ToF32(hf);
 }
 
-XlaF16ABIType ABSL_ATTRIBUTE_WEAK __truncdfhf2(double d) {
+ABSL_ATTRIBUTE_WEAK XlaF16ABIType __truncdfhf2(double d) {
   // This does a double rounding step, but it's precise enough for our use
   // cases.
   return xla::cpu::BuiltinF32ToF16(static_cast<float>(d));
