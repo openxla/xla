@@ -2010,6 +2010,15 @@ absl::Status CuptiTracer::DisableActivityTracing() {
         }
       }
     };
+    // TODO(b/568821025): Flush before disabling while CUPTI < 13.6 drops
+    // un-flushed CUDA graph conditional body records on ActivityDisable.
+    if (!option_->activities_selected.empty()) {
+      if (CUptiResult err = cupti_interface_->ActivityFlushAll(
+              CUPTI_ACTIVITY_FLAG_FLUSH_FORCED);
+          err != CUPTI_SUCCESS) {
+        LOG(WARNING) << "Pre-disable CUPTI flush failed: " << err;
+      }
+    }
     VLOG(1) << "Disabling activity tracing for "
             << option_->activities_selected.size() << " activities";
     for (auto activity : option_->activities_selected) {
