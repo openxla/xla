@@ -173,8 +173,9 @@ bool IsSingleUserBufferRead(const HloInstruction* operand) {
          UserCountIgnoringRootTuple(operand) == 1;
 }
 
-// Tells that fusing an instruction as an input is efficient.
-bool IsInputWorthFusing(const HloInstruction& hlo) {
+// Non-recursive checks for `IsInputWorthFusing`. Returns `std::nullopt` when
+// profitability depends on recursing into binary dequantization operands.
+std::optional<bool> IsInputWorthFusingNonRecursive(const HloInstruction& hlo) {
   std::optional<int64_t> input_minus_output_bytes = InputMinusOutputBytes(hlo);
   if (!input_minus_output_bytes.has_value()) {
     return false;
@@ -216,15 +217,69 @@ bool IsInputWorthFusing(const HloInstruction& hlo) {
           ->config()
           .debug_options()
           .xla_gpu_experimental_enable_subchannel_dequantisation_fusion();
+  if (enable_subchannel_dequantisation_fusion &&
+      HloPredicateIsOp<HloOpcode::kMultiply, HloOpcode::kSubtract,
+                       HloOpcode::kAdd>(&hlo)) {
+    return std::nullopt;
+  }
   if (hlo.opcode() == HloOpcode::kMultiply) {
-    // Bitcasts don't change the data volume, so on their own they always look
-    // worth fusing. Look through them to judge the actual producer instead,
-    // which may not be (e.g. another dot fusion).
-    return enable_subchannel_dequantisation_fusion &&
-           IsInputWorthFusing(*SkipBitcasts(hlo.operand(0))) &&
-           IsInputWorthFusing(*SkipBitcasts(hlo.operand(1)));
+    return false;
   }
   return absl::c_all_of(hlo.operands(), IsSingleUserBufferRead);
+}
+
+// Tells that fusing an instruction as an input is efficient.
+bool IsInputWorthFusing(const HloInstruction& root) {
+  if (std::optional<bool> result = IsInputWorthFusingNonRecursive(root);
+      result.has_value()) {
+    return *result;
+  }
+
+  // Use an explicit worklist and memoization so shared-operand DAGs (e.g.,
+  // `add(x, x)` chains) and deep chains run in linear time and bounded stack.
+  absl::flat_hash_map<const HloInstruction*, bool> memo;
+  std::vector<std::pair<const HloInstruction*, bool>> stack;
+  stack.emplace_back(&root, false);
+
+  while (!stack.empty()) {
+    auto [hlo, children_evaluated] = stack.back();
+    if (memo.contains(hlo)) {
+      stack.pop_back();
+      continue;
+    }
+    if (!children_evaluated) {
+      if (std::optional<bool> result = IsInputWorthFusingNonRecursive(*hlo);
+          result.has_value()) {
+        memo[hlo] = *result;
+        stack.pop_back();
+        continue;
+      }
+      stack.back().second = true;
+      // Bitcasts don't change the data volume, so on their own they always look
+      // worth fusing. Look through them to judge the actual producer instead,
+      // which may not be (e.g. another dot fusion).
+      const HloInstruction* lhs = SkipBitcasts(hlo->operand(0));
+      const HloInstruction* rhs = SkipBitcasts(hlo->operand(1));
+      if (!memo.contains(lhs)) {
+        stack.emplace_back(lhs, false);
+      }
+      if (rhs != lhs && !memo.contains(rhs)) {
+        stack.emplace_back(rhs, false);
+      }
+      continue;
+    }
+
+    const HloInstruction* lhs = SkipBitcasts(hlo->operand(0));
+    const HloInstruction* rhs = SkipBitcasts(hlo->operand(1));
+    bool worth_fusing = memo.at(lhs) && memo.at(rhs);
+    if (!worth_fusing && hlo->opcode() != HloOpcode::kMultiply) {
+      worth_fusing = absl::c_all_of(hlo->operands(), IsSingleUserBufferRead);
+    }
+    memo[hlo] = worth_fusing;
+    stack.pop_back();
+  }
+
+  return memo.at(&root);
 }
 
 // Tells that fusing an instruction as an output is efficient.
