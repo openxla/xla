@@ -28,6 +28,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "mlir/IR/MLIRContext.h"
@@ -42,6 +43,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/convert_triton_gemm_config.h"
 #include "xla/backends/gpu/libraries/cublas/cublas_support_utils.h"
 #include "xla/backends/gpu/libraries/cublas/gemm_config.h"
+#include "xla/backends/gpu/runtime/stream_executor_util.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/core/autotuner/codegen_backend.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -246,6 +248,10 @@ CublasLtBackend::GetSupportedConfigs(const HloInstruction& instr) {
   ABSL_ASSIGN_OR_RETURN(BlasLt::Epilogue epilogue,
                         AsBlasLtEpilogue(backend_config.epilogue()));
 
+  // Hold the shared GPU lock so cuBLASLt heuristic queries (which acquire
+  // cuBLASLt's internal mutex and can take tens of milliseconds on cold dtypes)
+  // do not overlap with timed autotuning runs holding the exclusive lock.
+  absl::ReaderMutexLock gpu_lock(GetGpuMutex(stream_executor()));
   ABSL_ASSIGN_OR_RETURN(BlasLt * blas_lt,
                         se::gpu::BlasLt::Get(stream_executor()));
 

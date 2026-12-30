@@ -63,6 +63,9 @@ class CublasLtBackend : public GpuCodegenBackend {
                           /*uses_last_output_for_scratch=*/true),
         mlir_context_(mlir_context) {}
 
+  // For supported instructions, acquires a shared lock on
+  // `GetGpuMutex(stream_executor())` (returns `InvalidArgumentError` if null).
+  // Callers must not hold `GetGpuMutex` on the current thread.
   absl::StatusOr<std::vector<std::unique_ptr<BackendConfig>>>
   GetSupportedConfigs(const HloInstruction& instr) override;
 

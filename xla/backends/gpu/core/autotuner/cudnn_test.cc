@@ -18,6 +18,7 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -27,6 +28,10 @@ limitations under the License.
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/mutex.h"
+#include "absl/synchronization/notification.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "xla/autotuning.pb.h"
 #include "xla/backends/gpu/core/autotuner/fission_backend.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
@@ -35,6 +40,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/block_scaling_rewriter.h"
 #include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 #include "xla/backends/gpu/nvptx_compiler.h"
+#include "xla/backends/gpu/runtime/stream_executor_util.h"
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/core/autotuner/codegen_backend.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -49,6 +55,7 @@ limitations under the License.
 #include "xla/stream_executor/device_description.pb.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/stream_executor.h"
+#include "xla/tsl/platform/env.h"
 #include "xla/tsl/protobuf/dnn.pb.h"
 #include "xla/tsl/util/proto/proto_matchers.h"
 #include "xla/xla.pb.h"
@@ -65,6 +72,59 @@ se::StreamExecutor* GetDefaultStreamExecutor() {
       (*platform)->ExecutorForDevice(0);
   CHECK_OK(stream_executor.status());
   return *stream_executor;
+}
+
+void ExpectGetSupportedConfigsAcquiresSharedGpuLock(
+    CudnnBackend& backend, se::StreamExecutor* stream_executor,
+    const HloInstruction& instr) {
+  // Warm up once so the uncontended duration is known before probing the lock.
+  ASSERT_OK(backend.GetSupportedConfigs(instr).status());
+  const absl::Time start = absl::Now();
+  ASSERT_OK(backend.GetSupportedConfigs(instr).status());
+  const absl::Duration wait =
+      std::max(absl::Milliseconds(50), 3 * (absl::Now() - start));
+
+  // Must block while an exclusive lock is held (as during a timed run).
+  {
+    absl::Notification started;
+    absl::Notification done;
+    absl::Status status;
+    std::unique_ptr<tsl::Thread> thread;
+    {
+      absl::WriterMutexLock gpu_lock(GetGpuMutex(stream_executor));
+      thread.reset(tsl::Env::Default()->StartThread(
+          {}, "cudnn_query", [&backend, &started, &done, &status, &instr] {
+            started.Notify();
+            status = backend.GetSupportedConfigs(instr).status();
+            done.Notify();
+          }));
+      started.WaitForNotification();
+      EXPECT_FALSE(done.WaitForNotificationWithTimeout(wait));
+    }
+    thread.reset();
+    EXPECT_OK(status);
+  }
+
+  // Must proceed concurrently with another shared lock.
+  {
+    absl::Notification done;
+    absl::Status status;
+    std::unique_ptr<tsl::Thread> thread;
+    {
+      absl::ReaderMutexLock gpu_lock(GetGpuMutex(stream_executor));
+      thread.reset(tsl::Env::Default()->StartThread(
+          {}, "cudnn_query", [&backend, &done, &status, &instr] {
+            status = backend.GetSupportedConfigs(instr).status();
+            done.Notify();
+          }));
+      EXPECT_TRUE(done.WaitForNotificationWithTimeout(
+          std::max(absl::Seconds(10), 10 * wait)))
+          << "GetSupportedConfigs blocked while a shared GPU lock was held; "
+             "expected ReaderMutexLock rather than an exclusive lock.";
+    }
+    thread.reset();
+    EXPECT_OK(status);
+  }
 }
 
 }  // namespace
@@ -931,6 +991,56 @@ TEST_F(CudnnBackendTest, IsSupportedForFusionWithMultipleConcatsIsFalse) {
                        &target_config);
   EXPECT_FALSE(backend.IsSupported(
       *hlo_module->entry_computation()->root_instruction()));
+}
+
+TEST_F(CudnnBackendTest,
+       IsSupportedForNonGemmFusionWithNullStreamExecutorDoesNotCrash) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kMultiConcatFusionHlo));
+  DebugOptions debug_options = debug_options_;
+  debug_options.set_xla_gpu_cudnn_non_gemm_fusion_level(1);
+  Compiler::GpuTargetConfig target_config = target_config_;
+  target_config.device_description.set_dnn_version(
+      stream_executor::SemanticVersion(9, 26, 0));
+  target_config.device_description.set_gpu_compute_capability(
+      se::CudaComputeCapability::Blackwell());
+  CudnnBackend backend(/*stream_executor=*/nullptr, &debug_options, &compiler_,
+                       &target_config);
+  EXPECT_FALSE(backend.IsSupported(
+      *hlo_module->entry_computation()->root_instruction()));
+}
+
+TEST_F(CudnnBackendTest, IsSupportedForNonGemmFusionAcquiresSharedGpuLock) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kMultiConcatFusionHlo));
+  DebugOptions debug_options = debug_options_;
+  debug_options.set_xla_gpu_cudnn_non_gemm_fusion_level(1);
+  Compiler::GpuTargetConfig target_config = target_config_;
+  target_config.device_description.set_dnn_version(
+      stream_executor::SemanticVersion(9, 26, 0));
+  target_config.device_description.set_gpu_compute_capability(
+      se::CudaComputeCapability::Blackwell());
+  CudnnBackend backend(stream_executor_, &debug_options, &compiler_,
+                       &target_config);
+  ExpectGetSupportedConfigsAcquiresSharedGpuLock(
+      backend, stream_executor_,
+      *hlo_module->entry_computation()->root_instruction());
+}
+
+TEST_F(CudnnBackendTest, GetSupportedConfigsForFusionAcquiresSharedGpuLock) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kCudnnFusionHlo));
+  ExpectGetSupportedConfigsAcquiresSharedGpuLock(
+      *backend_, stream_executor_,
+      *hlo_module->entry_computation()->root_instruction());
+}
+
+TEST_F(CudnnBackendTest, GetSupportedConfigsForConvAcquiresSharedGpuLock) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kCudnnCustomCallHlo));
+  ExpectGetSupportedConfigsAcquiresSharedGpuLock(
+      *backend_, stream_executor_,
+      *hlo_module->entry_computation()->root_instruction()->operand(0));
 }
 
 }  // namespace gpu
