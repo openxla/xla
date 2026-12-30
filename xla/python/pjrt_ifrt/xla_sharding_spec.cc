@@ -356,7 +356,9 @@ absl::StatusOr<std::vector<IndexDomain>> HloShardingSpec::IndexDomains(
                         xla_hlo_sharding_.ToString()));
   }
 
-  ABSL_ASSIGN_OR_RETURN(Shape tile_shape, GetShardShape(shape));
+  // Shape of a full tile. Shards whose shape equals it share this `Shape`
+  // instead of creating their own.
+  ABSL_ASSIGN_OR_RETURN(const Shape tile_shape, GetShardShape(shape));
 
   const absl::Span<const int64_t> shape_dims = shape.dims();
   // `CreateIfValid` guarantees that `EachTile` populates each `[0,
@@ -364,16 +366,19 @@ absl::StatusOr<std::vector<IndexDomain>> HloShardingSpec::IndexDomains(
   // default-constructible).
   std::vector<std::optional<IndexDomain>> all(num_shards_);
   ABSL_RETURN_IF_ERROR(xla_hlo_sharding_.EachTile(
-      shape_dims, [shape_dims, &all](int device_index,
-                                     absl::Span<const int64_t> tile_offset,
-                                     absl::Span<const int64_t> tile_limit) {
-        Shape::Dimensions tile_shape;
-        tile_shape.reserve(shape_dims.size());
+      shape_dims, [shape_dims, &tile_shape, &all](
+                      int device_index, absl::Span<const int64_t> tile_offset,
+                      absl::Span<const int64_t> tile_limit) {
+        Shape::Dimensions shard_dims;
+        shard_dims.reserve(shape_dims.size());
         for (int i = 0; i < shape_dims.size(); ++i) {
-          tile_shape.push_back(tile_limit[i] - tile_offset[i]);
+          shard_dims.push_back(tile_limit[i] - tile_offset[i]);
         }
         all[device_index] =
-            IndexDomain(Index(tile_offset), Shape(std::move(tile_shape)));
+            IndexDomain(Index(tile_offset),
+                        absl::MakeConstSpan(shard_dims) == tile_shape.dims()
+                            ? tile_shape
+                            : Shape(shard_dims));
       }));
 
   result.reserve(num_shards_);
