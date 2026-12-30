@@ -92,8 +92,14 @@ void RenameFusion(HloModule* module, HloInstruction* instruction) {
                      hero_names, "_fusion");
     computation_name = absl::StrCat("fused_", hero_names);
   }
-  module->SetAndUniquifyInstrName(instruction, instruction_name);
-  module->SetAndUniquifyComputationName(fused_computation, computation_name);
+
+  if (!instruction->name().starts_with(instruction_name)) {
+    module->SetAndUniquifyInstrName(instruction, instruction_name);
+  }
+
+  if (!fused_computation->name().starts_with(computation_name)) {
+    module->SetAndUniquifyComputationName(fused_computation, computation_name);
+  }
 }
 
 }  // namespace
