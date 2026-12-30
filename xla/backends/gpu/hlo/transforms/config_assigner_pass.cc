@@ -526,6 +526,7 @@ std::vector<autotuner::Backend> GetEnabledBackendTypes(
   std::vector<autotuner::Backend> disabled_autotune_backends;
   if (debug_options.xla_gpu_experimental_disable_binary_libraries()) {
     disabled_autotune_backends.push_back(autotuner::Backend::CUBLASLT);
+    disabled_autotune_backends.push_back(autotuner::Backend::CUBLASLT_FISSION);
     disabled_autotune_backends.push_back(autotuner::Backend::CUDNN);
     disabled_autotune_backends.push_back(autotuner::Backend::CUDNN_FISSION);
     disabled_autotune_backends.push_back(autotuner::Backend::HIPBLASLT);
