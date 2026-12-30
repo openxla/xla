@@ -113,6 +113,17 @@ TEST_F(SymbolicMapSerializationTest, ParseSymbolicExprUnaryMinus) {
   EXPECT_THAT(parsed_expr_complex.ToString(), MatchIndexingString("-v0 - 1"));
 }
 
+TEST_F(SymbolicMapSerializationTest, Int64MinRoundtrip) {
+  SymbolicExpr min =
+      CreateSymbolicConstant(std::numeric_limits<int64_t>::min(), &ctx);
+  EXPECT_THAT((v0 + min).ToString(),
+              MatchIndexingString("v0 + -9223372036854775808"));
+  SymbolicExpr parsed = ParseSymbolicExpr("v0 + -9223372036854775808", &ctx);
+  ASSERT_NE(parsed, nullptr);
+  EXPECT_EQ(parsed, v0 + min);
+  EXPECT_EQ(ParseSymbolicExpr("-9223372036854775808", &ctx), min);
+}
+
 TEST_F(SymbolicMapSerializationTest, ParseSymbolicExprAndPrint_Invalid) {
   absl::ScopedMockLog log(absl::MockLogDefault::kDisallowUnexpected);
   log.StartCapturingLogs();

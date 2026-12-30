@@ -2446,5 +2446,44 @@ TEST_F(IndexingMapTest, SimplifyOverflowingFloorDivByMinusOne) {
   EXPECT_EQ(map.GetConstraintsCount(), 0);
 }
 
+TEST_F(IndexingMapTest, RangeEvaluatorModNegativeDivisor) {
+  IndexingMap map = Parse("(d0) -> (d0), domain: d0 in [-7, 9]");
+  RangeEvaluator range_evaluator(map, &symbolic_expr_context_);
+  SymbolicExpr d0 = CreateDimExpr(0, &symbolic_expr_context_);
+  // The remainder is adjusted to be non-negative, so the range for a
+  // negative divisor is [0, |m| - 1], not the infeasible [0, m - 1].
+  EXPECT_EQ(range_evaluator.ComputeExpressionRange(d0 % -5),
+            (Interval{0, 4}));
+  EXPECT_EQ(
+      range_evaluator.ComputeExpressionRange(
+          d0 % std::numeric_limits<int64_t>::min()),
+      (Interval{0, std::numeric_limits<int64_t>::max()}));
+}
+
+TEST_F(IndexingMapTest, SimplifyModNegativeDivisorConstraintNotEmpty) {
+  // (d0 mod -5) in [0, 4] is satisfiable; it must not be declared
+  // known-empty through an infeasible evaluated range.
+  IndexingMap map = Parse(R"(
+    (d0) -> (d0), domain: d0 in [0, 9], d0 mod -5 in [0, 4])");
+  map.Simplify();
+  EXPECT_FALSE(map.IsKnownEmpty());
+}
+
+TEST_F(IndexingMapTest, SimplifyExtremeDivisorsDoNotOverflow) {
+  // Each expression reaches a simplifier rewrite whose intermediate
+  // arithmetic overflows int64_t if unchecked; simplification must bail
+  // out (leaving a valid, non-empty map) instead of invoking UB.
+  IndexingMap div_div = Parse(R"(
+    (d0) -> ((d0 floordiv 4611686018427387904) floordiv 4),
+    domain: d0 in [0, 9])");
+  div_div.Simplify();
+  EXPECT_FALSE(div_div.IsKnownEmpty());
+
+  IndexingMap mod_min = Parse(R"(
+    (d0) -> (d0 mod -9223372036854775808), domain: d0 in [0, 9])");
+  mod_min.Simplify();
+  EXPECT_FALSE(mod_min.IsKnownEmpty());
+}
+
 }  // namespace
 }  // namespace xla
