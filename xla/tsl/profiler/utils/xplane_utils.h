@@ -23,6 +23,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/container/flat_hash_set.h"
+#include "absl/status/status.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
@@ -196,8 +197,18 @@ void MergePlanes(const std::vector<const XPlane*>& src_planes,
 // timestamps. If zero line exists, return 0;
 int64_t GetStartTimestampNs(const XPlane& plane);
 
-// Returns true if there are no XEvents.
+// Returns true if there are no XEvents, errors, or warnings.
 bool IsEmpty(const XSpace& space);
+
+// Returns true if `space.errors()` already contains `status.ToString()` or
+// non-empty `status.message()`, either as an exact match or after a ": "
+// prefix. Returns false when `status` is OK.
+bool HasStatusError(const XSpace& space, const absl::Status& status);
+
+// Appends `status.ToString()` to `space->errors()` when `status` is non-OK,
+// `space` is non-null, and `HasStatusError(*space, status)` is false. Returns
+// true if an entry was appended.
+bool AppendErrorIfAbsent(const absl::Status& status, XSpace* space);
 
 // Return true if grouping/step-tracking is done on the Xspace already.
 bool IsXSpaceGrouped(const XSpace& space);

@@ -29,6 +29,8 @@ limitations under the License.
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/numeric/int128.h"
+#include "absl/status/status.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
@@ -448,17 +450,44 @@ void MergeLine(XLine* from_line, XLine* to_line, const MetadataIdMap& event_map,
   // Align timestamps
   const int64_t to_start = to_line->timestamp_ns();
   const int64_t from_start = from_line->timestamp_ns();
-  if (from_start < to_start) {
-    int64_t offset_ps = (to_start - from_start) * 1000;
-    for (XEvent& event : *to_line->mutable_events()) {
-      event.set_offset_ps(event.offset_ps() + offset_ps);
+  int64_t to_duration_ps = to_line->duration_ps();
+  int64_t from_duration_ps = from_line->duration_ps();
+  auto clamp_add_int64 = [](int64_t base, absl::int128 delta) -> int64_t {
+    constexpr int64_t kMaxInt64 = std::numeric_limits<int64_t>::max();
+    constexpr int64_t kMinInt64 = std::numeric_limits<int64_t>::min();
+    const absl::int128 sum = absl::int128(base) + delta;
+    if (sum >= absl::int128(kMaxInt64)) {
+      return kMaxInt64;
     }
+    if (sum <= absl::int128(kMinInt64)) {
+      return kMinInt64;
+    }
+    return static_cast<int64_t>(sum);
+  };
+  auto shift_duration = [&clamp_add_int64](int64_t duration_ps,
+                                           absl::int128 offset_ps) -> int64_t {
+    return duration_ps <= 0 ? duration_ps
+                            : clamp_add_int64(duration_ps, offset_ps);
+  };
+  auto shift_events = [&clamp_add_int64](XLine* line, absl::int128 offset_ps) {
+    for (XEvent& event : *line->mutable_events()) {
+      if (event.has_num_occurrences()) {
+        continue;
+      }
+      event.set_offset_ps(clamp_add_int64(event.offset_ps(), offset_ps));
+    }
+  };
+  if (from_start < to_start) {
+    const absl::int128 offset_128 =
+        (absl::int128(to_start) - absl::int128(from_start)) * 1000;
+    shift_events(to_line, offset_128);
+    to_duration_ps = shift_duration(to_duration_ps, offset_128);
     to_line->set_timestamp_ns(from_start);
   } else if (from_start > to_start) {
-    int64_t offset_ps = (from_start - to_start) * 1000;
-    for (XEvent& event : *from_line->mutable_events()) {
-      event.set_offset_ps(event.offset_ps() + offset_ps);
-    }
+    const absl::int128 offset_128 =
+        (absl::int128(from_start) - absl::int128(to_start)) * 1000;
+    shift_events(from_line, offset_128);
+    from_duration_ps = shift_duration(from_duration_ps, offset_128);
   }
 
   const bool same_arena = (from_line->GetArena() != nullptr &&
@@ -473,8 +502,7 @@ void MergeLine(XLine* from_line, XLine* to_line, const MetadataIdMap& event_map,
       to_line->mutable_events()->AddAllocated(event);
     }
   }
-  to_line->set_duration_ps(
-      std::max(to_line->duration_ps(), from_line->duration_ps()));
+  to_line->set_duration_ps(std::max(to_duration_ps, from_duration_ps));
 
   // Events from `from_line` may start before events already in `to_line`
   // (e.g. a scope entered in an earlier chunk that is only recorded when it
@@ -860,13 +888,43 @@ int64_t GetStartTimestampNs(const XPlane& plane) {
 }
 
 bool IsEmpty(const XSpace& space) {
-  for (const auto& plane : space.planes()) {
-    for (const auto& line : plane.lines()) {
+  if (!space.errors().empty() || !space.warnings().empty()) {
+    return false;
+  }
+  for (const XPlane& plane : space.planes()) {
+    for (const XLine& line : plane.lines()) {
       if (!line.events().empty()) {
         return false;
       }
     }
   }
+  return true;
+}
+
+bool HasStatusError(const XSpace& space, const absl::Status& status) {
+  if (status.ok()) {
+    return false;
+  }
+  const std::string status_str = status.ToString();
+  const absl::string_view message = status.message();
+  auto matches = [](absl::string_view error, absl::string_view candidate) {
+    return error == candidate ||
+           absl::EndsWith(error, absl::StrCat(": ", candidate));
+  };
+  for (const std::string& error : space.errors()) {
+    if (matches(error, status_str) ||
+        (!message.empty() && matches(error, message))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool AppendErrorIfAbsent(const absl::Status& status, XSpace* space) {
+  if (status.ok() || space == nullptr || HasStatusError(*space, status)) {
+    return false;
+  }
+  space->add_errors(status.ToString());
   return true;
 }
 
