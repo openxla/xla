@@ -16,10 +16,10 @@ limitations under the License.
 #include <cstddef>
 
 #include "absl/base/casts.h"
-#include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/gpu/gpu_kernel_registry.h"
 #include "xla/stream_executor/gpu/ragged_all_to_all_kernel.h"
 #include "xla/stream_executor/gpu/ragged_all_to_all_kernel_lib.cu.h"
+#include "xla/stream_executor/kernel_spec.h"
 #include "xla/stream_executor/rocm/rocm_platform_id.h"
 
 #define REGISTER_RAGGED_ALL_TO_ALL_KERNEL(VECTOR_SIZE)                         \
@@ -39,3 +39,4 @@ REGISTER_RAGGED_ALL_TO_ALL_KERNEL(1);
 REGISTER_RAGGED_ALL_TO_ALL_KERNEL(2);
 REGISTER_RAGGED_ALL_TO_ALL_KERNEL(4);
 REGISTER_RAGGED_ALL_TO_ALL_KERNEL(8);
+REGISTER_RAGGED_ALL_TO_ALL_KERNEL(16);

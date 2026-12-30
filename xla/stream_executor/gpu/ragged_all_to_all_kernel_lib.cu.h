@@ -16,18 +16,29 @@ limitations under the License.
 #ifndef XLA_STREAM_EXECUTOR_GPU_RAGGED_ALL_TO_ALL_KERNEL_LIB_CU_H_
 #define XLA_STREAM_EXECUTOR_GPU_RAGGED_ALL_TO_ALL_KERNEL_LIB_CU_H_
 
-#include <array>
 #include <cstdint>
+#include <type_traits>
 
 #include "xla/stream_executor/gpu/ragged_all_to_all_kernel.h"
 
 namespace stream_executor::gpu {
 
-// A helper structure to load and store data of fixed number of bytes.
 template <int64_t kSize>
-struct alignas(kSize) Vec {
+struct alignas(kSize) AlignedBytes {
   uint8_t data[kSize];
 };
+
+#if defined(__clang__) && defined(__CUDA__)
+// Clang can lower a 16-byte aggregate assignment to two 8-byte copies.
+// Use a native vector so adjacent lanes write contiguous data in one store.
+using Vec16 = uint32_t __attribute__((ext_vector_type(4)));
+#else
+using Vec16 = AlignedBytes<16>;
+#endif
+static_assert(sizeof(Vec16) == 16 && alignof(Vec16) == 16);
+
+template <int64_t kSize>
+using Vec = std::conditional_t<kSize == 16, Vec16, AlignedBytes<kSize>>;
 
 // RaggedAllToAll instruction performs a collective AllToAll operation on ragged
 // tensors. For the semantics of each operand see the documentation of
@@ -102,13 +113,14 @@ __device__ void TransferDataToLsaPeer(
 }
 
 template <int64_t kVectorSize>
-__global__ void __launch_bounds__(128) RaggedAllToAllKernelImpl(
-    const void* __restrict__ input_ptr,
-    stream_executor::gpu::RaggedAllToAllOutputPtrs output_ptrs,
-    const int64_t* __restrict__ input_offsets_ptr,
-    const int64_t* __restrict__ send_sizes_ptr,
-    const int64_t* __restrict__ output_offsets_ptr,
-    int64_t num_updates_per_replica, int64_t num_row_elements) {
+__global__ void __launch_bounds__(kRaggedAllToAllThreadsPerBlock)
+    RaggedAllToAllKernelImpl(
+        const void* __restrict__ input_ptr,
+        stream_executor::gpu::RaggedAllToAllOutputPtrs output_ptrs,
+        const int64_t* __restrict__ input_offsets_ptr,
+        const int64_t* __restrict__ send_sizes_ptr,
+        const int64_t* __restrict__ output_offsets_ptr,
+        int64_t num_updates_per_replica, int64_t num_row_elements) {
   using T = Vec<kVectorSize>;
   const T* typed_input_ptr = static_cast<const T* __restrict__>(input_ptr);
   T* output_ptr = static_cast<T* __restrict__>(output_ptrs[blockIdx.x]);
