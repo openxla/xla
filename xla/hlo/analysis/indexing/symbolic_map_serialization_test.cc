@@ -18,6 +18,8 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <limits>
 #include <string>
 
 #include "absl/base/log_severity.h"
@@ -287,6 +289,22 @@ TEST_F(SymbolicMapSerializationTest, ParseSymbolicMapAndAdvance_Invalid) {
   EXPECT_EQ(ParseSymbolicMapAndAdvance(&map_str, &ctx), SymbolicMap());
   // The map string is not consumed because parsing failed.
   EXPECT_EQ(map_str, "(d0) -> d0");
+}
+
+TEST_F(SymbolicMapSerializationTest, PrintDoesNotSimplify) {
+  constexpr int64_t kInt64Max = std::numeric_limits<int64_t>::max();
+  constexpr int64_t kInt64Min = std::numeric_limits<int64_t>::min();
+  constexpr int64_t kTwoPow60 = int64_t{1} << 60;
+  EXPECT_EQ((v0 + (v1 + 1) * -2).ToString(), "v0 - (v1 + 1) * 2");
+  EXPECT_EQ((v0 + CreateSymbolicConstant(kInt64Max, &ctx) * -2).ToString(),
+            "v0 - 2 * 9223372036854775807");
+  EXPECT_EQ((v0 + kInt64Min).ToString(), "v0 + -9223372036854775808");
+  EXPECT_EQ((v0 + v1 * kInt64Min).ToString(), "v0 + v1 * -9223372036854775808");
+  EXPECT_EQ((v0 - kInt64Min).ToString(), "v0 - -9223372036854775808");
+  EXPECT_EQ((v0 + (v1 + kTwoPow60) * -kTwoPow60).ToString(),
+            "v0 - (v1 + 1152921504606846976) * 1152921504606846976");
+  EXPECT_EQ((v0 + ((v0 * -1) + v0.floorDiv(0))).ToString(),
+            "v0 + -v0 + v0 / 0");
 }
 
 }  // namespace
