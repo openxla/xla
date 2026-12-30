@@ -109,6 +109,27 @@ class TraceMeWrapper {
   tsl::profiler::TraceMe traceme_;
 };
 
+bool IsPythonFinalizing() {
+#if PY_VERSION_HEX >= 0x030D0000
+  return Py_IsFinalizing() != 0;
+#else
+  return _Py_IsFinalizing() != 0;
+#endif
+}
+
+template <typename T>
+void ReleaseGilAndReset(std::unique_ptr<T>& ptr) {
+  if (ptr == nullptr) {
+    return;
+  }
+  if (Py_IsInitialized() && !IsPythonFinalizing() && PyGILState_Check()) {
+    nb::gil_scoped_release release;
+    ptr.reset();
+  } else {
+    ptr.reset();
+  }
+}
+
 tensorflow::ProfileOptions DefaultPythonProfileOptions() {
   tensorflow::ProfileOptions options = tsl::ProfilerSession::DefaultOptions();
   options.set_python_tracer_level(1);
@@ -118,6 +139,19 @@ tensorflow::ProfileOptions DefaultPythonProfileOptions() {
 }
 
 }  // namespace
+
+// Wraps tsl::profiler::ProfilerServer so teardown releases the GIL before
+// Server::Shutdown()/Wait() blocks on in-flight profiling RPCs.
+struct ProfilerServerWrapper {
+  explicit ProfilerServerWrapper(
+      std::unique_ptr<tsl::profiler::ProfilerServer> server)
+      : server(std::move(server)) {}
+  ProfilerServerWrapper(const ProfilerServerWrapper&) = delete;
+  ProfilerServerWrapper& operator=(const ProfilerServerWrapper&) = delete;
+  ~ProfilerServerWrapper() { ReleaseGilAndReset(server); }
+
+  std::unique_ptr<tsl::profiler::ProfilerServer> server;
+};
 
 // nanobind requires in-place construction of types, but tsl::ProfilerSession
 // can only be created by its factory function. No matter, we just box it
@@ -129,6 +163,9 @@ struct ProfilerSessionWrapper {
   ProfilerSessionWrapper(std::unique_ptr<tsl::ProfilerSession> session,
                          std::string session_id)
       : session(std::move(session)), session_id(std::move(session_id)) {}
+  ProfilerSessionWrapper(const ProfilerSessionWrapper&) = delete;
+  ProfilerSessionWrapper& operator=(const ProfilerSessionWrapper&) = delete;
+  ~ProfilerSessionWrapper() { ReleaseGilAndReset(session); }
 
   std::unique_ptr<tsl::ProfilerSession> session;
   std::string session_id;
@@ -152,16 +189,15 @@ static std::string GetFdoProfile(const std::string& xspace, bool as_textproto,
 }
 
 NB_MODULE(_profiler, m) {
-  nb::class_<tsl::profiler::ProfilerServer> profiler_server_class(
-      m, "ProfilerServer");
+  nb::class_<ProfilerServerWrapper> profiler_server_class(m, "ProfilerServer");
   m.def(
       "start_server",
-      [](int port) -> std::unique_ptr<tsl::profiler::ProfilerServer> {
+      [](int port) -> std::unique_ptr<ProfilerServerWrapper> {
         auto server = std::make_unique<tsl::profiler::ProfilerServer>();
         server->StartProfilerServer(port);
-        return server;
+        return std::make_unique<ProfilerServerWrapper>(std::move(server));
       },
-      nb::arg("port"));
+      nb::arg("port"), nb::call_guard<nb::gil_scoped_release>());
   m.def(
       "register_plugin_profiler",
       [](nb::capsule c_api) -> void {
@@ -200,14 +236,25 @@ NB_MODULE(_profiler, m) {
   profiler_session_class
       .def("__init__",
            [](ProfilerSessionWrapper* wrapper) {
-             new (wrapper) ProfilerSessionWrapper(
-                 tsl::ProfilerSession::Create(DefaultPythonProfileOptions()));
+             std::unique_ptr<tsl::ProfilerSession> session;
+             {
+               nb::gil_scoped_release release;
+               session =
+                   tsl::ProfilerSession::Create(DefaultPythonProfileOptions());
+             }
+             new (wrapper) ProfilerSessionWrapper(std::move(session));
            })
       .def("__init__",
            [](ProfilerSessionWrapper* wrapper,
               const tensorflow::ProfileOptions& options) {
-             new (wrapper) ProfilerSessionWrapper(
-                 tsl::ProfilerSession::Create(options), options.session_id());
+             tensorflow::ProfileOptions options_copy = options;
+             std::unique_ptr<tsl::ProfilerSession> session;
+             {
+               nb::gil_scoped_release release;
+               session = tsl::ProfilerSession::Create(options_copy);
+             }
+             new (wrapper) ProfilerSessionWrapper(std::move(session),
+                                                  options_copy.session_id());
            })
       .def(
           "stop_and_export",
