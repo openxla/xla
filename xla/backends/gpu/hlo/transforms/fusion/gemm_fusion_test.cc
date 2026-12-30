@@ -2824,15 +2824,15 @@ ENTRY e {
   w = s8[2,64,2048]{2,1,0} parameter(0)
   w_f32 = f32[2,64,2048]{2,1,0} convert(w)
   w_split = f32[2,64,8,256]{3,2,1,0} bitcast(w_f32)
-  zp = s8[2,64,8]{2,1,0} parameter(1)
-  zp_f32 = f32[2,64,8]{2,1,0} convert(zp)
-  zp_b = f32[2,64,8,256]{3,2,1,0} broadcast(zp_f32), dimensions={0,1,2}
-  w_shifted = f32[2,64,8,256]{3,2,1,0} subtract(w_split, zp_b)
-  s = f32[2,8,64]{2,1,0} parameter(2)
+  s = f32[2,8,64]{2,1,0} parameter(1)
   s_t = f32[2,64,8]{2,1,0} transpose(s), dimensions={0,2,1}
   s_b = f32[2,64,8,256]{3,2,1,0} broadcast(s_t), dimensions={0,1,2}
-  w_scaled = f32[2,64,8,256]{3,2,1,0} multiply(w_shifted, s_b)
-  lhs = f32[2,64,2048]{2,1,0} bitcast(w_scaled)
+  w_scaled = f32[2,64,8,256]{3,2,1,0} multiply(w_split, s_b)
+  zp = f32[2,8,64]{2,1,0} parameter(2)
+  zp_t = f32[2,64,8]{2,1,0} transpose(zp), dimensions={0,2,1}
+  zp_b = f32[2,64,8,256]{3,2,1,0} broadcast(zp_t), dimensions={0,1,2}
+  w_dequant = f32[2,64,8,256]{3,2,1,0} add(w_scaled, zp_b)
+  lhs = f32[2,64,2048]{2,1,0} bitcast(w_dequant)
   rhs = f32[2,2048,64]{2,1,0} parameter(3)
   ROOT dot = f32[2,64,64]{2,1,0} dot(lhs, rhs),
     lhs_batch_dims={0}, lhs_contracting_dims={2},

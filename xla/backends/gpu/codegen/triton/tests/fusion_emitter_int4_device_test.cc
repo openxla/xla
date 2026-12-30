@@ -183,10 +183,11 @@ TEST_F(TritonTest, FuseSubchannelAsymmetricDequantization) {
   ASSERT_OK_AND_ASSIGN(auto module, GetOptimizedModule(kHloText));
   constexpr absl::string_view kPattern = R"(
     CHECK:     subtract(
+    CHECK-NOT: }
     CHECK:     multiply(
+    CHECK-NOT: }
+    CHECK:     dot(
     CHECK:     ENTRY
-    CHECK-NOT: subtract(
-    CHECK-NOT: multiply(
     CHECK:     __triton
   )";
   EXPECT_THAT(RunFileCheck(module->ToString(), kPattern),
