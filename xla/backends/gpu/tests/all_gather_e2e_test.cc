@@ -651,6 +651,20 @@ INSTANTIATE_TEST_SUITE_P(
              ShapeUtil::MakeShape(S32, {2, 529}), 0},
             {"PredGatherDim1NonDefaultLayout",
              ShapeUtil::MakeShapeWithDenseLayout(PRED, {16, 8}, {0, 1}), 1},
+            // Non-power-of-2 per-rank gather dimensions (odd and even).
+            {"NonPowerOfTwoOdd1DF32", ShapeUtil::MakeShape(F32, {7}), 0},
+            {"NonPowerOfTwoOdd2DS32", ShapeUtil::MakeShape(S32, {3, 4}), 0},
+            {"NonPowerOfTwoGatherDim1", ShapeUtil::MakeShape(F32, {16, 10}), 1},
+            {"NonPowerOfTwoPerRank10BF16",
+             ShapeUtil::MakeShape(BF16, {10, 4096}), 0},
+            {"NonPowerOfTwoPerRank40BF16",
+             ShapeUtil::MakeShape(BF16, {40, 4096}), 0},
+            {"NonPowerOfTwoPerRank10Rank3BF16",
+             ShapeUtil::MakeShape(BF16, {10, 8, 8192}), 0},
+            // Odd per_rank_size = 85 launches 2 * 85 = 170 blocks (> SM count
+            // on H100/B200/GB300).
+            {"NonPowerOfTwoHighBlockCount", ShapeUtil::MakeShape(F32, {85, 16}),
+             0},
         }),
         ::testing::Values(kOneShot, kTwoShot)),
     [](const ::testing::TestParamInfo<AllGather2GpuShapeTest::ParamType>&
@@ -872,6 +886,26 @@ INSTANTIATE_TEST_SUITE_P(
             "OversizedTileFallback",
             U8,
             {1, 65, 9, 32769},
+            gpu::CollectiveBackendConfig::KERNEL_STRATEGY_DEFAULT},
+        // 40 MiB non-power-of-2 per-rank gather dim -> auto kTwoShot.
+        AutoStrategyTestCase{
+            "NonPowerOfTwoTwoShotAbove32MB",
+            BF16,
+            {10, 128, 8192},
+            gpu::CollectiveBackendConfig::KERNEL_STRATEGY_TRITON_TWO_SHOT},
+        // 44.56 MiB, 170 blocks (2 * 85), 131,072-element tiles -> auto
+        // kTwoShot.
+        AutoStrategyTestCase{
+            "NonPowerOfTwoHighBlockCountTwoShot",
+            BF16,
+            {85, 16, 8192},
+            gpu::CollectiveBackendConfig::KERNEL_STRATEGY_TRITON_TWO_SHOT},
+        // Odd per_rank_size = 100001 -> 200,002 blocks > 256 -> falls back to
+        // NCCL.
+        AutoStrategyTestCase{
+            "ExcessiveBlocksFallback",
+            F32,
+            {100001},
             gpu::CollectiveBackendConfig::KERNEL_STRATEGY_DEFAULT}),
     [](const ::testing::TestParamInfo<AutoStrategyTestCase>& info) {
       return info.param.name;
@@ -1114,6 +1148,33 @@ INSTANTIATE_TEST_SUITE_P(
             {"JitGenerateStart28",
              {ShapeUtil::MakeShape(S32, {2}), ShapeUtil::MakeShape(S32, {2, 8}),
               ShapeUtil::MakeShape(S32, {2, 529})},
+             /*gather_dim=*/0},
+            // Non-power-of-2 variadic all-gathers (per_rank_size = 10),
+            // including mixed-rank tuples and padded small outputs.
+            {"NonPowerOfTwoNineTuple",
+             {ShapeUtil::MakeShape(PRED, {10, 128}),
+              ShapeUtil::MakeShape(S32, {10, 384}),
+              ShapeUtil::MakeShape(PRED, {10}),
+              ShapeUtil::MakeShape(PRED, {10}),
+              ShapeUtil::MakeShape(U32, {10, 2}),
+              ShapeUtil::MakeShape(U32, {10, 2}),
+              ShapeUtil::MakeShape(S32, {10, 4}),
+              ShapeUtil::MakeShape(PRED, {10}),
+              ShapeUtil::MakeShape(U32, {10})},
+             /*gather_dim=*/0},
+            {"NonPowerOfTwoSixTuple",
+             {ShapeUtil::MakeShape(S32, {10, 7}),
+              ShapeUtil::MakeShape(S32, {10}), ShapeUtil::MakeShape(S32, {10}),
+              ShapeUtil::MakeShape(S32, {10}),
+              ShapeUtil::MakeShape(S32, {10, 529}),
+              ShapeUtil::MakeShape(F32, {10, 752})},
+             /*gather_dim=*/0},
+            {"NonPowerOfTwoTwoTuple",
+             {ShapeUtil::MakeShape(S32, {10}), ShapeUtil::MakeShape(S32, {10})},
+             /*gather_dim=*/0},
+            {"NonPowerOfTwoPaddedSmallOutput",
+             {ShapeUtil::MakeShape(BF16, {10, 4096}),
+              ShapeUtil::MakeShape(PRED, {10})},
              /*gather_dim=*/0},
         }),
         ::testing::Values(kOneShot, kTwoShot)),

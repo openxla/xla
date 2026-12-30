@@ -722,6 +722,29 @@ TEST_F(CollectiveBlockLevelConfigTest, AllGatherBlockLevelConfigAtMaxBlocks) {
   EXPECT_THAT(block_level_config.output_tiles(0).sizes(), ElementsAre(2048));
 }
 
+TEST_F(CollectiveBlockLevelConfigTest,
+       AllGatherBlockLevelConfigNonPowerOfTwoGatherDim) {
+  constexpr absl::string_view kAllGatherHloStr = R"(
+    HloModule test
+    ENTRY test_computation {
+      param_0 = bf16[10,4096] parameter(0)
+      ROOT all-gather = bf16[20,4096] all-gather(param_0),
+        replica_groups={{0,1}}, dimensions={0}
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(ModuleWithFusion module_with_fusion,
+                       BuildModuleWithFusion(kAllGatherHloStr));
+  ASSERT_OK_AND_ASSIGN(const BlockLevelFusionConfig block_level_config,
+                       GetCollectiveBlockLevelFusionConfig(
+                           *gpu_topology_, module_with_fusion.FusionInstr()));
+  ASSERT_EQ(block_level_config.output_tiles_size(), 1);
+  // Tile size along gather dim 0 must be a power of 2 dividing per_rank_size
+  // (10).
+  const int64_t gather_tile = block_level_config.output_tiles(0).sizes(0);
+  EXPECT_EQ(10 % gather_tile, 0);
+  EXPECT_THAT(block_level_config.output_tiles(0).sizes(), ElementsAre(1, 2048));
+}
+
 TEST_F(CollectiveBlockLevelConfigTest, AllToAllBlockLevelConfig) {
   constexpr absl::string_view kAllToAllHloStr = R"(
     HloModule test

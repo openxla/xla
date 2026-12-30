@@ -38,11 +38,18 @@ namespace xla::gpu {
 std::vector<PrimitiveType> SupportedAllGatherTypes(
     const se::GpuComputeCapability& gpu_cc);
 
-// Maximum number of GPU thread-blocks launched per all-gather kernel.
-// This number is set by picking the max number of blocks for all reduce and
-// scaling it because the outputs are bigger for all-gather.
+// Target maximum number of GPU thread-blocks budgeted when tiling an all-gather
+// kernel. This number is set by picking the max number of blocks for all reduce
+// and scaling it because the outputs are bigger for all-gather.
 // The number is somewhat arbitrary and should be revisited.
 inline constexpr int64_t kAllGatherMaxBlocksPerGrid = 128;
+
+// Hard upper bound on the launched grid size (`num_devices *
+// max_programs_per_rank`). Non-power-of-2 per-rank gather dimensions require at
+// least `odd_factor` tiles per rank, which can exceed
+// `kAllGatherMaxBlocksPerGrid`; this cap bounds grid size and symmetric signal
+// buffer allocation.
+inline constexpr int64_t kAllGatherMaxTotalBlocks = 256;
 
 // Maximum gathered output size in bytes for Triton all-gather.
 inline constexpr int64_t kMaxAllGatherSizeBytes = 128 * 1024 * 1024;  // 128 MB

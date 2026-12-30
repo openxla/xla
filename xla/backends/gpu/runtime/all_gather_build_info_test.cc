@@ -16,8 +16,10 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <utility>
 #include <vector>
@@ -42,10 +44,13 @@ limitations under the License.
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/primitive_util.h"
 #include "xla/service/gpu_topology.h"
+#include "xla/shape.h"
+#include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/device_description.pb.h"
 #include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/tsl/platform/test.h"
+#include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla::gpu {
@@ -196,15 +201,197 @@ TEST_F(BuildAllGatherInfoTest, FailsForUnsupportedType) {
                HasSubstr("is not supported for the all-gather kernel")));
 }
 
-TEST_F(BuildAllGatherInfoTest, FailsForNonPowerOfTwoGatherDimSize) {
+TEST_F(BuildAllGatherInfoTest, SucceedsForNonPowerOfTwoGatherDimSize) {
   EXPECT_THAT(BuildInfo(F32, /*num_elements=*/7, /*replica_groups=*/{0, 1}),
-              StatusIs(absl::StatusCode::kUnimplemented,
-                       HasSubstr("per-rank size along the gather dimension to "
-                                 "be a power of 2")));
+              IsOkAndHolds(AllOf(Field(&AllGatherInfo::num_devices, 2),
+                                 Field(&AllGatherInfo::max_output_elements, 14),
+                                 Field(&AllGatherInfo::output_tiles,
+                                       ElementsAre(ElementsAre(1))),
+                                 Field(&AllGatherInfo::all_gather_strategy,
+                                       AllGatherStrategy::kOneShot))));
   EXPECT_THAT(BuildInfo(S32, /*input_dims=*/{3, 4}, /*replica_groups=*/{0, 1}),
+              IsOkAndHolds(AllOf(Field(&AllGatherInfo::num_devices, 2),
+                                 Field(&AllGatherInfo::max_output_elements, 24),
+                                 Field(&AllGatherInfo::output_tiles,
+                                       ElementsAre(ElementsAre(1, 4))),
+                                 Field(&AllGatherInfo::all_gather_strategy,
+                                       AllGatherStrategy::kOneShot))));
+  // 2 GPUs x 127 tiles/rank (per_rank_size = 127 -> 254 blocks <= 256) -> ok.
+  EXPECT_THAT(BuildInfo(F32, /*num_elements=*/127, /*replica_groups=*/{0, 1}),
+              IsOkAndHolds(AllOf(Field(&AllGatherInfo::num_devices, 2),
+                                 Field(&AllGatherInfo::output_tiles,
+                                       ElementsAre(ElementsAre(1))))));
+}
+
+TEST_F(BuildAllGatherInfoTest, FailsWhenTotalBlocksExceedLimit) {
+  // Huge odd per_rank_size -> tile_size = 1 -> 200,002 blocks > 256 -> reject.
+  EXPECT_THAT(
+      BuildInfo(F32, /*num_elements=*/100001, /*replica_groups=*/{0, 1}),
+      StatusIs(absl::StatusCode::kUnimplemented,
+               HasSubstr("exceeds the maximum of 256 blocks")));
+  // 2 GPUs x 129 tiles/rank = 258 blocks > 256 -> reject.
+  EXPECT_THAT(BuildInfo(F32, /*num_elements=*/129, /*replica_groups=*/{0, 1}),
               StatusIs(absl::StatusCode::kUnimplemented,
-                       HasSubstr("per-rank size along the gather dimension to "
-                                 "be a power of 2")));
+                       HasSubstr("exceeds the maximum of 256 blocks")));
+  // 32 GPUs x 9 tiles/rank = 288 blocks > 256 -> reject.
+  std::vector<int32_t> ranks_32(32);
+  std::iota(ranks_32.begin(), ranks_32.end(), 0);
+  EXPECT_THAT(BuildInfo(F32, /*num_elements=*/9, ranks_32),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("exceeds the maximum of 256 blocks")));
+}
+
+TEST_F(BuildAllGatherInfoTest,
+       SucceedsForMultiRankVariadicAndTwoShotNonPowerOfTwoShapes) {
+  auto build_variadic = [&](std::vector<Shape> operand_shapes,
+                            int num_devices) -> absl::StatusOr<AllGatherInfo> {
+    std::vector<std::string> params;
+    std::vector<std::string> param_names;
+    std::vector<std::string> output_strs;
+    for (int i = 0; i < static_cast<int>(operand_shapes.size()); ++i) {
+      Shape out = operand_shapes[i];
+      out.set_dimensions(0, out.dimensions(0) * num_devices);
+      params.push_back(
+          absl::StrFormat("param_%d = %s parameter(%d)", i,
+                          ShapeUtil::HumanString(operand_shapes[i]), i));
+      param_names.push_back(absl::StrFormat("param_%d", i));
+      output_strs.push_back(ShapeUtil::HumanString(out));
+    }
+    std::vector<int32_t> ranks(num_devices);
+    std::iota(ranks.begin(), ranks.end(), 0);
+    const std::string output_shape_str =
+        operand_shapes.size() == 1
+            ? output_strs.front()
+            : absl::StrFormat("(%s)", absl::StrJoin(output_strs, ", "));
+    const std::string module_str = absl::StrFormat(
+        R"(
+    HloModule test
+    ENTRY test_computation {
+      %s
+      ROOT all-gather = %s all-gather(%s),
+          dimensions={0}, replica_groups={{%s}}
+    }
+    )",
+        absl::StrJoin(params, "\n      "), output_shape_str,
+        absl::StrJoin(param_names, ", "), absl::StrJoin(ranks, ","));
+
+    se::DeviceDescription device_info = TestGpuDeviceInfo::H100SXMDeviceInfo();
+    stream_executor::GpuTargetConfigProto target_config_proto;
+    *target_config_proto.mutable_gpu_device_info() = device_info.ToProto();
+    target_config_proto.mutable_gpu_device_info()
+        ->mutable_device_interconnect_info()
+        ->set_active_links(18);
+    target_config_proto.set_platform_name("CUDA");
+    ABSL_ASSIGN_OR_RETURN(gpu::GpuTargetConfig target_config,
+                          gpu::GpuTargetConfig::FromProto(target_config_proto));
+    GpuTopology gpu_topology("platform_version", /*num_partitions=*/1,
+                             /*num_hosts_per_partition=*/1,
+                             /*num_devices_per_host=*/num_devices,
+                             target_config);
+    ABSL_ASSIGN_OR_RETURN(
+        std::unique_ptr<HloModule> module,
+        ParseAndReturnVerifiedModule(module_str, num_devices));
+    const HloInstruction* hlo_instr =
+        HloHardwareIndependentTestBase::FindInstruction(module.get(),
+                                                        HloOpcode::kAllGather);
+    return BuildAllGatherInfo(gpu_topology,
+                              Cast<HloAllGatherInstruction>(hlo_instr),
+                              /*device_assignment=*/nullptr);
+  };
+
+  auto total_blocks_of = [](const std::vector<Shape>& operand_shapes,
+                            const AllGatherInfo& info) {
+    int64_t max_programs_per_rank = 1;
+    for (int i = 0; i < static_cast<int>(operand_shapes.size()); ++i) {
+      int64_t programs = 1;
+      for (int d = 0;
+           d < static_cast<int>(operand_shapes[i].dimensions().size()); ++d) {
+        programs *= CeilOfRatio(operand_shapes[i].dimensions(d),
+                                info.output_tiles[i][d]);
+      }
+      max_programs_per_rank = std::max(max_programs_per_rank, programs);
+    }
+    return info.num_devices * max_programs_per_rank;
+  };
+
+  // 32 GPUs, 9-operand mixed-rank tuple (per_rank_size = 10): 32 * 5 = 160
+  // blocks, OneShot.
+  {
+    const std::vector<Shape> shapes = {
+        ShapeUtil::MakeShape(PRED, {10, 128}),
+        ShapeUtil::MakeShape(S32, {10, 384}),
+        ShapeUtil::MakeShape(PRED, {10}),
+        ShapeUtil::MakeShape(PRED, {10}),
+        ShapeUtil::MakeShape(U32, {10, 2}),
+        ShapeUtil::MakeShape(U32, {10, 2}),
+        ShapeUtil::MakeShape(S32, {10, 4}),
+        ShapeUtil::MakeShape(PRED, {10}),
+        ShapeUtil::MakeShape(U32, {10}),
+    };
+    ASSERT_OK_AND_ASSIGN(AllGatherInfo info, build_variadic(shapes, 32));
+    EXPECT_EQ(info.all_gather_strategy, AllGatherStrategy::kOneShot);
+    EXPECT_EQ(total_blocks_of(shapes, info), 160);
+    EXPECT_LE(total_blocks_of(shapes, info), kAllGatherMaxTotalBlocks);
+  }
+
+  // 32 GPUs, 6-operand mixed-rank tuple (per_rank_size = 10): 32 * 5 = 160
+  // blocks, OneShot.
+  {
+    const std::vector<Shape> shapes = {
+        ShapeUtil::MakeShape(S32, {10, 7}),
+        ShapeUtil::MakeShape(S32, {10}),
+        ShapeUtil::MakeShape(S32, {10}),
+        ShapeUtil::MakeShape(S32, {10}),
+        ShapeUtil::MakeShape(S32, {10, 529}),
+        ShapeUtil::MakeShape(F32, {10, 752}),
+    };
+    ASSERT_OK_AND_ASSIGN(AllGatherInfo info, build_variadic(shapes, 32));
+    EXPECT_EQ(info.all_gather_strategy, AllGatherStrategy::kOneShot);
+    EXPECT_EQ(total_blocks_of(shapes, info), 160);
+    EXPECT_LE(total_blocks_of(shapes, info), kAllGatherMaxTotalBlocks);
+  }
+
+  // 32 GPUs, 2-operand 1D tuple (per_rank_size = 10): 32 * 5 = 160 blocks,
+  // OneShot.
+  {
+    const std::vector<Shape> shapes = {
+        ShapeUtil::MakeShape(S32, {10}),
+        ShapeUtil::MakeShape(S32, {10}),
+    };
+    ASSERT_OK_AND_ASSIGN(AllGatherInfo info, build_variadic(shapes, 32));
+    EXPECT_EQ(info.all_gather_strategy, AllGatherStrategy::kOneShot);
+    EXPECT_EQ(total_blocks_of(shapes, info), 160);
+    EXPECT_LE(total_blocks_of(shapes, info), kAllGatherMaxTotalBlocks);
+  }
+
+  // 8 GPUs, bf16[40, 4096]: 8 * 10 = 80 blocks, OneShot.
+  {
+    const std::vector<Shape> shapes = {ShapeUtil::MakeShape(BF16, {40, 4096})};
+    ASSERT_OK_AND_ASSIGN(AllGatherInfo info, build_variadic(shapes, 8));
+    EXPECT_EQ(info.all_gather_strategy, AllGatherStrategy::kOneShot);
+    EXPECT_THAT(info.output_tiles, ElementsAre(ElementsAre(4, 4096)));
+    EXPECT_EQ(total_blocks_of(shapes, info), 80);
+  }
+
+  // 4 GPUs, bf16[10, 4096]: 4 * 20 = 80 blocks, OneShot.
+  {
+    const std::vector<Shape> shapes = {ShapeUtil::MakeShape(BF16, {10, 4096})};
+    ASSERT_OK_AND_ASSIGN(AllGatherInfo info, build_variadic(shapes, 4));
+    EXPECT_EQ(info.all_gather_strategy, AllGatherStrategy::kOneShot);
+    EXPECT_THAT(info.output_tiles, ElementsAre(ElementsAre(1, 2048)));
+    EXPECT_EQ(total_blocks_of(shapes, info), 80);
+  }
+
+  // 32 GPUs, bf16[10, 8, 8192] (40 MiB): 32 * 5 = 160 blocks, TwoShot.
+  {
+    const std::vector<Shape> shapes = {
+        ShapeUtil::MakeShape(BF16, {10, 8, 8192})};
+    ASSERT_OK_AND_ASSIGN(AllGatherInfo info, build_variadic(shapes, 32));
+    EXPECT_EQ(info.all_gather_strategy, AllGatherStrategy::kTwoShot);
+    EXPECT_THAT(info.output_tiles, ElementsAre(ElementsAre(2, 8, 8192)));
+    EXPECT_EQ(total_blocks_of(shapes, info), 160);
+    EXPECT_LE(total_blocks_of(shapes, info), kAllGatherMaxTotalBlocks);
+  }
 }
 
 TEST_F(BuildAllGatherInfoTest,

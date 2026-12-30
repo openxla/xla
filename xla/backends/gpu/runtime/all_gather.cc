@@ -43,6 +43,7 @@ limitations under the License.
 #include "xla/primitive_util.h"
 #include "xla/service/device_assignment.h"
 #include "xla/service/gpu_topology.h"
+#include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/device_description.h"
@@ -80,12 +81,10 @@ absl::Status IsAllGatherKernelSupported(
   ABSL_RETURN_IF_ERROR(ValidateCollectiveKernelDeviceAndGroup(
       device_info, num_devices, is_local, replica_groups,
       CollectiveKernelRocmSupport::kAllowed));
-  // Triton pads tile sizes to powers of 2, so each rank's slice along the
-  // gather dimension must be a power of 2.
-  if (!llvm::has_single_bit(static_cast<uint64_t>(per_rank_gather_dim_size))) {
+  if (per_rank_gather_dim_size <= 0) {
     return absl::UnimplementedError(absl::StrFormat(
-        "All-gather kernel requires the per-rank size along the gather "
-        "dimension to be a power of 2. Got %d.",
+        "All-gather kernel requires a positive per-rank size along the gather "
+        "dimension. Got %d.",
         per_rank_gather_dim_size));
   }
   // Only types in SupportedAllGatherTypes() are allowed. Complex types, tokens,
@@ -211,6 +210,28 @@ absl::StatusOr<AllGatherInfo> BuildAllGatherInfo(
           absl::StrCat("All-gather: ", padded.status().message()),
           locs.empty() ? absl::SourceLocation::current() : locs.front());
     }
+  }
+
+  // Non-power-of-2 per-rank gather dimensions force at least their odd factor
+  // of tiles per rank. Reject configurations whose launched grid exceeds
+  // `kAllGatherMaxTotalBlocks` to avoid huge grids and signal buffers.
+  int64_t max_programs_per_rank = 1;
+  for (int64_t i = 0; i < all_gather->operand_count(); ++i) {
+    const Shape& operand_shape = all_gather->operand(i)->shape();
+    int64_t programs_per_rank = 1;
+    for (int64_t d = 0; d < operand_shape.dimensions().size(); ++d) {
+      programs_per_rank *=
+          CeilOfRatio(operand_shape.dimensions(d), output_tiles[i][d]);
+    }
+    max_programs_per_rank = std::max(max_programs_per_rank, programs_per_rank);
+  }
+  const int64_t total_blocks = num_devices * max_programs_per_rank;
+  if (total_blocks > kAllGatherMaxTotalBlocks) {
+    return absl::UnimplementedError(absl::StrFormat(
+        "All-gather kernel requires %d blocks (%d devices x %d blocks per "
+        "rank), which exceeds the maximum of %d blocks.",
+        total_blocks, num_devices, max_programs_per_rank,
+        kAllGatherMaxTotalBlocks));
   }
 
   const AllGatherStrategy strategy =
