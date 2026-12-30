@@ -54,8 +54,19 @@ class HostMemoryTransferAsyncifierTest : public HloHardwareIndependentTestBase {
     if (module->has_schedule()) {
       return absl::InternalError("Expected a non-scheduled module");
     }
-
     HostMemoryTransferAsyncifier asyncifier(kHostMemorySpaceColor);
+    return asyncifier.Run(module);
+  }
+
+  absl::StatusOr<bool> RunAsyncifierWithDsPredicate(HloModule* module,
+                                                    bool allow_host_ds) {
+    TF_EXPECT_OK(verifier().Run(module).status());
+    if (module->has_schedule()) {
+      return absl::InternalError("Expected a non-scheduled module");
+    }
+    HostMemoryTransferAsyncifier asyncifier(
+        kHostMemorySpaceColor,
+        [allow_host_ds](const HloInstruction*) { return allow_host_ds; });
     return asyncifier.Run(module);
   }
 
@@ -258,6 +269,46 @@ ENTRY main {
       dynamic_slice_start->called_computations().at(0);
   EXPECT_THAT(async_dynamic_slice_computation->root_instruction(),
               GmockMatch(m::DynamicSlice()));
+}
+
+TEST_F(HostMemoryTransferAsyncifierTest,
+       DynamicSliceFromHostToDeviceDecomposedWhenUnsupported) {
+  const std::string& hlo_string = R"(
+HloModule MyModule
+
+ENTRY main {
+  host_memory = f32[256,4096,1]{1,2,0:T(1,128)S(5)} parameter(0)
+  constant_0 = s32[]{:T(128)} constant(0)
+  idx = s32[]{:T(128)} parameter(1)
+  ROOT dynamic-slice = f32[256,128,1]{1,2,0:T(1,128)} dynamic-slice(host_memory, constant_0, idx, constant_0), dynamic_slice_sizes={256,128,1}
+}
+)";
+  TF_ASSERT_OK_AND_ASSIGN(auto module,
+                          ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      RunAsyncifierWithDsPredicate(module.get(), /*allow_host_ds=*/false));
+  EXPECT_TRUE(changed);
+  // Unsupported host->device dynamic-slice should remain an on-device
+  // dynamic-slice fed by an async host->device copy of the host operand.
+  HloInstruction* copy_done;
+  HloInstruction* copy_start;
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(m::DynamicSlice(
+          m::Op(&copy_done)
+              .WithOpcode(HloOpcode::kCopyDone)
+              .WithOperand(
+                  0, m::Op(&copy_start).WithOpcode(HloOpcode::kCopyStart)),
+          m::Constant(), m::Parameter(1), m::Constant())));
+  EXPECT_EQ(copy_start->operand(0)->shape().layout().memory_space(), 5);
+  EXPECT_EQ(copy_done->shape().layout().memory_space(), 0);
+  EXPECT_EQ(module->entry_computation()
+                ->root_instruction()
+                ->shape()
+                .layout()
+                .memory_space(),
+            0);
 }
 
 // ====================================Copy=====================================
