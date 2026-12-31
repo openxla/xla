@@ -24,6 +24,7 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "absl/log/check.h"
@@ -345,6 +346,85 @@ TEST_F(WhileLoopAnalysisTest, ExactBoundTrivialRange) {
   EXPECT_TRUE(RangeEqualIgnoreBitwidth(
       MakeWhileLoopAndGetRange(0, 40, 5, ComparisonDirection::kLe).value(), 0,
       40, 5));
+}
+
+TEST_F(WhileLoopAnalysisTest, TrivialRangeChecksComparisonOperandOrder) {
+  constexpr absl::string_view kHloTemplate = R"(
+  HloModule ModuleWithWhile
+
+    body {
+      p_body = (f32[2], {{TYPE}}[]) parameter(0)
+      val = f32[2] get-tuple-element(p_body), index=0
+      index = {{TYPE}}[] get-tuple-element(p_body), index=1
+      step = {{TYPE}}[] constant(1)
+      inc = {{TYPE}}[] add(index, step)
+      ROOT root = (f32[2], {{TYPE}}[]) tuple(val, inc)
+    }
+
+    condition {
+      p_cond = (f32[2], {{TYPE}}[]) parameter(0)
+      gte = {{TYPE}}[] get-tuple-element(p_cond), index=1
+      const = {{TYPE}}[] constant({{LIMIT}})
+      ROOT result = pred[] compare({{LHS}}, {{RHS}}), direction={{DIR}}
+    }
+
+    ENTRY entry {
+      param.0 = f32[2] parameter(0)
+      param.1 = {{TYPE}}[] constant(0)
+      while_init = (f32[2], {{TYPE}}[]) tuple(param.0, param.1)
+      ROOT while = (f32[2], {{TYPE}}[]) while(while_init), condition=condition, body=body
+    }
+  )";
+
+  auto parse_module = [&](absl::string_view lhs, absl::string_view rhs,
+                          absl::string_view dir, absl::string_view type = "s32",
+                          absl::string_view limit =
+                              "42") -> std::unique_ptr<VerifiedHloModule> {
+    std::string hlo = absl::StrReplaceAll(kHloTemplate, {{"{{LHS}}", lhs},
+                                                         {"{{RHS}}", rhs},
+                                                         {"{{DIR}}", dir},
+                                                         {"{{TYPE}}", type},
+                                                         {"{{LIMIT}}", limit}});
+    absl::StatusOr<std::unique_ptr<VerifiedHloModule>> module =
+        ParseAndReturnVerifiedModule(hlo);
+    CHECK_OK(module.status());
+    return *std::move(module);
+  };
+  auto get_range = [&](absl::string_view lhs, absl::string_view rhs,
+                       absl::string_view dir, absl::string_view type = "s32",
+                       absl::string_view limit = "42") -> std::optional<Range> {
+    std::unique_ptr<VerifiedHloModule> module =
+        parse_module(lhs, rhs, dir, type, limit);
+    return MatchTrivialLoopRange(
+        module->entry_computation()->root_instruction());
+  };
+
+  // i > 42, i >= 42, 42 < i, 42 <= i never terminate normally from i = 0.
+  EXPECT_EQ(get_range("gte", "const", "GT"), std::nullopt);
+  EXPECT_EQ(get_range("gte", "const", "GE"), std::nullopt);
+  EXPECT_EQ(get_range("const", "gte", "LT"), std::nullopt);
+  EXPECT_EQ(get_range("const", "gte", "LE"), std::nullopt);
+  // Self-comparison (i < i) and strict INT64_MIN bound must also be rejected.
+  std::unique_ptr<VerifiedHloModule> self_cmp_module =
+      parse_module("gte", "gte", "LT");
+  const HloInstruction* while_op =
+      self_cmp_module->entry_computation()->root_instruction();
+  Range init_range{ConstantValue::GetSigned(0, 32),
+                   ConstantValue::GetSigned(0, 32),
+                   ConstantValue::GetSigned(1, 64), /*is_linear=*/true};
+  EXPECT_EQ(MatchLoopRangeWithKnownValues(
+                while_op, /*induction_var_idx=*/1,
+                {{while_op->operand(0)->operand(1), init_range}}),
+            std::nullopt);
+  EXPECT_EQ(get_range("gte", "const", "LT", "s64", "-9223372036854775808"),
+            std::nullopt);
+
+  std::optional<Range> gt = get_range("const", "gte", "GT");
+  ASSERT_TRUE(gt.has_value());
+  EXPECT_TRUE(RangeEqualIgnoreBitwidth(*gt, 0, 41, 1));
+  std::optional<Range> ge = get_range("const", "gte", "GE");
+  ASSERT_TRUE(ge.has_value());
+  EXPECT_TRUE(RangeEqualIgnoreBitwidth(*ge, 0, 42, 1));
 }
 
 TEST_F(WhileLoopAnalysisTest, TrivialLoopInductionStep) {
