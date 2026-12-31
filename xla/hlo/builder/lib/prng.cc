@@ -29,14 +29,15 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
-#include "tsl/platform/statusor.h"
 #include "xla/hlo/builder/lib/constants.h"
+#include "xla/hlo/builder/lib/math.h"
 #include "xla/hlo/builder/xla_builder.h"
 #include "xla/primitive_util.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
+#include "tsl/platform/statusor.h"
 
 namespace xla {
 
@@ -573,8 +574,11 @@ XlaOp ConvertRandomBitsToUniformFloatingPoint(XlaOp bits, XlaOp minval,
       values = values * ScalarLike(values, std::ldexp(1., -num_mantissa_bits));
     }
 
-    // Multiply and add to shift to the range [minval, maxval).
-    return values * (maxval - minval) + minval;
+    // Multiply and add to shift to the range [minval, maxval). Values close to
+    // maxval can round up to it, so clamp them to the largest value below it.
+    values = values * (maxval - minval) + minval;
+    XlaOp largest = NextAfter(maxval, MinValue(builder, value_type));
+    return Select(Lt(minval, maxval), Min(values, largest), values);
   });
 }
 

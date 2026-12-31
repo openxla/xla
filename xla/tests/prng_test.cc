@@ -118,6 +118,14 @@ TEST_F(PrngTest, ZeroValuesR2) { UniformTest<float>(0, 1, {0, 20}); }
 TEST_F(PrngTest, LargeU01) { UniformTest<float>(0, 1, {0x100, 0x100}); }
 TEST_F(PrngTest, TwelveValuesU524) { UniformTest<int32_t>(5, 24, {12}); }
 
+// `a` is the only value in these ranges. Half of the samples are closer to `b`.
+TEST_F(PrngTest, SingleValueRangeF32) {
+  UniformTest<float>(1.0f, std::nextafter(1.0f, 2.0f), {100});
+}
+TEST_F(PrngTest, SingleValueRangeF64) {
+  UniformTest<double>(1.0, std::nextafter(1.0, 2.0), {100});
+}
+
 // TODO(b/122047800): Interpreter does not support BF16 for RNG ops.
 using ScalarBF16TestCase = std::tuple<int64_t, std::pair<float, float>>;
 
@@ -182,6 +190,22 @@ INSTANTIATE_TEST_SUITE_P(
             std::make_pair(32.9375f, 32.96875f),
             std::make_pair(-33.0f, -32.96875f),
             std::make_pair(-32.96875f, -32.9375f))));
+
+// Large enough to draw the F32 samples closest to `b`, which are rare.
+TEST_F(PrngTest, LargeNarrowRangeBF16) {
+  if (test::DeviceTypeIsOneOf({test::kInterpreter})) {
+    GTEST_SKIP();
+  }
+  UniformTest<bfloat16>(static_cast<bfloat16>(32.75f),
+                        static_cast<bfloat16>(33.0f), {1024, 1024});
+}
+TEST_F(PrngTest, LargeNarrowRangeF16) {
+  if (test::DeviceTypeIsOneOf({test::kInterpreter})) {
+    GTEST_SKIP();
+  }
+  UniformTest<half>(static_cast<half>(32.96875f), static_cast<half>(33.0f),
+                    {1024, 1024});
+}
 
 // TODO(b/122047800): Interpreter does not support BF16 for RNG ops.
 TEST_F(PrngTest, ScalarBF16CountTests) {
