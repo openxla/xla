@@ -69,7 +69,7 @@ class PjRtStreamExecutorDeviceEventPromise : public PjRtDeviceEventPromise {
   tsl::AsyncValueRef<BufferSequencingEvent> event_;
 };
 
-class PjRtStreamExecutorRawBuffer : public CommonPjRtRawBufferImpl {
+class PjRtStreamExecutorRawBuffer final : public CommonPjRtRawBufferImpl {
  public:
   PjRtStreamExecutorRawBuffer(
       PjRtStreamExecutorRawClient* client, PJRT_Memory* memory_space,
