@@ -270,7 +270,8 @@ TEST_F(CollectiveQuantizerTest,
   EXPECT_TRUE(changed);
   EXPECT_THAT(module->entry_computation()->root_instruction(),
               op::CollectivePermute(op::Convert(op::Clamp(
-                  op::Broadcast(), op::Multiply(op::Parameter(), op::Broadcast()),
+                  op::Broadcast(),
+                  op::Multiply(op::Parameter(), op::Broadcast()),
                   op::Broadcast()))));
 }
 
