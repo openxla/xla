@@ -17,6 +17,7 @@ limitations under the License.
 #define XLA_PJRT_COMMON_PJRT_CLIENT_H_
 
 #include <array>
+#include <atomic>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -84,6 +85,14 @@ TransferIncarnations(
     int src_process_index, int dst_process_index,
     const absl::flat_hash_map<TaskId, IncarnationId>& incarnations);
 
+enum class MultiSliceLaunchIdMode {
+  kDefault,
+  // Set launch_id to 0 so the runtime assigns a device-set-based launch_id.
+  kDeviceSetBased,
+  // Rewrite launch_id with a per-executable counter seeded by module name.
+  kOffsetByModuleName,
+};
+
 struct CommonPjRtClientArgs {
   PjRtPlatformId platform_id;
   std::string platform_name;
@@ -96,6 +105,12 @@ struct CommonPjRtClientArgs {
   std::optional<LinearizeThrottler::Options> throttler_options = std::nullopt;
   std::optional<TiledLinearizer::ParallelismOptions> tiled_linearizer_options =
       std::nullopt;
+  MultiSliceConfigRef multi_slice_config;
+  MultiSliceLaunchIdMode multi_slice_launch_id_mode =
+      MultiSliceLaunchIdMode::kDefault;
+  // Slice-local process index used for single-slice topology queries when
+  // `process_index` is offset across slices. Defaults to `process_index`.
+  std::optional<int> slice_local_process_index = std::nullopt;
 };
 
 // A common base class for Pjrt clients based on raw buffers.
@@ -112,6 +127,7 @@ class CommonPjRtClient : public PjRtClient {
       std::vector<std::unique_ptr<PjRtMemorySpace>> memory_spaces);
 
   int process_index() const override { return process_index_; }
+  int slice_local_process_index() const { return slice_local_process_index_; }
 
   int device_count() const override { return devices_.size(); }
   int addressable_device_count() const override {
@@ -160,6 +176,14 @@ class CommonPjRtClient : public PjRtClient {
 
   std::optional<PjRtPluginAttributes> plugin_attributes() const override {
     return plugin_attributes_;
+  }
+
+  const MultiSliceConfigInterface* multi_slice_config() const {
+    return multi_slice_config_.get();
+  }
+
+  MultiSliceLaunchIdMode multi_slice_launch_id_mode() const {
+    return multi_slice_launch_id_mode_;
   }
 
   void UpdateGlobalProcessInfo(
@@ -987,9 +1011,13 @@ class CommonPjRtClient : public PjRtClient {
   // Maps PjRtDevice::global_device_id() to the corresponding Device. Includes
   // all devices.
   absl::flat_hash_map<GlobalDeviceId, PjRtDevice*> id_to_device_;
+  // When `multi_slice_config_` is set, maps slice-local device IDs for the
+  // local slice to the corresponding Device.
+  absl::flat_hash_map<GlobalDeviceId, PjRtDevice*> slice_local_id_to_device_;
   // Local devices indexed by local device ordinal.
   std::vector<PjRtDevice*> addressable_devices_;
   int process_index_;
+  int slice_local_process_index_;
 
   std::vector<std::unique_ptr<PjRtMemorySpace>> owned_memory_spaces_;
   // Pointers to `owned_memory_spaces_`.
@@ -998,6 +1026,9 @@ class CommonPjRtClient : public PjRtClient {
   std::optional<PjRtPluginAttributes> plugin_attributes_;
 
   std::shared_ptr<KeyValueStoreInterface> kv_store_;
+  MultiSliceConfigRef multi_slice_config_;
+  MultiSliceLaunchIdMode multi_slice_launch_id_mode_ =
+      MultiSliceLaunchIdMode::kDefault;
 
   PjRtRawClientRef absl_nonnull raw_client_;
   std::unique_ptr<AsyncWorkRunner> owned_async_work_runner_;
@@ -1053,7 +1084,13 @@ class CommonPjRtLoadedExecutable : public PjRtLoadedExecutable {
         dump_hlo_snapshots_(info.dump_hlo_snapshots),
         snapshot_debug_options_(std::move(info.snapshot_debug_options)),
         executable_(std::move(executable)),
-        load_state_(std::move(load_state)) {}
+        load_state_(std::move(load_state)) {
+    if (client_->multi_slice_config() != nullptr &&
+        client_->multi_slice_launch_id_mode() ==
+            MultiSliceLaunchIdMode::kOffsetByModuleName) {
+      InitLaunchCounter();
+    }
+  }
 
   ~CommonPjRtLoadedExecutable() override { Delete(); }
 
@@ -1229,6 +1266,8 @@ class CommonPjRtLoadedExecutable : public PjRtLoadedExecutable {
     return GetExecutable()->GetAbiVersion();
   }
 
+  absl::StatusOr<struct CompileOptions> GetCompileOptions() const override;
+
   const DispatchInfo::InputHloSnapshotBits* input_hlo_snapshot_bits() const {
     return input_hlo_snapshot_bits_.get();
   }
@@ -1375,6 +1414,10 @@ class CommonPjRtLoadedExecutable : public PjRtLoadedExecutable {
 
   tsl::AsyncValueRef<PjRtExecutable> executable_;
   PjRtExecutableLoadStateRef load_state_;
+  mutable std::atomic<int32_t> launch_counter_ = 1;
+
+ private:
+  void InitLaunchCounter();
 };
 
 class CommonPjRtRawBufferImpl : public PjRtRawBuffer {

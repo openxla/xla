@@ -313,6 +313,7 @@ cc_library(
         "@tsl//tsl/platform:casts",
         "@tsl//tsl/platform:context",
         "@tsl//tsl/platform:denormal",
+        "@tsl//tsl/platform:fingerprint",
         "@tsl//tsl/platform:platform_port",
         "@tsl//tsl/profiler/lib:connected_traceme",
         "@tsl//tsl/profiler/lib:context_types_hdrs",
