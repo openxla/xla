@@ -19,6 +19,7 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "absl/status/status.h"
@@ -84,13 +85,12 @@ absl::StatusOr<FatbinAndName> KernelRegistry::FindFatbinAndName(
   return FatbinAndName{f_it->second, k_it->second.name};
 }
 
-absl::StatusOr<ResolvedKernel> KernelRegistry::FindCudaRuntimeKernel(
-    const void* host_fun, const CudaComputeCapability& compute_capability) {
+absl::StatusOr<ResolvedKernel> KernelRegistry::FindCudaRuntimeKernelImpl(
+    const void* host_fun, const LookupComputeCapability& cache_cc) {
   ABSL_ASSIGN_OR_RETURN(FatbinAndName fatbin_and_name,
                         FindFatbinAndName(host_fun));
   const CubinCacheKey cache_key{fatbin_and_name.fatbin.data(),
-                                fatbin_and_name.fatbin.size(),
-                                compute_capability};
+                                fatbin_and_name.fatbin.size(), cache_cc};
   {
     absl::MutexLock lock(mutex_);
     auto it = decompressed_cubin_cache_.find(cache_key);
@@ -101,10 +101,14 @@ absl::StatusOr<ResolvedKernel> KernelRegistry::FindCudaRuntimeKernel(
 
   // Decompress outside the lock so concurrent lookups do not serialize on
   // decompression.
-  ABSL_ASSIGN_OR_RETURN(
-      tsl::MaybeOwningSpan<uint8_t> cubin,
-      FindCubinForArch(fatbin_and_name.fatbin, compute_capability),
-      _ << " for kernel '" << fatbin_and_name.name << "'");
+  ABSL_ASSIGN_OR_RETURN(tsl::MaybeOwningSpan<uint8_t> cubin,
+                        std::visit(
+                            [&](const auto& cc) {
+                              return FindCubinForArch(fatbin_and_name.fatbin,
+                                                      cc);
+                            },
+                            cache_cc),
+                        _ << " for kernel '" << fatbin_and_name.name << "'");
   if (std::optional<absl::Span<const uint8_t>> borrowed = cubin.borrowed();
       borrowed.has_value()) {
     return ResolvedKernel{*borrowed, fatbin_and_name.name};
@@ -116,6 +120,19 @@ absl::StatusOr<ResolvedKernel> KernelRegistry::FindCudaRuntimeKernel(
           .try_emplace(cache_key, std::move(cubin).TakeOwned())
           .first->second;
   return ResolvedKernel{cached_cubin, fatbin_and_name.name};
+}
+
+absl::StatusOr<ResolvedKernel> KernelRegistry::FindCudaRuntimeKernel(
+    const void* host_fun, const DeviceCudaComputeCapability& device_cc) {
+  // Normalize away any legacy feature extension so device lookups for the same
+  // (major, minor) share a single cache entry.
+  return FindCudaRuntimeKernelImpl(
+      host_fun, DeviceCudaComputeCapability(device_cc.major, device_cc.minor));
+}
+
+absl::StatusOr<ResolvedKernel> KernelRegistry::FindCudaRuntimeKernel(
+    const void* host_fun, const TargetCudaComputeCapability& target_cc) {
+  return FindCudaRuntimeKernelImpl(host_fun, target_cc);
 }
 
 }  // namespace stream_executor::cuda::internal

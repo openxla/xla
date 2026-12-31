@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstdint>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
@@ -58,17 +59,24 @@ class KernelRegistry {
                                  absl::string_view name);
   absl::StatusOr<FatbinAndName> FindFatbinAndName(const void* host_fun) const;
   absl::StatusOr<ResolvedKernel> FindCudaRuntimeKernel(
-      const void* host_fun, const CudaComputeCapability& compute_capability);
+      const void* host_fun, const DeviceCudaComputeCapability& device_cc);
+  absl::StatusOr<ResolvedKernel> FindCudaRuntimeKernel(
+      const void* host_fun, const TargetCudaComputeCapability& target_cc);
 
  private:
   struct RegisteredKernel {
     void** fatbin_handle;
     std::string name;
   };
+  using LookupComputeCapability =
+      std::variant<DeviceCudaComputeCapability, TargetCudaComputeCapability>;
   struct CubinCacheKey {
     const uint8_t* fatbin_data;
     size_t fatbin_size;
-    CudaComputeCapability compute_capability;
+    // Distinguishes device lookups (best CUBIN runnable on that GPU) from AOT
+    // target lookups (SASS-compatible CUBINs, preferring an exact match), since
+    // the two can select different CUBINs for the same (major, minor).
+    LookupComputeCapability compute_capability;
 
     bool operator==(const CubinCacheKey&) const = default;
     template <typename H>
@@ -77,6 +85,9 @@ class KernelRegistry {
                         key.compute_capability);
     }
   };
+
+  absl::StatusOr<ResolvedKernel> FindCudaRuntimeKernelImpl(
+      const void* host_fun, const LookupComputeCapability& cache_cc);
 
   mutable absl::Mutex mutex_;
   absl::flat_hash_map<void**, absl::Span<const uint8_t>> fatbin_map_
