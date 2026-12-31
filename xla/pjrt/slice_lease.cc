@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/pjrt/slice_lease.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <iterator>
 #include <utility>
@@ -30,12 +31,19 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/types/span.h"
+#include "xla/pjrt/c/pjrt_c_api_device_event.h"
+#include "xla/pjrt/device_event.h"
 #include "xla/tsl/concurrency/ref_count.h"
 
 namespace xla {
 namespace {
 
 int AccessDelta(bool exclusive) { return exclusive ? -1 : 1; }
+
+bool IsPending(PjRtDeviceEventPtr event) {
+  return event && event.state() == PJRT_DeviceEvent_State_Unavailable;
+}
 
 }  // namespace
 
@@ -69,9 +77,34 @@ absl::StatusOr<tsl::RCReference<ActiveSliceLease>> SliceLeaseTable::Acquire(
                                         exclusive);
 }
 
-bool SliceLeaseTable::HasActiveLeases() {
+absl::InlinedVector<PjRtDeviceEventRef, 2>
+SliceLeaseTable::GetPendingUsageEvents(int64_t start, int64_t end) {
+  CHECK_GE(start, 0);
+  CHECK_LE(start, end);
+  absl::InlinedVector<PjRtDeviceEventRef, 2> result;
+  if (start == end) {
+    return result;
+  }
+  absl::InlinedVector<PjRtDeviceEventRef, 4> ready;
   absl::MutexLock lock(mu_);
-  return active_lease_count_ > 0;
+  CHECK(!invalidated_);
+  ready = TakeReadyEventsLocked();
+  for (const PendingUsageEvent& entry : pending_usage_events_) {
+    if (entry.start < entry.end && entry.start < end && start < entry.end) {
+      result.push_back(entry.event);
+    }
+  }
+  return result;
+}
+
+bool SliceLeaseTable::HasActiveLeases() {
+  absl::InlinedVector<PjRtDeviceEventRef, 4> ready;
+  absl::MutexLock lock(mu_);
+  if (active_lease_count_ > 0) {
+    return true;
+  }
+  ready = TakeReadyEventsLocked();
+  return !pending_usage_events_.empty();
 }
 
 bool SliceLeaseTable::RegisterAlias(CommonPjRtBufferImpl* absl_nonnull alias) {
@@ -99,13 +132,17 @@ bool SliceLeaseTable::UnregisterAlias(
   return false;
 }
 
-void SliceLeaseTable::InvalidateAll(
+PjRtDeviceEventRefVector SliceLeaseTable::InvalidateAll(
     absl::FunctionRef<void(CommonPjRtBufferImpl*)> release_alias) {
+  absl::InlinedVector<PendingUsageEvent, kMinPruneThreshold> drained_events;
+  PjRtDeviceEventRefVector pending;
   absl::MutexLock lock(mu_);
   CHECK(!invalidated_);
   invalidated_ = true;
   state_.clear();
   active_lease_count_ = 0;
+  drained_events.swap(pending_usage_events_);
+  prune_threshold_ = kMinPruneThreshold;
   // Snapshot once so draining stays linear instead of rescanning from slot 0 on
   // each `begin()`. `invalidated_` blocks new insertions, so an erased address
   // cannot be reused in `aliases_` while `mu_` is unlocked.
@@ -125,6 +162,12 @@ void SliceLeaseTable::InvalidateAll(
   // Release backing storage so surviving invalidated aliases only retain an
   // empty table (`erase()` keeps capacity).
   absl::flat_hash_set<CommonPjRtBufferImpl*>().swap(aliases_);
+  for (PendingUsageEvent& entry : drained_events) {
+    if (IsPending(entry.event.ptr())) {
+      pending.push_back(std::move(entry.event));
+    }
+  }
+  return pending;
 }
 
 bool SliceLeaseTable::HasConflictLocked(int64_t start, int64_t end,
@@ -177,6 +220,21 @@ void SliceLeaseTable::AdjustRangeLocked(int64_t start, int64_t end, int delta) {
   erase_if_redundant(start_it);
 }
 
+absl::InlinedVector<PjRtDeviceEventRef, 4>
+SliceLeaseTable::TakeReadyEventsLocked() {
+  absl::InlinedVector<PjRtDeviceEventRef, 4> ready;
+  absl::erase_if(pending_usage_events_, [&ready](PendingUsageEvent& entry) {
+    if (IsPending(entry.event.ptr())) {
+      return false;
+    }
+    ready.push_back(std::move(entry.event));
+    return true;
+  });
+  prune_threshold_ =
+      std::max(kMinPruneThreshold, 2 * pending_usage_events_.size());
+  return ready;
+}
+
 ActiveSliceLease::ActiveSliceLease(tsl::RCReference<SliceLeaseTable> table,
                                    int64_t start, int64_t end, bool exclusive)
     : table_(std::move(table)),
@@ -184,6 +242,35 @@ ActiveSliceLease::ActiveSliceLease(tsl::RCReference<SliceLeaseTable> table,
       end_(end),
       exclusive_(exclusive),
       released_(false) {}
+
+bool ActiveSliceLease::RecordPendingUsageEvents(
+    absl::Span<const PjRtDeviceEventRef> usage_events) {
+  CHECK(!exclusive_);
+  absl::InlinedVector<PjRtDeviceEventRef, 4> ready;
+  absl::MutexLock lock(table_->mu_);
+  CHECK(!released_);
+  if (table_->invalidated_) {
+    return false;
+  }
+  bool pruned = false;
+  for (const PjRtDeviceEventRef& ev : usage_events) {
+    if (!IsPending(ev.ptr())) {
+      continue;
+    }
+    if (!pruned &&
+        table_->pending_usage_events_.size() >= table_->prune_threshold_) {
+      ready = table_->TakeReadyEventsLocked();
+      pruned = true;
+    }
+    table_->pending_usage_events_.push_back({start_, end_, ev});
+  }
+  if (pruned) {
+    table_->prune_threshold_ =
+        std::max(SliceLeaseTable::kMinPruneThreshold,
+                 2 * table_->pending_usage_events_.size());
+  }
+  return true;
+}
 
 bool ActiveSliceLease::TryRelease() {
   absl::MutexLock lock(table_->mu_);
