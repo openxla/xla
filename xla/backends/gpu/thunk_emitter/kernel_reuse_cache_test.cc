@@ -37,8 +37,10 @@ limitations under the License.
 #include "xla/service/buffer_allocation.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/shape_util.h"
+#include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/launch_dim.h"
+#include "xla/stream_executor/target_gpu_compute_capability.h"
 #include "xla/tsl/concurrency/future.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/util/proto/parse_text_proto.h"
@@ -326,11 +328,13 @@ stream_executor::DeviceDescription MakeTestDevice(int core_count) {
 
 std::optional<KernelCacheView> MakeTestView(
     SharedKernelCache& cache, absl::string_view options,
-    const stream_executor::DeviceDescription& device) {
+    const stream_executor::DeviceDescription& device,
+    const stream_executor::TargetGpuComputeCapability& target_cc =
+        stream_executor::TargetGpuComputeCapability()) {
   HloModuleConfig config;
   config.set_debug_options(
       tsl::proto_testing::ParseTextProtoOrDie<DebugOptions>(options));
-  return cache.MakeView(HloModule("test", config), device);
+  return cache.MakeView(HloModule("test", config), device, target_cc);
 }
 
 TEST_F(KernelReuseTest, SharedKernelCacheReusesAndIsolatesEntries) {
@@ -381,6 +385,31 @@ TEST_F(KernelReuseTest, SharedKernelCacheReusesAndIsolatesEntries) {
   EXPECT_THAT(Compile(*other_gpu_view, "c", "k_other_gpu"),
               IsOkAndHolds("k_other_gpu"));
   EXPECT_THAT(Compile(*unopt_view, "c", "k_unopt"), IsOkAndHolds("k_unopt"));
+}
+
+TEST_F(KernelReuseTest, SharedKernelCacheIsolatesTargetComputeCapabilities) {
+  stream_executor::DeviceDescription gpu = MakeTestDevice(/*core_count=*/148);
+  const stream_executor::TargetGpuComputeCapability sm_100a(
+      stream_executor::TargetCudaComputeCapability::B200Accelerated());
+  const stream_executor::TargetGpuComputeCapability sm_100f(
+      stream_executor::TargetCudaComputeCapability::BlackwellFamily());
+
+  SharedKernelCache shared_cache(/*max_entries=*/16);
+  std::optional<KernelCacheView> accel_view =
+      MakeTestView(shared_cache, "", gpu, sm_100a);
+  std::optional<KernelCacheView> family_view =
+      MakeTestView(shared_cache, "", gpu, sm_100f);
+  std::optional<KernelCacheView> second_accel_view =
+      MakeTestView(shared_cache, "", gpu, sm_100a);
+  ASSERT_TRUE(accel_view.has_value());
+  ASSERT_TRUE(family_view.has_value());
+  ASSERT_TRUE(second_accel_view.has_value());
+
+  EXPECT_THAT(Compile(*accel_view, "fp", "k_sm100a"), IsOkAndHolds("k_sm100a"));
+  EXPECT_THAT(Compile(*family_view, "fp", "k_sm100f"),
+              IsOkAndHolds("k_sm100f"));
+  EXPECT_THAT(Compile(*second_accel_view, "fp", "k_unused"),
+              IsOkAndHolds("k_sm100a"));
 }
 
 TEST_F(KernelReuseTest, SharedKernelCacheMakeViewDisablesWhenFlagsSet) {

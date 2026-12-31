@@ -49,14 +49,14 @@ limitations under the License.
 
 namespace stream_executor::cuda {
 absl::StatusOr<Assembly> DriverCompilationProvider::Compile(
-    const CudaComputeCapability& cc, absl::string_view ptx,
+    const TargetCudaComputeCapability& cc, absl::string_view ptx,
     const CompilationOptions& options) const {
   return CompileAndLink(cc, {Ptx{std::string{ptx}}}, options);
 }
 
 absl::StatusOr<RelocatableModule>
 DriverCompilationProvider::CompileToRelocatableModule(
-    const CudaComputeCapability& cc, absl::string_view ptx,
+    const TargetCudaComputeCapability& cc, absl::string_view ptx,
     const CompilationOptions& options) const {
   return absl::UnavailableError(
       "Compilation to relocatable module is not "
@@ -64,7 +64,7 @@ DriverCompilationProvider::CompileToRelocatableModule(
 }
 
 absl::StatusOr<Assembly> DriverCompilationProvider::CompileAndLink(
-    const CudaComputeCapability& cc,
+    const TargetCudaComputeCapability& cc,
     absl::Span<const RelocatableModuleOrPtx> inputs,
     const CompilationOptions& options) const {
   std::unique_ptr<ActivateContext> context = stream_exec_->Activate();
@@ -79,17 +79,19 @@ absl::StatusOr<Assembly> DriverCompilationProvider::CompileAndLink(
                                 CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES,
                                 CU_JIT_ERROR_LOG_BUFFER,
                                 CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES};
-  CUjit_target target = static_cast<CUjit_target>(cc.major * 10 + cc.minor);
+  CUjit_target target =
+      static_cast<CUjit_target>(cc.major_version() * 10 + cc.minor_version());
 #if CUDA_VERSION >= 12000
   // Even though CUDA 11.8 has Hopper support, SM 9.0a and most Hopper features
   // (WGMMA, TMA, and more) are only supported in CUDA 12+.
-  if (cc.feature_extension ==
-      CudaComputeCapability::FeatureExtension::kAcceleratedFeatures) {
+  if (cc.feature_extension() ==
+      TargetCudaComputeCapability::FeatureExtension::kAcceleratedFeatures) {
     SemanticVersion min_driver_version = SemanticVersion{12, 0, 0};
-    if (cc.major == 9 && cc.minor == 0) {
+    if (cc.major_version() == 9 && cc.minor_version() == 0) {
       min_driver_version = SemanticVersion{12, 0, 0};
-    } else if ((cc.major == 10 && (cc.minor == 0 || cc.minor == 1)) ||
-               (cc.major == 12 && cc.minor == 0)) {
+    } else if ((cc.major_version() == 10 &&
+                (cc.minor_version() == 0 || cc.minor_version() == 1)) ||
+               (cc.major_version() == 12 && cc.minor_version() == 0)) {
       min_driver_version = SemanticVersion{12, 8, 0};
     } else {
       min_driver_version = SemanticVersion{12, 9, 0};
@@ -106,8 +108,8 @@ absl::StatusOr<Assembly> DriverCompilationProvider::CompileAndLink(
   }
 #endif
 
-  if (cc.feature_extension ==
-      CudaComputeCapability::FeatureExtension::kFamilyCompatibleFeatures) {
+  if (cc.feature_extension() == TargetCudaComputeCapability::FeatureExtension::
+                                    kFamilyCompatibleFeatures) {
     return absl::UnimplementedError(
         "Compiling forward compatible kernels is not implemented yet.");
   }
@@ -191,7 +193,7 @@ absl::StatusOr<Assembly> DriverCompilationProvider::CompileAndLink(
   info_log_buffer.resize(info_log_buffer_size());
 
   std::string architecture =
-      cc.GetPtxAsTargetName(CudaComputeCapability::CompileMode::kSass);
+      cc.GetPtxAsTargetName(TargetCudaComputeCapability::CompileMode::kSass);
 
   // Return status can be CUDA_SUCCESS with error in the log.
   VLOG(3) << "Driver compilation error log output: " << error_log_buffer;
@@ -218,7 +220,7 @@ absl::StatusOr<Assembly> DriverCompilationProvider::CompileAndLink(
 
 absl::StatusOr<int> DriverCompilationProvider::GetLatestPtxIsaVersion() const {
   absl::StatusOr<Assembly> failed_compilation =
-      Compile(CudaComputeCapability::Hopper(), ".version 99.9\n", {});
+      Compile(TargetCudaComputeCapability::Hopper(), ".version 99.9\n", {});
 
   if (failed_compilation.ok()) {
     return absl::InternalError(

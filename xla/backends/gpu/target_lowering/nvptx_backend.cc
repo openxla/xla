@@ -20,6 +20,7 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/base/call_once.h"
@@ -67,6 +68,7 @@ limitations under the License.
 #include "xla/service/llvm_ir/llvm_command_line_options.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/semantic_version.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/util.h"
@@ -144,7 +146,8 @@ absl::Status NVPTXTargetModuleLinker(llvm::Module* module,
 }
 
 absl::StatusOr<std::unique_ptr<llvm::TargetMachine>> NVPTXGetTargetMachine(
-    llvm::Triple target_triple, se::CudaComputeCapability compute_capability,
+    llvm::Triple target_triple,
+    se::TargetCudaComputeCapability compute_capability,
     const DebugOptions& debug_options, std::optional<int> max_ptx_isa_version) {
   ABSL_ASSIGN_OR_RETURN(
       se::SemanticVersion ptx_version,
@@ -230,7 +233,8 @@ std::vector<std::string> GetNVPTXBackendOptions(
 }
 
 absl::StatusOr<std::string> CompileToPtx(
-    llvm::Module* module, se::GpuComputeCapability gpu_version,
+    llvm::Module* module,
+    se::TargetCudaComputeCapability target_compute_capability,
     const DebugOptions& debug_options,
     std::function<void(llvm::TargetMachine*)> configure_target,
     std::optional<int> max_ptx_isa_version) {
@@ -254,16 +258,11 @@ absl::StatusOr<std::string> CompileToPtx(
       return std::string();
     }
 
-    auto compute_capability = gpu_version.cuda_compute_capability();
-    if (!compute_capability) {
-      return xla::Internal("Incompatible compute capability was specified.");
-    }
-
     llvm::Triple default_target_triple("nvptx64-unknown-unknown");
     // Construct LLVM TargetMachine for NVPTX.
     ABSL_ASSIGN_OR_RETURN(
         std::unique_ptr<llvm::TargetMachine> target_machine,
-        NVPTXGetTargetMachine(default_target_triple, *compute_capability,
+        NVPTXGetTargetMachine(default_target_triple, target_compute_capability,
                               debug_options, max_ptx_isa_version));
 
     // Apply target machine configuration from call-back if available.
@@ -275,8 +274,10 @@ absl::StatusOr<std::string> CompileToPtx(
 
     // Link with libdevice, and optimize the LLVM module.
     ABSL_RETURN_IF_ERROR(LinkAndOptimizeModule(
-        module, gpu_version, debug_options,
-        LibDevicePath(debug_options.xla_gpu_cuda_data_dir()),
+        module,
+        se::DeviceGpuComputeCapability(
+            target_compute_capability.device_capability()),
+        debug_options, LibDevicePath(debug_options.xla_gpu_cuda_data_dir()),
         NVPTXTargetModuleLinker, default_target_triple, target_machine.get(),
         kDefaultInlineThreshold));
 
@@ -292,5 +293,22 @@ absl::StatusOr<std::string> CompileToPtx(
     RecordLlvmToPtxDuration(end_usecs - start_usecs);
   }
   return ptx;
+}
+
+absl::StatusOr<std::string> CompileToPtx(
+    llvm::Module* module, se::GpuComputeCapability gpu_version,
+    const DebugOptions& debug_options,
+    std::function<void(llvm::TargetMachine*)> configure_target,
+    std::optional<int> max_ptx_isa_version) {
+  const se::CudaComputeCapability* compute_capability =
+      gpu_version.cuda_compute_capability();
+  if (!compute_capability) {
+    return xla::Internal("Incompatible compute capability was specified.");
+  }
+  ABSL_ASSIGN_OR_RETURN(
+      se::TargetCudaComputeCapability target_compute_capability,
+      se::TargetCudaComputeCapability::FromLegacy(*compute_capability));
+  return CompileToPtx(module, target_compute_capability, debug_options,
+                      std::move(configure_target), max_ptx_isa_version);
 }
 }  // namespace xla::gpu::nvptx

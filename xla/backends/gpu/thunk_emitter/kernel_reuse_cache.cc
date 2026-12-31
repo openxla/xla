@@ -51,6 +51,8 @@ limitations under the License.
 #include "xla/status_macros.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/device_description.pb.h"
+#include "xla/stream_executor/gpu_compute_capability.pb.h"
+#include "xla/stream_executor/target_gpu_compute_capability.h"
 #include "xla/tsl/concurrency/future.h"
 #include "xla/tsl/lib/strings/proto_serialization.h"
 #include "xla/tsl/platform/env.h"
@@ -281,7 +283,9 @@ bool CanUseSharedKernelCache(const HloModule& module) {
 
 std::optional<KernelCacheView> SharedKernelCache::MakeView(
     const HloModule& module,
-    const stream_executor::DeviceDescription& device_description) {
+    const stream_executor::DeviceDescription& device_description,
+    const stream_executor::TargetGpuComputeCapability&
+        target_compute_capability) {
   if (!CanUseSharedKernelCache(module)) {
     return std::nullopt;
   }
@@ -292,20 +296,25 @@ std::optional<KernelCacheView> SharedKernelCache::MakeView(
   device_proto.clear_pci_bus_id();
   device_proto.clear_numa_node();
   device_proto.clear_device_interconnect_info();
+  stream_executor::GpuComputeCapabilityProto target_proto =
+      target_compute_capability.ToProto();
 
   std::string device_bytes;
+  std::string target_bytes;
   std::string options_bytes;
   if (!tsl::SerializeToStringDeterministic(device_proto, &device_bytes) ||
+      !tsl::SerializeToStringDeterministic(target_proto, &target_bytes) ||
       !tsl::SerializeToStringDeterministic(module.config().debug_options(),
                                            &options_bytes)) {
     LOG(WARNING) << "Disabling shared kernel cache: failed to serialize "
                     "compilation key deterministically.";
     return std::nullopt;
   }
-  // Length-prefix `device_bytes` so ("ab", "c") differs from ("a", "bc").
+  // Length-prefix preceding fields so ("ab", "c") differs from ("a", "bc").
   return KernelCacheView(
       this, tsl::SHA256::Hash(absl::StrCat(device_bytes.size(), ":",
-                                           device_bytes, options_bytes)));
+                                           device_bytes, target_bytes.size(),
+                                           ":", target_bytes, options_bytes)));
 }
 
 std::pair<tsl::Future<KernelReuseCache::Kernel>, bool>

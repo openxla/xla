@@ -25,7 +25,9 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Target/TargetMachine.h"
+#include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/xla.pb.h"
 
 namespace xla::gpu::nvptx {
@@ -37,6 +39,17 @@ namespace xla::gpu::nvptx {
 // The Compile.* interfaces each create their own llvm::LLVMContext objects
 // for thread safety, but note that LLVM's multithreaded support is very
 // preliminary; multithreaded use is not recommended at this time.
+absl::StatusOr<std::string> CompileToPtx(
+    llvm::Module* module,
+    stream_executor::TargetCudaComputeCapability target_compute_capability,
+    const DebugOptions& debug_options,
+    std::function<void(llvm::TargetMachine*)> configure_target = nullptr,
+    std::optional<int> max_ptx_isa_version = std::nullopt);
+
+// Temporary migration overload for external callers that still pass
+// GpuComputeCapability (b/592571332).
+// TODO(b/592571332): Remove once external callers migrate to
+// TargetCudaComputeCapability.
 absl::StatusOr<std::string> CompileToPtx(
     llvm::Module* module, stream_executor::GpuComputeCapability gpu_version,
     const DebugOptions& debug_options,

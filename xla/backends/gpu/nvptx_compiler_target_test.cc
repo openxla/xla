@@ -36,7 +36,7 @@ limitations under the License.
 #include "xla/stream_executor/cuda/compilation_provider_options.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/cuda/mock_compilation_provider.h"
-#include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/target_gpu_compute_capability.h"
 #include "xla/tsl/platform/test.h"
 #include "xla/xla.pb.h"
 
@@ -50,7 +50,7 @@ using ::testing::Return;
 
 struct PtxTarget {
   int ptx_isa_version;
-  se::CudaComputeCapability compute_capability;
+  se::TargetCudaComputeCapability compute_capability;
 };
 
 enum class Relocatable { kDisabled, kEnabled };
@@ -62,9 +62,10 @@ class NVPTXCompilerTargetTest
     module_config_.mutable_debug_options().set_xla_gpu_cuda_data_dir(
         tsl::io::JoinPath(tsl::testing::XlaSrcRoot(), "backends/gpu",
                           "nvptx_compiler_target_test_cuda"));
-    device_description_.set_cuda_compute_capability(
-        {10, 7,
-         se::CudaComputeCapability::FeatureExtension::kAcceleratedFeatures});
+    target_compute_capability_ = se::TargetCudaComputeCapability::Create<
+        10, 7,
+        se::TargetCudaComputeCapability::FeatureExtension::
+            kAcceleratedFeatures>();
     auto provider =
         std::make_unique<NiceMock<se::cuda::MockCompilationProvider>>();
     provider_ = provider.get();
@@ -80,21 +81,21 @@ class NVPTXCompilerTargetTest
 
   std::unique_ptr<NVPTXCompiler> compiler_;
   HloModuleConfig module_config_;
-  se::DeviceDescription device_description_;
+  se::TargetGpuComputeCapability target_compute_capability_;
   se::cuda::MockCompilationProvider* provider_;
 };
 
 TEST_P(NVPTXCompilerTargetTest, CompilationAndLinkingUseSameTarget) {
-  se::CudaComputeCapability expected_cc =
+  se::TargetCudaComputeCapability expected_cc =
       std::get<PtxTarget>(GetParam()).compute_capability;
   auto expected_ptx = HasSubstr(absl::StrCat(
       ".target ", expected_cc.GetPtxAsTargetName(
-                      se::CudaComputeCapability::CompileMode::kSass)));
+                      se::TargetCudaComputeCapability::CompileMode::kSass)));
 
   // Linking must also work before the LLVM backend has compiled any PTX.
   EXPECT_CALL(*provider_, CompileAndLink(expected_cc, _, _))
       .WillOnce(Return(se::cuda::Assembly{}));
-  EXPECT_OK(compiler_->LinkModules(device_description_, {{0}},
+  EXPECT_OK(compiler_->LinkModules(target_compute_capability_, {{0}},
                                    module_config_.debug_options(), nullptr));
 
   llvm::LLVMContext context;
@@ -113,18 +114,53 @@ TEST_P(NVPTXCompilerTargetTest, CompilationAndLinkingUseSameTarget) {
         .WillOnce(Return(se::cuda::Assembly{}));
   }
   EXPECT_OK(compiler_->CompileTargetBinary(
-      module_config_, &module, "fingerprint", device_description_,
+      module_config_, &module, "fingerprint", target_compute_capability_,
       relocatable == Relocatable::kEnabled, nullptr, std::nullopt));
 }
 
-using FeatureExtension = se::CudaComputeCapability::FeatureExtension;
+TEST_P(NVPTXCompilerTargetTest, ExplicitNonAcceleratedTargetIsRespected) {
+  se::TargetCudaComputeCapability requested_cc =
+      se::TargetCudaComputeCapability::BlackwellFamily();
+  se::TargetGpuComputeCapability target_cc(requested_cc);
+  auto expected_ptx = HasSubstr(".target sm_100f");
+
+  EXPECT_CALL(*provider_, CompileAndLink(requested_cc, _, _))
+      .WillOnce(Return(se::cuda::Assembly{}));
+  EXPECT_OK(compiler_->LinkModules(target_cc, {{0}},
+                                   module_config_.debug_options(), nullptr));
+
+  llvm::LLVMContext context;
+  llvm::Module module("test", context);
+  new llvm::GlobalVariable(
+      module, llvm::Type::getInt32Ty(context), true,
+      llvm::GlobalValue::ExternalLinkage,
+      llvm::ConstantInt::get(llvm::Type::getInt32Ty(context), 0), "gv");
+  Relocatable relocatable = std::get<Relocatable>(GetParam());
+  if (relocatable == Relocatable::kEnabled) {
+    EXPECT_CALL(*provider_,
+                CompileToRelocatableModule(requested_cc, expected_ptx, _))
+        .WillOnce(Return(se::cuda::RelocatableModule{}));
+  } else {
+    EXPECT_CALL(*provider_, Compile(requested_cc, expected_ptx, _))
+        .WillOnce(Return(se::cuda::Assembly{}));
+  }
+  EXPECT_OK(compiler_->CompileTargetBinary(
+      module_config_, &module, "fingerprint", target_cc,
+      relocatable == Relocatable::kEnabled, nullptr, std::nullopt));
+}
+
+using FeatureExtension = se::TargetCudaComputeCapability::FeatureExtension;
 
 INSTANTIATE_TEST_SUITE_P(
     ProviderPtxVersion, NVPTXCompilerTargetTest,
     ::testing::Combine(
         ::testing::Values(
-            PtxTarget{90, {10, 3, FeatureExtension::kFamilyCompatibleFeatures}},
-            PtxTarget{94, {10, 7, FeatureExtension::kAcceleratedFeatures}}),
+            PtxTarget{
+                90, se::TargetCudaComputeCapability::Create<
+                        10, 3, FeatureExtension::kFamilyCompatibleFeatures>()},
+            PtxTarget{94,
+                      se::TargetCudaComputeCapability::Create<
+                          10, 7, FeatureExtension::kAcceleratedFeatures>()}),
         ::testing::Values(Relocatable::kDisabled, Relocatable::kEnabled)));
 
 }  // namespace

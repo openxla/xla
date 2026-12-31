@@ -663,6 +663,9 @@ nanobind_pywrap_extension(
         "//xla/backends/gpu/target_config",
         "//xla/pjrt:exceptions",
         "//xla/service:gpu_topology",
+        "//xla/stream_executor:device_description",
+        "//xla/stream_executor:target_gpu_compute_capability",
+        "//xla/stream_executor/cuda:cuda_compute_capability",
         "@nanobind",
     ],
 )

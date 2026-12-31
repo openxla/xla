@@ -36,6 +36,7 @@ limitations under the License.
 #include "xla/backends/gpu/target_lowering/ptx_version_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/semantic_version.h"
 #include "xla/xla.pb.h"
 
@@ -106,8 +107,8 @@ TEST_P(CompileToPtxVersionTest, UsesMinimumOfLlvmAndProviderVersions) {
       llvm::ConstantInt::get(llvm::Type::getInt32Ty(context), 0), "gv");
 
   absl::StatusOr<std::string> ptx = nvptx::CompileToPtx(
-      &module, se::GpuComputeCapability(se::CudaComputeCapability::Ampere()),
-      DebugOptions(), /*configure_target=*/nullptr,
+      &module, se::TargetCudaComputeCapability::Ampere(), DebugOptions(),
+      /*configure_target=*/nullptr,
       /*max_ptx_isa_version=*/GetParam().max_ptx_isa_version);
   ASSERT_THAT(ptx, ::absl_testing::IsOk());
   std::string expected_ptx_version;
@@ -137,6 +138,44 @@ INSTANTIATE_TEST_SUITE_P(
                  ? absl::StrCat("provider_", *data.param.max_ptx_isa_version)
                  : "no_provider_limit";
     });
+
+TEST(UtilsTest, CompileToPtxTargetFeatureExtensions) {
+  auto compile = [](se::TargetCudaComputeCapability target_cc) {
+    llvm::LLVMContext context;
+    llvm::Module module("test", context);
+    new llvm::GlobalVariable(
+        module, llvm::Type::getInt32Ty(context), true,
+        llvm::GlobalValue::ExternalLinkage,
+        llvm::ConstantInt::get(llvm::Type::getInt32Ty(context), 0), "gv");
+    return nvptx::CompileToPtx(&module, target_cc, DebugOptions());
+  };
+
+  EXPECT_THAT(
+      compile(se::TargetCudaComputeCapability::H100Accelerated()),
+      ::absl_testing::IsOkAndHolds(::testing::HasSubstr(".target sm_90a")));
+  EXPECT_THAT(
+      compile(se::TargetCudaComputeCapability::BlackwellFamily()),
+      ::absl_testing::IsOkAndHolds(::testing::HasSubstr(".target sm_100f")));
+  EXPECT_THAT(
+      compile(se::TargetCudaComputeCapability::Create<12, 0>()),
+      ::absl_testing::IsOkAndHolds(::testing::HasSubstr(".target sm_120\n")));
+}
+
+TEST(UtilsTest, CompileToPtxLegacyGpuComputeCapabilityOverload) {
+  llvm::LLVMContext context;
+  llvm::Module module("test", context);
+  new llvm::GlobalVariable(
+      module, llvm::Type::getInt32Ty(context), true,
+      llvm::GlobalValue::ExternalLinkage,
+      llvm::ConstantInt::get(llvm::Type::getInt32Ty(context), 0), "gv");
+
+  EXPECT_THAT(
+      nvptx::CompileToPtx(&module,
+                          se::GpuComputeCapability(
+                              se::CudaComputeCapability::H100Accelerated()),
+                          DebugOptions()),
+      ::absl_testing::IsOkAndHolds(::testing::HasSubstr(".target sm_90a")));
+}
 
 }  // namespace
 }  // namespace gpu

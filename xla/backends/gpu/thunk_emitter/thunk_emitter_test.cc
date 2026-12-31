@@ -604,8 +604,7 @@ TEST_F(CompileModuleToLlvmIrTest,
       GetGpuTopologyForPlatform("nvidia_h100", /*num_partitions=*/1,
                                 /*num_hosts_per_partition=*/1,
                                 /*num_devices_per_host=*/1));
-  const se::DeviceDescription& device =
-      gpu_topology.gpu_target_config().device_description;
+  const GpuTargetConfig& target_config = gpu_topology.gpu_target_config();
   SharedKernelCache shared_cache(/*max_entries=*/16);
   std::atomic<int> compile_calls = 0;
   auto llvm_compiler =
@@ -626,8 +625,10 @@ TEST_F(CompileModuleToLlvmIrTest,
         .mutable_debug_options()
         .set_xla_backend_optimization_level(opt_level);
     std::optional<KernelCacheView> view =
-        override_view.has_value() ? override_view
-                                  : shared_cache.MakeView(*module, device);
+        override_view.has_value()
+            ? override_view
+            : shared_cache.MakeView(*module, target_config.device_description,
+                                    target_config.target_compute_capability);
     if (!disk_cache_file.empty()) {
       module->mutable_config()
           .mutable_debug_options()
@@ -677,7 +678,8 @@ TEST_F(CompileModuleToLlvmIrTest,
       .mutable_debug_options()
       .set_xla_backend_optimization_level(2);
   std::optional<KernelCacheView> explicit_view =
-      shared_cache.MakeView(*base_module, device);
+      shared_cache.MakeView(*base_module, target_config.device_description,
+                            target_config.target_compute_capability);
   ASSERT_TRUE(explicit_view.has_value());
 
   std::string disk_cache_file;

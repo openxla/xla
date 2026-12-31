@@ -24,6 +24,9 @@ limitations under the License.
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/pjrt/exceptions.h"
 #include "xla/service/gpu_topology.h"
+#include "xla/stream_executor/cuda/cuda_compute_capability.h"
+#include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/target_gpu_compute_capability.h"
 
 namespace xla {
 
@@ -60,9 +63,10 @@ class GpuTargetConfigWrapper {
   }
 
   std::string arch_name() const {
-    const auto& cc = config_.device_description.cuda_compute_capability();
-    if (cc.major > 0) {
-      return cc.ToString();
+    if (const auto* cc =
+            config_.target_compute_capability.cuda_compute_capability();
+        cc != nullptr && cc->major_version() > 0) {
+      return cc->ToString();
     }
     const auto& rcc = config_.device_description.rocm_compute_capability();
     const auto& arch_name = rcc.ToString();
