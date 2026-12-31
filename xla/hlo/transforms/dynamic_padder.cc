@@ -322,8 +322,11 @@ bool ShouldSkipPadOnOperand(
     case HloOpcode::kReduce:
       return !absl::c_linear_search(inst->dimensions(), dimension);
     case HloOpcode::kSelectAndScatter:
-    case HloOpcode::kReduceWindow:
       return inst->window().dimensions(dimension).size() == 1;
+    case HloOpcode::kReduceWindow: {
+      const WindowDimension& window_dim = inst->window().dimensions(dimension);
+      return window_dim.size() == 1 && window_dim.padding_high() <= 0;
+    }
     case HloOpcode::kAsyncStart:
       if (!HloInstruction::IsThreadIncluded(inst->async_execution_thread(),
                                             execution_threads)) {
