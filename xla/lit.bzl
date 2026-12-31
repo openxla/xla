@@ -253,10 +253,10 @@ def lit_test_suite_for_gpus(
             default_tags = default_tags,
             tags_override = tags_override,
             exec_properties = exec_properties,
-            # We add the tag xla_h100 to avoid that the test suite is scheduled
-            # on different GPU architectures. Technically these tests don't
-            # need a GPU, but a build with GPU configured.
-            tags = tags + (["rocm-only"] if is_rocm else ["cuda-only", "xla_h100"]),
+            # We add the xla_h100 and xla_device_h100 tags to avoid scheduling
+            # the test suite on different GPU architectures. Technically these
+            # tests don't need a GPU, only a build with GPU configured.
+            tags = tags + (["rocm-only"] if is_rocm else ["cuda-only", "xla_h100", "xla_device_h100"]),
             gpu_suffix = "_%s" % (gpu),
             **kwargs
         )
