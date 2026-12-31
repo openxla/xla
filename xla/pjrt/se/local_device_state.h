@@ -142,6 +142,15 @@ class LocalDeviceState {
   EventPool& event_pool() { return event_pool_; }
 
   se::Stream* compute_stream() const { return compute_stream_.get(); }
+
+  // Serializes host-side enqueueing onto `compute_stream_`.
+  template <typename Fn>
+  decltype(auto) RunWithComputeStreamLock(Fn&& fn)
+      ABSL_LOCKS_EXCLUDED(compute_stream_enqueue_mu_) {
+    absl::MutexLock lock(compute_stream_enqueue_mu_);
+    return std::forward<Fn>(fn)();
+  }
+
   se::Stream* host_to_device_stream() const {
     return host_to_device_stream_.get();
   }
@@ -291,6 +300,7 @@ class LocalDeviceState {
   se::StreamExecutor* const executor_;
   LocalClient* const client_;
   std::unique_ptr<se::Stream> compute_stream_;
+  absl::Mutex compute_stream_enqueue_mu_;
   std::unique_ptr<se::Stream> host_to_device_stream_;
   std::vector<std::unique_ptr<se::Stream>> device_to_host_streams_;
   std::vector<std::unique_ptr<se::Stream>> device_to_device_streams_;
