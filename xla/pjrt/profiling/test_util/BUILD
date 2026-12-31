@@ -39,7 +39,9 @@ cc_library(
     # compatible_with = ["//buildenv/target:non_prod"],
     # copybara:uncomment_end
     deps = [
+        "//xla/pjrt:pjrt_common",
         "//xla/pjrt:pjrt_compiler",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/debugging:leak_check",
         "@com_google_absl//absl/synchronization",

@@ -53,7 +53,10 @@ class MockDeviceTimeMeasurement : public DeviceTimeMeasurement {
   // Get the total device durations of all device types (GPU and TPU)
   // since the creation of the MockDeviceTimeMeasurement object.
   absl::flat_hash_map<DeviceType, absl::Duration> GetTotalDurations() override {
-    return device_type_durations_;
+    return {
+        {DeviceType::kTpu, absl::ZeroDuration()},
+        {DeviceType::kGpu, absl::ZeroDuration()},
+    };
   }
 
   // Record elapsed device time for the given input device type.
