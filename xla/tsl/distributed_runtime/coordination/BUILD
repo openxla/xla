@@ -130,6 +130,7 @@ tsl_cc_test(
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
@@ -245,14 +246,11 @@ cc_library(
 tsl_cc_test(
     name = "key_value_store_test",
     srcs = ["key_value_store_test.cc"],
-    tags = if_oss([
-        "manual",
-        "no_oss",
-    ]),  # no status matchers in OSS.
     deps = [
         ":key_value_store",
         "//xla/tsl/platform:test",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
