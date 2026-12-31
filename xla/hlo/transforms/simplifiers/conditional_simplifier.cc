@@ -518,7 +518,7 @@ absl::StatusOr<bool> ConditionalSimplifier::TryRemoveConditional(
     return true;
   }
 
-  auto instruction_is_expensive = [](const HloInstruction* hlo) {
+  auto instruction_is_expensive = [this](const HloInstruction* hlo) {
     switch (hlo->opcode()) {
       case HloOpcode::kBroadcast:
       case HloOpcode::kConcatenate:

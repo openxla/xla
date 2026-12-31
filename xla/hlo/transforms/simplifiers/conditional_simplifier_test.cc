@@ -145,8 +145,8 @@ ENTRY entry {
 }
 )";
 
-  TF_ASSERT_OK_AND_ASSIGN(auto module,
-                          ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(auto module,
+                      ParseAndReturnVerifiedModule(hlo_string));
   EXPECT_FALSE(
       ConditionalSimplifier(/*keep_expensive_elementwise_conditionals=*/true)
           .Run(module.get())
@@ -179,8 +179,8 @@ ENTRY entry {
 }
 )";
 
-  TF_ASSERT_OK_AND_ASSIGN(auto module,
-                          ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(auto module,
+                      ParseAndReturnVerifiedModule(hlo_string));
   EXPECT_TRUE(
       ConditionalSimplifier().Run(module.get()).value());
   EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
