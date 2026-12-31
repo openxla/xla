@@ -52,6 +52,7 @@ limitations under the License.
 #include "xla/literal_util.h"
 #include "xla/pjrt/abstract_tracked_device_buffer.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
+#include "xla/pjrt/c/pjrt_c_api_device_event.h"
 #include "xla/pjrt/c/pjrt_c_api_raw_client.h"
 #include "xla/pjrt/c/pjrt_c_api_status_utils.h"
 #include "xla/pjrt/device_event.h"
@@ -82,6 +83,7 @@ using ::absl_testing::IsOk;
 using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
+using ::testing::SizeIs;
 
 TEST(TransferIncarnationsTest, EmptySnapshotReturnsNullopt) {
   ASSERT_OK_AND_ASSIGN(auto transfer_incarnations,
@@ -2105,6 +2107,124 @@ TEST(CommonPjRtClientTest,
   EXPECT_EQ(ext_ref->OpaqueDeviceMemoryDataPointer(), nullptr);
   EXPECT_THAT(ext_ref->WaitUntilBufferReadyOnStream(/*stream=*/0),
               StatusIs(absl::StatusCode::kUnimplemented));
+}
+
+TEST(CommonPjRtClientTest,
+     DonateWithControlDependencyPrunesCompletedDefinitionEvents) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetXlaPjrtCpuClient(CpuClientOptions{}));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * memory_space,
+      client->addressable_devices()[0]->default_memory_space());
+  Literal literal = LiteralUtil::CreateR1<int32_t>({5, 6, 7, 8});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> buffer,
+                       client->BufferFromHostLiteral(literal, memory_space));
+  ASSERT_OK(buffer->GetReadyFuture().Await());
+
+  auto [promise1, future1] = MakePromise();
+  ASSERT_OK_AND_ASSIGN(buffer,
+                       buffer->DonateWithControlDependency(std::move(future1)));
+  promise1.Set();
+  ASSERT_OK(buffer->GetReadyFuture().Await());
+
+  auto [promise2, future2] = MakePromise();
+  ASSERT_OK_AND_ASSIGN(buffer,
+                       buffer->DonateWithControlDependency(std::move(future2)));
+  auto [promise3, future3] = MakePromise();
+  ASSERT_OK_AND_ASSIGN(buffer,
+                       buffer->DonateWithControlDependency(std::move(future3)));
+
+  {
+    CommonPjRtBuffer::ScopedHold hold =
+        absl::down_cast<CommonPjRtBuffer*>(buffer.get())
+            ->GetBufferWithHold(CommonPjRtBuffer::ScopedHold::kUsage);
+    ASSERT_OK(hold.status());
+    EXPECT_THAT(hold.buffer()->definition_events(), SizeIs(2));
+  }
+
+  promise3.Set();
+  EXPECT_FALSE(buffer->GetReadyFuture().IsReady());
+  promise2.Set();
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> out,
+                       buffer->ToLiteral().Await());
+  EXPECT_EQ(*out, literal);
+}
+
+TEST(CommonPjRtClientTest, DonateWithControlDependencyReadyErrorPoisonsBuffer) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetXlaPjrtCpuClient(CpuClientOptions{}));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * memory_space,
+      client->addressable_devices()[0]->default_memory_space());
+  Literal literal = LiteralUtil::CreateR1<int32_t>({1, 2, 3, 4});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> buffer,
+                       client->BufferFromHostLiteral(literal, memory_space));
+  ASSERT_OK(buffer->GetReadyFuture().Await());
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> donated,
+                       buffer->DonateWithControlDependency(Future<>(
+                           absl::InternalError("ready control error"))));
+  EXPECT_TRUE(buffer->IsDeleted());
+  EXPECT_THAT(
+      donated->GetReadyFuture().Await(),
+      StatusIs(absl::StatusCode::kInternal, HasSubstr("ready control error")));
+}
+
+TEST(CommonPjRtClientTest,
+     DonateWithControlDependencyNullRawBufferPreservesErrorEventAtIndexZero) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetXlaPjrtCpuClient(CpuClientOptions{}));
+  auto* common_client = absl::down_cast<CommonPjRtClient*>(client.get());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * memory_space,
+      client->addressable_devices()[0]->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtDeviceEventRef err_event,
+      common_client->CreateDeviceEvent(
+          memory_space, Future<>(absl::InternalError("predetermined error"))));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> buffer,
+      common_client->DefineBuffer(
+          std::make_shared<const Shape>(ShapeUtil::MakeShape(S32, {4})),
+          memory_space, /*raw_buffer=*/{}, {std::move(err_event)}));
+
+  ASSERT_OK_AND_ASSIGN(
+      buffer, buffer->DonateWithControlDependency(Future<>(absl::OkStatus())));
+  {
+    CommonPjRtBuffer::ScopedHold hold =
+        absl::down_cast<CommonPjRtBuffer*>(buffer.get())
+            ->GetBufferWithHold(CommonPjRtBuffer::ScopedHold::kUsage);
+    ASSERT_OK(hold.status());
+    ASSERT_THAT(hold.buffer()->definition_events(), SizeIs(1));
+    EXPECT_EQ(hold.buffer()->definition_events()[0].state(),
+              PJRT_DeviceEvent_State_Error);
+  }
+
+  auto [promise1, future1] = MakePromise();
+  ASSERT_OK_AND_ASSIGN(buffer,
+                       buffer->DonateWithControlDependency(std::move(future1)));
+  promise1.Set();
+  EXPECT_THAT(
+      buffer->GetReadyFuture().Await(),
+      StatusIs(absl::StatusCode::kInternal, HasSubstr("predetermined error")));
+
+  auto [promise2, future2] = MakePromise();
+  ASSERT_OK_AND_ASSIGN(buffer,
+                       buffer->DonateWithControlDependency(std::move(future2)));
+  {
+    CommonPjRtBuffer::ScopedHold hold =
+        absl::down_cast<CommonPjRtBuffer*>(buffer.get())
+            ->GetBufferWithHold(CommonPjRtBuffer::ScopedHold::kUsage);
+    ASSERT_OK(hold.status());
+    EXPECT_EQ(hold.buffer()->raw_buffer(), nullptr);
+    ASSERT_THAT(hold.buffer()->definition_events(), SizeIs(2));
+    EXPECT_EQ(hold.buffer()->definition_events()[0].state(),
+              PJRT_DeviceEvent_State_Error);
+  }
+  promise2.Set();
+  EXPECT_THAT(
+      buffer->GetReadyFuture().Await(),
+      StatusIs(absl::StatusCode::kInternal, HasSubstr("predetermined error")));
 }
 
 }  // namespace

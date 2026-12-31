@@ -205,10 +205,16 @@ void AbstractTrackedDeviceBuffer::Delete(PjRtMemorySpace* memory_space) {
   }
 }
 
-void AbstractTrackedDeviceBuffer::UnsafePrependDefinitionEvent(
+void AbstractTrackedDeviceBuffer::UnsafeAppendDefinitionEvent(
     PjRtDeviceEventRef extra_definition_event) {
-  definition_events_.insert(definition_events_.begin(),
-                            std::move(extra_definition_event));
+  CHECK(extra_definition_event);
+  // Drop null and ready events so repeated donations do not grow
+  // `definition_events_` unboundedly. Append to keep pending and error events
+  // in order so a predetermined error event stays at index 0.
+  absl::erase_if(definition_events_, [](const PjRtDeviceEventRef& ev) {
+    return !ev || ev.state() == PJRT_DeviceEvent_State_Ready;
+  });
+  definition_events_.push_back(std::move(extra_definition_event));
 }
 
 CommonPjRtBuffer::CommonPjRtBuffer(
