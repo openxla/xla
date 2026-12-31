@@ -104,16 +104,23 @@ mlir::Value EvaluateBlockExpr(mlir::ImplicitLocOpBuilder& b, mlir::Value pid,
 // Runs `body(tile_in_block)` for each tile assigned to `pid`.
 // Example: 10 tiles on 4 blocks -> blocks 0-1 run 3 tiles (0, 1, 2) and
 // blocks 2-3 run 2 tiles (0, 1) inside an scf.for loop.
+// step is how many tiles body handles in one call.
+// Example: a block with 6 tiles
+//
+//   step = 1: body(0), body(1), ..., body(5)
+//   step = 4: body(0), body(4)
+//
+// With step = 4, body must check that tiles 6 and 7 do not exist.
 //  - `count_expr` is a 1-D symbolic expression of `pid` in `[0, num_pids)`,
 //    bounded above by `max_count` (which must be > 0).
 //  - `max_count == 1` and `count_expr` is constant 1 -> no loop, no guard;
 //    calls `body(0)`.
 //  - `max_count == 1` otherwise -> scf.if (count > 0), calls `body(0)`.
-//  - `max_count > 1` -> scf.for from 0 to `count` stepping by 1.
+//  - `max_count > 1` -> scf.for from 0 to `count` stepping by `step` (> 0).
 //  - Leaves the builder's insertion point where it was on entry.
 absl::Status EmitTileLoop(mlir::ImplicitLocOpBuilder& b, mlir::Value pid,
                           int64_t num_pids, SymbolicExpr count_expr,
-                          int32_t max_count,
+                          int32_t max_count, int64_t step,
                           absl::FunctionRef<absl::Status(mlir::Value)> body);
 
 // Emits one tile of a tiled computation and hands every root tile to `store`.
