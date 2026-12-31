@@ -130,6 +130,10 @@ void InitializeAllLLVMTargets() {
   LLVMInitializeAArch64TargetInfo();
   LLVMInitializeAArch64TargetMC();
   LLVMInitializeAArch64AsmPrinter();
+  LLVMInitializeRISCVTarget();
+  LLVMInitializeRISCVTargetInfo();
+  LLVMInitializeRISCVTargetMC();
+  LLVMInitializeRISCVAsmPrinter();
   LLVMInitializeX86Target();
   LLVMInitializeX86TargetInfo();
   LLVMInitializeX86TargetMC();
@@ -706,7 +710,8 @@ TEST_P(IrCompilerParameterizedTest, InferPicTargetMachineForTriple) {
 INSTANTIATE_TEST_SUITE_P(IrCompilerParameterizedTestInstantiation,
                          IrCompilerParameterizedTest,
                          ::testing::Values("x86_64-grtev4-linux-gnu",
-                                           "aarch64-unknown-linux-gnu"));
+                                           "aarch64-unknown-linux-gnu",
+                                           "riscv64-unknown-linux-gnu"));
 
 TEST(IrCompilerTest, EmitsBufferIdentifierWithCoarseAndUniqueNames) {
   auto context = std::make_unique<llvm::LLVMContext>();
@@ -794,6 +799,36 @@ TEST(IrCompilerTest, DataFlowSanitizerInstrumentsIntrinsics) {
   EXPECT_THAT(ir, HasSubstr("fmul float"));
   EXPECT_THAT(ir, Not(HasSubstr("xla.exp")));
   EXPECT_THAT(ir, ContainsRegex("store i8 %[0-9]+, ptr @__dfsan_retval_tls"));
+}
+
+TEST_P(IrCompilerParameterizedTest, CrossCompileCppGenIntrinsic) {
+  if (!codegen::AreYnnpackUnaryIntrinsicsAvailable()) {
+    GTEST_SKIP() << "YNNPACK unary CppGen intrinsics are not available.";
+  }
+  absl::call_once(init_once, InitializeAllLLVMTargets);
+  constexpr absl::string_view kExpIr = R"(
+  declare float @xla.exp.f32(float)
+
+  define float @test_exp(float %x) {
+    %res = call float @xla.exp.f32(float %x)
+    ret float %res
+  }
+  )";
+
+  llvm::LLVMContext context;
+  IrCompiler::Options options{
+      /*opt_level=*/llvm::CodeGenOptLevel::Aggressive,
+      /*optimize_for_size=*/false,
+      TargetMachineOptions(GetParam(), /*cpu=*/"", /*features=*/""),
+  };
+
+  ASSERT_OK_AND_ASSIGN(auto ir_module,
+                       CompileIr(context, kExpIr, "test_exp_module", options));
+
+  // The intrinsic is defined from the CppGen bitcode and inlined.
+  std::string ir = llvm_ir::DumpToString(ir_module.get());
+  EXPECT_THAT(ir, HasSubstr("fmul float"));
+  EXPECT_THAT(ir, Not(HasSubstr("xla.exp")));
 }
 
 TEST(IrCompilerTest, MemorySanitizer) {

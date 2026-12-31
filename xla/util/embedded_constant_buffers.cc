@@ -130,9 +130,13 @@ GetTargetMachineFromTriple(absl::string_view target_triple) {
     return Internal("TargetRegistry::lookupTarget failed: %s", error.c_str());
   }
 
+  // Without features, LLVM marks riscv64 objects as soft-float, which the
+  // linker rejects next to objects built for the double-float ABI (lp64d).
+  absl::string_view features =
+      normalized_triple.isRISCV64() ? "+m,+a,+f,+d,+c" : "";
   return absl::WrapUnique(target->createTargetMachine(
-      normalized_triple, /*CPU=*/"",
-      /*Features=*/"", llvm::TargetOptions(), std::nullopt));
+      normalized_triple, /*CPU=*/"", AsStringRef(features),
+      llvm::TargetOptions(), std::nullopt));
 }
 
 absl::StatusOr<EmbeddedConstantBuffers> CreateEmbeddedConstantBuffers(
