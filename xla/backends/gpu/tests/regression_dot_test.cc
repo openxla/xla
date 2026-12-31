@@ -111,7 +111,8 @@ ENTRY main {
   ASSERT_OK_AND_ASSIGN(
       Literal a_f16,
       LiteralUtil::CreateFull<float>({4, 4}, 300.0f).Convert(F16));
-  EXPECT_TRUE(RunAndCompare(std::move(module), {&a_f16}, ErrorSpec{1e-4, 1e-4}));
+  EXPECT_TRUE(
+      RunAndCompare(std::move(module), {&a_f16}, ErrorSpec{1e-4, 1e-4}));
 }
 
 }  // namespace
