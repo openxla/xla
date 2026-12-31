@@ -76,6 +76,14 @@ class LayoutAssignmentTest : public HloHardwareIndependentTestBase {
                                           default_device_description_);
     return layout_assignment.Run(module);
   }
+
+  absl::StatusOr<bool> RunGenericDotLayoutAssignment(HloModule* module) {
+    DebugOptions debug_options = module->config().debug_options();
+    debug_options.set_xla_gpu_experimental_enable_generic_dot_layout_selection(
+        true);
+    module->mutable_config().set_debug_options(debug_options);
+    return RunLayoutAssignment(module);
+  }
 };
 
 TEST_F(LayoutAssignmentTest, Elementwise) {
@@ -2257,6 +2265,677 @@ TEST_F(LayoutAssignmentTest, BlockScaledDotCustomCallGetsDefaultLayout) {
         << "operand " << i;
   }
   EXPECT_TRUE(LayoutUtil::IsMonotonicWithDim0Major(call->shape().layout()));
+}
+
+TEST_F(LayoutAssignmentTest, GenericDotLayoutGqaAttentionSelectsMinorKeyDim) {
+  const char* hlo_text = R"hlo(
+HloModule GqaAttention
+
+max_reducer {
+  lhs = bf16[] parameter(0)
+  rhs = bf16[] parameter(1)
+  ROOT out = bf16[] maximum(lhs, rhs)
+}
+
+ENTRY main {
+  k = bf16[4,1024,128]{2,1,0} parameter(0)
+  q = bf16[4,128,2048]{2,1,0} parameter(1)
+  mask = pred[512,1024]{1,0} parameter(2)
+  scores = bf16[4,1024,2048] dot(k, q),
+    lhs_batch_dims={0}, lhs_contracting_dims={2},
+    rhs_batch_dims={0}, rhs_contracting_dims={1}
+  split = bf16[4,1024,512,4] reshape(scores)
+  t = bf16[512,4,4,1024] transpose(split), dimensions={2,0,3,1}
+  mask_b = pred[512,4,4,1024] broadcast(mask), dimensions={0,3}
+  lowest = bf16[] constant(-1e9)
+  lowest_b = bf16[512,4,4,1024] broadcast(lowest), dimensions={}
+  masked = bf16[512,4,4,1024] select(mask_b, t, lowest_b)
+  neg_inf = bf16[] constant(-inf)
+  row_max = bf16[512,4,4] reduce(masked, neg_inf),
+    dimensions={3}, to_apply=max_reducer
+  row_max_r = bf16[512,16] reshape(row_max)
+  row_max_b = bf16[512,16,1024] broadcast(row_max_r), dimensions={0,1}
+  masked_r = bf16[512,16,1024] reshape(masked)
+  ROOT shifted = bf16[512,16,1024]{2,1,0} subtract(masked_r, row_max_b)
+}
+)hlo";
+
+  // With the flag enabled, `scores` picks {1,2,0} = (K, T*G, S) so the key
+  // sequence dimension S=1024 stays minor-most for `row_max`, `mask`, and the
+  // unavoidable non-bitcast reshape.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module_enabled,
+                       ParseAndReturnVerifiedModule(hlo_text));
+  ASSERT_THAT(RunGenericDotLayoutAssignment(module_enabled.get()),
+              absl_testing::IsOkAndHolds(true));
+  const HloInstruction* scores_enabled =
+      FindInstruction(module_enabled.get(), "scores");
+  ASSERT_THAT(scores_enabled, NotNull());
+  EXPECT_THAT(scores_enabled->shape().layout().minor_to_major(),
+              ::testing::ElementsAre(1, 2, 0));
+  HloVerifier verifier(
+      HloVerifierOpts{}.MakeLayoutSensitive().WithInstructionCanChangeLayout(
+          LayoutAssignment::InstructionCanChangeLayout));
+  EXPECT_THAT(verifier.Run(module_enabled.get()).status(),
+              absl_testing::IsOk());
+
+  // With the flag off (default), legacy behavior keeps default layout {2,1,0}.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module_disabled,
+                       ParseAndReturnVerifiedModule(hlo_text));
+  ASSERT_THAT(RunLayoutAssignment(module_disabled.get()),
+              absl_testing::IsOkAndHolds(true));
+  const HloInstruction* scores_disabled =
+      FindInstruction(module_disabled.get(), "scores");
+  ASSERT_THAT(scores_disabled, NotNull());
+  EXPECT_THAT(scores_disabled->shape().layout().minor_to_major(),
+              ::testing::ElementsAre(2, 1, 0));
+}
+
+TEST_F(LayoutAssignmentTest,
+       GenericDotLayoutGqaAttentionWithAutoResultLayoutSelectsMinorKeyDim) {
+  const char* hlo_text = R"hlo(
+HloModule GqaAttentionAuto
+
+max_reducer {
+  lhs = bf16[] parameter(0)
+  rhs = bf16[] parameter(1)
+  ROOT out = bf16[] maximum(lhs, rhs)
+}
+
+ENTRY main {
+  k = bf16[4,1024,128]{2,1,0} parameter(0)
+  q = bf16[4,128,2048]{2,1,0} parameter(1)
+  mask = pred[512,1024]{1,0} parameter(2)
+  scores = bf16[4,1024,2048] dot(k, q),
+    lhs_batch_dims={0}, lhs_contracting_dims={2},
+    rhs_batch_dims={0}, rhs_contracting_dims={1}
+  split = bf16[4,1024,512,4] reshape(scores)
+  t = bf16[512,4,4,1024] transpose(split), dimensions={2,0,3,1}
+  mask_b = pred[512,4,4,1024] broadcast(mask), dimensions={0,3}
+  lowest = bf16[] constant(-1e9)
+  lowest_b = bf16[512,4,4,1024] broadcast(lowest), dimensions={}
+  masked = bf16[512,4,4,1024] select(mask_b, t, lowest_b)
+  neg_inf = bf16[] constant(-inf)
+  row_max = bf16[512,4,4] reduce(masked, neg_inf),
+    dimensions={3}, to_apply=max_reducer
+  row_max_r = bf16[512,16] reshape(row_max)
+  row_max_b = bf16[512,16,1024] broadcast(row_max_r), dimensions={0,1}
+  masked_r = bf16[512,16,1024] reshape(masked)
+  ROOT shifted = bf16[512,16,1024] subtract(masked_r, row_max_b)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      ParseAndReturnUnverifiedModule(
+          hlo_text, {}, HloParserOptions().set_fill_missing_layouts(false)));
+  DebugOptions debug_options = module->config().debug_options();
+  debug_options.set_xla_gpu_experimental_enable_generic_dot_layout_selection(
+      true);
+  module->mutable_config().set_debug_options(debug_options);
+  ComputationLayout computation_layout(
+      module->entry_computation()->ComputeProgramShape(),
+      /*ignore_layouts=*/false);
+  computation_layout.mutable_result_layout()->Clear();
+
+  GpuLayoutAssignment layout_assignment(&computation_layout, default_gpu_cc_,
+                                        default_device_description_);
+  ASSERT_THAT(layout_assignment.Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  const HloInstruction* scores = FindInstruction(module.get(), "scores");
+  ASSERT_THAT(scores, NotNull());
+  EXPECT_THAT(scores->shape().layout().minor_to_major(),
+              ::testing::ElementsAre(1, 2, 0));
+  // Downstream `masked` should keep S (dim 3) minor-most so `row_max` runs as
+  // a row reduction and `mask` requires no copy.
+  const HloInstruction* masked = FindInstruction(module.get(), "masked");
+  ASSERT_THAT(masked, NotNull());
+  EXPECT_EQ(masked->shape().layout().minor_to_major(0), 3);
+}
+
+TEST_F(LayoutAssignmentTest, GenericDotLayoutDirectReductionPrefersRowLayout) {
+  const char* hlo_3d = R"hlo(
+HloModule DotReduce3D
+
+add_reducer {
+  lhs = bf16[] parameter(0)
+  rhs = bf16[] parameter(1)
+  ROOT out = bf16[] add(lhs, rhs)
+}
+
+ENTRY main {
+  p0 = bf16[4,128,64]{2,1,0} parameter(0)
+  p1 = bf16[4,64,256]{2,1,0} parameter(1)
+  dot = bf16[4,128,256] dot(p0, p1),
+    lhs_batch_dims={0}, lhs_contracting_dims={2},
+    rhs_batch_dims={0}, rhs_contracting_dims={1}
+  zero = bf16[] constant(0)
+  ROOT red = bf16[4,256]{1,0} reduce(dot, zero),
+    dimensions={1}, to_apply=add_reducer
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module_3d,
+                       ParseAndReturnVerifiedModule(hlo_3d));
+  ASSERT_THAT(RunGenericDotLayoutAssignment(module_3d.get()),
+              absl_testing::IsOkAndHolds(true));
+  const HloInstruction* dot_3d = FindInstruction(module_3d.get(), "dot");
+  ASSERT_THAT(dot_3d, NotNull());
+  EXPECT_THAT(dot_3d->shape().layout().minor_to_major(),
+              ::testing::ElementsAre(1, 2, 0));
+
+  // Also works for 2D dot -> rank-1 reduction (which base propagation skips
+  // because the reduce output is rank 1).
+  const char* hlo_2d = R"hlo(
+HloModule DotReduce2D
+
+add_reducer {
+  lhs = bf16[] parameter(0)
+  rhs = bf16[] parameter(1)
+  ROOT out = bf16[] add(lhs, rhs)
+}
+
+ENTRY main {
+  p0 = bf16[128,64]{1,0} parameter(0)
+  p1 = bf16[64,256]{1,0} parameter(1)
+  dot = bf16[128,256] dot(p0, p1),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  zero = bf16[] constant(0)
+  ROOT red = bf16[256]{0} reduce(dot, zero),
+    dimensions={0}, to_apply=add_reducer
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module_2d,
+                       ParseAndReturnVerifiedModule(hlo_2d));
+  ASSERT_THAT(RunGenericDotLayoutAssignment(module_2d.get()),
+              absl_testing::IsOkAndHolds(true));
+  const HloInstruction* dot_2d = FindInstruction(module_2d.get(), "dot");
+  ASSERT_THAT(dot_2d, NotNull());
+  EXPECT_THAT(dot_2d->shape().layout().minor_to_major(),
+              ::testing::ElementsAre(0, 1));
+}
+
+TEST_F(LayoutAssignmentTest,
+       GenericDotLayoutSmallAndBatchReductionsKeepDefault) {
+  const char* hlo_small = R"hlo(
+HloModule SmallReduce
+
+add_reducer {
+  lhs = bf16[] parameter(0)
+  rhs = bf16[] parameter(1)
+  ROOT out = bf16[] add(lhs, rhs)
+}
+
+ENTRY main {
+  p0 = bf16[4,16,64]{2,1,0} parameter(0)
+  p1 = bf16[4,64,256]{2,1,0} parameter(1)
+  dot = bf16[4,16,256] dot(p0, p1),
+    lhs_batch_dims={0}, lhs_contracting_dims={2},
+    rhs_batch_dims={0}, rhs_contracting_dims={1}
+  zero = bf16[] constant(0)
+  ROOT red = bf16[4,256]{1,0} reduce(dot, zero),
+    dimensions={1}, to_apply=add_reducer
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module_small,
+                       ParseAndReturnVerifiedModule(hlo_small));
+  ASSERT_THAT(RunGenericDotLayoutAssignment(module_small.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(FindInstruction(module_small.get(), "dot")
+                  ->shape()
+                  .layout()
+                  .minor_to_major(),
+              ::testing::ElementsAre(2, 1, 0));
+
+  const char* hlo_batch = R"hlo(
+HloModule BatchReduce
+
+add_reducer {
+  lhs = bf16[] parameter(0)
+  rhs = bf16[] parameter(1)
+  ROOT out = bf16[] add(lhs, rhs)
+}
+
+ENTRY main {
+  p0 = bf16[64,128,32]{2,1,0} parameter(0)
+  p1 = bf16[64,32,256]{2,1,0} parameter(1)
+  dot = bf16[64,128,256] dot(p0, p1),
+    lhs_batch_dims={0}, lhs_contracting_dims={2},
+    rhs_batch_dims={0}, rhs_contracting_dims={1}
+  zero = bf16[] constant(0)
+  ROOT red = bf16[128,256]{1,0} reduce(dot, zero),
+    dimensions={0}, to_apply=add_reducer
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module_batch,
+                       ParseAndReturnVerifiedModule(hlo_batch));
+  ASSERT_THAT(RunGenericDotLayoutAssignment(module_batch.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(FindInstruction(module_batch.get(), "dot")
+                  ->shape()
+                  .layout()
+                  .minor_to_major(),
+              ::testing::ElementsAre(2, 1, 0));
+}
+
+TEST_F(LayoutAssignmentTest, GenericDotLayoutChainMatchesDownstreamDotOperand) {
+  const char* hlo_text = R"hlo(
+HloModule DotChain
+
+ENTRY main {
+  p0 = bf16[4,128,32]{2,1,0} parameter(0)
+  p1 = bf16[4,32,64]{2,1,0} parameter(1)
+  w = f8e4m3fn[4,128,96]{1,2,0} parameter(2)
+  dot1 = bf16[4,128,64] dot(p0, p1),
+    lhs_batch_dims={0}, lhs_contracting_dims={2},
+    rhs_batch_dims={0}, rhs_contracting_dims={1}
+  conv = f8e4m3fn[4,128,64] convert(dot1)
+  ROOT dot2 = f32[4,64,96]{2,1,0} dot(conv, w),
+    lhs_batch_dims={0}, lhs_contracting_dims={1},
+    rhs_batch_dims={0}, rhs_contracting_dims={1}
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+  ASSERT_THAT(RunGenericDotLayoutAssignment(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  const HloInstruction* dot1 = FindInstruction(module.get(), "dot1");
+  const HloInstruction* conv = FindInstruction(module.get(), "conv");
+  ASSERT_THAT(dot1, NotNull());
+  ASSERT_THAT(conv, NotNull());
+  // FP8 `dot2` requires contracting dim 1 minor-most ({1,2,0}); `dot1` adopts
+  // {1,2,0} directly without inserting a copy between `dot1` and `dot2`.
+  EXPECT_THAT(dot1->shape().layout().minor_to_major(),
+              ::testing::ElementsAre(1, 2, 0));
+  EXPECT_THAT(conv->shape().layout().minor_to_major(),
+              ::testing::ElementsAre(1, 2, 0));
+  EXPECT_EQ(FindInstruction(module.get(), "dot2")->operand(0), conv);
+}
+
+TEST_F(LayoutAssignmentTest, GenericDotLayoutTransposeAndReshapeCases) {
+  // Exact bitcast through split-dim reshape to batch-middle transpose.
+  const char* hlo_bitcast = R"hlo(
+HloModule DotSplitTranspose
+
+ENTRY main {
+  p0 = f32[5,2,3]{2,1,0} parameter(0)
+  p1 = f32[5,3,24]{2,1,0} parameter(1)
+  dot = f32[5,2,24] dot(p0, p1),
+    lhs_batch_dims={0}, lhs_contracting_dims={2},
+    rhs_batch_dims={0}, rhs_contracting_dims={1}
+  reshape = f32[5,2,4,6] reshape(dot)
+  ROOT out = f32[2,5,4,6]{3,2,1,0} transpose(reshape), dimensions={1,0,2,3}
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module_bitcast,
+                       ParseAndReturnVerifiedModule(hlo_bitcast));
+  ASSERT_THAT(RunGenericDotLayoutAssignment(module_bitcast.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(
+      module_bitcast->entry_computation()->root_instruction(),
+      GmockMatch(m::Transpose(
+                     m::Reshape(m::Dot().WithShape(F32, {5, 2, 24}, {2, 0, 1}))
+                         .WithShape(F32, {5, 2, 4, 6}, {3, 2, 0, 1}))
+                     .WithShape(F32, {2, 5, 4, 6}, {3, 2, 1, 0})));
+
+  // Non-bitcast split reshape preserves minor-most dim 6 (keeping {2,1,0}).
+  const char* hlo_non_bitcast = R"hlo(
+HloModule DotNonBitcastReshape
+
+ENTRY main {
+  p0 = f32[2,8,3]{2,1,0} parameter(0)
+  p1 = f32[2,3,24]{2,1,0} parameter(1)
+  dot = f32[2,8,24] dot(p0, p1),
+    lhs_batch_dims={0}, lhs_contracting_dims={2},
+    rhs_batch_dims={0}, rhs_contracting_dims={1}
+  reshape = f32[2,8,4,6] reshape(dot)
+  ROOT out = f32[2,4,8,6]{3,2,1,0} transpose(reshape), dimensions={0,2,1,3}
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module_non_bitcast,
+                       ParseAndReturnVerifiedModule(hlo_non_bitcast));
+  ASSERT_THAT(RunGenericDotLayoutAssignment(module_non_bitcast.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(FindInstruction(module_non_bitcast.get(), "dot")
+                  ->shape()
+                  .layout()
+                  .minor_to_major(),
+              ::testing::ElementsAre(2, 1, 0));
+}
+
+TEST_F(LayoutAssignmentTest, GenericDotLayoutPreservesVectorBiasEpilogue) {
+  const char* hlo_text = R"hlo(
+HloModule DotVectorBias
+
+ENTRY main {
+  p0 = f32[2,8,5]{2,1,0} parameter(0)
+  p1 = f32[2,4,5]{2,1,0} parameter(1)
+  bias = f32[4]{0} parameter(2)
+  dot = f32[2,8,4] dot(p0, p1),
+    lhs_batch_dims={0}, lhs_contracting_dims={2},
+    rhs_batch_dims={0}, rhs_contracting_dims={2}
+  bias_b = f32[2,8,4] broadcast(bias), dimensions={2}
+  add = f32[2,8,4] add(dot, bias_b)
+  reshape = f32[2,8,1,4] reshape(add)
+  ROOT out = f32[2,1,4,8]{3,2,1,0} transpose(reshape), dimensions={0,2,3,1}
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+  ASSERT_THAT(RunGenericDotLayoutAssignment(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(
+      FindInstruction(module.get(), "dot")->shape().layout().minor_to_major(),
+      ::testing::ElementsAre(2, 1, 0));
+}
+
+TEST_F(LayoutAssignmentTest, GenericDotLayoutAllGatherSelectsBatchMiddle) {
+  const char* hlo_text = R"hlo(
+HloModule DotAllGather
+
+ENTRY main {
+  p0 = bf16[2,8,16]{2,1,0} parameter(0)
+  p1 = bf16[2,16,4]{2,1,0} parameter(1)
+  dot = bf16[2,8,4] dot(p0, p1),
+    lhs_batch_dims={0}, lhs_contracting_dims={2},
+    rhs_batch_dims={0}, rhs_contracting_dims={1}
+  neg = bf16[2,8,4] negate(dot)
+  ROOT ag = bf16[2,16,4]{2,0,1} all-gather(neg),
+    dimensions={1}, replica_groups={{0,1}}
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+  ASSERT_THAT(RunGenericDotLayoutAssignment(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  const HloInstruction* dot = FindInstruction(module.get(), "dot");
+  const HloInstruction* ag = FindInstruction(module.get(), "ag");
+  ASSERT_THAT(dot, NotNull());
+  ASSERT_THAT(ag, NotNull());
+  // `all-gather` requires gather dim 1 major-most ({2,0,1}); `dot` selects
+  // batch-middle (M, B, N) = {2,0,1} directly with no copy.
+  EXPECT_THAT(dot->shape().layout().minor_to_major(),
+              ::testing::ElementsAre(2, 0, 1));
+  EXPECT_EQ(ag->operand(0)->opcode(), HloOpcode::kNegate);
+}
+
+TEST_F(LayoutAssignmentTest, GenericDotLayoutNoSensitiveConsumerKeepsDefault) {
+  const char* hlo_text = R"hlo(
+HloModule DotExp
+
+ENTRY main {
+  p0 = bf16[4,128,32]{2,1,0} parameter(0)
+  p1 = bf16[4,32,256]{2,1,0} parameter(1)
+  dot = bf16[4,128,256] dot(p0, p1),
+    lhs_batch_dims={0}, lhs_contracting_dims={2},
+    rhs_batch_dims={0}, rhs_contracting_dims={1}
+  ROOT out = bf16[4,128,256] exponential(dot)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      ParseAndReturnUnverifiedModule(
+          hlo_text, {}, HloParserOptions().set_fill_missing_layouts(false)));
+  DebugOptions debug_options = module->config().debug_options();
+  debug_options.set_xla_gpu_experimental_enable_generic_dot_layout_selection(
+      true);
+  module->mutable_config().set_debug_options(debug_options);
+  ComputationLayout computation_layout(
+      module->entry_computation()->ComputeProgramShape(),
+      /*ignore_layouts=*/false);
+  computation_layout.mutable_result_layout()->Clear();
+
+  GpuLayoutAssignment layout_assignment(&computation_layout, default_gpu_cc_,
+                                        default_device_description_);
+  ASSERT_THAT(layout_assignment.Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(
+      FindInstruction(module.get(), "dot")->shape().layout().minor_to_major(),
+      ::testing::ElementsAre(2, 1, 0));
+}
+
+TEST_F(LayoutAssignmentTest, GenericDotLayoutScaledDotReductionPrefersRow) {
+  const char* hlo_text = R"hlo(
+HloModule ScaledDotReduce
+
+add_reducer {
+  lhs = bf16[] parameter(0)
+  rhs = bf16[] parameter(1)
+  ROOT out = bf16[] add(lhs, rhs)
+}
+
+ENTRY main {
+  lhs = f8e4m3fn[4,128,64]{2,1,0} parameter(0)
+  rhs = f8e4m3fn[4,64,256]{1,2,0} parameter(1)
+  lhs_scale = f8e8m0fnu[4,128,2]{2,1,0} parameter(2)
+  rhs_scale = f8e8m0fnu[4,2,256]{1,2,0} parameter(3)
+  dot = bf16[4,128,256] scaled-dot(lhs, rhs, lhs_scale, rhs_scale),
+    lhs_batch_dims={0}, lhs_contracting_dims={2},
+    rhs_batch_dims={0}, rhs_contracting_dims={1}
+  zero = bf16[] constant(0)
+  ROOT red = bf16[4,256]{1,0} reduce(dot, zero),
+    dimensions={1}, to_apply=add_reducer
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+  ASSERT_THAT(RunGenericDotLayoutAssignment(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  const HloInstruction* dot = FindInstruction(module.get(), "dot");
+  ASSERT_THAT(dot, NotNull());
+  EXPECT_THAT(dot->shape().layout().minor_to_major(),
+              ::testing::ElementsAre(1, 2, 0));
+}
+
+TEST_F(LayoutAssignmentTest, GenericDotLayoutZeroElementDotSafe) {
+  const char* hlo_text = R"hlo(
+HloModule ZeroElementDot
+
+ENTRY main {
+  p0 = bf16[4,0,32]{2,1,0} parameter(0)
+  p1 = bf16[4,32,64]{2,1,0} parameter(1)
+  dot = bf16[4,0,64] dot(p0, p1),
+    lhs_batch_dims={0}, lhs_contracting_dims={2},
+    rhs_batch_dims={0}, rhs_contracting_dims={1}
+  ROOT out = bf16[4,64,0]{2,1,0} transpose(dot), dimensions={0,2,1}
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+  ASSERT_THAT(RunGenericDotLayoutAssignment(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  HloVerifier verifier(
+      HloVerifierOpts{}.MakeLayoutSensitive().WithInstructionCanChangeLayout(
+          LayoutAssignment::InstructionCanChangeLayout));
+  EXPECT_THAT(verifier.Run(module.get()).status(), absl_testing::IsOk());
+}
+
+TEST_F(LayoutAssignmentTest,
+       GenericDotLayoutSharedScalarBroadcastDoesNotPolluteBranches) {
+  const char* hlo_text = R"hlo(
+HloModule SharedScalarBroadcast
+
+ENTRY main {
+  p0 = bf16[2,16,8]{2,1,0} parameter(0)
+  p1 = bf16[2,4,16]{2,1,0} parameter(1)
+  peer_in = bf16[2,8,4]{2,1,0} parameter(2)
+  dot = bf16[2,8,4] dot(p0, p1),
+    lhs_batch_dims={0}, lhs_contracting_dims={1},
+    rhs_batch_dims={0}, rhs_contracting_dims={2}
+  zero = bf16[] constant(0)
+  zero_b = bf16[2,8,4] broadcast(zero), dimensions={}
+  relu = bf16[2,8,4] maximum(dot, zero_b)
+  reshape = bf16[2,8,1,1,4] reshape(relu)
+  transpose = bf16[1,1,2,4,8] transpose(reshape), dimensions={2,3,0,4,1}
+  peer = bf16[2,8,4] maximum(peer_in, zero_b)
+  ROOT out = (bf16[1,1,2,4,8]{4,3,2,1,0}, bf16[2,8,4]{2,1,0})
+    tuple(transpose, peer)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+  ASSERT_THAT(RunGenericDotLayoutAssignment(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(m::Tuple(
+          m::Transpose(
+              m::Reshape(
+                  m::Maximum(m::Dot().WithShape(BF16, {2, 8, 4}, {1, 2, 0}),
+                             m::Copy(m::Broadcast().WithShape(BF16, {2, 8, 4},
+                                                              {2, 1, 0}))
+                                 .WithShape(BF16, {2, 8, 4}, {1, 2, 0}))
+                      .WithShape(BF16, {2, 8, 4}, {1, 2, 0}))
+                  .WithShape(BF16, {2, 8, 1, 1, 4}, {1, 4, 0, 3, 2}))
+              .WithShape(BF16, {1, 1, 2, 4, 8}, {4, 3, 2, 1, 0}),
+          m::Maximum(m::Parameter(2),
+                     m::Broadcast().WithShape(BF16, {2, 8, 4}, {2, 1, 0}))
+              .WithShape(BF16, {2, 8, 4}, {2, 1, 0}))));
+}
+
+TEST_F(LayoutAssignmentTest, GenericDotLayoutConvertThenReshapeAndTranspose) {
+  const char* hlo_text = R"hlo(
+HloModule DotConvertReshape
+
+ENTRY main {
+  p0 = bf16[1,1024,64]{2,1,0} parameter(0)
+  p1 = bf16[1,64,18]{2,1,0} parameter(1)
+  dot = bf16[1,1024,18] dot(p0, p1),
+    lhs_batch_dims={0}, lhs_contracting_dims={2},
+    rhs_batch_dims={0}, rhs_contracting_dims={1}
+  conv = f32[1,1024,18] convert(dot)
+  reshape = f32[1024,18] reshape(conv)
+  ROOT out = f32[18,1024]{1,0} transpose(reshape), dimensions={1,0}
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+  ASSERT_THAT(RunGenericDotLayoutAssignment(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  const HloInstruction* dot = FindInstruction(module.get(), "dot");
+  ASSERT_THAT(dot, NotNull());
+  EXPECT_THAT(dot->shape().layout().minor_to_major(),
+              ::testing::ElementsAre(1, 2, 0));
+  HloVerifier verifier(
+      HloVerifierOpts{}.MakeLayoutSensitive().WithInstructionCanChangeLayout(
+          LayoutAssignment::InstructionCanChangeLayout));
+  EXPECT_THAT(verifier.Run(module.get()).status(), absl_testing::IsOk());
+}
+
+TEST_F(LayoutAssignmentTest,
+       GenericDotLayoutScalarBroadcastRootStripsMemorySpace) {
+  const char* hlo_text = R"hlo(
+HloModule ScalarBroadcastHostRoot,
+  entry_computation_layout={(bf16[2,8,4]{2,1,0})->(bf16[2,8,4]{2,1,0:S(5)}, bf16[2,8,4]{2,1,0})}
+
+ENTRY main {
+  p0 = bf16[2,8,4]{2,1,0} parameter(0)
+  zero = bf16[] constant(0)
+  zero_b = bf16[2,8,4] broadcast(zero), dimensions={}
+  sum = bf16[2,8,4] add(p0, zero_b)
+  ROOT out = (bf16[2,8,4], bf16[2,8,4]) tuple(zero_b, sum)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+  ASSERT_THAT(RunGenericDotLayoutAssignment(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  const HloInstruction* zero_b = FindInstruction(module.get(), "zero_b");
+  const HloInstruction* sum = FindInstruction(module.get(), "sum");
+  ASSERT_THAT(zero_b, NotNull());
+  ASSERT_THAT(sum, NotNull());
+  EXPECT_EQ(zero_b->shape().layout().memory_space(),
+            Layout::kDefaultMemorySpace);
+  EXPECT_EQ(sum->shape().layout().memory_space(), Layout::kDefaultMemorySpace);
+}
+
+TEST_F(LayoutAssignmentTest,
+       GenericDotLayoutSplitMinorDimMultiProjectionFallback) {
+  auto run_with_auto_result =
+      [&](const char* hlo_text) -> absl::StatusOr<std::unique_ptr<HloModule>> {
+    ABSL_ASSIGN_OR_RETURN(
+        std::unique_ptr<HloModule> module,
+        ParseAndReturnUnverifiedModule(
+            hlo_text, {}, HloParserOptions().set_fill_missing_layouts(false)));
+    DebugOptions debug_options = module->config().debug_options();
+    debug_options.set_xla_gpu_experimental_enable_generic_dot_layout_selection(
+        true);
+    module->mutable_config().set_debug_options(debug_options);
+    ComputationLayout computation_layout(
+        module->entry_computation()->ComputeProgramShape(),
+        /*ignore_layouts=*/false);
+    computation_layout.mutable_result_layout()->Clear();
+
+    GpuLayoutAssignment layout_assignment(&computation_layout, default_gpu_cc_,
+                                          default_device_description_);
+    ABSL_RETURN_IF_ERROR(layout_assignment.Run(module.get()).status());
+    return module;
+  };
+
+  // Multi-projection reshape merges across a non-contiguous transpose boundary
+  // (`8*4 -> 32`) while splitting the minor-most dim `128 -> [32, 4]` in order.
+  // The fallback path should recognize the full 128-element contiguous suffix
+  // and select `{1, 2, 0}` over default `{2, 1, 0}`.
+  const char* hlo_split_in_order = R"hlo(
+HloModule DotSplitMinorInOrder
+
+ENTRY main {
+  p0 = bf16[4,128,32]{2,1,0} parameter(0)
+  p1 = bf16[4,32,64]{2,1,0} parameter(1)
+  dot = bf16[4,128,64] dot(p0, p1),
+    lhs_batch_dims={0}, lhs_contracting_dims={2},
+    rhs_batch_dims={0}, rhs_contracting_dims={1}
+  split = bf16[4,128,8,8] reshape(dot)
+  t = bf16[8,4,8,128] transpose(split), dimensions={2,0,3,1}
+  ROOT out = bf16[32,8,32,4] reshape(t)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module_in_order,
+                       run_with_auto_result(hlo_split_in_order));
+  const HloInstruction* dot_in_order =
+      FindInstruction(module_in_order.get(), "dot");
+  ASSERT_THAT(dot_in_order, NotNull());
+  EXPECT_THAT(dot_in_order->shape().layout().minor_to_major(),
+              ::testing::ElementsAre(1, 2, 0));
+
+  // If the split factors of `128` are transposed (`[32, 4] -> [4, 32]`), the
+  // suffix is no longer contiguous and the dot stays on its default layout.
+  const char* hlo_split_transposed = R"hlo(
+HloModule DotSplitMinorTransposed
+
+ENTRY main {
+  p0 = bf16[4,128,32]{2,1,0} parameter(0)
+  p1 = bf16[4,32,64]{2,1,0} parameter(1)
+  dot = bf16[4,128,64] dot(p0, p1),
+    lhs_batch_dims={0}, lhs_contracting_dims={2},
+    rhs_batch_dims={0}, rhs_contracting_dims={1}
+  split = bf16[4,32,4,8,8] reshape(dot)
+  t = bf16[8,4,8,4,32] transpose(split), dimensions={3,0,4,2,1}
+  ROOT out = bf16[32,8,4,32] reshape(t)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module_transposed,
+                       run_with_auto_result(hlo_split_transposed));
+  const HloInstruction* dot_transposed =
+      FindInstruction(module_transposed.get(), "dot");
+  ASSERT_THAT(dot_transposed, NotNull());
+  EXPECT_THAT(dot_transposed->shape().layout().minor_to_major(),
+              ::testing::ElementsAre(2, 1, 0));
 }
 
 }  // namespace

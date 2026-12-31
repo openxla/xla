@@ -755,6 +755,23 @@ class LayoutAssignment : public HloModulePass, public HloDataflowPropagation {
     return absl::OkStatus();
   }
 
+  // Returns true if initial constraint propagation should skip constraining
+  // `buffer` so `AddDeferredBackendConstraints` can pick a backend-supported
+  // layout after downstream constraints have propagated.
+  virtual bool ShouldDeferBufferLayout(const HloValue& buffer) const {
+    return false;
+  }
+
+  // Called after initial constraint propagation and cross-computation
+  // propagation, and before assigning layouts to remaining unconstrained
+  // buffers. Subclasses can override this to choose layouts for buffers
+  // deferred via `ShouldDeferBufferLayout` using propagated downstream
+  // constraints.
+  virtual absl::Status AddDeferredBackendConstraints(
+      LayoutConstraints* constraints) {
+    return absl::OkStatus();
+  }
+
   // Assign layouts to the instructions of a computation which satisfy the given
   // layout constraints. Copies may be added to satisfy the constraints. The
   // given LayoutConstraints must have layout constraints every logical buffer
@@ -941,6 +958,10 @@ class LayoutAssignment : public HloModulePass, public HloDataflowPropagation {
   // across computation boundaries (kCall, kWhile, kConditional, kAsyncStart)
   // into unconstrained HloValues.
   bool propagate_cross_computation_constraints_ = false;
+
+  // When true, propagation skips constraining buffers for which
+  // `ShouldDeferBufferLayout` returns true.
+  bool deferring_buffer_layouts_ = false;
 
   // Per-buffer override counts used during HloDataflowPropagation::Run.
   absl::flat_hash_map<HloValue::Id, int64_t> cross_comp_override_counts_;

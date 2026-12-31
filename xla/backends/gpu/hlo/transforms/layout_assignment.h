@@ -19,7 +19,9 @@ limitations under the License.
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
+#include <vector>
 
+#include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/types/span.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -27,6 +29,8 @@ limitations under the License.
 #include "xla/hlo/transforms/layout_assignment.h"
 #include "xla/layout.h"
 #include "xla/service/computation_layout.h"
+#include "xla/service/hlo_value.h"
+#include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
 
 namespace xla {
@@ -46,6 +50,11 @@ class GpuLayoutAssignment : public LayoutAssignment {
 
  protected:
   absl::Status AddBackendConstraints(LayoutConstraints* constraints) override;
+
+  bool ShouldDeferBufferLayout(const HloValue& buffer) const override;
+
+  absl::Status AddDeferredBackendConstraints(
+      LayoutConstraints* constraints) override;
 
  private:
   absl::Status AddBackendConstraintsToDnnConvCustomCall(
@@ -93,6 +102,13 @@ class GpuLayoutAssignment : public LayoutAssignment {
 
   absl::Status AddTransposeBackendConstraints(
       LayoutConstraints* constraints, const HloInstruction* instruction);
+
+  using ResultIndicesByInstruction =
+      absl::flat_hash_map<const HloInstruction*, std::vector<ShapeIndex>>;
+
+  absl::Status ChooseAndSetDotOutputLayout(
+      const HloInstruction* dot, LayoutConstraints* constraints,
+      const ResultIndicesByInstruction& result_indices_by_instr);
 
   const se::GpuComputeCapability gpu_version_;
   const se::DeviceDescription& device_description_;

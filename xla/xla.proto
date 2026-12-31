@@ -2280,7 +2280,14 @@ message DebugOptions {
   // zero padding and can disable some TMA loads.
   optional bool xla_gpu_unsupported_triton_poison_oob_loads = 605;
 
-  // Next id: 606
+  // If true, GpuLayoutAssignment defers dot and scaled-dot output layout
+  // selection until after initial constraint propagation and scores all
+  // MatrixLayout-compatible output layouts against downstream consumers
+  // (propagated layout constraints, reductions, non-bitcast reshapes,
+  // broadcasts, and vector-bias epilogues).
+  optional bool xla_gpu_experimental_enable_generic_dot_layout_selection = 606;
+
+  // Next id: 607
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.

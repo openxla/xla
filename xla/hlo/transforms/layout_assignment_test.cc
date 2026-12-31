@@ -4600,5 +4600,153 @@ ENTRY main {
   ASSERT_OK(verifier.Run(module.get()).status());
 }
 
+TEST_F(LayoutAssignmentTest,
+       DeferredBackendConstraintsSeePropagatedDownstreamLayouts) {
+  const char* hlo = R"hlo(
+HloModule DeferredBackendConstraints,
+  entry_computation_layout={(f32[2,4,8]{2,1,0}, f32[2,8,6]{2,1,0})->f32[2,6,4]{2,1,0}}
+
+ENTRY main {
+  lhs = f32[2,4,8] parameter(0)
+  rhs = f32[2,8,6] parameter(1)
+  dot = f32[2,4,6] dot(lhs, rhs),
+    lhs_batch_dims={0}, lhs_contracting_dims={2},
+    rhs_batch_dims={0}, rhs_contracting_dims={1}
+  neg = f32[2,4,6] negate(dot)
+  ROOT out = f32[2,6,4] transpose(neg), dimensions={0,2,1}
+}
+)hlo";
+
+  // Defers dot output layout assignment until after initial propagation so it
+  // can observe the operand constraint propagated backward from `out` to `neg`.
+  class DeferredDotLayoutAssignment : public LayoutAssignment {
+   public:
+    using LayoutAssignment::LayoutAssignment;
+
+    bool saw_unconstrained_dot_during_deferred_phase() const {
+      return saw_unconstrained_dot_during_deferred_phase_;
+    }
+    bool saw_propagated_user_constraint() const {
+      return saw_propagated_user_constraint_;
+    }
+
+   protected:
+    bool ShouldDeferBufferLayout(const HloValue& buffer) const override {
+      return buffer.instruction()->opcode() == HloOpcode::kDot;
+    }
+
+    absl::Status AddDeferredBackendConstraints(
+        LayoutConstraints* constraints) override {
+      for (HloInstruction* instr : constraints->computation()->instructions()) {
+        if (instr->opcode() != HloOpcode::kDot) {
+          continue;
+        }
+        const HloValue& value = dataflow_analysis().GetValueDefinedAt(instr);
+        saw_unconstrained_dot_during_deferred_phase_ =
+            GetBufferLayoutConstraint(value) == nullptr;
+        for (const HloInstruction* user : instr->users()) {
+          for (int64_t operand_no : user->OperandIndices(instr)) {
+            if (const ShapeLayout* user_layout =
+                    constraints->OperandLayout(user, operand_no);
+                user_layout != nullptr) {
+              saw_propagated_user_constraint_ = true;
+              return SetInstructionLayout(user_layout->shape(), instr);
+            }
+          }
+        }
+        return SetInstructionLayout(
+            LayoutUtil::GetWithDefaultLayout(instr->shape()), instr);
+      }
+      return absl::OkStatus();
+    }
+
+   private:
+    bool saw_unconstrained_dot_during_deferred_phase_ = false;
+    bool saw_propagated_user_constraint_ = false;
+  };
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo));
+  DeferredDotLayoutAssignment assignment(
+      module->mutable_entry_computation_layout());
+  ASSERT_OK(assignment.Run(module.get()).status());
+
+  EXPECT_TRUE(assignment.saw_unconstrained_dot_during_deferred_phase());
+  EXPECT_TRUE(assignment.saw_propagated_user_constraint());
+  EXPECT_THAT(LayoutOf(module.get(), "dot"), ElementsAre(1, 2, 0));
+  EXPECT_THAT(LayoutOf(module.get(), "neg"), ElementsAre(1, 2, 0));
+  EXPECT_THAT(LayoutOf(module.get(), "out"), ElementsAre(2, 1, 0));
+  EXPECT_EQ(FindInstruction(module.get(), HloOpcode::kCopy), nullptr);
+
+  HloVerifier verifier(/*layout_sensitive=*/true,
+                       /*allow_mixed_precision=*/false);
+  ASSERT_OK(verifier.Run(module.get()).status());
+}
+
+TEST_F(LayoutAssignmentTest,
+       DeferredBufferSkipsUnsupportedCrossComputationAndRootLayouts) {
+  const char* hlo = R"hlo(
+HloModule DeferredCrossComp,
+  entry_computation_layout={(f32[2,4,8]{2,1,0}, f32[2,8,6]{2,1,0})->f32[2,4,6]{0,1,2}}
+
+callee {
+  p0 = f32[2,4,8] parameter(0)
+  p1 = f32[2,8,6] parameter(1)
+  ROOT dot = f32[2,4,6] dot(p0, p1),
+    lhs_batch_dims={0}, lhs_contracting_dims={2},
+    rhs_batch_dims={0}, rhs_contracting_dims={1}
+}
+
+ENTRY main {
+  lhs = f32[2,4,8] parameter(0)
+  rhs = f32[2,8,6] parameter(1)
+  ROOT call = f32[2,4,6] call(lhs, rhs), to_apply=callee
+}
+)hlo";
+
+  // Simulates a backend that rejects layout {0,1,2} (batch minor-most) on dot
+  // outputs and selects {1,2,0} instead during the deferred phase.
+  class RejectBatchMinorDotLayoutAssignment : public LayoutAssignment {
+   public:
+    using LayoutAssignment::LayoutAssignment;
+
+    bool dot_was_unconstrained() const { return dot_was_unconstrained_; }
+
+   protected:
+    bool ShouldDeferBufferLayout(const HloValue& buffer) const override {
+      return buffer.instruction()->opcode() == HloOpcode::kDot;
+    }
+
+    absl::Status AddDeferredBackendConstraints(
+        LayoutConstraints* constraints) override {
+      for (HloInstruction* instr : constraints->computation()->instructions()) {
+        if (instr->opcode() != HloOpcode::kDot) {
+          continue;
+        }
+        const HloValue& value = dataflow_analysis().GetValueDefinedAt(instr);
+        dot_was_unconstrained_ = GetBufferLayoutConstraint(value) == nullptr;
+        return SetInstructionLayout(LayoutUtil::MakeLayout({1, 2, 0}), instr);
+      }
+      return absl::OkStatus();
+    }
+
+   private:
+    bool dot_was_unconstrained_ = false;
+  };
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo));
+  RejectBatchMinorDotLayoutAssignment assignment(
+      module->mutable_entry_computation_layout());
+  ASSERT_OK(assignment.Run(module.get()).status());
+
+  EXPECT_TRUE(assignment.dot_was_unconstrained());
+  EXPECT_THAT(LayoutOf(module.get(), "dot"), ElementsAre(1, 2, 0));
+
+  HloVerifier verifier(/*layout_sensitive=*/true,
+                       /*allow_mixed_precision=*/false);
+  ASSERT_OK(verifier.Run(module.get()).status());
+}
+
 }  // namespace
 }  // namespace xla
