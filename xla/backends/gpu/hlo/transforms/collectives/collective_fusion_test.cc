@@ -481,5 +481,37 @@ TEST_F(CollectiveFusionTest, FusesAllToAllOneShot) {
                             AnnotateAndFusePipeline(*gpu_topology_), kExpected,
                             /*after_pass_checks=*/nullptr, &config);
 }
+
+TEST_F(CollectiveFusionTest, KeepsControlDepsOnFusion) {
+  static constexpr absl::string_view kHlo = R"(
+    HloModule m
+    add {
+      a = f32[] parameter(0)
+      b = f32[] parameter(1)
+      ROOT s = f32[] add(a, b)
+    }
+    ENTRY e {
+      p0 = f32[6,16]{1,0} parameter(0)
+      tok0 = token[] after-all()
+      rs = f32[3,16]{1,0} reduce-scatter(p0), replica_groups={{0,1}},
+          dimensions={0}, to_apply=add, control-predecessors={tok0}
+      tok1 = token[] after-all(), control-predecessors={rs}
+      ROOT out = (f32[3,16]{1,0}, token[]) tuple(rs, tok1)
+    }
+  )";
+  static constexpr absl::string_view kExpected = R"(
+    // CHECK: ENTRY %e
+    // CHECK:   %[[TOK0:.*]] = token[] after-all()
+    // CHECK:   %[[FUSION:.*]] = {{.*}} fusion({{.*}}), kind=kCustom,
+    // CHECK-SAME: control-predecessors={%[[TOK0]]}
+    // CHECK:   %tok1 = token[] after-all(), control-predecessors={%[[FUSION]]}
+  )";
+  HloModuleConfig config = GetModuleConfigForTest(/*replica_count=*/2);
+  config.mutable_debug_options()
+      .add_xla_gpu_experimental_use_collective_kernels(
+          DebugOptions::COLLECTIVE_KERNEL_REDUCE_SCATTER);
+  RunAndFilecheckHloRewrite(kHlo, AnnotateAndFusePipeline(*gpu_topology_),
+                            kExpected, /*after_pass_checks=*/nullptr, &config);
+}
 }  // namespace
 }  // namespace xla::gpu

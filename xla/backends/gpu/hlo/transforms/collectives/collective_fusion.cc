@@ -255,6 +255,9 @@ absl::Status FuseCandidate(HloInstruction* candidate,
   if (computation->root_instruction() == candidate) {
     computation->set_root_instruction(fusion_instr);
   }
+  ABSL_RETURN_IF_ERROR(
+      candidate->CopyAllControlDepsTo(fusion_instr, fusion_instr));
+  ABSL_RETURN_IF_ERROR(candidate->DropAllControlDeps());
   ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(candidate));
   if (should_flatten) {
     ABSL_RETURN_IF_ERROR(FlattenCollectiveFusion(fusion_instr));
