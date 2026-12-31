@@ -15,7 +15,6 @@ limitations under the License.
 
 #include "xla/literal_comparison.h"
 
-#include <complex>
 #include <cstddef>
 #include <iterator>
 
