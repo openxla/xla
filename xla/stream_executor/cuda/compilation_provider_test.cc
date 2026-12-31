@@ -539,8 +539,9 @@ constexpr const char kSpillingKernelPrefix[] = R"(
 }
 )";
 
-constexpr stream_executor::CudaComputeCapability kDefaultComputeCapability{8,
-                                                                           0};
+constexpr stream_executor::TargetCudaComputeCapability
+    kDefaultComputeCapability =
+        stream_executor::TargetCudaComputeCapability::Ampere();
 
 TEST_P(CompilationProviderTest, CompileStandaloneModuleSucceeds) {
   CompilationOptions options;
@@ -751,8 +752,9 @@ TEST_P(CompilationProviderTest, PropagatesAdditionalPtxasFlags) {
 TEST_P(CompilationProviderTest,
        CompileFailsWhenInvalidArchitectureIsRequested) {
   CompilationOptions default_options;
-  EXPECT_THAT(compilation_provider()->Compile(CudaComputeCapability{100, 0},
-                                              kStandalonePtx, default_options),
+  EXPECT_THAT(compilation_provider()->Compile(
+                  TargetCudaComputeCapability::Create<100, 0>(), kStandalonePtx,
+                  default_options),
               Not(absl_testing::IsOk()));
 }
 
@@ -764,10 +766,10 @@ TEST_P(CompilationProviderTest,
   }
 
   CompilationOptions default_options;
-  EXPECT_THAT(
-      compilation_provider()->CompileToRelocatableModule(
-          CudaComputeCapability{100, 0}, kStandalonePtx, default_options),
-      Not(absl_testing::IsOk()));
+  EXPECT_THAT(compilation_provider()->CompileToRelocatableModule(
+                  TargetCudaComputeCapability::Create<100, 0>(), kStandalonePtx,
+                  default_options),
+              Not(absl_testing::IsOk()));
 }
 
 TEST_P(CompilationProviderTest,
@@ -778,8 +780,8 @@ TEST_P(CompilationProviderTest,
 
   CompilationOptions default_options;
   EXPECT_THAT(compilation_provider()->CompileAndLink(
-                  CudaComputeCapability{100, 0}, {Ptx{kStandalonePtx}},
-                  default_options),
+                  TargetCudaComputeCapability::Create<100, 0>(),
+                  {Ptx{kStandalonePtx}}, default_options),
               Not(absl_testing::IsOk()));
 }
 

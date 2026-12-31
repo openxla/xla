@@ -42,22 +42,22 @@ class NvptxcompilerCompilationProvider : public CompilationProvider {
   absl::StatusOr<int> GetLatestPtxIsaVersion() const override;
 
   absl::StatusOr<Assembly> Compile(
-      const CudaComputeCapability& cc, absl::string_view ptx,
+      const TargetCudaComputeCapability& cc, absl::string_view ptx,
       const CompilationOptions& options) const override {
     return Compile(cc, ptx, "", options);
   }
 
   absl::StatusOr<Assembly> Compile(
-      const CudaComputeCapability& cc, absl::string_view ptx,
+      const TargetCudaComputeCapability& cc, absl::string_view ptx,
       absl::string_view kernel_fingerprint,
       const CompilationOptions& options) const override;
 
   absl::StatusOr<RelocatableModule> CompileToRelocatableModule(
-      const CudaComputeCapability& cc, absl::string_view ptx,
+      const TargetCudaComputeCapability& cc, absl::string_view ptx,
       const CompilationOptions& options) const override;
 
   absl::StatusOr<Assembly> CompileAndLink(
-      const CudaComputeCapability& cc,
+      const TargetCudaComputeCapability& cc,
       absl::Span<const RelocatableModuleOrPtx> inputs,
       const CompilationOptions& options) const override;
 };

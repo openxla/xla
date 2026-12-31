@@ -145,14 +145,15 @@ absl::Status CreateErrorFromPTXASLog(absl::string_view log,
 // Warns if the ptxas version should be upgraded.
 // Only prints the warning upon the first invocation.
 void WarnIfBadPtxasVersion(absl::string_view method,
-                           const CudaComputeCapability& cc,
+                           const TargetCudaComputeCapability& cc,
                            SemanticVersion compiler_version) {
   static absl::once_flag run_once;
   absl::call_once(run_once, [&] {
     // nvbug 4826023: Occurs on Hopper+ in CUDA versions 12.x up to and
     // including CUDA 12.6.2; the earliest ptxas release that corresponds to
     // CUDA 12.6.3 is 12.6.85.
-    if (cc.major >= 9 && compiler_version >= SemanticVersion{12, 0, 0} &&
+    if (cc.major_version() >= 9 &&
+        compiler_version >= SemanticVersion{12, 0, 0} &&
         compiler_version < SemanticVersion{12, 6, 85}) {
       LOG(ERROR)
           << "*** WARNING *** Invoking " << method << " with version "

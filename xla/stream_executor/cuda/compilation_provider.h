@@ -22,6 +22,7 @@ limitations under the License.
 #include <variant>
 #include <vector>
 
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
@@ -92,11 +93,11 @@ class CompilationProvider {
   // Compiles a single PTX module into a CUDA program. This method is supported
   // by all compilation providers.
   virtual absl::StatusOr<Assembly> Compile(
-      const CudaComputeCapability& cc, absl::string_view ptx,
+      const TargetCudaComputeCapability& cc, absl::string_view ptx,
       const CompilationOptions& options) const = 0;
 
   virtual absl::StatusOr<Assembly> Compile(
-      const CudaComputeCapability& cc, absl::string_view ptx,
+      const TargetCudaComputeCapability& cc, absl::string_view ptx,
       absl::string_view kernel_fingerprint,
       const CompilationOptions& options) const {
     return Compile(cc, ptx, options);
@@ -107,7 +108,7 @@ class CompilationProvider {
   // providers. `SupportsCompileToRelocatableModule` can be used to check if
   // this method is supported.
   virtual absl::StatusOr<RelocatableModule> CompileToRelocatableModule(
-      const CudaComputeCapability& cc, absl::string_view ptx,
+      const TargetCudaComputeCapability& cc, absl::string_view ptx,
       const CompilationOptions& options) const = 0;
 
   // Returns true if 'CompileToRelocatableModule' can be used.
@@ -126,9 +127,45 @@ class CompilationProvider {
   // Links relocatable CUBINs and PTX strings into a single binary. The PTX are
   // getting compiled using the same compilation provider.
   virtual absl::StatusOr<Assembly> CompileAndLink(
-      const CudaComputeCapability& cc,
+      const TargetCudaComputeCapability& cc,
       absl::Span<const RelocatableModuleOrPtx> inputs,
       const CompilationOptions& options) const = 0;
+
+  // TODO(b/592571332): Remove these temporary forwarding overloads once all
+  // external callers migrate to TargetCudaComputeCapability.
+  absl::StatusOr<Assembly> Compile(const CudaComputeCapability& cc,
+                                   absl::string_view ptx,
+                                   const CompilationOptions& options) const {
+    ABSL_ASSIGN_OR_RETURN(TargetCudaComputeCapability target,
+                          TargetCudaComputeCapability::FromLegacy(cc));
+    return Compile(target, ptx, options);
+  }
+
+  absl::StatusOr<Assembly> Compile(const CudaComputeCapability& cc,
+                                   absl::string_view ptx,
+                                   absl::string_view kernel_fingerprint,
+                                   const CompilationOptions& options) const {
+    ABSL_ASSIGN_OR_RETURN(TargetCudaComputeCapability target,
+                          TargetCudaComputeCapability::FromLegacy(cc));
+    return Compile(target, ptx, kernel_fingerprint, options);
+  }
+
+  absl::StatusOr<RelocatableModule> CompileToRelocatableModule(
+      const CudaComputeCapability& cc, absl::string_view ptx,
+      const CompilationOptions& options) const {
+    ABSL_ASSIGN_OR_RETURN(TargetCudaComputeCapability target,
+                          TargetCudaComputeCapability::FromLegacy(cc));
+    return CompileToRelocatableModule(target, ptx, options);
+  }
+
+  absl::StatusOr<Assembly> CompileAndLink(
+      const CudaComputeCapability& cc,
+      absl::Span<const RelocatableModuleOrPtx> inputs,
+      const CompilationOptions& options) const {
+    ABSL_ASSIGN_OR_RETURN(TargetCudaComputeCapability target,
+                          TargetCudaComputeCapability::FromLegacy(cc));
+    return CompileAndLink(target, inputs, options);
+  }
 
   // Returns the latest PTX ISA version supported by the compilation provider.
   virtual absl::StatusOr<int> GetLatestPtxIsaVersion() const = 0;

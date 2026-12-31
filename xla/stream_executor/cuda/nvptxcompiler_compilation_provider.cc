@@ -37,7 +37,7 @@ limitations under the License.
 #include "xla/tsl/platform/env.h"
 
 namespace stream_executor::cuda {
-absl::StatusOr<Assembly> CompileHelper(const CudaComputeCapability& cc,
+absl::StatusOr<Assembly> CompileHelper(const TargetCudaComputeCapability& cc,
                                        absl::string_view ptx,
                                        absl::string_view kernel_fingerprint,
                                        const CompilationOptions& options,
@@ -112,7 +112,7 @@ absl::StatusOr<Assembly> CompileHelper(const CudaComputeCapability& cc,
 }
 
 absl::StatusOr<Assembly> NvptxcompilerCompilationProvider::Compile(
-    const CudaComputeCapability& cc, absl::string_view ptx,
+    const TargetCudaComputeCapability& cc, absl::string_view ptx,
     absl::string_view kernel_fingerprint,
     const CompilationOptions& options) const {
   return CompileHelper(cc, ptx, kernel_fingerprint, options,
@@ -121,7 +121,7 @@ absl::StatusOr<Assembly> NvptxcompilerCompilationProvider::Compile(
 
 absl::StatusOr<RelocatableModule>
 NvptxcompilerCompilationProvider::CompileToRelocatableModule(
-    const CudaComputeCapability& cc, absl::string_view ptx,
+    const TargetCudaComputeCapability& cc, absl::string_view ptx,
     const CompilationOptions& options) const {
   ABSL_ASSIGN_OR_RETURN(Assembly assembly,
                         CompileHelper(cc, ptx, "", options,
@@ -132,7 +132,7 @@ NvptxcompilerCompilationProvider::CompileToRelocatableModule(
 }
 
 absl::StatusOr<Assembly> NvptxcompilerCompilationProvider::CompileAndLink(
-    const CudaComputeCapability& cc,
+    const TargetCudaComputeCapability& cc,
     absl::Span<const RelocatableModuleOrPtx> inputs,
     const CompilationOptions& options) const {
   return absl::UnimplementedError(

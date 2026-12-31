@@ -47,7 +47,7 @@ namespace stream_executor::cuda {
 namespace {
 
 absl::StatusOr<Assembly> CompileHelper(absl::string_view ptxas_path,
-                                       const CudaComputeCapability& cc,
+                                       const TargetCudaComputeCapability& cc,
                                        absl::string_view ptx,
                                        const CompilationOptions& options,
                                        bool compile_to_relocatable_module) {
@@ -95,7 +95,7 @@ absl::StatusOr<int> GetLatestPtxIsaVersionImpl(
 }  // namespace
 
 absl::StatusOr<Assembly> SubprocessCompilationProvider::Compile(
-    const CudaComputeCapability& cc, absl::string_view ptx,
+    const TargetCudaComputeCapability& cc, absl::string_view ptx,
     const CompilationOptions& options) const {
   return CompileHelper(path_to_ptxas_, cc, ptx, options,
                        /*compile_to_relocatable_module=*/false);
@@ -103,7 +103,7 @@ absl::StatusOr<Assembly> SubprocessCompilationProvider::Compile(
 
 absl::StatusOr<RelocatableModule>
 SubprocessCompilationProvider::CompileToRelocatableModule(
-    const CudaComputeCapability& cc, absl::string_view ptx,
+    const TargetCudaComputeCapability& cc, absl::string_view ptx,
     const CompilationOptions& options) const {
   ABSL_ASSIGN_OR_RETURN(auto assembly,
                         CompileHelper(path_to_ptxas_, cc, ptx, options,
@@ -113,7 +113,7 @@ SubprocessCompilationProvider::CompileToRelocatableModule(
 }
 
 absl::StatusOr<Assembly> SubprocessCompilationProvider::CompileAndLink(
-    const CudaComputeCapability& cc,
+    const TargetCudaComputeCapability& cc,
     absl::Span<const RelocatableModuleOrPtx> inputs,
     const CompilationOptions& options) const {
   if (path_to_nvlink_.empty()) {

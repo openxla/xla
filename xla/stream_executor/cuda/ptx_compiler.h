@@ -27,8 +27,9 @@ namespace stream_executor {
 // Takes PTX as a null-terminated string and compiles it to SASS (CUBIN)
 // targeting the sm_<cc_major>.<cc_minor> NVIDIA GPU architecture.
 absl::StatusOr<cuda::Assembly> CompileGpuAsmUsingLibNvPtxCompiler(
-    const CudaComputeCapability& cc, absl::string_view ptx, GpuAsmOpts options,
-    bool cancel_if_reg_spill = false, bool dump_compilation_log = false);
+    const TargetCudaComputeCapability& cc, absl::string_view ptx,
+    GpuAsmOpts options, bool cancel_if_reg_spill = false,
+    bool dump_compilation_log = false);
 
 absl::StatusOr<SemanticVersion> GetLibNvPtxCompilerVersion();
 
