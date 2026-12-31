@@ -1429,7 +1429,8 @@ ENTRY main {
                          ParseAndReturnVerifiedModule(kHlo, config));
     Literal input = LiteralUtil::CreateFull<int8_t>({1, 3, 3, 128}, 127);
     Literal filter = LiteralUtil::CreateFull<int8_t>({4, 3, 3, 128}, 127);
-    // 127 * 127 * 9 * 128 = 18,580,608 > 2^24 (not exactly representable as f32 if +1).
+    // 127 * 127 * 9 * 128 = 18,580,608 > 2^24 (not exactly representable as
+    // f32 if +1).
     input.Set<int8_t>({0, 0, 0, 0}, -127);
     EXPECT_TRUE(RunAndCompare(std::move(module), {&input, &filter},
                               ErrorSpec{/*aabs=*/0, /*arel=*/0}))
