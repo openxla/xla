@@ -372,9 +372,10 @@ def PhaseOp : XTile_Op<"phase", [
   let summary = "One phase of a kernel that runs in stages.";
   let description = [{
     Holds the ops of one phase of a staged kernel. Phases pass data to each
-    other only through memory. An `xtile.barrier` goes between two phases when
-    the later one reads what the earlier one wrote on a peer GPU; it orders
-    memory only between the programs synced by its `barrier_mode`.
+    other only through HBM, the GPU's main memory, not through shared memory.
+    An `xtile.barrier` goes between two phases when the later one reads what
+    the earlier one wrote on a peer GPU; it orders memory only between the
+    programs synced by its `barrier_mode`.
 
     Only programs with a pid in `[pid_offset, pid_offset + num_pids)` run the
     body. The block argument is the phase-local pid, `pid - pid_offset`. For
