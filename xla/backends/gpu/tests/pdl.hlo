@@ -331,3 +331,82 @@ ENTRY e {
   ROOT sort_fusion = (s32[8192]{0}, s32[8192]{0}) fusion(p0),
     kind=kCustom, calls=sort_fusion_comp
 }
+
+// -----
+
+// A Triton GEMM immediately followed by a custom call annotated with
+// xla.pdl_wait gets PDL launch insertion on SM90+. `__cublas$lt$matmul` is a
+// deviceless custom-call stand-in.
+// CHECK-LABEL: define ptx_kernel void @triton_gemm(
+// CHECK-NOT: call void @llvm.nvvm.griddepcontrol.launch.dependents
+// CHECK-SM90-LABEL: define ptx_kernel void @triton_gemm(
+// CHECK-SM90: call void @llvm.nvvm.griddepcontrol.launch.dependents()
+
+HloModule m_custom_call_pdl_consumer, is_scheduled=true
+
+triton_gemm {
+  lhs = f16[15,19] parameter(0)
+  rhs = f16[19,15] parameter(1)
+  dot = f16[15,15] dot(lhs, rhs),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0},
+    backend_config={sizes:[64]}
+}
+
+e {
+  lhs = f16[15,19] parameter(0)
+  rhs = f16[19,15] parameter(1)
+  triton_gemm = f16[15,15] fusion(lhs, rhs), kind=kCustom,
+    calls=triton_gemm, backend_config={
+      fusion_backend_config:{
+        kind:"__triton_nested_gemm_fusion",
+        block_level_fusion_config:{
+          output_tiles:[{sizes:[64,32]}],
+          num_stages:2,
+          num_warps:8,
+          num_ctas:1
+        }
+      }
+    }
+  ROOT cc = f16[15,15] custom-call(triton_gemm, triton_gemm),
+    custom_call_target="__cublas$lt$matmul",
+    backend_config="{\"gemm_backend_config\":{\"alpha_real\":1,\"beta\":0,\"dot_dimension_numbers\":{\"lhs_contracting_dimensions\":[\"1\"],\"rhs_contracting_dimensions\":[\"0\"],\"lhs_batch_dimensions\":[],\"rhs_batch_dimensions\":[]},\"alpha_imag\":0,\"precision_config\":{\"operand_precision\":[\"DEFAULT\",\"DEFAULT\"]},\"epilogue\":\"DEFAULT\"}}",
+    frontend_attributes={xla.pdl_wait="true"}
+}
+
+// -----
+
+// Without xla.pdl_wait, the preceding Triton GEMM does not emit a PDL launch.
+// CHECK-LABEL: define ptx_kernel void @triton_gemm_no_wait(
+// CHECK-NOT: call void @llvm.nvvm.griddepcontrol.launch.dependents
+// CHECK-SM90-LABEL: define ptx_kernel void @triton_gemm_no_wait(
+// CHECK-SM90-NOT: call void @llvm.nvvm.griddepcontrol.launch.dependents
+
+HloModule m_custom_call_no_pdl_wait, is_scheduled=true
+
+triton_gemm_no_wait {
+  lhs = f16[15,19] parameter(0)
+  rhs = f16[19,15] parameter(1)
+  dot = f16[15,15] dot(lhs, rhs),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0},
+    backend_config={sizes:[64]}
+}
+
+e {
+  lhs = f16[15,19] parameter(0)
+  rhs = f16[19,15] parameter(1)
+  triton_gemm_no_wait = f16[15,15] fusion(lhs, rhs), kind=kCustom,
+    calls=triton_gemm_no_wait, backend_config={
+      fusion_backend_config:{
+        kind:"__triton_nested_gemm_fusion",
+        block_level_fusion_config:{
+          output_tiles:[{sizes:[64,32]}],
+          num_stages:2,
+          num_warps:8,
+          num_ctas:1
+        }
+      }
+    }
+  ROOT cc = f16[15,15] custom-call(triton_gemm_no_wait, triton_gemm_no_wait),
+    custom_call_target="__cublas$lt$matmul",
+    backend_config="{\"gemm_backend_config\":{\"alpha_real\":1,\"beta\":0,\"dot_dimension_numbers\":{\"lhs_contracting_dimensions\":[\"1\"],\"rhs_contracting_dimensions\":[\"0\"],\"lhs_batch_dimensions\":[],\"rhs_batch_dimensions\":[]},\"alpha_imag\":0,\"precision_config\":{\"operand_precision\":[\"DEFAULT\",\"DEFAULT\"]},\"epilogue\":\"DEFAULT\"}}"
+}

@@ -47,6 +47,15 @@ inline constexpr absl::string_view kXlaPdlLaunch = "xla.pdl_launch";
 // Indicates that an operation issues PDL launch.
 bool DoesPdlLaunch(const HloInstruction&);
 
+// Indicates that an operation waits on PDL (e.g., issues
+// griddepcontrol.wait) and handles coherent reads of predecessor outputs, so
+// a preceding kernel may safely issue PDL launch for it.
+inline constexpr absl::string_view kXlaPdlWait = "xla.pdl_wait";
+
+// Indicates that an operation waits on PDL and can safely be launched via PDL
+// from a preceding kernel.
+bool DoesPdlWait(const HloInstruction& instruction);
+
 // Frontend attribute name for operands that should not be assumed invariant.
 // The attribute value is a comma-separated list of operand indices.
 inline constexpr absl::string_view kXlaNoInvariantOperands =

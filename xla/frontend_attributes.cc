@@ -136,6 +136,15 @@ bool DoesPdlLaunch(const HloInstruction& instruction) {
   return instruction.has_frontend_attribute(kXlaPdlLaunch);
 }
 
+bool DoesPdlWait(const HloInstruction& instruction) {
+  if (std::optional<std::string> val =
+          instruction.get_frontend_attribute(kXlaPdlWait);
+      val.has_value()) {
+    return IsTrueVal(*val);
+  }
+  return false;
+}
+
 absl::flat_hash_set<int> NonInvariantOperands(
     const HloInstruction& instruction) {
   absl::flat_hash_set<int> no_invariant_operands;
