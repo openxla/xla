@@ -150,8 +150,8 @@ HloInstruction* RaggedToDense(HloInstruction* ragged_operand,
                               HloInstruction* group_sizes,
                               absl::Span<const int64_t> prefix_dims,
                               int new_dim_index, int ragged_dim) {
-  group_sizes =
-      WidenGroupSizes(group_sizes, ragged_operand->shape().dimensions(ragged_dim));
+  group_sizes = WidenGroupSizes(group_sizes,
+                                ragged_operand->shape().dimensions(ragged_dim));
   auto computation = ragged_operand->parent();
   HloInstruction* cumulative_sum =
       computation->AddInstruction(CreateCumulativeSum(group_sizes));
