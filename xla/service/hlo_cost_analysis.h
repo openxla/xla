@@ -16,16 +16,23 @@ limitations under the License.
 #ifndef XLA_SERVICE_HLO_COST_ANALYSIS_H_
 #define XLA_SERVICE_HLO_COST_ANALYSIS_H_
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <ostream>
 #include <string>
+#include <utility>
 
+#include "absl/base/attributes.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/inlined_vector.h"
+#include "absl/functional/function_ref.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/string_view.h"
 #include "xla/hlo/ir/dfs_hlo_visitor.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -41,6 +48,52 @@ namespace xla {
 // operations separately from transcendental operations.
 class HloCostAnalysis : public ConstDfsHloVisitor {
  public:
+  enum class PropertyKind : uint8_t {
+    kFlops = 0,
+    kTranscendentals = 1,
+    kBytesAccessed = 2,
+    kOptimalSeconds = 3,
+    kUtilization = 4,
+    kOperandUtilization = 5,
+    kOperandBytesAccessed = 6,
+    kOutputBytesAccessed = 7,
+    kReserved0 = 8,
+  };
+
+  // Structured key for indexing into Properties without formatting or parsing
+  // ShapeIndex strings. ShapeIndex uses int64_t, but tuple indices fit in
+  // int32_t; using int32_t keeps keys compact and improves hash table locality.
+  struct PropertyKey {
+    PropertyKind kind = PropertyKind::kFlops;
+    std::optional<int32_t> operand_num = std::nullopt;
+    absl::InlinedVector<int32_t, 4> shape_index;
+
+    std::string ToString() const;
+
+    template <typename H>
+    friend H AbslHashValue(H h, const PropertyKey& key) {
+      h = H::combine(std::move(h), key.kind, key.operand_num,
+                     key.shape_index.size());
+      for (int32_t idx : key.shape_index) {
+        h = H::combine(std::move(h), idx);
+      }
+      return h;
+    }
+
+    friend bool operator==(const PropertyKey& lhs, const PropertyKey& rhs) {
+      return lhs.kind == rhs.kind && lhs.operand_num == rhs.operand_num &&
+             lhs.shape_index == rhs.shape_index;
+    }
+
+    friend bool operator!=(const PropertyKey& lhs, const PropertyKey& rhs) {
+      return !(lhs == rhs);
+    }
+
+    friend std::ostream& operator<<(std::ostream& os, const PropertyKey& key) {
+      return os << key.ToString();
+    }
+  };
+
   static inline constexpr absl::string_view kFlopsKey = "flops";
   static inline constexpr absl::string_view kTranscendentalsKey =
       "transcendentals";
@@ -90,200 +143,129 @@ class HloCostAnalysis : public ConstDfsHloVisitor {
   //
   class Properties {
    public:
-    Properties()
-        : flops_(0),
-          transcendentals_(0),
-          bytes_accessed_(0),
-          optimal_seconds_(0),
-          utilization_(0),
-          operand0_utilization_(0),
-          operand1_utilization_(0),
-          operand0_bytes_accessed_(0),
-          operand1_bytes_accessed_(0),
-          output_root_bytes_accessed_(0),
-          reserved0_(0) {
-      DCHECK_EQ(kOperand0UtilizationKey, GetOperandUtilizationKey(0, {}));
-      DCHECK_EQ(kOperand1UtilizationKey, GetOperandUtilizationKey(1, {}));
-      DCHECK_EQ(kOperand0BytesAccessedKey, GetOperandBytesAccessedKey(0, {}));
-      DCHECK_EQ(kOperand1BytesAccessedKey, GetOperandBytesAccessedKey(1, {}));
-      DCHECK_EQ(kOutputRootBytesAccessedKey, GetOutputBytesAccessedKey({}));
+    Properties() noexcept : inline_props_{}, flags_(0) {}
+    ~Properties() = default;
+
+    Properties(const Properties& other)
+        : inline_props_(other.inline_props_), flags_(other.flags_) {
+      if (other.extra_props_ != nullptr) {
+        CopyExtraPropsFrom(other);
+      }
     }
 
-    float& operator[](absl::string_view property) {
-      if (property == kFlopsKey) {
-        return flops_;
+    Properties& operator=(const Properties& other) {
+      if (this != &other) {
+        inline_props_ = other.inline_props_;
+        flags_ = other.flags_;
+        if (other.extra_props_ != nullptr) {
+          CopyExtraPropsFrom(other);
+        } else {
+          extra_props_.reset();
+        }
       }
-      if (property == kTranscendentalsKey) {
-        return transcendentals_;
-      }
-      if (property == kBytesAccessedKey) {
-        return bytes_accessed_;
-      }
-      if (property == kOptimalSecondsKey) {
-        return optimal_seconds_;
-      }
-      if (property == kUtilizationKey) {
-        return utilization_;
-      }
-      if (property == kOperand0UtilizationKey) {
-        return operand0_utilization_;
-      }
-      if (property == kOperand1UtilizationKey) {
-        return operand1_utilization_;
-      }
-      if (property == kOperand0BytesAccessedKey) {
-        return operand0_bytes_accessed_;
-      }
-      if (property == kOperand1BytesAccessedKey) {
-        return operand1_bytes_accessed_;
-      }
-      if (property == kOutputRootBytesAccessedKey) {
-        return output_root_bytes_accessed_;
-      }
-      if (property == kReserved0Key) {
-        return reserved0_;
-      }
-
-      auto it = named_props_.lazy_emplace(property, [&](const auto& ctor) {
-        ctor(std::string(property), 0.f);
-      });
-      return it->second;
+      return *this;
     }
 
-    float operator[](absl::string_view property) const {
-      if (property == kFlopsKey) {
-        return flops_;
-      }
-      if (property == kTranscendentalsKey) {
-        return transcendentals_;
-      }
-      if (property == kBytesAccessedKey) {
-        return bytes_accessed_;
-      }
-      if (property == kOptimalSecondsKey) {
-        return optimal_seconds_;
-      }
-      if (property == kUtilizationKey) {
-        return utilization_;
-      }
-      if (property == kOperand0UtilizationKey) {
-        return operand0_utilization_;
-      }
-      if (property == kOperand1UtilizationKey) {
-        return operand1_utilization_;
-      }
-      if (property == kOperand0BytesAccessedKey) {
-        return operand0_bytes_accessed_;
-      }
-      if (property == kOperand1BytesAccessedKey) {
-        return operand1_bytes_accessed_;
-      }
-      if (property == kOutputRootBytesAccessedKey) {
-        return output_root_bytes_accessed_;
-      }
-      if (property == kReserved0Key) {
-        return reserved0_;
-      }
+    Properties(Properties&& other) noexcept
+        : inline_props_(other.inline_props_),
+          flags_(std::exchange(other.flags_, 0)),
+          extra_props_(std::move(other.extra_props_)) {}
 
-      auto it = named_props_.find(property);
-      if (it != named_props_.end()) {
-        return it->second;
+    Properties& operator=(Properties&& other) noexcept {
+      if (this != &other) {
+        inline_props_ = other.inline_props_;
+        flags_ = std::exchange(other.flags_, 0);
+        extra_props_ = std::move(other.extra_props_);
       }
-      return 0;
+      return *this;
     }
+
+    ABSL_ATTRIBUTE_ALWAYS_INLINE float& operator[](absl::string_view property) {
+      if (int i = FindInlinePropIndex(property); i >= 0) {
+        return inline_props_[i];
+      }
+      return GetPropertyFallbackSlow(property);
+    }
+
+    ABSL_ATTRIBUTE_ALWAYS_INLINE float operator[](
+        absl::string_view property) const {
+      if (int i = FindInlinePropIndex(property); i >= 0) {
+        return inline_props_[i];
+      }
+      return extra_props_ != nullptr ? GetPropertyFallbackSlow(property) : 0.0f;
+    }
+
+    float& operator[](const PropertyKey& key);
+    float operator[](const PropertyKey& key) const;
 
     template <typename Fn>
     void ForEach(Fn&& fn) const {
-      if (flops_ != 0) {
-        fn(kFlopsKey, flops_);
-      }
-      if (transcendentals_ != 0) {
-        fn(kTranscendentalsKey, transcendentals_);
-      }
-      if (bytes_accessed_ != 0) {
-        fn(kBytesAccessedKey, bytes_accessed_);
-      }
-      if (optimal_seconds_ != 0) {
-        fn(kOptimalSecondsKey, optimal_seconds_);
-      }
-      if (utilization_ != 0) {
-        fn(kUtilizationKey, utilization_);
-      }
-      if (operand0_utilization_ != 0) {
-        fn(kOperand0UtilizationKey, operand0_utilization_);
-      }
-      if (operand1_utilization_ != 0) {
-        fn(kOperand1UtilizationKey, operand1_utilization_);
-      }
-      if (operand0_bytes_accessed_ != 0) {
-        fn(kOperand0BytesAccessedKey, operand0_bytes_accessed_);
-      }
-      if (operand1_bytes_accessed_ != 0) {
-        fn(kOperand1BytesAccessedKey, operand1_bytes_accessed_);
-      }
-      if (output_root_bytes_accessed_ != 0) {
-        fn(kOutputRootBytesAccessedKey, output_root_bytes_accessed_);
-      }
-      if (reserved0_ != 0) {
-        fn(kReserved0Key, reserved0_);
-      }
-      for (const auto& [k, v] : named_props_) {
-        if (v != 0) {
-          fn(k, v);
-        }
+      ForEachInline(fn, std::make_index_sequence<kNumInlineProps>{});
+      if (extra_props_ != nullptr) {
+        ForEachExtraProp(fn);
       }
     }
 
     // No getters/setters for simple properties like flops().  For these,
-    // props[kFlopsKey] gets optimized to `return flops_` just fine.
+    // props[kFlopsKey] gets optimized to `return inline_props_[kInlineFlops]`
+    // just fine.
 
     // Getters/setters for more complex properties like operand utilization,
     // where we have a fastpath, e.g., operand 0/1 + shape_index {}.
     float operand_utilization(int64_t operand,
-                              const ShapeIndex& shape_index = {}) {
-      if (operand == 0 && shape_index.empty()) {
-        return operand0_utilization_;
+                              const ShapeIndex& shape_index = {}) const {
+      if (shape_index.empty()) {
+        if (operand == 0) {
+          return inline_props_[kInlineOperand0Utilization];
+        }
+        if (operand == 1) {
+          return inline_props_[kInlineOperand1Utilization];
+        }
+        if ((flags_ & kHasExtraRootOperandUtilization) == 0) {
+          return 0.0f;
+        }
+      } else if ((flags_ & kHasNonRootOperandUtilization) == 0) {
+        return 0.0f;
       }
-      if (operand == 1 && shape_index.empty()) {
-        return operand1_utilization_;
-      }
-
-      auto it =
-          named_props_.find(GetOperandUtilizationKey(operand, shape_index));
-      if (it != named_props_.end()) {
-        return it->second;
-      }
-      return 0;
+      return LookupIndexedProperty(PropertyKind::kOperandUtilization, operand,
+                                   shape_index);
     }
     void set_operand_utilization(int64_t operand, float value) {
       set_operand_utilization(operand, /*shape_index=*/{}, value);
     }
     void set_operand_utilization(int64_t operand, const ShapeIndex& shape_index,
                                  float value) {
-      if (operand == 0 && shape_index.empty()) {
-        operand0_utilization_ = value;
-      } else if (operand == 1 && shape_index.empty()) {
-        operand1_utilization_ = value;
-      } else {
-        named_props_[GetOperandUtilizationKey(operand, shape_index)] = value;
+      if (shape_index.empty()) {
+        if (operand == 0) {
+          inline_props_[kInlineOperand0Utilization] = value;
+          return;
+        }
+        if (operand == 1) {
+          inline_props_[kInlineOperand1Utilization] = value;
+          return;
+        }
       }
+      SetIndexedProperty(PropertyKind::kOperandUtilization, operand,
+                         shape_index, value);
     }
 
     float operand_bytes_accessed(int64_t operand,
-                                 const ShapeIndex& shape_index = {}) {
-      if (operand == 0 && shape_index.empty()) {
-        return operand0_bytes_accessed_;
+                                 const ShapeIndex& shape_index = {}) const {
+      if (shape_index.empty()) {
+        if (operand == 0) {
+          return inline_props_[kInlineOperand0BytesAccessed];
+        }
+        if (operand == 1) {
+          return inline_props_[kInlineOperand1BytesAccessed];
+        }
+        if ((flags_ & kHasExtraRootOperandBytesAccessed) == 0) {
+          return 0.0f;
+        }
+      } else if ((flags_ & kHasNonRootOperandBytesAccessed) == 0) {
+        return 0.0f;
       }
-      if (operand == 1 && shape_index.empty()) {
-        return operand1_bytes_accessed_;
-      }
-
-      auto it =
-          named_props_.find(GetOperandBytesAccessedKey(operand, shape_index));
-      if (it != named_props_.end()) {
-        return it->second;
-      }
-      return 0;
+      return LookupIndexedProperty(PropertyKind::kOperandBytesAccessed, operand,
+                                   shape_index);
     }
     void set_operand_bytes_accessed(int64_t operand, float value) {
       set_operand_bytes_accessed(operand, /*shape_index=*/{}, value);
@@ -291,94 +273,154 @@ class HloCostAnalysis : public ConstDfsHloVisitor {
     void set_operand_bytes_accessed(int64_t operand,
                                     const ShapeIndex& shape_index,
                                     float value) {
-      if (operand == 0 && shape_index.empty()) {
-        operand0_bytes_accessed_ = value;
-      } else if (operand == 1 && shape_index.empty()) {
-        operand1_bytes_accessed_ = value;
-      } else {
-        named_props_[GetOperandBytesAccessedKey(operand, shape_index)] = value;
+      if (shape_index.empty()) {
+        if (operand == 0) {
+          inline_props_[kInlineOperand0BytesAccessed] = value;
+          return;
+        }
+        if (operand == 1) {
+          inline_props_[kInlineOperand1BytesAccessed] = value;
+          return;
+        }
       }
+      SetIndexedProperty(PropertyKind::kOperandBytesAccessed, operand,
+                         shape_index, value);
     }
 
-    float output_bytes_accessed(const ShapeIndex& shape_index = {}) {
+    float output_bytes_accessed(const ShapeIndex& shape_index = {}) const {
       if (shape_index.empty()) {
-        return output_root_bytes_accessed_;
+        return inline_props_[kInlineOutputRootBytesAccessed];
       }
-      auto it = named_props_.find(GetOutputBytesAccessedKey(shape_index));
-      if (it != named_props_.end()) {
-        return it->second;
+      if ((flags_ & kHasNonRootOutputBytesAccessed) == 0) {
+        return 0.0f;
       }
-      return 0;
+      return LookupIndexedProperty(PropertyKind::kOutputBytesAccessed,
+                                   std::nullopt, shape_index);
     }
     void set_output_bytes_accessed(float value) {
       set_output_bytes_accessed({}, value);
     }
     void set_output_bytes_accessed(const ShapeIndex& shape_index, float value) {
       if (shape_index.empty()) {
-        output_root_bytes_accessed_ = value;
-      } else {
-        named_props_[GetOutputBytesAccessedKey(shape_index)] = value;
+        inline_props_[kInlineOutputRootBytesAccessed] = value;
+        return;
       }
+      SetIndexedProperty(PropertyKind::kOutputBytesAccessed, std::nullopt,
+                         shape_index, value);
     }
 
-    std::string ToString(bool print_named_properties = false) const {
-      std::string string = absl::StrFormat(
-          "HloCostAnalysis::Properties{\n"
-          " flops: %f,\n"
-          " transcendentals: %f\n"
-          " bytes_accessed: %f\n"
-          " optimal_seconds: %f\n"
-          " utilization: %f\n"
-          " operand0_utilization: %f\n"
-          " operand1_utilization: %f\n"
-          " operand0_bytes_accessed: %f\n"
-          " operand1_bytes_accessed: %f\n"
-          " output_root_bytes_accessed: %f\n"
-          " reserved0: %f\n",
-          flops_, transcendentals_, bytes_accessed_, optimal_seconds_,
-          utilization_, operand0_utilization_, operand1_utilization_,
-          operand0_bytes_accessed_, operand1_bytes_accessed_,
-          output_root_bytes_accessed_, reserved0_);
-      if (print_named_properties) {
-        for (const auto& [k, v] : named_props_) {
-          absl::StrAppend(&string, absl::StrFormat(" %s: %f\n", k, v));
-        }
-      }
-      absl::StrAppend(&string, "}");
-      return string;
-    }
+    std::string ToString(bool print_named_properties = false) const;
 
    private:
-    // These must match GetOperandUtilizationKey(0, {}) etc.
-    static inline constexpr absl::string_view kOperand0UtilizationKey =
-        "utilization0{}";
-    static inline constexpr absl::string_view kOperand1UtilizationKey =
-        "utilization1{}";
-    static inline constexpr absl::string_view kOperand0BytesAccessedKey =
-        "bytes accessed0{}";
-    static inline constexpr absl::string_view kOperand1BytesAccessedKey =
-        "bytes accessed1{}";
-    static inline constexpr absl::string_view kOutputRootBytesAccessedKey =
-        "bytes accessedout{}";
+    friend class HloCostAnalysis;
 
-    float flops_;
-    float transcendentals_;
-    float bytes_accessed_;
-    float optimal_seconds_;
-    float utilization_;
+    enum InlineProp : uint8_t {
+      kInlineFlops = 0,
+      kInlineTranscendentals,
+      kInlineBytesAccessed,
+      kInlineOptimalSeconds,
+      kInlineUtilization,
+      kInlineOperand0Utilization,
+      kInlineOperand1Utilization,
+      kInlineOperand0BytesAccessed,
+      kInlineOperand1BytesAccessed,
+      kInlineOutputRootBytesAccessed,
+      // Field reserved for use by subclasses.
+      kInlineReserved0,
+      kNumInlineProps,
+    };
 
-    float operand0_utilization_;
-    float operand1_utilization_;
+    // These must match GetOperandUtilizationKey(0, {}).ToString() etc.
+    static constexpr std::array<absl::string_view, kNumInlineProps>
+        kInlinePropKeys = {
+            kFlopsKey,           kTranscendentalsKey,
+            kBytesAccessedKey,   kOptimalSecondsKey,
+            kUtilizationKey,     "utilization0{}",
+            "utilization1{}",    "bytes accessed0{}",
+            "bytes accessed1{}", "bytes accessedout{}",
+            kReserved0Key,
+    };
 
-    float operand0_bytes_accessed_;
-    float operand1_bytes_accessed_;
+    // Always-inlined and loop-free so compilers constant-fold prop[kKnownKey]
+    // (and non-matching string literals) before SROA, avoiding string
+    // comparisons and redundant stack reloads on the hot path.
+    template <size_t... Is>
+    ABSL_ATTRIBUTE_ALWAYS_INLINE static constexpr int FindInlinePropIndexImpl(
+        absl::string_view p, std::index_sequence<Is...>) {
+      int idx = -1;
+      (
+          [&] {
+            if (idx < 0 && p == kInlinePropKeys[Is]) {
+              idx = static_cast<int>(Is);
+            }
+          }(),
+          ...);
+      return idx;
+    }
 
-    float output_root_bytes_accessed_;
+    ABSL_ATTRIBUTE_ALWAYS_INLINE static constexpr int FindInlinePropIndex(
+        absl::string_view p) {
+      return FindInlinePropIndexImpl(
+          p, std::make_index_sequence<kNumInlineProps>{});
+    }
 
-    // Field reserved for use by subclasses.
-    float reserved0_;
+    template <typename Fn, size_t... Is>
+    ABSL_ATTRIBUTE_ALWAYS_INLINE void ForEachInline(
+        Fn&& fn, std::index_sequence<Is...>) const {
+      (
+          [&] {
+            if (inline_props_[Is] != 0) {
+              fn(kInlinePropKeys[Is], inline_props_[Is]);
+            }
+          }(),
+          ...);
+    }
 
-    absl::flat_hash_map<std::string, float> named_props_;
+    // Bitmask flags indicating which categories of non-inline indexed
+    // properties may be present in extra_props_. Used to return 0.0f on misses
+    // without chasing extra_props_ or hashing keys.
+    static constexpr uint8_t kHasExtraRootOperandUtilization = 1 << 0;
+    static constexpr uint8_t kHasNonRootOperandUtilization = 1 << 1;
+    static constexpr uint8_t kHasExtraRootOperandBytesAccessed = 1 << 2;
+    static constexpr uint8_t kHasNonRootOperandBytesAccessed = 1 << 3;
+    static constexpr uint8_t kHasNonRootOutputBytesAccessed = 1 << 4;
+
+    struct ExtraProperties;
+    struct ExtraPropertiesDeleter {
+      void operator()(ExtraProperties* p) const;
+    };
+
+    // Slow fallback for string-keyed lookups that do not match an inline key.
+    // Must parse structured operand/output keys or look up custom strings in
+    // extra_props_. Callers accessing operand/output properties should prefer
+    // the typed accessors or operator[](const PropertyKey&).
+    float& GetPropertyFallbackSlow(absl::string_view property);
+    float GetPropertyFallbackSlow(absl::string_view property) const;
+
+    float LookupIndexedProperty(PropertyKind kind,
+                                std::optional<int64_t> operand,
+                                ShapeIndexView shape_index) const;
+    void SetIndexedProperty(PropertyKind kind, std::optional<int64_t> operand,
+                            ShapeIndexView shape_index, float value);
+    void ForEachExtraProp(
+        absl::FunctionRef<void(absl::string_view, float)> fn) const;
+
+    static std::optional<size_t> GetInlinePropIndex(const PropertyKey& key);
+    ExtraProperties& EnsureExtraProps();
+    void CopyExtraPropsFrom(const Properties& other);
+    void UpdateFlagsForKey(const PropertyKey& key);
+
+    // Internal bulk operations used by HloCostAnalysis to avoid formatting and
+    // re-parsing structured keys during traversal and aggregation.
+    void Add(const Properties& other);
+    void Subtract(const Properties& other);
+    void TakeMax(const Properties& other);
+    float ComputeBottleneckTime(const Properties& per_second_rates,
+                                const Properties& min_latencies_seconds) const;
+
+    std::array<float, kNumInlineProps> inline_props_;
+    uint8_t flags_;
+    std::unique_ptr<ExtraProperties, ExtraPropertiesDeleter> extra_props_;
   };
 
   // shape_size is a function which returns the size in bytes of the top-level
@@ -594,9 +636,9 @@ class HloCostAnalysis : public ConstDfsHloVisitor {
   // This is 1.0 for most cases except operations involving slicing (<1)
   // and on some backends in addition reuse of inputs (>1).
   float operand_utilization(const HloInstruction& hlo, int64_t operand_num,
-                            ShapeIndex index = {}) const;
+                            const ShapeIndex& index = {}) const;
   int64_t output_bytes_accessed(const HloInstruction& hlo,
-                                ShapeIndex index = {}) const;
+                                const ShapeIndex& index = {}) const;
   float optimal_seconds(const HloInstruction& hlo) const;
 
   // Get bytes read/written by this HLO. If memory_space is provided, it returns
@@ -622,11 +664,11 @@ class HloCostAnalysis : public ConstDfsHloVisitor {
 
   // Return the key that is used to index into Properties for the specified
   // input/output at the shape index.
-  static std::string GetOperandBytesAccessedKey(int64_t operand_num,
+  static PropertyKey GetOperandBytesAccessedKey(int64_t operand_num,
                                                 const ShapeIndex& index = {});
-  static std::string GetOperandUtilizationKey(int64_t operand_num,
+  static PropertyKey GetOperandUtilizationKey(int64_t operand_num,
                                               const ShapeIndex& index = {});
-  static std::string GetOutputBytesAccessedKey(const ShapeIndex& index = {});
+  static PropertyKey GetOutputBytesAccessedKey(const ShapeIndex& index = {});
 
   // Returns the estimated convolution flops.
   virtual int64_t GetConvolutionFlops(const HloInstruction* convolution);
@@ -705,6 +747,9 @@ class HloCostAnalysis : public ConstDfsHloVisitor {
   // is not present in hlo_to_properties[hlo]. Otherwise, returns the value that
   // the key maps to in the properties of the given hlo.
   static float GetPropertyForHlo(const HloInstruction& hlo,
+                                 const PropertyKey& key,
+                                 const HloToProperties& hlo_to_properties);
+  static float GetPropertyForHlo(const HloInstruction& hlo,
                                  absl::string_view key,
                                  const HloToProperties& hlo_to_properties);
 
@@ -757,6 +802,9 @@ class HloCostAnalysis : public ConstDfsHloVisitor {
     Properties properties_sum;
     bool valid = true;
   };
+
+  void CopySubcomputationProperties(const Properties& sub_properties,
+                                    int64_t scale, bool accumulate);
 
   // Maps completed HloComputations in current_module_ to their total aggregated
   // properties, including transitive nested subcomputations.
