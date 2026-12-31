@@ -36,6 +36,7 @@ limitations under the License.
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/device_description.pb.h"
 #include "xla/stream_executor/gpu_device_info_for_tests.h"
+#include "xla/xla.pb.h"
 
 namespace xla {
 namespace gpu {
