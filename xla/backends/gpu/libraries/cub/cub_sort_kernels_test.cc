@@ -1302,12 +1302,13 @@ TEST_F(CubSortKernelsTest, SingleArchCubinExtractionAndUnsupportedArchError) {
 }
 
 std::vector<uint8_t> MakeTestFatbin(
-    absl::Span<const se::CudaComputeCapability> compressed_cubin_archs,
-    absl::Span<const se::CudaComputeCapability> ptx_archs) {
+    absl::Span<const se::TargetCudaComputeCapability> compressed_cubin_archs,
+    absl::Span<const se::TargetCudaComputeCapability> ptx_archs) {
   static constexpr uint8_t kDummyPayload[8] = {'.', 'v', 'e', 'r',
                                                's', 'i', 'o', 'n'};
   std::vector<uint8_t> entries;
-  auto append_entry = [&](uint16_t kind, const se::CudaComputeCapability& cc,
+  auto append_entry = [&](uint16_t kind,
+                          const se::TargetCudaComputeCapability& cc,
                           bool compressed) {
     se::cuda::FatEntryHeader entry{};
     entry.kind = kind;
@@ -1315,14 +1316,15 @@ std::vector<uint8_t> MakeTestFatbin(
     entry.header_size = sizeof(se::cuda::FatEntryHeader);
     entry.size = sizeof(kDummyPayload);
     entry.compressed_size = compressed ? sizeof(kDummyPayload) : 0;
-    entry.arch = static_cast<uint32_t>(cc.major * 10 + cc.minor);
+    entry.arch =
+        static_cast<uint32_t>(cc.major_version() * 10 + cc.minor_version());
     entry.flags = se::cuda::kFatbinFlag64Bit |
                   (compressed ? se::cuda::kFatbinFlagCompressedLz4 : 0);
-    if (cc.feature_extension ==
-        se::CudaComputeCapability::FeatureExtension::kAcceleratedFeatures) {
+    if (cc.feature_extension() == se::TargetCudaComputeCapability::
+                                      FeatureExtension::kAcceleratedFeatures) {
       entry.flags |= se::cuda::kFatbinFlagAccelerated;
-    } else if (cc.feature_extension ==
-               se::CudaComputeCapability::FeatureExtension::
+    } else if (cc.feature_extension() ==
+               se::TargetCudaComputeCapability::FeatureExtension::
                    kFamilyCompatibleFeatures) {
       entry.flags |= se::cuda::kFatbinFlagFamilyCompatible;
     }
@@ -1331,10 +1333,10 @@ std::vector<uint8_t> MakeTestFatbin(
     entries.insert(entries.end(), kDummyPayload,
                    kDummyPayload + sizeof(kDummyPayload));
   };
-  for (const se::CudaComputeCapability& cc : compressed_cubin_archs) {
+  for (const se::TargetCudaComputeCapability& cc : compressed_cubin_archs) {
     append_entry(se::cuda::kFatbinKindElf, cc, /*compressed=*/true);
   }
-  for (const se::CudaComputeCapability& cc : ptx_archs) {
+  for (const se::TargetCudaComputeCapability& cc : ptx_archs) {
     append_entry(se::cuda::kFatbinKindPtx, cc, /*compressed=*/false);
   }
 
@@ -1353,19 +1355,17 @@ std::vector<uint8_t> MakeTestFatbin(
 }
 
 std::vector<uint8_t> MakeTestPtxFatbin(
-    absl::Span<const se::CudaComputeCapability> ptx_archs) {
+    absl::Span<const se::TargetCudaComputeCapability> ptx_archs) {
   return MakeTestFatbin(/*compressed_cubin_archs=*/{}, ptx_archs);
 }
 
 TEST(ValidateFatbinFallbackPolicyTierTest,
      CoversValidationAndCandidateSelection) {
-  using FeatureExtension = se::CudaComputeCapability::FeatureExtension;
-
   // Non-fatbinary payload fails before candidate selection.
   const std::vector<uint8_t> not_a_fatbin = {0x7f, 'E', 'L', 'F', 0, 0, 0, 0};
   EXPECT_THAT(
       internal::ValidateFatbinFallbackPolicyTier(
-          not_a_fatbin, se::CudaComputeCapability(9, 0)),
+          not_a_fatbin, se::DeviceCudaComputeCapability(9, 0)),
       StatusIs(absl::StatusCode::kFailedPrecondition,
                ::testing::HasSubstr("not a valid CUDA fatbinary container")));
 
@@ -1394,156 +1394,146 @@ TEST(ValidateFatbinFallbackPolicyTierTest,
     std::memcpy(concat_fatbin.data() + sizeof(header), &entry, sizeof(entry));
   }
   EXPECT_THAT(internal::ValidateFatbinFallbackPolicyTier(
-                  concat_fatbin, se::CudaComputeCapability(9, 0)),
+                  concat_fatbin, se::DeviceCudaComputeCapability(9, 0)),
               StatusIs(absl::StatusCode::kUnimplemented,
                        ::testing::HasSubstr("--concat")));
 
   // Empty fatbinary (no CUBIN or PTX entries) fails.
   const std::vector<uint8_t> empty_fatbin = MakeTestPtxFatbin({});
   EXPECT_THAT(internal::ValidateFatbinFallbackPolicyTier(
-                  empty_fatbin, se::CudaComputeCapability(9, 0)),
+                  empty_fatbin, se::DeviceCudaComputeCapability(9, 0)),
               StatusIs(absl::StatusCode::kFailedPrecondition));
 
   // SM < 5.0 is rejected even if a fatbinary is well-formed.
-  const std::vector<uint8_t> sm80_sm90_fatbin = MakeTestPtxFatbin(
-      {se::CudaComputeCapability(8, 0), se::CudaComputeCapability(9, 0)});
+  const std::vector<uint8_t> sm80_sm90_fatbin =
+      MakeTestPtxFatbin({se::TargetCudaComputeCapability::Ampere(),
+                         se::TargetCudaComputeCapability::Hopper()});
   EXPECT_THAT(internal::ValidateFatbinFallbackPolicyTier(
-                  sm80_sm90_fatbin, se::CudaComputeCapability(3, 0)),
+                  sm80_sm90_fatbin, se::DeviceCudaComputeCapability(3, 0)),
               StatusIs(absl::StatusCode::kFailedPrecondition));
 
   // Target older than all embedded PTX archs has no compatible candidate.
   EXPECT_THAT(internal::ValidateFatbinFallbackPolicyTier(
-                  sm80_sm90_fatbin, se::CudaComputeCapability(7, 5)),
+                  sm80_sm90_fatbin, se::DeviceCudaComputeCapability(7, 5)),
               StatusIs(absl::StatusCode::kFailedPrecondition));
 
   // Highest compatible (major, minor) PTX is selected and matched against the
-  // target's canonical policy tier:
+  // device's canonical policy tier:
   // - sm_86 selects compute_80 (tier 800 == 800) -> OK.
   // - sm_90 selects compute_90 (tier 900 == 900) -> OK.
   // - sm_100 selects compute_90 (tier 900 != 1000) -> FailedPrecondition.
   EXPECT_THAT(internal::ValidateFatbinFallbackPolicyTier(
-                  sm80_sm90_fatbin, se::CudaComputeCapability(8, 6)),
+                  sm80_sm90_fatbin, se::DeviceCudaComputeCapability(8, 6)),
               IsOk());
   EXPECT_THAT(internal::ValidateFatbinFallbackPolicyTier(
-                  sm80_sm90_fatbin, se::CudaComputeCapability(9, 0)),
+                  sm80_sm90_fatbin, se::DeviceCudaComputeCapability(9, 0)),
               IsOk());
   EXPECT_THAT(internal::ValidateFatbinFallbackPolicyTier(
-                  sm80_sm90_fatbin, se::CudaComputeCapability(10, 0)),
+                  sm80_sm90_fatbin, se::DeviceCudaComputeCapability(10, 0)),
               StatusIs(absl::StatusCode::kFailedPrecondition));
 
-  // Feature-extension compatibility (`SupportsAllFeaturesOf`):
-  // - compute_100a PTX is compatible with sm_100a, NOT sm_103a.
-  // - compute_100f PTX is compatible with sm_103a (same family), NOT sm_120.
+  // Feature-extension compatibility (`CanRunPtxOn`):
+  // - compute_100a PTX is compatible with device 10.0, NOT device 10.3.
+  // - compute_100f PTX is compatible with device 10.3 (same family), NOT 12.0.
   const std::vector<uint8_t> sm100a_fatbin =
-      MakeTestPtxFatbin({se::CudaComputeCapability(
-          10, 0, FeatureExtension::kAcceleratedFeatures)});
-  EXPECT_THAT(
-      internal::ValidateFatbinFallbackPolicyTier(
-          sm100a_fatbin, se::CudaComputeCapability(
-                             10, 0, FeatureExtension::kAcceleratedFeatures)),
-      IsOk());
-  EXPECT_THAT(
-      internal::ValidateFatbinFallbackPolicyTier(
-          sm100a_fatbin, se::CudaComputeCapability(
-                             10, 3, FeatureExtension::kAcceleratedFeatures)),
-      StatusIs(absl::StatusCode::kFailedPrecondition));
+      MakeTestPtxFatbin({se::TargetCudaComputeCapability::B200Accelerated()});
+  EXPECT_THAT(internal::ValidateFatbinFallbackPolicyTier(
+                  sm100a_fatbin, se::DeviceCudaComputeCapability(10, 0)),
+              IsOk());
+  EXPECT_THAT(internal::ValidateFatbinFallbackPolicyTier(
+                  sm100a_fatbin, se::DeviceCudaComputeCapability(10, 3)),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
 
   const std::vector<uint8_t> sm100f_fatbin =
-      MakeTestPtxFatbin({se::CudaComputeCapability(
-          10, 0, FeatureExtension::kFamilyCompatibleFeatures)});
-  EXPECT_THAT(
-      internal::ValidateFatbinFallbackPolicyTier(
-          sm100f_fatbin, se::CudaComputeCapability(
-                             10, 3, FeatureExtension::kAcceleratedFeatures)),
-      IsOk());
+      MakeTestPtxFatbin({se::TargetCudaComputeCapability::BlackwellFamily()});
   EXPECT_THAT(internal::ValidateFatbinFallbackPolicyTier(
-                  sm100f_fatbin, se::CudaComputeCapability(12, 0)),
+                  sm100f_fatbin, se::DeviceCudaComputeCapability(10, 3)),
+              IsOk());
+  EXPECT_THAT(internal::ValidateFatbinFallbackPolicyTier(
+                  sm100f_fatbin, se::DeviceCudaComputeCapability(12, 0)),
               StatusIs(absl::StatusCode::kFailedPrecondition));
 
   // Generic compute_100 PTX matches future SM 12.0 because both map to the top
   // canonical policy tier (SM 1000).
   const std::vector<uint8_t> sm100_fatbin =
-      MakeTestPtxFatbin({se::CudaComputeCapability(10, 0)});
+      MakeTestPtxFatbin({se::TargetCudaComputeCapability::Blackwell()});
   EXPECT_THAT(internal::ValidateFatbinFallbackPolicyTier(
-                  sm100_fatbin, se::CudaComputeCapability(12, 0)),
+                  sm100_fatbin, se::DeviceCudaComputeCapability(12, 0)),
               IsOk());
 
   // Compressed CUBIN entries (e.g. CUDA < 12.8 clang builds where
   // --compress-all overrides --compress=false) are accepted whenever a
   // compatible CUBIN exists, even when embedded PTX targets a newer arch.
   const std::vector<uint8_t> compressed_sm60_sm70_sm80_ptx90_fatbin =
-      MakeTestFatbin(
-          {se::CudaComputeCapability(6, 0), se::CudaComputeCapability(7, 0),
-           se::CudaComputeCapability(8, 0)},
-          {se::CudaComputeCapability(9, 0)});
+      MakeTestFatbin({se::TargetCudaComputeCapability::Create<6, 0>(),
+                      se::TargetCudaComputeCapability::Create<7, 0>(),
+                      se::TargetCudaComputeCapability::Ampere()},
+                     {se::TargetCudaComputeCapability::Hopper()});
   EXPECT_THAT(internal::ValidateFatbinFallbackPolicyTier(
                   compressed_sm60_sm70_sm80_ptx90_fatbin,
-                  se::CudaComputeCapability(7, 5)),
+                  se::DeviceCudaComputeCapability(7, 5)),
               IsOk());
   EXPECT_THAT(internal::ValidateFatbinFallbackPolicyTier(
                   compressed_sm60_sm70_sm80_ptx90_fatbin,
-                  se::CudaComputeCapability(8, 9)),
+                  se::DeviceCudaComputeCapability(8, 9)),
               IsOk());
   // No compatible CUBIN (major 5 missing) and PTX is compute_90 -> fails.
   EXPECT_THAT(internal::ValidateFatbinFallbackPolicyTier(
                   compressed_sm60_sm70_sm80_ptx90_fatbin,
-                  se::CudaComputeCapability(5, 2)),
+                  se::DeviceCudaComputeCapability(5, 2)),
               StatusIs(absl::StatusCode::kFailedPrecondition));
   // SM < 5.0 floor still rejects even if a compressed SM 3.0 CUBIN is present.
   const std::vector<uint8_t> compressed_sm30_fatbin =
-      MakeTestFatbin({se::CudaComputeCapability(3, 0)}, {});
-  EXPECT_THAT(internal::ValidateFatbinFallbackPolicyTier(
-                  compressed_sm30_fatbin, se::CudaComputeCapability(3, 5)),
-              StatusIs(absl::StatusCode::kFailedPrecondition));
-  // Higher-minor compressed CUBIN (sm_75) cannot run on lower-minor GPU
-  // (sm_70), whereas family-compatible sm_100f can run on sm_103a.
-  const std::vector<uint8_t> compressed_minor_and_ext_fatbin = MakeTestFatbin(
-      {se::CudaComputeCapability(7, 5),
-       se::CudaComputeCapability(10, 0, FeatureExtension::kAcceleratedFeatures),
-       se::CudaComputeCapability(10, 0,
-                                 FeatureExtension::kFamilyCompatibleFeatures)},
-      {});
+      MakeTestFatbin({se::TargetCudaComputeCapability::Create<3, 0>()}, {});
   EXPECT_THAT(
       internal::ValidateFatbinFallbackPolicyTier(
-          compressed_minor_and_ext_fatbin, se::CudaComputeCapability(7, 0)),
-      StatusIs(absl::StatusCode::kFailedPrecondition,
-               ::testing::HasSubstr("embedded CUBIN archs: [sm_75")));
-  // Accelerated sm_100a alone cannot run on sm_103a.
-  EXPECT_THAT(
-      internal::ValidateFatbinFallbackPolicyTier(
-          MakeTestFatbin({se::CudaComputeCapability(
-                             10, 0, FeatureExtension::kAcceleratedFeatures)},
-                         {}),
-          se::CudaComputeCapability(10, 3,
-                                    FeatureExtension::kAcceleratedFeatures)),
+          compressed_sm30_fatbin, se::DeviceCudaComputeCapability(3, 5)),
       StatusIs(absl::StatusCode::kFailedPrecondition));
+  // Higher-minor compressed CUBIN (sm_75) cannot run on lower-minor GPU
+  // (sm_70), whereas family-compatible sm_100f can run on device 10.3.
+  const std::vector<uint8_t> compressed_minor_and_ext_fatbin =
+      MakeTestFatbin({se::TargetCudaComputeCapability::Create<7, 5>(),
+                      se::TargetCudaComputeCapability::B200Accelerated(),
+                      se::TargetCudaComputeCapability::BlackwellFamily()},
+                     {});
   EXPECT_THAT(internal::ValidateFatbinFallbackPolicyTier(
                   compressed_minor_and_ext_fatbin,
-                  se::CudaComputeCapability(
-                      10, 3, FeatureExtension::kAcceleratedFeatures)),
+                  se::DeviceCudaComputeCapability(7, 0)),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       ::testing::HasSubstr("embedded CUBIN archs: [sm_75")));
+  // Accelerated sm_100a alone cannot run on device 10.3.
+  EXPECT_THAT(internal::ValidateFatbinFallbackPolicyTier(
+                  MakeTestFatbin(
+                      {se::TargetCudaComputeCapability::B200Accelerated()}, {}),
+                  se::DeviceCudaComputeCapability(10, 3)),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(internal::ValidateFatbinFallbackPolicyTier(
+                  compressed_minor_and_ext_fatbin,
+                  se::DeviceCudaComputeCapability(10, 3)),
               IsOk());
   // Even when a compatible compressed CUBIN (sm_70) is present, an older-tier
   // JIT-compatible PTX entry (compute_60) is rejected so AOT-compiled
   // executables cannot silently JIT a mismatched policy tier if
   // CUDA_FORCE_PTX_JIT=1 is set at runtime.
-  const std::vector<uint8_t> compressed_sm70_ptx60_fatbin = MakeTestFatbin(
-      {se::CudaComputeCapability(7, 0)}, {se::CudaComputeCapability(6, 0)});
+  const std::vector<uint8_t> compressed_sm70_ptx60_fatbin =
+      MakeTestFatbin({se::TargetCudaComputeCapability::Create<7, 0>()},
+                     {se::TargetCudaComputeCapability::Create<6, 0>()});
   EXPECT_THAT(
       internal::ValidateFatbinFallbackPolicyTier(
-          compressed_sm70_ptx60_fatbin, se::CudaComputeCapability(7, 5)),
+          compressed_sm70_ptx60_fatbin, se::DeviceCudaComputeCapability(7, 5)),
       StatusIs(absl::StatusCode::kFailedPrecondition,
                ::testing::HasSubstr("JIT-compatible PTX (compute_60")));
   // When both older-tier and matching-tier PTX are embedded alongside a
   // compatible compressed CUBIN, the highest JIT-compatible PTX (compute_70)
   // matches host policy tier SM700 and succeeds.
   const std::vector<uint8_t> compressed_sm70_ptx60_ptx70_fatbin =
-      MakeTestFatbin(
-          {se::CudaComputeCapability(7, 0)},
-          {se::CudaComputeCapability(6, 0), se::CudaComputeCapability(7, 0)});
-  EXPECT_THAT(
-      internal::ValidateFatbinFallbackPolicyTier(
-          compressed_sm70_ptx60_ptx70_fatbin, se::CudaComputeCapability(7, 5)),
-      IsOk());
+      MakeTestFatbin({se::TargetCudaComputeCapability::Create<7, 0>()},
+                     {se::TargetCudaComputeCapability::Create<6, 0>(),
+                      se::TargetCudaComputeCapability::Create<7, 0>()});
+  EXPECT_THAT(internal::ValidateFatbinFallbackPolicyTier(
+                  compressed_sm70_ptx60_ptx70_fatbin,
+                  se::DeviceCudaComputeCapability(7, 5)),
+              IsOk());
 }
 
 TEST_F(CubSortKernelsTest, KernelSpecSupportMatchesCubSortTypesAcrossAllTypes) {
