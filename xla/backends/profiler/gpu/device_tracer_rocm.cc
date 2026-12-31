@@ -21,6 +21,7 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
+#include "absl/strings/string_view.h"
 #include "tsl/profiler/lib/profiler_factory.h"
 #include "tsl/profiler/lib/profiler_interface.h"
 #include "tsl/profiler/protobuf/profiler_options.pb.h"
@@ -50,6 +51,8 @@ class GpuTracer : public profiler::ProfilerInterface {
     LOG(INFO) << "GpuTracer created.";
   }
   ~GpuTracer() override = default;
+
+  absl::string_view name() const override { return "GpuTracer"; }
 
   // GpuTracer interface:
   absl::Status Start() override;
