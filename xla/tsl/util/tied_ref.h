@@ -98,9 +98,19 @@ class TiedRef {
  private:
   friend class Tied<T>;
   friend class TiedAny;
-  explicit TiedRef(std::weak_ptr<std::shared_ptr<T>> ptr);
 
-  std::weak_ptr<std::shared_ptr<T>> ptr_;
+  // Synchronizes inner `value` resets in `~TiedRef()` / `Untie()` against
+  // concurrent lazy-GC reads in `Tied<T>::Tie()` and `Lock()`.
+  struct Entry {
+    explicit Entry(std::shared_ptr<T> value) : value(std::move(value)) {}
+
+    absl::Mutex mu;
+    std::shared_ptr<T> value ABSL_GUARDED_BY(mu);
+  };
+
+  explicit TiedRef(std::weak_ptr<Entry> ptr);
+
+  std::weak_ptr<Entry> ptr_;
 };
 
 // A container for values of type T whose lifetime is tied to *this object.
@@ -123,9 +133,10 @@ class Tied {
   TiedRef<T> Tie(std::unique_ptr<T> value);
 
  private:
+  using Entry = typename TiedRef<T>::Entry;
+
   absl::Mutex mu_;
-  std::vector<std::shared_ptr<std::shared_ptr<T>>> entries_
-      ABSL_GUARDED_BY(mu_);
+  std::vector<std::shared_ptr<Entry>> entries_ ABSL_GUARDED_BY(mu_);
 };
 
 // A type-erased container for tied values of heterogeneous types.
@@ -191,13 +202,14 @@ const char TiedAny::TypeId<T>::kId = 0;
 //===----------------------------------------------------------------------===//
 
 template <typename T>
-TiedRef<T>::TiedRef(std::weak_ptr<std::shared_ptr<T>> ptr)
-    : ptr_(std::move(ptr)) {}
+TiedRef<T>::TiedRef(std::weak_ptr<Entry> ptr) : ptr_(std::move(ptr)) {}
 
 template <typename T>
 TiedRef<T>::~TiedRef() {
+  std::shared_ptr<T> released;
   if (auto locked = ptr_.lock()) {
-    locked->reset();
+    absl::MutexLock lock(locked->mu);
+    released = std::move(locked->value);
   }
 }
 
@@ -207,8 +219,10 @@ TiedRef<T>::TiedRef(TiedRef&& other) noexcept : ptr_(std::move(other.ptr_)) {}
 template <typename T>
 TiedRef<T>& TiedRef<T>::operator=(TiedRef&& other) noexcept {
   if (this != &other) {
+    std::shared_ptr<T> released;
     if (auto locked = ptr_.lock()) {
-      locked->reset();
+      absl::MutexLock lock(locked->mu);
+      released = std::move(locked->value);
     }
     ptr_ = std::move(other.ptr_);
   }
@@ -218,7 +232,8 @@ TiedRef<T>& TiedRef<T>::operator=(TiedRef&& other) noexcept {
 template <typename T>
 std::shared_ptr<T> TiedRef<T>::Lock() const {
   if (auto locked = ptr_.lock()) {
-    return *locked;
+    absl::MutexLock lock(locked->mu);
+    return locked->value;
   }
   return nullptr;
 }
@@ -227,8 +242,8 @@ template <typename T>
 std::shared_ptr<T> TiedRef<T>::Untie() && {
   std::shared_ptr<T> result;
   if (auto locked = ptr_.lock()) {
-    result = std::move(*locked);
-    locked->reset();
+    absl::MutexLock lock(locked->mu);
+    result = std::move(locked->value);
   }
   ptr_.reset();
   return result;
@@ -246,16 +261,19 @@ TiedRef<T> Tied<T>::Tie(std::unique_ptr<T> value) {
   // Lazy garbage collection: erase entries whose inner shared_ptr was reset
   // by a TiedRef destructor.
   entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
-                                [](const auto& entry) { return !*entry; }),
+                                [](const auto& entry) {
+                                  absl::MutexLock entry_lock(entry->mu);
+                                  return entry->value == nullptr;
+                                }),
                  entries_.end());
 
   if (!value) {
     return TiedRef<T>{};
   }
 
-  auto& entry = entries_.emplace_back(std::make_shared<std::shared_ptr<T>>(
-      std::shared_ptr<T>(value.release())));
-  return TiedRef<T>{std::weak_ptr<std::shared_ptr<T>>(entry)};
+  auto& entry = entries_.emplace_back(
+      std::make_shared<Entry>(std::shared_ptr<T>(value.release())));
+  return TiedRef<T>{std::weak_ptr<Entry>(entry)};
 }
 
 template <typename T>

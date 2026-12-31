@@ -79,6 +79,15 @@ class CollectiveCliques {
   absl::StatusOr<std::vector<tsl::TiedRef<T>>> TieAll(
       std::vector<std::unique_ptr<T>> objects);
 
+  // Ties each object in `*objects` to an acquired clique for pre-abort teardown
+  // (destroyed in `GpuClique::Abort()` before `comm->Abort()`). On error,
+  // appends any already-created refs to `*out_refs` and leaves untied entries
+  // in `*objects` untouched so callers holding a mutex that `~T()` acquires can
+  // release that mutex before destroying either vector.
+  template <typename T>
+  absl::Status TieAllBeforeAbort(std::vector<std::unique_ptr<T>>* objects,
+                                 std::vector<tsl::TiedRef<T>>* out_refs);
+
   size_t num_cliques() const { return cliques_map_.size(); }
   bool empty() const { return cliques_map_.empty(); }
 
@@ -113,6 +122,25 @@ absl::StatusOr<std::vector<tsl::TiedRef<T>>> CollectiveCliques::TieAll(
     refs.push_back(std::move(ref));
   }
   return refs;
+}
+
+template <typename T>
+absl::Status CollectiveCliques::TieAllBeforeAbort(
+    std::vector<std::unique_ptr<T>>* objects,
+    std::vector<tsl::TiedRef<T>>* out_refs) {
+  if (objects->size() != cliques_map_.size()) {
+    return InvalidArgument("Expected %d objects to tie to cliques, but got %d",
+                           cliques_map_.size(), objects->size());
+  }
+  out_refs->reserve(out_refs->size() + cliques_map_.size());
+  size_t i = 0;
+  for (auto& [key, clique] : cliques_map_) {
+    ABSL_ASSIGN_OR_RETURN(tsl::TiedRef<T> ref,
+                          (*clique)->TieBeforeAbort(&(*objects)[i]));
+    out_refs->push_back(std::move(ref));
+    ++i;
+  }
+  return absl::OkStatus();
 }
 
 // Acquires collective cliques using the given collective parameters for all

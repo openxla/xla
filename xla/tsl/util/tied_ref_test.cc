@@ -15,10 +15,14 @@ limitations under the License.
 
 #include "xla/tsl/util/tied_ref.h"
 
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <utility>
 #include <vector>
 
+#include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/test.h"
 
 namespace tsl {
@@ -228,6 +232,94 @@ TEST(TiedAnyTest, EagerReleaseOnRefDestruction) {
   }
 
   EXPECT_EQ(alive_connections, 0);
+}
+
+TEST(TiedAnyTest, ConcurrentTieAndRefDestructionIsRaceFree) {
+  TiedAny container;
+  std::atomic<int32_t> alive{0};
+  struct AtomicTracked {
+    explicit AtomicTracked(std::atomic<int32_t>* count) : count(count) {
+      count->fetch_add(1, std::memory_order_relaxed);
+    }
+    ~AtomicTracked() { count->fetch_sub(1, std::memory_order_relaxed); }
+    std::atomic<int32_t>* count;
+  };
+
+  constexpr int kThreads = 4;
+  constexpr int kIters = 200;
+  std::vector<std::unique_ptr<tsl::Thread>> threads;
+  threads.reserve(kThreads);
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back(tsl::Env::Default()->StartThread(
+        tsl::ThreadOptions(), "tied_ref_test", [&]() {
+          for (int i = 0; i < kIters; ++i) {
+            TiedRef<AtomicTracked> ref =
+                container.Tie(std::make_unique<AtomicTracked>(&alive));
+            if (i % 3 == 0) {
+              EXPECT_NE(ref.Lock(), nullptr);
+            } else if (i % 3 == 1) {
+              std::shared_ptr<AtomicTracked> untied = std::move(ref).Untie();
+              EXPECT_NE(untied, nullptr);
+            }
+            // Remaining iterations destroy `ref` directly while sibling threads
+            // call `Tie()` and run lazy garbage collection.
+          }
+        }));
+  }
+  threads.clear();
+  EXPECT_EQ(alive.load(std::memory_order_relaxed), 0);
+}
+
+TEST(TiedAnyTest, DestructorRunsOutsideEntryLock) {
+  TiedAny container;
+  struct ReentrantDestructor {
+    explicit ReentrantDestructor(std::function<void()> fn)
+        : fn(std::move(fn)) {}
+    ~ReentrantDestructor() {
+      if (fn) {
+        fn();
+      }
+    }
+    std::function<void()> fn;
+  };
+
+  bool reentered = false;
+  {
+    TiedRef<ReentrantDestructor> ref =
+        container.Tie(std::make_unique<ReentrantDestructor>([&]() {
+          reentered = true;
+          TiedRef<ReentrantDestructor> nested =
+              container.Tie(std::make_unique<ReentrantDestructor>(nullptr));
+          EXPECT_NE(nested.Lock(), nullptr);
+        }));
+  }
+  EXPECT_TRUE(reentered);
+}
+
+TEST(TiedAnyTest, ConcurrentContainerAndRefDestructionIsRaceFree) {
+  for (int i = 0; i < 100; ++i) {
+    auto container = std::make_unique<TiedAny>();
+    std::atomic<int32_t> alive{0};
+    struct AtomicTracked {
+      explicit AtomicTracked(std::atomic<int32_t>* count) : count(count) {
+        count->fetch_add(1, std::memory_order_relaxed);
+      }
+      ~AtomicTracked() { count->fetch_sub(1, std::memory_order_relaxed); }
+      std::atomic<int32_t>* count;
+    };
+
+    std::vector<TiedRef<AtomicTracked>> refs;
+    refs.reserve(8);
+    for (int j = 0; j < 8; ++j) {
+      refs.push_back(container->Tie(std::make_unique<AtomicTracked>(&alive)));
+    }
+    std::unique_ptr<tsl::Thread> ref_destroyer(tsl::Env::Default()->StartThread(
+        tsl::ThreadOptions(), "tied_ref_destroy",
+        [refs = std::move(refs)]() mutable { refs.clear(); }));
+    container.reset();
+    ref_destroyer.reset();
+    EXPECT_EQ(alive.load(std::memory_order_relaxed), 0);
+  }
 }
 
 }  // namespace
