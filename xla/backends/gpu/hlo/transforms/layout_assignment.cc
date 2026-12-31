@@ -37,6 +37,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/backends/gpu/hlo/transforms/block_scaling_rewriter.h"
+#include "xla/backends/gpu/hlo/transforms/cudnn_fusion_utils.h"
 #include "xla/backends/gpu/hlo/utils/conv_utils.h"
 #include "xla/backends/gpu/hlo/utils/dot_utils.h"
 #include "xla/backends/gpu/hlo/utils/hlo_utils.h"
@@ -76,26 +77,6 @@ namespace gpu {
 
 using se::dnn::DataLayout;
 using se::dnn::FilterLayout;
-
-// Returns whether both operands of `conv` are converts from FP8 that
-// ConvFusionRewriter can fuse, in which case cuDNN sees an FP8 convolution.
-static bool HasFusibleFp8Converts(const HloInstruction* conv,
-                                  const se::GpuComputeCapability& gpu_version) {
-  const se::CudaComputeCapability* cuda_cc =
-      gpu_version.cuda_compute_capability();
-  // cuDNN only supports FP8 convert fusions starting from Ada / Hopper.
-  if (cuda_cc == nullptr || !cuda_cc->IsAtLeastAda() ||
-      HloPredicateIsNotOp<HloOpcode::kConvolution>(conv)) {
-    return false;
-  }
-  auto is_convert_from_fp8 = [](const HloInstruction* operand) {
-    return HloPredicateIsOp<HloOpcode::kConvert>(operand) &&
-           primitive_util::IsF8Type(
-               operand->operand(0)->shape().element_type());
-  };
-  return is_convert_from_fp8(conv->operand(0)) &&
-         is_convert_from_fp8(conv->operand(1));
-}
 
 // Returns (input, filter, output) layouts.
 static std::tuple<DataLayout, FilterLayout, DataLayout>
@@ -144,7 +125,7 @@ HeuristicLayoutAssignment(const HloInstruction* instr,
   }
 
   if (primitive_util::IsF8Type(input_ty) ||
-      HasFusibleFp8Converts(instr, gpu_version)) {
+      HasFusibleFp8Converts(*instr, gpu_version)) {
     VLOG(2) << "Using NHWC for FP8 conv " << instr->ToString();
     return kAllNHWC;
   }

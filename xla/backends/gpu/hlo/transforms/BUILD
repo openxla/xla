@@ -2494,6 +2494,7 @@ cc_library(
     hdrs = ["layout_assignment.h"],
     deps = [
         ":block_scaling_rewriter",
+        ":cudnn_fusion_utils",
         "//xla:shape_layout",
         "//xla:shape_util",
         "//xla:side_effect_util",

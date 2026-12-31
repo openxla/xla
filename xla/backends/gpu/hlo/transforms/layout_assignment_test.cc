@@ -1538,6 +1538,35 @@ ENTRY entry {
   ROOT conv = f32[1,4,1,3,3] convolution(input_f32, filter_f32),
     window={size=1x1x1}, dim_labels=bf012_oi012->bf012, convolution_kind=fprop
 })hlo";
+  // ConvFusionRewriter does not fuse the converts in the following cases.
+  constexpr absl::string_view kHloMixedFp8Types = R"hlo(
+ENTRY entry {
+  input = f8e4m3fn[1,4,3,3] parameter(0)
+  filter = f8e5m2[4,4,1,1] parameter(1)
+  input_f32 = f32[1,4,3,3] convert(input)
+  filter_f32 = f32[4,4,1,1] convert(filter)
+  ROOT conv = f32[1,4,3,3] convolution(input_f32, filter_f32),
+    window={size=1x1}, dim_labels=bf01_oi01->bf01, convolution_kind=fprop
+})hlo";
+  constexpr absl::string_view kHloSharedConvert = R"hlo(
+ENTRY entry {
+  input = f8e4m3fn[1,4,3,3] parameter(0)
+  filter = f8e4m3fn[4,4,1,1] parameter(1)
+  input_f32 = f32[1,4,3,3] convert(input)
+  filter_f32 = f32[4,4,1,1] convert(filter)
+  conv = f32[1,4,3,3] convolution(input_f32, filter_f32),
+    window={size=1x1}, dim_labels=bf01_oi01->bf01, convolution_kind=fprop
+  ROOT tuple = (f32[1,4,3,3], f32[1,4,3,3]) tuple(conv, input_f32)
+})hlo";
+  constexpr absl::string_view kHloF64 = R"hlo(
+ENTRY entry {
+  input = f8e4m3fn[1,4,3,3] parameter(0)
+  filter = f8e4m3fn[4,4,1,1] parameter(1)
+  input_f64 = f64[1,4,3,3] convert(input)
+  filter_f64 = f64[4,4,1,1] convert(filter)
+  ROOT conv = f64[1,4,3,3] convolution(input_f64, filter_f64),
+    window={size=1x1}, dim_labels=bf01_oi01->bf01, convolution_kind=fprop
+})hlo";
 
   struct TestCase {
     absl::string_view hlo;
@@ -1551,6 +1580,9 @@ ENTRY entry {
       // The converts are not fused before Ada, so cuDNN sees an F32
       // convolution, which prefers NCHW.
       {kHlo2D, se::CudaComputeCapability::Ampere(), {3, 2, 1, 0}},
+      {kHloMixedFp8Types, se::CudaComputeCapability(8, 9), {3, 2, 1, 0}},
+      {kHloSharedConvert, se::CudaComputeCapability(8, 9), {3, 2, 1, 0}},
+      {kHloF64, se::CudaComputeCapability(8, 9), {3, 2, 1, 0}},
   };
   for (const TestCase& test_case : test_cases) {
     SCOPED_TRACE(absl::StrCat(test_case.cuda_cc.ToString(), test_case.hlo));

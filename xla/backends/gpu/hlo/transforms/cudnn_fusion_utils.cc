@@ -40,9 +40,9 @@ namespace xla {
 namespace gpu {
 
 bool IsCuDnnConvertSupported(PrimitiveType src_type, PrimitiveType dst_type,
-                             const se::DeviceDescription& device_info) {
+                             const se::GpuComputeCapability& gpu_version) {
   const se::CudaComputeCapability* cuda_cc =
-      device_info.gpu_compute_capability().cuda_compute_capability();
+      gpu_version.cuda_compute_capability();
   if (cuda_cc == nullptr) {
     return false;
   }
@@ -57,6 +57,25 @@ bool IsCuDnnConvertSupported(PrimitiveType src_type, PrimitiveType dst_type,
     return false;
   }
   return true;
+}
+
+bool HasFusibleFp8Converts(const HloInstruction& conv,
+                           const se::GpuComputeCapability& gpu_version) {
+  auto is_fusible = [&](const HloInstruction* operand) {
+    if (operand->opcode() != HloOpcode::kConvert ||
+        operand->user_count() != 1) {
+      return false;
+    }
+    PrimitiveType src_type = operand->operand(0)->shape().element_type();
+    PrimitiveType dst_type = operand->shape().element_type();
+    return primitive_util::IsF8Type(src_type) &&
+           (dst_type == F32 || dst_type == F16 || dst_type == BF16) &&
+           IsCuDnnConvertSupported(src_type, dst_type, gpu_version);
+  };
+  return conv.opcode() == HloOpcode::kConvolution &&
+         is_fusible(conv.operand(0)) && is_fusible(conv.operand(1)) &&
+         conv.operand(0)->operand(0)->shape().element_type() ==
+             conv.operand(1)->operand(0)->shape().element_type();
 }
 
 PrecisionConfig GetPrecisionConfig(const HloInstruction& hlo) {
@@ -143,7 +162,8 @@ bool IsEpilogueOpSupportedByCuDNN(const HloInstruction& hlo,
   if (opcode == HloOpcode::kConvert) {
     PrimitiveType src_type = hlo.operand(0)->shape().element_type();
     PrimitiveType dst_type = hlo.shape().element_type();
-    return IsCuDnnConvertSupported(src_type, dst_type, device_info);
+    return IsCuDnnConvertSupported(src_type, dst_type,
+                                   device_info.gpu_compute_capability());
   }
   switch (opcode) {
     case HloOpcode::kAbs:

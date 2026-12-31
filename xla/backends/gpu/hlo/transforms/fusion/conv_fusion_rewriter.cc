@@ -75,6 +75,17 @@ bool IsNCHW(const HloInstruction* absl_nullable conv) {
   return minor_to_major[0] != dnums.output_feature_dimension();
 }
 
+// Returns whether the input of `conv` is in NHWC. This uses the restored
+// dimension numbers, since a weight gradient swaps the batch and feature
+// dimensions of its input.
+bool HasNHWCInput(const HloInstruction* conv) {
+  const Shape& shape = conv->operand(0)->shape();
+  return shape.has_layout() &&
+         shape.layout().minor_to_major(0) ==
+             RestoreDimNumber(Cast<HloConvolutionInstruction>(conv))
+                 .input_feature_dimension();
+}
+
 bool IsConvFusionOutputsValid(const std::vector<HloInstruction*>& outputs) {
   if (outputs.size() > 2) {
     return false;
@@ -179,11 +190,9 @@ std::pair<HloInstruction*, HloInstruction*> TryFuseConvolutionPrologue(
     }
     PrimitiveType src_type = hlo->operand(0)->shape().element_type();
     PrimitiveType dst_type = hlo->shape().element_type();
-    if (!IsCuDnnConvertSupported(src_type, dst_type, device_info)) {
+    if (!IsCuDnnConvertSupported(src_type, dst_type,
+                                 device_info.gpu_compute_capability())) {
       return false;
-    }
-    if (primitive_util::IsF8Type(src_type)) {
-      return dst_type == F32 || dst_type == F16 || dst_type == BF16;
     }
     if (primitive_util::Is8BitIntegralType(src_type)) {
       return dst_type == S32;
@@ -205,18 +214,21 @@ std::pair<HloInstruction*, HloInstruction*> TryFuseConvolutionPrologue(
   // conv mismatched input dtypes.
   const HloInstruction* lhs = convolution->operand(0);
   const HloInstruction* rhs = convolution->operand(1);
+  // FP8 converts are only fused in NHWC, since cuDNN can return wrong results
+  // for NCHW FP8 inputs.
   const bool fuse_prologue_converts =
-      is_fusable_convert(lhs) && is_fusable_convert(rhs) &&
-      lhs->operand(0)->shape().element_type() ==
-          rhs->operand(0)->shape().element_type();
+      (HasFusibleFp8Converts(*convolution,
+                             device_info.gpu_compute_capability()) &&
+       HasNHWCInput(convolution)) ||
+      (is_fusable_convert(lhs) && is_fusable_convert(rhs) &&
+       lhs->operand(0)->shape().element_type() ==
+           rhs->operand(0)->shape().element_type());
 
   auto create_operand = [&](int index) {
     HloInstruction* original = convolution->mutable_operand(index);
-    const bool is_convert =
-        fuse_prologue_converts && is_fusable_convert(original);
 
     HloInstruction* source =
-        is_convert ? original->mutable_operand(0) : original;
+        fuse_prologue_converts ? original->mutable_operand(0) : original;
 
     // Create the parameter in the new computation
     HloInstruction* fused_param =
@@ -227,7 +239,7 @@ std::pair<HloInstruction*, HloInstruction*> TryFuseConvolutionPrologue(
 
     HloInstruction* fused = fused_param;
     // If there was a convert, clone it into the new computation
-    if (is_convert) {
+    if (fuse_prologue_converts) {
       fused = builder.AddInstruction(
           original->CloneWithNewOperands(original->shape(), {fused_param}));
       fused_hlo_map[original] = fused;

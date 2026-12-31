@@ -43,9 +43,15 @@ struct CudnnTensorLayout {
 };
 
 // Returns whether cuDNN supports convert between src_type and dst_type
-// on the given GPU device / compute capability.
+// on the given GPU compute capability.
 bool IsCuDnnConvertSupported(PrimitiveType src_type, PrimitiveType dst_type,
-                             const se::DeviceDescription& device_info);
+                             const se::GpuComputeCapability& gpu_version);
+
+// Returns whether both operands of the convolution are converts from the same
+// FP8 type that can be fused into it, in which case cuDNN sees an FP8
+// convolution. Such a convolution must use the NHWC layout.
+bool HasFusibleFp8Converts(const HloInstruction& conv,
+                           const se::GpuComputeCapability& gpu_version);
 
 // Returns true if hlo is a scalar f32 reduce that cuDNN can run as an AMAX
 // reduction: maximum over abs(x) (through bitcasts) with a zero or -inf init.
