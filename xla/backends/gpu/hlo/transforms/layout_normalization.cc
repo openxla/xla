@@ -697,7 +697,23 @@ class LayoutNormalizationVisitor : public DfsHloRewriteVisitor {
         normalized_updates, scatter->to_apply(), normalized_dims,
         scatter->indices_are_sorted(), scatter->unique_indices()));
     SetVisited(*normalized_scatter);
-    auto bc_to_orig = MaybeBitcast(normalized_scatter, scatter->shape());
+
+    HloInstruction* bc_to_orig;
+    if (scatter->shape().IsTuple() &&
+        normalized_scatter->shape() != scatter->shape()) {
+      // Later passes only support array bitcasts, so bitcast each element.
+      std::vector<HloInstruction*> elements;
+      elements.reserve(normalized_operands.size());
+      for (int64_t i = 0; i < normalized_operands.size(); ++i) {
+        ABSL_ASSIGN_OR_RETURN(HloInstruction * element,
+                              MakeGetTupleElementHlo(normalized_scatter, i));
+        elements.push_back(
+            MakeBitcastHlo(element, scatter->shape().tuple_shapes(i)));
+      }
+      bc_to_orig = MaybeMakeTuple(elements);
+    } else {
+      bc_to_orig = MaybeBitcast(normalized_scatter, scatter->shape());
+    }
     ABSL_RETURN_IF_ERROR(ReplaceInstruction(scatter, bc_to_orig));
     return absl::OkStatus();
   }

@@ -953,6 +953,11 @@ ENTRY main.17 {
   CheckLayoutNormalization(hlo, R"(
 // CHECK: scatter({{.*}}),
 // CHECK-SAME: update_window_dims={4,0,1,2,5}, inserted_window_dims={}, scatter_dims_to_operand_dims={4,0}, index_vector_dim=1, to_apply=%region_0.10
+// CHECK-DAG: [[GTE0:%[^ ]+]] = s16[3,2,2,14,16]{4,3,2,1,0} get-tuple-element({{.*}}), index=0
+// CHECK-DAG: [[GTE1:%[^ ]+]] = s16[3,2,2,14,16]{4,3,2,1,0} get-tuple-element({{.*}}), index=1
+// CHECK-DAG: [[BITCAST0:%[^ ]+]] = s16[16,3,2,2,14]{0,4,3,2,1} bitcast([[GTE0]])
+// CHECK-DAG: [[BITCAST1:%[^ ]+]] = s16[16,3,2,2,14]{0,4,3,2,1} bitcast([[GTE1]])
+// CHECK: ROOT {{.*}} tuple([[BITCAST0]], [[BITCAST1]])
 )",
                            // Run the ScatterSimplifier afterwards, otherwise
                            // the verifier will complain!
