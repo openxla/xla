@@ -1429,9 +1429,9 @@ ENTRY main {
                          ParseAndReturnVerifiedModule(kHlo, config));
     Literal input = LiteralUtil::CreateFull<int8_t>({1, 3, 3, 128}, 127);
     Literal filter = LiteralUtil::CreateFull<int8_t>({4, 3, 3, 128}, 127);
-    // 127 * 127 * 9 * 128 = 18,580,608 > 2^24 (not exactly representable as
-    // f32 if +1).
-    input.Set<int8_t>({0, 0, 0, 0}, -127);
+    // 127 * 127 * 9 * 128 - 127 = 18,580,481 (odd and > 2^24, so not exactly
+    // representable in f32).
+    input.Set<int8_t>({0, 0, 0, 0}, 126);
     EXPECT_TRUE(RunAndCompare(std::move(module), {&input, &filter},
                               ErrorSpec{/*aabs=*/0, /*arel=*/0}))
         << "2D 3x3 large exact INT32 failed";
