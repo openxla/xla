@@ -937,6 +937,23 @@ TEST(PjRtCApiClientTest, WrapClientAroundCApi) {
   EXPECT_EQ(client->platform_id(), xla::CpuId());
 }
 
+TEST(PjRtCApiClientTest, WrapClientAroundCApiZeroInitializesKvCallbacks) {
+  PJRT_Api custom_api = *::pjrt::cpu_plugin::GetCpuPjrtApi();
+  custom_api.PJRT_Client_Create =
+      [](PJRT_Client_Create_Args* args) -> PJRT_Error* {
+    EXPECT_EQ(args->kv_get_callback, nullptr);
+    EXPECT_EQ(args->kv_get_user_arg, nullptr);
+    EXPECT_EQ(args->kv_try_get_callback, nullptr);
+    EXPECT_EQ(args->kv_try_get_user_arg, nullptr);
+    EXPECT_EQ(args->kv_put_callback, nullptr);
+    EXPECT_EQ(args->kv_put_user_arg, nullptr);
+    return ::pjrt::cpu_plugin::GetCpuPjrtApi()->PJRT_Client_Create(args);
+  };
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       WrapClientAroundCApi(&custom_api));
+  EXPECT_EQ(client->platform_name(), xla::CpuName());
+}
+
 // User-defined data type to be passed to FFI handler via the execute context
 // side channel.
 struct MemsetValue {
