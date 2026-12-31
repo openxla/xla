@@ -6132,7 +6132,8 @@ absl::Status HloEvaluator::HandleScan(const HloInstruction* hlo) {
         GetEvaluatedLiteralFor(scan->operand(num_inputs + i)).Clone();
     const Shape& param_shape =
         to_apply->parameter_instruction(num_inputs + i)->shape();
-    if (param_shape.has_layout() && !ShapeUtil::Equal(init.shape(), param_shape)) {
+    if (param_shape.has_layout() &&
+        !ShapeUtil::Equal(init.shape(), param_shape)) {
       init = init.Relayout(param_shape);
     }
     carries.push_back(std::move(init));
