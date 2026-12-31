@@ -106,15 +106,20 @@ class CopyRemover {
   void RemoveCopyValue(ValueNode* copy_node, ValueNode* operand_node);
   bool LiveRangeBefore(const ValueNode& a, const ValueNode& b);
   void SpliceAfter(ValueNode* head, ValueNode* insert_after);
+  // Returns true if `use` (from `use_node`) and `value` can share a buffer when
+  // executing at the same instruction (or async wrapper) after eliding `copy`.
+  bool CanShareSameInstructionBuffer(const HloInstruction* copy,
+                                     const ValueNode* use_node,
+                                     const HloUse& use,
+                                     const HloValue& value) const;
+  // Returns true if merging the live ranges containing `src` and `dest` while
+  // removing `copy` leaves any instruction or async wrapper sharing an operand
+  // and output buffer that cannot be executed in place.
+  bool HasIllegalSameInstructionSharing(const HloInstruction* copy,
+                                        const ValueNode* src,
+                                        const ValueNode* dest) const;
   bool ValuesInterfere(const ValueNode* src, const ValueNode* dest,
-                       bool dest_spliced_into_src);
-  // Returns true if merging `use_range` and `def_range` (while removing `copy`)
-  // leaves any remaining instruction both reading a value in `use_range` and
-  // defining a value in `def_range` whose operand and output buffers cannot be
-  // shared.
-  bool HasUnshareableUseDef(const ValueNode* use_range,
-                            const ValueNode* def_range,
-                            const HloInstruction* copy) const;
+                       bool dest_spliced_into_src, HloInstruction* elided_copy);
   void ForEachValueInRange(
       const ValueNode* start,
       absl::FunctionRef<void(const ValueNode*)> visitor) const;
