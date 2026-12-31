@@ -46,16 +46,30 @@ func.func @direct_and_explicit(%x: vector<8xf64>) -> (vector<8xbf16>, vector<8xb
 func.func @wide(%v: vector<4xi32>, %u: i64) -> (vector<4xbf16>, bf16, f32) {
   // CHECK-LABEL: func.func @wide
   // CHECK-NOT: math.ctlz
-  // CHECK: arith.select
   // CHECK: arith.sitofp {{.*}} : vector<4xi32> to vector<4xf32>
   // CHECK: arith.bitcast {{.*}} : vector<4xf32> to vector<4xi32>
   // CHECK: arith.bitcast {{.*}} : vector<4xi16> to vector<4xbf16>
   // CHECK-NOT: math.ctlz
-  // CHECK: arith.uitofp {{.*}} : i64 to f64
+  // CHECK: arith.sitofp {{.*}} : i64 to f32
   // CHECK: arith.bitcast {{.*}} : i16 to bf16
   // CHECK: arith.uitofp {{.*}} : i64 to f32
   %0 = arith.sitofp %v : vector<4xi32> to vector<4xbf16>
   %1 = arith.uitofp %u : i64 to bf16
   %2 = arith.uitofp %u : i64 to f32
   return %0, %1, %2 : vector<4xbf16>, bf16, f32
+}
+
+// -----
+
+func.func @signed64(%x: vector<8xi64>) -> vector<8xbf16> {
+  // CHECK-LABEL: func.func @signed64
+  // CHECK: arith.sitofp {{.*}} : vector<8xi64> to vector<8xf32>
+  // CHECK: vector.bitcast {{.*}} : vector<8xi32> to vector<16xi16>
+  // CHECK: arith.cmpi eq
+  // CHECK: vector.reduction <or>
+  // CHECK: scf.if
+  // CHECK: arith.shrui {{.*}} : vector<8xi64>
+  // CHECK: arith.bitcast {{.*}} : vector<8xi16> to vector<8xbf16>
+  %r = arith.sitofp %x : vector<8xi64> to vector<8xbf16>
+  return %r : vector<8xbf16>
 }

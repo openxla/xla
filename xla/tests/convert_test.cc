@@ -194,6 +194,9 @@ TEST_F(ConvertTest, CpuBF16AsRootResult) {
         bfloat16(0x1.02p0f));
   check(LiteralUtil::CreateR1<int32_t>({16842753, 16973823}),
         bfloat16(0x1.02p24f));
+  constexpr int64_t mid = int64_t{257} << 54;
+  check(LiteralUtil::CreateR1<int64_t>({mid + 1, mid + (int64_t{1} << 55) - 1}),
+        bfloat16(0x1.02p62f));
 }
 
 TEST_F(ConvertTest, CpuF64ToBF16RoundsOnce) {

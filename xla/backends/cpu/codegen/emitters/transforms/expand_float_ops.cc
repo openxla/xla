@@ -22,12 +22,15 @@ limitations under the License.
 #include "mlir/Dialect/Arith/IR/ArithAttributes.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Math/IR/Math.h"  // IWYU pragma: keep
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributeInterfaces.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Diagnostics.h"
+#include "mlir/IR/DialectRegistry.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "mlir/IR/Types.h"
@@ -149,72 +152,80 @@ struct RewriteF64ToBF16 : public mlir::OpRewritePattern<ma::TruncFOp> {
 mlir::Value EmitWideIntegerToBF16(mlir::ImplicitLocOpBuilder& b,
                                   mlir::Value input, bool is_signed,
                                   mlir::Type dst_ty) {
-  auto int_ty = mlir::cast<mlir::IntegerType>(
-      mlir::getElementTypeOrSelf(input.getType()));
-  int width = int_ty.getWidth();
-  auto c = [&](int64_t n) {
-    return GetConst(b, input.getType(), b.getIntegerAttr(int_ty, n));
-  };
-  auto zero = c(0);
-  auto one = c(1);
+  using mlir::Value;
   auto shaped = [&](mlir::Type element) -> mlir::Type {
-    if (auto ty = mlir::dyn_cast<mlir::ShapedType>(dst_ty))
-      return ty.clone(element);
+    if (auto vec = mlir::dyn_cast<mlir::VectorType>(dst_ty))
+      return vec.clone(element);
     return element;
   };
-  auto pack = [&](mlir::Value word) -> mlir::Value {
-    return ma::BitcastOp::create(
-        b, dst_ty, ma::TruncIOp::create(b, shaped(b.getI16Type()), word));
+  auto i32 = shaped(b.getI32Type());
+  auto f32 = shaped(b.getF32Type());
+  auto c = [&](int n) { return GetConst(b, i32, b.getI32IntegerAttr(n)); };
+  auto ty = input.getType();
+  int width = mlir::getElementTypeOrSelf(ty).getIntOrFloatBitWidth();
+  auto widen = [&](Value x) -> Value {
+    if (width == 32) return x;
+    return ma::ExtUIOp::create(b, ty, x);
   };
-  // Use an exactly representable intermediate. Above 2^p, where p is the
-  // intermediate precision, every BF16 midpoint is a multiple of 2^(p-8).
-  // This is at least twice the grid spacing G = 2^(width-p). Leave grid
-  // points alone and move other integers to the odd multiple of G inside
-  // the same 2G interval. This cannot create or cross a midpoint.
-  const int precision = width == 32 ? 24 : 53;
-  const int64_t grid = int64_t{1} << (width - precision);
-  auto mag = input;
-  mlir::Value negative;
-  if (is_signed) {
-    // Modular negation gives the unsigned magnitude even for INT_MIN.
-    negative = ma::CmpIOp::create(b, ma::CmpIPredicate::slt, input, zero);
-    mag = ma::SelectOp::create(b, negative, ma::SubIOp::create(b, zero, input),
-                               input);
+  // This projection is monotone and fixes every BF16 midpoint. In the
+  // unsigned upper half, the signed distance to 2^width is exact in
+  // f32 at each midpoint, so adding the offset restores it exactly.
+  Value fp = ma::SIToFPOp::create(b, f32, input);
+  if (!is_signed) {
+    Value negative =
+        ma::CmpIOp::create(b, ma::CmpIPredicate::slt, input, widen(c(0)));
+    Value offset =
+        GetConst(b, f32, b.getF32FloatAttr(width == 32 ? 0x1p32f : 0x1p64f));
+    fp = ma::SelectOp::create(b, negative, ma::AddFOp::create(b, fp, offset),
+                              fp);
   }
-  auto low = ma::AndIOp::create(b, input, c(grid - 1));
-  auto discarded = ma::CmpIOp::create(b, ma::CmpIPredicate::ne, low, zero);
-  auto large = ma::CmpIOp::create(b, ma::CmpIPredicate::uge, mag,
-                                  c(int64_t{1} << precision));
-  auto odd =
-      ma::OrIOp::create(b, ma::AndIOp::create(b, input, c(-grid)), c(grid));
-  auto exact = ma::SelectOp::create(b, ma::AndIOp::create(b, discarded, large),
-                                    odd, input);
-  auto fp_ty = width == 32 ? shaped(b.getF32Type()) : shaped(b.getF64Type());
-  mlir::Value fp;
-  if (is_signed) {
-    fp = ma::SIToFPOp::create(b, fp_ty, exact);
+  Value raw = ma::BitcastOp::create(b, i32, fp);
+  // Only a projected midpoint can lose the original side. Elsewhere
+  // adding either 0x7fff or 0x8000 produces the same high word.
+  Value biased = ma::AddIOp::create(b, raw, c(0x7fff));
+  auto repair = [&]() -> Value {
+    // The midpoint is an odd multiple of 2^k with k = exponent - 8.
+    // Projection error is below 2^k, so bit k distinguishes the
+    // two sides. Subtract one to round an exact tie down for even
+    // lower neighbors. Mask the shift on all other lanes.
+    Value exponent = ma::ShRUIOp::create(b, raw, c(23));
+    Value k = ma::AndIOp::create(b, ma::SubIOp::create(b, exponent, c(127 + 8)),
+                                 c(width - 1));
+    Value high = ma::ShRUIOp::create(b, raw, c(16));
+    Value even = ma::AndIOp::create(b, ma::XOrIOp::create(b, high, c(1)), c(1));
+    Value mag = input;
+    if (is_signed) mag = mlir::math::AbsIOp::create(b, input);
+    Value adjusted = ma::SubIOp::create(b, mag, widen(even));
+    Value shifted = ma::ShRUIOp::create(b, adjusted, widen(k));
+    if (width == 64) shifted = ma::TruncIOp::create(b, i32, shifted);
+    return ma::AddIOp::create(b, biased, ma::AndIOp::create(b, shifted, c(1)));
+  };
+  Value result;
+  if (auto vec = mlir::dyn_cast<mlir::VectorType>(dst_ty);
+      vec && vec.getRank() == 1) {
+    // Compare both halves at once. The high half cannot be 0x8000:
+    // no integer projects to negative zero or a subnormal.
+    auto halves = mlir::VectorType::get({2 * vec.getDimSize(0)}, b.getI16Type(),
+                                        vec.getScalableDims());
+    Value words = mlir::vector::BitCastOp::create(b, halves, raw);
+    Value tie =
+        ma::CmpIOp::create(b, ma::CmpIPredicate::eq, words,
+                           GetConst(b, halves, b.getI16IntegerAttr(-32768)));
+    Value any = mlir::vector::ReductionOp::create(
+        b, mlir::vector::CombiningKind::OR, tie);
+    auto branch = mlir::scf::IfOp::create(b, mlir::TypeRange{i32}, any, true);
+    mlir::OpBuilder::InsertionGuard guard(b);
+    b.setInsertionPointToStart(&branch.getThenRegion().front());
+    mlir::scf::YieldOp::create(b, repair());
+    b.setInsertionPointToStart(&branch.getElseRegion().front());
+    mlir::scf::YieldOp::create(b, biased);
+    result = branch.getResult(0);
   } else {
-    fp = ma::UIToFPOp::create(b, fp_ty, exact);
+    result = repair();
   }
-  auto bits = ma::BitcastOp::create(b, input.getType(), fp);
-  const int shift = precision - 8;
-  auto lsb = ma::AndIOp::create(b, ma::ShRUIOp::create(b, bits, c(shift)), one);
-  auto bias = ma::AddIOp::create(b, lsb, c((int64_t{1} << (shift - 1)) - 1));
-  mlir::Value rounded =
-      ma::ShRUIOp::create(b, ma::AddIOp::create(b, bits, bias), c(shift));
-  if (width == 64) {
-    // Truncation drops the binary64 sign bit. Restore it while rebiasing
-    // nonzero exponents from 1023 to 127. Zero needs no adjustment.
-    mlir::Value adjust = c(-(896 << 7));
-    if (is_signed) {
-      adjust =
-          ma::SelectOp::create(b, negative, c(0x8000 - (896 << 7)), adjust);
-    }
-    auto nonzero = ma::CmpIOp::create(b, ma::CmpIPredicate::ne, input, zero);
-    rounded = ma::AddIOp::create(
-        b, rounded, ma::SelectOp::create(b, nonzero, adjust, zero));
-  }
-  return pack(rounded);
+  Value word = ma::ShRUIOp::create(b, result, c(16));
+  return ma::BitcastOp::create(
+      b, dst_ty, ma::TruncIOp::create(b, shaped(b.getI16Type()), word));
 }
 
 template <typename Op, bool IsSigned>
@@ -312,6 +323,11 @@ class ExpandFloatOpsPass
     : public impl::ExpandFloatOpsPassBase<ExpandFloatOpsPass> {
  public:
   using ExpandFloatOpsPassBase::ExpandFloatOpsPassBase;
+
+  void getDependentDialects(mlir::DialectRegistry& registry) const override {
+    ExpandFloatOpsPassBase::getDependentDialects(registry);
+    registry.insert<mlir::scf::SCFDialect, mlir::vector::VectorDialect>();
+  }
 
   void runOnOperation() override {
     mlir::RewritePatternSet patterns(&getContext());
