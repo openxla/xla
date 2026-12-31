@@ -23,6 +23,7 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_abi_version_extension.h"
 #include "xla/pjrt/pjrt_abi_version.h"
+#include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/proto/pjrt_abi_version.pb.h"
 
 namespace pjrt {
@@ -45,6 +46,15 @@ PJRT_Error* CommonExecutableAbiVersionFromProto(
         from_proto,
     PJRT_ExecutableAbiVersion_FromProto_Args* args);
 
+// Validates args and delegates to `get_target_abi_version` with nullptr or the
+// unwrapped PjRtTopologyDescription.
+PJRT_Error* CommonPluginTargetRuntimeAbiVersion(
+    absl::FunctionRef<
+        absl::StatusOr<std::unique_ptr<xla::PjRtRuntimeAbiVersion>>(
+            const xla::PjRtTopologyDescription*)>
+        get_target_abi_version,
+    PJRT_Plugin_TargetRuntimeAbiVersion_Args* args);
+
 // Creates a PJRT_AbiVersion_Extension that provides a reasonable default
 // implementation for most functions based on PjrtRuntimeAbiVersion and
 // PjRtExecutableAbiVersion. The user still needs to provide
@@ -53,7 +63,9 @@ PJRT_Error* CommonExecutableAbiVersionFromProto(
 PJRT_AbiVersion_Extension CreateAbiVersionExtension(
     PJRT_RuntimeAbiVersion_FromProto* runtime_abi_version_from_proto,
     PJRT_ExecutableAbiVersion_FromProto* executable_abi_version_from_proto,
-    PJRT_Extension_Base* next = nullptr);
+    PJRT_Extension_Base* next = nullptr,
+    PJRT_Plugin_TargetRuntimeAbiVersion* plugin_target_runtime_abi_version =
+        nullptr);
 
 }  // namespace pjrt
 
