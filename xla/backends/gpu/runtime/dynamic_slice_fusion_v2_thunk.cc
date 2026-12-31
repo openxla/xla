@@ -28,6 +28,7 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/container/btree_set.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -59,6 +60,20 @@ limitations under the License.
 namespace xla::gpu {
 
 using Offset = DynamicSliceFusion::Offset;
+
+namespace {
+
+// Tracks DynamicSliceFusionV2Thunk instances recorded directly into a parent
+// command buffer (instead of via a moved child graph) so updates reuse the
+// same inlined recording and repeated creates in the same command buffer fall
+// back to a child command buffer without colliding on RecordId(0).
+struct InlinedDynamicSliceCommands : se::CommandBuffer::Resource {
+  absl::flat_hash_map<const DynamicSliceFusionV2Thunk*,
+                      const se::CommandBuffer::Command*>
+      commands;
+};
+
+}  // namespace
 
 //===----------------------------------------------------------------------===//
 // Helpers
@@ -422,7 +437,55 @@ DynamicSliceFusionV2Thunk::Record(const Thunk::ExecuteParams& execute_params,
                                                          embedded_allocs);
   };
 
+  auto run_inlined = [&](auto&& fn) {
+    std::vector<se::DeviceAddressBase> buffers = BuildDynamicSliceBuffers(
+        *execute_params.buffer_allocations, IsInsideWhileLoopNest());
+    BufferAllocations embedded_allocs(
+        buffers, execute_params.buffer_allocations->device_ordinal(),
+        execute_params.buffer_allocations->memory_allocator());
+    Thunk::ExecuteParams params = create_params(embedded_allocs);
+    params.persistent_alloc_indices = std::nullopt;
+    Command::RecordParams child_params = child_record_params();
+    return fn(params, child_params);
+  };
+
+  const bool can_inline = command_executor_->size() == 1 &&
+                          !HasLoopDependentOffsets() &&
+                          IsInsideWhileLoopNest().empty();
+
   if (auto* create = std::get_if<RecordCreate>(&record_action)) {
+    if (can_inline) {
+      auto* inlined =
+          command_buffer->GetOrConstructResource<InlinedDynamicSliceCommands>();
+      if (!inlined->commands.contains(this)) {
+        ABSL_ASSIGN_OR_RETURN(
+            std::vector<const se::CommandBuffer::Command*> sinks,
+            run_inlined([&](const Thunk::ExecuteParams& params,
+                            const Command::RecordParams& child_params) {
+              return command_executor_->RecordCreate(
+                  params, child_params, command_buffer, create->dependencies);
+            }));
+        // When the single embedded command is a no-op (returns nullptr),
+        // CommandExecutor::RecordCreate returns the incoming dependencies so
+        // callers can forward them. Return nullptr so the parent executor
+        // forwards `create->dependencies` directly.
+        const se::CommandBuffer::Command* sink = nullptr;
+        if (sinks.size() == 1 &&
+            !absl::c_linear_search(create->dependencies, sinks[0])) {
+          sink = sinks[0];
+        } else if (absl::c_any_of(
+                       sinks, [&](const se::CommandBuffer::Command* s) {
+                         return !absl::c_linear_search(create->dependencies, s);
+                       })) {
+          return Internal(
+              "Expected at most one sink command when inlining "
+              "DynamicSliceFusionV2Thunk, got %d",
+              sinks.size());
+        }
+        inlined->commands.emplace(this, sink);
+        return sink;
+      }
+    }
     return command_buffer->CreateChildCommand(
         [&, this](se::CommandBuffer* child_command_buffer) -> absl::Status {
           std::vector<se::DeviceAddressBase> buffers = BuildDynamicSliceBuffers(
@@ -441,6 +504,19 @@ DynamicSliceFusionV2Thunk::Record(const Thunk::ExecuteParams& execute_params,
   }
 
   if (auto* update = std::get_if<RecordUpdate>(&record_action)) {
+    if (auto* inlined =
+            command_buffer->GetOrNullResource<InlinedDynamicSliceCommands>()) {
+      auto it = inlined->commands.find(this);
+      if (it != inlined->commands.end() && it->second == update->command) {
+        ABSL_RETURN_IF_ERROR(
+            run_inlined([&](const Thunk::ExecuteParams& params,
+                            const Command::RecordParams& child_params) {
+              return command_executor_->RecordUpdate(params, child_params,
+                                                     command_buffer);
+            }));
+        return update->command;
+      }
+    }
     ABSL_RETURN_IF_ERROR(command_buffer->UpdateChildCommand(
         update->command,
         [&, this](se::CommandBuffer* child_command_buffer) -> absl::Status {
