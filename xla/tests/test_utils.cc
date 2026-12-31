@@ -50,6 +50,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
+#include "third_party/gloop/util/gtl/c_memcpy.h"
 #include "tsl/platform/fingerprint.h"
 #include "tsl/platform/path.h"
 #include "xla/hlo/analysis/hlo_dataflow_analysis.h"
@@ -428,7 +429,7 @@ class FakeArgumentCache {
     }
 
     std::string header(static_cast<size_t>(kPayloadOffset), '\0');
-    std::memcpy(header.data(), kFileMagic.data(), kFileMagic.size());
+    gtl::c_memcpy(header, kFileMagic);
     const uint64_t version = kFormatVersion;
     const uint64_t payload_bytes = static_cast<uint64_t>(bytes);
     std::memcpy(header.data() + kHeaderVersionOffset, &version,
