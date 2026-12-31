@@ -255,6 +255,7 @@ xla_cc_test(
     srcs = ["ragged_dot_utils_test.cc"],
     deps = [
         ":ragged_dot_utils",
+        "//third_party/gloop/util/task:status_matchers",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor/cuda:cuda_compute_capability",
@@ -285,6 +286,7 @@ xla_cc_test(
     srcs = ["fingerprint_utils_test.cc"],
     deps = [
         ":fingerprint_utils",
+        "//third_party/gloop/util/task:status_matchers",
         "//xla/backends/gpu/core:backend_configs_proto_cc",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
@@ -314,6 +316,7 @@ xla_cc_test(
     srcs = ["hlo_utils_test.cc"],
     deps = [
         ":hlo_utils",
+        "//third_party/gloop/util/task:status_matchers",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "//xla/tsl/platform:statusor",
