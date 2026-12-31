@@ -294,11 +294,22 @@ bool CanRemoveInstruction(
   return true;
 }
 
+// Returns the fusion that calls `computation` if its output_operand_aliasing,
+// which names operands by number, must follow parameter removals; else null.
+HloInstruction* GetAliasedFusion(const HloComputation* computation) {
+  HloInstruction* fusion = computation->FusionInstruction();
+  return fusion != nullptr && !fusion->output_operand_aliasing().empty()
+             ? fusion
+             : nullptr;
+}
+
 absl::StatusOr<bool> RemoveDeadRoots(
     HloComputation* computation, bool remove_cross_partition_collective_ops,
     const std::function<std::vector<HloInstruction*>(const HloComputation*)>&
         computation_callers) {
   bool changed = false;
+  // RemoveDeadParameters renumbers the aliasing, so leave parameters to it.
+  const bool keep_parameters = GetAliasedFusion(computation) != nullptr;
   auto post_order = computation->MakeInstructionPostOrder();
   for (auto it = post_order.rbegin(); it != post_order.rend(); ++it) {
     HloInstruction* instruction = *it;
@@ -309,10 +320,15 @@ absl::StatusOr<bool> RemoveDeadRoots(
     }
     VLOG(1) << "Removing dead root " << instruction->ToString()
             << " and its unused operands";
-    ABSL_RETURN_IF_ERROR(computation->RemoveInstructionAndUnusedOperands(
-        instruction, /*cleanup=*/std::nullopt,
-        /*ignore_control_dependencies=*/false,
-        /*computation_callers=*/computation_callers));
+    if (keep_parameters) {
+      // The reverse post order visits the operands this leaves dead.
+      ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(instruction));
+    } else {
+      ABSL_RETURN_IF_ERROR(computation->RemoveInstructionAndUnusedOperands(
+          instruction, /*cleanup=*/std::nullopt,
+          /*ignore_control_dependencies=*/false,
+          /*computation_callers=*/computation_callers));
+    }
     changed = true;
   }
   return changed;
@@ -342,6 +358,7 @@ absl::StatusOr<bool> RemoveDeadParameters(
         computation_callers,
     bool remove_dead_parameters_from_entry_computation) {
   bool changed = false;
+  HloInstruction* aliased_fusion = GetAliasedFusion(computation);
   bool update_entry_computation_layout =
       computation->IsEntryComputation() &&
       remove_dead_parameters_from_entry_computation;
@@ -361,11 +378,32 @@ absl::StatusOr<bool> RemoveDeadParameters(
               << " and its unused operands";
       int64_t num_parameters = computation->num_parameters();
       int64_t parameter_number = parameter->parameter_number();
+      int64_t num_fusion_operands = 0;
+      if (aliased_fusion != nullptr) {
+        // An aliased operand provides the output's buffer even if unread.
+        if (absl::c_any_of(aliased_fusion->output_operand_aliasing(),
+                           [&](const auto& alias) {
+                             return alias.second.first == parameter_number;
+                           })) {
+          continue;
+        }
+        num_fusion_operands = aliased_fusion->operand_count();
+      }
       ABSL_RETURN_IF_ERROR(computation->RemoveInstructionAndUnusedOperands(
           parameter, /*cleanup=*/std::nullopt,
           /*ignore_control_dependencies=*/false,
           /*computation_callers=*/computation_callers,
           remove_dead_parameters_from_entry_computation));
+      if (aliased_fusion != nullptr &&
+          aliased_fusion->operand_count() < num_fusion_operands) {
+        auto aliasing = aliased_fusion->output_operand_aliasing();
+        for (auto& [output_index, operand] : aliasing) {
+          if (operand.first > parameter_number) {
+            --operand.first;
+          }
+        }
+        aliased_fusion->set_output_to_operand_aliasing(std::move(aliasing));
+      }
       if (computation->num_parameters() < num_parameters) {
         changed = true;
         if (update_entry_computation_layout) {

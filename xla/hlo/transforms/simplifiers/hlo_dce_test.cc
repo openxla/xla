@@ -977,6 +977,44 @@ ENTRY main {
   EXPECT_EQ(called_computation->parameter_instructions().size(), 1);
 }
 
+// output_to_operand_aliasing names operands by number, so it must follow the
+// aliased parameter when dead parameters before it are removed.
+TEST_F(HloDceTest, RemoveDeadParametersOfAliasedFusionRenumbersAliasing) {
+  constexpr absl::string_view kHlo = R"(
+HloModule main
+
+fused {
+  p0 = f32[8] parameter(0)
+  p1 = f32[8] parameter(1)
+  dead = f32[8] negate(p1)
+  p2 = f32[8] parameter(2)
+  add = f32[8] add(p2, p2)
+  ROOT t = (f32[8], f32[8]) tuple(add, p2)
+}
+
+ENTRY main {
+  a = f32[8] parameter(0)
+  b = f32[8] parameter(1)
+  c = f32[8] parameter(2)
+  ROOT fusion = (f32[8], f32[8]) fusion(a, b, c), kind=kLoop,
+    output_to_operand_aliasing={{1}: (2, {})}, calls=fused
+})";
+  // The verifier rejects dead instructions in a fusion.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kHlo));
+  HloDCE dce;
+  ASSERT_OK_AND_ASSIGN(bool changed, dce.Run(module.get()));
+  EXPECT_TRUE(changed);
+  ASSERT_OK(verifier().Run(module.get()).status());
+  const HloInstruction* fusion =
+      module->entry_computation()->root_instruction();
+  ASSERT_EQ(fusion->operand_count(), 1);
+  EXPECT_EQ(fusion->operand(0),
+            module->entry_computation()->parameter_instruction(2));
+  ASSERT_EQ(fusion->output_operand_aliasing().size(), 1);
+  EXPECT_EQ(fusion->output_operand_aliasing()[0].second.first, 0);
+}
+
 TEST_F(HloDceTest, UnusedAsyncParameter) {
   constexpr absl::string_view kHlo = R"(
 HloModule main
