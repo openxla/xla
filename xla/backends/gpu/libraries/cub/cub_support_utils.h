@@ -43,9 +43,6 @@ inline constexpr absl::string_view kCubDeviceRadixSortKeysTarget =
 
 bool IsCubDeviceRadixSortNoScratchSize(const HloInstruction& hlo);
 
-inline constexpr absl::string_view kCubDeviceScanUnassignedScratchSizeTarget =
-    "xla.gpu.ext.cub_scan_unassigned_scratch_size";
-
 inline constexpr absl::string_view kCubDeviceScanTarget =
     "xla.gpu.ext.cub_scan";
 
