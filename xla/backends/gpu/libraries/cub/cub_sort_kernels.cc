@@ -133,7 +133,7 @@ absl::StatusOr<internal::CubSortTypeKernelRefs> GetTypeKernelRefs(
 
 absl::StatusOr<stream_executor::KernelLoaderSpec> LoadCubinSpec(
     internal::KernelHostRef ref,
-    const stream_executor::CudaComputeCapability& compute_capability) {
+    const stream_executor::DeviceCudaComputeCapability& compute_capability) {
   absl::StatusOr<stream_executor::cuda::CudaRuntimeKernel> cubin_kernel =
       stream_executor::cuda::FindCudaRuntimeKernel(ref.host_fun,
                                                    compute_capability);
@@ -164,7 +164,7 @@ absl::StatusOr<stream_executor::KernelLoaderSpec> LoadCubinSpec(
 absl::StatusOr<std::optional<stream_executor::cuda::CudaKernelFuncAttributes>>
 LoadFuncAttributes(
     internal::KernelHostRef ref,
-    const stream_executor::CudaComputeCapability& compute_capability) {
+    const stream_executor::DeviceCudaComputeCapability& compute_capability) {
   absl::StatusOr<stream_executor::cuda::CudaKernelFuncAttributes> attrs =
       stream_executor::cuda::FindCudaRuntimeKernelFuncAttributes(
           ref.host_fun, compute_capability);
@@ -172,15 +172,14 @@ LoadFuncAttributes(
     ABSL_RETURN_IF_ERROR(attrs.status());
     return *attrs;
   }
-  // Fall back to the minor-0 accelerated CUBIN of the same major architecture
-  // (e.g. sm_100a for sm_103a / sm_107) for occupancy attributes.
-  const stream_executor::CudaComputeCapability base_accel(
-      compute_capability.major, 0,
-      stream_executor::CudaComputeCapability::FeatureExtension::
-          kAcceleratedFeatures);
-  if (compute_capability != base_accel) {
+  // Fall back to the minor-0 CUBIN of the same major architecture (for example,
+  // sm_100a for sm_103 / sm_107) for occupancy attributes; FindCubinForArch
+  // prefers sm_X0a over sm_X0f / sm_X0 on device (major, 0).
+  if (compute_capability.minor != 0) {
+    const stream_executor::DeviceCudaComputeCapability base_device(
+        compute_capability.major, 0);
     attrs = stream_executor::cuda::FindCudaRuntimeKernelFuncAttributes(
-        ref.host_fun, base_accel);
+        ref.host_fun, base_device);
     if (!absl::IsNotFound(attrs.status())) {
       ABSL_RETURN_IF_ERROR(attrs.status());
       return *attrs;
@@ -210,13 +209,13 @@ namespace internal {
 // the host planner's block geometry and cause launch failures or corruption.
 absl::Status ValidateFatbinFallbackPolicyTier(
     absl::Span<const uint8_t> fatbin,
-    const stream_executor::CudaComputeCapability& compute_capability) {
+    const stream_executor::DeviceCudaComputeCapability& compute_capability) {
   if (compute_capability.major < 5) {
     return absl::FailedPreconditionError(
         absl::StrCat("CUDA CUB sort requires SM >= 5.0, got ",
                      compute_capability.ToString()));
   }
-  absl::StatusOr<std::vector<stream_executor::CudaComputeCapability>>
+  absl::StatusOr<std::vector<stream_executor::TargetCudaComputeCapability>>
       cubin_archs = stream_executor::cuda::ParseFatbinCubinArchs(fatbin);
   if (absl::IsInvalidArgument(cubin_archs.status())) {
     return absl::FailedPreconditionError(
@@ -225,55 +224,60 @@ absl::Status ValidateFatbinFallbackPolicyTier(
                      cubin_archs.status().message()));
   }
   ABSL_RETURN_IF_ERROR(cubin_archs.status());
-  absl::StatusOr<std::vector<stream_executor::CudaComputeCapability>>
+  absl::StatusOr<std::vector<stream_executor::TargetCudaComputeCapability>>
       ptx_archs = stream_executor::cuda::ParseFatbinPtxArchs(fatbin);
   // `fatbin` was already validated as a container above.
   ABSL_RETURN_IF_ERROR(ptx_archs.status());
 
-  // `CanRunOn` enforces matching major version, which guarantees a compatible
-  // CUBIN's compiled policy tier matches
+  // `CanRunSassOn` enforces matching major version, which guarantees a
+  // compatible CUBIN's compiled policy tier matches
   // `CanonicalCubSortPolicySmVersion(compute_capability.major)`.
   bool has_compatible_cubin = false;
-  for (const stream_executor::CudaComputeCapability& cubin_cc : *cubin_archs) {
-    if (stream_executor::cuda::CanRunOn(cubin_cc, compute_capability)) {
+  for (const stream_executor::TargetCudaComputeCapability& cubin_cc :
+       *cubin_archs) {
+    if (cubin_cc.CanRunSassOn(compute_capability)) {
       has_compatible_cubin = true;
       break;
     }
   }
 
-  std::optional<stream_executor::CudaComputeCapability> best_ptx_cc;
+  std::optional<stream_executor::TargetCudaComputeCapability> best_ptx_cc;
   std::vector<std::string> found_ptx_archs;
   found_ptx_archs.reserve(ptx_archs->size());
-  for (const stream_executor::CudaComputeCapability& ptx_cc : *ptx_archs) {
+  for (const stream_executor::TargetCudaComputeCapability& ptx_cc :
+       *ptx_archs) {
     found_ptx_archs.push_back(ptx_cc.GetPtxAsTargetName(
-        stream_executor::CudaComputeCapability::CompileMode::kPtx));
-    if (compute_capability.SupportsAllFeaturesOf(ptx_cc) &&
+        stream_executor::TargetCudaComputeCapability::CompileMode::kPtx));
+    if (ptx_cc.CanRunPtxOn(compute_capability) &&
         (!best_ptx_cc.has_value() ||
-         std::tie(ptx_cc.major, ptx_cc.minor) >
-             std::tie(best_ptx_cc->major, best_ptx_cc->minor))) {
+         std::make_tuple(ptx_cc.major_version(), ptx_cc.minor_version()) >
+             std::make_tuple(best_ptx_cc->major_version(),
+                             best_ptx_cc->minor_version()))) {
       best_ptx_cc = ptx_cc;
     }
   }
 
-  const std::vector<stream_executor::CudaComputeCapability>& cubin_arch_list =
-      *cubin_archs;
+  const std::vector<stream_executor::TargetCudaComputeCapability>&
+      cubin_arch_list = *cubin_archs;
   auto cubin_inventory = [&] {
     return absl::StrJoin(
         cubin_arch_list, ", ",
-        [](std::string* out, const stream_executor::CudaComputeCapability& cc) {
+        [](std::string* out,
+           const stream_executor::TargetCudaComputeCapability& cc) {
           absl::StrAppend(out, cc.GetPtxAsTargetName());
         });
   };
 
   if (best_ptx_cc.has_value()) {
-    const int ptx_tier = CanonicalCubSortPolicySmVersion(best_ptx_cc->major);
+    const int ptx_tier =
+        CanonicalCubSortPolicySmVersion(best_ptx_cc->major_version());
     const int target_tier =
         CanonicalCubSortPolicySmVersion(compute_capability.major);
     if (ptx_tier != target_tier) {
       return absl::FailedPreconditionError(absl::StrCat(
           "Embedded CUB sort fatbinary has JIT-compatible PTX (",
           best_ptx_cc->GetPtxAsTargetName(
-              stream_executor::CudaComputeCapability::CompileMode::kPtx),
+              stream_executor::TargetCudaComputeCapability::CompileMode::kPtx),
           ", policy tier SM", ptx_tier, ") for ", compute_capability.ToString(),
           " that does not match host policy tier SM", target_tier,
           " (embedded CUBIN archs: [", cubin_inventory(), "])"));
@@ -299,7 +303,7 @@ absl::StatusOr<stream_executor::KernelLoaderSpec>
 GetCubSortSingleTileKernelSpec(
     PrimitiveType key_type, std::optional<PrimitiveType> value_type,
     bool descending,
-    const stream_executor::CudaComputeCapability& compute_capability) {
+    const stream_executor::DeviceCudaComputeCapability& compute_capability) {
   const internal::SortDirection direction =
       descending ? internal::SortDirection::kDescending
                  : internal::SortDirection::kAscending;
@@ -311,7 +315,7 @@ GetCubSortSingleTileKernelSpec(
 absl::StatusOr<CubSortOnesweepKernelSpecs> GetCubSortOnesweepKernelSpecs(
     PrimitiveType key_type, std::optional<PrimitiveType> value_type,
     bool descending,
-    const stream_executor::CudaComputeCapability& compute_capability) {
+    const stream_executor::DeviceCudaComputeCapability& compute_capability) {
   const internal::SortDirection direction =
       descending ? internal::SortDirection::kDescending
                  : internal::SortDirection::kAscending;
@@ -354,7 +358,7 @@ absl::StatusOr<CubSortOnesweepKernelSpecs> GetCubSortOnesweepKernelSpecs(
 absl::StatusOr<CubSortSegmentedKernelSpecs> GetCubSortSegmentedKernelSpecs(
     PrimitiveType key_type, std::optional<PrimitiveType> value_type,
     bool descending,
-    const stream_executor::CudaComputeCapability& compute_capability) {
+    const stream_executor::DeviceCudaComputeCapability& compute_capability) {
   const internal::SortDirection direction =
       descending ? internal::SortDirection::kDescending
                  : internal::SortDirection::kAscending;

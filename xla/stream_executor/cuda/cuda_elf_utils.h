@@ -70,22 +70,19 @@ bool IsFatbin(absl::Span<const uint8_t> data);
 // holds for nvcc-produced cubins), or nullopt if the header is inconsistent.
 std::optional<size_t> CudaElfSize(absl::Span<const uint8_t> data);
 
-// Returns the CudaComputeCapability encoded in the given CUDA ELF (CUBIN)
+// Returns the TargetCudaComputeCapability encoded in the given CUDA ELF (CUBIN)
 // header by parsing the ABI version from e_ident and flags from e_flags
 // (including accelerator and virtual SM architecture flags).
 // Returns an error status if the ELF header uses an unsupported ABI version
 // or does not encode a valid SM architecture.
-absl::StatusOr<CudaComputeCapability> CudaElfSmArch(const Elf64_Ehdr& header);
+absl::StatusOr<TargetCudaComputeCapability> CudaElfSmArch(
+    const Elf64_Ehdr& header);
 
-// Returns true if a binary CUBIN compiled for `kernel_cc` can run on a GPU with
-// compute capability `gpu_cc`.
-bool CanRunOn(const CudaComputeCapability& kernel_cc,
-              const CudaComputeCapability& gpu_cc);
-
-// Walks the `fatbin` and returns the CUBIN ELF for the architecture matching
-// `cc`. Returns a non-owning view into `fatbin` when the matching entry is
-// uncompressed, or an owning buffer after decompressing LZ4- or Zstd-compressed
-// entries. Returns:
+// Walks the `fatbin` and returns the best CUBIN ELF runnable on a GPU with
+// `device_cc`, preferring higher minor versions and more specific feature
+// extensions (`a` > `f` > none). Returns a non-owning view into `fatbin` when
+// the matching entry is uncompressed, or an owning buffer after decompressing
+// LZ4- or Zstd-compressed entries. Returns:
 //  - NotFoundError if no matching CUBIN is present, listing any architectures
 //    found.
 //  - InvalidArgumentError if the selected compressed entry is corrupt, exceeds
@@ -95,25 +92,25 @@ bool CanRunOn(const CudaComputeCapability& kernel_cc,
 //    an exact match stopping iteration early.
 absl::StatusOr<tsl::MaybeOwningSpan<uint8_t>> FindCubinForArch(
     absl::Span<const uint8_t> fatbin ABSL_ATTRIBUTE_LIFETIME_BOUND,
-    const CudaComputeCapability& cc);
+    const DeviceCudaComputeCapability& device_cc);
 
-// Walks the CUDA fatbinary container `fatbin` and returns the unique compute
-// capabilities (including any accelerated or family-compatible feature
+// Walks the CUDA fatbinary container `fatbin` and returns the unique target
+// compute capabilities (including any accelerated or family-compatible feature
 // extensions encoded in entry flags) of all embedded PTX entries in container
 // order. Returns InvalidArgumentError if `fatbin` is not a valid CUDA fatbinary
 // container, or UnimplementedError if it contains concatenated (`--concat`)
 // entries.
-absl::StatusOr<std::vector<CudaComputeCapability>> ParseFatbinPtxArchs(
+absl::StatusOr<std::vector<TargetCudaComputeCapability>> ParseFatbinPtxArchs(
     absl::Span<const uint8_t> fatbin);
 
-// Walks the CUDA fatbinary container `fatbin` and returns the unique compute
-// capabilities (including any accelerated or family-compatible feature
+// Walks the CUDA fatbinary container `fatbin` and returns the unique target
+// compute capabilities (including any accelerated or family-compatible feature
 // extensions encoded in entry flags) of all embedded CUBIN (ELF) entries in
 // container order. Architectures are read from the fatbinary entry headers, so
 // compressed entries are included without decompression. Returns
 // InvalidArgumentError if `fatbin` is not a valid CUDA fatbinary container, or
 // UnimplementedError if it contains concatenated (`--concat`) entries.
-absl::StatusOr<std::vector<CudaComputeCapability>> ParseFatbinCubinArchs(
+absl::StatusOr<std::vector<TargetCudaComputeCapability>> ParseFatbinCubinArchs(
     absl::Span<const uint8_t> fatbin);
 
 // Parses NVIDIA's `.nv.info.<kernel>` TLV blob, filling in the fields of
