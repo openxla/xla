@@ -275,6 +275,10 @@ absl::Status LayoutAssignment::SetBufferLayout(const Layout& layout,
                                                const HloValue& buffer,
                                                bool mandatory, bool dfs,
                                                int64_t priority) {
+  if (deferring_buffer_layouts_ && ShouldDeferBufferLayout(buffer)) {
+    VLOG(3) << "Deferring SetBufferLayout for " << buffer << "\n";
+    return absl::OkStatus();
+  }
   VLOG(3) << "SetBufferLayout : " << buffer << " : "
           << LayoutUtil::HumanString(layout) << " with priority " << priority
           << "; mandatory = " << mandatory << "; dfs = " << dfs << "\n";
@@ -2392,6 +2396,9 @@ absl::Status LayoutAssignment::ConstrainOrOverrideBuffersAtIndex(
          buffer->instruction()->shape().IsTuple())) {
       continue;
     }
+    if (deferring_buffer_layouts_ && ShouldDeferBufferLayout(*buffer)) {
+      continue;
+    }
     const BufferLayoutConstraint* existing = GetBufferLayoutConstraint(*buffer);
     if (existing == nullptr) {
       ABSL_RETURN_IF_ERROR(SetBufferLayout(constraint.layout(), *buffer,
@@ -3393,12 +3400,25 @@ absl::StatusOr<bool> LayoutAssignment::RunImpl(
 
     LayoutConstraints* entry_constraints =
         mutable_computation_constraints(module->entry_computation());
-    ABSL_RETURN_IF_ERROR(PropagateConstraints(entry_constraints));
+    deferring_buffer_layouts_ = true;
+    absl::Status phase1_status = PropagateConstraints(entry_constraints);
+    if (phase1_status.ok()) {
+      // Propagate constrained HloValues across computation boundaries (caller
+      // <-> callee) into computations whose boundary HloValues are
+      // unconstrained, before assigning any default unconstrained layouts.
+      phase1_status = HloDataflowPropagation::Run(computations_to_work);
+    }
+    deferring_buffer_layouts_ = false;
+    ABSL_RETURN_IF_ERROR(phase1_status);
 
-    // Propagate constrained HloValues across computation boundaries (caller <->
-    // callee) into computations whose boundary HloValues are unconstrained,
-    // before assigning any default unconstrained layouts.
-    ABSL_RETURN_IF_ERROR(HloDataflowPropagation::Run(computations_to_work));
+    for (auto* computation : computations_to_work) {
+      ABSL_RETURN_IF_ERROR(AddDeferredBackendConstraints(
+          mutable_computation_constraints(computation)));
+    }
+    if (!added_constraints_.empty()) {
+      ABSL_RETURN_IF_ERROR(PropagateConstraints(entry_constraints));
+      ABSL_RETURN_IF_ERROR(HloDataflowPropagation::Run(computations_to_work));
+    }
 
     propagate_cross_computation_constraints_ = true;
     ABSL_RETURN_IF_ERROR(
@@ -3626,6 +3646,7 @@ void LayoutAssignment::Init(HloModule* module) {
   conditional_mismatch_.clear();
   current_priority_ = LayoutConstraint::kBeginningPriority;
   while_layout_changed_ = false;
+  deferring_buffer_layouts_ = false;
 }
 
 absl::Status LayoutAssignment::ClearPreviousPassSideEffects(
