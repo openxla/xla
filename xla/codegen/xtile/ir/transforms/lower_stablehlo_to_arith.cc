@@ -410,13 +410,9 @@ namespace {
 
 class LowerConvertOp : public OpRewritePattern<stablehlo::ConvertOp> {
  public:
-  LowerConvertOp(mlir::MLIRContext* context, bool preserve_wide_to_bf16)
-      : OpRewritePattern(context),
-        preserve_wide_to_bf16_(preserve_wide_to_bf16) {}
+  using OpRewritePattern::OpRewritePattern;
 
  private:
-  bool preserve_wide_to_bf16_;
-
   LogicalResult matchAndRewrite(stablehlo::ConvertOp op,
                                 PatternRewriter& rewriter) const override {
     Value value = op.getOperand();
@@ -424,23 +420,6 @@ class LowerConvertOp : public OpRewritePattern<stablehlo::ConvertOp> {
     Type dst_ty = op.getResult().getType();
 
     ImplicitLocOpBuilder builder(op.getLoc(), rewriter);
-
-    // CPU rounds these conversions after vectorization. Preserve the
-    // original operand and signedness until then.
-    if (preserve_wide_to_bf16_ && getElementTypeOrSelf(dst_ty).isBF16()) {
-      Type element = getElementTypeOrSelf(src_ty);
-      if (element.isF64()) {
-        rewriter.replaceOp(
-            op, arith::TruncFOp::create(builder, op.getLoc(), dst_ty, value));
-        return mlir::success();
-      }
-      if (element.isInteger(32) || element.isInteger(64)) {
-        rewriter.replaceOp(op, LowerIntegerToFloatConvert(
-                                   builder, op.getLoc(), value,
-                                   mlir::cast<IntegerType>(element), dst_ty));
-        return mlir::success();
-      }
-    }
 
     auto converted_value_or_status =
         LowerConvert(builder, op.getLoc(), value, src_ty, dst_ty);
@@ -686,8 +665,7 @@ struct StablehloLowerToArithPass
         LowerStableHloNegOpToArith,
         LowerStableHloUnaryOpToMath<stablehlo::RoundNearestEvenOp,
                                     math::RoundEvenOp>,
-        LowerCompareOp, LowerFmaOp, LowerSignOp>(mlir_context);
-    patterns.add<LowerConvertOp>(mlir_context, preserve_wide_to_bf16_);
+        LowerConvertOp, LowerCompareOp, LowerFmaOp, LowerSignOp>(mlir_context);
 
     if (mlir::failed(
             mlir::applyPatternsGreedily(getOperation(), std::move(patterns)))) {

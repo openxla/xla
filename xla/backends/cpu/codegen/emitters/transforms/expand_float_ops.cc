@@ -37,7 +37,6 @@ limitations under the License.
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
-#include "xla/codegen/emitters/transforms/lowering_utils.h"
 #include "xla/codegen/intrinsic/cpp/cpp_gen_intrinsics.h"
 
 namespace xla::cpu {
@@ -147,6 +146,77 @@ struct RewriteF64ToBF16 : public mlir::OpRewritePattern<ma::TruncFOp> {
   }
 };
 
+mlir::Value EmitWideIntegerToBF16(mlir::ImplicitLocOpBuilder& b,
+                                  mlir::Value input, bool is_signed,
+                                  mlir::Type dst_ty) {
+  auto int_ty = mlir::cast<mlir::IntegerType>(
+      mlir::getElementTypeOrSelf(input.getType()));
+  int width = int_ty.getWidth();
+  auto c = [&](int64_t n) {
+    return GetConst(b, input.getType(), b.getIntegerAttr(int_ty, n));
+  };
+  auto zero = c(0);
+  auto one = c(1);
+  auto shaped = [&](mlir::Type element) -> mlir::Type {
+    if (auto ty = mlir::dyn_cast<mlir::ShapedType>(dst_ty))
+      return ty.clone(element);
+    return element;
+  };
+  auto pack = [&](mlir::Value word) -> mlir::Value {
+    return ma::BitcastOp::create(
+        b, dst_ty, ma::TruncIOp::create(b, shaped(b.getI16Type()), word));
+  };
+  // Use an exactly representable intermediate. Above 2^p, where p is the
+  // intermediate precision, every BF16 midpoint is a multiple of 2^(p-8).
+  // This is at least twice the grid spacing G = 2^(width-p). Leave grid
+  // points alone and move other integers to the odd multiple of G inside
+  // the same 2G interval. This cannot create or cross a midpoint.
+  const int precision = width == 32 ? 24 : 53;
+  const int64_t grid = int64_t{1} << (width - precision);
+  auto mag = input;
+  mlir::Value negative;
+  if (is_signed) {
+    // Modular negation gives the unsigned magnitude even for INT_MIN.
+    negative = ma::CmpIOp::create(b, ma::CmpIPredicate::slt, input, zero);
+    mag = ma::SelectOp::create(b, negative, ma::SubIOp::create(b, zero, input),
+                               input);
+  }
+  auto low = ma::AndIOp::create(b, input, c(grid - 1));
+  auto discarded = ma::CmpIOp::create(b, ma::CmpIPredicate::ne, low, zero);
+  auto large = ma::CmpIOp::create(b, ma::CmpIPredicate::uge, mag,
+                                  c(int64_t{1} << precision));
+  auto odd =
+      ma::OrIOp::create(b, ma::AndIOp::create(b, input, c(-grid)), c(grid));
+  auto exact = ma::SelectOp::create(b, ma::AndIOp::create(b, discarded, large),
+                                    odd, input);
+  auto fp_ty = width == 32 ? shaped(b.getF32Type()) : shaped(b.getF64Type());
+  mlir::Value fp;
+  if (is_signed) {
+    fp = ma::SIToFPOp::create(b, fp_ty, exact);
+  } else {
+    fp = ma::UIToFPOp::create(b, fp_ty, exact);
+  }
+  auto bits = ma::BitcastOp::create(b, input.getType(), fp);
+  const int shift = precision - 8;
+  auto lsb = ma::AndIOp::create(b, ma::ShRUIOp::create(b, bits, c(shift)), one);
+  auto bias = ma::AddIOp::create(b, lsb, c((int64_t{1} << (shift - 1)) - 1));
+  mlir::Value rounded =
+      ma::ShRUIOp::create(b, ma::AddIOp::create(b, bits, bias), c(shift));
+  if (width == 64) {
+    // Truncation drops the binary64 sign bit. Restore it while rebiasing
+    // nonzero exponents from 1023 to 127. Zero needs no adjustment.
+    mlir::Value adjust = c(-(896 << 7));
+    if (is_signed) {
+      adjust =
+          ma::SelectOp::create(b, negative, c(0x8000 - (896 << 7)), adjust);
+    }
+    auto nonzero = ma::CmpIOp::create(b, ma::CmpIPredicate::ne, input, zero);
+    rounded = ma::AddIOp::create(
+        b, rounded, ma::SelectOp::create(b, nonzero, adjust, zero));
+  }
+  return pack(rounded);
+}
+
 template <typename Op, bool IsSigned>
 struct RewriteWideIntegerToBF16 : public mlir::OpRewritePattern<Op> {
   using mlir::OpRewritePattern<Op>::OpRewritePattern;
@@ -160,8 +230,8 @@ struct RewriteWideIntegerToBF16 : public mlir::OpRewritePattern<Op> {
       return mlir::failure();
     }
     mlir::ImplicitLocOpBuilder b(op.getLoc(), rewriter);
-    rewriter.replaceOp(
-        op, emitters::EmitWideIntegerToBF16(b, src, IsSigned, op.getType()));
+    rewriter.replaceOp(op,
+                       EmitWideIntegerToBF16(b, src, IsSigned, op.getType()));
     return mlir::success();
   }
 };

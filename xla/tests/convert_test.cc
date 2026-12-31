@@ -179,6 +179,23 @@ TEST_F(ConvertTest, ConvertR1F32ToR1F32) {
   ComputeAndCompareR1<float>(&builder, expected, {});
 }
 
+TEST_F(ConvertTest, CpuBF16AsRootResult) {
+  if (!test::DeviceIs(test::kCpu)) GTEST_SKIP();
+  // A trailing bitcast can change fusion and select a different lowering.
+  // Keep the BF16 conversion itself as the root of the computation.
+  auto check = [&](Literal input, bfloat16 value) {
+    XlaBuilder builder(TestName());
+    auto param = Parameter(&builder, 0, input.shape(), "param");
+    ConvertElementType(param, BF16);
+    const std::vector<bfloat16> expected = {value, value};
+    ComputeAndCompareR1<bfloat16>(&builder, expected, {&input});
+  };
+  check(LiteralUtil::CreateR1<double>({0x1.01p0 + 0x1p-40, 0x1.03p0 - 0x1p-40}),
+        bfloat16(0x1.02p0f));
+  check(LiteralUtil::CreateR1<int32_t>({16842753, 16973823}),
+        bfloat16(0x1.02p24f));
+}
+
 TEST_F(ConvertTest, CpuF64ToBF16RoundsOnce) {
   if (!test::DeviceIs(test::kCpu)) {
     GTEST_SKIP() << "Checks the CPU BF16 conversion path.";
@@ -721,6 +738,10 @@ TEST_F(ConvertTest, WideIntegersStraddleBF16Midpoints) {
   constexpr uint32_t high = (uint32_t{1} << 31) + (1 << 23);
   check(LiteralUtil::CreateR1<uint32_t>({high, high + 1, 0, UINT32_MAX}),
         {0x4f00, 0x4f01, 0x0000, 0x4f80});
+  constexpr int64_t mid = (int64_t{1} << 53) + (int64_t{1} << 45);
+  check(LiteralUtil::CreateR1<int64_t>(
+            {mid - 2047, mid, mid + 1, mid + 2047, -mid, -mid - 1, -257, 0}),
+        {0x5a00, 0x5a00, 0x5a01, 0x5a01, 0xda00, 0xda01, 0xc380, 0x0000});
   // These neighbors even collapse through double.
   constexpr int64_t large = (int64_t{1} << 62) + (int64_t{1} << 54);
   check(

@@ -50,7 +50,8 @@ func.func @wide(%v: vector<4xi32>, %u: i64) -> (vector<4xbf16>, bf16, f32) {
   // CHECK: arith.sitofp {{.*}} : vector<4xi32> to vector<4xf32>
   // CHECK: arith.bitcast {{.*}} : vector<4xf32> to vector<4xi32>
   // CHECK: arith.bitcast {{.*}} : vector<4xi16> to vector<4xbf16>
-  // CHECK: math.ctlz
+  // CHECK-NOT: math.ctlz
+  // CHECK: arith.uitofp {{.*}} : i64 to f64
   // CHECK: arith.bitcast {{.*}} : i16 to bf16
   // CHECK: arith.uitofp {{.*}} : i64 to f32
   %0 = arith.sitofp %v : vector<4xi32> to vector<4xbf16>
