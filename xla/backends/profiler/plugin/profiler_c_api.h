@@ -132,9 +132,16 @@ typedef PLUGIN_Profiler_Error* PLUGIN_Profiler_CollectData(
 struct PLUGIN_Profiler_Consume_Args {
   size_t struct_size;
   PLUGIN_Profiler* profiler;
+  // Set to nullptr on success when the plugin has no data to return.
   PLUGIN_Profiler_ConsumeResult* result;  // out
+  // Estimated size in bytes of `result`. Callers must zero-initialize `args` so
+  // older plugins leave this field at 0. When `struct_size` includes this
+  // field, implementations populate it on success and clear only this field to
+  // 0 on error or null `profiler` (without modifying a reused `result`).
+  size_t estimated_size_bytes;  // out
 };
-PROFILER_DEFINE_STRUCT_TRAITS(PLUGIN_Profiler_Consume_Args, result);
+PROFILER_DEFINE_STRUCT_TRAITS(PLUGIN_Profiler_Consume_Args,
+                              estimated_size_bytes);
 
 typedef PLUGIN_Profiler_Error* PLUGIN_Profiler_Consume(
     PLUGIN_Profiler_Consume_Args* args);
