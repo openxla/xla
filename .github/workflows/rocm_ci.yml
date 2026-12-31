@@ -80,7 +80,8 @@ jobs:
         env:
           XLA_CI_BAZEL_DIFF_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           XLA_CI_BAZEL_DIFF_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          XLA_CI_DISABLE_BAZEL_DIFF: ${{ contains(github.event.pull_request.labels.*.name, 'ci:disable-bazel-diff') }}
+          # Stall probe branch: always test every target.
+          XLA_CI_DISABLE_BAZEL_DIFF: 'true'
         run: |
           python3 -m build_tools.ci.change_detector \
             --is_jax_build \
@@ -93,7 +94,8 @@ jobs:
         env:
           XLA_CI_BAZEL_DIFF_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           XLA_CI_BAZEL_DIFF_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          XLA_CI_DISABLE_BAZEL_DIFF: ${{ contains(github.event.pull_request.labels.*.name, 'ci:disable-bazel-diff') }}
+          # Stall probe branch: always test every target.
+          XLA_CI_DISABLE_BAZEL_DIFF: 'true'
         run: |
           python3 -m build_tools.ci.change_detector \
             --build_name="XLA Linux x86 AMD Instinct GPU"
@@ -180,10 +182,12 @@ jobs:
     needs: rocm-config
     name: XLA Linux x86 AMD Instinct GPU
     runs-on: ${{ needs.rocm-config.outputs.skip-xla == 'true' && 'ubuntu-latest' || inputs.runner_label || 'amd-do-linux-xla-gpu-gfx950-dpx-1' }}
-    timeout-minutes: 50
+    timeout-minutes: 240
     container: ${{ needs.rocm-config.outputs.skip-xla != 'true' && needs.rocm-config.outputs.docker-image || null }}  # zizmor: ignore[unpinned-images]
     env:
       DOCKER_IMAGE: ${{ needs.rocm-config.outputs.docker-image }}
+      # Run every test under build_tools/rocm/hang_probe.sh, uncached.
+      XLA_CI_HANG_PROBE: '1'
       # Bazel flags shared by every XLA invocation below: bazel-diff and both
       # test runs. Spliced into the `run:` blocks as plain text, so the
       # `${VAR}` references are expanded by the shell of the step using them.
@@ -215,7 +219,8 @@ jobs:
         env:
           XLA_CI_BAZEL_DIFF_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           XLA_CI_BAZEL_DIFF_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          XLA_CI_DISABLE_BAZEL_DIFF: ${{ contains(github.event.pull_request.labels.*.name, 'ci:disable-bazel-diff') }}
+          # Stall probe branch: always test every target.
+          XLA_CI_DISABLE_BAZEL_DIFF: 'true'
         run: |
           git config --global --add safe.directory "${GITHUB_WORKSPACE}"
           python3 -m build_tools.ci.bazel_diff \
@@ -233,7 +238,7 @@ jobs:
 
       - name: Test XLA [single_gpu]
         if: ${{ needs.rocm-config.outputs.skip-xla != 'true' && steps.bazel_diff.outputs.should_skip != 'true' }}
-        timeout-minutes: 45
+        timeout-minutes: 150
         env:
           XLA_ROCM_TARGET_PATTERN_FILE: ${{ steps.bazel_diff.outputs.target_pattern_file }}
         run: |
@@ -251,8 +256,8 @@ jobs:
             //xla/...
 
       - name: Test XLA [rocm_cpu]
-        if: ${{ needs.rocm-config.outputs.skip-xla != 'true' && steps.bazel_diff.outputs.should_skip != 'true' }}
-        timeout-minutes: 30
+        if: ${{ always() && needs.rocm-config.outputs.skip-xla != 'true' && steps.bazel_diff.outputs.should_skip != 'true' }}
+        timeout-minutes: 60
         env:
           XLA_ROCM_TARGET_PATTERN_FILE: ${{ steps.bazel_diff.outputs.target_pattern_file }}
         run: |
@@ -287,4 +292,17 @@ jobs:
           path: |
             xla_single_gpu_build_events.json
             xla_rocm_cpu_build_events.json
+          if-no-files-found: warn
+
+      - name: Upload hang probe files
+        if: ${{ always() && needs.rocm-config.outputs.skip-xla != 'true' && steps.bazel_diff.outputs.should_skip != 'true' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: xla-hang-probe
+          path: |
+            hang_probe_*.tsv
+            hang_probe_logs_*/
+            remote_grpc_*.binpb*
+            execution_log_*.binpb.zst
           if-no-files-found: warn
