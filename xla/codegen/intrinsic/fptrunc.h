@@ -24,6 +24,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Value.h"
 #include "xla/codegen/intrinsic/intrinsic.h"
@@ -31,6 +32,11 @@ limitations under the License.
 #include "xla/xla_data.pb.h"
 
 namespace xla::codegen::intrinsics {
+
+// Emits a `double` (scalar or fixed vector) to `bfloat` conversion that rounds
+// to nearest even exactly once. It uses no runtime library call, unlike LLVM's
+// lowering of `fptrunc`, which may round through `float` first.
+llvm::Value* EmitF64ToBf16(llvm::IRBuilderBase& b, llvm::Value* in);
 
 // XLA intrinsic for truncating floating point values (scalars and vectors).
 class FpTrunc : public Intrinsic<FpTrunc> {

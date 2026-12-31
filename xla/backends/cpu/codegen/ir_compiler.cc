@@ -39,6 +39,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "llvm-c/Target.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/CGSCCPassManager.h"
 #include "llvm/Analysis/LoopAnalysisManager.h"
@@ -52,11 +53,14 @@ limitations under the License.
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instruction.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/PassManager.h"
+#include "llvm/IR/Value.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCSubtargetInfo.h"
@@ -86,6 +90,7 @@ limitations under the License.
 #include "xla/backends/cpu/core/cpu_options.h"
 #include "xla/backends/cpu/runtime/msan_emulated_tls.h"
 #include "xla/backends/cpu/target_machine_options.h"
+#include "xla/codegen/intrinsic/fptrunc.h"
 #include "xla/codegen/intrinsic/intrinsic.h"
 #include "xla/codegen/intrinsic/intrinsic_compiler_lib.h"
 #include "xla/codegen/intrinsic_lib.h"
@@ -429,6 +434,68 @@ llvm::Expected<std::unique_ptr<llvm::MemoryBuffer>> IrCompiler::operator()(
   return std::move(mc_memory_buffer);
 }
 
+// Rounds integers that `double` cannot hold to odd, so that the conversion to
+// `double` is exact and the following conversion to `bfloat` is the only
+// rounding. Bit 11 collects the 11 bits below it; values under 2^53 are kept.
+static llvm::Value* IntToExactF64(llvm::IRBuilder<>& b, llvm::Value* src,
+                                  bool is_signed, llvm::Type* f64_type) {
+  if (src->getType()->getScalarSizeInBits() > 53) {
+    llvm::Type* i64_type = src->getType()->getWithNewBitWidth(64);
+    llvm::Value* wide =
+        is_signed ? b.CreateSExt(src, i64_type) : b.CreateZExt(src, i64_type);
+    auto c = [&](uint64_t v) { return llvm::ConstantInt::get(i64_type, v); };
+    llvm::Value* sticky = b.CreateSelect(
+        b.CreateICmpNE(b.CreateAnd(wide, c(0x7ff)), c(0)), c(0x800), c(0));
+    llvm::Value* odd =
+        b.CreateOr(b.CreateAnd(wide, c(~uint64_t{0x7ff})), sticky);
+    llvm::Value* is_large =
+        is_signed ? b.CreateICmpUGE(b.CreateAdd(wide, c(uint64_t{1} << 53)),
+                                    c(uint64_t{1} << 54))
+                  : b.CreateICmpUGE(wide, c(uint64_t{1} << 53));
+    src = b.CreateSelect(is_large, odd, wide);
+  }
+  return is_signed ? b.CreateSIToFP(src, f64_type)
+                   : b.CreateUIToFP(src, f64_type);
+}
+
+// LLVM may round through `float` when converting `double` or wide integers to
+// `bfloat`, for example in the `__truncdfbf2` builtin. Expand these conversions
+// in newly compiled code, which leaves the builtin, and therefore the results
+// of previously compiled executables, unchanged.
+static void ExpandBf16Conversions(llvm::Module& module) {
+  for (llvm::Function& function : module) {
+    for (llvm::Instruction& inst :
+         llvm::make_early_inc_range(llvm::instructions(function))) {
+      llvm::Type* dst = inst.getType();
+      const unsigned opcode = inst.getOpcode();
+      if ((opcode != llvm::Instruction::FPTrunc &&
+           opcode != llvm::Instruction::SIToFP &&
+           opcode != llvm::Instruction::UIToFP) ||
+          !dst->getScalarType()->isBFloatTy() ||
+          llvm::isa<llvm::ScalableVectorType>(dst)) {
+        continue;
+      }
+      llvm::Value* src = inst.getOperand(0);
+      llvm::IRBuilder<> b(&inst);
+      if (opcode == llvm::Instruction::FPTrunc) {
+        if (!src->getType()->getScalarType()->isDoubleTy()) {
+          continue;
+        }
+      } else {
+        const unsigned width = src->getType()->getScalarSizeInBits();
+        // Narrower integers are exact in `float`.
+        if (width <= 24 || width > 64) {
+          continue;
+        }
+        src = IntToExactF64(b, src, opcode == llvm::Instruction::SIToFP,
+                            dst->getWithNewType(b.getDoubleTy()));
+      }
+      inst.replaceAllUsesWith(codegen::intrinsics::EmitF64ToBf16(b, src));
+      inst.eraseFromParent();
+    }
+  }
+}
+
 llvm::Error IrCompiler::RunIrPasses(llvm::Module& module,
                                     llvm::TargetMachine* target_machine) const {
   // Some passes check for the msan attribute to avoid certain transformations
@@ -563,6 +630,9 @@ llvm::Error IrCompiler::RunIrPasses(llvm::Module& module,
   // Must run after post-inline passes and before sanitizer instrumentation, so
   // that neither can split contractable fmul/fadd pairs into separate blocks.
   llvm_ir::SinkContractableFMulToFAddFSub(module);
+
+  // Must run after all passes that can create or vectorize conversions.
+  ExpandBf16Conversions(module);
 
   // Sanitizer instrumentation must be the last IR transformation.
   if (options_.dfsan_enabled || options_.msan_enabled) {

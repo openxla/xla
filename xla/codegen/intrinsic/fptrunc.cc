@@ -95,15 +95,17 @@ llvm::Function* TruncateF32ToBf16(llvm::Module* module, Type from, Type to) {
 }
 
 // Branchless integer bit conversion (RTNE) from `f32` or `f64` to an 8-bit
-// float, supporting both scalar and vector types.
-llvm::Value* EmitWideFloatToByteFloat(llvm::IRBuilder<>& b,
-                                      PrimitiveType src_type,
-                                      PrimitiveType dst_type,
-                                      std::optional<size_t> vector_width,
-                                      llvm::Value* in) {
+// float or `bf16`, supporting both scalar and vector types.
+llvm::Value* EmitWideFloatToNarrowFloat(llvm::IRBuilderBase& b,
+                                        PrimitiveType src_type,
+                                        PrimitiveType dst_type,
+                                        std::optional<size_t> vector_width,
+                                        llvm::Value* in) {
   DCHECK(src_type == F32 || src_type == F64);
   llvm::LLVMContext& context = b.getContext();
-  const llvm::fltSemantics* sem = GetByteFloatSemantics(dst_type);
+  const llvm::fltSemantics* sem = dst_type == BF16
+                                      ? &llvm::APFloat::BFloat()
+                                      : GetByteFloatSemantics(dst_type);
   CHECK_NE(sem, nullptr);
 
   const bool is_f64 = (src_type == F64);
@@ -116,7 +118,9 @@ llvm::Value* EmitWideFloatToByteFloat(llvm::IRBuilder<>& b,
   llvm::Type* ix_type =
       Type(is_f64 ? U64 : U32, vector_width).to_ir_type(context);
   llvm::Type* fx_type = Type(src_type, vector_width).to_ir_type(context);
-  llvm::Type* i8_type = Type(U8, vector_width).to_ir_type(context);
+  const int dst_bits = llvm::APFloat::semanticsSizeInBits(*sem);
+  llvm::Type* dst_int_type =
+      Type(dst_type == BF16 ? U16 : U8, vector_width).to_ir_type(context);
   auto cx = [&](uint64_t v) { return llvm::ConstantInt::get(ix_type, v); };
 
   llvm::Value* u = b.CreateBitCast(in, ix_type);
@@ -158,7 +162,7 @@ llvm::Value* EmitWideFloatToByteFloat(llvm::IRBuilder<>& b,
     llvm::Value* is_neg_or_zero = b.CreateOr(b.CreateICmpNE(sign_bit, cx(0)),
                                              b.CreateICmpEQ(abs_u, cx(0)));
     res = b.CreateSelect(is_neg_or_zero, cx(pos_nan), res);
-    return b.CreateTrunc(res, i8_type);
+    return b.CreateTrunc(res, dst_int_type);
   }
 
   const int mant_bits = llvm::APFloat::semanticsPrecision(*sem) - 1;
@@ -203,7 +207,7 @@ llvm::Value* EmitWideFloatToByteFloat(llvm::IRBuilder<>& b,
   llvm::Value* res =
       b.CreateSelect(b.CreateICmpUGE(abs_u, cx(min_normal)), n_res, s_res);
 
-  llvm::Value* sign = b.CreateShl(sign_bit, cx(7));
+  llvm::Value* sign = b.CreateShl(sign_bit, cx(dst_bits - 1));
   llvm::Value* signed_res = b.CreateOr(sign, res);
   if (is_fnuz) {
     res = b.CreateSelect(b.CreateICmpEQ(res, cx(0)), cx(0), signed_res);
@@ -221,7 +225,7 @@ llvm::Value* EmitWideFloatToByteFloat(llvm::IRBuilder<>& b,
   // (pos_nan | sign) == neg_nan, so n_res already produces the exact Inf and
   // NaN encoding without an extra select.
 
-  return b.CreateTrunc(res, i8_type);
+  return b.CreateTrunc(res, dst_int_type);
 }
 
 // Decodes an IEEE 754 binary16 (f16) value (scalar or vector) to binary32
@@ -280,8 +284,8 @@ absl::StatusOr<llvm::Function*> EmitFxxToF8E(llvm::Module* module,
   llvm::Value* from_value = func->getArg(0);
 
   if (fx_type == F32 || fx_type == F64) {
-    b.CreateRet(EmitWideFloatToByteFloat(b, fx_type, f8_type,
-                                         from.vector_width(), from_value));
+    b.CreateRet(EmitWideFloatToNarrowFloat(b, fx_type, f8_type,
+                                           from.vector_width(), from_value));
     return func;
   }
   if (fx_type == BF16) {
@@ -293,14 +297,14 @@ absl::StatusOr<llvm::Function*> EmitFxxToF8E(llvm::Module* module,
         b.CreateZExt(b.CreateBitCast(from_value, i16_type), i32_type);
     llvm::Value* f32 = b.CreateBitCast(b.CreateShl(as_i32, 16), f32_type);
     b.CreateRet(
-        EmitWideFloatToByteFloat(b, F32, f8_type, from.vector_width(), f32));
+        EmitWideFloatToNarrowFloat(b, F32, f8_type, from.vector_width(), f32));
     return func;
   }
   if (fx_type == F16) {
     // f16 -> f32 is lossless, so truncating via f32 avoids double rounding.
     llvm::Value* f32 = EmitF16ToF32(b, from.vector_width(), from_value);
     b.CreateRet(
-        EmitWideFloatToByteFloat(b, F32, f8_type, from.vector_width(), f32));
+        EmitWideFloatToNarrowFloat(b, F32, f8_type, from.vector_width(), f32));
     return func;
   }
 
@@ -310,6 +314,17 @@ absl::StatusOr<llvm::Function*> EmitFxxToF8E(llvm::Module* module,
 }
 
 }  // namespace
+
+llvm::Value* EmitF64ToBf16(llvm::IRBuilderBase& b, llvm::Value* in) {
+  std::optional<size_t> vector_width;
+  if (auto* type = llvm::dyn_cast<llvm::FixedVectorType>(in->getType())) {
+    vector_width = type->getNumElements();
+  }
+  llvm::Value* bits =
+      EmitWideFloatToNarrowFloat(b, F64, BF16, vector_width, in);
+  return b.CreateBitCast(bits,
+                         Type(BF16, vector_width).to_ir_type(b.getContext()));
+}
 
 absl::StatusOr<llvm::Function*> FpTrunc::CreateDefinition(llvm::Module* module,
                                                           Type from, Type to) {
