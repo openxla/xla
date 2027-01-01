@@ -358,35 +358,54 @@ def parse_clang_tidy_yaml(yaml_path: str) -> ClangTidyReport:
   result: ClangTidyReport = {"Diagnostics": []}
 
   current_diag: ClangTidyDiagnostic | None = None
-  in_diag_message = False
+  diag_message_indent: int | None = None
+  diag_message_field_indent: int | None = None
 
   with open(yaml_path, "r") as f:
     for line in f:
       stripped = line.strip()
+      if not stripped or stripped.startswith("#"):
+        continue
+      indent = len(line) - len(line.lstrip())
+      if diag_message_indent is not None and indent <= diag_message_indent:
+        diag_message_indent = None
+        diag_message_field_indent = None
+
       if stripped.startswith("MainSourceFile:"):
         result["MainSourceFile"] = extract(stripped)
       elif stripped.startswith("- DiagnosticName:"):
         current_diag = {"DiagnosticName": extract(stripped)}
         result["Diagnostics"].append(current_diag)
-        in_diag_message = False
+        diag_message_indent = None
+        diag_message_field_indent = None
       elif stripped.startswith("DiagnosticMessage:"):
-        in_diag_message = True
-      elif in_diag_message and stripped.startswith("Message:"):
-        if current_diag is not None:
-          current_diag["Message"] = extract(stripped)
-      elif in_diag_message and stripped.startswith("FilePath:"):
-        if current_diag is not None:
-          current_diag["FilePath"] = extract(stripped)
-      elif in_diag_message and stripped.startswith("FileOffset:"):
-        if current_diag is not None:
-          current_diag["FileOffset"] = int(extract(stripped))
-      elif stripped.startswith("Level:"):
-        if current_diag is not None:
-          current_diag["Level"] = extract(stripped)
-      elif stripped.startswith("Replacements:"):
-        in_diag_message = False
-        if current_diag is not None:
-          current_diag["HasReplacements"] = not stripped.endswith("[]")
+        diag_message_indent = indent
+        diag_message_field_indent = None
+      elif diag_message_indent is not None:
+        if diag_message_field_indent is None:
+          diag_message_field_indent = indent
+        if indent == diag_message_field_indent:
+          if stripped.startswith("Message:"):
+            if current_diag is not None:
+              current_diag["Message"] = extract(stripped)
+          elif stripped.startswith("FilePath:"):
+            if current_diag is not None:
+              current_diag["FilePath"] = extract(stripped)
+          elif stripped.startswith("FileOffset:"):
+            if current_diag is not None:
+              current_diag["FileOffset"] = int(extract(stripped))
+          elif stripped.startswith("Replacements:") and current_diag is not None:
+            has_replacements = not stripped.endswith("[]")
+            current_diag["HasReplacements"] = (
+                current_diag.get("HasReplacements", False) or has_replacements
+            )
+      elif stripped.startswith("Level:") and current_diag is not None:
+        current_diag["Level"] = extract(stripped)
+      elif stripped.startswith("Replacements:") and current_diag is not None:
+        has_replacements = not stripped.endswith("[]")
+        current_diag["HasReplacements"] = (
+            current_diag.get("HasReplacements", False) or has_replacements
+        )
   return result
 
 
@@ -653,20 +672,45 @@ class ClangTidyDiffFilter:
     with src.open("r") as f_source, dest.open("w") as f_dest:
       for line in f_source:
         stripped = line.strip()
-        # Paths in clang-tidy YAMLs only appear in these two fields.
-        if not stripped.startswith(("MainSourceFile:", "FilePath:")):
+        # Paths in clang-tidy YAMLs appear in MainSourceFile/FilePath fields,
+        # including `- FilePath:` items inside `Replacements:` and `Ranges:`.
+        if not stripped.startswith(
+            ("MainSourceFile:", "FilePath:", "- FilePath:")
+        ):
           f_dest.write(line)
           continue
-        _, val = line.split(":", 1)
-        raw_path = val.strip()
-        if not raw_path:
+        prefix, val = line.split(":", 1)
+        val_no_newline = val.rstrip("\r\n")
+        newline = val[len(val_no_newline) :]
+        leading_ws = val_no_newline[
+            : len(val_no_newline) - len(val_no_newline.lstrip())
+        ]
+        trailing_ws = val_no_newline[len(val_no_newline.rstrip()) :]
+        raw_val = val_no_newline.strip()
+        if not raw_val:
+          f_dest.write(line)
           continue
-        norm_rel_path = normalize_path(raw_path, self.repo_root)
+        quote = ""
+        if (
+            len(raw_val) >= 2
+            and raw_val[0] == raw_val[-1]
+            and raw_val[0] in ("'", '"')
+        ):
+          quote = raw_val[0]
+          unquoted_path = raw_val[1:-1]
+        else:
+          unquoted_path = raw_val
+        if not unquoted_path:
+          f_dest.write(line)
+          continue
+        norm_rel_path = normalize_path(unquoted_path, self.repo_root)
         local_abs_path = (
             pathlib.Path(self.repo_root) / norm_rel_path
         ).as_posix()
-        line = line.replace(raw_path, local_abs_path)
-        f_dest.write(line)
+        f_dest.write(
+            f"{prefix}:{leading_ws}{quote}{local_abs_path}{quote}"
+            f"{trailing_ws}{newline}"
+        )
 
   def apply_fixes(self, yaml_files: Sequence[str]) -> None:
     """Stages YAML files in temp directory and calls apply_fixes_fn."""

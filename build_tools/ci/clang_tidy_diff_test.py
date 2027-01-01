@@ -644,6 +644,155 @@ class TestClangTidyDiff(parameterized.TestCase):
 
     self.assertLen(staged_dirs, 1)
 
+  def test_parse_clang_tidy_yaml_notes_do_not_clear_replacements(self):
+    tmpdir = self.create_tempdir().full_path
+    yaml_path = pathlib.Path(tmpdir) / "test.yaml"
+    self.create_tempfile(
+        yaml_path.as_posix(),
+        content=textwrap.dedent("""\
+            ---
+            MainSourceFile:  '/b/f/w/xla/service/foo.cc'
+            Diagnostics:
+              - DiagnosticName:  modernize-use-nullptr
+                DiagnosticMessage:
+                  Message:         'use nullptr'
+                  FilePath:        '/b/f/w/xla/service/foo.cc'
+                  FileOffset:      120
+                  Replacements:
+                    - FilePath:        '/b/f/w/xla/service/foo.cc'
+                      Offset:          120
+                      Length:          1
+                      ReplacementText: 'nullptr'
+                Notes:
+                  - Message:         'expanded from macro FOO'
+                    FilePath:        '/b/f/w/xla/service/bar.h'
+                    FileOffset:      456
+                    Replacements:    []
+                Level:           Warning
+            ...
+            """),
+    )
+    data = clang_tidy_diff.parse_clang_tidy_yaml(str(yaml_path))
+    diagnostics = data.get("Diagnostics", [])
+    self.assertLen(diagnostics, 1)
+    self.assertEqual(diagnostics[0].get("Message"), "use nullptr")
+    self.assertEqual(diagnostics[0].get("FilePath"), "/b/f/w/xla/service/foo.cc")
+    self.assertEqual(diagnostics[0].get("FileOffset"), 120)
+    self.assertTrue(diagnostics[0].get("HasReplacements"))
+    self.assertEqual(diagnostics[0].get("Level"), "Warning")
+
+  def test_parse_clang_tidy_yaml_ranges_and_notes_do_not_overwrite_primary(
+      self,
+  ):
+    tmpdir = self.create_tempdir().full_path
+    yaml_path = pathlib.Path(tmpdir) / "test.yaml"
+    self.create_tempfile(
+        yaml_path.as_posix(),
+        content=textwrap.dedent("""\
+            ---
+            MainSourceFile:  '/b/f/w/xla/service/foo.cc'
+            Diagnostics:
+              - DiagnosticName:  bugprone-use-after-move
+                DiagnosticMessage:
+                  Message:         'x used after it was moved'
+                  FilePath:        '/b/f/w/xla/service/foo.cc'
+                  FileOffset:      200
+                  Ranges:
+                    - FilePath:        '/b/f/w/xla/service/range.h'
+                      FileOffset:      50
+                      Length:          4
+                Notes:
+                  - Message:         'move occurred here'
+                    FilePath:        '/b/f/w/xla/service/note.h'
+                    FileOffset:      999
+                Level:           Warning
+            ...
+            """),
+    )
+    data = clang_tidy_diff.parse_clang_tidy_yaml(str(yaml_path))
+    diagnostics = data.get("Diagnostics", [])
+    self.assertLen(diagnostics, 1)
+    self.assertEqual(
+        diagnostics[0].get("Message"), "x used after it was moved"
+    )
+    self.assertEqual(diagnostics[0].get("FilePath"), "/b/f/w/xla/service/foo.cc")
+    self.assertEqual(diagnostics[0].get("FileOffset"), 200)
+    self.assertEqual(diagnostics[0].get("Level"), "Warning")
+
+  def test_apply_fixes_normalizes_quoted_and_replacement_list_paths(self):
+    tmpdir = self.create_tempdir().full_path
+    repo_root = pathlib.Path(tmpdir).as_posix()
+    staged_contents: list[str] = []
+
+    def fake_apply_fixes(temp_dir: pathlib.Path) -> None:
+      copied_files = list(pathlib.Path(temp_dir).glob("*_fixes.yaml"))
+      self.assertLen(copied_files, 1)
+      staged_contents.append(copied_files[0].read_text())
+
+    src_yaml = pathlib.Path(tmpdir) / "fixes.yaml"
+    self.create_tempfile(
+        src_yaml.as_posix(),
+        content=textwrap.dedent("""\
+            ---
+            MainSourceFile:  '/b/f/w/xla/service/foo.cc'
+            Diagnostics:
+              - DiagnosticName:  modernize-use-nullptr
+                DiagnosticMessage:
+                  Message:         'use nullptr'
+                  FilePath:        "/somepath/execroot/xla/xla/service/foo.cc"
+                  FileOffset:      120
+                  Replacements:
+                    - FilePath:        '/b/f/w/xla/service/foo.cc'
+                      Offset:          120
+                      Length:          1
+                      ReplacementText: 'nullptr'
+                Notes:
+                  - Message:         'synthetic note'
+                    FilePath:        ''
+                    FileOffset:      0
+            ...
+            """),
+    )
+    diff_path = pathlib.Path(tmpdir) / "test.diff"
+    self.create_tempfile(diff_path.as_posix(), content="")
+    bep_path = pathlib.Path(tmpdir) / "test.bep"
+    self.create_tempfile(bep_path.as_posix(), content="")
+
+    config = clang_tidy_diff.AppConfig(
+        patch=str(diff_path),
+        repo_root=repo_root,
+        bep_file=str(bep_path),
+        warnings_as_errors=False,
+        fix=True,
+    )
+    filterer = clang_tidy_diff.ClangTidyDiffFilter(
+        config, apply_fixes_fn=fake_apply_fixes
+    )
+    filterer.apply_fixes([src_yaml.as_posix()])
+
+    self.assertLen(staged_contents, 1)
+    expected = textwrap.dedent(f"""\
+        ---
+        MainSourceFile:  '{repo_root}/xla/service/foo.cc'
+        Diagnostics:
+          - DiagnosticName:  modernize-use-nullptr
+            DiagnosticMessage:
+              Message:         'use nullptr'
+              FilePath:        "{repo_root}/xla/service/foo.cc"
+              FileOffset:      120
+              Replacements:
+                - FilePath:        '{repo_root}/xla/service/foo.cc'
+                  Offset:          120
+                  Length:          1
+                  ReplacementText: 'nullptr'
+            Notes:
+              - Message:         'synthetic note'
+                FilePath:        ''
+                FileOffset:      0
+        ...
+        """)
+    self.assertEqual(staged_contents[0], expected)
+
   @parameterized.parameters("_main", "xla")
   def test_resolve_clang_apply_replacements_runfiles(self, repo_dir):
     tmpdir = self.create_tempdir().full_path
