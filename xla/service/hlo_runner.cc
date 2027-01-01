@@ -17,7 +17,6 @@ limitations under the License.
 
 #include <array>
 #include <climits>
-#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>

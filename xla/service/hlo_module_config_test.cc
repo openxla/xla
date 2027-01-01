@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/service/hlo_module_config.h"
 
 #include <gmock/gmock.h>
+#include <gtest/gtest.h>
 
 #include <string>
 
