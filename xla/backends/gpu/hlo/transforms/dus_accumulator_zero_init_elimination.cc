@@ -55,6 +55,17 @@ bool IsBroadcastOfScalarConstantThroughLayoutWrappers(const HloInstruction* h) {
 
 // Init value is irrelevant; soundness comes from the dead-input check.
 bool IsInitReplaceable(const HloInstruction* init) {
+  while (init->opcode() == HloOpcode::kBitcast ||
+         init->opcode() == HloOpcode::kCopy ||
+         init->opcode() == HloOpcode::kReshape) {
+    if (init->has_sharding()) {
+      return false;
+    }
+    init = init->operand(0);
+  }
+  if (init->has_sharding()) {
+    return false;
+  }
   if (IsBroadcastOfScalarConstantThroughLayoutWrappers(init)) {
     return true;
   }
@@ -65,7 +76,7 @@ bool IsInitReplaceable(const HloInstruction* init) {
   if (init->opcode() == HloOpcode::kGetTupleElement) {
     const HloInstruction* fusion = init->operand(0);
     if (fusion->opcode() == HloOpcode::kFusion &&
-        fusion->operand_count() == 0) {
+        fusion->operand_count() == 0 && !fusion->has_sharding()) {
       const HloInstruction* root = fusion->fused_expression_root();
       if (root->opcode() == HloOpcode::kTuple) {
         return IsBroadcastOfScalarConstantThroughLayoutWrappers(
@@ -189,6 +200,9 @@ absl::StatusOr<bool> FusionParamIsKilled(const HloInstruction* fusion,
 
 absl::StatusOr<bool> AllUsersKillBuffer(const HloInstruction* buffer,
                                         const CandidateLoop& cfg) {
+  if (buffer->IsRoot()) {
+    return false;
+  }
   if (buffer->user_count() == 0) {
     return true;  // trivially dead
   }
@@ -324,7 +338,10 @@ std::optional<CandidateLoop> ClassifyCandidateWhile(HloInstruction* while_op) {
       loop_cfg->known_init_step().step() != 1) {
     return std::nullopt;
   }
-  if (while_op->operand(0)->opcode() != HloOpcode::kTuple) {
+  const HloInstruction* init_tuple = while_op->operand(0);
+  if (init_tuple->opcode() != HloOpcode::kTuple ||
+      init_tuple->user_count() != 1 || init_tuple->IsRoot() ||
+      init_tuple->has_sharding()) {
     return std::nullopt;
   }
   int64_t iv_tuple_idx;
@@ -380,10 +397,12 @@ absl::StatusOr<bool> DusAccumulatorZeroInitElimination::RunImpl(
       if (!IsInitReplaceable(init)) {
         continue;
       }
-      // Init must feed only this while and not carry its own sharding.
-      if (init->has_sharding() || init->user_count() != 1) {
-        continue;
-      }
+      // Replacing just the (init_tuple, slot) operand edge leaves any sibling
+      // users of a CSE-shared init (e.g. identical-trip-count split scans or
+      // duplicate tuple slots) intact; the following HloDCE reclaims the
+      // shared broadcast/fusion once every dead edge is replaced.
+      // (Note: sharding on `init` and any peeled wrappers is already rejected
+      // inside `IsInitReplaceable`.)
       const Shape& alloc_shape = init->shape();
       if (alloc_shape.dimensions().empty() ||
           alloc_shape.dimensions(0) != cfg.trip_count) {
