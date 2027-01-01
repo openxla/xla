@@ -1101,6 +1101,11 @@ xla_cc_test(
 )
 
 cc_library(
+    name = "triton_topk_config",
+    hdrs = ["triton_topk_config.h"],
+)
+
+cc_library(
     name = "triton_gemm_config",
     srcs = ["triton_gemm_config.cc"],
     hdrs = ["triton_gemm_config.h"],
