@@ -281,6 +281,7 @@ void RepackToHostLayout(absl::Span<const uint32_t> input,
   const size_t full_writes = output_bytes / kBytesWrittenPerSublane;
   const size_t partial_bytes_remaining = output_bytes % kBytesWrittenPerSublane;
   if constexpr (kPackingFactor > 1) {
+#if HWY_IS_LITTLE_ENDIAN
     for (size_t i = 0; i < full_writes; ++i) {
       RepackToHostLayoutSublaneHighway<kPackingFactor, kLaneCount>(
           &input[kLaneCount * i], tsl::safe_reinterpret_cast<uint32_t*>(
@@ -292,6 +293,7 @@ void RepackToHostLayout(absl::Span<const uint32_t> input,
       std::memcpy(&output[kBytesWrittenPerSublane * full_writes],
                   staging_buffer, partial_bytes_remaining);
     }
+#endif  // HWY_IS_LITTLE_ENDIAN
   } else {
     std::memcpy(output.data(), input.data(), output.size());
   }
@@ -538,7 +540,6 @@ bool HasUnpackedPackingSubtile(
   } else if (byte_width == 8) {
     // For 8-byte types, change the element size to 4 bytes, add a trailing
     // input dimension [..., 2], and transpose it to an output major dimension.
-    static_assert(std::endian::native == std::endian::little);
     TF_RET_CHECK(device_layout.split_configs().empty());
     // Add a size-1 dimension for scalars, since it becomes a tiled dimension.
     if (ndim == 0) {
