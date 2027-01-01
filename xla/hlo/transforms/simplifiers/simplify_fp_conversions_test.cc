@@ -21,6 +21,7 @@ limitations under the License.
 #include <memory>
 #include <string>
 #include <tuple>
+#include <utility>
 
 #include "absl/status/status_matchers.h"
 #include "absl/strings/str_cat.h"
@@ -160,5 +161,86 @@ INSTANTIATE_TEST_SUITE_P(
                           std::get<1>(info.param), "_to_",
                           std::get<2>(info.param));
     });
+
+INSTANTIATE_TEST_SUITE_P(
+    F8AndSubByteEndpoints, SimplifyFPConversionsF8AndSubByteTest,
+    ::testing::Values(std::make_tuple("f32", "f4e2m1fn", "f8e4m3fn"),
+                      std::make_tuple("bf16", "f4e2m1fn", "f8e4m3fn"),
+                      std::make_tuple("f8e4m3fn", "f4e2m1fn", "f32"),
+                      std::make_tuple("f8e4m3fn", "f4e2m1fn", "f8e4m3fn"),
+                      std::make_tuple("f32", "f8e4m3fn", "f8e5m2"),
+                      std::make_tuple("f32", "f8e5m2", "f8e4m3fn"),
+                      std::make_tuple("f8e4m3fn", "f8e5m2", "f32"),
+                      std::make_tuple("f8e5m2", "f8e4m3fn", "f32"),
+                      std::make_tuple("f8e4m3fn", "f8e5m2", "f8e4m3fn"),
+                      std::make_tuple("f8e8m0fnu", "f4e2m1fn", "f32"),
+                      std::make_tuple("s32", "f8e4m3fn", "f32")),
+    [](const auto& info) {
+      return absl::StrCat(std::get<0>(info.param), "_to_",
+                          std::get<1>(info.param), "_to_",
+                          std::get<2>(info.param));
+    });
+
+TEST_F(SimplifyFPConversionsTest, PreservesMultiHopChainWithNarrowEndpoint) {
+  const absl::string_view kModuleStr = R"(
+    HloModule test
+
+    ENTRY entry {
+      p0 = f32[2,3] parameter(0)
+      c0 = f8e4m3fn[2,3] convert(p0)
+      c1 = bf16[2,3] convert(c0)
+      c2 = f8e5m2[2,3] convert(c1)
+      ROOT ret = (f8e5m2[2,3]) tuple(c2)
+    }
+  )";
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                          ParseAndReturnVerifiedModule(kModuleStr));
+
+  SimplifyFPConversions simplifier;
+  EXPECT_THAT(simplifier.Run(module.get()), absl_testing::IsOkAndHolds(false));
+}
+
+TEST_F(SimplifyFPConversionsTest,
+       SimplifiesNarrowEndpointsThroughWiderIntermediate) {
+  for (auto [src_type, mid_type] :
+       {std::make_pair("f8e4m3fn", "f32"), std::make_pair("f4e2m1fn", "bf16")}) {
+    const std::string module_str = absl::StrFormat(
+        R"(
+      HloModule test
+      ENTRY entry {
+        p0 = %s[2,3] parameter(0)
+        c0 = %s[2,3] convert(p0)
+        c1 = %s[2,3] convert(c0)
+        ROOT ret = (%s[2,3]) tuple(c1)
+      })",
+        src_type, mid_type, src_type, src_type);
+    TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                            ParseAndReturnVerifiedModule(module_str));
+    SimplifyFPConversions simplifier;
+    EXPECT_THAT(simplifier.Run(module.get()), absl_testing::IsOkAndHolds(true))
+        << module_str;
+    EXPECT_THAT(module->entry_computation()->root_instruction(),
+                op::Tuple(op::Parameter(0)));
+  }
+
+  const absl::string_view kCrossFormatModule = R"(
+    HloModule test
+
+    ENTRY entry {
+      p0 = f8e4m3fn[2,3] parameter(0)
+      c0 = f32[2,3] convert(p0)
+      c1 = f8e5m2[2,3] convert(c0)
+      ROOT ret = (f8e5m2[2,3]) tuple(c1)
+    }
+  )";
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                          ParseAndReturnVerifiedModule(kCrossFormatModule));
+  SimplifyFPConversions simplifier;
+  EXPECT_THAT(simplifier.Run(module.get()), absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      op::Tuple(AllOf(op::Shape("f8e5m2[2,3]"), op::Convert(op::Parameter(0)))));
+}
+
 }  // namespace
 }  // namespace xla
