@@ -7707,9 +7707,12 @@ CommonPjRtBufferImpl::ReleaseDeviceMemoryOwnership(
 
 absl::StatusOr<std::unique_ptr<PjRtBuffer>>
 CommonPjRtBufferImpl::DonateWithControlDependency(Future<> dependency) {
-  ABSL_ASSIGN_OR_RETURN(
-      auto extra_definition_event,
-      client()->CreateDeviceEvent(memory_space(), dependency));
+  PjRtDeviceEventRef extra_definition_event;
+  if (!dependency.IsKnownReady() || !dependency.Await().ok()) {
+    ABSL_ASSIGN_OR_RETURN(
+        extra_definition_event,
+        client()->CreateDeviceEvent(memory_space(), std::move(dependency)));
+  }
   absl::StatusOr<std::unique_ptr<AbstractTrackedDeviceBuffer>> tracked_buffer =
       DonateTrackedBuffer();
   if (!tracked_buffer.ok()) {
@@ -7717,8 +7720,10 @@ CommonPjRtBufferImpl::DonateWithControlDependency(Future<> dependency) {
         "Invalid buffer passed to DonateWithControlDependency: %s",
         tracked_buffer.status().ToString());
   }
-  (*tracked_buffer)
-      ->UnsafePrependDefinitionEvent(std::move(extra_definition_event));
+  if (extra_definition_event) {
+    (*tracked_buffer)
+        ->UnsafeAppendDefinitionEvent(std::move(extra_definition_event));
+  }
 
   return std::make_unique<CommonPjRtBufferImpl>(
       on_device_shape_, std::move(*tracked_buffer), memory_space());

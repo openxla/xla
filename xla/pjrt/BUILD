@@ -344,6 +344,7 @@ xla_cc_test(
         "//xla/hlo/builder:xla_computation",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/parser:hlo_parser",
+        "//xla/pjrt/c:pjrt_c_api_device_event_hdrs",
         "//xla/pjrt/c:pjrt_c_api_hdrs",
         "//xla/pjrt/c:pjrt_c_api_raw_client_hdrs",
         "//xla/pjrt/c:pjrt_c_api_status_utils",

@@ -130,9 +130,11 @@ class AbstractTrackedDeviceBuffer {
   // Asynchronously frees all memory.
   void Delete(PjRtMemorySpace* memory_space);
 
-  // Prepends a definition event. Unsafe because it assumes unique ownership
-  // of this buffer object (e.g. after donation).
-  void UnsafePrependDefinitionEvent(PjRtDeviceEventRef extra_definition_event);
+  // Appends a non-null definition event after pruning null and already-ready
+  // events, preserving the order of remaining pending and error events. Unsafe
+  // because it assumes unique ownership of this buffer object (e.g. after
+  // donation).
+  void UnsafeAppendDefinitionEvent(PjRtDeviceEventRef extra_definition_event);
 
   // Returns a future that becomes available when all definition events are
   // complete.
