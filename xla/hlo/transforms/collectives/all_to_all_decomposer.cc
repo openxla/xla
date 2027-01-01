@@ -46,7 +46,8 @@ bool AllToAllDecomposer::InstructionMatchesPattern(
   if (decompose_to_tuple_) {
     return true;
   }
-  return all_to_all->shape().dimensions().size() < min_array_rank_;
+  return static_cast<int64_t>(all_to_all->shape().dimensions().size()) <
+         min_array_rank_;
 }
 
 absl::StatusOr<HloInstruction*> AllToAllDecomposer::ExpandInstruction(
@@ -76,7 +77,8 @@ absl::StatusOr<HloInstruction*> AllToAllDecomposer::ExpandInstruction(
       }
     }
     *(new_all_to_all_shape.mutable_layout()) =
-        LayoutUtil::GetDefaultLayoutForRank(min_array_rank_);
+        LayoutUtil::GetDefaultLayoutForRank(
+            new_all_to_all_shape.dimensions().size());
     HloInstruction* operand_reshape =
         instruction->parent()->AddInstruction(HloInstruction::CreateReshape(
             new_all_to_all_shape, instruction->mutable_operand(0)));
