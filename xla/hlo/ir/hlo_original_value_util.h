@@ -102,9 +102,13 @@ void CopyOriginalValue(const HloInstruction* src_instruction,
 }
 
 // Copies the original value of the source to the destination instruction if the
-// shapes of the source and destination are compatible. This performs a deep
-// copy if clone is set to true. Otherwise, it performs a shallow copy. Print a
-// warning if the shapes are not compatible and issue_warning is set to true.
+// shapes of the source and destination are compatible. If one instruction is a
+// direct bitcast of the other, also requires their layouts to preserve the
+// logical-to-physical element mapping (ignoring memory space and split
+// configs), since a layout-changing bitcast alters the logical tensor value.
+// This performs a deep copy if clone is set to true. Otherwise, it performs a
+// shallow copy. Print a warning if the shapes are not compatible (or a direct
+// bitcast changes the logical layout) and issue_warning is set to true.
 void CopyOriginalValue(const HloInstruction* src_instruction,
                        HloInstruction* dest_instruction, bool clone,
                        bool issue_warning);
