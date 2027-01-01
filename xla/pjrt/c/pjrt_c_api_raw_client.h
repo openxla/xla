@@ -336,6 +336,11 @@ typedef struct PJRT_RawClient_FunctionTable {
       const PJRT_RawClient* client, int64_t subslice_device_id,
       const PJRT_Executable* executable, const int32_t* computation_origin,
       size_t computation_origin_size, int32_t* out_global_device_id);
+  // Returns a borrowed bounded async work runner for host<->device
+  // linearization/delinearization and large host-to-host copies on `numa_node`
+  // (or -1 for no affinity), or nullptr if none.
+  PJRT_AsyncWorkRunner* (*get_linearize_work_runner)(
+      const PJRT_RawClient* client, int numa_node);
 } PJRT_RawClient_FunctionTable;
 
 struct PJRT_RawClient {
@@ -343,7 +348,7 @@ struct PJRT_RawClient {
 };
 
 PJRT_DEFINE_STRUCT_TRAITS(PJRT_RawClient_FunctionTable,
-                          translate_subslice_device_id);
+                          get_linearize_work_runner);
 PJRT_DEFINE_STRUCT_TRAITS(PJRT_RawClient, vtable);
 
 #ifdef __cplusplus

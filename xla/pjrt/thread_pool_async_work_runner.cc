@@ -15,12 +15,13 @@ limitations under the License.
 
 #include "xla/pjrt/thread_pool_async_work_runner.h"
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
 
-#include "absl/functional/any_invocable.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/mutex.h"
 #include "tsl/platform/unbounded_work_queue.h"
 #include "xla/pjrt/async_work_runner.h"
 #include "xla/tsl/platform/env.h"
@@ -28,31 +29,58 @@ limitations under the License.
 
 namespace xla {
 
+namespace {
+
+bool IsZero(int64_t* count) { return *count == 0; }
+
+}  // namespace
+
 ThreadPoolAsyncWorkRunner::ThreadPoolAsyncWorkRunner(
     tsl::Env* env, absl::string_view name, int num_threads,
     const tsl::ThreadOptions& thread_options)
-    : pool_(env, thread_options, std::string(name), num_threads) {}
+    : active_(0), pool_(env, thread_options, std::string(name), num_threads) {}
 
 void ThreadPoolAsyncWorkRunner::Execute(Task task) {
+  {
+    absl::MutexLock lock(mu_);
+    ++active_;
+  }
   // TSL ThreadPool expects std::function that must be copyable, so we are
   // forced to do a little bit of manual memory management here.
-  pool_.Schedule([ptr = new absl::AnyInvocable<void() &&>(std::move(task))]() {
+  pool_.Schedule([this, ptr = new Task(std::move(task))]() {
     std::move (*ptr)();
     delete ptr;
+    absl::MutexLock lock(mu_);
+    --active_;
   });
+}
+
+void ThreadPoolAsyncWorkRunner::Quiesce() {
+  absl::MutexLock lock(mu_, absl::Condition(IsZero, &active_));
 }
 
 UnboundedAsyncWorkRunner::UnboundedAsyncWorkRunner(
     absl::string_view name, const tsl::ThreadOptions& thread_options)
-    : queue_(tsl::Env::Default(), std::string(name), thread_options) {}
+    : active_(0),
+      queue_(tsl::Env::Default(), std::string(name), thread_options) {}
 
 void UnboundedAsyncWorkRunner::Execute(Task task) {
+  {
+    absl::MutexLock lock(mu_);
+    ++active_;
+  }
   // UnboundedWorkQueue expects std::function that must be copyable, so we are
   // forced to do a little bit of manual memory management here.
-  queue_.Schedule([ptr = new Task(std::move(task))] {
+  queue_.Schedule([this, ptr = new Task(std::move(task))]() {
     std::move (*ptr)();
     delete ptr;
+    absl::MutexLock lock(mu_);
+    --active_;
   });
+}
+
+void UnboundedAsyncWorkRunner::Quiesce() {
+  absl::MutexLock lock(mu_, absl::Condition(IsZero, &active_));
 }
 
 std::unique_ptr<ThreadPoolAsyncWorkRunner> MakeThreadPoolAsyncWorkRunner(

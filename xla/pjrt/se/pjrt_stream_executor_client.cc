@@ -336,13 +336,14 @@ PjRtStreamExecutorRawClient::PjRtStreamExecutorRawClient(
         "pjrt_async_work_runner", {/*stack_size=*/512 * 1024});
   }
   c_async_work_runner_ = WrapAsyncWorkRunner(async_work_runner_.get());
+  linearize_work_runners_ = std::make_unique<LinearizeWorkRunners>();
   for (const auto& state : local_device_states_) {
     CHECK(state != nullptr);
     local_device_states_by_id_[state->local_device_id()] = state.get();
   }
 }
 
-PjRtStreamExecutorRawClient::~PjRtStreamExecutorRawClient() {
+void PjRtStreamExecutorRawClient::Quiesce() {
   // Properly quiesce async_dispatch_thread on all local devices.
   for (const auto& local_device_state : local_device_states_) {
     if (local_device_state != nullptr &&
@@ -350,6 +351,19 @@ PjRtStreamExecutorRawClient::~PjRtStreamExecutorRawClient() {
       local_device_state->async_dispatch_thread()->Drain();
     }
   }
+  // Drain async dispatch tasks before draining the linearization pools (whose
+  // tasks may post completions back to async_work_runner()), then drain those
+  // completions. Callers must not rely on completions chaining further host
+  // transfers during teardown.
+  if (async_work_runner_ != nullptr) {
+    async_work_runner_->Quiesce();
+    linearize_work_runners_->Quiesce();
+    async_work_runner_->Quiesce();
+  }
+}
+
+PjRtStreamExecutorRawClient::~PjRtStreamExecutorRawClient() {
+  PjRtStreamExecutorRawClient::Quiesce();
 }
 
 namespace {
@@ -423,8 +437,11 @@ absl::StatusOr<PjRtRawBufferRef> PjRtStreamExecutorRawClient::AllocateRawBuffer(
     return SwapRawBuffer::Allocate(this, memory_space, on_device_bytes_count);
   }
   if (memory_space->memory_kind_id == UnpinnedHostMemorySpace::kKindId) {
+    const int numa_node =
+        GetNumaNode(LocalDeviceId(memory_space->local_device_id));
     return xla::CpuRawBuffer::Allocate(memory_space, on_device_bytes_count,
-                                       async_work_runner());
+                                       async_work_runner(),
+                                       linearize_work_runner(numa_node));
   }
   ABSL_ASSIGN_OR_RETURN(
       LocalDeviceState * local_device,
@@ -691,9 +708,12 @@ PjRtStreamExecutorRawClient::ImportForeignMemory(
         "ImportForeignMemory is not supported for swap memory space.");
   }
   if (memory_space->memory_kind_id == UnpinnedHostMemorySpace::kKindId) {
+    const int numa_node =
+        GetNumaNode(LocalDeviceId(memory_space->local_device_id));
     return CpuRawBuffer::ImportForeignMemory(
         device_ptr, ToAnyInvocable(std::move(on_delete_callback)), size,
-        memory_space, is_mutable, async_work_runner());
+        memory_space, is_mutable, async_work_runner(),
+        linearize_work_runner(numa_node));
   }
   ABSL_ASSIGN_OR_RETURN(
       LocalDeviceState * local_device,
