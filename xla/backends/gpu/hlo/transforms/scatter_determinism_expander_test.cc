@@ -1461,6 +1461,34 @@ TEST_F(ScatterDeterminismExpanderTest,
                             TwoOperandSortPattern("s32", "s64", 2147483650));
 }
 
+TEST_F(ScatterDeterminismExpanderTest,
+       S32IndicesIntoOperandExceedingInt32UseS64) {
+  // The operand's first dimension and element count exceed INT32_MAX.
+  constexpr absl::string_view kModuleStr = R"hlo(
+    HloModule large_operand_scatter
+
+    overwrite {
+      lhs = f16[] parameter(0)
+      ROOT rhs = f16[] parameter(1)
+    }
+
+    ENTRY main {
+      operand = f16[2147483656,2] parameter(0)
+      indices = s32[5,2] parameter(1)
+      updates = f16[5] parameter(2)
+      ROOT scatter = f16[2147483656,2] scatter(operand, indices, updates),
+        update_window_dims={},
+        inserted_window_dims={0,1},
+        scatter_dims_to_operand_dims={0,1},
+        index_vector_dim=1,
+        to_apply=overwrite
+    }
+  )hlo";
+
+  RunAndFilecheckHloRewrite(kModuleStr, ScatterDeterminismExpander(),
+                            TwoOperandSortPattern("s64", "s64", 5));
+}
+
 INSTANTIATE_TEST_SUITE_P(ScatterDeterminismExpanderTestSuite,
                          ScatterDeterminismExpanderTest,
                          ::testing::Values(S32, S64));
