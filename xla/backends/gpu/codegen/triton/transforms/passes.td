@@ -249,6 +249,7 @@ def XTileLowerToTritonPass
   let summary = "Lowers XTile operations to their Triton equivalent.";
   let dependentDialects = [
     "::mlir::arith::ArithDialect",
+    "::mlir::scf::SCFDialect",
     "::mlir::stablehlo::StablehloDialect",
     "::mlir::triton::TritonDialect",
     "::xla::xtile::XTileDialect",
