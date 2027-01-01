@@ -2694,6 +2694,100 @@ ENTRY computation {
   ASSERT_FALSE(mof_.Run(module.get()).value()) << module->ToString();
 }
 
+TEST_F(TransposeMultiOutputFusionTest,
+       NoProducerConsumerFusionIntoNestedTranspose) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule test_module
+
+fused_add {
+  p0 = f64[8,24,24,72,1]{4,3,2,1,0} parameter(0)
+  p1 = f64[8,24,24,72,1]{4,3,2,1,0} parameter(1)
+  ROOT add = f64[8,24,24,72,1]{4,3,2,1,0} add(p0, p1)
+}
+
+fused_nested_transpose {
+  p0 = f64[8,24,24,72,1]{4,3,2,1,0} parameter(0)
+  bitcast = f64[8,24,24,72]{3,2,1,0} bitcast(p0)
+  ROOT transpose = f64[8,24,24,72]{3,2,1,0} transpose(bitcast),
+      dimensions={0,2,1,3}
+}
+
+ENTRY entry {
+  p0 = f64[8,24,24,72,1]{4,3,2,1,0} parameter(0)
+  p1 = f64[8,24,24,72,1]{4,3,2,1,0} parameter(1)
+  f_add = f64[8,24,24,72,1]{4,3,2,1,0} fusion(p0, p1), kind=kLoop,
+      calls=fused_add
+  f_tr = f64[8,24,24,72]{3,2,1,0} fusion(f_add), kind=kLoop,
+      calls=fused_nested_transpose
+  ROOT tuple = (f64[8,24,24,72,1]{4,3,2,1,0}, f64[8,24,24,72]{3,2,1,0})
+      tuple(f_add, f_tr)
+}
+)hlo"));
+  EXPECT_THAT(mof_.Run(module.get()), IsOkAndHolds(false));
+}
+
+TEST_F(TransposeMultiOutputFusionTest, SiblingIdenticalNestedTransposes) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule test_module
+
+fused_tr_1 {
+  p0 = f64[8,16,24,72]{3,2,1,0} parameter(0)
+  neg = f64[8,16,24,72]{3,2,1,0} negate(p0)
+  ROOT t = f64[8,24,16,72]{3,2,1,0} transpose(neg), dimensions={0,2,1,3}
+}
+
+fused_tr_2 {
+  p0 = f64[8,16,24,72]{3,2,1,0} parameter(0)
+  abs = f64[8,16,24,72]{3,2,1,0} abs(p0)
+  ROOT t = f64[8,24,16,72]{3,2,1,0} transpose(abs), dimensions={0,2,1,3}
+}
+
+ENTRY entry {
+  p0 = f64[8,16,24,72]{3,2,1,0} parameter(0)
+  f1 = f64[8,24,16,72]{3,2,1,0} fusion(p0), kind=kLoop, calls=fused_tr_1
+  f2 = f64[8,24,16,72]{3,2,1,0} fusion(p0), kind=kLoop, calls=fused_tr_2
+  ROOT tuple = (f64[8,24,16,72]{3,2,1,0}, f64[8,24,16,72]{3,2,1,0})
+      tuple(f1, f2)
+}
+)hlo"));
+  ASSERT_THAT(mof_.Run(module.get()), IsOkAndHolds(true));
+  const HloInstruction* fusion =
+      module->entry_computation()->root_instruction()->operand(0)->operand(0);
+  ASSERT_TRUE(fusion->IsMultiOutputFusion());
+  EXPECT_THAT(fusion->fused_expression_root(),
+              GmockMatch(m::Tuple(m::Transpose(), m::Transpose())));
+}
+
+TEST_F(TransposeMultiOutputFusionTest, NoSiblingDifferentNestedTransposes) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule test_module
+
+fused_tr_1 {
+  p0 = f64[8,16,24,72]{3,2,1,0} parameter(0)
+  neg = f64[8,16,24,72]{3,2,1,0} negate(p0)
+  ROOT t = f64[8,24,16,72]{3,2,1,0} transpose(neg), dimensions={0,2,1,3}
+}
+
+fused_tr_2 {
+  p0 = f64[8,16,24,72]{3,2,1,0} parameter(0)
+  abs = f64[8,16,24,72]{3,2,1,0} abs(p0)
+  ROOT t = f64[24,8,16,72]{3,2,1,0} transpose(abs), dimensions={2,0,1,3}
+}
+
+ENTRY entry {
+  p0 = f64[8,16,24,72]{3,2,1,0} parameter(0)
+  f1 = f64[8,24,16,72]{3,2,1,0} fusion(p0), kind=kLoop, calls=fused_tr_1
+  f2 = f64[24,8,16,72]{3,2,1,0} fusion(p0), kind=kLoop, calls=fused_tr_2
+  ROOT tuple = (f64[8,24,16,72]{3,2,1,0}, f64[24,8,16,72]{3,2,1,0})
+      tuple(f1, f2)
+}
+)hlo"));
+  EXPECT_THAT(mof_.Run(module.get()), IsOkAndHolds(false));
+}
+
 TEST_F(MultiOutputFusionTest, DoNotMultiOutputFuseSiblingScan) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<HloModule> module,

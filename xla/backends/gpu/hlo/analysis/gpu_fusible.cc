@@ -31,11 +31,13 @@ limitations under the License.
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/numeric/bits.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/analysis/reduction_utils.h"
+#include "xla/codegen/hlo_fusion_utils.h"
 #include "xla/hlo/analysis/hlo_dataflow_analysis.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -449,6 +451,49 @@ FusionDecision MultiOutputFusionKeepsConcatenateEmitter(
   return UseConcatenateFusion(roots, heroes);
 }
 
+// Returns the normalized physical transpose description for `hero` if it is an
+// elemental (nested, non-tiled) physical transpose, or std::nullopt otherwise.
+std::optional<NormalizedTranspose> GetNestedPhysicalTransposeDescription(
+    const HloInstruction& hero, bool is_unnested_transpose) {
+  if (hero.opcode() != HloOpcode::kTranspose || is_unnested_transpose) {
+    return std::nullopt;
+  }
+  absl::StatusOr<NormalizedTranspose> normalized =
+      GetNormalizedLogicalTransposeShape(hero.operand(0)->shape(), hero.shape(),
+                                         hero.dimensions());
+  if (!normalized.ok() || normalized->permutation.size() < 2) {
+    return std::nullopt;
+  }
+  return *normalized;
+}
+
+// Walks up elementwise (up to ternary) and bitcast intermediate ops from `root`
+// inside `fusion` and returns an underlying instruction if it is a nested
+// (non-tiled) physical transpose.
+const HloInstruction* FindNestedPhysicalTranspose(
+    const HloInstruction& root, const HloFusionAdaptor& fusion) {
+  const HloInstruction* nested_transpose = nullptr;
+  HloBfsConsumersFirstTraversal(
+      {HloInstructionAdaptor(root, &fusion)}, fusion,
+      [&](HloInstructionAdaptor node) {
+        const HloInstruction& hlo = node.instruction();
+        if (hlo.opcode() == HloOpcode::kTranspose) {
+          bool is_unnested_transpose =
+              GetDescriptionForTiledTransposeEmitter(hlo).has_value();
+          if (GetNestedPhysicalTransposeDescription(hlo, is_unnested_transpose)
+                  .has_value()) {
+            nested_transpose = &hlo;
+            return TraversalResult::kInterrupt;
+          }
+        }
+        if (!IsIntermediate(&hlo, /*allowed_operand_count=*/3)) {
+          return TraversalResult::kSkip;
+        }
+        return TraversalResult::kAdvance;
+      });
+  return nested_transpose;
+}
+
 }  // namespace
 
 const HloInstruction* GetRealHeroForMultiOutputFusion(
@@ -463,6 +508,12 @@ const HloInstruction* GetRealHeroForMultiOutputFusion(
         GetDescriptionForTiledTransposeEmitter(hero).has_value()) {
       return &hero;
     }
+    std::unique_ptr<HloFusionAdaptor> fusion = HloFusionAdaptor::ForComputation(
+        instr.fused_instructions_computation());
+    if (const HloInstruction* nested_transpose =
+            FindNestedPhysicalTranspose(*fused_expression_root, *fusion)) {
+      return nested_transpose;
+    }
     return fused_expression_root;
   }
   // If possible, we want to pick a reduction-from-or-to-contiguous-dims
@@ -476,6 +527,14 @@ const HloInstruction* GetRealHeroForMultiOutputFusion(
       return &hero;
     }
   }
+  std::unique_ptr<HloFusionAdaptor> fusion =
+      HloFusionAdaptor::ForComputation(instr.fused_instructions_computation());
+  for (const HloInstruction* inst : fused_expression_root->operands()) {
+    if (const HloInstruction* nested_transpose =
+            FindNestedPhysicalTranspose(*inst, *fusion)) {
+      return nested_transpose;
+    }
+  }
   return fused_expression_root->operands()[0];
 }
 
@@ -486,14 +545,16 @@ FusionDecision FusionHeroesAreCompatible(
       IsReductionFromOrToContiguousDimensions(*hero1, device_info);
   auto tiled_transpose_hero1 = GetDescriptionForTiledTransposeEmitter(*hero1);
   bool hero1_is_unnested_transpose = tiled_transpose_hero1.has_value();
-  bool hero1_is_nested_transpose =
-      hero1->opcode() == HloOpcode::kTranspose && !hero1_is_unnested_transpose;
+  std::optional<NormalizedTranspose> nested_transpose_hero1 =
+      GetNestedPhysicalTransposeDescription(*hero1,
+                                            hero1_is_unnested_transpose);
   bool hero2_is_unnested_reduce =
       IsReductionFromOrToContiguousDimensions(*hero2, device_info);
   auto tiled_transpose_hero2 = GetDescriptionForTiledTransposeEmitter(*hero2);
   bool hero2_is_unnested_transpose = tiled_transpose_hero2.has_value();
-  bool hero2_is_nested_transpose =
-      hero2->opcode() == HloOpcode::kTranspose && !hero2_is_unnested_transpose;
+  std::optional<NormalizedTranspose> nested_transpose_hero2 =
+      GetNestedPhysicalTransposeDescription(*hero2,
+                                            hero2_is_unnested_transpose);
 
   if (hero1_is_unnested_reduce && hero2_is_unnested_reduce &&
       !AreReductionsMultiOutputFusionCompatible(hero2, hero1)) {
@@ -503,19 +564,28 @@ FusionDecision FusionHeroesAreCompatible(
              // same shape and permute the same dimensions.
              !tiled_transpose_hero1->IsEquivalent(*tiled_transpose_hero2)) {
     return FusionDecision::Forbid("tiled transposes with different shapes");
-  } else if (((hero1_is_unnested_transpose || hero1_is_unnested_reduce) &&
-              hero2_is_nested_transpose) ||
-             (hero1_is_nested_transpose &&
-              (hero2_is_unnested_transpose || hero2_is_unnested_reduce))) {
-    // A elemental (aka nested) transpose has a different read pattern than an
-    // unnested transpose or reduction, because the emitters for tiled
-    // transposes and parallel reductions ensure uniform read patterns.
-    // A multi-output fusion with roots that have different read patterns is
-    // generally not profitable. Input data will be read multiple times by
-    // different threads, which defeats the purpose of multi-output fusion.
-    // What is worse, increased register pressure can impact performance.
+  } else if (nested_transpose_hero1.has_value() &&
+             nested_transpose_hero2.has_value()) {
+    if (nested_transpose_hero1->dimensions !=
+            nested_transpose_hero2->dimensions ||
+        nested_transpose_hero1->permutation !=
+            nested_transpose_hero2->permutation) {
+      return FusionDecision::Forbid(
+          "nested transposes with different shapes or permutations");
+    }
+  } else if (nested_transpose_hero1.has_value() ||
+             nested_transpose_hero2.has_value()) {
+    // An elemental (aka nested) physical transpose permutes input coordinates
+    // relative to its output coordinates, so its read pattern disagrees with
+    // unnested heroes (tiled transposes and parallel reductions) as well as
+    // non-transpose loop ops. A multi-output fusion with roots that have
+    // different read patterns is generally not profitable: input data is read
+    // multiple times by different threads (and in producer-consumer MOF, the
+    // producer is recomputed at two distinct coordinates), defeating reuse
+    // while increasing register pressure and live buffer memory.
     return FusionDecision::Forbid(
-        "multi-output fusion of a nested transpose with an unnested hero op");
+        "multi-output fusion of a nested transpose with an incompatible hero "
+        "op");
   } else if ((hero1_is_unnested_transpose && hero2_is_unnested_reduce) ||
              (hero1_is_unnested_reduce && hero2_is_unnested_transpose)) {
     return FusionDecision::Forbid(

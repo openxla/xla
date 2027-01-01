@@ -3294,5 +3294,65 @@ ENTRY main {
                   module->entry_computation()->parameter_instruction(1)))
       << module->ToString();
 }
+
+TEST_F(PriorityFusionTest,
+       TieBreakPrefersSingleConsumerOverMultiConsumerBitcastTranspose) {
+  // Fusing `bitcast` into `transpose` gives the resulting transpose fusion a
+  // newer unique_id than the downstream `multiply` ops. Both the multi-user
+  // tiled transpose and each single-user `multiply -> reduce` pair eliminate
+  // one read+write of the same shape, yielding identical priority. Breaking
+  // ties by fewer consumers fuses `multiply` into `reduce` first rather than
+  // duplicating the tiled transpose into both multiplies and blocking reduction
+  // fusion.
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule test_module
+
+scalar_add {
+  lhs = f64[] parameter(0)
+  rhs = f64[] parameter(1)
+  ROOT add = f64[] add(lhs, rhs)
+}
+
+ENTRY main {
+  p0 = f64[512,72,14,16,8]{4,3,2,1,0} parameter(0)
+  p1 = f64[512,128,14,72]{3,2,1,0} parameter(1)
+  p2 = f64[512,128,14,72]{3,2,1,0} parameter(2)
+  zero = f64[] constant(0)
+  bc = f64[512,72,14,128]{3,2,1,0} bitcast(p0)
+  tr = f64[512,128,14,72]{3,2,1,0} transpose(bc), dimensions={0,3,2,1}
+  mul1 = f64[512,128,14,72]{3,2,1,0} multiply(tr, p1)
+  mul2 = f64[512,128,14,72]{3,2,1,0} multiply(tr, p2)
+  red1 = f64[512,128,14]{2,1,0} reduce(mul1, zero), dimensions={3},
+      to_apply=scalar_add
+  red2 = f64[512,128,14]{2,1,0} reduce(mul2, zero), dimensions={3},
+      to_apply=scalar_add
+  ROOT out = (f64[512,128,14]{2,1,0}, f64[512,128,14]{2,1,0}) tuple(red1, red2)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  ASSERT_THAT(priority_fusion_.Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  ASSERT_THAT(verifier().Run(module.get()), absl_testing::IsOk());
+
+  // Both reductions should absorb their multiply producers while sharing a
+  // single transpose fusion, rather than duplicating the transpose into both
+  // multiplies and leaving both reductions unfused.
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  const HloInstruction* red_fusion_1 = root->operand(0);
+  const HloInstruction* red_fusion_2 = root->operand(1);
+  EXPECT_THAT(red_fusion_1, GmockMatch(m::Fusion()));
+  EXPECT_THAT(red_fusion_2, GmockMatch(m::Fusion()));
+  EXPECT_THAT(red_fusion_1->fused_expression_root(),
+              GmockMatch(m::Reduce(m::Multiply(), m::Constant())));
+  EXPECT_THAT(red_fusion_2->fused_expression_root(),
+              GmockMatch(m::Reduce(m::Multiply(), m::Constant())));
+  const HloInstruction* shared_tr = red_fusion_1->operand(0);
+  EXPECT_EQ(shared_tr, red_fusion_2->operand(0));
+  EXPECT_THAT(shared_tr, GmockMatch(m::Fusion(m::Parameter())));
+  EXPECT_THAT(shared_tr->fused_expression_root(),
+              GmockMatch(m::Transpose(m::Bitcast(m::Parameter()))));
+}
 }  // namespace gpu
 }  // namespace xla
