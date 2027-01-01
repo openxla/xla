@@ -123,9 +123,15 @@ absl::StatusOr<bool> TreeReductionRewriter::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
   ReductionRewriterVisitor visitor(reduce_window_size_, filter_);
+  const auto computations =
+      module->MakeNonfusionComputations(execution_threads);
+  int64_t total_instructions = 0;
+  for (const auto* computation : computations) {
+    total_instructions += computation->instruction_count();
+  }
+  visitor.ReserveVisitStates(total_instructions);
   bool changed = false;
-  for (const auto& computation :
-       module->MakeNonfusionComputations(execution_threads)) {
+  for (const auto& computation : computations) {
     ABSL_RETURN_IF_ERROR(computation->Accept(&visitor));
     changed |= visitor.changed();
   }

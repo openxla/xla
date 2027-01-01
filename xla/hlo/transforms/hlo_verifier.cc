@@ -5388,9 +5388,17 @@ absl::StatusOr<bool> HloVerifier::RunImpl(
         target_metadata_->GetVerifier();
     InstructionVerifier instruction_verifier(
         module, target_metadata_->GetVerifierOpts());
+    const auto computations = module->computations(execution_threads);
+    int64_t total_instructions = 0;
+    for (const auto* computation : computations) {
+      total_instructions += computation->instruction_count();
+    }
+    shape_verifier->ReserveVisitStates(total_instructions);
+    instruction_verifier.ReserveVisitStates(total_instructions);
+    instruction_verifier.ReserveInstructionNames(total_instructions);
     absl::flat_hash_map<absl::string_view, const HloComputation*>
         computations_by_name;
-    for (auto* computation : module->computations(execution_threads)) {
+    for (auto* computation : computations) {
       auto [it, inserted] =
           computations_by_name.emplace(computation->name(), computation);
       TF_RET_CHECK(inserted)

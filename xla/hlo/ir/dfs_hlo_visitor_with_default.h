@@ -336,8 +336,14 @@ class DfsHloRewriteVisitor : public DfsHloVisitorWithDefault {
       HloModule* module,
       const absl::flat_hash_set<absl::string_view>& execution_threads = {}) {
     absl::Status status;
-    for (HloComputation* computation :
-         module->MakeNonfusionComputations(execution_threads)) {
+    const auto computations =
+        module->MakeNonfusionComputations(execution_threads);
+    int64_t total_instructions = 0;
+    for (const HloComputation* computation : computations) {
+      total_instructions += computation->instruction_count();
+    }
+    ReserveVisitStates(total_instructions);
+    for (HloComputation* computation : computations) {
       status = computation->Accept(this);
       if (ABSL_PREDICT_FALSE(!status.ok())) {
         return status;
