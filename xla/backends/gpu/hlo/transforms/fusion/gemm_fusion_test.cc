@@ -3126,6 +3126,229 @@ ENTRY e {
       GmockMatch(m::Fusion(m::Parameter(1), m::Bitcast(m::Parameter(0)))));
 }
 
+TEST_F(GemmFusionTest, BroadcastOfUnaryChainAndResidualAddAreFusedInEpilogue) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+ENTRY e {
+  p0 = f32[1,32,16]{2,1,0} parameter(0)
+  p1 = bf16[16,64]{0,1} parameter(1)
+  w = f32[16,64]{0,1} convert(p1)
+  dot = f32[1,32,64]{2,1,0} dot(p0, w),
+      lhs_contracting_dims={2}, rhs_contracting_dims={0}
+  p2 = bf16[64]{0} parameter(2)
+  t = bf16[64]{0} tanh(p2)
+  c = f32[64]{0} convert(t)
+  b = f32[1,32,64]{2,1,0} broadcast(c), dimensions={2}
+  mul = f32[1,32,64]{2,1,0} multiply(dot, b)
+  p3 = f32[1,32,64]{2,1,0} parameter(3)
+  ROOT out = f32[1,32,64]{2,1,0} add(p3, mul)
+})"));
+  ASSERT_THAT(GemmFusion(device_info_).Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(m::Fusion(m::Parameter(), m::Parameter(), m::Parameter(),
+                           m::Parameter())
+                     .WithFusionKind(HloInstruction::FusionKind::kCustom)));
+}
+
+TEST_F(GemmFusionTest, BitcastedBroadcastOfUnaryChainIsFusedInEpilogue) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+ENTRY e {
+  p0 = f32[32,16]{1,0} parameter(0)
+  p1 = bf16[16,64]{0,1} parameter(1)
+  w = f32[16,64]{0,1} convert(p1)
+  dot = f32[32,64]{1,0} dot(p0, w),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  bc_dot = f32[1,32,64]{2,1,0} bitcast(dot)
+  p2 = bf16[64]{0} parameter(2)
+  t = bf16[64]{0} tanh(p2)
+  c = f32[64]{0} convert(t)
+  b = f32[1,32,64]{2,1,0} broadcast(c), dimensions={2}
+  mul = f32[1,32,64]{2,1,0} multiply(bc_dot, b)
+  p3 = f32[1,32,64]{2,1,0} parameter(3)
+  ROOT out = f32[1,32,64]{2,1,0} add(p3, mul)
+})"));
+  ASSERT_THAT(GemmFusion(device_info_).Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Bitcast(
+                  m::Fusion(ParamOrBitcastParam(), ParamOrBitcastParam(),
+                            ParamOrBitcastParam(), ParamOrBitcastParam())
+                      .WithFusionKind(HloInstruction::FusionKind::kCustom))));
+}
+
+TEST_F(GemmFusionTest, IncompatibleBitcastOfBroadcastIsNotFusedInEpilogue) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+ENTRY e {
+  p0 = f32[32,16]{1,0} parameter(0)
+  p1 = f32[16,64]{0,1} parameter(1)
+  dot = f32[32,64]{1,0} dot(p0, p1),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  bc_dot = f32[16,128]{1,0} bitcast(dot)
+  p2 = f32[128]{0} parameter(2)
+  b = f32[16,128]{1,0} broadcast(p2), dimensions={1}
+  ROOT mul = f32[16,128]{1,0} multiply(bc_dot, b)
+})"));
+  ASSERT_THAT(GemmFusion(device_info_).Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(m::Multiply(
+          m::Bitcast(m::Fusion(m::Parameter(0), m::Parameter(1))
+                         .WithFusionKind(HloInstruction::FusionKind::kCustom)),
+          m::Broadcast(m::Parameter(2)))));
+}
+
+TEST_F(GemmFusionTest, MultiUserUnaryChainBroadcastIsNotFusedInEpilogue) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+ENTRY e {
+  p0 = f32[32,16]{1,0} parameter(0)
+  p1 = f32[16,64]{0,1} parameter(1)
+  dot = f32[32,64]{1,0} dot(p0, p1),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  p2 = bf16[64]{0} parameter(2)
+  t = bf16[64]{0} tanh(p2)
+  c = f32[64]{0} convert(t)
+  b = f32[32,64]{1,0} broadcast(c), dimensions={1}
+  mul = f32[32,64]{1,0} multiply(dot, b)
+  ROOT out = (bf16[64]{0}, f32[32,64]{1,0}) tuple(t, mul)
+})"));
+  ASSERT_THAT(GemmFusion(device_info_).Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(m::Tuple(
+          m::Tanh(m::Parameter(2)),
+          m::Multiply(m::Fusion(m::Parameter(0), m::Parameter(1))
+                          .WithFusionKind(HloInstruction::FusionKind::kCustom),
+                      m::Broadcast(m::Convert(m::Tanh(m::Parameter(2))))))));
+}
+
+TEST_F(GemmFusionTest, MultiUserBroadcastOfUnaryChainIsNotFusedInEpilogue) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+ENTRY e {
+  p0 = f32[32,16]{1,0} parameter(0)
+  p1 = f32[16,64]{0,1} parameter(1)
+  dot = f32[32,64]{1,0} dot(p0, p1),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  p2 = bf16[64]{0} parameter(2)
+  t = bf16[64]{0} tanh(p2)
+  c = f32[64]{0} convert(t)
+  b = f32[32,64]{1,0} broadcast(c), dimensions={1}
+  mul = f32[32,64]{1,0} multiply(dot, b)
+  ROOT out = (f32[32,64]{1,0}, f32[32,64]{1,0}) tuple(b, mul)
+})"));
+  ASSERT_THAT(GemmFusion(device_info_).Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(m::Tuple(
+          m::Broadcast(m::Convert(m::Tanh(m::Parameter(2)))),
+          m::Multiply(m::Fusion(m::Parameter(0), m::Parameter(1))
+                          .WithFusionKind(HloInstruction::FusionKind::kCustom),
+                      m::Broadcast(m::Convert(m::Tanh(m::Parameter(2))))))));
+}
+
+TEST_F(GemmFusionTest, TooLongUnaryChainBroadcastIsNotFusedInEpilogue) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+ENTRY e {
+  p0 = f32[32,16]{1,0} parameter(0)
+  p1 = f32[16,64]{0,1} parameter(1)
+  dot = f32[32,64]{1,0} dot(p0, p1),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  p2 = bf16[64]{0} parameter(2)
+  op1 = bf16[64]{0} negate(p2)
+  op2 = bf16[64]{0} abs(op1)
+  op3 = bf16[64]{0} tanh(op2)
+  op4 = bf16[64]{0} exponential(op3)
+  op5 = f32[64]{0} convert(op4)
+  b = f32[32,64]{1,0} broadcast(op5), dimensions={1}
+  ROOT mul = f32[32,64]{1,0} multiply(dot, b)
+})"));
+  ASSERT_THAT(GemmFusion(device_info_).Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Multiply(
+                  m::Fusion(m::Parameter(0), m::Parameter(1))
+                      .WithFusionKind(HloInstruction::FusionKind::kCustom),
+                  m::Broadcast(m::Convert()))));
+}
+
+TEST_F(GemmFusionTest, EpilogueBroadcastExceedingParameterLimitIsNotFused) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+ENTRY e {
+  p0 = f32[32,16]{1,0} parameter(0)
+  p1 = f32[16,64]{0,1} parameter(1)
+  dot = f32[32,64]{1,0} dot(p0, p1),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  p2 = f32[64]{0} parameter(2)
+  b2 = f32[32,64]{1,0} broadcast(p2), dimensions={1}
+  a2 = f32[32,64]{1,0} add(dot, b2)
+  p3 = f32[64]{0} parameter(3)
+  b3 = f32[32,64]{1,0} broadcast(p3), dimensions={1}
+  a3 = f32[32,64]{1,0} add(a2, b3)
+  p4 = f32[64]{0} parameter(4)
+  b4 = f32[32,64]{1,0} broadcast(p4), dimensions={1}
+  a4 = f32[32,64]{1,0} add(a3, b4)
+  p5 = f32[64]{0} parameter(5)
+  b5 = f32[32,64]{1,0} broadcast(p5), dimensions={1}
+  a5 = f32[32,64]{1,0} add(a4, b5)
+  p6 = f32[64]{0} parameter(6)
+  b6 = f32[32,64]{1,0} broadcast(p6), dimensions={1}
+  a6 = f32[32,64]{1,0} add(a5, b6)
+  p7 = f32[64]{0} parameter(7)
+  b7 = f32[32,64]{1,0} broadcast(p7), dimensions={1}
+  a7 = f32[32,64]{1,0} add(a6, b7)
+  p8 = f32[64]{0} parameter(8)
+  b8 = f32[32,64]{1,0} broadcast(p8), dimensions={1}
+  ROOT a8 = f32[32,64]{1,0} add(a7, b8)
+})"));
+  ASSERT_THAT(GemmFusion(device_info_).Run(module.get()), IsOkAndHolds(true));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(root,
+              GmockMatch(m::Add(m::Fusion(), m::Broadcast(m::Parameter(8)))));
+  EXPECT_EQ(root->operand(0)->operand_count(),
+            GemmFusion::kMaxParameterPerDotOperand * 2);
+}
+
+TEST_F(GemmFusionTest, ControlDependencyOnUnaryChainBroadcastIsNotFused) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+ENTRY e {
+  p0 = f32[32,16]{1,0} parameter(0)
+  p1 = f32[16,64]{0,1} parameter(1)
+  dot = f32[32,64]{1,0} dot(p0, p1),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  p2 = f32[64]{0} parameter(2)
+  t = f32[64]{0} tanh(p2), control-predecessors={p0}
+  b = f32[32,64]{1,0} broadcast(t), dimensions={1}
+  ROOT mul = f32[32,64]{1,0} multiply(dot, b)
+})"));
+  ASSERT_THAT(GemmFusion(device_info_).Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Multiply(
+                  m::Fusion(m::Parameter(0), m::Parameter(1))
+                      .WithFusionKind(HloInstruction::FusionKind::kCustom),
+                  m::Broadcast(m::Tanh(m::Parameter(2))))));
+}
+
 }  // namespace
 }  // namespace gpu
 }  // namespace xla
