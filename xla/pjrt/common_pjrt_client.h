@@ -84,6 +84,54 @@ TransferIncarnations(
     int src_process_index, int dst_process_index,
     const absl::flat_hash_map<TaskId, IncarnationId>& incarnations);
 
+// Maximum byte size for host-side copies and linearizations/delinearizations
+// kept off the bounded per-NUMA linearization pool.
+inline constexpr int64_t kMaxInlineHostTransferBytes = 64 * 1024;
+
+// Owns bounded per-NUMA-node work runners (plus a single fallback runner when
+// NUMA is disabled or a device has no NUMA affinity) for host<->device
+// linearization/delinearization and large host-to-host copies.
+//
+// Tasks run with denormal flushing disabled, and threads for each node are
+// created on first task submission. Callers must stop submitting tasks before
+// destroying this object; destruction joins all initialized pools.
+class LinearizeWorkRunners {
+ public:
+  static constexpr int kDefaultMaxThreadsPerNumaNode = 16;
+
+  // Values of `max_threads_per_numa_node` less than 1 are clamped to 1, and
+  // each runner is also capped at the target node's `MaxParallelism`.
+  explicit LinearizeWorkRunners(
+      int max_threads_per_numa_node = kDefaultMaxThreadsPerNumaNode);
+
+  LinearizeWorkRunners(const LinearizeWorkRunners&) = delete;
+  LinearizeWorkRunners& operator=(const LinearizeWorkRunners&) = delete;
+
+  ~LinearizeWorkRunners();
+
+  // Returns the borrowed runner for `numa_node` (or negative for no affinity).
+  AsyncWorkRunner* Get(int numa_node);
+
+  // Returns the C-API-wrapped counterpart of `Get(numa_node)`.
+  PjRtAsyncWorkRunnerInterface* GetC(int numa_node);
+
+  // Blocks until all queued and running tasks across all runners (including
+  // tasks they enqueue onto the same runner) have finished and destroyed their
+  // captures.
+  void Quiesce();
+
+ private:
+  class Entry;
+
+  Entry* GetEntry(int numa_node);
+
+  const int max_threads_per_numa_node_;
+  const bool numa_enabled_;
+  absl::Mutex mu_;
+  absl::flat_hash_map<int, std::unique_ptr<Entry>> entries_
+      ABSL_GUARDED_BY(mu_);
+};
+
 struct CommonPjRtClientArgs {
   PjRtPlatformId platform_id;
   std::string platform_name;
@@ -189,9 +237,10 @@ class CommonPjRtClient : public PjRtClient {
       std::optional<absl::Span<int64_t const>> host_byte_strides,
       const Shape& device_shape);
 
-  // Returns the work runner for host<->device linearization/delinearization on
-  // `memory_space`, routing to a per-NUMA-node worker pool when available and
-  // falling back to `async_work_runner()` otherwise.
+  // Returns the work runner for host<->device linearization/delinearization and
+  // large host-to-host copies on `memory_space`, routing to the raw client's
+  // bounded per-NUMA-node pool when available and falling back to
+  // `async_work_runner()` otherwise.
   AsyncWorkRunner* GetLinearizeWorkRunner(
       const PjRtMemorySpace* memory_space) const;
 
@@ -1004,7 +1053,9 @@ class CommonPjRtClient : public PjRtClient {
   AsyncWorkRunner* async_work_runner_ = nullptr;
   std::unique_ptr<HostMemoryAllocator> owned_host_memory_allocator_;
   HostMemoryAllocator* host_memory_allocator_;
-  std::vector<std::unique_ptr<AsyncWorkRunner>> linearize_work_runners_;
+  absl::flat_hash_map<PjRtAsyncWorkRunnerInterface*,
+                      std::unique_ptr<AsyncWorkRunner>>
+      owned_c_api_work_runners_;
   std::unique_ptr<LinearizeThrottler> linearize_throttler_;
 
   bool allow_fallback_for_donation_ = false;

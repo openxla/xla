@@ -530,7 +530,11 @@ PjRtCpuRawClient::PjRtCpuRawClient(
           tsl::Env::Default(), "XLAExecute", num_threads, GetThreadOptions())),
       async_work_runner_(std::make_unique<ThreadPoolAsyncWorkRunner>(
           tsl::Env::Default(), "XLAPjRtCpuClient", num_threads,
-          GetThreadOptions())) {
+          GetThreadOptions())),
+      linearize_work_runners_(
+          std::make_unique<LinearizeWorkRunners>(std::min<size_t>(
+              num_threads,
+              LinearizeWorkRunners::kDefaultMaxThreadsPerNumaNode))) {
   if (host_memory_allocator_ != nullptr) {
     allocator_ =
         std::make_shared<CustomAllocator>(host_memory_allocator_.get());
@@ -563,7 +567,18 @@ PjRtCpuRawClient::PjRtCpuRawClient(
   }
 }
 
-PjRtCpuRawClient::~PjRtCpuRawClient() = default;
+void PjRtCpuRawClient::Quiesce() {
+  // Drain execution and async dispatch tasks before draining the linearization
+  // pools (whose tasks may post completions back to async_work_runner()), then
+  // drain those completions. Callers must not rely on completions chaining
+  // further host transfers during teardown.
+  execute_work_runner_->Quiesce();
+  async_work_runner_->Quiesce();
+  linearize_work_runners_->Quiesce();
+  async_work_runner_->Quiesce();
+}
+
+PjRtCpuRawClient::~PjRtCpuRawClient() { PjRtCpuRawClient::Quiesce(); }
 
 PjRtPluginAttributes GetDefaultCpuPluginAttributes() {
   PjRtPluginAttributes attrs;

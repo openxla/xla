@@ -16,9 +16,12 @@ limitations under the License.
 #ifndef XLA_PJRT_THREAD_POOL_ASYNC_WORK_RUNNER_H_
 #define XLA_PJRT_THREAD_POOL_ASYNC_WORK_RUNNER_H_
 
+#include <cstdint>
 #include <memory>
 
+#include "absl/base/thread_annotations.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/mutex.h"
 #include "tsl/platform/unbounded_work_queue.h"
 #include "xla/pjrt/async_work_runner.h"
 #include "xla/tsl/platform/env.h"
@@ -35,10 +38,15 @@ class ThreadPoolAsyncWorkRunner : public AsyncWorkRunner {
 
   void Execute(Task task) final;
 
+  void Quiesce() final;
+
   // Returns the underlying thread pool.
   tsl::thread::ThreadPool* thread_pool() { return &pool_; }
 
  private:
+  absl::Mutex mu_;
+  int64_t active_ ABSL_GUARDED_BY(mu_);
+  // Declared after `mu_` so pool threads are joined before `mu_` is destroyed.
   tsl::thread::ThreadPool pool_;
 };
 
@@ -50,10 +58,15 @@ class UnboundedAsyncWorkRunner : public AsyncWorkRunner {
 
   void Execute(Task task) final;
 
+  void Quiesce() final;
+
   // Returns the underlying unbounded work queue.
   tsl::UnboundedWorkQueue* unbounded_work_queue() { return &queue_; }
 
  private:
+  absl::Mutex mu_;
+  int64_t active_ ABSL_GUARDED_BY(mu_);
+  // Declared after `mu_` so queued closures finish before `mu_` is destroyed.
   tsl::UnboundedWorkQueue queue_;
 };
 

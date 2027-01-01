@@ -78,7 +78,8 @@ struct GpuClientOptions {
   //   in-flight operations and remote transfers have completed before
   //   destroying the client (derived GPU client members are destroyed before
   //   the runner, and `LocalDeviceState` streams and threads are torn down
-  //   afterward).
+  //   afterward). Overriding `Quiesce()` lets `PjRtStreamExecutorRawClient`
+  //   drain pending tasks before draining its linearization pool on teardown.
   std::shared_ptr<AsyncWorkRunnerFactory> async_work_runner_factory = nullptr;
 
   // kv_store must be non-null if num_nodes > 1.
