@@ -17,6 +17,8 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <utility>
+#include <vector>
 
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
@@ -26,6 +28,8 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/testlib/test.h"
+#include "xla/literal.h"
+#include "xla/literal_util.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/tests/hlo_pjrt_interpreter_reference_mixin.h"
@@ -280,6 +284,40 @@ ENTRY entry {
     epsilon=0.001, feature_index=1, sharding={{maximal device=1},{maximal device=1},{maximal device=1}}
 })";
   EXPECT_TRUE(RunAndCompare(module_str, ErrorSpec{1e-4, 1e-4}));
+}
+
+TEST_F(BatchNormExpanderTest, BatchNormTrainingLargeMeanOffset) {
+  const char* module_str = R"hlo(
+HloModule module
+ENTRY entry {
+  %input = f32[2,1] parameter(0)
+  %scale = f32[1] parameter(1)
+  %offset = f32[1] parameter(2)
+  ROOT %batch-norm-training = (f32[2,1], f32[1], f32[1])
+    batch-norm-training(f32[2,1] %input, f32[1] %scale, f32[1] %offset),
+    epsilon=0.001, feature_index=1
+})hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                       ParseAndReturnVerifiedModule(module_str));
+  BatchNormExpander rewriter(/*rewrite_training_op=*/true,
+                             /*rewrite_inference_op=*/false,
+                             /*rewrite_grad_op=*/false);
+  ASSERT_THAT(rewriter.Run(m.get()), absl_testing::IsOkAndHolds(true));
+
+  Literal input =
+      LiteralUtil::CreateR2<float>({{10000.0f + 1.0f}, {10000.0f + 2.0f}});
+  Literal scale = LiteralUtil::CreateR1<float>({0.5f});
+  Literal offset = LiteralUtil::CreateR1<float>({0.1f});
+
+  ASSERT_OK_AND_ASSIGN(Literal result,
+                       Execute(std::move(m), {&input, &scale, &offset}));
+  std::vector<Literal> result_tuple = result.DecomposeTuple();
+
+  EXPECT_NEAR(result_tuple[0].data<float>()[0], -0.399003029f, 1e-4f);
+  EXPECT_NEAR(result_tuple[0].data<float>()[1], 0.599003f, 1e-4f);
+  EXPECT_NEAR(result_tuple[1].data<float>()[0], 10001.5f, 1e-4f);
+  EXPECT_NEAR(result_tuple[2].data<float>()[0], 0.25f, 1e-4f);
 }
 
 }  // namespace
