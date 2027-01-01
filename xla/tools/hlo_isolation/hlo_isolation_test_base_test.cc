@@ -25,6 +25,7 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>  // NOLINT(build/c++11)
 #include <utility>
 #include <vector>
 
@@ -39,6 +40,7 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/synchronization/notification.h"
 #include "absl/types/span.h"
 #include "tsl/platform/path.h"
 #include "xla/array2d.h"
@@ -1624,6 +1626,57 @@ ENTRY main {
   EXPECT_EQ(by_name["mosaic_done"].reason(), "CONTAINS_MOSAIC_KERNEL");
   EXPECT_EQ(by_name["custom_done"].state(), State::SKIPPED);
   EXPECT_EQ(by_name["custom_done"].reason(), "REFERENCE_UNIMPLEMENTED");
+}
+
+TEST_F(HloIsolationTest, DumpHloOutputCallbacksSerializeConcurrentInserts) {
+  std::string hlo_text =
+      "HloModule m\nENTRY main {\n  p0 = s32[] parameter(0)\n";
+  constexpr int kOps = 32;
+  for (int i = 0; i < kOps; ++i) {
+    absl::StrAppend(&hlo_text, "  n", i, " = s32[] negate(p0)\n");
+  }
+  absl::StrAppend(&hlo_text, "  ROOT r = s32[] add(n0, n1)\n}\n");
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(hlo_text));
+  auto expected = std::make_shared<ExpectedLiteralsMap>();
+  std::vector<HloOutputCallback> callbacks =
+      CreateDumpHloOutputCallbacks(module.get(), expected);
+  ASSERT_EQ(callbacks.size(), kOps + 2);
+
+  // Invoke callbacks across 8 threads with a shared start gate to force
+  // concurrent inserts and rehashes of the flat_hash_map.
+  absl::Notification start;
+  std::vector<std::thread> threads;
+  constexpr int kThreads = 8;
+  threads.reserve(kThreads);
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&, t]() {
+      start.WaitForNotification();
+      for (int i = t; i < static_cast<int>(callbacks.size()); i += kThreads) {
+        auto lit = std::make_shared<Literal>(LiteralUtil::CreateR0<int32_t>(
+            static_cast<int32_t>(callbacks[i].callback_id)));
+        callbacks[i].callback(/*replica_id=*/0, /*partition_id=*/0, {lit});
+      }
+    });
+  }
+  start.Notify();
+  for (std::thread& thread : threads) {
+    thread.join();
+  }
+
+  ASSERT_EQ(expected->size(), callbacks.size());
+  for (const HloInstruction* instr :
+       module->entry_computation()->instructions()) {
+    auto tag = instr->frontend_attributes().map().find("_xla_tag");
+    ASSERT_NE(tag, instr->frontend_attributes().map().end());
+    int32_t expected_val = 0;
+    ASSERT_TRUE(absl::SimpleAtoi(tag->second, &expected_val));
+    auto it = expected->find(std::string(instr->name()));
+    ASSERT_NE(it, expected->end()) << instr->name();
+    ASSERT_NE(it->second, nullptr);
+    EXPECT_EQ(it->second->GetFirstElement<int32_t>(), expected_val)
+        << instr->name();
+  }
 }
 
 }  // namespace
