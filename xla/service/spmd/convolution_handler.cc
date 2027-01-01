@@ -1033,10 +1033,13 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> CreateShardedConvolution(
 
   int64_t feature_group_count = conv.feature_group_count();
   if (feature_group_count > 1) {
-    feature_group_count = sharded_lhs_hlo->shape().dimensions(
-                              conv_dnums.input_feature_dimension()) /
-                          sharded_rhs_hlo->shape().dimensions(
-                              conv_dnums.kernel_input_feature_dimension());
+    const int64_t rhs_input_feature_count = sharded_rhs_hlo->shape().dimensions(
+        conv_dnums.kernel_input_feature_dimension());
+    if (rhs_input_feature_count > 0) {
+      feature_group_count = sharded_lhs_hlo->shape().dimensions(
+                                conv_dnums.input_feature_dimension()) /
+                            rhs_input_feature_count;
+    }
   }
 
   // We always have output_batch_size * batch_group_count = input_batch_size.
