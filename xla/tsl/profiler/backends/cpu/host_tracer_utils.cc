@@ -14,12 +14,12 @@ limitations under the License.
 ==============================================================================*/
 #include "xla/tsl/profiler/backends/cpu/host_tracer_utils.h"
 
+#include <cstdint>
 #include <string>
 #include <utility>
 
 #include "absl/strings/string_view.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
-#include "xla/tsl/platform/types.h"
 #include "xla/tsl/profiler/backends/cpu/traceme_recorder.h"
 #include "xla/tsl/profiler/utils/parse_annotation.h"
 #include "xla/tsl/profiler/utils/tf_op_utils.h"
@@ -47,15 +47,26 @@ void ConvertCompleteEventsToXPlane(uint64_t start_timestamp_ns,
   for (auto& thread : events) {
     XLineBuilder xline = xplane.GetOrCreateLine(thread.thread.tid);
     xline.SetName(thread.thread.name);
-    if (xline.TimestampNs() == 0) {
+    if (xline.TimestampNs() == 0 && xline.NumEvents() == 0) {
       xline.SetTimestampNs(start_timestamp_ns);
     }
     xline.ReserveEvents(thread.events.size());
     while (!thread.events.empty()) {
       auto event = std::move(thread.events.front());
       thread.events.pop_front();
-      if (!event.IsComplete()) continue;
-      if (event.start_time < start_timestamp_ns) continue;
+      if (!event.IsComplete()) {
+        continue;
+      }
+      const uint64_t event_start_ns = static_cast<uint64_t>(event.start_time);
+      if (event_start_ns < start_timestamp_ns) {
+        continue;
+      }
+      if (xline.TimestampNs() > 0 && event.start_time < xline.TimestampNs()) {
+        const int64_t rebase_timestamp_ns =
+            start_timestamp_ns > 0 ? static_cast<int64_t>(start_timestamp_ns)
+                                   : event.start_time;
+        xline.SetTimestampNsAndAdjustEventOffsets(rebase_timestamp_ns);
+      }
       if (!HasMetadata(event.name)) {
         XEventMetadata* xevent_metadata =
             xplane.GetOrCreateEventMetadata(std::move(event.name));
