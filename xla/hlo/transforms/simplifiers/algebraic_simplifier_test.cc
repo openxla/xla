@@ -8707,6 +8707,70 @@ ENTRY main {
   ASSERT_FALSE(simplifier.Run(module.get()).value());
 }
 
+// A chain of in-place updates where each term reads back part of what the
+// previous one wrote (out = out.at[0:n-k].add(t_k) in JAX). The slices must
+// keep reading the dynamic-update-slices: rewriting them to slices of the
+// updates would chain the adds, and fusion would duplicate that chain into
+// every dynamic-update-slice fusion.
+TEST_F(AlgebraicSimplifierTest, SliceOfDynamicUpdateSliceWithOtherUsers) {
+  constexpr absl::string_view hlo_string = R"(
+HloModule SliceOfDynamicUpdateSliceWithOtherUsers
+
+ENTRY main {
+  operand = f32[10,20] parameter(0)
+  x0 = f32[9,20] parameter(1)
+  x1 = f32[8,20] parameter(2)
+  x2 = f32[7,20] parameter(3)
+  c0 = s32[] constant(0)
+  sl0 = f32[9,20] slice(operand), slice={[0:9], [0:20]}
+  t0 = f32[9,20] add(sl0, x0)
+  dus0 = f32[10,20] dynamic-update-slice(operand, t0, c0, c0)
+  sl1 = f32[8,20] slice(dus0), slice={[0:8], [0:20]}
+  t1 = f32[8,20] add(sl1, x1)
+  dus1 = f32[10,20] dynamic-update-slice(dus0, t1, c0, c0)
+  sl2 = f32[7,20] slice(dus1), slice={[0:7], [0:20]}
+  t2 = f32[7,20] add(sl2, x2)
+  ROOT dus2 = f32[10,20] dynamic-update-slice(dus1, t2, c0, c0)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  AlgebraicSimplifier simplifier(default_options_);
+  ASSERT_OK(simplifier.Run(module.get()));
+  EXPECT_THAT(
+      FindInstruction(module.get(), "t1"),
+      GmockMatch(m::Add(m::Slice(m::DynamicUpdateSlice()), m::Parameter(2))));
+  EXPECT_THAT(
+      FindInstruction(module.get(), "t2"),
+      GmockMatch(m::Add(m::Slice(m::DynamicUpdateSlice()), m::Parameter(3))));
+}
+
+// Same as above for a slice that covers exactly the update: it must not be
+// replaced by the update while the dynamic-update-slice has other users.
+TEST_F(AlgebraicSimplifierTest,
+       SliceOfDynamicUpdateSliceMatchingWithOtherUsers) {
+  constexpr absl::string_view hlo_string = R"(
+HloModule SliceOfDynamicUpdateSliceMatchingWithOtherUsers
+
+ENTRY main {
+  operand = f32[10,20] parameter(0)
+  update = f32[3,20] parameter(1)
+  other = f32[3,20] parameter(2)
+  c0 = s32[] constant(0)
+  c1 = s32[] constant(1)
+  dus0 = f32[10,20] dynamic-update-slice(operand, update, c0, c0)
+  sl = f32[3,20] slice(dus0), slice={[0:3], [0:20]}
+  sum = f32[3,20] add(sl, other)
+  ROOT dus1 = f32[10,20] dynamic-update-slice(dus0, sum, c1, c0)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  AlgebraicSimplifier simplifier(default_options_);
+  ASSERT_OK(simplifier.Run(module.get()));
+  EXPECT_THAT(
+      FindInstruction(module.get(), "sum"),
+      GmockMatch(m::Add(m::Slice(m::DynamicUpdateSlice()), m::Parameter(2))));
+}
+
 TEST_F(AlgebraicSimplifierTest, DynamicUpdateSliceOfPadToConcatHigh) {
   constexpr absl::string_view hlo_string = R"(
 HloModule DynamicUpdateSliceOfPadToConcatHigh
