@@ -551,12 +551,6 @@ NcclCommunicator::~NcclCommunicator() {
       return absl::OkStatus();
     }
 
-    if (aborted_) {
-      XLA_VLOG_DEVICE(1, stream_executor_->device_ordinal())
-          << "Skipping destruction; already aborted " << *this;
-      return absl::OkStatus();
-    }
-
     // NcclCommunicator::ToString() acquires comm_->mutex, which is not
     // reentrant, so we must not stream `*this` while holding that mutex.
     // Get the string before locking.
@@ -672,14 +666,13 @@ absl::Status NcclCommunicator::Abort() {
   absl::Status status = ExecuteAwait([this]() -> absl::Status {
     XLA_VLOG_DEVICE(1, stream_executor_->device_ordinal())
         << "Abort NCCL communicator: " << *this;
-    if (aborted_) {
-      return FailedPrecondition("NcclCommunicator already aborted");
-    }
-    aborted_ = true;
     // Note that we intentionally don't call PollUntilDone. Once comm_
     // has been aborted, we can no longer safely touch it.
     absl::MutexLock lock(comm_->mutex);
     ncclComm_t comm = std::exchange(comm_->comm, nullptr);
+    if (comm == nullptr) {
+      return FailedPrecondition("NcclCommunicator already aborted");
+    }
     comm_->num_symmetric_windows = 0;
     absl::Status status = XLA_NCCL_STATUS(ncclCommAbort(comm));
     if (!status.ok() && !comm_->pending_windows.empty()) {

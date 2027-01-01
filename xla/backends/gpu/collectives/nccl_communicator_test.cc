@@ -1149,6 +1149,53 @@ TEST_P(NcclCommunicatorTeardownTest,
   resources->registered_memories.clear();
 }
 
+TEST_P(NcclCommunicatorTeardownTest, ConcurrentAndRepeatedAbortBeforeDestroy) {
+  ASSERT_OK_AND_ASSIGN(std::optional<TeardownResources> resources,
+                       SetUpTeardownResources(GetParam()));
+  if (!resources.has_value()) {
+    GTEST_SKIP() << "Test requires at least 2 GPUs";
+  }
+
+  absl::ScopedMockLog log;
+  EXPECT_CALL(log, Log(absl::LogSeverity::kError, _, _)).Times(0);
+  log.StartCapturingLogs();
+
+  // Race two Abort() calls against each communicator, then call Abort() a
+  // third time and run ~NcclCommunicator() to ensure teardown happens exactly
+  // once without double-aborting or calling ncclCommDestroy on a freed handle.
+  for (std::unique_ptr<GpuCommunicator>& comm : resources->comms) {
+    absl::Barrier start(2);
+    absl::Status s0;
+    absl::Status s1;
+    std::thread t0([&] {
+      start.Block();
+      s0 = comm->Abort();
+    });
+    std::thread t1([&] {
+      start.Block();
+      s1 = comm->Abort();
+    });
+    t0.join();
+    t1.join();
+
+    EXPECT_TRUE(s0.ok() || s1.ok())
+        << "Expected one concurrent Abort() to succeed; s0=" << s0
+        << ", s1=" << s1;
+    EXPECT_FALSE(s0.ok() && s1.ok())
+        << "Expected only one concurrent Abort() to succeed";
+    const absl::Status& loser = s0.ok() ? s1 : s0;
+    EXPECT_THAT(loser, StatusIs(absl::StatusCode::kFailedPrecondition,
+                                HasSubstr("aborted")));
+    EXPECT_THAT(comm->Abort(), StatusIs(absl::StatusCode::kFailedPrecondition,
+                                        HasSubstr("aborted")));
+  }
+
+  resources->device_comms.clear();
+  resources->symmetric_memories.clear();
+  resources->registered_memories.clear();
+  resources->comms.clear();
+}
+
 INSTANTIATE_TEST_SUITE_P(Blocking, NcclCommunicatorTeardownTest,
                          testing::Bool(),
                          [](const testing::TestParamInfo<bool>& info) {

@@ -395,9 +395,6 @@ class NcclCommunicator : public GpuCommunicator {
   // Should all pending collectives cancel?
   std::shared_ptr<CancellationToken> cancel_;
 
-  // Has comm_ been aborted?
-  bool aborted_ = false;
-
   NcclCapabilities capabilities_;
 
   std::unique_ptr<GxlCommunicator> gxl_communicator_;
