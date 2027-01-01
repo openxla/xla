@@ -51,6 +51,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "hwy/per_target.h"
 #include "hwy/targets.h"
+#include "third_party/gloop/util/gtl/c_memset.h"
 #include "unsupported/Eigen/CXX11/Tensor"
 #include "xla/array.h"
 #include "xla/ef57.h"
@@ -1899,8 +1900,8 @@ void ExecuteTestWithT(const TransposeTestCase& test, int parallelism,
         const int64_t slot_bytes = out_planes * output_bytes;
         std::vector<char> output_temp(slot_bytes + 2 * kChunkGuardBytes,
                                       static_cast<char>(guard_byte));
-        std::memset(output_temp.data() + kChunkGuardBytes, init_byte,
-                    slot_bytes);
+        gtl::c_memset_n(absl::MakeSpan(output_temp).subspan(kChunkGuardBytes),
+                        init_byte, slot_bytes);
         plan->ExecuteChunk(chunk, input_temp.data(),
                            output_temp.data() + kChunkGuardBytes,
                            /*input_is_global=*/false,
