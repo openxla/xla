@@ -41,6 +41,26 @@ cc_library(
 )
 
 xla_test(
+    name = "copy_aot_test",
+    srcs = ["copy_aot_test.cc"],
+    backends = ["cpu"],
+    data = glob(["executables/copy_aot_test_cpu/**/*.pbtxt"]),
+    tags = _CPU_TAGS,
+    target_compatible_with = _CPU_TARGET_COMPATIBLE_WITH,
+    deps = [
+        ":cpu_aot_test_lib",
+        "//xla:literal",
+        "//xla:literal_util",
+        "//xla/hlo/testlib:verified_hlo_module",
+        "//xla/tests:literal_test_util",
+        "//xla/tests:xla_internal_test_main",
+        "//xla/tests/aot_compatibility:test_lib",
+        "//xla/tsl/platform:test",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+xla_test(
     name = "elementwise_aot_test",
     srcs = ["elementwise_aot_test.cc"],
     backends = ["cpu"],
@@ -113,6 +133,26 @@ xla_test(
         ":cpu_aot_test_lib",
         "//xla:literal",
         "//xla/hlo/testlib:verified_hlo_module",
+        "//xla/tests:xla_internal_test_main",
+        "//xla/tests/aot_compatibility:test_lib",
+        "//xla/tsl/platform:test",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+xla_test(
+    name = "sort_aot_test",
+    srcs = ["sort_aot_test.cc"],
+    backends = ["cpu"],
+    data = glob(["executables/sort_aot_test_cpu/**/*.pbtxt"]),
+    tags = _CPU_TAGS,
+    target_compatible_with = _CPU_TARGET_COMPATIBLE_WITH,
+    deps = [
+        ":cpu_aot_test_lib",
+        "//xla:literal",
+        "//xla:literal_util",
+        "//xla/hlo/testlib:verified_hlo_module",
+        "//xla/tests:literal_test_util",
         "//xla/tests:xla_internal_test_main",
         "//xla/tests/aot_compatibility:test_lib",
         "//xla/tsl/platform:test",
