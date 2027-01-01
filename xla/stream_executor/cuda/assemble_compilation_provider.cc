@@ -309,3 +309,4 @@ AssembleCompilationProvider(const CompilationProviderOptions& options) {
 }
 
 }  // namespace stream_executor::cuda
+// ci-trigger-test: no functional change
