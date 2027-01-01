@@ -1024,6 +1024,36 @@ ENTRY main {
   EXPECT_TRUE(RunAndCompareNoHloPasses(hlo_string, ErrorSpec{0, 0}));
 }
 
+TEST_F(DynamicOpsTest, SiblingDynamicUpdateSliceDisjointAttrDoesNotClobber) {
+  static constexpr absl::string_view kHlo = R"hlo(
+HloModule SiblingDusDisjointAttrMof
+sum_f32 { ROOT s = f32[] add(f32[] parameter(0), f32[] parameter(1)) }
+ENTRY main {
+  idx0 = s32[] constant(0)
+  z = f32[] constant(0)
+  k2 = f32[2048,256] broadcast(f32[] constant(2)), dimensions={}
+  k5 = f32[2048,256] broadcast(f32[] constant(5)), dimensions={}
+  v2 = f32[256,256] broadcast(f32[] constant(2)), dimensions={}
+  v16 = f32[256,256] broadcast(f32[] constant(16)), dimensions={}
+  b1 = f32[2048,256] add(f32[2048,256] parameter(0), k2)
+  b2 = f32[2048,256] add(f32[2048,256] parameter(1), k5)
+  up = f32[256,256] add(f32[256,256] abs(f32[256,256] parameter(2)), v2)
+  y2 = f32[2048,256] dynamic-update-slice(
+      b2, f32[256,256] multiply(up, v16), idx0, idx0)
+  y1 = f32[2048,256] dynamic-update-slice(b1, f32[256,256] add(up, v2),
+      idx0, idx0), frontend_attributes={xla_disjoint_read_write_regions="true"}
+  r1 = f32[] reduce(y1, z), dimensions={0,1}, to_apply=sum_f32
+  r2 = f32[] reduce(y2, z), dimensions={0,1}, to_apply=sum_f32
+  lt = pred[] compare(f32[] add(r1, r2), z), direction=LT
+  idx = s32[] select(lt, s32[] constant(128), idx0)
+  r = f32[256,256] dynamic-slice(b2, idx, idx0), dynamic_slice_sizes={256,256},
+      frontend_attributes={xla_disjoint_read_write_regions="true"}
+  ROOT out = (f32[2048,256], f32[2048,256], f32[256,256]) tuple(y2, y1, r)
+}
+)hlo";
+  EXPECT_TRUE(RunAndCompare(kHlo, ErrorSpec{1e-4, 1e-4}));
+}
+
 void BM_DynamicSlice(::testing::benchmark::State& state) {
   se::Platform* platform = PlatformUtil::GetDefaultPlatform().value();
   auto executors = PlatformUtil::GetStreamExecutors(platform).value();
