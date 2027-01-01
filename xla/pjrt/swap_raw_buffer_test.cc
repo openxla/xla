@@ -21,6 +21,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <new>
 #include <numeric>
@@ -37,6 +38,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "tsl/platform/mem.h"
 #include "xla/future.h"
+#include "xla/pjrt/async_work_runner.h"
 #include "xla/pjrt/common_pjrt_client.h"
 #include "xla/pjrt/device_event.h"
 #include "xla/pjrt/host_memory_allocator.h"
@@ -875,6 +877,125 @@ TEST(SwapRawBufferTest, CopyFromAndToHostSyncRejectOutOfBoundsSlices) {
               StatusIs(absl::StatusCode::kInvalidArgument));
   EXPECT_THAT(buffer->CopyToHostSync(data.data(), /*offset=*/200, data.size()),
               StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+// Queues tasks until `RunAll()` runs them on the calling thread, so tests can
+// step dispatch and copy runners independently.
+class ManualWorkRunner final : public AsyncWorkRunner {
+ public:
+  void Execute(Task task) override { tasks_.push_back(std::move(task)); }
+
+  void RunAll() {
+    while (!tasks_.empty()) {
+      Task task = std::move(tasks_.front());
+      tasks_.pop_front();
+      std::move(task)();
+    }
+  }
+
+ private:
+  std::deque<Task> tasks_;
+};
+
+TEST(SwapRawBufferTest,
+     LargeCopyWaitsForHostCopyRunnerAndCompletesOnAsyncWorkRunner) {
+  ASSERT_OK_AND_ASSIGN(BoundedHostAllocator alloc,
+                       MakeBoundedHostAllocator(64 * kMiB));
+  ManualWorkRunner dispatch_runner;
+  ManualWorkRunner copy_runner;
+  constexpr int64_t kLargeBytes = kMaxInlineHostTransferBytes + 1;
+  ASSERT_OK_AND_ASSIGN(
+      tsl::RCReference<SwapRawBuffer> buffer,
+      SwapRawBuffer::Allocate(
+          /*memory_space=*/nullptr, kLargeBytes, alloc.host_allocator.get(),
+          /*numa_node=*/0, LocalDeviceId(0), &dispatch_runner, &copy_runner));
+  std::vector<uint8_t> expected(kLargeBytes);
+  std::iota(expected.begin(), expected.end(), uint8_t{3});
+
+  ASSERT_OK_AND_ASSIGN(PjRtDeviceEventRef event,
+                       buffer->CopyRawHostToDeviceAndReturnEvent(
+                           expected.data(), /*offset=*/0, kLargeBytes,
+                           /*dependencies=*/{}));
+  dispatch_runner.RunAll();
+  EXPECT_FALSE(event.async_value()->IsAvailable());
+  copy_runner.RunAll();
+  EXPECT_FALSE(event.async_value()->IsAvailable());
+  dispatch_runner.RunAll();
+
+  EXPECT_TRUE(event.async_value()->IsConcrete());
+  std::vector<uint8_t> read_back(kLargeBytes, 0);
+  ASSERT_OK(
+      buffer->CopyToHostSync(read_back.data(), /*offset=*/0, kLargeBytes));
+  EXPECT_EQ(read_back, expected);
+}
+
+TEST(SwapRawBufferTest, SmallCopyCompletesWhileHostCopyRunnerIsBlocked) {
+  ASSERT_OK_AND_ASSIGN(BoundedHostAllocator alloc,
+                       MakeBoundedHostAllocator(64 * kMiB));
+  ManualWorkRunner dispatch_runner;
+  ManualWorkRunner copy_runner;
+  ASSERT_OK_AND_ASSIGN(
+      tsl::RCReference<SwapRawBuffer> buffer,
+      SwapRawBuffer::Allocate(
+          /*memory_space=*/nullptr, 64, alloc.host_allocator.get(),
+          /*numa_node=*/0, LocalDeviceId(0), &dispatch_runner, &copy_runner));
+  std::vector<uint8_t> expected(64, 0x5A);
+
+  ASSERT_OK_AND_ASSIGN(
+      PjRtDeviceEventRef event,
+      buffer->CopyRawHostToDeviceAndReturnEvent(
+          expected.data(), /*offset=*/0, expected.size(), /*dependencies=*/{}));
+  dispatch_runner.RunAll();
+
+  EXPECT_TRUE(event.async_value()->IsConcrete());
+  std::vector<uint8_t> read_back(expected.size(), 0);
+  ASSERT_OK(
+      buffer->CopyToHostSync(read_back.data(), /*offset=*/0, read_back.size()));
+  EXPECT_EQ(read_back, expected);
+}
+
+TEST(SwapRawBufferTest, LargeScheduleCopyToWaitsForHostCopyRunner) {
+  ASSERT_OK_AND_ASSIGN(BoundedHostAllocator alloc,
+                       MakeBoundedHostAllocator(64 * kMiB));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> pjrt_client,
+                       GetXlaPjrtCpuClient(CpuClientOptions{}));
+  auto* common_client = absl::down_cast<CommonPjRtClient*>(pjrt_client.get());
+  SwapMemorySpace swap_space(/*id=*/100,
+                             common_client->addressable_devices()[0]);
+  ManualWorkRunner dispatch_runner;
+  ManualWorkRunner copy_runner;
+  constexpr int64_t kLargeBytes = kMaxInlineHostTransferBytes + 1;
+  ASSERT_OK_AND_ASSIGN(
+      tsl::RCReference<SwapRawBuffer> src,
+      SwapRawBuffer::Allocate(
+          swap_space.ToCApiPtr(), kLargeBytes, alloc.host_allocator.get(),
+          /*numa_node=*/0, LocalDeviceId(0), &dispatch_runner, &copy_runner));
+  ASSERT_OK_AND_ASSIGN(
+      tsl::RCReference<SwapRawBuffer> dst,
+      SwapRawBuffer::Allocate(
+          swap_space.ToCApiPtr(), kLargeBytes, alloc.host_allocator.get(),
+          /*numa_node=*/0, LocalDeviceId(0), &dispatch_runner, &copy_runner));
+  std::vector<uint8_t> expected(kLargeBytes);
+  std::iota(expected.begin(), expected.end(), uint8_t{7});
+  ASSERT_OK(src->CopyFromHostSync(expected.data(), /*offset=*/0, kLargeBytes));
+  ASSERT_OK_AND_ASSIGN(auto copy_def, common_client->CreateLinkedEventPromise(
+                                          &swap_space, "def"));
+  ASSERT_OK_AND_ASSIGN(auto copy_use, common_client->CreateLinkedEventPromise(
+                                          &swap_space, "use"));
+
+  src->ScheduleCopyTo(/*transfer_dependency_events=*/{}, /*control_deps=*/{},
+                      dst, std::move(copy_def.first), std::move(copy_use.first),
+                      /*allocation_event=*/{});
+  dispatch_runner.RunAll();
+  EXPECT_FALSE(copy_def.second.async_value()->IsAvailable());
+  copy_runner.RunAll();
+  dispatch_runner.RunAll();
+
+  EXPECT_TRUE(copy_def.second.async_value()->IsConcrete());
+  EXPECT_TRUE(copy_use.second.async_value()->IsConcrete());
+  std::vector<uint8_t> read_back(kLargeBytes, 0);
+  ASSERT_OK(dst->CopyToHostSync(read_back.data(), /*offset=*/0, kLargeBytes));
+  EXPECT_EQ(read_back, expected);
 }
 
 }  // namespace

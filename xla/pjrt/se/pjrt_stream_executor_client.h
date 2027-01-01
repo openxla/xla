@@ -194,6 +194,8 @@ class PjRtStreamExecutorRawClient : public PjRtRawClient {
       tsl::RCReference<const GpuMultiSliceConfig> multi_slice_config = {});
   ~PjRtStreamExecutorRawClient() override;
 
+  void Quiesce() override;
+
   PjRtPlatformId platform_id() const { return platform_id_; }
 
   int local_device_count() const { return local_device_states_.size(); }
@@ -238,6 +240,15 @@ class PjRtStreamExecutorRawClient : public PjRtRawClient {
 
   PjRtAsyncWorkRunnerInterface* c_async_work_runner() const override {
     return c_async_work_runner_.get();
+  }
+
+  AsyncWorkRunner* linearize_work_runner(int numa_node) const {
+    return linearize_work_runners_->Get(numa_node);
+  }
+
+  PjRtAsyncWorkRunnerInterface* c_linearize_work_runner(
+      int numa_node) const override {
+    return linearize_work_runners_->GetC(numa_node);
   }
 
   PjRtHostMemoryAllocatorInterface* c_host_memory_allocator() const override {
@@ -415,6 +426,8 @@ class PjRtStreamExecutorRawClient : public PjRtRawClient {
       const PjRtTopologyDescription& target_topology, CompileOptions options);
 
   void Stop() {
+    Quiesce();
+    linearize_work_runners_.reset();
     async_work_runner_.reset();
     c_async_work_runner_.reset();
   }
@@ -477,6 +490,9 @@ class PjRtStreamExecutorRawClient : public PjRtRawClient {
   tsl::RCReference<const GpuMultiSliceConfig> multi_slice_config_;
   PjRtAsyncWorkRunnerRef c_async_work_runner_;
   std::unique_ptr<AsyncWorkRunner> async_work_runner_;
+  // Declared after `async_work_runner_` so in-flight tasks finish
+  // and post their completions before `async_work_runner_` is destroyed.
+  std::unique_ptr<LinearizeWorkRunners> linearize_work_runners_;
 };
 
 class PjRtStreamExecutorExecutableLoadState : public PjRtExecutableLoadState {

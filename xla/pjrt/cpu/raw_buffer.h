@@ -77,12 +77,15 @@ class CpuRawBuffer : public CommonPjRtRawBufferImpl {
  public:
   CpuRawBuffer(PJRT_Memory* memory_space,
                tsl::AsyncValueRef<CpuDeviceMemory> buffer, size_t buffer_size,
-               bool is_mutable, AsyncWorkRunner* async_work_runner)
+               bool is_mutable, AsyncWorkRunner* async_work_runner,
+               AsyncWorkRunner* host_copy_runner = nullptr)
       : memory_space_(memory_space),
         buffer_(std::move(buffer)),
         buffer_size_(buffer_size),
         is_mutable_(is_mutable),
-        async_work_runner_(async_work_runner) {}
+        async_work_runner_(async_work_runner),
+        host_copy_runner_(host_copy_runner != nullptr ? host_copy_runner
+                                                      : async_work_runner) {}
 
   absl::Status ValidateSlice(int64_t offset, int64_t slice_size);
 
@@ -90,6 +93,7 @@ class CpuRawBuffer : public CommonPjRtRawBufferImpl {
   static absl::StatusOr<tsl::RCReference<CpuRawBuffer>> Allocate(
       PJRT_Memory* memory_space, size_t size_bytes,
       AsyncWorkRunner* async_work_runner,
+      AsyncWorkRunner* host_copy_runner = nullptr,
       const CpuDeviceMemory::Allocator& allocator =
           CpuDeviceMemory::DefaultAllocator());
 
@@ -97,7 +101,8 @@ class CpuRawBuffer : public CommonPjRtRawBufferImpl {
   static absl::StatusOr<tsl::RCReference<CpuRawBuffer>> ImportForeignMemory(
       void* data, absl::AnyInvocable<void() &&> on_delete_callback,
       size_t on_device_bytes_count, PJRT_Memory* memory_space, bool is_mutable,
-      AsyncWorkRunner* async_work_runner);
+      AsyncWorkRunner* async_work_runner,
+      AsyncWorkRunner* host_copy_runner = nullptr);
 
   size_t GetOnDeviceSizeInBytes() const override;
 
@@ -145,6 +150,7 @@ class CpuRawBuffer : public CommonPjRtRawBufferImpl {
   size_t buffer_size_;
   bool is_mutable_;
   AsyncWorkRunner* async_work_runner_;
+  AsyncWorkRunner* host_copy_runner_;
 };
 
 }  // namespace xla

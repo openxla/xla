@@ -2836,5 +2836,35 @@ TEST(PjRtClientTest,
   EXPECT_FALSE(prefixed_buf->IsDeleted());
 }
 
+TEST(PjRtClientTest,
+     LargePinnedHostTransferRawDataToSubBufferCallsOnDoneBeforeReady) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client, GetClient());
+  ASSERT_FALSE(client->addressable_devices().empty());
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * pinned_space,
+                       client->addressable_devices()[0]->memory_space_by_kind(
+                           PinnedHostMemorySpace::kKind));
+  // 128 KiB exceeds `kMaxInlineHostTransferBytes` (64 KiB).
+  Shape large_shape = ShapeUtil::MakeShape(S32, {32768});
+  absl::Notification transfer_done;
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtClient::AsyncHostToDeviceTransferManager> txm,
+      client->CreateBuffersForAsyncHostToDevice({large_shape}, pinned_space));
+  const size_t raw_size = txm->buffer_size(0);
+  ASSERT_GT(raw_size, kMaxInlineHostTransferBytes);
+  std::unique_ptr<PjRtBuffer> large_buf = txm->RetrieveBuffer(0);
+  std::vector<uint8_t> expected(raw_size);
+  std::iota(expected.begin(), expected.end(), uint8_t{1});
+
+  ASSERT_OK(txm->TransferRawDataToSubBuffer(
+      /*buffer_index=*/0, expected.data(), /*offset=*/0, raw_size,
+      /*is_last_transfer=*/true, [&]() { transfer_done.Notify(); }));
+  ASSERT_OK(large_buf->GetReadyFuture().Await());
+  EXPECT_TRUE(transfer_done.HasBeenNotified());
+  std::vector<uint8_t> actual(raw_size, 0);
+  ASSERT_OK(
+      large_buf->CopyRawToHost(actual.data(), /*offset=*/0, raw_size).Await());
+  EXPECT_EQ(actual, expected);
+}
+
 }  // namespace
 }  // namespace xla

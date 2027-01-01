@@ -136,11 +136,25 @@ void ScheduleWhenDeviceBufferReady(
   launcher.AddDependency(control_deps);
 }
 
+void RecordHostCopyEvent(xla::PjRtStreamExecutorRawClient* client,
+                         xla::LocalDeviceState* local_device,
+                         const xla::BufferSequencingEventRef& device_event) {
+  std::unique_ptr<stream_executor::Stream> stream =
+      local_device->BorrowStreamFromPool();
+  absl::Status record_status = client->AllocateAndRecordEvent(
+      device_event, local_device, stream.get(),
+      "PjRtStreamExecutorRawBuffer::CopyHostMemory");
+  local_device->ReturnStreamToPool(std::move(stream));
+  if (!record_status.ok() && !device_event->IsDefined()) {
+    device_event->SetDefinedStatus(record_status);
+  }
+}
+
 void RunHostCopyAndRecordEvent(
     xla::PjRtStreamExecutorRawClient* client,
-    const xla::PjRtStreamExecutorRawBuffer& buf,
-    const xla::BufferSequencingEventRef& device_event,
-    const xla::BufferSequencingEventRef& alloc_event,
+    tsl::RCReference<xla::PjRtStreamExecutorRawBuffer> buf,
+    xla::BufferSequencingEventRef device_event,
+    const xla::BufferSequencingEventRef& alloc_event, int64_t total_bytes,
     absl::AnyInvocable<void(void*)> copy_fn) {
   if (alloc_event) {
     if (const absl::Status* error = alloc_event.GetErrorIfPresent()) {
@@ -148,27 +162,35 @@ void RunHostCopyAndRecordEvent(
       return;
     }
   }
-  copy_fn(buf.device_buffer()->opaque());
-  std::unique_ptr<stream_executor::Stream> stream =
-      buf.local_device()->BorrowStreamFromPool();
-  absl::Status record_status = client->AllocateAndRecordEvent(
-      device_event, buf.local_device(), stream.get(),
-      "PjRtStreamExecutorRawBuffer::CopyHostMemory");
-  buf.local_device()->ReturnStreamToPool(std::move(stream));
-  if (!record_status.ok() && !device_event->IsDefined()) {
-    device_event->SetDefinedStatus(record_status);
+  xla::LocalDeviceState* local_device = buf->local_device();
+  void* host_ptr = buf->device_buffer()->opaque();
+  if (total_bytes > xla::kMaxInlineHostTransferBytes) {
+    const int numa_node = local_device->executor()->numa_node();
+    xla::ScheduleHostCopy(
+        client->linearize_work_runner(numa_node), client->async_work_runner(),
+        [buf = std::move(buf), host_ptr,
+         copy_fn = std::move(copy_fn)]() mutable { copy_fn(host_ptr); },
+        [client, local_device,
+         device_event = std::move(device_event)]() mutable {
+          RecordHostCopyEvent(client, local_device, device_event);
+        });
+    return;
   }
+  copy_fn(host_ptr);
+  copy_fn = nullptr;
+  buf.reset();
+  RecordHostCopyEvent(client, local_device, device_event);
 }
 
 absl::StatusOr<xla::PjRtDeviceEventRef> CopyHostMemoryAndReturnEvent(
     xla::PjRtStreamExecutorRawClient* client,
     tsl::RCReference<xla::PjRtStreamExecutorRawBuffer> buf,
     xla::PjRtDeviceEventRefVector dependencies,
-    xla::PjRtDeviceEventRefVector control_deps,
+    xla::PjRtDeviceEventRefVector control_deps, int64_t total_bytes,
     absl::AnyInvocable<void(void*)> copy_fn) {
   xla::BufferSequencingEventRef device_event =
       xla::BufferSequencingEvent::Create(client->async_work_runner());
-  auto run_after_alloc = [client, device_event, buf,
+  auto run_after_alloc = [client, device_event, buf, total_bytes,
                           copy_fn = std::move(copy_fn)]() mutable {
     absl::StatusOr<xla::BufferSequencingEventRef> alloc_event =
         buf->device_buffer()->GetDefinitionEvent(client->async_work_runner(),
@@ -179,15 +201,17 @@ absl::StatusOr<xla::PjRtDeviceEventRef> CopyHostMemoryAndReturnEvent(
     }
     xla::BufferSequencingEventRef event = *std::move(alloc_event);
     if (!event || event.IsAvailable()) {
-      RunHostCopyAndRecordEvent(client, *buf, device_event, event,
-                                std::move(copy_fn));
+      RunHostCopyAndRecordEvent(client, std::move(buf), std::move(device_event),
+                                event, total_bytes, std::move(copy_fn));
       return;
     }
     tsl::AsyncValue* event_av = event.GetAsyncValue();
     xla::ScopedLauncher launcher(
         [client, device_event = std::move(device_event), buf = std::move(buf),
-         event = std::move(event), copy_fn = std::move(copy_fn)]() mutable {
-          RunHostCopyAndRecordEvent(client, *buf, device_event, event,
+         event = std::move(event), total_bytes,
+         copy_fn = std::move(copy_fn)]() mutable {
+          RunHostCopyAndRecordEvent(client, std::move(buf),
+                                    std::move(device_event), event, total_bytes,
                                     std::move(copy_fn));
         },
         client->async_work_runner());
@@ -197,6 +221,15 @@ absl::StatusOr<xla::PjRtDeviceEventRef> CopyHostMemoryAndReturnEvent(
       client, std::move(buf), device_event, std::move(dependencies),
       std::move(control_deps), std::move(run_after_alloc));
   return xla::PjRtDeviceEventRef(std::move(device_event));
+}
+
+template <typename ChunkT>
+int64_t TotalChunkBytes(absl::Span<const ChunkT> chunks) {
+  int64_t total = 0;
+  for (const ChunkT& chunk : chunks) {
+    total += chunk.data.size();
+  }
+  return total;
 }
 }  // namespace
 
@@ -250,7 +283,8 @@ PjRtStreamExecutorRawBuffer::CopyRawHostToDeviceAndReturnEvent(
   if (client_->IsOnCpu(memory_space_)) {
     return CopyHostMemoryAndReturnEvent(
         client_, tsl::FormRef(this), std::move(dependencies),
-        /*control_deps=*/{}, [src, offset, transfer_size](void* host_ptr) {
+        /*control_deps=*/{}, transfer_size,
+        [src, offset, transfer_size](void* host_ptr) {
           if (transfer_size > 0) {
             tsl::profiler::TraceMe trace("PinnedHost CopyRawHostToDevice");
             std::memcpy(static_cast<uint8_t*>(host_ptr) + offset, src,
@@ -338,7 +372,8 @@ PjRtStreamExecutorRawBuffer::CopyRawDeviceToHostAndReturnEvent(
   if (client_->IsOnCpu(memory_space_)) {
     return CopyHostMemoryAndReturnEvent(
         client_, tsl::FormRef(this), std::move(dependencies),
-        /*control_deps=*/{}, [dst, offset, transfer_size](void* host_ptr) {
+        /*control_deps=*/{}, transfer_size,
+        [dst, offset, transfer_size](void* host_ptr) {
           if (transfer_size > 0) {
             tsl::profiler::TraceMe trace("PinnedHost CopyRawDeviceToHost");
             std::memcpy(dst, static_cast<const uint8_t*>(host_ptr) + offset,
@@ -616,7 +651,7 @@ PjRtStreamExecutorRawBuffer::CopyChunksFromHostToDeviceAndReturnEvent(
                                                            chunks.end());
     return CopyHostMemoryAndReturnEvent(
         client_, tsl::FormRef(this), std::move(dependencies),
-        std::move(control_deps),
+        std::move(control_deps), TotalChunkBytes(chunks),
         [owned_chunks = std::move(owned_chunks)](void* host_ptr) {
           tsl::profiler::TraceMe trace("PinnedHost CopyChunksFromHostToDevice");
           uint8_t* dst = static_cast<uint8_t*>(host_ptr);
@@ -649,7 +684,7 @@ PjRtStreamExecutorRawBuffer::CopyChunksFromDeviceToHostAndReturnEvent(
                                                            chunks.end());
     return CopyHostMemoryAndReturnEvent(
         client_, tsl::FormRef(this), std::move(dependencies),
-        std::move(control_deps),
+        std::move(control_deps), TotalChunkBytes(chunks),
         [owned_chunks = std::move(owned_chunks)](void* host_ptr) {
           tsl::profiler::TraceMe trace("PinnedHost CopyChunksFromDeviceToHost");
           const uint8_t* src = static_cast<const uint8_t*>(host_ptr);
