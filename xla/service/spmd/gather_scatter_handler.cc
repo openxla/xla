@@ -2516,8 +2516,8 @@ absl::Status SpmdPartitioningVisitor::HandleScatter(HloInstruction* hlo) {
                       });
     HloSharding common_sharding =
         hlo_sharding_util::FindCommonSharding(shardings);
-    absl::c_for_each(operands, [&](PartitionedHlo& operand) {
-      operand = operand.Reshard(common_sharding);
+    absl::c_for_each(updates, [&](PartitionedHlo& update) {
+      update = update.Reshard(common_sharding);
     });
   }
   CHECK_EQ(operands.size(), updates.size());

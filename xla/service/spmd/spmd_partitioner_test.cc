@@ -14360,6 +14360,38 @@ ENTRY entry {
   }
 }
 
+TEST_P(SpmdPartitioningTest, VariadicScatterMixedUpdateShardings) {
+  absl::string_view hlo_string = R"(
+HloModule test_var_scatter_shard
+
+upd_fn {
+  a0 = f32[] parameter(0)
+  a1 = f32[] parameter(1)
+  b0 = f32[] parameter(2)
+  b1 = f32[] parameter(3)
+  v0 = f32[] add(a0, b0)
+  v1 = f32[] add(a1, b1)
+  ROOT t = (f32[], f32[]) tuple(v0, v1)
+}
+
+ENTRY main {
+  op0 = f32[4,4] parameter(0), sharding={devices=[2,2]<=[4]}
+  op1 = f32[4,4] parameter(1), sharding={devices=[2,2]<=[4]}
+  idx = s32[4,2] parameter(2), sharding={replicated}
+  upd0 = f32[4] parameter(3), sharding={devices=[4]<=[4]}
+  upd1 = f32[4] parameter(4), sharding={replicated}
+  ROOT r = (f32[4,4], f32[4,4]) scatter(op0, op1, idx, upd0, upd1),
+      update_window_dims={}, inserted_window_dims={0,1},
+      scatter_dims_to_operand_dims={0,1}, index_vector_dim=1,
+      to_apply=upd_fn, sharding={{devices=[2,2]<=[4]}, {devices=[2,2]<=[4]}}
+})";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4));
+  VLOG(1) << module->ToString();
+  HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(root, op::Shape("(f32[2,2],f32[2,2])"));
+}
+
 TEST_P(SpmdPartitioningTest, PassthroughScatter) {
   absl::string_view hlo_string = R"(
 HloModule module
