@@ -386,7 +386,8 @@ class TensorContractionInputMapper<
         inputCol >= m_inputCols || inputCol < 0) {
       // Partial packet is all zeros
       return internal::pset1<Packet>(Scalar(0));
-    } else if (inputRows[0] >= 0 && inputRows[1] < m_inputRows) {
+    }
+    if (inputRows[0] >= 0 && inputRows[1] < m_inputRows) {
       // From inputIndex-span[0], we need to load elements starting from index
       // span[0] all the way upto (and including) span[1].
       const Index depth = patchId - patchOffsets[0] * patchDepth();
@@ -404,11 +405,16 @@ class TensorContractionInputMapper<
       const Index packetSize = internal::unpacket_traits<Packet>::size;
       EIGEN_ALIGN_MAX
       std::remove_const_t<Scalar> values[packetSize];
-      for (int i = 0; i < span[0]; ++i) values[i] = Scalar(0);
-      for (int i = span[0]; i < span[1] + 1; ++i)
+      for (int i = 0; i < span[0]; ++i) {
+        values[i] = Scalar(0);
+      }
+      for (int i = span[0]; i < span[1] + 1; ++i) {
         values[i] =
             loadCoeff(patchId - span[0] + i, rowIndex, colIndex, otherIndex);
-      for (int i = span[1] + 1; i < packetSize; ++i) values[i] = Scalar(0);
+      }
+      for (int i = span[1] + 1; i < packetSize; ++i) {
+        values[i] = Scalar(0);
+      }
       return internal::pload<Packet>(values);
     }
   }
@@ -919,7 +925,9 @@ class TensorContractionSubMapper<
   EIGEN_ALWAYS_INLINE bool hasPadding() const {
     // TODO(ezhulenev): It does seems that for inflated filter it's still
     // possible to guarantee "no padding or skipping" for non-standard packing.
-    if (nonStandardPatches()) return true;
+    if (nonStandardPatches()) {
+      return true;
+    }
 
     if (m_base_mapper.m_outputRows <= 0 || m_base_mapper.m_outputCols <= 0) {
       return false;
@@ -1795,25 +1803,23 @@ SpatialConvolution(const Input& input, const Kernel& kernel,
             .reshape(pre_contract_dims)
             .contract(kernel.reshape(kernel_dims), contract_dims, output_kernel)
             .reshape(post_contract_dims));
-  } else {
-    return choose(
-        Cond<internal::traits<Input>::Layout == ColMajor>(),
-        kernel.reshape(kernel_dims)
-            .contract(input
-                          .extract_image_patches(
-                              kernelRows, kernelCols, row_stride, col_stride,
-                              row_in_stride, col_in_stride, padding_type)
-                          .reshape(pre_contract_dims),
-                      contract_dims, output_kernel)
-            .reshape(post_contract_dims),
-        input
-            .extract_image_patches(kernelRows, kernelCols, row_stride,
-                                   col_stride, row_in_stride, col_in_stride,
-                                   padding_type)
-            .reshape(pre_contract_dims)
-            .contract(kernel.reshape(kernel_dims), contract_dims, output_kernel)
-            .reshape(post_contract_dims));
   }
+  return choose(
+      Cond<internal::traits<Input>::Layout == ColMajor>(),
+      kernel.reshape(kernel_dims)
+          .contract(input
+                        .extract_image_patches(
+                            kernelRows, kernelCols, row_stride, col_stride,
+                            row_in_stride, col_in_stride, padding_type)
+                        .reshape(pre_contract_dims),
+                    contract_dims, output_kernel)
+          .reshape(post_contract_dims),
+      input
+          .extract_image_patches(kernelRows, kernelCols, row_stride, col_stride,
+                                 row_in_stride, col_in_stride, padding_type)
+          .reshape(pre_contract_dims)
+          .contract(kernel.reshape(kernel_dims), contract_dims, output_kernel)
+          .reshape(post_contract_dims));
 }
 
 }  // end namespace Eigen
