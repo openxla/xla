@@ -515,6 +515,27 @@ cc_library(
     ],
 )
 
+xla_cc_test(
+    name = "scatter_test",
+    srcs = ["scatter_test.cc"],
+    tags = ["gpu"],
+    deps = [
+        ":mlir_kernel_emitter",
+        ":scatter",
+        "//xla/backends/gpu/hlo/analysis:hlo_fusion_analysis",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/hlo/testlib:verified_hlo_module",
+        "//xla/stream_executor:device_description",
+        "//xla/stream_executor:gpu_device_info_for_tests",
+        "//xla/tests:xla_internal_test_main",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:IR",
+    ],
+)
+
 cc_library(
     name = "transpose",
     srcs = ["transpose.cc"],
