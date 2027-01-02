@@ -110,7 +110,7 @@ class Command : public Thunk {
 
   // Create new commands in the command buffer using the given dependencies.
   struct RecordCreate {
-    absl::Span<const se::CommandBuffer::Command* const> dependencies;
+    absl::Span<const se::CommandBuffer::Dependency> dependencies;
   };
 
   // Update previously recorded commands in the command buffer.

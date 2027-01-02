@@ -1511,7 +1511,7 @@ absl::StatusOr<const se::CommandBuffer::Command*>
 NcclCommunicator::RecordMultiGpuBarrier(
     se::CommandBuffer* command_buffer,
     const se::CommandBuffer::Command* absl_nullable cmd,
-    absl::Span<const se::CommandBuffer::Command* const> dependencies) {
+    absl::Span<const se::CommandBuffer::Dependency> dependencies) {
   return WithCrossDeviceBarrier([&](const CrossDeviceBarrierParams& p) {
     return xla::gpu::RecordMultiGpuBarrierWithNccl(
         command_buffer, p.kernel, p.num_ranks, p.rank, p.sym_mem,

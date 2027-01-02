@@ -677,7 +677,7 @@ RecordRaggedAllToAllWithSymmetricMemory(
   const se::CommandBuffer::Command* pre_barrier_cmd = nullptr;
   const se::CommandBuffer::Command* kernel_cmd = nullptr;
   const se::CommandBuffer::Command* post_barrier_cmd = nullptr;
-  absl::Span<const se::CommandBuffer::Command* const> initial_deps;
+  absl::Span<const se::CommandBuffer::Dependency> initial_deps;
 
   if (auto* create = std::get_if<Command::RecordCreate>(&record_action)) {
     initial_deps = create->dependencies;
@@ -694,10 +694,12 @@ RecordRaggedAllToAllWithSymmetricMemory(
   }
 
   auto dep_if_create = [&](const se::CommandBuffer::Command* existing,
-                           const se::CommandBuffer::Command* const& dep) {
-    return existing == nullptr
-               ? absl::MakeConstSpan(&dep, 1)
-               : absl::Span<const se::CommandBuffer::Command* const>{};
+                           const se::CommandBuffer::Command* dep)
+      -> absl::InlinedVector<se::CommandBuffer::Dependency, 1> {
+    if (existing == nullptr) {
+      return {dep};
+    }
+    return {};
   };
 
   ABSL_ASSIGN_OR_RETURN(const se::CommandBuffer::Command* pre_barrier,

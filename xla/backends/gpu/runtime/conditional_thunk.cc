@@ -53,7 +53,7 @@ se::CommandBuffer::CreateCommands CreateCommands(
     const CommandExecutor* commands, const Thunk::ExecuteParams* execute_params,
     const Command::RecordParams* record_params) {
   return [=](se::CommandBuffer* command_buffer,
-             absl::Span<const se::CommandBuffer::Command* const> dependencies) {
+             absl::Span<const se::CommandBuffer::Dependency> dependencies) {
     return commands->RecordCreate(*execute_params, *record_params,
                                   command_buffer, dependencies);
   };
@@ -99,7 +99,7 @@ std::vector<se::CommandBuffer::UpdateCommands> UpdateCommands(
 
 using CreateCommand =
     absl::FunctionRef<absl::StatusOr<const se::CommandBuffer::Command*>(
-        absl::Span<const se::CommandBuffer::Command* const> dependencies)>;
+        absl::Span<const se::CommandBuffer::Dependency> dependencies)>;
 
 using UpdateCommand =
     absl::FunctionRef<absl::Status(const se::CommandBuffer::Command* command)>;
@@ -202,7 +202,7 @@ absl::StatusOr<const se::CommandBuffer::Command*> ConditionalThunk::Record(
 
   return HandleRecordAction(
       std::move(record_action),
-      [&](absl::Span<const se::CommandBuffer::Command* const> dependencies) {
+      [&](absl::Span<const se::CommandBuffer::Dependency> dependencies) {
         if (branch_index_is_bool_) {
           return command_buffer->CreateCase(
               se::DeviceAddress<bool>(branch_index),

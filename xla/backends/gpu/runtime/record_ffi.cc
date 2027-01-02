@@ -68,10 +68,9 @@ const XLA_FFI_Command* AsXlaFfiCommand(
 
 // Returns `ctx->dependencies` when `num_dependencies == 0`, or validates and
 // converts the caller-specified `dependencies` otherwise.
-absl::StatusOr<std::vector<const se::CommandBuffer::Command*>>
-ResolveDependencies(const XLA_FFI_RecordContext* ctx,
-                    const XLA_FFI_Command* const* dependencies,
-                    uint32_t num_dependencies) {
+absl::StatusOr<std::vector<se::CommandBuffer::Dependency>> ResolveDependencies(
+    const XLA_FFI_RecordContext* ctx,
+    const XLA_FFI_Command* const* dependencies, uint32_t num_dependencies) {
   if (num_dependencies == 0) {
     return ctx->dependencies;
   }
@@ -79,7 +78,7 @@ ResolveDependencies(const XLA_FFI_RecordContext* ctx,
     return absl::InvalidArgumentError(
         "dependencies must not be null when num_dependencies > 0");
   }
-  std::vector<const se::CommandBuffer::Command*> deps;
+  std::vector<se::CommandBuffer::Dependency> deps;
   deps.reserve(num_dependencies);
   for (uint32_t i = 0; i < num_dependencies; ++i) {
     if (dependencies[i] == nullptr) {
@@ -164,12 +163,12 @@ XLA_FFI_Error* FfiCreateLaunch(XLA_FFI_RecordContext* ctx,
   if (!se_kernel.ok()) {
     return xla::ffi::CreateError(se_kernel.status());
   }
-  absl::StatusOr<std::vector<const se::CommandBuffer::Command*>> deps =
+  absl::StatusOr<std::vector<se::CommandBuffer::Dependency>> deps =
       ResolveDependencies(ctx, dependencies, num_dependencies);
   if (!deps.ok()) {
     return xla::ffi::CreateError(deps.status());
   }
-  const std::vector<const se::CommandBuffer::Command*>& resolved_deps = *deps;
+  const std::vector<se::CommandBuffer::Dependency>& resolved_deps = *deps;
   const uint32_t shared_mem_bytes = launch_params->shared_mem_bytes;
   absl::StatusOr<LaunchDimensions> launch_dimensions =
       ConvertFfiLaunchDims(launch_params->launch_dims);
@@ -254,7 +253,7 @@ XLA_FFI_Error* FfiCreateMemcpyD2D(XLA_FFI_RecordContext* ctx, void* dst,
     return xla::ffi::CreateError(
         absl::InvalidArgumentError("ctx and out_command must not be null"));
   }
-  absl::StatusOr<std::vector<const se::CommandBuffer::Command*>> deps =
+  absl::StatusOr<std::vector<se::CommandBuffer::Dependency>> deps =
       ResolveDependencies(ctx, dependencies, num_dependencies);
   if (!deps.ok()) {
     return xla::ffi::CreateError(deps.status());
@@ -303,7 +302,7 @@ XLA_FFI_Error* FfiCreateEmptyCommand(XLA_FFI_RecordContext* ctx,
     return xla::ffi::CreateError(
         absl::InvalidArgumentError("ctx and out_command must not be null"));
   }
-  absl::StatusOr<std::vector<const se::CommandBuffer::Command*>> deps =
+  absl::StatusOr<std::vector<se::CommandBuffer::Dependency>> deps =
       ResolveDependencies(ctx, dependencies, num_dependencies);
   if (!deps.ok()) {
     return xla::ffi::CreateError(deps.status());
@@ -382,7 +381,7 @@ XLA_FFI_Error* FfiCreateMemset(XLA_FFI_RecordContext* ctx, void* dst,
   if (!params.ok()) {
     return xla::ffi::CreateError(params.status());
   }
-  absl::StatusOr<std::vector<const se::CommandBuffer::Command*>> deps =
+  absl::StatusOr<std::vector<se::CommandBuffer::Dependency>> deps =
       ResolveDependencies(ctx, dependencies, num_dependencies);
   if (!deps.ok()) {
     return xla::ffi::CreateError(deps.status());

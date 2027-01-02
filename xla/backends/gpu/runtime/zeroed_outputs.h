@@ -61,13 +61,13 @@ namespace xla::gpu {
 struct ZeroedOutputs {
   // Memset commands created by `RecordZeroedOutputs`. Populated only on
   // `RecordCreate`, and empty when there is nothing to zero.
-  std::vector<const se::CommandBuffer::Command*> memsets;
+  std::vector<se::CommandBuffer::Dependency> memsets;
 
   // Dependencies for the command the caller is about to create: the memsets, so
   // that it runs after the zeroing, or `fallback` when there is nothing to
   // zero.
-  absl::Span<const se::CommandBuffer::Command* const> dependencies(
-      absl::Span<const se::CommandBuffer::Command* const> fallback) const {
+  absl::Span<const se::CommandBuffer::Dependency> dependencies(
+      absl::Span<const se::CommandBuffer::Dependency> fallback) const {
     return memsets.empty() ? fallback : absl::MakeConstSpan(memsets);
   }
 };

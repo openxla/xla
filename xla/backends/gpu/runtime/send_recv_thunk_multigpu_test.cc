@@ -198,7 +198,7 @@ static absl::Status RunCreatePhase(int device_ordinal, DeviceTestSlot& slot,
                         Command::RecordCreate{/*dependencies=*/{}},
                         slot.command_buffer.get()));
 
-  std::vector<const se::CommandBuffer::Command*> dependencies;
+  std::vector<se::CommandBuffer::Dependency> dependencies;
   if (slot.send_command != nullptr) {
     dependencies.push_back(slot.send_command);
   }

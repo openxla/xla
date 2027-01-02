@@ -104,7 +104,7 @@ class CudaCommandBufferTelemetryTest : public ::testing::Test {
   // same parameters, so graphs of them can replace each other in updates.
   absl::StatusOr<const CommandBuffer::Command*> Launch(
       CommandBuffer& command_buffer,
-      absl::Span<const CommandBuffer::Command* const> dependencies = {});
+      absl::Span<const CommandBuffer::Dependency> dependencies = {});
 
   // Updates child command `child` of the finalized `primary` to `nested`, and
   // finalizes `primary` again.

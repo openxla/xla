@@ -467,17 +467,18 @@ TEST_F(CudaCommandBufferTelemetryTest, WhileBodyRegisteredAndCleanedUp) {
     ASSERT_OK_AND_ASSIGN(root_key, KeyOf(kernel));
     // Records nothing: the while command itself adds the kernels that set its
     // condition, to the primary and to the body.
-    auto create_cond = [](CommandBuffer*, absl::Span<const Command* const> deps)
-        -> absl::StatusOr<std::vector<const Command*>> {
-      return std::vector<const Command*>(deps.begin(), deps.end());
+    auto create_cond = [](CommandBuffer*,
+                          absl::Span<const CommandBuffer::Dependency> deps)
+        -> absl::StatusOr<std::vector<CommandBuffer::Dependency>> {
+      return std::vector<CommandBuffer::Dependency>(deps.begin(), deps.end());
     };
     auto create_body = [&](CommandBuffer* body,
-                           absl::Span<const Command* const> deps)
-        -> absl::StatusOr<std::vector<const Command*>> {
+                           absl::Span<const CommandBuffer::Dependency> deps)
+        -> absl::StatusOr<std::vector<CommandBuffer::Dependency>> {
       Scope op_scope("body");
       ABSL_ASSIGN_OR_RETURN(const Command* body_kernel, Launch(*body, deps));
       ABSL_ASSIGN_OR_RETURN(body_key, KeyOf(body_kernel));
-      return std::vector<const Command*>{body_kernel};
+      return std::vector<CommandBuffer::Dependency>{body_kernel};
     };
     ASSERT_OK(primary->CreateWhile(pred, create_cond, create_body, {kernel})
                   .status());

@@ -316,7 +316,7 @@ class NcclCommunicator : public GpuCommunicator {
   absl::StatusOr<const se::CommandBuffer::Command*> RecordMultiGpuBarrier(
       se::CommandBuffer* command_buffer,
       const se::CommandBuffer::Command* absl_nullable cmd,
-      absl::Span<const se::CommandBuffer::Command* const> dependencies) final;
+      absl::Span<const se::CommandBuffer::Dependency> dependencies) final;
 
   absl::Status InitializeCrossDeviceBarrier(
       tsl::TiedRef<se::MemoryAllocation> tied_signal_value,

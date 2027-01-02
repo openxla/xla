@@ -254,12 +254,10 @@ TEST(LocalityDomainHardwareTest,
 
   ASSERT_OK_AND_ASSIGN(const CommandBuffer::Command* ld0,
                        (*primary)->CreateChildCommand(*nested[0], {}));
-  std::array<const CommandBuffer::Command*, 1> dependencies = {ld0};
+  std::array<CommandBuffer::Dependency, 1> dependencies = {ld0};
   ASSERT_OK_AND_ASSIGN(
       const CommandBuffer::Command* ld1,
-      (*primary)->CreateChildCommand(
-          *nested[1],
-          absl::Span<const CommandBuffer::Command* const>(dependencies)));
+      (*primary)->CreateChildCommand(*nested[1], dependencies));
   (void)ld1;
   ASSERT_OK((*primary)->Finalize());
   ASSERT_OK((*primary)->Submit(execution_stream.get()));

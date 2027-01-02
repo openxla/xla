@@ -727,7 +727,7 @@ absl::StatusOr<const se::CommandBuffer::Command*> CustomCallThunk::Record(
                                             : XLA_FFI_RecordAction_Update;
 
   // Record directly into the primary command buffer.
-  std::vector<const se::CommandBuffer::Command*> deps;
+  std::vector<se::CommandBuffer::Dependency> deps;
   if (is_record_create) {
     auto record_create = std::get<RecordCreate>(record_action);
     deps.assign(record_create.dependencies.begin(),

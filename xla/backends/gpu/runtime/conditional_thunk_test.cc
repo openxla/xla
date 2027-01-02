@@ -298,7 +298,7 @@ TEST(ConditionalThunkTest, RecordCreatesAndUpdatesCommandBufferCase) {
   int update_case_branch_count = 0;
   int create_case_dependency_count = 0;
 
-  std::vector<const se::CommandBuffer::Command*> dependencies = {
+  std::vector<se::CommandBuffer::Dependency> dependencies = {
       &dependency_command};
   EXPECT_CALL(command_buffer,
               CreateCase(testing::A<se::DeviceAddress<int32_t>>(), testing::_,
@@ -306,7 +306,7 @@ TEST(ConditionalThunkTest, RecordCreatesAndUpdatesCommandBufferCase) {
       .WillOnce(
           [&](se::DeviceAddress<int32_t>,
               std::vector<se::CommandBuffer::CreateCommands> create_branches,
-              absl::Span<const se::CommandBuffer::Command* const>
+              absl::Span<const se::CommandBuffer::Dependency>
                   create_dependencies)
               -> absl::StatusOr<const se::CommandBuffer::Command*> {
             ++create_case_calls;

@@ -132,11 +132,11 @@ class CommandExecutor {
   // into the same command buffer in the order of A -> B -> C. In this pattern,
   // B's source commands will depend on A's sink commands, and C's source
   // commands will also depend on B's sink commands.
-  absl::StatusOr<std::vector<const se::CommandBuffer::Command*>> RecordCreate(
+  absl::StatusOr<std::vector<se::CommandBuffer::Dependency>> RecordCreate(
       const Thunk::ExecuteParams& execute_params,
       const Command::RecordParams& record_params,
       se::CommandBuffer* command_buffer,
-      absl::Span<const se::CommandBuffer::Command* const> dependencies,
+      absl::Span<const se::CommandBuffer::Dependency> dependencies,
       RecordId record_id = RecordId(0)) const;
 
   // Records command updates into the command buffer. Command buffer must be
@@ -240,10 +240,10 @@ class CommandExecutor {
   bool IsSink(CommandId id) const;
 
   // Returns dependencies of the command with the given id.
-  std::vector<const se::CommandBuffer::Command*> Dependencies(
+  std::vector<se::CommandBuffer::Dependency> Dependencies(
       const Command::RecordParams& record_params,
       se::CommandBuffer* command_buffer, CommandId id, RecordId record_id,
-      absl::Span<const se::CommandBuffer::Command* const> external_dependencies)
+      absl::Span<const se::CommandBuffer::Dependency> external_dependencies)
       const;
 
   SynchronizationMode synchronization_mode_;

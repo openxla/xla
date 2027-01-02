@@ -244,12 +244,12 @@ class MockGpuCommunicator : public GpuCommunicator {
               (xla::ffi::RecordContext & record_ctx,
                const XLA_FFI_Command* absl_nullable cmd),
               (override));
-  MOCK_METHOD(
-      absl::StatusOr<const se::CommandBuffer::Command*>, RecordMultiGpuBarrier,
-      (se::CommandBuffer * command_buffer,
-       const se::CommandBuffer::Command* absl_nullable cmd,
-       absl::Span<const se::CommandBuffer::Command* const> dependencies),
-      (override));
+  MOCK_METHOD(absl::StatusOr<const se::CommandBuffer::Command*>,
+              RecordMultiGpuBarrier,
+              (se::CommandBuffer * command_buffer,
+               const se::CommandBuffer::Command* absl_nullable cmd,
+               absl::Span<const se::CommandBuffer::Dependency> dependencies),
+              (override));
   MOCK_METHOD(absl::Status, InitializeCrossDeviceBarrier,
               (tsl::TiedRef<se::MemoryAllocation> tied_signal_value,
                tsl::TiedRef<se::MemoryAllocation> tied_signal,
