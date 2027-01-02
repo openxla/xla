@@ -1244,6 +1244,9 @@ class CommonPjRtLoadedExecutable : public PjRtLoadedExecutable {
 
   struct ExecuteLaunchArgs {
     PjRtDevice* device;
+    // Declared before `executable` so wrapped host callbacks in
+    // `options_override` outlive `executable` if launch is skipped.
+    std::unique_ptr<ExecuteOptionsOverride> options_override;
     std::unique_ptr<PjRtRawLoadedExecutable> executable;
     absl::InlinedVector<PjRtRawBufferRef, 4> input_buffers;
     absl::InlinedVector<CommonPjRtBuffer::ScopedHold, 4> device_buffers;
@@ -1253,7 +1256,6 @@ class CommonPjRtLoadedExecutable : public PjRtLoadedExecutable {
     std::optional<Shape> output_device_shape_override;
     bool is_predetermined_error;
     const ExecuteOptions* options;
-    std::unique_ptr<ExecuteOptionsOverride> options_override;
   };
 
   using DeviceAndAssignment = PjRtExecutableLoadState::DeviceAndAssignment;
