@@ -25,6 +25,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/functional/function_ref.h"
@@ -1318,36 +1319,46 @@ PjRtLoadedExecutable::Execute(absl::Span<ArrayRef> args,
     }
   }
 
-  auto context = std::make_unique<xla::ExecuteContext>();
-  auto platform_id = pjrt_loaded_executable_->client()->platform_id();
-  auto ffi_callbacks = std::make_unique<xla::FfiLoadedHostCallbacks>();
-  auto callbacks = std::make_unique<std::vector<void*>>();
+  std::unique_ptr<xla::ExecuteContext> context;
+  std::unique_ptr<xla::FfiLoadedHostCallbacks> ffi_callbacks;
+  std::unique_ptr<std::vector<void*>> callbacks;
   // Forward callbacks via FFI's ExecutionContext for CPU/GPU platforms only.
-  if (platform_id == CpuId() || platform_id == CudaId() ||
-      platform_id == RocmId() || platform_id == OneapiId()) {
-    for (const auto& loaded_host_callback : *all_loaded_host_callbacks_) {
-      auto* ffi_loaded_host_callback =
-          dyn_cast<PjRtFfiLoadedHostCallback>(loaded_host_callback.get());
-      if (ffi_loaded_host_callback != nullptr) {
-        void* callback = ffi_loaded_host_callback->callable();
-        callbacks->push_back(callback);
+  if (!all_loaded_host_callbacks_->empty()) {
+    auto platform_id = pjrt_loaded_executable_->client()->platform_id();
+    if (platform_id == CpuId() || platform_id == CudaId() ||
+        platform_id == RocmId() || platform_id == OneapiId()) {
+      std::vector<void*> ffi_callback_ptrs;
+      for (const auto& loaded_host_callback : *all_loaded_host_callbacks_) {
+        auto* ffi_loaded_host_callback =
+            dyn_cast<PjRtFfiLoadedHostCallback>(loaded_host_callback.get());
+        if (ffi_loaded_host_callback != nullptr) {
+          if (ffi_callback_ptrs.empty()) {
+            ffi_callback_ptrs.reserve(all_loaded_host_callbacks_->size());
+          }
+          ffi_callback_ptrs.push_back(ffi_loaded_host_callback->callable());
+        }
+      }
+      // NOTE(dsuo): For now, check that either all or none of the host
+      // callbacks are FFI callbacks. Otherwise, we have an error.
+      // TODO(b/406585850): Improve how we determine when loaded host callbacks
+      // are forwarded to ffi::ExecutionContext.
+      if (!ffi_callback_ptrs.empty()) {
+        if (ffi_callback_ptrs.size() != all_loaded_host_callbacks_->size()) {
+          return InvalidArgument(
+              "ifrt::LoadedHostCallbacks must either be all "
+              "ifrt::PjRtFfiLoadedHostCallback or none.");
+        }
+        callbacks =
+            std::make_unique<std::vector<void*>>(std::move(ffi_callback_ptrs));
+        ffi_callbacks = std::make_unique<xla::FfiLoadedHostCallbacks>();
+        ffi_callbacks->callbacks = callbacks->data();
+        ffi_callbacks->num_callbacks = callbacks->size();
+        context = std::make_unique<xla::ExecuteContext>();
+        ffi::TypeRegistry::TypeId type_id(FfiLoadedHostCallbacks::id.type_id);
+        CHECK_OK(context->ffi_context().Insert(type_id, ffi_callbacks.get()));
+        opts.context = context.get();
       }
     }
-    // NOTE(dsuo): For now, check that either all or none of the host callbacks
-    // are FFI callbacks. Otherwise, we have an error.
-    // TODO(b/406585850): Improve how we determine when loaded host callbacks
-    // are forwarded to ffi::ExecutionContext.
-    if (!callbacks->empty() &&
-        callbacks->size() != all_loaded_host_callbacks_->size()) {
-      return InvalidArgument(
-          "ifrt::LoadedHostCallbacks must either be all "
-          "ifrt::PjRtFfiLoadedHostCallback or none.");
-    }
-    ffi_callbacks->callbacks = callbacks->data();
-    ffi_callbacks->num_callbacks = callbacks->size();
-    ffi::TypeRegistry::TypeId type_id(FfiLoadedHostCallbacks::id.type_id);
-    CHECK_OK(context->ffi_context().Insert(type_id, ffi_callbacks.get()));
-    opts.context = context.get();
   }
 
   if (options.custom_options.has_value()) {
@@ -1397,6 +1408,27 @@ PjRtLoadedExecutable::Execute(absl::Span<ArrayRef> args,
   std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> pjrt_outputs;
   tsl::Future<> status;
   tsl::Future<std::vector<ArrayRef>> recovery_future;
+  const bool needs_lifetime_extension =
+      !all_loaded_host_callbacks_->empty() || opts.context != nullptr;
+  const bool fill_future = options.fill_status || needs_lifetime_extension;
+  auto extend_lifetime = [&](const tsl::Future<>& completion_future) {
+    if (!needs_lifetime_extension || !completion_future.IsValid()) {
+      return;
+    }
+    // Extend the lifetime of host callbacks and the FFI execution context
+    // until execution completes, since async CPU/GPU dispatches keep raw
+    // pointers into `opts.context` and `host_callback_states`.
+    completion_future.OnReady(
+        [all_loaded_host_callbacks =
+             all_loaded_host_callbacks_->empty()
+                 ? decltype(all_loaded_host_callbacks_){}
+                 : all_loaded_host_callbacks_,
+         host_callback_states = std::move(host_callback_states),
+         context = std::move(context), ffi_callbacks = std::move(ffi_callbacks),
+         callbacks = std::move(callbacks)](absl::Status) mutable {
+          all_loaded_host_callbacks.reset();
+        });
+  };
   if (options.fill_recovery_future) {
     pjrt_outputs.reserve(num_computations);
     std::vector<tsl::Future<std::vector<std::unique_ptr<PjRtBuffer>>>>
@@ -1417,6 +1449,11 @@ PjRtLoadedExecutable::Execute(absl::Span<ArrayRef> args,
     } else {
       std::vector<tsl::Future<>> returned_futures;
       returned_futures.reserve(num_computations);
+      absl::Cleanup keep_alive_on_partial_dispatch_error = [&]() {
+        if (needs_lifetime_extension && !returned_futures.empty()) {
+          extend_lifetime(JoinFutures(absl::MakeSpan(returned_futures)));
+        }
+      };
       for (int i = 0; i < num_computations; ++i) {
         std::optional<tsl::Future<>> ret_fut;
         xla::PjRtDevice* pjrt_device =
@@ -1429,6 +1466,7 @@ PjRtLoadedExecutable::Execute(absl::Span<ArrayRef> args,
         returned_futures.push_back(*std::move(ret_fut));
         pjrt_recovery_futures.push_back(std::move(res.recovery_future));
       }
+      std::move(keep_alive_on_partial_dispatch_error).Cancel();
       status = JoinFutures(absl::MakeSpan(returned_futures));
     }
     recovery_future = CollateRecoveryFutures(client_, args, status,
@@ -1440,20 +1478,25 @@ PjRtLoadedExecutable::Execute(absl::Span<ArrayRef> args,
         std::vector<std::unique_ptr<PjRtBuffer>> single_device_pjrt_results,
         pjrt_loaded_executable_->ExecutePortable(
             argument_handles.front(), portable_execution_device->pjrt_device(),
-            opts, returned_pjrt_future,
-            /*fill_future=*/true));
+            opts, returned_pjrt_future, fill_future));
 
     pjrt_outputs.push_back(std::move(single_device_pjrt_results));
-    status = *std::move(returned_pjrt_future);
+    if (fill_future) {
+      status = *std::move(returned_pjrt_future);
+    }
   } else {
     std::optional<std::vector<tsl::Future<>>> returned_pjrt_futures;
-    returned_pjrt_futures.emplace();
+    if (fill_future) {
+      returned_pjrt_futures.emplace();
+    }
 
     ABSL_ASSIGN_OR_RETURN(
         pjrt_outputs, pjrt_loaded_executable_->Execute(argument_handles, opts,
                                                        returned_pjrt_futures));
 
-    status = JoinFutures(absl::MakeSpan(*returned_pjrt_futures));
+    if (fill_future) {
+      status = JoinFutures(absl::MakeSpan(*returned_pjrt_futures));
+    }
   }
 
   for (const int idx : common_metadata_.donatable_input_indices) {
@@ -1464,18 +1507,7 @@ PjRtLoadedExecutable::Execute(absl::Span<ArrayRef> args,
     }
   }
 
-  if (!all_loaded_host_callbacks_->empty()) {
-    // For host callbacks to work, returned futures must be supported so that we
-    // can use the futures to extend the lifetime of the host callbacks until
-    // the execution finishes.
-    status.OnReady([all_loaded_host_callbacks = all_loaded_host_callbacks_,
-                    host_callback_states = std::move(host_callback_states),
-                    context = std::move(context),
-                    ffi_callbacks = std::move(ffi_callbacks),
-                    callbacks = std::move(callbacks)](absl::Status) mutable {
-      all_loaded_host_callbacks.reset();
-    });
-  }
+  extend_lifetime(status);
 
   // Convert 2-level PjRtBuffer vectors into an Array vector.
   std::vector<ArrayRef> outputs;
@@ -1566,7 +1598,7 @@ PjRtLoadedExecutable::Execute(absl::Span<ArrayRef> args,
 
   ExecuteResult result;
   if (options.fill_status) {
-    result.status = status;
+    result.status = std::move(status);
   }
   if (options.fill_recovery_future) {
     result.recovery_future = std::move(recovery_future);

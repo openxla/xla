@@ -2052,6 +2052,36 @@ TEST(FfiTest, UserData) {
   TF_ASSERT_OK(status);
 }
 
+TEST(FfiTest, UserDataNullContext) {
+  {
+    XLA_FFI_InvokeContext_Get_Args args = {};
+    args.struct_size = XLA_FFI_InvokeContext_Get_Args_STRUCT_SIZE;
+    args.type_id = &MyDataWithAutoTypeId::id;
+    XLA_FFI_Error* error = Api()->XLA_FFI_InvokeContext_Get(&args);
+    ASSERT_NE(error, nullptr);
+    Error status = internal::ErrorPolicy::TakeError(Api(), error);
+    EXPECT_EQ(status.errc(), ErrorCode::kInvalidArgument);
+    EXPECT_THAT(status.message(), HasSubstr("invocation context is null"));
+  }
+
+  auto call_frame = CallFrameBuilder(/*num_args=*/0, /*num_rets=*/0).Build();
+  InvokeContext context;  // execution_context is nullptr.
+
+  auto ctx_handler = Ffi::Bind().Ctx().To([](Context ctx) {
+    auto data = ctx.get<UserData<MyDataWithAutoTypeId>>();
+    return data.has_value() ? Error::Success() : data.error();
+  });
+  EXPECT_THAT(Invoke(Api(), *ctx_handler, call_frame, context),
+              StatusIs(absl::StatusCode::kInternal,
+                       HasSubstr("Execution context must be not null")));
+
+  auto bound_handler = Ffi::Bind().Ctx<UserData<MyDataWithAutoTypeId>>().To(
+      [](MyDataWithAutoTypeId*) { return Error::Success(); });
+  EXPECT_THAT(Invoke(Api(), *bound_handler, call_frame, context),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Execution context must be not null")));
+}
+
 struct MyState {
   static TypeId id;
   static TypeInfo info;
