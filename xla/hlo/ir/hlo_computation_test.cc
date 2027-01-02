@@ -45,6 +45,7 @@ limitations under the License.
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/shape.h"
+#include "xla/shape_tree.h"
 #include "xla/shape_util.h"
 #include "xla/tsl/platform/test_benchmark.h"
 #include "xla/xla_data.pb.h"
@@ -1296,6 +1297,48 @@ void BM_ReplaceAllUsesWithDifferentShape(::testing::benchmark::State& state) {
 }
 // NOLINTNEXTLINE(misc-include-cleaner)
 BENCHMARK(BM_ReplaceAllUsesWithDifferentShape)->Arg(4)->Arg(16);
+
+TEST_F(HLOComputationTest, DeepCopySkipsTokenAndOpaqueLeaves) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule deep_copy_token_opaque
+
+ENTRY main {
+  op = opaque[] parameter(0)
+  tok = token[] parameter(1)
+  arr = f32[4] parameter(2)
+  ROOT t = (opaque[], token[], f32[4]) tuple(op, tok, arr)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloComputation* entry = module->entry_computation();
+  HloInstruction* root = entry->root_instruction();
+
+  ShapeTree<HloInstruction*> copies_added(root->shape(), nullptr);
+  ASSERT_OK_AND_ASSIGN(HloInstruction * copied,
+                       entry->DeepCopyInstruction(
+                           root, /*indices_to_copy=*/nullptr, &copies_added));
+  EXPECT_EQ(copied->opcode(), HloOpcode::kTuple);
+  EXPECT_EQ(copied->operand(0)->opcode(), HloOpcode::kGetTupleElement);
+  EXPECT_EQ(copied->operand(1)->opcode(), HloOpcode::kGetTupleElement);
+  EXPECT_EQ(copied->operand(2)->opcode(), HloOpcode::kCopy);
+  EXPECT_EQ(copies_added.element({0}), nullptr);
+  EXPECT_EQ(copies_added.element({1}), nullptr);
+  EXPECT_EQ(copies_added.element({2}), copied->operand(2));
+
+  std::vector<ShapeIndex> visited_indices;
+  ASSERT_OK_AND_ASSIGN(
+      HloInstruction * custom_copied,
+      entry->DeepCopyInstructionWithCustomCopier(
+          root, [&](HloInstruction* leaf, const ShapeIndex& leaf_index,
+                    HloComputation* comp) {
+            visited_indices.push_back(leaf_index);
+            return comp->AddInstruction(HloInstruction::CreateUnary(
+                leaf->shape(), HloOpcode::kCopy, leaf));
+          }));
+  EXPECT_THAT(visited_indices, ::testing::ElementsAre(ShapeIndex{2}));
+  EXPECT_EQ(custom_copied->operand(2)->opcode(), HloOpcode::kCopy);
+}
 
 }  // namespace
 }  // namespace xla

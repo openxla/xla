@@ -19,10 +19,12 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <set>
+#include <utility>
 #include <vector>
 
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/log.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_ordering.h"
@@ -31,6 +33,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/test.h"
 #include "xla/hlo/testlib/test_helpers.h"
@@ -1784,6 +1787,350 @@ ENTRY main {
   EXPECT_EQ(&analysis->GetUniqueBufferAt(p0), &analysis->GetUniqueBufferAt(w));
   EXPECT_EQ(&analysis->GetUniqueBufferAt(p0),
             &analysis->GetUniqueBufferAt(dus));
+}
+
+TEST_F(HloAliasAnalysisTest, CustomCallTupleAliasingUnifiesLeafBuffers) {
+  absl::string_view hlo_string = R"(
+HloModule TupleCustomCallAlias
+
+ENTRY main {
+  p0 = f32[4] parameter(0)
+  p1 = f32[8] parameter(1)
+  start = ((f32[4], f32[8]), (f32[4], f32[8])) custom-call(p0, p1),
+      custom_call_target="AllocateBuffer"
+  ctx = (f32[4], f32[8]) get-tuple-element(start), index=0
+  out = (f32[4], f32[8]) get-tuple-element(start), index=1
+  t = ((f32[4], f32[8]), (f32[4], f32[8])) tuple(ctx, out)
+  ROOT done = (f32[4], f32[8]) custom-call(t),
+      custom_call_target="AllocateBuffer",
+      output_to_operand_aliasing={{}: (0, {1})}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(hlo_string));
+  HloAliasAnalysis& analysis = RunAnalysis();
+  const HloInstruction* start = FindInstruction(module_.get(), "start");
+  const HloInstruction* done = FindInstruction(module_.get(), "done");
+  EXPECT_EQ(&analysis.GetUniqueBufferAt(start, {1, 0}),
+            &analysis.GetUniqueBufferAt(done, {0}));
+  EXPECT_EQ(&analysis.GetUniqueBufferAt(start, {1, 1}),
+            &analysis.GetUniqueBufferAt(done, {1}));
+}
+
+TEST_F(HloAliasAnalysisTest,
+       CustomCallNestedSubtupleOverrideKeepsOverriddenBuffersDistinct) {
+  absl::string_view hlo_string = R"(
+HloModule NestedSubtupleOverrideAlias
+
+ENTRY main {
+  p0 = (f32[4], (f32[8], f32[16])) parameter(0)
+  p1 = (f32[8], f32[16]) parameter(1)
+  ROOT cc = (f32[4], (f32[8], f32[16])) custom-call(p0, p1),
+      custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {1}: (1, {})}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(hlo_string));
+  HloAliasAnalysis& analysis = RunAnalysis();
+  const HloInstruction* p0 = FindInstruction(module_.get(), "p0");
+  const HloInstruction* p1 = FindInstruction(module_.get(), "p1");
+  const HloInstruction* cc = FindInstruction(module_.get(), "cc");
+  EXPECT_EQ(&analysis.GetUniqueBufferAt(p0, {0}),
+            &analysis.GetUniqueBufferAt(cc, {0}));
+  EXPECT_EQ(&analysis.GetUniqueBufferAt(p1, {0}),
+            &analysis.GetUniqueBufferAt(cc, {1, 0}));
+  EXPECT_EQ(&analysis.GetUniqueBufferAt(p1, {1}),
+            &analysis.GetUniqueBufferAt(cc, {1, 1}));
+  EXPECT_NE(&analysis.GetUniqueBufferAt(p0, {1, 0}),
+            &analysis.GetUniqueBufferAt(p1, {0}));
+  EXPECT_NE(&analysis.GetUniqueBufferAt(p0, {1, 1}),
+            &analysis.GetUniqueBufferAt(p1, {1}));
+}
+
+TEST_F(HloAliasAnalysisTest, CustomCallTupleAliasingWithAmbiguousOperandLeaf) {
+  absl::string_view hlo_string = R"(
+HloModule AmbiguousOperandLeafAlias
+
+comp {
+  p = f32[4] parameter(0)
+  t = (f32[4]) tuple(p)
+  cc = (f32[4]) custom-call(t), custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {})}
+  ROOT g = f32[4] get-tuple-element(cc), index=0
+}
+
+ENTRY main {
+  a = f32[4] parameter(0)
+  b = f32[4] parameter(1)
+  c1 = f32[4] call(a), to_apply=comp
+  c2 = f32[4] call(b), to_apply=comp
+  ROOT r = (f32[4], f32[4]) tuple(c1, c2)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(hlo_string));
+  HloAliasAnalysis& analysis = RunAnalysis();
+  const HloInstruction* a = FindInstruction(module_.get(), "a");
+  const HloInstruction* b = FindInstruction(module_.get(), "b");
+  const HloInstruction* cc = FindInstruction(module_.get(), "cc");
+  EXPECT_EQ(&analysis.GetUniqueBufferAt(a), &analysis.GetUniqueBufferAt(b));
+  EXPECT_EQ(&analysis.GetUniqueBufferAt(a),
+            &analysis.GetUniqueBufferAt(cc, {0}));
+}
+
+TEST_F(HloAliasAnalysisTest, CallTupleAliasingWithAmbiguousOutputLeaf) {
+  absl::string_view hlo_string = R"(
+HloModule AmbiguousCallOutputLeafAlias
+
+callee {
+  p = (f32[4], f32[4]) parameter(0)
+  g0 = f32[4] get-tuple-element(p), index=0
+  g1 = f32[4] get-tuple-element(p), index=1
+  n0 = f32[4] negate(g0)
+  ROOT r = (f32[4], f32[4]) tuple(n0, g1)
+}
+
+ENTRY main {
+  p0 = (f32[4], f32[4]) parameter(0)
+  p1 = (f32[4], f32[4]) parameter(1)
+  c0 = (f32[4], f32[4]) call(p0), to_apply=callee
+  c1 = (f32[4], f32[4]) call(p1), to_apply=callee
+  ROOT out = ((f32[4], f32[4]), (f32[4], f32[4])) tuple(c0, c1)
+}
+)";
+  // Tuple level output_to_operand_aliasing on shared callee kCall sites.
+  {
+    ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(hlo_string));
+    auto* c0 = Cast<HloCallInstruction>(FindInstruction(module_.get(), "c0"));
+    auto* c1 = Cast<HloCallInstruction>(FindInstruction(module_.get(), "c1"));
+    c0->set_output_to_operand_aliasing({{ShapeIndex{}, {0, ShapeIndex{}}}});
+    c1->set_output_to_operand_aliasing({{ShapeIndex{}, {0, ShapeIndex{}}}});
+    HloAliasAnalysis& analysis = RunAnalysis();
+    const HloInstruction* p0 = FindInstruction(module_.get(), "p0");
+    EXPECT_EQ(&analysis.GetUniqueBufferAt(p0, {}),
+              &analysis.GetUniqueBufferAt(c0, {}));
+  }
+  // Explicit leaf aliasing on an ambiguous kCall output leaf unions values
+  // without crashing.
+  {
+    ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(hlo_string));
+    auto* c0 = Cast<HloCallInstruction>(FindInstruction(module_.get(), "c0"));
+    auto* c1 = Cast<HloCallInstruction>(FindInstruction(module_.get(), "c1"));
+    c0->set_output_to_operand_aliasing({{ShapeIndex{1}, {0, ShapeIndex{1}}}});
+    c1->set_output_to_operand_aliasing({{ShapeIndex{1}, {0, ShapeIndex{1}}}});
+    HloAliasAnalysis& analysis = RunAnalysis();
+    const HloInstruction* p0 = FindInstruction(module_.get(), "p0");
+    const HloInstruction* p1 = FindInstruction(module_.get(), "p1");
+    EXPECT_EQ(&analysis.GetUniqueBufferAt(p0, {1}),
+              &analysis.GetUniqueBufferAt(p1, {1}));
+  }
+}
+
+TEST_F(HloAliasAnalysisTest,
+       CustomCallTupleAliasingOperandSideOverrideKeepsOutputsDistinct) {
+  absl::string_view hlo_string = R"(
+HloModule OperandSideOverrideAlias
+
+ENTRY main {
+  p0 = (f32[4], f32[4]) parameter(0)
+  ROOT cc = (f32[4], f32[4]) custom-call(p0), custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {0}: (0, {1})}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(hlo_string));
+  HloAliasAnalysis& analysis = RunAnalysis();
+  const HloInstruction* p0 = FindInstruction(module_.get(), "p0");
+  const HloInstruction* cc = FindInstruction(module_.get(), "cc");
+  EXPECT_EQ(&analysis.GetUniqueBufferAt(p0, {1}),
+            &analysis.GetUniqueBufferAt(cc, {0}));
+  EXPECT_NE(&analysis.GetUniqueBufferAt(cc, {0}),
+            &analysis.GetUniqueBufferAt(cc, {1}));
+  EXPECT_NE(&analysis.GetUniqueBufferAt(p0, {0}),
+            &analysis.GetUniqueBufferAt(cc, {1}));
+}
+
+TEST_F(HloAliasAnalysisTest, CustomCallManyLeafAliases) {
+  constexpr int64_t kNumAliases = 1000;
+  HloComputation::Builder builder(TestName());
+  const Shape elem_shape = ShapeUtil::MakeShape(F32, {4});
+  std::vector<HloInstruction*> operands;
+  std::vector<Shape> output_shapes;
+  std::vector<std::pair<ShapeIndex, std::pair<int64_t, ShapeIndex>>> aliasing;
+  operands.reserve(kNumAliases);
+  output_shapes.reserve(kNumAliases);
+  aliasing.reserve(kNumAliases);
+  for (int64_t i = 0; i < kNumAliases; ++i) {
+    operands.push_back(builder.AddInstruction(
+        HloInstruction::CreateParameter(i, elem_shape, absl::StrCat("p", i))));
+    output_shapes.push_back(elem_shape);
+    aliasing.push_back({ShapeIndex{i}, {i, ShapeIndex{}}});
+  }
+  HloInstruction* cc = builder.AddInstruction(HloInstruction::CreateCustomCall(
+      ShapeUtil::MakeTupleShape(output_shapes), operands, "foo"));
+  Cast<HloCustomCallInstruction>(cc)->set_output_to_operand_aliasing(
+      std::move(aliasing));
+  module_->AddEntryComputation(builder.Build());
+
+  HloAliasAnalysis& analysis = RunAnalysis();
+  absl::flat_hash_set<const HloBuffer*> distinct_buffers;
+  distinct_buffers.reserve(kNumAliases);
+  for (int64_t i = 0; i < kNumAliases; ++i) {
+    const HloBuffer* buf = &analysis.GetUniqueBufferAt(cc, {i});
+    EXPECT_EQ(&analysis.GetUniqueBufferAt(operands[i]), buf);
+    EXPECT_TRUE(distinct_buffers.insert(buf).second);
+  }
+}
+
+TEST_F(HloAliasAnalysisTest, CustomCallSiblingTupleOutputsShareOperandBuffers) {
+  absl::string_view hlo_string = R"(
+HloModule SiblingTupleOutputsAlias
+
+ENTRY main {
+  p0 = (f32[4], f32[8]) parameter(0)
+  ROOT cc = ((f32[4], f32[8]), (f32[4], f32[8])) custom-call(p0),
+      custom_call_target="foo",
+      output_to_operand_aliasing={{0}: (0, {}), {1}: (0, {})}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(hlo_string));
+  HloAliasAnalysis& analysis = RunAnalysis();
+  const HloInstruction* p0 = FindInstruction(module_.get(), "p0");
+  const HloInstruction* cc = FindInstruction(module_.get(), "cc");
+  EXPECT_EQ(&analysis.GetUniqueBufferAt(p0, {0}),
+            &analysis.GetUniqueBufferAt(cc, {0, 0}));
+  EXPECT_EQ(&analysis.GetUniqueBufferAt(p0, {0}),
+            &analysis.GetUniqueBufferAt(cc, {1, 0}));
+  EXPECT_EQ(&analysis.GetUniqueBufferAt(p0, {1}),
+            &analysis.GetUniqueBufferAt(cc, {0, 1}));
+  EXPECT_EQ(&analysis.GetUniqueBufferAt(p0, {1}),
+            &analysis.GetUniqueBufferAt(cc, {1, 1}));
+}
+
+TEST_F(HloAliasAnalysisTest,
+       CustomCallThreeLevelNestedOverrideKeepsUnclaimedLeafAliases) {
+  absl::string_view hlo_string = R"(
+HloModule ThreeLevelNestedOverrideAlias
+
+ENTRY main {
+  p0 = (((f32[4], f32[8]), f32[16]), ((f32[4], f32[8]), f32[16])) parameter(0)
+  p1 = (f32[4], f32[8]) parameter(1)
+  ROOT cc = (((f32[4], f32[8]), f32[16]), ((f32[4], f32[8]), f32[16]))
+      custom-call(p0, p1), custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {0}: (0, {1}), {0, 0}: (1, {})}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(hlo_string));
+  HloAliasAnalysis& analysis = RunAnalysis();
+  const HloInstruction* p0 = FindInstruction(module_.get(), "p0");
+  const HloInstruction* p1 = FindInstruction(module_.get(), "p1");
+  const HloInstruction* cc = FindInstruction(module_.get(), "cc");
+  EXPECT_EQ(&analysis.GetUniqueBufferAt(p1, {0}),
+            &analysis.GetUniqueBufferAt(cc, {0, 0, 0}));
+  EXPECT_EQ(&analysis.GetUniqueBufferAt(p1, {1}),
+            &analysis.GetUniqueBufferAt(cc, {0, 0, 1}));
+  EXPECT_EQ(&analysis.GetUniqueBufferAt(p0, {1, 1}),
+            &analysis.GetUniqueBufferAt(cc, {0, 1}));
+  EXPECT_EQ(&analysis.GetUniqueBufferAt(p0, {1, 0, 0}),
+            &analysis.GetUniqueBufferAt(cc, {1, 0, 0}));
+  EXPECT_EQ(&analysis.GetUniqueBufferAt(p0, {1, 0, 1}),
+            &analysis.GetUniqueBufferAt(cc, {1, 0, 1}));
+  EXPECT_NE(&analysis.GetUniqueBufferAt(p0, {1, 1}),
+            &analysis.GetUniqueBufferAt(cc, {1, 1}));
+}
+
+TEST_F(HloAliasAnalysisTest, CustomCallLargeTupleAliasLinearTime) {
+  constexpr int64_t kNumLeaves = 2000;
+  HloComputation::Builder builder(TestName());
+  const Shape elem_shape = ShapeUtil::MakeShape(F32, {4});
+  std::vector<Shape> leaf_shapes(kNumLeaves, elem_shape);
+  const Shape tuple_shape = ShapeUtil::MakeTupleShape(leaf_shapes);
+  HloInstruction* p0 = builder.AddInstruction(
+      HloInstruction::CreateParameter(0, tuple_shape, "p0"));
+  HloInstruction* cc = builder.AddInstruction(
+      HloInstruction::CreateCustomCall(tuple_shape, {p0}, "foo"));
+  Cast<HloCustomCallInstruction>(cc)->set_output_to_operand_aliasing(
+      {{ShapeIndex{}, {0, ShapeIndex{}}}});
+  module_->AddEntryComputation(builder.Build());
+
+  HloAliasAnalysis& analysis = RunAnalysis();
+  absl::flat_hash_set<const HloBuffer*> distinct_buffers;
+  distinct_buffers.reserve(kNumLeaves);
+  for (int64_t i = 0; i < kNumLeaves; ++i) {
+    const HloBuffer* buf = &analysis.GetUniqueBufferAt(cc, {i});
+    EXPECT_EQ(&analysis.GetUniqueBufferAt(p0, {i}), buf);
+    EXPECT_TRUE(distinct_buffers.insert(buf).second);
+  }
+}
+
+TEST_F(HloAliasAnalysisTest, CustomCallMultipleOperandsAliasingSameOutput) {
+  absl::string_view hlo_string = R"(
+HloModule MultiOperandSameOutputAlias
+
+fused_comp {
+  fp0 = f32[4] parameter(0)
+  fp1 = f32[4] parameter(1)
+  ROOT fcc = f32[4] custom-call(fp0, fp1), custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {}: (1, {})}
+}
+
+ENTRY main {
+  p0 = f32[4] parameter(0)
+  p1 = f32[4] parameter(1)
+  p2 = f32[4] parameter(2)
+  p3 = f32[4] parameter(3)
+  cc = f32[4] custom-call(p0, p1), custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {}: (1, {})}
+  f = f32[4] fusion(p2, p3), kind=kCustom, calls=fused_comp
+  ROOT r = tuple(cc, f)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(hlo_string));
+  HloAliasAnalysis& analysis = RunAnalysis();
+  const HloInstruction* p0 = FindInstruction(module_.get(), "p0");
+  const HloInstruction* p1 = FindInstruction(module_.get(), "p1");
+  const HloInstruction* p2 = FindInstruction(module_.get(), "p2");
+  const HloInstruction* p3 = FindInstruction(module_.get(), "p3");
+  const HloInstruction* cc = FindInstruction(module_.get(), "cc");
+  const HloInstruction* f = FindInstruction(module_.get(), "f");
+  EXPECT_EQ(&analysis.GetUniqueBufferAt(p0), &analysis.GetUniqueBufferAt(cc));
+  EXPECT_EQ(&analysis.GetUniqueBufferAt(p1), &analysis.GetUniqueBufferAt(cc));
+  EXPECT_EQ(&analysis.GetUniqueBufferAt(p2), &analysis.GetUniqueBufferAt(f));
+  EXPECT_EQ(&analysis.GetUniqueBufferAt(p3), &analysis.GetUniqueBufferAt(f));
+}
+
+TEST_F(HloAliasAnalysisTest, CustomCallDeepTupleManyLeavesCacheLookup) {
+  // Depth 4 (> ShapeIndex inline capacity 2) with 16 leaves (> linear scan
+  // threshold 8) exercises IndexMaps by_output and by_operand view lookups
+  // alongside non in place ops and empty aliasing custom calls.
+  constexpr int64_t kNumLeaves = 16;
+  HloComputation::Builder builder(TestName());
+  const Shape elem_shape = ShapeUtil::MakeShape(F32, {4});
+  const Shape inner_tuple =
+      ShapeUtil::MakeTupleShape(std::vector<Shape>(kNumLeaves, elem_shape));
+  const Shape deep_shape = ShapeUtil::MakeTupleShape(
+      {ShapeUtil::MakeTupleShape({ShapeUtil::MakeTupleShape({inner_tuple})})});
+
+  HloInstruction* p0 = builder.AddInstruction(
+      HloInstruction::CreateParameter(0, deep_shape, "p0"));
+  HloInstruction* empty_cc = builder.AddInstruction(
+      HloInstruction::CreateCustomCall(elem_shape, {}, "noop"));
+  HloInstruction* add = builder.AddInstruction(HloInstruction::CreateBinary(
+      elem_shape, HloOpcode::kAdd, empty_cc, empty_cc));
+  HloInstruction* cc = builder.AddInstruction(
+      HloInstruction::CreateCustomCall(deep_shape, {p0}, "foo"));
+  Cast<HloCustomCallInstruction>(cc)->set_output_to_operand_aliasing(
+      {{ShapeIndex{}, {0, ShapeIndex{}}}});
+  builder.AddInstruction(HloInstruction::CreateTuple({cc, add}));
+  module_->AddEntryComputation(builder.Build());
+
+  HloAliasAnalysis& analysis = RunAnalysis();
+  absl::flat_hash_set<const HloBuffer*> distinct_buffers;
+  distinct_buffers.reserve(kNumLeaves);
+  for (int64_t i = 0; i < kNumLeaves; ++i) {
+    const HloBuffer* buf = &analysis.GetUniqueBufferAt(cc, {0, 0, 0, i});
+    EXPECT_EQ(&analysis.GetUniqueBufferAt(p0, {0, 0, 0, i}), buf);
+    EXPECT_TRUE(distinct_buffers.insert(buf).second);
+  }
+  EXPECT_NE(&analysis.GetUniqueBufferAt(empty_cc),
+            &analysis.GetUniqueBufferAt(add));
 }
 
 }  // namespace

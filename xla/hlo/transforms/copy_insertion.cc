@@ -346,12 +346,12 @@ bool IsNonCopyable(const HloInstruction* instruction) {
 // instruction.
 bool IsNonCopyableInWhileInit(const HloInstruction* while_init,
                               const ShapeIndex& index) {
-  // Handle explicit non-copyable values, that is, explicit buffers.
+  // Handle explicit buffers, opaque values, and tokens, which cannot be copied.
   bool non_copyable = false;
   ShapeUtil::ForEachSubshape(
       ShapeUtil::GetSubshape(while_init->shape(), index),
       [&](const Shape& subshape, const ShapeIndex& /*index*/) {
-        if (subshape.IsBuffer()) {
+        if (subshape.IsBuffer() || subshape.IsOpaque() || subshape.IsToken()) {
           non_copyable = true;
         }
       });
@@ -417,6 +417,13 @@ bool IndicesToCopyForConditional(const HloDataflowAnalysis& dataflow,
   for (auto& pair : *indices_to_copy) {
     const ShapeIndex& index = pair.first;
     bool& should_copy = pair.second;
+    const Shape& subshape =
+        ShapeUtil::GetSubshape(xla_conditional->shape(), index);
+    if (subshape.IsTuple() || subshape.IsOpaque() || subshape.IsToken() ||
+        subshape.IsBuffer()) {
+      should_copy = false;
+      continue;
+    }
 
     CHECK_EQ(dataflow.GetValueSet(xla_conditional, index).values().size(), 1);
 
@@ -2013,9 +2020,10 @@ CopyInsertion::ComputeSpecialCaseCopies(
         IsWhileLoopCopyDisabled(instruction, call_graph)) {
       return;
     }
-    // Buffers are non-copyable and needed copies are added to transition
-    // in and out non-copyable values.
-    if (ShapeUtil::GetSubshape(instruction->shape(), index).IsBuffer()) {
+    // Buffers, opaque values, and tokens cannot be copied; needed copies for
+    // buffers are added to transition in and out of buffer values.
+    const Shape& subshape = ShapeUtil::GetSubshape(instruction->shape(), index);
+    if (subshape.IsBuffer() || subshape.IsOpaque() || subshape.IsToken()) {
       return;
     }
     // Copies for async computations are determined by the async start/done
