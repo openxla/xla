@@ -122,7 +122,16 @@ PLUGIN_Profiler_Error* PLUGIN_Profiler_CollectData(
 PLUGIN_Profiler_Error* PLUGIN_Profiler_Consume(
     PLUGIN_Profiler_Consume_Args* args) {
   VLOG(1) << "Consuming data from profiler";
-  if (args == nullptr || args->profiler == nullptr) {
+  if (args == nullptr) {
+    return nullptr;
+  }
+  const bool has_estimated_size_bytes =
+      args->struct_size >=
+      PROFILER_STRUCT_SIZE(PLUGIN_Profiler_Consume_Args, estimated_size_bytes);
+  if (has_estimated_size_bytes) {
+    args->estimated_size_bytes = 0;
+  }
+  if (args->profiler == nullptr) {
     return nullptr;
   }
   auto status_or_result = args->profiler->impl->Consume();
@@ -131,6 +140,9 @@ PLUGIN_Profiler_Error* PLUGIN_Profiler_Consume(
   }
   auto res = std::make_unique<PLUGIN_Profiler_ConsumeResult>();
   res->consume_result = std::move(status_or_result.value());
+  if (has_estimated_size_bytes) {
+    args->estimated_size_bytes = res->consume_result.estimated_size_bytes;
+  }
   args->result = res.release();
   return nullptr;
 }
