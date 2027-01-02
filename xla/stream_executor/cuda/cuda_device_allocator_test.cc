@@ -19,20 +19,27 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "absl/base/casts.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "third_party/gpus/cuda/include/cuda.h"
 #include "xla/stream_executor/activate_context.h"
 #include "xla/stream_executor/command_buffer.h"
+#include "xla/stream_executor/cuda/cuda_executor.h"
 #include "xla/stream_executor/cuda/cuda_status.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/integrations/device_mem_allocator.h"
 #include "xla/stream_executor/memory_allocation.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/platform_manager.h"
@@ -40,6 +47,9 @@ limitations under the License.
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/stream_executor/trace_command_buffer_factory.h"
+#include "xla/tsl/framework/bfc_allocator.h"
+#include "xla/tsl/framework/device_id.h"
+#include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/statusor.h"
 
 namespace stream_executor::gpu {
@@ -408,6 +418,124 @@ TEST(CudaDeviceAllocatorLocalityDomainTest, PlacesMemoryOnEachDomain) {
     ASSERT_OK(stream->BlockHostUntilDone());
     EXPECT_EQ(host_src, host_dst);
   }
+}
+
+TEST(CudaDeviceAllocatorTestSuite, BfcGcAndConcurrentCaptureStress) {
+  ASSERT_OK_AND_ASSIGN(Platform * platform,
+                       PlatformManager::PlatformWithName("CUDA"));
+  ASSERT_OK_AND_ASSIGN(StreamExecutor * executor,
+                       platform->ExecutorForDevice(0));
+  if (executor->GetDeviceDescription().driver_version() <
+      SemanticVersion{12, 3, 0}) {
+    GTEST_SKIP()
+        << "Stream capture to graph requires CUDA driver 12.3 or newer";
+  }
+  auto* cuda_executor = dynamic_cast<CudaExecutor*>(executor);
+  ASSERT_NE(cuda_executor, nullptr);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Stream> stream,
+                       executor->CreateStream());
+
+  absl::StatusOr<size_t> granularity = cuda_executor->GetVmmGranularity();
+  const size_t unit = granularity.ok() ? std::max<size_t>(*granularity, 2 << 20)
+                                       : (size_t{2} << 20);
+  const size_t total_memory = 20 * unit;
+
+  for (int round = 0; round < 3; ++round) {
+    auto sub_allocator = std::make_unique<DeviceMemAllocator>(
+        executor, tsl::PlatformDeviceId(executor->device_ordinal()));
+    ASSERT_FALSE(sub_allocator->SupportsCoalescing());
+    tsl::BFCAllocator::Options opts;
+    opts.allow_growth = true;
+    opts.garbage_collection = true;
+    opts.allow_retry_on_failure = false;
+    tsl::BFCAllocator bfc(std::move(sub_allocator), total_memory,
+                          "gc_capture_stress", opts);
+
+    // Pin Region 1 with p_keep so capture_thread's 1 KiB scratch allocations
+    // always fit inside Region 1 without creating extra regions.
+    void* p_keep = bfc.AllocateRaw(256, 1024);
+    ASSERT_NE(p_keep, nullptr);
+
+    std::atomic<bool> stop{false};
+    std::unique_ptr<tsl::Thread> capture_thread(
+        tsl::Env::Default()->StartThread(
+            tsl::ThreadOptions(), "capture_thread", [&]() {
+              while (!stop.load(std::memory_order_relaxed)) {
+                absl::StatusOr<std::unique_ptr<CommandBuffer>> cmd_buf =
+                    TraceCommandBufferFactory::Create(
+                        executor, stream.get(),
+                        [&](Stream* capture_stream) -> absl::Status {
+                          void* scratch = bfc.AllocateRaw(256, 1024);
+                          if (scratch != nullptr) {
+                            DeviceAddressBase addr(scratch, 1024);
+                            absl::Status status =
+                                capture_stream->MemZero(&addr, 1024);
+                            bfc.DeallocateRaw(scratch);
+                            return status;
+                          }
+                          return absl::OkStatus();
+                        });
+                EXPECT_THAT(cmd_buf, ::absl_testing::IsOk());
+              }
+            }));
+    std::unique_ptr<tsl::Thread> sync_thread(tsl::Env::Default()->StartThread(
+        tsl::ThreadOptions(), "sync_thread", [&]() {
+          while (!stop.load(std::memory_order_relaxed)) {
+            EXPECT_TRUE(executor->SynchronizeAllActivity());
+          }
+        }));
+    absl::Cleanup stop_and_join = [&] {
+      stop.store(true, std::memory_order_relaxed);
+      capture_thread.reset();
+      sync_thread.reset();
+    };
+
+    void* p1 = bfc.AllocateRaw(256, 4 * unit);
+    void* p2 = bfc.AllocateRaw(256, 6 * unit);
+    void* p3 = bfc.AllocateRaw(256, 6 * unit);
+    ASSERT_NE(p1, nullptr);
+    ASSERT_NE(p2, nullptr);
+    ASSERT_NE(p3, nullptr);
+    bfc.DeallocateRaw(p1);
+    bfc.DeallocateRaw(p2);
+    bfc.DeallocateRaw(p3);
+
+    // Regions 2..4 are free; requesting 12*unit exceeds the largest free
+    // chunk and forces DeallocateFreeRegions() -> DeviceMemAllocator::Free()
+    // concurrently with stream capture and SynchronizeAllActivity().
+    void* p_big = bfc.AllocateRaw(256, 12 * unit);
+    ASSERT_NE(p_big, nullptr);
+    bfc.DeallocateRaw(p_big);
+    bfc.DeallocateRaw(p_keep);
+  }
+}
+
+TEST(CudaDeviceAllocatorTestSuite,
+     ScopedSyncGuardReleaseDrainsDeferredVmmDeallocations) {
+  ASSERT_OK_AND_ASSIGN(Platform * platform,
+                       PlatformManager::PlatformWithName("CUDA"));
+  ASSERT_OK_AND_ASSIGN(StreamExecutor * executor,
+                       platform->ExecutorForDevice(0));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<CudaDeviceAllocator> allocator,
+      CudaDeviceAllocator::Create(executor, CudaDeviceAllocator::Options{}));
+  if (!allocator->options().use_vmm) {
+    GTEST_SKIP() << "Requires CUDA VMM";
+  }
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<MemoryAllocation> allocation,
+                       allocator->Allocate(1024));
+  {
+    ASSERT_OK_AND_ASSIGN(
+        CudaDeviceAllocator::ScopedSyncGuard guard,
+        CudaDeviceAllocator::ScopedSyncGuard::TryAcquire(executor));
+    allocation.reset();
+    EXPECT_EQ(
+        CudaDeviceAllocator::PendingVmmDeallocationCountForTesting(executor),
+        1);
+  }
+  EXPECT_EQ(
+      CudaDeviceAllocator::PendingVmmDeallocationCountForTesting(executor), 0);
 }
 
 }  // namespace

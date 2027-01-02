@@ -42,6 +42,7 @@ limitations under the License.
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
+#include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -1694,6 +1695,28 @@ void CudaExecutor::Deallocate(DeviceAddressBase* mem) {
 }
 
 bool CudaExecutor::SynchronizeAllActivity() {
+  // The caller may hold a lock that a capturing thread needs before it can
+  // exit, so the wait is bounded. On timeout or on a capturing thread, do not
+  // synchronize: while any thread is capturing, cuCtxSynchronize() fails
+  // immediately without draining the device and invalidates that capture, so it
+  // would add a failed capture without making the caller any safer.
+  absl::StatusOr<CudaDeviceAllocator::ScopedSyncGuard> guard =
+      CudaDeviceAllocator::ScopedSyncGuard::AcquireWithDefaultTimeout(this);
+  if (!guard.ok()) {
+    if (absl::IsFailedPrecondition(guard.status())) {
+      LOG_EVERY_N_SEC(WARNING, 5)
+          << xla::XlaFormatDevice(device_ordinal())
+          << "SynchronizeAllActivity() called on a thread with an active CUDA "
+             "stream capture; failing fast to avoid invalidating the capture.";
+    } else {
+      LOG_EVERY_N_SEC(WARNING, 5)
+          << xla::XlaFormatDevice(device_ordinal())
+          << "Timed out waiting for concurrent CUDA stream captures to "
+             "complete before SynchronizeAllActivity(): "
+          << guard.status();
+    }
+    return false;
+  }
   return cuda_context_->Synchronize().ok();
 }
 
