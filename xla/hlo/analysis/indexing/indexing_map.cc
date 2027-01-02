@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <ostream>
@@ -844,7 +845,14 @@ bool SymbolicExprSimplifier::SimplifyConstraintRangeOnce(SymbolicExpr* expr,
       switch (expr->GetType()) {
         case SymbolicExprType::kMul: {
           int64_t factor = rhs_cst;
+          if (factor == 0 || factor == std::numeric_limits<int64_t>::min()) {
+            return false;
+          }
           if (factor < 0) {
+            if (range->lower == std::numeric_limits<int64_t>::min() ||
+                range->upper == std::numeric_limits<int64_t>::min()) {
+              return false;
+            }
             factor *= -1;
             range->lower *= -1;
             range->upper *= -1;
@@ -857,14 +865,31 @@ bool SymbolicExprSimplifier::SimplifyConstraintRangeOnce(SymbolicExpr* expr,
         }
         case SymbolicExprType::kFloorDiv: {
           int64_t divisor = rhs_cst;
-          if (divisor < 0) {
-            divisor *= -1;
-            range->lower *= -1;
-            range->upper *= -1;
-            std::swap(range->lower, range->upper);
+          if (divisor == 0 || divisor == std::numeric_limits<int64_t>::min()) {
+            return false;
           }
-          range->lower *= divisor;
-          range->upper = (range->upper + 1) * divisor - 1;
+          __int128 new_lower;
+          __int128 new_upper;
+          if (divisor > 0) {
+            __int128 d = divisor;
+            new_lower = static_cast<__int128>(range->lower) * d;
+            new_upper = (static_cast<__int128>(range->upper) + 1) * d - 1;
+          } else {
+            // Let d = -divisor > 0.
+            // L <= floor(x / -d) <= U  <=>  -U <= ceil(x / d) <= -L
+            //                          <=>  -(U + 1) * d + 1 <= x <= -L * d.
+            __int128 d = -static_cast<__int128>(divisor);
+            new_lower = -(static_cast<__int128>(range->upper) + 1) * d + 1;
+            new_upper = -static_cast<__int128>(range->lower) * d;
+          }
+          constexpr __int128 kMin = std::numeric_limits<int64_t>::min();
+          constexpr __int128 kMax = std::numeric_limits<int64_t>::max();
+          if (new_lower < kMin || new_lower > kMax || new_upper < kMin ||
+              new_upper > kMax) {
+            return false;
+          }
+          range->lower = static_cast<int64_t>(new_lower);
+          range->upper = static_cast<int64_t>(new_upper);
           *expr = lhs;
           return true;
         }

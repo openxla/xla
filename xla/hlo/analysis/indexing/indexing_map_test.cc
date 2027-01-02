@@ -884,13 +884,23 @@ TEST_F(IndexingMapTest,
     s0 in [-99, 99],
     s0 / -3 in [-11, -5]
   )");
+  IndexingMap unsimplified = indexing_map;
   EXPECT_TRUE(indexing_map.Simplify());
+  // floor(s0 / -3) in [-11, -5] <=> s0 in [13, 33]
+  // (floor(13 / -3) = -5, floor(33 / -3) = -11, floor(34 / -3) = -12).
   EXPECT_THAT(ToString(indexing_map), MatchIndexingString(R"(
                           (d0)[s0] -> (d0),
                           domain:
                           d0 in [0, 99],
-                          s0 in [15, 35]
+                          s0 in [13, 33]
                         )"));
+  for (int64_t s0 = -99; s0 <= 99; ++s0) {
+    bool satisfied = unsimplified.ConstraintsSatisfied(
+        {CreateSymbolicConstant(0, &symbolic_expr_context_)},
+        {CreateSymbolicConstant(s0, &symbolic_expr_context_)});
+    EXPECT_EQ(indexing_map.GetSymbolBound(0).Contains(s0), satisfied)
+        << "s0 = " << s0;
+  }
 }
 
 TEST_F(IndexingMapTest,
@@ -2444,6 +2454,45 @@ TEST_F(IndexingMapTest, SimplifyOverflowingFloorDivByMinusOne) {
   map.Simplify();
   EXPECT_FALSE(map.IsKnownEmpty());
   EXPECT_EQ(map.GetConstraintsCount(), 0);
+}
+
+TEST_F(IndexingMapTest, SimplifyConstraintFloorDivByNegativeDivisor) {
+  {
+    // floor(d0 / -4) in [-1, 0] <=> d0 in [-3, 4].
+    IndexingMap map = Parse(R"(
+      (d0) -> (d0), domain: d0 in [-10, 10],
+      d0 floordiv -4 in [-1, 0])");
+    map.Simplify();
+    EXPECT_EQ(map.GetDimensionBound(0), (Interval{-3, 4}));
+    EXPECT_EQ(map.GetConstraintsCount(), 0);
+  }
+  {
+    // floor(d0 / -4) == 0 <=> d0 in [-3, 0].
+    IndexingMap map = Parse(R"(
+      (d0) -> (d0), domain: d0 in [-10, 10],
+      d0 floordiv -4 in [0, 0])");
+    map.Simplify();
+    EXPECT_EQ(map.GetDimensionBound(0), (Interval{-3, 0}));
+    EXPECT_EQ(map.GetConstraintsCount(), 0);
+  }
+  {
+    // floor(d0 / -4) in [1, 2] <=> d0 in [-11, -4].
+    IndexingMap map = Parse(R"(
+      (d0) -> (d0), domain: d0 in [-20, 20],
+      d0 floordiv -4 in [1, 2])");
+    map.Simplify();
+    EXPECT_EQ(map.GetDimensionBound(0), (Interval{-11, -4}));
+    EXPECT_EQ(map.GetConstraintsCount(), 0);
+  }
+  {
+    // floor(d0 / -4) in [-2, -2] <=> d0 in [5, 8].
+    IndexingMap map = Parse(R"(
+      (d0) -> (d0), domain: d0 in [-20, 20],
+      d0 floordiv -4 in [-2, -2])");
+    map.Simplify();
+    EXPECT_EQ(map.GetDimensionBound(0), (Interval{5, 8}));
+    EXPECT_EQ(map.GetConstraintsCount(), 0);
+  }
 }
 
 }  // namespace
