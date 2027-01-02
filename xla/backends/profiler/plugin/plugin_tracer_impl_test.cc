@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/backends/profiler/plugin/plugin_tracer_impl.h"
 
 #include <any>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -42,6 +43,10 @@ namespace profiler {
 using tensorflow::ProfileOptions;
 using tsl::profiler::ProfilerInterface;
 using tsl::profiler::XPlaneBuilder;
+
+namespace {
+constexpr char kTestEstimatedSizeBytesKey[] = "test_estimated_size_bytes";
+}  // namespace
 
 class PluginTracerImpl : public ProfilerInterface {
  public:
@@ -78,7 +83,12 @@ class PluginTracerImpl : public ProfilerInterface {
 
   // The data is a placeholder; Serialize does not read it.
   absl::StatusOr<tsl::profiler::ConsumeResult> Consume() override {
-    return tsl::profiler::ConsumeResult{std::any(true)};
+    size_t estimated_size_bytes = 0;
+    const auto& config = options_.advanced_configuration();
+    if (auto it = config.find(kTestEstimatedSizeBytesKey); it != config.end()) {
+      estimated_size_bytes = static_cast<size_t>(it->second.int64_value());
+    }
+    return tsl::profiler::ConsumeResult{std::any(true), estimated_size_bytes};
   }
 
   absl::Status Serialize(std::any data,
@@ -223,6 +233,196 @@ TEST(PluginTracerTest, StartWorksWhileAnotherSessionHoldsTheLock) {
   ASSERT_TRUE(second_tracer.Stop().ok());
   EXPECT_FALSE(tsl::profiler::ProfilerLock::HasActiveSession());
 }
+
+namespace {
+
+ProfileOptions MakeOptionsWithEstimatedSize(int64_t estimated_size_bytes) {
+  ProfileOptions options;
+  (*options.mutable_advanced_configuration())[kTestEstimatedSizeBytesKey]
+      .set_int64_value(estimated_size_bytes);
+  return options;
+}
+
+class FailingConsumeProfiler : public ProfilerInterface {
+ public:
+  absl::Status Start() override { return absl::OkStatus(); }
+  absl::Status Stop() override { return absl::OkStatus(); }
+  absl::Status CollectData(tensorflow::profiler::XSpace* space) override {
+    return absl::OkStatus();
+  }
+  absl::StatusOr<tsl::profiler::ConsumeResult> Consume() override {
+    return absl::InternalError("consume failure");
+  }
+};
+
+void DestroyConsumeResult(PLUGIN_Profiler_ConsumeResult* result) {
+  PLUGIN_Profiler_ConsumeResult_Destroy_Args args{};
+  args.struct_size = PLUGIN_Profiler_ConsumeResult_Destroy_Args_STRUCT_SIZE;
+  args.consume_result = result;
+  PLUGIN_Profiler_ConsumeResult_Destroy(&args);
+}
+
+TEST(PluginTracerTest, ConsumeForwardsEstimatedSizeBytes) {
+  constexpr size_t kExpectedSizeBytes =
+      sizeof(size_t) > 4 ? static_cast<size_t>((uint64_t{1} << 33) + 123456)
+                         : size_t{123456};
+  PLUGIN_Profiler_Api api = CreateProfilerApi();
+  PluginTracer tracer(&api, MakeOptionsWithEstimatedSize(
+                                static_cast<int64_t>(kExpectedSizeBytes)));
+  ASSERT_OK(tracer.Start());
+
+  ASSERT_OK_AND_ASSIGN(tsl::profiler::ConsumeResult result, tracer.Consume());
+  EXPECT_EQ(result.estimated_size_bytes, kExpectedSizeBytes);
+  EXPECT_OK(tracer.Stop());
+}
+
+TEST(PluginTracerTest, ConsumeHandlesExtendedStructSize) {
+  constexpr size_t kCanary = 0x5A5A5A5AU;
+  struct ExtendedConsumeArgs {
+    PLUGIN_Profiler_Consume_Args base;
+    size_t trailing_field;
+  };
+
+  PLUGIN_Profiler profiler{};
+  profiler.impl =
+      std::make_unique<PluginTracerImpl>(MakeOptionsWithEstimatedSize(123456));
+
+  ExtendedConsumeArgs extended_args{};
+  extended_args.base.struct_size = sizeof(extended_args);
+  extended_args.base.profiler = &profiler;
+  extended_args.trailing_field = kCanary;
+
+  EXPECT_EQ(PLUGIN_Profiler_Consume(&extended_args.base), nullptr);
+  EXPECT_NE(extended_args.base.result, nullptr);
+  EXPECT_EQ(extended_args.base.estimated_size_bytes, 123456);
+  EXPECT_EQ(extended_args.trailing_field, kCanary);
+  DestroyConsumeResult(extended_args.base.result);
+}
+
+TEST(PluginTracerTest, ConsumeDefaultsEstimatedSizeBytesToZeroForLegacyPlugin) {
+  static size_t observed_struct_size = 0;
+  static size_t observed_initial_size = 0;
+  observed_struct_size = 0;
+  observed_initial_size = 999;
+
+  PLUGIN_Profiler_Api api = CreateProfilerApi();
+  api.consume =
+      [](PLUGIN_Profiler_Consume_Args* args) -> PLUGIN_Profiler_Error* {
+    observed_struct_size = args->struct_size;
+    observed_initial_size = args->estimated_size_bytes;
+    return nullptr;
+  };
+
+  PluginTracer tracer(&api, MakeOptionsWithEstimatedSize(123456));
+  ASSERT_OK(tracer.Start());
+
+  ASSERT_OK_AND_ASSIGN(tsl::profiler::ConsumeResult result, tracer.Consume());
+  EXPECT_EQ(observed_struct_size, PLUGIN_Profiler_Consume_Args_STRUCT_SIZE);
+  EXPECT_EQ(observed_initial_size, 0);
+  EXPECT_EQ(result.estimated_size_bytes, 0);
+  EXPECT_OK(tracer.Stop());
+}
+
+class EmptyConsumeProfiler : public ProfilerInterface {
+ public:
+  absl::Status Start() override { return absl::OkStatus(); }
+  absl::Status Stop() override { return absl::OkStatus(); }
+  absl::Status CollectData(tensorflow::profiler::XSpace* space) override {
+    return absl::OkStatus();
+  }
+  absl::StatusOr<tsl::profiler::ConsumeResult> Consume() override {
+    return tsl::profiler::ConsumeResult{};
+  }
+};
+
+TEST(PluginTracerTest, ConsumeReturnsEmptyWithoutDestroyWhenInnerEmpty) {
+  static int destroy_calls = 0;
+  destroy_calls = 0;
+  PLUGIN_Profiler_Api api = CreateProfilerApi();
+  api.create = [](PLUGIN_Profiler_Create_Args* args) -> PLUGIN_Profiler_Error* {
+    auto profiler = std::make_unique<PLUGIN_Profiler>();
+    profiler->stopped = true;
+    profiler->impl = std::make_unique<EmptyConsumeProfiler>();
+    args->profiler = profiler.release();
+    return nullptr;
+  };
+  api.consume_result_destroy =
+      [](PLUGIN_Profiler_ConsumeResult_Destroy_Args* args) {
+        ++destroy_calls;
+        PLUGIN_Profiler_ConsumeResult_Destroy(args);
+      };
+
+  PluginTracer tracer(&api, ProfileOptions());
+  ASSERT_OK(tracer.Start());
+  ASSERT_OK_AND_ASSIGN(tsl::profiler::ConsumeResult result, tracer.Consume());
+  EXPECT_FALSE(result.data.has_value());
+  EXPECT_EQ(result.estimated_size_bytes, 0);
+  EXPECT_OK(tracer.Stop());
+  EXPECT_EQ(destroy_calls, 0);
+
+  constexpr size_t kCanary = 0x5A5A5A5AU;
+  PLUGIN_Profiler legacy_profiler{};
+  legacy_profiler.impl = std::make_unique<EmptyConsumeProfiler>();
+  PLUGIN_Profiler_Consume_Args legacy_args{};
+  legacy_args.struct_size =
+      PROFILER_STRUCT_SIZE(PLUGIN_Profiler_Consume_Args, result);
+  legacy_args.profiler = &legacy_profiler;
+  legacy_args.result =
+      reinterpret_cast<PLUGIN_Profiler_ConsumeResult*>(kCanary);
+  legacy_args.estimated_size_bytes = kCanary;
+  EXPECT_EQ(PLUGIN_Profiler_Consume(&legacy_args), nullptr);
+  EXPECT_EQ(legacy_args.result, nullptr);
+  EXPECT_EQ(legacy_args.estimated_size_bytes, kCanary);
+}
+
+TEST(PluginTracerTest, ConsumeRespectsStructSizeAndClearsOnNullOrError) {
+  constexpr size_t kCanary = 0x5A5A5A5AU;
+  EXPECT_EQ(PLUGIN_Profiler_Consume(nullptr), nullptr);
+
+  PLUGIN_Profiler profiler{};
+  profiler.impl =
+      std::make_unique<PluginTracerImpl>(MakeOptionsWithEstimatedSize(123456));
+
+  for (size_t legacy_size :
+       {static_cast<size_t>(
+            PROFILER_STRUCT_SIZE(PLUGIN_Profiler_Consume_Args, result)),
+        static_cast<size_t>(PLUGIN_Profiler_Consume_Args_STRUCT_SIZE) - 1}) {
+    SCOPED_TRACE(legacy_size);
+    PLUGIN_Profiler_Consume_Args args{};
+    args.struct_size = legacy_size;
+    args.profiler = &profiler;
+    args.estimated_size_bytes = kCanary;
+    EXPECT_EQ(PLUGIN_Profiler_Consume(&args), nullptr);
+    EXPECT_NE(args.result, nullptr);
+    EXPECT_EQ(args.estimated_size_bytes, kCanary);
+    DestroyConsumeResult(args.result);
+  }
+
+  PLUGIN_Profiler_Consume_Args null_args{};
+  null_args.struct_size = PLUGIN_Profiler_Consume_Args_STRUCT_SIZE;
+  null_args.estimated_size_bytes = kCanary;
+  EXPECT_EQ(PLUGIN_Profiler_Consume(&null_args), nullptr);
+  EXPECT_EQ(null_args.estimated_size_bytes, 0);
+
+  PLUGIN_Profiler failing_profiler{};
+  failing_profiler.impl = std::make_unique<FailingConsumeProfiler>();
+  PLUGIN_Profiler_Consume_Args error_args{};
+  error_args.struct_size = PLUGIN_Profiler_Consume_Args_STRUCT_SIZE;
+  error_args.profiler = &failing_profiler;
+  error_args.estimated_size_bytes = kCanary;
+  PLUGIN_Profiler_Error* error = PLUGIN_Profiler_Consume(&error_args);
+  ASSERT_NE(error, nullptr);
+  EXPECT_EQ(error->status.code(), absl::StatusCode::kInternal);
+  EXPECT_EQ(error_args.result, nullptr);
+  EXPECT_EQ(error_args.estimated_size_bytes, 0);
+
+  PLUGIN_Profiler_Error_Destroy_Args destroy_err{};
+  destroy_err.struct_size = PLUGIN_Profiler_Error_Destroy_Args_STRUCT_SIZE;
+  destroy_err.error = error;
+  PLUGIN_Profiler_Error_Destroy(&destroy_err);
+}
+
+}  // namespace
 
 }  // namespace profiler
 }  // namespace xla
