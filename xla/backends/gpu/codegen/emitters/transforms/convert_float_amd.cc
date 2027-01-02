@@ -23,6 +23,7 @@ limitations under the License.
 #include "absl/log/check.h"
 #include "absl/status/statusor.h"
 #include "google/protobuf/text_format.h"
+#include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/MathExtras.h"
@@ -479,8 +480,13 @@ struct RewriteFp8ExtFPattern : public Fp8OpRewritePattern<arith::ExtFOp> {
         isFp8(value.getType().getElementType()) ? "llvm.amdgcn.cvt.pk.f32.fp8"
                                                 : "llvm.amdgcn.cvt.pk.f32.bf8");
     mlir::Type result_ty = mlir::VectorType::get(2, f32_ty);
-    LLVM::FastmathFlagsAttr flags =
-        LLVM::FastmathFlagsAttr::get(b.getContext(), LLVM::FastmathFlags::ninf);
+    auto src_elem_ty =
+        mlir::cast<mlir::FloatType>(value.getType().getElementType());
+    LLVM::FastmathFlagsAttr flags = LLVM::FastmathFlagsAttr::get(
+        b.getContext(),
+        llvm::APFloat::semanticsHasInf(src_elem_ty.getFloatSemantics())
+            ? LLVM::FastmathFlags::none
+            : LLVM::FastmathFlags::ninf);
     for (size_t i = 0; i < num_elements / 2; i++) {
       mlir::Value chunk_pos = LLVM::ConstantOp::create(b, i32_ty, (2 * i) / 4);
       mlir::Value chunk = LLVM::ExtractElementOp::create(b, chunks, chunk_pos);
@@ -539,8 +545,12 @@ struct RewriteFp8ExtFPattern : public Fp8OpRewritePattern<arith::ExtFOp> {
     mlir::StringAttr cvtIntr =
         b.getStringAttr(isFp8(value.getType()) ? "llvm.amdgcn.cvt.f32.fp8"
                                                : "llvm.amdgcn.cvt.f32.bf8");
-    LLVM::FastmathFlagsAttr flags =
-        LLVM::FastmathFlagsAttr::get(b.getContext(), LLVM::FastmathFlags::ninf);
+    auto src_ty = mlir::cast<mlir::FloatType>(value.getType());
+    LLVM::FastmathFlagsAttr flags = LLVM::FastmathFlagsAttr::get(
+        b.getContext(),
+        llvm::APFloat::semanticsHasInf(src_ty.getFloatSemantics())
+            ? LLVM::FastmathFlags::none
+            : LLVM::FastmathFlags::ninf);
     LLVM::CallIntrinsicOp cvtOp =
         LLVM::CallIntrinsicOp::create(b, mlir::TypeRange{f32_ty}, cvtIntr,
                                       mlir::ValueRange{input, zero_cst}, flags);
