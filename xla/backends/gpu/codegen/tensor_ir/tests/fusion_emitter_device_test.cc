@@ -761,5 +761,155 @@ ENTRY main {
   EXPECT_TRUE(RunAndCompareNoHloPasses(kHloText, kExactMatch));
 }
 
+TEST_F(TensorIrEmitterTest, RightShiftArithmeticS16) {
+  constexpr absl::string_view kHloText = R"(
+fused_computation {
+  p0 = s16[2,8] parameter(0)
+  p1 = s16[2,8] parameter(1)
+  ROOT result = s16[2,8] shift-right-arithmetic(p0, p1)
+}
+
+ENTRY main {
+  p0 = s16[2,8] parameter(0)
+  p1 = s16[2,8] parameter(1)
+  ROOT fusion = s16[2,8] fusion(p0, p1), kind=kCustom, calls=fused_computation,
+    backend_config={"fusion_backend_config":{"kind":"__tensorir","tensor_ir_fusion_config":{}}}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  // HLO semantics: the shift amount is read as unsigned. A shift >= 16 or a
+  // negative shift yields -1 for a negative value and 0 otherwise. The shift
+  // fills with the sign bit and rounds toward negative infinity.
+  // Expected results:
+  //   row 0: 4660, -16384, -1, 0, -1, -1042, 1, -2
+  //   row 1: -1, 0, -1, 0, -1, 0, 0, -1
+  Literal input = LiteralUtil::CreateR2<int16_t>(
+      {// In-range shifts. Shift 0 is identity. Negative inputs tell an
+       // arithmetic shift from a logical one, and catch a lowering that
+       // zero-extends i16 to i32 before the shift (0x8000 >> 1 would give
+       // 0x4000). -3 >> 1 must give -2, not -1 (no rounding toward zero).
+       {0x1234, -32768, -32768, 32767, -1, /*0xBEEF=*/-16657, 0x4000, -3},
+       // Out-of-range shifts must saturate to -1 or 0. They catch masking with
+       // `s & 15` or `s & 31`, and signed compares of the shift amount.
+       {-1, 32767, /*0xBEEF=*/-16657, 0x1234, -32768, 0x1234, 32767,
+        /*0xFFFE=*/-2}});
+  Literal shifts = LiteralUtil::CreateR2<int16_t>(
+      {{0, 1, 15, 15, 1, 4, 14, 1}, {16, 16, 17, 32, -1, -32768, 32767, 15}});
+  EXPECT_TRUE(RunAndCompareNoHloPasses(std::move(module), {&input, &shifts},
+                                       kExactMatch));
+}
+
+TEST_F(TensorIrEmitterTest, RightShiftArithmeticU32) {
+  constexpr absl::string_view kHloText = R"(
+fused_computation {
+  p0 = u32[2,8] parameter(0)
+  p1 = u32[2,8] parameter(1)
+  ROOT result = u32[2,8] shift-right-arithmetic(p0, p1)
+}
+
+ENTRY main {
+  p0 = u32[2,8] parameter(0)
+  p1 = u32[2,8] parameter(1)
+  ROOT fusion = u32[2,8] fusion(p0, p1), kind=kCustom, calls=fused_computation,
+    backend_config={"fusion_backend_config":{"kind":"__tensorir","tensor_ir_fusion_config":{}}}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  // HLO semantics: the value is read as signed i32, so the shift fills with the
+  // top bit even for u32. A shift >= 32 yields 0xFFFFFFFF if the top bit is set
+  // and 0 otherwise.
+  // Expected results:
+  //   row 0: 0x12345678, 0xC0000000, 0xFFFFFFFF, 0, 0xFFFFFFFF, 0xFDEADBEE,
+  //          1, 0
+  //   row 1: 0xFFFFFFFF, 0, 0xFFFFFFFF, 0, 0xFFFFFFFF, 0, 0xFFFFFFFF, 1
+  Literal input = LiteralUtil::CreateR2<uint32_t>(
+      {// In-range shifts. Shift 0 is identity. Inputs with the top bit set
+       // catch a lowering that picks a logical shift because the type is
+       // unsigned (0x80000000 >> 1 would give 0x40000000).
+       {0x12345678u, 0x80000000u, 0x80000000u, 0x7FFFFFFFu, 0xFFFFFFFFu,
+        0xDEADBEEFu, 0x40000000u, 1u},
+       // Out-of-range shifts must saturate to 0xFFFFFFFF or 0. They catch
+       // `s & 31` masking, UB/poison from a raw ashr, and signed compares of
+       // the shift amount.
+       {0x80000000u, 0x7FFFFFFFu, 0xDEADBEEFu, 0x12345678u, 0xFFFFFFFFu,
+        0x12345678u, 0xC0000000u, 0x00000003u}});
+  Literal shifts = LiteralUtil::CreateR2<uint32_t>(
+      {{0u, 1u, 31u, 31u, 1u, 4u, 30u, 1u},
+       {32u, 32u, 33u, 64u, 0x80000000u, 0xFFFFFFFFu, 31u, 1u}});
+  EXPECT_TRUE(RunAndCompareNoHloPasses(std::move(module), {&input, &shifts},
+                                       kExactMatch));
+}
+
+TEST_F(TensorIrEmitterTest, RightShiftLogicalS16) {
+  constexpr absl::string_view kHloText = R"(
+fused_computation {
+  p0 = s16[2,8] parameter(0)
+  p1 = s16[2,8] parameter(1)
+  ROOT result = s16[2,8] shift-right-logical(p0, p1)
+}
+
+ENTRY main {
+  p0 = s16[2,8] parameter(0)
+  p1 = s16[2,8] parameter(1)
+  ROOT fusion = s16[2,8] fusion(p0, p1), kind=kCustom, calls=fused_computation,
+    backend_config={"fusion_backend_config":{"kind":"__tensorir","tensor_ir_fusion_config":{}}}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  // HLO semantics: the shift amount is read as unsigned, so a shift >= 16 and
+  // any negative shift yield 0. The shift fills with zeros, not sign bits.
+  // Expected results:
+  //   row 0: 4660, 16384, 1, 1, 32767, 1, 3054, 0
+  //   row 1: 0, 0, 0, 0, 0, 0, 1, 1
+  Literal input = LiteralUtil::CreateR2<int16_t>(
+      {// In-range shifts. Shift 0 is identity. Negative inputs tell a logical
+       // shift from an arithmetic one, and catch a lowering that sign-extends
+       // i16 to i32 before the shift (0x8000 >> 1 would give 0xC000).
+       {0x1234, -32768, -32768, -1, -1, 32767, /*0xBEEF=*/-16657, 1},
+       // Out-of-range shifts must give 0. They catch masking with `s & 15` or
+       // `s & 31`, a sign-extended i32 shift (-1 >> 16 would give -1), and
+       // signed compares of the shift amount (negative shifts).
+       {-1, -1, /*0xBEEF=*/-16657, -1, -32768, -1, /*0xFFFE=*/-2, 3}});
+  Literal shifts = LiteralUtil::CreateR2<int16_t>(
+      {{0, 1, 15, 15, 1, 14, 4, 1}, {16, 17, 32, -1, -32768, 32767, 15, 1}});
+  EXPECT_TRUE(RunAndCompareNoHloPasses(std::move(module), {&input, &shifts},
+                                       kExactMatch));
+}
+
+TEST_F(TensorIrEmitterTest, RightShiftLogicalU32) {
+  constexpr absl::string_view kHloText = R"(
+fused_computation {
+  p0 = u32[2,8] parameter(0)
+  p1 = u32[2,8] parameter(1)
+  ROOT result = u32[2,8] shift-right-logical(p0, p1)
+}
+
+ENTRY main {
+  p0 = u32[2,8] parameter(0)
+  p1 = u32[2,8] parameter(1)
+  ROOT fusion = u32[2,8] fusion(p0, p1), kind=kCustom, calls=fused_computation,
+    backend_config={"fusion_backend_config":{"kind":"__tensorir","tensor_ir_fusion_config":{}}}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  // Expected results (HLO semantics: shift >= bit width yields 0):
+  //   row 0: 0x12345678, 0x40000000, 1, 1, 0, 0x0DEADBEE, 0x7FFFFFFF, 0
+  //   row 1: 0, 0, 0, 0, 0, 0, 1, 1
+  Literal input = LiteralUtil::CreateR2<uint32_t>(
+      {// In-range shifts. Shift 0 is identity; inputs with the MSB set tell a
+       // logical shift (zero fill) from an arithmetic one (sign fill).
+       {0x12345678u, 0x80000000u, 0x80000000u, 0xFFFFFFFFu, 0u, 0xDEADBEEFu,
+        0xFFFFFFFFu, 1u},
+       // Out-of-range shifts must give 0. They catch `x >> (s & 31)` masking,
+       // UB/poison from a raw lshr, and signed compares of the shift amount.
+       {0xFFFFFFFFu, 0xFFFFFFFFu, 0xDEADBEEFu, 0xFFFFFFFFu, 0x80000000u,
+        0xFFFFFFFFu, 0x80000000u, 0x00000003u}});
+  Literal shifts = LiteralUtil::CreateR2<uint32_t>(
+      {{0u, 1u, 31u, 31u, 5u, 4u, 1u, 1u},
+       {32u, 33u, 64u, 0x80000000u, 0xFFFFFFFFu, 0x10000000u, 31u, 1u}});
+  EXPECT_TRUE(RunAndCompareNoHloPasses(std::move(module), {&input, &shifts},
+                                       kExactMatch));
+}
+
 }  // namespace
 }  // namespace xla::gpu
