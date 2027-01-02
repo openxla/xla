@@ -19,8 +19,8 @@ rocm_redist = {
     "rocm_latest_multiarch": struct(
         packages = [
             {
-                "url": "https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-multiarch-10.2.0.tar.gz",
-                "sha256": "6ac0b54de1a410b9727c37607c4c2cb6b4795c3db0a9b01393bccc8d8d01e87b",
+                "url": "https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-multiarch-10.1.0.tar.gz",
+                "sha256": "a95c72f0052168f2262365dff71c2259331721ad0a65da7957dc7d96ccb77021",
             },
         ],
         required_softlinks = [],
