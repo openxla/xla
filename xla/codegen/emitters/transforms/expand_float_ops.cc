@@ -467,7 +467,8 @@ Value EmitFloatConversion(Value value, mlir::FloatType to_ty,
       Val from_has_leading_one =
           from_has_zero ? biased_from_exp != 0 : cst(i32_ty, 1);
       Val from_has_leading_one_i32 = convert_int(i32_ty, from_has_leading_one);
-      from_has_leading_one = convert_int(from_int_ty, from_has_leading_one);
+      mlir::Type from_bits_ty = from_bits.value().getType();
+      from_has_leading_one = convert_int(from_bits_ty, from_has_leading_one);
       Val exponent_shift_i32 =
           (from_has_leading_one_i32 - biased_to_exp) - digit_shift;
       // Insert the implicit leading 1 bit on the mantissa for normalized
@@ -479,7 +480,8 @@ Value EmitFloatConversion(Value value, mlir::FloatType to_ty,
       // otherwise the lower precision bits may already be lost.  There is
       // an edge-case where rounding to a normalized value would normally
       // round down, but for a subnormal, we need to round up.
-      Val exponent_shift_from_ty = convert_int(from_int_ty, exponent_shift_i32);
+      Val exponent_shift_from_ty =
+          convert_int(from_bits_ty, exponent_shift_i32);
       Val exponent_shift_to_ty = convert_int(to_int_ty, exponent_shift_i32);
       Val positive_bits = convert_int(
           to_int_ty,
@@ -511,13 +513,6 @@ Value EmitFloatConversion(Value value, mlir::FloatType to_ty,
       // Converting a negative non-zero number to an unsigned type results in
       // NaN. Negative zero maps to to_zero (zero if supported, otherwise NaN).
       input_is_nan = (from_sign_bit & (from_bits != 0)) | input_is_nan;
-    } else if (IsFNUZ(to_ty)) {
-      // Clear the sign bit if the result is zero (the output has no negative
-      // zero). Handle the edge case when the input is zero and the result is
-      // not.
-      Val result_is_non_zero =
-          (digit_shift > 0 ? from_bits : Val{result, &b}) != 0;
-      from_sign_bit = from_sign_bit & result_is_non_zero;
     } else if (IsFNUZ(from_ty)) {
       // Clear the sign bit if the input is NaN (it's positive but encoded as
       // negative 0).
@@ -530,6 +525,12 @@ Value EmitFloatConversion(Value value, mlir::FloatType to_ty,
   }
   result = SelectOp::create(b, result_is_inf, to_inf, result);
   result = SelectOp::create(b, input_is_nan, to_nan, result);
+
+  if (from_signed && to_signed && IsFNUZ(to_ty)) {
+    // Clear the sign bit if the result is zero (the output has no negative
+    // zero).
+    from_sign_bit = from_sign_bit & (Val{result, &b} != 0);
+  }
 
   // Insert sign bit.
   if (from_signed && to_signed) {
@@ -608,6 +609,11 @@ struct RewriteF8Cst : public mlir::OpRewritePattern<ma::CmpFOp> {
     llvm::APFloat rhs_cst(rhs.getType().getFloatSemantics());
     if (op.getPredicate() == ma::CmpFPredicate::UNE &&
         mlir::matchPattern(rhs, mlir::m_ConstantFloat(&rhs_cst))) {
+      if (rhs_cst.isNaN()) {
+        rewriter.replaceOpWithNewOp<ma::ConstantOp>(op,
+                                                    rewriter.getBoolAttr(true));
+        return mlir::success();
+      }
       mlir::Type int_ty = rewriter.getIntegerType(lhs.getType().getWidth());
       Val int_value{ma::BitcastOp::create(b, int_ty, lhs), &b};
       int64_t constant = rhs_cst.bitcastToAPInt().getZExtValue();
@@ -654,15 +660,22 @@ struct RewriteAbsFPattern : public mlir::OpRewritePattern<mlir::math::AbsFOp> {
     // If type is unsigned, the operation is a no-op.
     if (!llvm::APFloat::semanticsHasSignedRepr(
             src.getType().getFloatSemantics())) {
-      rewriter.replaceAllOpUsesWith(op, op.getOperand());
+      rewriter.replaceOp(op, op.getOperand());
       return mlir::success();
     }
 
     mlir::ImplicitLocOpBuilder b(op.getLoc(), rewriter);
     mlir::Type i_ty = rewriter.getIntegerType(src.getType().getWidth());
     Val value{ma::BitcastOp::create(b, i_ty, src), &b};
-    int64_t mask = (1ull << (src.getType().getWidth() - 1)) - 1;
-    value = value & mask;
+    int64_t sign_bit = 1ull << (src.getType().getWidth() - 1);
+    Val masked = value & (sign_bit - 1);
+    if (IsFNUZ(src.getType())) {
+      // In FNUZ formats, 0x80 encodes NaN rather than -0.0; preserve it.
+      value = Val{ma::SelectOp::create(b, value == sign_bit, value, masked),
+                  &b};
+    } else {
+      value = masked;
+    }
     rewriter.replaceOpWithNewOp<ma::BitcastOp>(op, src.getType(), value);
     return mlir::success();
   }

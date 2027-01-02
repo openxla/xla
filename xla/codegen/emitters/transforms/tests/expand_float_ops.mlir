@@ -265,6 +265,9 @@ module {
 // CHECK-LABEL: @e8m0_abs
 // CHECK-NOT: math.absf
 // CHECK: return %arg0
+// CHECK-NO-F8-LABEL: @e8m0_abs
+// CHECK-NO-F8-NOT: math.absf
+// CHECK-NO-F8: return %arg0
 
 // -----
 
@@ -416,3 +419,69 @@ module {
 // CHECK-NOT: arith.truncf
 // CHECK-NO-F8-LABEL: @f8_to_f4
 // CHECK-NO-F8-NOT: arith.truncf
+
+// -----
+
+module {
+  func.func @f6e3m2_to_f4(%arg0: f6E3M2FN) -> f4E2M1FN {
+    %ret = arith.truncf %arg0 : f6E3M2FN to f4E2M1FN
+    return %ret : f4E2M1FN
+  }
+}
+
+// CHECK-LABEL: @f6e3m2_to_f4
+// CHECK-NOT: arith.truncf
+// CHECK: arith.bitcast {{.*}} : i4 to f4E2M1FN
+// CHECK-NO-F8-LABEL: @f6e3m2_to_f4
+// CHECK-NO-F8-NOT: arith.truncf
+
+// -----
+
+module {
+  func.func @neg_zero_to_fnuz() -> (i8, i8) {
+    %f6_nz = arith.constant -0.0 : f6E2M3FN
+    %f16_nz = arith.constant -0.0 : f16
+    %e0 = arith.extf %f6_nz : f6E2M3FN to f8E5M2FNUZ
+    %e1 = arith.truncf %f16_nz : f16 to f8E5M2FNUZ
+    %b0 = arith.bitcast %e0 : f8E5M2FNUZ to i8
+    %b1 = arith.bitcast %e1 : f8E5M2FNUZ to i8
+    return %b0, %b1 : i8, i8
+  }
+}
+
+// CHECK-LABEL: @neg_zero_to_fnuz
+// CHECK: %[[C0:.*]] = arith.constant 0 : i8
+// CHECK: return %[[C0]], %[[C0]] : i8, i8
+// CHECK-NO-F8-LABEL: @neg_zero_to_fnuz
+// CHECK-NO-F8: %[[C0:.*]] = arith.constant 0 : i8
+// CHECK-NO-F8: arith.truncf {{.*}} : f16 to f8E5M2FNUZ
+
+// -----
+
+module {
+  func.func @fnuz_abs_preserves_nan() -> i8 {
+    %nan_bits = arith.constant -128 : i8
+    %nan = arith.bitcast %nan_bits : i8 to f8E4M3FNUZ
+    %abs = math.absf %nan : f8E4M3FNUZ
+    %ret = arith.bitcast %abs : f8E4M3FNUZ to i8
+    return %ret : i8
+  }
+}
+
+// CHECK-LABEL: @fnuz_abs_preserves_nan
+// CHECK: %[[NAN:.*]] = arith.constant -128 : i8
+// CHECK: return %[[NAN]] : i8
+
+// -----
+
+module {
+  func.func @f8_cmpf_une_nan(%arg0: f8E5M2) -> i1 {
+    %nan = arith.constant 0x7F : f8E5M2
+    %ret = arith.cmpf une, %arg0, %nan : f8E5M2
+    return %ret : i1
+  }
+}
+
+// CHECK-LABEL: @f8_cmpf_une_nan
+// CHECK: %[[TRUE:.*]] = arith.constant true
+// CHECK: return %[[TRUE]] : i1
