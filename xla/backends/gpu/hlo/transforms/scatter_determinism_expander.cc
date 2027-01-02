@@ -685,6 +685,24 @@ std::vector<int64_t> ComputeFullIndexToOperandDims(
   return full_index_to_operand_dims;
 }
 
+// Returns an upper bound on the flattened indices into `operand_shape`, which
+// also bounds the operand dimensions and element count. An out-of-bound index
+// is replaced with its operand dimension, and a window offset below the
+// dimension is added to it unless the dimension is inserted.
+static int64_t MaxFlattenedIndex(const Shape& operand_shape,
+                                 const ScatterDimensionNumbers& dim_numbers) {
+  int64_t max_flattened_index = 0;
+  int64_t stride = 1;
+  for (int64_t i = operand_shape.dimensions().size() - 1; i >= 0; --i) {
+    int64_t dim = operand_shape.dimensions(i);
+    bool inserted =
+        absl::c_linear_search(dim_numbers.inserted_window_dims(), i);
+    max_flattened_index += (inserted ? dim : 2 * dim - 1) * stride;
+    stride *= dim;
+  }
+  return max_flattened_index;
+}
+
 absl::StatusOr<HloInstruction*> ScatterDeterminismExpander::ExpandInstruction(
     HloInstruction* inst) {
   auto* scatter = Cast<HloScatterInstruction>(inst);
@@ -734,6 +752,16 @@ absl::StatusOr<HloInstruction*> ScatterDeterminismExpander::ExpandInstruction(
   }
   CHECK_GT(scatter_indices->shape().dimensions().size(), 1);
   bool has_scalar_indices = scatter_indices->shape().dimensions(1) == 1;
+
+  // Bounds and flattened indices are computed in the indices' type, so use S64
+  // indices if they could wrap in S32.
+  if (scatter_indices->shape().element_type() == S32 &&
+      !IsInt32(MaxFlattenedIndex(scatter_operands[0]->shape(), dim_numbers))) {
+    scatter_indices =
+        scatter->parent()->AddInstruction(HloInstruction::CreateConvert(
+            ShapeUtil::ChangeElementType(scatter_indices->shape(), S64),
+            scatter_indices));
+  }
 
   // Canonicalize the updates, after which the size of their most-major
   // dimensions must be same as the while loop trip count.
