@@ -565,3 +565,58 @@ func.func @copy_slice_mixed_dynamic(
 // CHECK:         %[[IDX:.*]] = xla.apply_indexing #{{.*}}(%[[I]], %[[J]])
 // CHECK:         %[[OUT:.*]] = xla.copy_slice %[[SRC]][%[[I]], %[[J]]] into %[[DST]][%[[IDX]]] count(2) : tensor<?x4xf32> into tensor<8xf32>
 // CHECK:         return %[[OUT]] : tensor<8xf32>
+
+// -----
+
+#perm_d0 = affine_map<(d0, d1) -> (d0)>
+func.func @vector_transfer_read_layout(
+    %arg0: tensor<2x3xf32, dense<[0, 1]> : tensor<2xi64>>,
+    %i: index, %j: index) -> vector<2xf32> {
+  %cst = arith.constant 0.0 : f32
+  %v = vector.transfer_read %arg0[%i, %j], %cst
+      {in_bounds = [true], permutation_map = #perm_d0}
+      : tensor<2x3xf32, dense<[0, 1]> : tensor<2xi64>>, vector<2xf32>
+  func.return %v : vector<2xf32>
+}
+// CHECK: #[[$MAP:.+]] = #xla.indexing_map<"(d0, d1) -> (d1 * 2 + d0), domain: d0 in [0, 1], d1 in [0, 2]">
+// CHECK-LABEL: func.func @vector_transfer_read_layout(
+// CHECK-SAME:      %[[SRC:.*]]: tensor<6xf32>,
+// CHECK-SAME:      %[[I:.*]]: index, %[[J:.*]]: index) -> vector<2xf32> {
+// CHECK:         %[[INDEX:.*]] = xla.apply_indexing #[[$MAP]](%[[I]], %[[J]])
+// CHECK:         vector.transfer_read %[[SRC]][%[[INDEX]]]
+
+// -----
+
+#perm_d0 = affine_map<(d0, d1) -> (d0)>
+func.func @vector_transfer_read_non_contiguous(
+    %arg0: tensor<2x3xf32>, %i: index, %j: index) -> vector<2xf32> {
+  %cst = arith.constant 0.0 : f32
+  %v = vector.transfer_read %arg0[%i, %j], %cst
+      {in_bounds = [true], permutation_map = #perm_d0}
+      : tensor<2x3xf32>, vector<2xf32>
+  func.return %v : vector<2xf32>
+}
+// CHECK: FlattenTensorsPass failed to converge
+
+// -----
+
+func.func @vector_transfer_read_out_of_bounds(
+    %arg0: tensor<2x3xf32>, %i: index, %j: index) -> vector<2xf32> {
+  %cst = arith.constant 0.0 : f32
+  %v = vector.transfer_read %arg0[%i, %j], %cst {in_bounds = [false]}
+      : tensor<2x3xf32>, vector<2xf32>
+  func.return %v : vector<2xf32>
+}
+// CHECK: FlattenTensorsPass failed to converge
+
+// -----
+
+func.func @vector_transfer_read_masked(
+    %arg0: tensor<2x3xf32>, %i: index, %j: index, %mask: vector<2xi1>)
+    -> vector<2xf32> {
+  %cst = arith.constant 0.0 : f32
+  %v = vector.transfer_read %arg0[%i, %j], %cst, %mask {in_bounds = [true]}
+      : tensor<2x3xf32>, vector<2xf32>
+  func.return %v : vector<2xf32>
+}
+// CHECK: FlattenTensorsPass failed to converge

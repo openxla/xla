@@ -30,6 +30,7 @@ limitations under the License.
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
+#include "mlir/IR/AffineExpr.h"
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -296,6 +297,14 @@ struct RewriteVectorTransferRead : OpRewritePattern<mv::TransferReadOp> {
     if (vector_type.getRank() != 1) {
       return rewriter.notifyMatchFailure(op, "the vector should be 1D");
     }
+    if (op.getMask()) {
+      return rewriter.notifyMatchFailure(
+          op, "masked transfer_read is not supported");
+    }
+    if (!op.isDimInBounds(0)) {
+      return rewriter.notifyMatchFailure(
+          op, "out-of-bounds transfer_read cannot be flattened");
+    }
     auto tensor = op.getBase();
     auto tensor_type = mlir::dyn_cast<RankedTensorType>(tensor.getType());
     if (!tensor_type || !tensor_type.hasStaticShape() ||
@@ -303,9 +312,23 @@ struct RewriteVectorTransferRead : OpRewritePattern<mv::TransferReadOp> {
       return rewriter.notifyMatchFailure(
           op, "the source is not a multi-dimensional static tensor");
     }
+    int64_t minor_dim = tensor_type.getRank() - 1;
+    if (Attribute encoding = tensor_type.getEncoding()) {
+      auto layout = mlir::dyn_cast<mlir::DenseElementsAttr>(encoding);
+      if (!layout || layout.empty()) {
+        return rewriter.notifyMatchFailure(op, "unsupported tensor encoding");
+      }
+      minor_dim = *layout.getValues<int64_t>().begin();
+    }
+    auto dim_expr =
+        mlir::dyn_cast<mlir::AffineDimExpr>(op.getPermutationMap().getResult(0));
+    if (!dim_expr || dim_expr.getPosition() != minor_dim) {
+      return rewriter.notifyMatchFailure(
+          op, "transfer_read does not read along the minor-most dimension");
+    }
     auto loc = op.getLoc();
-    auto linear_index =
-        LinearizeIndex(loc, tensor_type, op.getIndices(), rewriter);
+    auto linear_index = LinearizeIndex(loc, tensor_type, op.getIndices(),
+                                       rewriter, tensor_type.getEncoding());
     auto tensor_1D = UnrealizedConversionCastOp::create(
                          rewriter, loc, GetFlattenedType(tensor_type), tensor)
                          .getResult(0);
