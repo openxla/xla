@@ -20,7 +20,9 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/functional/any_invocable.h"
@@ -147,6 +149,47 @@ bool IsFreshRaggedAllToAllOutputBuffer(const HloInstruction* instruction) {
          MayBeFreshRaggedAllToAllOutputBuffer(user, 1);
 }
 
+// Canonicalizes frontend attributes affecting semantics or lowering, excluding
+// CSE eligibility and collective grouping hints.
+std::string CseAttrs(const HloInstruction* instruction) {
+  FrontendAttributes attributes = instruction->frontend_attributes();
+  attributes.mutable_map()->erase(kXlaCseSafeZeroOperandAttr);
+  attributes.mutable_map()->erase(kCollectiveGroupKeyAttr);
+  return attributes.map().empty() ? "" : FrontendAttributesToString(attributes);
+}
+
+// Checks structural equality and canonicalized frontend_attributes in post
+// order across reachable subcomputations iteratively.
+bool SameCseComp(const HloComputation* a, const HloComputation* b) {
+  if (a == b) {
+    return true;
+  }
+  using CompPair = std::pair<const HloComputation*, const HloComputation*>;
+  std::vector<CompPair> worklist = {{a, b}};
+  absl::flat_hash_set<CompPair> visited = {{a, b}};
+  auto enqueue = [&](const HloComputation* lhs, const HloComputation* rhs) {
+    if (lhs != rhs && visited.insert({lhs, rhs}).second) {
+      worklist.push_back({lhs, rhs});
+    }
+    return true;
+  };
+  auto same_attrs = [](const HloInstruction* u, const HloInstruction* v) {
+    return CseAttrs(u) == CseAttrs(v);
+  };
+  while (!worklist.empty()) {
+    auto [lhs, rhs] = worklist.back();
+    worklist.pop_back();
+    if (!lhs->Equal(*rhs, /*is_layout_sensitive=*/true, enqueue) ||
+        !absl::c_equal(
+            lhs->MakeInstructionPostOrderFrom(*lhs->root_instruction()),
+            rhs->MakeInstructionPostOrderFrom(*rhs->root_instruction()),
+            same_attrs)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // This differs from "normal" HLO Instruction hashing because it takes the
 // operands of an instruction into account. For the purposes of CSEs, two
 // instructions that have different operands are never equivalent, so
@@ -179,6 +222,7 @@ struct CseKey {
       return H::combine(std::move(h), result_accuracy.mode());
     };
     h = result_accuracy_hash(std::move(h), instruction->result_accuracy());
+    h = H::combine(std::move(h), CseAttrs(instruction));
 
     // Hash operands, ignoring operand order on commutative ops.
     if (hash_operands) {
@@ -364,17 +408,15 @@ absl::StatusOr<bool> HloCSE::RunOnComputation(HloComputation* computation) {
     if (a->opcode() != b->opcode() || a->opcode() != HloOpcode::kIota) {
       return false;
     }
-    return a->dimensions(0) == b->dimensions(0) && eq_shapes();
-  };
-  const auto eq_computations = [](const HloComputation* lhs,
-                                  const HloComputation* rhs) {
-    return *lhs == *rhs;
+    return a->dimensions(0) == b->dimensions(0) && eq_shapes() &&
+           CseAttrs(a) == CseAttrs(b);
   };
 
   auto cse_equal = [&](const CseKey& lhs, const CseKey& rhs) {
     return lhs.hlo->IdenticalIgnoringCommutativeOperandOrder(
-        *rhs.hlo, eq_instructions, eq_computations, is_layout_sensitive_,
-        /*sharding_sensitive=*/true);
+               *rhs.hlo, eq_instructions, SameCseComp, is_layout_sensitive_,
+               /*sharding_sensitive=*/true) &&
+           CseAttrs(lhs.hlo) == CseAttrs(rhs.hlo);
   };
 
   // HLO instructions are grouped into equivalency classes by using the

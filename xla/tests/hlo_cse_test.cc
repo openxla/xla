@@ -646,6 +646,102 @@ ENTRY %entry {
   EXPECT_FALSE(cse.Run(module.get()).value());
 }
 
+TEST_F(HloCseTest, FrontendAttributesPreventCseExceptIgnorableHints) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule frontend_attributes_cse_module
+
+sum_f32 {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT res = f32[] add(lhs, rhs)
+}
+
+fused_plain {
+  p0 = bf16[8] parameter(0)
+  p1 = bf16[8] parameter(1)
+  n = bf16[8] negate(p0)
+  ROOT r = bf16[8] add(n, p1)
+}
+
+fused_strict_0 {
+  p0 = bf16[8] parameter(0)
+  p1 = bf16[8] parameter(1)
+  n = bf16[8] negate(p0), frontend_attributes={allow_excess_precision="false"}
+  ROOT r = bf16[8] add(n, p1)
+}
+
+fused_strict_1 {
+  p0 = bf16[8] parameter(0)
+  p1 = bf16[8] parameter(1)
+  n = bf16[8] negate(p0), frontend_attributes={allow_excess_precision="false"}
+  ROOT r = bf16[8] add(n, p1)
+}
+
+nested_call_plain {
+  p0 = bf16[8] parameter(0)
+  p1 = bf16[8] parameter(1)
+  c0 = bf16[8] call(p0, p1), to_apply=fused_plain
+  c1 = bf16[8] call(p0, p1), to_apply=fused_plain
+  ROOT r = bf16[8] add(c0, c1)
+}
+
+nested_call_strict_0 {
+  p0 = bf16[8] parameter(0)
+  p1 = bf16[8] parameter(1)
+  c0 = bf16[8] call(p0, p1), to_apply=fused_strict_0
+  c1 = bf16[8] call(p0, p1), to_apply=fused_strict_0
+  ROOT r = bf16[8] add(c0, c1)
+}
+
+nested_call_strict_1 {
+  p0 = bf16[8] parameter(0)
+  p1 = bf16[8] parameter(1)
+  c0 = bf16[8] call(p0, p1), to_apply=fused_strict_1
+  c1 = bf16[8] call(p0, p1), to_apply=fused_strict_1
+  ROOT r = bf16[8] add(c0, c1)
+}
+
+ENTRY main {
+  a = bf16[8] parameter(0)
+  b = bf16[8] parameter(1)
+  c = f32[8] parameter(2)
+  add_plain = bf16[8] add(a, b)
+  add_strict_0 = bf16[8] add(a, b), frontend_attributes={allow_excess_precision="false",k="v"}
+  add_strict_1 = bf16[8] add(a, b), frontend_attributes={k="v",allow_excess_precision="false"}
+  add_true = bf16[8] add(a, b), frontend_attributes={allow_excess_precision="true",k="v"}
+  fus_plain = bf16[8] fusion(a, b), kind=kLoop, calls=fused_plain
+  fus_strict_0 = bf16[8] fusion(a, b), kind=kLoop, calls=fused_strict_0
+  fus_strict_1 = bf16[8] fusion(a, b), kind=kLoop, calls=fused_strict_1
+  ar_g0 = f32[8] all-reduce(c), replica_groups={}, to_apply=sum_f32, frontend_attributes={collective_group_key="g0"}
+  ar_g1 = f32[8] all-reduce(c), replica_groups={}, to_apply=sum_f32, frontend_attributes={collective_group_key="g1"}
+  iota_plain = bf16[8] iota(), iota_dimension=0
+  iota_strict = bf16[8] iota(), iota_dimension=0, frontend_attributes={allow_excess_precision="false"}
+  iotas_sum = bf16[8] add(iota_plain, iota_strict)
+  call_plain = bf16[8] call(a, b), to_apply=nested_call_plain
+  call_strict_0 = bf16[8] call(a, b), to_apply=nested_call_strict_0
+  call_strict_1 = bf16[8] call(a, b), to_apply=nested_call_strict_1
+  ROOT out = (bf16[8], bf16[8], bf16[8], bf16[8], bf16[8], bf16[8], bf16[8], f32[8], f32[8], bf16[8], bf16[8], bf16[8], bf16[8]) tuple(add_plain, add_strict_0, add_strict_1, add_true, fus_plain, fus_strict_0, fus_strict_1, ar_g0, ar_g1, iotas_sum, call_plain, call_strict_0, call_strict_1)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloCSE cse(/*is_layout_sensitive=*/false);
+  EXPECT_THAT(cse.Run(module.get()), absl_testing::IsOkAndHolds(true));
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_EQ(root->operand_count(), 13);
+  EXPECT_EQ(root->operand(1), root->operand(2));
+  EXPECT_NE(root->operand(0), root->operand(1));
+  EXPECT_NE(root->operand(0), root->operand(3));
+  EXPECT_NE(root->operand(1), root->operand(3));
+  EXPECT_EQ(root->operand(5), root->operand(6));
+  EXPECT_NE(root->operand(4), root->operand(5));
+  EXPECT_EQ(root->operand(7), root->operand(8));
+  EXPECT_NE(root->operand(9)->operand(0), root->operand(9)->operand(1));
+  EXPECT_EQ(root->operand(11), root->operand(12));
+  EXPECT_NE(root->operand(10), root->operand(11));
+}
+
 TEST_F(HloCseTest, DoNotCombineCallsToImpureFunctions) {
   // Test that two calls to an impure function are not commoned. RNG
   // is the source of the impurity.
