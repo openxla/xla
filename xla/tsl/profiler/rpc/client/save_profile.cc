@@ -15,6 +15,9 @@ limitations under the License.
 
 #include "xla/tsl/profiler/rpc/client/save_profile.h"
 
+#include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <ostream>
 #include <sstream>
@@ -143,6 +146,112 @@ absl::Status GetOrCreateRunDir(const std::string& repository_root,
   ABSL_RETURN_IF_ERROR(Env::Default()->RecursivelyCreateDir(*run_dir));
   return absl::OkStatus();
 }
+
+bool WriteBoundedDiagnostics(
+    const tsl::protobuf::RepeatedPtrField<std::string>& hostnames,
+    const std::vector<std::string>& errors,
+    const tsl::protobuf::RepeatedPtrField<std::string>& warnings,
+    size_t max_chunk_bytes,
+    riegeli::RecordWriter<riegeli::FdWriter<>>& writer) {
+  if (hostnames.empty() && errors.empty() && warnings.empty()) {
+    return true;
+  }
+  tensorflow::profiler::XSpace full;
+  *full.mutable_hostnames() = hostnames;
+  for (const std::string& error : errors) {
+    full.add_errors(error);
+  }
+  *full.mutable_warnings() = warnings;
+  if (full.ByteSizeLong() <= max_chunk_bytes) {
+    return writer.WriteRecord(full);
+  }
+
+  // Fit hostnames first, then a truncation marker, then as many errors and
+  // warnings as fit within `max_chunk_bytes`.
+  constexpr absl::string_view kTruncatedError =
+      "Some trace diagnostics were truncated to fit chunk limit.";
+  tensorflow::profiler::XSpace bounded;
+  for (const std::string& hostname : hostnames) {
+    bounded.add_hostnames(hostname);
+    if (bounded.ByteSizeLong() > max_chunk_bytes) {
+      bounded.mutable_hostnames()->RemoveLast();
+      break;
+    }
+  }
+  bounded.add_errors(kTruncatedError);
+  if (bounded.ByteSizeLong() > max_chunk_bytes) {
+    bounded.mutable_errors()->RemoveLast();
+    LOG(WARNING) << "Diagnostics truncation marker dropped because "
+                    "max_chunk_bytes="
+                 << max_chunk_bytes << " is too small.";
+  }
+  for (const std::string& error : errors) {
+    bounded.add_errors(error);
+    if (bounded.ByteSizeLong() > max_chunk_bytes) {
+      bounded.mutable_errors()->RemoveLast();
+      break;
+    }
+  }
+  for (const std::string& warning : warnings) {
+    bounded.add_warnings(warning);
+    if (bounded.ByteSizeLong() > max_chunk_bytes) {
+      bounded.mutable_warnings()->RemoveLast();
+      break;
+    }
+  }
+  if (bounded.hostnames().empty() && bounded.errors().empty() &&
+      bounded.warnings().empty()) {
+    LOG(WARNING) << "Dropping entire diagnostics record (" << errors.size()
+                 << " errors, " << warnings.size()
+                 << " warnings) because max_chunk_bytes=" << max_chunk_bytes
+                 << " is too small.";
+    return true;
+  }
+  return writer.WriteRecord(bounded);
+}
+
+bool WriteXSpaceWithinLimit(
+    const tensorflow::profiler::XSpace& xspace, size_t max_chunk_bytes,
+    riegeli::RecordWriter<riegeli::FdWriter<>>& writer) {
+  if (xspace.ByteSizeLong() <= max_chunk_bytes) {
+    return writer.WriteRecord(xspace);
+  }
+  std::vector<std::string> initial_errors(xspace.errors().begin(),
+                                          xspace.errors().end());
+  // Write metadata before planes so streaming readers see hostnames first.
+  if (!WriteBoundedDiagnostics(xspace.hostnames(), initial_errors,
+                               xspace.warnings(), max_chunk_bytes, writer)) {
+    return false;
+  }
+
+  std::vector<std::string> dropped_errors;
+  for (const tensorflow::profiler::XPlane& plane : xspace.planes()) {
+    const size_t raw_plane_bytes = plane.ByteSizeLong();
+    if (raw_plane_bytes > max_chunk_bytes) {
+      dropped_errors.push_back(absl::StrCat(
+          "Dropped oversized XPlane '", plane.name(), "' (", raw_plane_bytes,
+          " bytes exceeds ", max_chunk_bytes, "-byte limit)."));
+      continue;
+    }
+    tensorflow::profiler::XSpace single_plane;
+    *single_plane.add_planes() = plane;
+    const size_t plane_bytes = single_plane.ByteSizeLong();
+    if (plane_bytes > max_chunk_bytes) {
+      dropped_errors.push_back(absl::StrCat(
+          "Dropped oversized XPlane '", plane.name(), "' (", plane_bytes,
+          " bytes exceeds ", max_chunk_bytes, "-byte limit)."));
+      continue;
+    }
+    if (!writer.WriteRecord(single_plane)) {
+      return false;
+    }
+  }
+  if (!dropped_errors.empty()) {
+    return WriteBoundedDiagnostics(xspace.hostnames(), dropped_errors,
+                                   /*warnings=*/{}, max_chunk_bytes, writer);
+  }
+  return true;
+}
 }  // namespace
 
 std::string GetTensorBoardProfilePluginDir(const std::string& logdir) {
@@ -211,9 +320,14 @@ absl::Status SaveXSpace(const std::string& repository_root,
 absl::Status SaveXSpaceChunks(
     absl::string_view repository_root, absl::string_view run,
     absl::string_view host,
-    const std::vector<tensorflow::profiler::XSpace>& xspaces) {
+    const std::vector<tensorflow::profiler::XSpace>& xspaces,
+    size_t max_chunk_bytes) {
   if (xspaces.empty()) {
     return absl::OkStatus();
+  }
+  constexpr size_t kMaxProtoBytes = std::numeric_limits<int32_t>::max();
+  if (max_chunk_bytes > kMaxProtoBytes) {
+    max_chunk_bytes = kMaxProtoBytes;
   }
 
   std::string log_dir = ProfilerJoinPath(repository_root, run);
@@ -263,7 +377,7 @@ absl::Status SaveXSpaceChunks(
             << (plane_names.empty()
                     ? ""
                     : absl::StrCat(" [Planes: ", plane_names, "]"));
-    if (!writer.WriteRecord(xspace)) {
+    if (!WriteXSpaceWithinLimit(xspace, max_chunk_bytes, writer)) {
       break;
     }
   }

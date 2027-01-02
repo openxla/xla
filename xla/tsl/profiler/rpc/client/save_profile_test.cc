@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -43,6 +44,7 @@ namespace {
 using ::absl_testing::IsOk;
 using ::tensorflow::profiler::XSpace;
 using ::testing::ElementsAre;
+using ::testing::HasSubstr;
 using ::testing::Not;
 using ::tsl::proto_testing::EqualsProto;
 using ::tsl::proto_testing::ParseTextProtoOrDie;
@@ -179,6 +181,144 @@ TEST(SaveProfileTest, SaveXSpaceChunksFailurePropagation) {
   std::vector<XSpace> spaces = {space};
 
   EXPECT_THAT(SaveXSpaceChunks(invalid_dir, run, host, spaces), Not(IsOk()));
+}
+
+TEST(SaveProfileTest,
+     SaveXSpaceChunksSplitsOversizedXSpaceAndDropsOversizedPlane) {
+  std::string temp_dir = testing::TmpDir();
+  std::string run = "test_run_oversized_split";
+  std::string host = "test_host_oversized_split";
+
+  XSpace oversized;
+  oversized.add_hostnames("host1");
+  oversized.add_warnings("kept_warning");
+  auto add_plane = [&](const std::string& name, size_t payload_bytes) {
+    tensorflow::profiler::XPlane* plane = oversized.add_planes();
+    plane->set_name(name);
+    (*plane->mutable_event_metadata())[1].set_name(
+        std::string(payload_bytes, 'x'));
+  };
+  add_plane("plane_a", 260);
+  add_plane("plane_huge", 700);
+  add_plane("plane_b", 260);
+
+  ASSERT_OK(SaveXSpaceChunks(temp_dir, run, host, {oversized},
+                             /*max_chunk_bytes=*/512));
+
+  std::string file_path =
+      io::JoinPath(temp_dir, run, "test_host_oversized_split.xplane.riegeli");
+  riegeli::RecordReader<riegeli::FdReader<>> reader{
+      riegeli::FdReader<>(file_path)};
+  std::vector<XSpace> records;
+  XSpace record;
+  while (reader.ReadRecord(record)) {
+    records.push_back(std::move(record));
+    record.Clear();
+  }
+  ASSERT_OK(reader.status());
+  EXPECT_TRUE(reader.Close());
+
+  ASSERT_EQ(records.size(), 4);
+  EXPECT_TRUE(records[0].planes().empty());
+  EXPECT_THAT(records[0].hostnames(), ElementsAre("host1"));
+  EXPECT_THAT(records[0].warnings(), ElementsAre("kept_warning"));
+  EXPECT_TRUE(records[0].errors().empty());
+  ASSERT_EQ(records[1].planes_size(), 1);
+  EXPECT_EQ(records[1].planes(0).name(), "plane_a");
+  ASSERT_EQ(records[2].planes_size(), 1);
+  EXPECT_EQ(records[2].planes(0).name(), "plane_b");
+  EXPECT_TRUE(records[3].planes().empty());
+  EXPECT_THAT(records[3].hostnames(), ElementsAre("host1"));
+  EXPECT_THAT(records[3].errors(), ElementsAre(HasSubstr("plane_huge")));
+}
+
+TEST(SaveProfileTest, SaveXSpaceChunksTruncatesOversizedMetadataAndKeepsPlane) {
+  std::string temp_dir = testing::TmpDir();
+  std::string run = "test_run_oversized_meta";
+  std::string host = "test_host_oversized_meta";
+
+  XSpace oversized;
+  oversized.add_hostnames("host1");
+  oversized.add_errors(std::string(600, 'e'));
+  oversized.add_warnings(std::string(600, 'w'));
+  oversized.add_planes()->set_name("kept_plane");
+
+  constexpr size_t kLimit = 256;
+  ASSERT_OK(SaveXSpaceChunks(temp_dir, run, host, {oversized}, kLimit));
+
+  std::string file_path =
+      io::JoinPath(temp_dir, run, "test_host_oversized_meta.xplane.riegeli");
+  riegeli::RecordReader<riegeli::FdReader<>> reader{
+      riegeli::FdReader<>(file_path)};
+  std::vector<XSpace> records;
+  XSpace record;
+  while (reader.ReadRecord(record)) {
+    EXPECT_LE(record.ByteSizeLong(), kLimit);
+    records.push_back(std::move(record));
+    record.Clear();
+  }
+  ASSERT_OK(reader.status());
+  EXPECT_TRUE(reader.Close());
+
+  ASSERT_EQ(records.size(), 2);
+  EXPECT_THAT(records[0].hostnames(), ElementsAre("host1"));
+  EXPECT_THAT(records[0].errors(), ElementsAre(HasSubstr("truncated")));
+  ASSERT_EQ(records[1].planes_size(), 1);
+  EXPECT_EQ(records[1].planes(0).name(), "kept_plane");
+}
+
+TEST(SaveProfileTest, SaveXSpaceChunksDropsPlaneOverLimitAfterWrapperOverhead) {
+  std::string temp_dir = testing::TmpDir();
+  std::string run = "test_run_wrapper_overhead";
+  std::string host = "test_host_wrapper_overhead";
+
+  XSpace oversized;
+  oversized.add_hostnames("host1");
+  tensorflow::profiler::XPlane* borderline = oversized.add_planes();
+  borderline->set_name("borderline_plane");
+  (*borderline->mutable_event_metadata())[1].set_name(std::string(200, 'b'));
+  const size_t raw_bytes = borderline->ByteSizeLong();
+  oversized.add_planes()->set_name("small_plane");
+
+  // Raw plane fits, while wrapping it in an XSpace exceeds `raw_bytes`.
+  ASSERT_OK(SaveXSpaceChunks(temp_dir, run, host, {oversized}, raw_bytes));
+
+  std::string file_path =
+      io::JoinPath(temp_dir, run, "test_host_wrapper_overhead.xplane.riegeli");
+  riegeli::RecordReader<riegeli::FdReader<>> reader{
+      riegeli::FdReader<>(file_path)};
+  std::vector<XSpace> records;
+  XSpace record;
+  while (reader.ReadRecord(record)) {
+    records.push_back(std::move(record));
+    record.Clear();
+  }
+  ASSERT_OK(reader.status());
+  EXPECT_TRUE(reader.Close());
+
+  ASSERT_EQ(records.size(), 3);
+  EXPECT_THAT(records[0].hostnames(), ElementsAre("host1"));
+  ASSERT_EQ(records[1].planes_size(), 1);
+  EXPECT_EQ(records[1].planes(0).name(), "small_plane");
+  EXPECT_THAT(records[2].errors(), ElementsAre(HasSubstr("borderline_plane")));
+}
+
+TEST(SaveProfileTest, SaveXSpaceChunksHandlesTinyLimitAndOversizedMaxBytes) {
+  std::string temp_dir = testing::TmpDir();
+  std::string run = "test_run_tiny_limit";
+  std::string host = "test_host_tiny_limit";
+
+  XSpace oversized;
+  oversized.add_hostnames("very-long-hostname");
+  oversized.add_errors("an error that cannot fit");
+  ASSERT_OK(SaveXSpaceChunks(temp_dir, run, host, {oversized},
+                             /*max_chunk_bytes=*/8));
+
+  XSpace small;
+  small.add_planes()->set_name("ok_plane");
+  ASSERT_OK(SaveXSpaceChunks(
+      temp_dir, "test_run_clamped_limit", host, {small},
+      static_cast<size_t>(std::numeric_limits<int32_t>::max()) + 100));
 }
 }  // namespace
 }  // namespace profiler
