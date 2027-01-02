@@ -5138,6 +5138,44 @@ TEST_F(AlgebraicSimplifierTest, CopyEqualsBitcast) {
               GmockMatch(m::Bitcast(m::Parameter(0))));
 }
 
+TEST_F(AlgebraicSimplifierTest,
+       CopyBetweenPackedAndUnpackedSubByteIsNotBitcast) {
+  const char* hlo = R"(
+HloModule test
+ENTRY main {
+  a = s4[4,4,8]{2,1,0:E(4)} parameter(0)
+  ROOT copy = s4[4,4,8]{2,1,0} copy(a)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(hlo));
+  AlgebraicSimplifierOptions options;
+  options.set_is_layout_sensitive(true);
+  AlgebraicSimplifier simplifier(options);
+  EXPECT_THAT(simplifier.Run(m.get()), absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(m->entry_computation()->root_instruction(),
+              GmockMatch(m::Copy(m::Parameter(0))));
+}
+
+TEST_F(AlgebraicSimplifierTest,
+       CopyOfReshapeBetweenPackedAndUnpackedSubByteNotMerged) {
+  const char* hlo = R"(
+HloModule test
+ENTRY main {
+  a = s4[16,8]{1,0:E(4)} parameter(0)
+  r = s4[4,4,8]{2,1,0:E(4)} reshape(a)
+  ROOT copy = s4[4,4,8]{2,1,0} copy(r)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(hlo));
+  AlgebraicSimplifierOptions options;
+  options.set_is_layout_sensitive(true);
+  AlgebraicSimplifier simplifier(options);
+  EXPECT_THAT(simplifier.Run(m.get()), absl_testing::IsOkAndHolds(true));
+  // The reshape becomes a bitcast, while the unpacking copy must remain a copy.
+  EXPECT_THAT(m->entry_computation()->root_instruction(),
+              GmockMatch(m::Copy(m::Bitcast(m::Parameter(0)))));
+}
+
 // Test that unary concatenates are removed.
 TEST_F(AlgebraicSimplifierTest, RemoveUnaryConcatenate) {
   auto m = CreateNewVerifiedModule();

@@ -2015,10 +2015,12 @@ absl::Status AlgebraicSimplifierVisitor::HandleCopy(HloInstruction* copy) {
       copy->operand(0)->user_count() == 1 &&
       ShapeUtil::ReshapeIsBitcast(copy->operand(0)->shape(), copy->shape()) &&
       (!options_.is_layout_sensitive() ||
-       (!HasMatchDimensionTile(copy->operand(0)->shape()) &&
-        !HasMatchDimensionTile(copy->shape())) ||
-       absl::c_equal(copy->operand(0)->shape().layout().tiles(),
-                     copy->shape().layout().tiles()))) {
+       (ShapeUtil::ElementSizeInBits(copy->operand(0)->shape()) ==
+            ShapeUtil::ElementSizeInBits(copy->shape()) &&
+        ((!HasMatchDimensionTile(copy->operand(0)->shape()) &&
+          !HasMatchDimensionTile(copy->shape())) ||
+         absl::c_equal(copy->operand(0)->shape().layout().tiles(),
+                       copy->shape().layout().tiles()))))) {
     return ReplaceWithNewInstruction(
         copy,
         copy->operand(0)->CloneWithNewOperands(
