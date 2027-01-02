@@ -38,24 +38,29 @@ limitations under the License.
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
-#include "llvm-c/Target.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/CGSCCPassManager.h"
 #include "llvm/Analysis/LoopAnalysisManager.h"
 #include "llvm/Analysis/RuntimeLibcallInfo.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/ExecutionEngine/ExecutionEngine.h"
 #include "llvm/ExecutionEngine/Orc/Mangling.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/BasicBlock.h"
+#include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instruction.h"
+#include "llvm/IR/IntrinsicsX86.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Metadata.h"
+#include "llvm/IR/Module.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/MC/MCContext.h"
@@ -80,6 +85,7 @@ limitations under the License.
 #include "llvm/Transforms/IPO/AlwaysInliner.h"
 #include "llvm/Transforms/Instrumentation/DataFlowSanitizer.h"
 #include "llvm/Transforms/Instrumentation/MemorySanitizer.h"
+#include "llvm-c/Target.h"
 #include "xla/backends/cpu/codegen/kernel_api_ir_builder.h"
 #include "xla/backends/cpu/codegen/object_buffer_identifier.h"
 #include "xla/backends/cpu/codegen/target_machine_features.h"
@@ -429,6 +435,81 @@ llvm::Expected<std::unique_ptr<llvm::MemoryBuffer>> IrCompiler::operator()(
   return std::move(mc_memory_buffer);
 }
 
+// F16C consumes floats. The prepared double is exactly representable as
+// float throughout the half rounding range. Match the CPU builtin's signed
+// canonical NaN instead of letting hardware propagate the payload.
+static llvm::Value* ConvertWithF16C(llvm::IRBuilder<>& b, llvm::Value* odd,
+                                    llvm::FixedVectorType* dst) {
+  llvm::Value* magnitude = b.CreateAnd(odd, 0x7fffffffffffffffULL);
+  llvm::Value* nan = b.CreateICmpUGT(
+      magnitude, llvm::ConstantInt::get(odd->getType(), 0x7ff0000000000000ULL));
+  llvm::Value* sign = b.CreateAnd(odd, 0x8000000000000000ULL);
+  llvm::Value* canonical = b.CreateOr(sign, 0x7ff8000000000000ULL);
+  unsigned lanes = dst->getNumElements();
+  llvm::Value* src =
+      b.CreateBitCast(b.CreateSelect(nan, canonical, odd),
+                      llvm::FixedVectorType::get(b.getDoubleTy(), lanes));
+  llvm::Value* floats =
+      b.CreateFPTrunc(src, llvm::FixedVectorType::get(b.getFloatTy(), lanes));
+  auto id = lanes == 4 ? llvm::Intrinsic::x86_vcvtps2ph_128
+                       : llvm::Intrinsic::x86_vcvtps2ph_256;
+  // Immediate zero selects round-to-nearest-even independently of MXCSR.
+  llvm::Value* words = b.CreateIntrinsic(id, {}, {floats, b.getInt32(0)});
+  // Both intrinsics return eight words.
+  if (lanes == 4) words = b.CreateShuffleVector(words, {0, 1, 2, 3});
+  return b.CreateBitCast(words, dst);
+}
+
+// Some CPU targets lower fptrunc double to half to __truncdfhf2,
+// which can round through float. Round the input to odd at float precision
+// before either conversion path. Every half midpoint
+// (including 2^-25 and 65520) is exactly representable with an even float
+// significand. A nonzero discarded tail therefore stays on its original
+// side of each midpoint, and exact ties remain exact.
+static void PrepareF64ToF16Conversions(llvm::Module& module,
+                                       llvm::TargetMachine& target) {
+  constexpr uint64_t kOddBit = uint64_t{1} << (52 - 23);
+  constexpr uint64_t kTailMask = kOddBit - 1;
+  for (llvm::Function& function : module) {
+    const llvm::TargetSubtargetInfo* features = nullptr;
+    for (llvm::Instruction& inst :
+         llvm::make_early_inc_range(llvm::instructions(function))) {
+      if (inst.getOpcode() != llvm::Instruction::FPTrunc ||
+          !inst.getType()->getScalarType()->isHalfTy()) {
+        continue;
+      }
+      llvm::Value* src = inst.getOperand(0);
+      llvm::Type* type = src->getType();
+      if (!type->getScalarType()->isDoubleTy()) {
+        continue;
+      }
+      // Respect per-function target-cpu and target-features overrides.
+      if (!features) features = target.getSubtargetImpl(function);
+      if (features && features->checkFeatures("+avx512fp16")) break;
+      llvm::IRBuilder<> b(&inst);
+      llvm::Type* int_type = b.getInt64Ty();
+      if (auto* vec = llvm::dyn_cast<llvm::VectorType>(type)) {
+        int_type = llvm::VectorType::get(int_type, vec->getElementCount());
+      }
+      llvm::Value* bits = b.CreateBitCast(src, int_type);
+      llvm::Value* tail = b.CreateAnd(bits, kTailMask);
+      llvm::Constant* zero = llvm::Constant::getNullValue(int_type);
+      llvm::Value* sticky =
+          b.CreateSelect(b.CreateICmpNE(tail, zero),
+                         llvm::ConstantInt::get(int_type, kOddBit), zero);
+      llvm::Value* odd = b.CreateOr(b.CreateAnd(bits, ~kTailMask), sticky);
+      auto* dst = llvm::dyn_cast<llvm::FixedVectorType>(inst.getType());
+      if (dst && (dst->getNumElements() == 4 || dst->getNumElements() == 8) &&
+          features && features->checkFeatures("+avx,+f16c")) {
+        inst.replaceAllUsesWith(ConvertWithF16C(b, odd, dst));
+        inst.eraseFromParent();
+      } else {
+        inst.setOperand(0, b.CreateBitCast(odd, type));
+      }
+    }
+  }
+}
+
 llvm::Error IrCompiler::RunIrPasses(llvm::Module& module,
                                     llvm::TargetMachine* target_machine) const {
   // Some passes check for the msan attribute to avoid certain transformations
@@ -563,6 +644,13 @@ llvm::Error IrCompiler::RunIrPasses(llvm::Module& module,
   // Must run after post-inline passes and before sanitizer instrumentation, so
   // that neither can split contractable fmul/fadd pairs into separate blocks.
   llvm_ir::SinkContractableFMulToFAddFSub(module);
+
+  // Run after vectorization and inlining, which can create new truncations.
+  // On x86 even F16C lacks a direct double-to-half conversion. AVX512-FP16
+  // has one and needs no preparation.
+  if (target_triple.isX86()) {
+    PrepareF64ToF16Conversions(module, *target_machine);
+  }
 
   // Sanitizer instrumentation must be the last IR transformation.
   if (options_.dfsan_enabled || options_.msan_enabled) {
