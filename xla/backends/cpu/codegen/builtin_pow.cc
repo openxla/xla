@@ -36,6 +36,6 @@ static T Powi(T a, int32_t b) {
   return recip ? 1 / r : r;
 }
 
-float ABSL_ATTRIBUTE_WEAK __powisf2(float a, int32_t b) { return Powi(a, b); }
+ABSL_ATTRIBUTE_WEAK float __powisf2(float a, int32_t b) { return Powi(a, b); }
 
-double ABSL_ATTRIBUTE_WEAK __powidf2(double a, int32_t b) { return Powi(a, b); }
+ABSL_ATTRIBUTE_WEAK double __powidf2(double a, int32_t b) { return Powi(a, b); }
