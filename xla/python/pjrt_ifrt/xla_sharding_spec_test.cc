@@ -907,12 +907,31 @@ TEST_P(HloShardingSpecSliceTest, MatchesIndexDomainIntersection) {
 
   ASSERT_OK_AND_ASSIGN(const ShardingSpec::SliceResult result,
                        spec->Slice(param.shape, param.index_domain));
-  // Even slices must not materialize the parent iota; check before calling
-  // `IndexDomains()`, which lazily materializes it via `EachTile()`.
-  if (param.expected_hlo_sharding.has_value() &&
-      spec->xla_hlo_sharding().IsTiled() &&
-      spec->xla_hlo_sharding().tile_assignment().iota().has_value()) {
-    EXPECT_EQ(spec->xla_hlo_sharding().tile_assignment().array_ptr(), nullptr);
+  // Even slices must not materialize the parent or sliced iota; check before
+  // calling `IndexDomains()`, which lazily materializes it via `EachTile()`.
+  if (param.expected_hlo_sharding.has_value()) {
+    if (spec->xla_hlo_sharding().IsTiled() &&
+        spec->xla_hlo_sharding().tile_assignment().iota().has_value()) {
+      EXPECT_EQ(spec->xla_hlo_sharding().tile_assignment().array_ptr(),
+                nullptr);
+    }
+    const auto* sliced_hlo =
+        dyn_cast<HloShardingSpec>(result.sharding_spec.get());
+    ASSERT_NE(sliced_hlo, nullptr);
+    if (param.expected_hlo_sharding->IsTiled() &&
+        sliced_hlo->xla_hlo_sharding().IsTiled()) {
+      const xla::TileAssignment& sliced_tiles =
+          sliced_hlo->xla_hlo_sharding().tile_assignment();
+      const xla::TileAssignment& expected_tiles =
+          param.expected_hlo_sharding->tile_assignment();
+      // `TileAssignment::operator==` falls back to array equality when only
+      // one side is an iota, so verify the iota representation directly.
+      EXPECT_EQ(sliced_tiles.iota(), expected_tiles.iota())
+          << "actual: " << sliced_tiles << ", expected: " << expected_tiles;
+      if (sliced_tiles.iota().has_value()) {
+        EXPECT_EQ(sliced_tiles.array_ptr(), nullptr);
+      }
+    }
   }
 
   ASSERT_OK_AND_ASSIGN(
@@ -1031,8 +1050,94 @@ INSTANTIATE_TEST_SUITE_P(
             /*shape=*/Shape({4, 4, 4}),
             /*index_domain=*/IndexDomain(Index({0, 0, 0}), Shape({2, 4, 4})),
             /*expected_hlo_sharding=*/
-            xla::HloSharding::Tile(xla::Array<int64_t>({1, 2, 2},
-                                                       {0, 2, 1, 3})),
+            xla::HloSharding::IotaTile({1, 2, 2}, {2, 2}, {1, 0}),
+        },
+        SliceTestParam{
+            /*name=*/"TransposedSubsetWithOffset",
+            /*num_shards=*/20,
+            /*hlo_sharding=*/
+            xla::HloSharding::IotaTile({4, 1, 5}, {5, 4}, {1, 0}),
+            /*shape=*/Shape({8, 4, 10}),
+            /*index_domain=*/IndexDomain(Index({2, 1, 2}), Shape({6, 2, 4})),
+            /*expected_hlo_sharding=*/
+            xla::HloSharding::IotaTile({3, 1, 2}, {2, 3}, {1, 0}),
+        },
+        SliceTestParam{
+            /*name=*/"TransposedSplitReshapeAxis",
+            /*num_shards=*/12,
+            /*hlo_sharding=*/
+            xla::HloSharding::IotaTile({2, 3, 2}, {2, 6}, {1, 0}),
+            /*shape=*/Shape({4, 6, 4}),
+            /*index_domain=*/IndexDomain(Index({0, 2, 0}), Shape({4, 4, 4})),
+            /*expected_hlo_sharding=*/
+            xla::HloSharding::IotaTile({2, 2, 2}, {2, 4}, {1, 0}),
+        },
+        SliceTestParam{
+            /*name=*/"TransposedMergedReshapeAxesAligned",
+            /*num_shards=*/6,
+            /*hlo_sharding=*/xla::HloSharding::IotaTile({6}, {2, 3}, {1, 0}),
+            /*shape=*/Shape({12}),
+            /*index_domain=*/IndexDomain(Index({4}), Shape({8})),
+            /*expected_hlo_sharding=*/
+            xla::HloSharding::IotaTile({4}, {2, 2}, {1, 0}),
+        },
+        SliceTestParam{
+            /*name=*/"TransposedMergedReshapeAxesSingleOuter",
+            /*num_shards=*/12,
+            /*hlo_sharding=*/
+            xla::HloSharding::IotaTile({6, 2}, {2, 3, 2}, {2, 1, 0}),
+            /*shape=*/Shape({12, 4}),
+            /*index_domain=*/IndexDomain(Index({8, 0}), Shape({4, 4})),
+            /*expected_hlo_sharding=*/
+            xla::HloSharding::IotaTile({2, 2}, {2, 2}, {1, 0}),
+        },
+        SliceTestParam{
+            /*name=*/"PartiallyReplicatedTransposedSubset",
+            /*num_shards=*/12,
+            /*hlo_sharding=*/
+            xla::HloSharding::PartialTile(xla::TileAssignment({3, 2, 2}, {4, 3},
+                                                              {1, 0})),
+            /*shape=*/Shape({6, 4}),
+            /*index_domain=*/IndexDomain(Index({2, 0}), Shape({4, 4})),
+            /*expected_hlo_sharding=*/
+            xla::HloSharding::PartialTile(xla::TileAssignment({2, 2, 2}, {4, 2},
+                                                              {1, 0})),
+        },
+        SliceTestParam{
+            /*name=*/"TransposedNonBoxMisalignedStart",
+            /*num_shards=*/4,
+            /*hlo_sharding=*/xla::HloSharding::IotaTile({4}, {2, 2}, {1, 0}),
+            /*shape=*/Shape({8}),
+            /*index_domain=*/IndexDomain(Index({2}), Shape({6})),
+            /*expected_hlo_sharding=*/
+            xla::HloSharding::Tile(xla::Array<int64_t>({3}, {1, 0, 2})),
+        },
+        SliceTestParam{
+            /*name=*/"TransposedNonBoxMisalignedEnd",
+            /*num_shards=*/4,
+            /*hlo_sharding=*/xla::HloSharding::IotaTile({4}, {2, 2}, {1, 0}),
+            /*shape=*/Shape({8}),
+            /*index_domain=*/IndexDomain(Index({0}), Shape({6})),
+            /*expected_hlo_sharding=*/
+            xla::HloSharding::Tile(xla::Array<int64_t>({3}, {0, 2, 1})),
+        },
+        SliceTestParam{
+            /*name=*/"TransposedNonFactorizable",
+            /*num_shards=*/6,
+            /*hlo_sharding=*/xla::HloSharding::IotaTile({2, 3}, {2, 3}, {1, 0}),
+            /*shape=*/Shape({4, 6}),
+            /*index_domain=*/IndexDomain(Index({0, 0}), Shape({2, 6})),
+            /*expected_hlo_sharding=*/
+            xla::HloSharding::Tile(xla::Array<int64_t>({1, 3}, {0, 2, 1})),
+        },
+        SliceTestParam{
+            /*name=*/"DenseParentSortedSubset",
+            /*num_shards=*/4,
+            /*hlo_sharding=*/
+            xla::HloSharding::Tile(xla::Array<int64_t>({2, 2}, {3, 1, 0, 2})),
+            /*shape=*/Shape({4, 4}),
+            /*index_domain=*/IndexDomain(Index({2, 0}), Shape({2, 4})),
+            /*expected_hlo_sharding=*/xla::HloSharding::IotaTile({1, 2}),
         },
         SliceTestParam{
             /*name=*/"PartiallyReplicatedUnsortedSubset",
@@ -1147,35 +1252,6 @@ TEST_F(HloShardingSpecTest, SliceUnownedSpecReturnsEqualSpec) {
       spec->Slice(Shape({10, 4}), IndexDomain(Index({3, 0}), Shape({2, 4}))));
   EXPECT_EQ(*result.sharding_spec, *spec);
   EXPECT_EQ(result.shard_indices, std::nullopt);
-}
-
-TEST_F(HloShardingSpecTest, SliceTiledSortedSubsetPreservesIota) {
-  ShardingSpecRef spec =
-      HloShardingSpec::Create(8, xla::HloSharding::IotaTile({4, 2}));
-
-  ASSERT_OK_AND_ASSIGN(
-      const ShardingSpec::SliceResult result,
-      spec->Slice(Shape({40, 10}),
-                  IndexDomain(Index({10, 0}), Shape({30, 10}))));
-  const auto* sliced_hlo =
-      dyn_cast<HloShardingSpec>(result.sharding_spec.get());
-  ASSERT_NE(sliced_hlo, nullptr);
-  EXPECT_TRUE(
-      sliced_hlo->xla_hlo_sharding().tile_assignment().iota().has_value());
-}
-
-TEST_F(HloShardingSpecTest, SlicePartiallyReplicatedSortedSubsetPreservesIota) {
-  ShardingSpecRef spec = HloShardingSpec::Create(
-      6, xla::HloSharding::PartialTile(xla::TileAssignment({3, 2})));
-
-  ASSERT_OK_AND_ASSIGN(
-      const ShardingSpec::SliceResult result,
-      spec->Slice(Shape({30}), IndexDomain(Index({10}), Shape({20}))));
-  const auto* sliced_hlo =
-      dyn_cast<HloShardingSpec>(result.sharding_spec.get());
-  ASSERT_NE(sliced_hlo, nullptr);
-  EXPECT_TRUE(
-      sliced_hlo->xla_hlo_sharding().tile_assignment().iota().has_value());
 }
 
 struct InvalidSliceTestParam {
