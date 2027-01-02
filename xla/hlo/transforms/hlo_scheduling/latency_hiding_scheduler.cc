@@ -3181,12 +3181,22 @@ DefaultSchedulerCore::ScheduleComputation(
   for (HloGraphNode* root : roots) {
     // Set ready time for the roots 0.
     root->SetReadyTime(0.0);
+    for (const auto& resource : root->GetResources()) {
+      if (resource.second == ResourceUsageType::kResourceOccupy) {
+        ++(sched_state->resource_users_in_queue[resource.first]);
+      }
+    }
     const bool is_nop =
         IsNopInstruction(root->GetInstr().opcode(), root->GetInstr());
-    if (is_nop && !root->HasPreference()) {
+    if (is_nop && root->GetAnnotation() == kInvalidAnnotation &&
+        !root->HasPreference()) {
       sched_state->nop_set.push_back(root);
     } else {
       sched_state->ready_set.push_back(root);
+      if (sched_state->config.enable_selective_resources &&
+          root->ReleasesSelectiveResource()) {
+        sched_state->selective_resource_releasers.push_back(root);
+      }
     }
   }
   VLOG(5) << "Initial memory pressure for " << computation->name() << ": "
