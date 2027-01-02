@@ -20,6 +20,7 @@ import unittest
 from absl import logging
 from absl.testing import absltest
 from absl.testing import parameterized
+import numpy as np
 
 from xla.python import _hlo
 from xla.python import xla_client
@@ -739,7 +740,39 @@ ENTRY %main {{
             min_backend_config_size=-1,
         )
 
+  class TestHloSharding(ComputationTest):
+
+    def testSubgroupWithDeviceOrderingZeroDimTileAssignment(self):
+      # Regression test for https://github.com/openxla/xla/issues/54321:
+      # NDArrayToArray (xla/python/hlo.cc) read indices.back() on the empty
+      # `indices` span that Array::Each passes for a 0-dimensional ndarray,
+      # which is undefined behavior and could segfault. A 0-dim
+      # tile_assignment is accepted directly from Python via
+      # HloSharding.subgroup_with_device_ordering, as in this repro.
+      op = xla_client.hlo.OpSharding()
+      op.type = xla_client.hlo.OpSharding_Type.REPLICATED
+      sharding = xla_client.hlo.HloSharding.from_proto(op)
+
+      # Must not crash. A 0-dim tile_assignment has exactly one device.
+      result = sharding.subgroup_with_device_ordering(
+          np.array(3, dtype=np.int64)
+      )
+      self.assertTrue(result.is_tiled())
+
+    def testSubgroupWithDeviceOrderingOneDimTileAssignment(self):
+      # Control case: a 1-dim tile_assignment must keep working exactly as
+      # before the fix.
+      op = xla_client.hlo.OpSharding()
+      op.type = xla_client.hlo.OpSharding_Type.REPLICATED
+      sharding = xla_client.hlo.HloSharding.from_proto(op)
+
+      result = sharding.subgroup_with_device_ordering(
+          np.array([3], dtype=np.int64)
+      )
+      self.assertTrue(result.is_tiled())
+
   tests.append(TestHloModule)
+  tests.append(TestHloSharding)
   return tests
 
 

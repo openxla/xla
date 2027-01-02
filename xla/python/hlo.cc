@@ -314,11 +314,18 @@ Array<T> NDArrayToArray(nb::ndarray<T, nb::c_contig> ndarray) {
   }
   xla::Array<int64_t> array(shapes);
   array.Each([&](absl::Span<const int64_t> indices, int64_t* val) {
-    int64_t offset = indices.back();
-    int64_t multiplier = 1;
-    for (int i = ndarray.ndim() - 1; i > 0; --i) {
-      multiplier *= ndarray.shape(i);
-      offset += indices[i - 1] * multiplier;
+    // A 0-dimensional ndarray has an empty `shapes`, so `array` is a scalar
+    // and `Each` invokes this callback once with an empty `indices` span.
+    // Guard against calling `back()` on that empty span (UB); the scalar's
+    // only element is always at offset 0.
+    int64_t offset = 0;
+    if (!indices.empty()) {
+      offset = indices.back();
+      int64_t multiplier = 1;
+      for (int i = ndarray.ndim() - 1; i > 0; --i) {
+        multiplier *= ndarray.shape(i);
+        offset += indices[i - 1] * multiplier;
+      }
     }
     *val = *(ndarray.data() + offset);
   });
