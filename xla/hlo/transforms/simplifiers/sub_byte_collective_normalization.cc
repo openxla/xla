@@ -95,10 +95,13 @@ HloInstruction* CastToNarrowerTypeAndReshape(HloInstruction* input,
 }
 
 bool CanBeRepresentedAs(const Shape& shape, const PrimitiveType casted_type) {
+  if (!shape.IsArray() || !shape.has_layout() || shape.dimensions().empty() ||
+      !primitive_util::IsSubByteNonPredType(shape.element_type())) {
+    return false;
+  }
   const int64_t ratio = primitive_util::BitWidth(casted_type) /
                         primitive_util::BitWidth(shape.element_type());
-  return primitive_util::IsSubByteNonPredType(shape.element_type()) &&
-         shape.layout().element_size_in_bits() ==
+  return shape.layout().element_size_in_bits() ==
              primitive_util::BitWidth(shape.element_type()) &&
          shape.dimensions(shape.layout().minor_to_major(0)) % ratio == 0;
 }
