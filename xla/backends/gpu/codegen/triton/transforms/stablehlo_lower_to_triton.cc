@@ -659,7 +659,7 @@ absl::StatusOr<Value> EmitRegularDot(
   }
 
   return ttir::DotOp::create(
-      b, dot_operands.lhs, dot_operands.rhs, dot_operands.accumulator,
+      b, lhs, rhs, dot_operands.accumulator,
       /*inputPrecision=*/precision_spec.ttir_input_precision,
       /*maxNumImpreciseAcc=*/max_num_imprecise_acc);
 }
