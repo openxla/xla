@@ -1797,3 +1797,43 @@ func.func @f6_store(%arg: tensor<10xf6E2M3FN>, %v: f6E2M3FN, %i: index)
 // CHECK:         %[[EXT:.*]] = arith.extui %[[BITS]] : i6 to i8
 // CHECK:         llvm.store %[[EXT]], %[[GEP]] : i8, !llvm.ptr
 // CHECK:         return
+
+// -----
+
+func.func @extract_i2_constant(%i: index) -> i2 {
+  %cst = arith.constant dense<[0, 1, -2, -1]> : tensor<4xi2>
+  %v = tensor.extract %cst[%i] : tensor<4xi2>
+  return %v : i2
+}
+// CHECK: llvm.mlir.global private constant @global_cst_0(dense<-28> : tensor<1xi8>) {addr_space = 0 : i32} : !llvm.array<1 x i8>
+// CHECK-LABEL: @extract_i2_constant
+
+// -----
+
+func.func @extract_splat_i4_constant(%arg0: tensor<8xi4>, %cond: i1, %i: index) -> i4 {
+  %cst = arith.constant dense<3> : tensor<8xi4>
+  %sel = scf.if %cond -> (tensor<8xi4>) {
+    scf.yield %cst : tensor<8xi4>
+  } else {
+    scf.yield %arg0 : tensor<8xi4>
+  }
+  %v = tensor.extract %sel[%i] : tensor<8xi4>
+  return %v : i4
+}
+// CHECK: llvm.mlir.global private constant @global_cst_0(dense<51> : tensor<4xi8>) {addr_space = 0 : i32} : !llvm.array<4 x i8>
+// CHECK-LABEL: @extract_splat_i4_constant
+
+// -----
+
+func.func @extract_splat_odd_i4_constant(%arg0: tensor<3xi4>, %cond: i1, %i: index) -> i4 {
+  %cst = arith.constant dense<3> : tensor<3xi4>
+  %sel = scf.if %cond -> (tensor<3xi4>) {
+    scf.yield %cst : tensor<3xi4>
+  } else {
+    scf.yield %arg0 : tensor<3xi4>
+  }
+  %v = tensor.extract %sel[%i] : tensor<3xi4>
+  return %v : i4
+}
+// CHECK: llvm.mlir.global private constant @global_cst_0(dense<[51, 3]> : tensor<2xi8>) {addr_space = 0 : i32} : !llvm.array<2 x i8>
+// CHECK-LABEL: @extract_splat_odd_i4_constant
