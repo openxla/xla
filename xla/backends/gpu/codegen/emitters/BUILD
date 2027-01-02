@@ -473,6 +473,24 @@ xla_cc_test(
     ],
 )
 
+xla_cc_test(
+    name = "reduction_test",
+    srcs = ["reduction_test.cc"],
+    tags = ["gpu"],
+    deps = [
+        ":reduction",
+        "//xla/backends/gpu/hlo/analysis:hlo_fusion_analysis",
+        "//xla/hlo/analysis:indexing_analysis",
+        "//xla/hlo/analysis:symbolic_map",
+        "//xla/hlo/analysis/indexing:symbolic_map",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/stream_executor:device_description",
+        "//xla/stream_executor:gpu_device_info_for_tests",
+        "//xla/tests:xla_internal_test_main",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
 cc_library(
     name = "scatter",
     srcs = ["scatter.cc"],

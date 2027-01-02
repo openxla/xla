@@ -778,7 +778,9 @@ SmallColumnReductionFusion::SmallColumnReductionFusion(
 IndexingMap SmallColumnReductionFusion::ComputeReductionOutputIndexing(
     SymbolicExprContext* symbolic_expr_context) const {
   auto thread_id = CreateDimExpr(0, symbolic_expr_context);
-  auto block_id = CreateDimExpr(3, symbolic_expr_context);
+  SymbolicExpr bx = CreateDimExpr(3, symbolic_expr_context);
+  SymbolicExpr by = CreateDimExpr(4, symbolic_expr_context);
+  SymbolicExpr block_id = bx + gpu_blocks_[0] * by;
   auto vector_index = CreateSymbolExpr(0, symbolic_expr_context);
   SmallVector<SymbolicExpr> results{
       block_id, (thread_id + vector_index * num_threads_[0]) / shared_rows_};
@@ -791,7 +793,9 @@ IndexingMap SmallColumnReductionFusion::ComputeReductionOutputIndexing(
 IndexingMap SmallColumnReductionFusion::ComputeReductionInputIndexing(
     SymbolicExprContext* symbolic_expr_context) const {
   auto thread_id = CreateDimExpr(0, symbolic_expr_context);
-  auto block_id = CreateDimExpr(3, symbolic_expr_context);
+  SymbolicExpr bx = CreateDimExpr(3, symbolic_expr_context);
+  SymbolicExpr by = CreateDimExpr(4, symbolic_expr_context);
+  SymbolicExpr block_id = bx + gpu_blocks_[0] * by;
   SymbolicExpr loop_index = CreateSymbolExpr(0, symbolic_expr_context);
   SymbolicExpr vector_index = CreateSymbolExpr(1, symbolic_expr_context);
 
