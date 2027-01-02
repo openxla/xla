@@ -238,7 +238,7 @@ bool IsOutputWorthFusing(const HloInstruction& hlo) {
          input_minus_output_bytes.value() >= -kIoToleranceBytes;
 }
 
-// Tells how many new parameters does a fusion gain by fusing the operation as
+// Tells how many new parameters a fusion gains by fusing the operation as
 // an input.
 int64_t NumAddedParameters(const HloInstruction& hlo) {
   // Non-scalar constant is equivalent to a parameter: one input, one output.
@@ -249,6 +249,25 @@ int64_t NumAddedParameters(const HloInstruction& hlo) {
   }
   // All other instructions add all own inputs and remove own single output.
   return hlo.operand_count() - 1;
+}
+
+// Tells how many new non-scalar parameters a fusion gains by fusing the
+// operation as an input.
+int64_t NumAddedNonScalarParameters(const HloInstruction& hlo) {
+  // Non-scalar constant is equivalent to a parameter: one input, one output.
+  if (hlo.opcode() == HloOpcode::kParameter ||
+      (hlo.opcode() == HloOpcode::kConstant &&
+       !ShapeUtil::IsScalar(hlo.shape()))) {
+    return 0;
+  }
+  // All other instructions add all non-scalar inputs and remove own single
+  // output if it is non-scalar.
+  int64_t num_non_scalar_operands =
+      absl::c_count_if(hlo.operands(), [](const HloInstruction* op) {
+        return !ShapeUtil::IsScalar(op->shape());
+      });
+  int64_t removed_output = ShapeUtil::IsScalar(hlo.shape()) ? 0 : 1;
+  return num_non_scalar_operands - removed_output;
 }
 
 // Holds all information necessary to insert a fusion computation into the
@@ -723,6 +742,10 @@ absl::Status RemoveEdgeBitcasts(HloInstruction* fusion,
   VLOG(5) << "Removing edge bitcasts in computation: "
           << computation->ToString();
 
+  int64_t non_scalar_parameter_count = absl::c_count_if(
+      computation->parameter_instructions(),
+      [](const HloInstruction* p) { return !ShapeUtil::IsScalar(p->shape()); });
+
   // 1. Hoist parameter bitcasts
   for (int i = 0; i < computation->num_parameters(); ++i) {
     HloInstruction* param = computation->parameter_instruction(i);
@@ -733,9 +756,20 @@ absl::Status RemoveEdgeBitcasts(HloInstruction* fusion,
                                          param->users().end());
       for (HloInstruction* user : users) {
         if (HloPredicateIsOp<HloOpcode::kBitcast, HloOpcode::kReshape>(user)) {
+          bool was_scalar = ShapeUtil::IsScalar(param->shape());
+          if (was_scalar && !ShapeUtil::IsScalar(user->shape()) &&
+              non_scalar_parameter_count >=
+                  GemmFusion::kMaxParameterPerDotOperand * 2) {
+            continue;
+          }
           ABSL_ASSIGN_OR_RETURN(HloInstruction * hoisted,
                                 search_space.HoistBitcast(user));
           if (hoisted != user) {
+            if (was_scalar && !ShapeUtil::IsScalar(param->shape())) {
+              ++non_scalar_parameter_count;
+            } else if (!was_scalar && ShapeUtil::IsScalar(param->shape())) {
+              --non_scalar_parameter_count;
+            }
             param_changed = true;
             break;  // Re-evaluate users of this parameter
           }
@@ -1143,8 +1177,17 @@ FusionDecision ShouldFuseOperand(HloInstruction* operand,
                                  const HloInstruction& original_operand,
                                  HloInstruction* fusion,
                                  const std::optional<TrackerInfo>& tracker) {
-  int parameter_count = fusion->operand_count() + NumAddedParameters(*operand);
-  if (parameter_count > GemmFusion::kMaxParameterPerDotOperand * 2) {
+  int64_t non_scalar_parameter_count =
+      absl::c_count_if(fusion->operands(),
+                       [](const HloInstruction* op) {
+                         return !ShapeUtil::IsScalar(op->shape());
+                       }) +
+      NumAddedNonScalarParameters(*operand);
+  if (non_scalar_parameter_count > GemmFusion::kMaxParameterPerDotOperand * 2) {
+    return FusionDecision::Forbid("Too many parameters.");
+  }
+  if (fusion->operand_count() + NumAddedParameters(*operand) + 1 >
+      MaxOperandsAndOutputsPerFusion()) {
     return FusionDecision::Forbid("Too many parameters.");
   }
   switch (operand->opcode()) {
@@ -1311,6 +1354,14 @@ FusionDecision ShouldFuseUser(const HloInstruction* user,
                               const HloInstruction& original_user,
                               const HloInstruction* fusion,
                               const std::optional<ShapeTracker>& tracker) {
+  int64_t added_user_operands =
+      absl::c_count_if(user->operands(), [&](const HloInstruction* op) {
+        return op != fusion && !absl::c_linear_search(fusion->operands(), op);
+      });
+  if (fusion->operand_count() + added_user_operands + 1 >
+      MaxOperandsAndOutputsPerFusion()) {
+    return FusionDecision::Forbid("Too many parameters.");
+  }
   switch (user->opcode()) {
     case HloOpcode::kTranspose:
       if (!tracker.has_value()) {

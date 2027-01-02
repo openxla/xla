@@ -1220,12 +1220,12 @@ ENTRY e {
 })";
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        GetOptimizedModule(kHloText));
-  // The dynamic slice is fused: its full input is an operand of the fusion.
+  // The dynamic slice and the computation of its start indices are fused into
+  // the GEMM fusion.
   EXPECT_THAT(
       module->entry_computation()->root_instruction(),
-      GmockMatch(
-          m::Fusion(m::Parameter(), m::Parameter(), m::Fusion(), m::Parameter())
-              .WithFusionKind(HloInstruction::FusionKind::kCustom)));
+      GmockMatch(m::Fusion(m::Parameter(), m::Parameter(), m::Parameter())
+                     .WithFusionKind(HloInstruction::FusionKind::kCustom)));
   EXPECT_TRUE(RunAndCompare(kHloText, ErrorSpec{/*aabs=*/1e-4, /*arel=*/1e-6}));
 }
 
