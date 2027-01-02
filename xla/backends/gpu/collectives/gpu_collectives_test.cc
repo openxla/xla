@@ -15,9 +15,6 @@ limitations under the License.
 
 #include "xla/backends/gpu/collectives/gpu_collectives.h"
 
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
-
 #include <array>
 #include <cstddef>
 #include <memory>
@@ -25,6 +22,8 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
 #include "absl/algorithm/container.h"
 #include "absl/container/btree_map.h"
 #include "absl/log/check.h"
@@ -43,6 +42,7 @@ limitations under the License.
 #include "xla/core/collectives/rank_id.h"
 #include "xla/core/collectives/reduction_kind.h"
 #include "xla/core/collectives/registered_memory.h"
+#include "xla/core/collectives/symmetric_memory.h"
 #include "xla/future.h"
 #include "xla/runtime/device_id.h"
 #include "xla/service/platform_util.h"
@@ -269,7 +269,10 @@ TEST(GpuCollectivesTest, CreateSymmetricMemory) {
   EXPECT_TRUE(comms[0]->platform_comm().handle);
   EXPECT_TRUE(comms[1]->platform_comm().handle);
 
-  if (!absl::c_all_of(comms, [](auto& c) { return c->SupportsDeviceComm(); })) {
+  bool is_rocm =
+      executors[0]->GetDeviceDescription().gpu_compute_capability().IsRocm();
+  if (!is_rocm &&
+      !absl::c_all_of(comms, [](auto& c) { return c->SupportsDeviceComm(); })) {
     GTEST_SKIP() << "GPU communicators do not support symmetric memory";
   }
 
@@ -282,8 +285,13 @@ TEST(GpuCollectivesTest, CreateSymmetricMemory) {
   tsl::Executor& exec = *pool.AsExecutor();
 
   // Register allocated buffers as symmetric memory.
-  auto fsymm = CreateSymmetricMemory(exec, comms, allocs);
-  ASSERT_OK_AND_ASSIGN(auto symm, AwaitSymmetricMemory(std::move(fsymm)));
+  absl::StatusOr<std::vector<std::unique_ptr<SymmetricMemory>>> symm =
+      AwaitSymmetricMemory(CreateSymmetricMemory(exec, comms, allocs));
+  // RCCL older than 10.0 has no window registration at all.
+  if (is_rocm && absl::IsUnimplemented(symm.status())) {
+    GTEST_SKIP() << symm.status();
+  }
+  ASSERT_OK(symm);
 }
 
 TEST(GpuCollectivesTest, CreateRegisteredMemory) {
@@ -336,10 +344,12 @@ TEST(GpuCollectivesTest, CreateSymmetricMemoryOnDifferentComms) {
   ASSERT_OK_AND_ASSIGN(auto comms23,
                        CreateCommunicators(executors.last(2), {kD2, kD3}));
 
+  bool is_rocm =
+      executors[0]->GetDeviceDescription().gpu_compute_capability().IsRocm();
   auto supports_device_comm = [](auto& c) { return c->SupportsDeviceComm(); };
-  if (!absl::c_all_of(comms0123, supports_device_comm) ||
-      !absl::c_all_of(comms01, supports_device_comm) ||
-      !absl::c_all_of(comms23, supports_device_comm)) {
+  if (!is_rocm && (!absl::c_all_of(comms0123, supports_device_comm) ||
+                   !absl::c_all_of(comms01, supports_device_comm) ||
+                   !absl::c_all_of(comms23, supports_device_comm))) {
     GTEST_SKIP() << "GPU communicators do not support symmetric memory";
   }
 
@@ -356,9 +366,13 @@ TEST(GpuCollectivesTest, CreateSymmetricMemoryOnDifferentComms) {
   // groups of communicators from the same physical memory.
 
   // Create symmetric memory on [0,1,2,3].
-  auto fsymm0123 = CreateSymmetricMemory(exec, comms0123, allocs);
-  ASSERT_OK_AND_ASSIGN(auto symm0123,
-                       AwaitSymmetricMemory(std::move(fsymm0123)));
+  absl::StatusOr<std::vector<std::unique_ptr<SymmetricMemory>>> symm0123 =
+      AwaitSymmetricMemory(CreateSymmetricMemory(exec, comms0123, allocs));
+  // RCCL older than 10.0 has no window registration at all.
+  if (is_rocm && absl::IsUnimplemented(symm0123.status())) {
+    GTEST_SKIP() << symm0123.status();
+  }
+  ASSERT_OK(symm0123);
 
   // Create symmetric memory on [0,1].
   auto fsymm01 = CreateSymmetricMemory(exec, comms01, allocs.first(2));
