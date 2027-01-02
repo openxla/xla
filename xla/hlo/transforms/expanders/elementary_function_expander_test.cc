@@ -22,10 +22,13 @@ limitations under the License.
 #include <complex>
 #include <cstddef>
 #include <limits>
+#include <memory>
+#include <numbers>
 #include <vector>
 
 #include "xla/hlo/evaluator/hlo_evaluator.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/literal.h"
@@ -521,6 +524,116 @@ TEST_F(ElementaryFunctionExpanderTest, AcosAndAsinComplexExpandedAndAccurate) {
     EXPECT_NEAR(asin_c128[i].real(), exp_asin.real(), 4.0 * eps);
     EXPECT_NEAR(asin_c128[i].imag(), exp_asin.imag(), 4.0 * eps);
   }
+}
+
+// Verifies complex acos expansion directly with HloEvaluator across branch
+// cuts, large magnitudes, tiny imaginary parts, and NaNs.
+TEST_F(ElementaryFunctionExpanderTest, AcosComplexEdgeCases) {
+  const char* hlo_string = R"hlo(
+    HloModule module
+
+    ENTRY main {
+      p64 = c64[10] parameter(0)
+      p128 = c128[8] parameter(1)
+      acos_c64 = c64[10] acos(p64)
+      acos_c128 = c128[8] acos(p128)
+      ROOT out = (c64[10], c128[8]) tuple(acos_c64, acos_c128)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  ElementaryFunctionExpander expander;
+  ASSERT_OK_AND_ASSIGN(bool changed, expander.Run(module.get()));
+  EXPECT_TRUE(changed);
+  EXPECT_FALSE(ContainsOpcode(*module, HloOpcode::kAcos));
+
+  const float nan_f = std::numeric_limits<float>::quiet_NaN();
+  const float neg_nan_f = std::copysign(nan_f, -1.0f);
+  const float inf_f = std::numeric_limits<float>::infinity();
+  const double nan_d = std::numeric_limits<double>::quiet_NaN();
+  const double neg_nan_d = std::copysign(nan_d, -1.0);
+  const double inf_d = std::numeric_limits<double>::infinity();
+  const Literal input_c64 = LiteralUtil::CreateR1<complex64>({
+      {2.0f, 0.0f},
+      {2.0f, -0.0f},
+      {-2.0f, 0.0f},
+      {2.0f, -0.5f},
+      {1e20f, 0.0f},
+      {1e20f, 1e20f},
+      {0.0f, 1e-20f},
+      {1e20f, nan_f},
+      {inf_f, nan_f},
+      {inf_f, neg_nan_f},
+  });
+  const Literal input_c128 = LiteralUtil::CreateR1<complex128>({
+      {2.0, 0.0},
+      {2.0, -0.0},
+      {1e200, 0.0},
+      {1e200, 1e200},
+      {0.0, 1e-160},
+      {1e200, nan_d},
+      {inf_d, nan_d},
+      {inf_d, neg_nan_d},
+  });
+
+  HloEvaluator evaluator;
+  ASSERT_OK_AND_ASSIGN(Literal result,
+                       evaluator.Evaluate(*module, {&input_c64, &input_c128}));
+  std::vector<Literal> elements = result.DecomposeTuple();
+  auto acos_c64 = elements[0].data<complex64>();
+  auto acos_c128 = elements[1].data<complex128>();
+
+  constexpr double kPi = std::numbers::pi;
+  const double acosh_2 = std::acosh(2.0);
+  const complex128 lower_plane = std::acos(complex128(2.0, -0.5));
+  const double log_2_1e20 = std::log(2.0) + std::log(1e20);
+  const double log_2sqrt2_1e20 = log_2_1e20 + 0.5 * std::log(2.0);
+
+  // Branch cut along |Re(z)| > 1 with signed zero and lower half-plane.
+  EXPECT_NEAR(acos_c64[0].real(), 0.0, 1e-6);
+  EXPECT_NEAR(acos_c64[0].imag(), -acosh_2, 1e-5);
+  EXPECT_NEAR(acos_c64[1].real(), 0.0, 1e-6);
+  EXPECT_NEAR(acos_c64[1].imag(), acosh_2, 1e-5);
+  EXPECT_NEAR(acos_c64[2].real(), kPi, 1e-5);
+  EXPECT_NEAR(acos_c64[2].imag(), -acosh_2, 1e-5);
+  EXPECT_NEAR(acos_c64[3].real(), lower_plane.real(), 1e-5);
+  EXPECT_NEAR(acos_c64[3].imag(), lower_plane.imag(), 1e-5);
+  // Large magnitude |z| > sqrt(FLT_MAX) avoids squaring overflow.
+  EXPECT_NEAR(acos_c64[4].real(), 0.0, 1e-6);
+  EXPECT_NEAR(acos_c64[4].imag(), -log_2_1e20, 1e-4);
+  EXPECT_NEAR(acos_c64[5].real(), kPi / 4.0, 1e-5);
+  EXPECT_NEAR(acos_c64[5].imag(), -log_2sqrt2_1e20, 1e-4);
+  // Tiny imaginary part with |Re(z)| < 1 avoids cancelling to zero.
+  EXPECT_NEAR(acos_c64[6].real(), kPi / 2.0, 1e-5);
+  EXPECT_NEAR(acos_c64[6].imag(), -1e-20, 1e-25);
+  // NaN propagation in the overflow region and with infinite real part.
+  EXPECT_TRUE(std::isnan(acos_c64[7].real()));
+  EXPECT_TRUE(std::isnan(acos_c64[7].imag()));
+  EXPECT_TRUE(std::isnan(acos_c64[8].real()));
+  EXPECT_EQ(acos_c64[8].imag(), -inf_f);
+  EXPECT_TRUE(std::isnan(acos_c64[9].real()));
+  EXPECT_EQ(acos_c64[9].imag(), -inf_f);
+
+  // Check the corresponding branch-cut, overflow, tiny-imag, and NaN cases for
+  // c128.
+  const double log_2_1e200 = std::log(2.0) + std::log(1e200);
+  const double log_2sqrt2_1e200 = log_2_1e200 + 0.5 * std::log(2.0);
+  EXPECT_NEAR(acos_c128[0].real(), 0.0, 1e-12);
+  EXPECT_NEAR(acos_c128[0].imag(), -acosh_2, 1e-12);
+  EXPECT_NEAR(acos_c128[1].real(), 0.0, 1e-12);
+  EXPECT_NEAR(acos_c128[1].imag(), acosh_2, 1e-12);
+  EXPECT_NEAR(acos_c128[2].real(), 0.0, 1e-12);
+  EXPECT_NEAR(acos_c128[2].imag(), -log_2_1e200, 1e-11);
+  EXPECT_NEAR(acos_c128[3].real(), kPi / 4.0, 1e-12);
+  EXPECT_NEAR(acos_c128[3].imag(), -log_2sqrt2_1e200, 1e-11);
+  EXPECT_NEAR(acos_c128[4].real(), kPi / 2.0, 1e-12);
+  EXPECT_NEAR(acos_c128[4].imag(), -1e-160, 1e-172);
+  EXPECT_TRUE(std::isnan(acos_c128[5].real()));
+  EXPECT_TRUE(std::isnan(acos_c128[5].imag()));
+  EXPECT_TRUE(std::isnan(acos_c128[6].real()));
+  EXPECT_EQ(acos_c128[6].imag(), -inf_d);
+  EXPECT_TRUE(std::isnan(acos_c128[7].real()));
+  EXPECT_EQ(acos_c128[7].imag(), -inf_d);
 }
 }  // namespace
 }  // namespace xla
