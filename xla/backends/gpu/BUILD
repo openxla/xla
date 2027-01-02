@@ -434,6 +434,7 @@ xla_test(
         "//xla:literal_util",
         "//xla:xla_proto_cc",
         "//xla/backends/gpu/codegen/triton:support",
+        "//xla/backends/gpu/executable:gpu_executable_proto_cc",
         "//xla/backends/gpu/runtime:gpu_executable",
         "//xla/backends/gpu/runtime:thunk_proto_cc",
         "//xla/backends/gpu/runtime/transfer_manager:gpu_transfer_manager",
