@@ -327,7 +327,6 @@ _ENVIRONS = [
 remote_tensorrt_configure = repository_rule(
     implementation = _create_local_tensorrt_repository,
     environ = _ENVIRONS,
-    remotable = True,
     attrs = {
         "environ": attr.string_dict(),
         "_find_cuda_config": attr.label(default = "//third_party/gpus:find_cuda_config.py"),
