@@ -85,6 +85,13 @@ struct ConstantOpConversionPattern final
     if (new_type == op.getType()) {
       return failure();
     }
+    if (auto float_attr = llvm::dyn_cast<FloatAttr>(op.getValue())) {
+      auto new_int_type = llvm::cast<IntegerType>(new_type);
+      auto new_attr = IntegerAttr::get(new_int_type,
+                                       float_attr.getValue().bitcastToAPInt());
+      rewriter.replaceOpWithNewOp<arith::ConstantOp>(op, new_attr);
+      return success();
+    }
     auto dense_attr = llvm::dyn_cast<DenseElementsAttr>(op.getValue());
     if (!dense_attr) {
       return failure();
