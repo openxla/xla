@@ -15,6 +15,8 @@ limitations under the License.
 
 #include "xla/tsl/profiler/rpc/profiler_service_impl.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -111,9 +113,29 @@ absl::Status CollectData(const ProfileRequest& request,
                          ProfilerSession* profiler, ProfileResponse* response) {
   response->set_empty_trace(true);
   if (profiler->IsContinuousProfilingEnabled()) {
-    ABSL_RETURN_IF_ERROR(profiler->Stop());
+    ABSL_RETURN_IF_ERROR(profiler->Status());
+    const absl::Status stop_status = profiler->Stop();
+    if (!stop_status.ok()) {
+      LOG(WARNING) << "Continuous profiler session Stop() failed: "
+                   << stop_status;
+    }
     std::vector<tensorflow::profiler::XSpace> xspaces =
         profiler->SerializeChunks();
+    if (!stop_status.ok()) {
+      bool has_recorded_error = false;
+      for (const tensorflow::profiler::XSpace& xspace : xspaces) {
+        if (HasStatusError(xspace, stop_status)) {
+          has_recorded_error = true;
+          break;
+        }
+      }
+      if (!has_recorded_error) {
+        if (xspaces.empty()) {
+          xspaces.emplace_back();
+        }
+        AppendErrorIfAbsent(stop_status, &xspaces.back());
+      }
+    }
     VLOG(3) << "Collected " << xspaces.size() << " XSpace chunks to "
             << (request.emit_xspace() ? "response" : "repository") << ".";
     if (request.emit_xspace()) {
@@ -122,6 +144,22 @@ absl::Status CollectData(const ProfileRequest& request,
              "continuous profiling.";
       if (!xspaces.empty()) {
         *response->mutable_xspace() = std::move(xspaces.back());
+        // Preserve diagnostics from earlier chunks before dropping them.
+        auto append_unique = [](const std::string& value, auto* target_field) {
+          if (std::find(target_field->begin(), target_field->end(), value) ==
+              target_field->end()) {
+            target_field->Add(std::string(value));
+          }
+        };
+        for (size_t i = 0; i + 1 < xspaces.size(); ++i) {
+          for (const std::string& error : xspaces[i].errors()) {
+            append_unique(error, response->mutable_xspace()->mutable_errors());
+          }
+          for (const std::string& warning : xspaces[i].warnings()) {
+            append_unique(warning,
+                          response->mutable_xspace()->mutable_warnings());
+          }
+        }
       }
       response->set_empty_trace(IsEmpty(*response->mutable_xspace()));
       return absl::OkStatus();

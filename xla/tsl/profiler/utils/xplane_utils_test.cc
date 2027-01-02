@@ -18,6 +18,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -26,6 +27,7 @@ limitations under the License.
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
@@ -1712,6 +1714,126 @@ TEST(XplaneUtilsTest, MergeXSpacePreservesOrderAndLineNames) {
   EXPECT_EQ(merged_p1.lines(0).display_name(), "Thread 1");
   EXPECT_EQ(merged_p1.lines(1).id(), 2);
   EXPECT_EQ(merged_p1.lines(2).id(), 3);
+}
+
+TEST(XplaneUtilsTest, IsEmptyChecksErrorsAndWarnings) {
+  EXPECT_TRUE(IsEmpty(XSpace{}));
+
+  XSpace boilerplate;
+  XPlaneBuilder task_env(boilerplate.add_planes());
+  task_env.SetName(kTaskEnvPlaneName);
+  task_env.AddStatValue(*task_env.GetOrCreateStatMetadata(GetTaskEnvStatTypeStr(
+                            TaskEnvStatType::kEnvProfileOptions)),
+                        "opts");
+  task_env.AddStatValue(*task_env.GetOrCreateStatMetadata(GetTaskEnvStatTypeStr(
+                            TaskEnvStatType::kEnvProfileStartTime)),
+                        int64_t{100});
+  task_env.AddStatValue(*task_env.GetOrCreateStatMetadata(GetTaskEnvStatTypeStr(
+                            TaskEnvStatType::kEnvProfileStopTime)),
+                        int64_t{200});
+  SetXSpacePidIfNotSet(boilerplate, 42);
+  XPlaneBuilder metadata(boilerplate.add_planes());
+  metadata.SetName(kMetadataPlaneName);
+  metadata.AddStatValue(*metadata.GetOrCreateStatMetadata("version"), "1.0");
+  XPlaneBuilder gpu(boilerplate.add_planes());
+  gpu.SetName("/device:GPU:0");
+  gpu.AddStatValue(*gpu.GetOrCreateStatMetadata("compute_cap"), 9.0);
+  EXPECT_TRUE(IsEmpty(boilerplate));
+
+  XSpace with_error;
+  with_error.add_errors("leaf failed");
+  EXPECT_FALSE(IsEmpty(with_error));
+
+  XSpace with_warning;
+  with_warning.add_warnings("dropped chunk");
+  EXPECT_FALSE(IsEmpty(with_warning));
+}
+
+TEST(XplaneUtilsTest, MergeXSpaceShiftsMergedLineDuration) {
+  auto merge_lines = [](int64_t to_ts_ns, int64_t to_dur_ps, int64_t from_ts_ns,
+                        int64_t from_dur_ps) {
+    XSpace to;
+    XSpace from;
+    XLine* to_line = to.add_planes()->add_lines();
+    to.mutable_planes(0)->set_name("p1");
+    to_line->set_id(1);
+    to_line->set_timestamp_ns(to_ts_ns);
+    to_line->set_duration_ps(to_dur_ps);
+    XLine* from_line = from.add_planes()->add_lines();
+    from.mutable_planes(0)->set_name("p1");
+    from_line->set_id(1);
+    from_line->set_timestamp_ns(from_ts_ns);
+    from_line->set_duration_ps(from_dur_ps);
+    MergeXSpace(&from, &to);
+    return to.planes(0).lines(0).duration_ps();
+  };
+
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+  EXPECT_EQ(merge_lines(400, 50'000, 200, 100'000), 250'000);
+  EXPECT_EQ(merge_lines(200, 100'000, 400, 50'000), 250'000);
+  EXPECT_EQ(merge_lines(400, 0, 200, 0), 0);
+  EXPECT_EQ(merge_lines(400, kMax - 500, 200, 100), kMax);
+  EXPECT_EQ(merge_lines(200, 100, 400, kMax - 500), kMax);
+  EXPECT_EQ(merge_lines(1'700'000'000'000'000'000LL, 100, 0, 50), kMax);
+  EXPECT_EQ(merge_lines(0, 50, 1'700'000'000'000'000'000LL, 100), kMax);
+
+  // Positive event offset_ps and num_occurrences under int128 overflow clamp.
+  for (bool shift_to : {true, false}) {
+    XSpace to;
+    XSpace from;
+    XLine* to_line = to.add_planes()->add_lines();
+    to.mutable_planes(0)->set_name("p1");
+    to_line->set_id(1);
+    to_line->set_timestamp_ns(shift_to ? 1'700'000'000'000'000'000LL : 0);
+    XLine* from_line = from.add_planes()->add_lines();
+    from.mutable_planes(0)->set_name("p1");
+    from_line->set_id(1);
+    from_line->set_timestamp_ns(shift_to ? 0 : 1'700'000'000'000'000'000LL);
+    XLine* shifted = shift_to ? to_line : from_line;
+    shifted->add_events()->set_offset_ps(123);
+    shifted->add_events()->set_num_occurrences(7);
+    MergeXSpace(&from, &to);
+    ASSERT_EQ(to.planes(0).lines(0).events_size(), 2);
+    // `SortXLine` places the `num_occurrences` event (offset 0) before `kMax`.
+    EXPECT_TRUE(to.planes(0).lines(0).events(0).has_num_occurrences());
+    EXPECT_EQ(to.planes(0).lines(0).events(0).num_occurrences(), 7);
+    EXPECT_FALSE(to.planes(0).lines(0).events(1).has_num_occurrences());
+    EXPECT_EQ(to.planes(0).lines(0).events(1).offset_ps(), kMax);
+  }
+}
+
+TEST(XplaneUtilsTest, HasStatusErrorAndAppendErrorIfAbsent) {
+  const absl::Status internal = absl::InternalError("boom");
+  XSpace space;
+  EXPECT_FALSE(HasStatusError(space, absl::OkStatus()));
+  EXPECT_FALSE(AppendErrorIfAbsent(absl::OkStatus(), &space));
+  EXPECT_FALSE(AppendErrorIfAbsent(internal, nullptr));
+  EXPECT_FALSE(HasStatusError(space, internal));
+
+  // Unrelated substring must not suppress appending a distinct error.
+  space.add_errors("INTERNAL: boom_extra");
+  EXPECT_FALSE(HasStatusError(space, internal));
+  EXPECT_TRUE(AppendErrorIfAbsent(internal, &space));
+  EXPECT_THAT(space.errors(),
+              ElementsAre("INTERNAL: boom_extra", "INTERNAL: boom"));
+  EXPECT_TRUE(HasStatusError(space, internal));
+  EXPECT_FALSE(AppendErrorIfAbsent(internal, &space));
+
+  // Prefixed "<name>: <status>" matches via ": " suffix.
+  XSpace prefixed;
+  prefixed.add_errors("TpuTracer: INTERNAL: boom");
+  EXPECT_TRUE(HasStatusError(prefixed, internal));
+  EXPECT_FALSE(AppendErrorIfAbsent(internal, &prefixed));
+
+  // Exact message match works, and empty message matches only full status.
+  XSpace by_message;
+  by_message.add_errors("boom");
+  EXPECT_TRUE(HasStatusError(by_message, internal));
+
+  const absl::Status empty_msg = absl::InternalError("");
+  EXPECT_FALSE(HasStatusError(by_message, empty_msg));
+  EXPECT_TRUE(AppendErrorIfAbsent(empty_msg, &by_message));
+  EXPECT_TRUE(HasStatusError(by_message, empty_msg));
 }
 
 TEST(XplaneUtilsTest, RemoveNonExistentLine) {
