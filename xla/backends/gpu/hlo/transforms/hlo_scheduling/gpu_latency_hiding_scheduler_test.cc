@@ -3841,5 +3841,38 @@ ENTRY main {
             nullptr);
 }
 
+TEST_F(GpuLatencyHidingSchedulerBaseTest,
+       ZeroOperandAsyncFusionIsNotMemcpyAndDoesNotCrash) {
+  constexpr absl::string_view kHloModule = R"hlo(
+HloModule zero_operand_async_fusion
+
+fused_fill {
+  c = f32[] constant(0)
+  ROOT b = f32[32] broadcast(c), dimensions={}
+}
+
+async_fusion {
+  ROOT f = f32[32] fusion(), kind=kLoop, calls=fused_fill
+}
+
+ENTRY main {
+  start = ((), f32[32]) async-start(), calls=async_fusion
+  ROOT done = f32[32] async-done(start)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloModule));
+  SchedulerConfig config;
+  GpuAsyncTracker tracker(config);
+  const HloInstruction* start =
+      module->entry_computation()->GetInstructionWithName("start");
+  const HloInstruction* done =
+      module->entry_computation()->GetInstructionWithName("done");
+  ASSERT_NE(start, nullptr);
+  ASSERT_NE(done, nullptr);
+  EXPECT_FALSE(tracker.IsSupportedAsyncStart(*start));
+  EXPECT_FALSE(tracker.IsSupportedAsyncDone(*done));
+}
+
 }  // namespace
 }  // namespace xla::gpu

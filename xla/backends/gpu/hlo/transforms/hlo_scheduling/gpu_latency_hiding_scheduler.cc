@@ -161,7 +161,10 @@ bool ShapeHasHostMemorySpace(const Shape& shape) {
 bool IsSlicingMemcpy(const HloInstruction& hlo) {
   if (hlo.opcode() == HloOpcode::kFusion) {
     return ShapeHasHostMemorySpace(hlo.shape()) ||
-           ShapeHasHostMemorySpace(hlo.operand(0)->shape()) ||
+           absl::c_any_of(hlo.operands(),
+                          [](const HloInstruction* operand) {
+                            return ShapeHasHostMemorySpace(operand->shape());
+                          }) ||
            IsDynamicSliceCopyFusion(&hlo);
   }
   return false;
