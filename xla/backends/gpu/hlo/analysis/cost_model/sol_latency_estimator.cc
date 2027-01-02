@@ -390,6 +390,11 @@ SolLatencyEstimator::ComputeCollectiveTime(
       case CollectivePermuteCostModelType::kIntraPartitionOneWay:
       case CollectivePermuteCostModelType::kIntraPartitionTwoWayAllMutual:
       case CollectivePermuteCostModelType::kIntraPartitionTwoWayHasNonMutual:
+        if (collective_interpolator == nullptr) {
+          return absl::InvalidArgumentError(
+              "Collective interpolator is required for intra-partition "
+              "collective permute");
+        }
         return collective_interpolator->EstimatedRuntime(*cp);
       case CollectivePermuteCostModelType::kInterPartitionOneWay:
       case CollectivePermuteCostModelType::kInterPartitionTwoWayAllMutual:

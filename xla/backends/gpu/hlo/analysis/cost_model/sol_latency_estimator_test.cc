@@ -1380,5 +1380,28 @@ TEST_F(TritonAllReduceSchedulerTest, AsyncNcclAllReduceNodeCostIsLow) {
   EXPECT_EQ(node_cost, absl::Microseconds(1));
 }
 
+TEST_F(HloHardwareIndependentTestBase,
+       ComputeCollectiveTimeIntraPartitionCollectivePermuteNullInterpolator) {
+  const auto shape_size_fn = HloCostAnalysis::DefaultShapeSize;
+  const auto gpu_info = TestGpuDeviceInfo::H100SXMDeviceInfo();
+  const SolGPUCostModel::Config sol_flags = {
+      absl::Microseconds(100), 100, absl::Microseconds(100),
+      absl::Microseconds(100), 8,   4 * 1024 * 1024};
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+HloModule m, num_partitions=8
+ENTRY main {
+  p = bf16[1024,1024] parameter(0)
+  ROOT cp = bf16[1024,1024] collective-permute(p),
+    source_target_pairs={{0,1},{1,2},{2,3},{3,4},{4,5},{5,6},{6,7},{7,0}}
+})"));
+  HloInstruction* cp_instr = hlo_query::FindInstruction(
+      module->entry_computation(), HloOpcode::kCollectivePermute);
+  ASSERT_NE(cp_instr, nullptr);
+  EXPECT_FALSE(SolLatencyEstimator::ComputeCollectiveTime(
+                   *cp_instr, gpu_info, shape_size_fn, sol_flags,
+                   /*collective_interpolator=*/nullptr)
+                   .ok());
+}
+
 }  // namespace
 }  // namespace xla::gpu
