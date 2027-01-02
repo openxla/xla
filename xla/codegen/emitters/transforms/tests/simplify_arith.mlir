@@ -582,3 +582,52 @@ module {
 // CHECK: scf.for
 // CHECK-NOT: arith.cmpi
 // CHECK: tensor.insert %[[TRUE]]
+
+// -----
+
+module {
+  func.func @unsigned_cmp_negative_range(
+      %arg0: index {xla.range = [-1 : index, -1 : index]}) -> (i1, i1) {
+    %c0 = arith.constant 0 : index
+    %lt = arith.cmpi ult, %arg0, %c0 : index
+    %gt = arith.cmpi ugt, %arg0, %c0 : index
+    return %lt, %gt : i1, i1
+  }
+}
+
+// CHECK-LABEL: @unsigned_cmp_negative_range
+// CHECK-DAG: %[[FALSE:.*]] = arith.constant false
+// CHECK-DAG: %[[TRUE:.*]] = arith.constant true
+// CHECK: return %[[FALSE]], %[[TRUE]]
+
+// -----
+
+module {
+  func.func @unsigned_cmp_straddling_zero(
+      %arg0: index {xla.range = [-5 : index, 5 : index]}) -> i1 {
+    %c10 = arith.constant 10 : index
+    %lt = arith.cmpi ult, %arg0, %c10 : index
+    return %lt : i1
+  }
+}
+
+// CHECK-LABEL: @unsigned_cmp_straddling_zero
+// CHECK: arith.cmpi ult
+// CHECK: return
+
+// -----
+
+module {
+  func.func @abs_select_index(
+      %x: index {xla.range = [-5 : index, 5 : index]}) -> index {
+    %c0 = arith.constant 0 : index
+    %neg = arith.subi %c0, %x : index
+    %ge = arith.cmpi sge, %x, %c0 : index
+    %abs = arith.select %ge, %x, %neg : index
+    return %abs : index
+  }
+}
+
+// CHECK-LABEL: @abs_select_index
+// CHECK: arith.select
+// CHECK: return

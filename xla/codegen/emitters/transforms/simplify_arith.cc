@@ -56,6 +56,59 @@ using mlir::PatternRewriter;
 using mlir::arith::CmpIOp;
 using mlir::arith::CmpIPredicate;
 
+Interval::ComparisonResult EvaluateUnsignedCmpI(CmpIPredicate pred,
+                                                Interval lhs, Interval rhs) {
+  auto split_around_zero = [](Interval iv) {
+    mlir::SmallVector<Interval, 2> parts;
+    if (iv.lower < 0 && iv.upper >= 0) {
+      parts.push_back({iv.lower, -1});
+      parts.push_back({0, iv.upper});
+    } else {
+      parts.push_back(iv);
+    }
+    return parts;
+  };
+  auto eval_part = [pred](Interval a, Interval b) -> Interval::ComparisonResult {
+    // Negative signed intervals have the MSB set, so under unsigned comparison
+    // every negative value is strictly greater than every non-negative value.
+    if (a.upper < 0 && b.lower >= 0) {
+      return {pred == CmpIPredicate::ugt || pred == CmpIPredicate::uge};
+    }
+    if (a.lower >= 0 && b.upper < 0) {
+      return {pred == CmpIPredicate::ult || pred == CmpIPredicate::ule};
+    }
+    // Both intervals are non-negative or both are negative, so unsigned order
+    // matches signed order in two's complement regardless of bitwidth.
+    switch (pred) {
+      case CmpIPredicate::ult:
+        return a.Lt(b);
+      case CmpIPredicate::ule:
+        return a.Le(b);
+      case CmpIPredicate::ugt:
+        return a.Gt(b);
+      case CmpIPredicate::uge:
+        return a.Ge(b);
+      default:
+        return {std::nullopt};
+    }
+  };
+  std::optional<bool> combined;
+  for (Interval a : split_around_zero(lhs)) {
+    for (Interval b : split_around_zero(rhs)) {
+      Interval::ComparisonResult r = eval_part(a, b);
+      if (r == std::nullopt) {
+        return {std::nullopt};
+      }
+      if (!combined.has_value()) {
+        combined = *r;
+      } else if (*combined != *r) {
+        return {std::nullopt};
+      }
+    }
+  }
+  return {combined};
+}
+
 Interval::ComparisonResult EvaluateCmpI(CmpIPredicate pred, Interval lhs,
                                         Interval rhs) {
   switch (pred) {
@@ -64,17 +117,18 @@ Interval::ComparisonResult EvaluateCmpI(CmpIPredicate pred, Interval lhs,
     case CmpIPredicate::ne:
       return lhs.Ne(rhs);
     case CmpIPredicate::slt:
-    case CmpIPredicate::ult:
       return lhs.Lt(rhs);
     case CmpIPredicate::sle:
-    case CmpIPredicate::ule:
       return lhs.Le(rhs);
     case CmpIPredicate::sgt:
-    case CmpIPredicate::ugt:
       return lhs.Gt(rhs);
     case CmpIPredicate::sge:
-    case CmpIPredicate::uge:
       return lhs.Ge(rhs);
+    case CmpIPredicate::ult:
+    case CmpIPredicate::ule:
+    case CmpIPredicate::ugt:
+    case CmpIPredicate::uge:
+      return EvaluateUnsignedCmpI(pred, lhs, rhs);
   }
 }
 
@@ -324,10 +378,13 @@ static std::optional<Interval> GetSelectRange(mlir::Operation* sel) {
   if (!x) {
     return std::nullopt;
   }
+  auto int_ty = mlir::dyn_cast<mlir::IntegerType>(x.getType());
+  if (!int_ty || int_ty.getWidth() == 0 || int_ty.getWidth() > 64) {
+    return std::nullopt;
+  }
   // Annotate |x| as >= 0.
-  Interval result{0,
-                  static_cast<int64_t>(
-                      (1ull << (x.getType().getIntOrFloatBitWidth() - 1)) - 1)};
+  Interval result{
+      0, static_cast<int64_t>((1ull << (int_ty.getWidth() - 1)) - 1)};
   // This only holds if x cannot be the minimum signed value, for which `0 - x`
   // wraps around to x itself.
   std::optional<Interval> x_range = GetRange(x);
