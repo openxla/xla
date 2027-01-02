@@ -644,3 +644,88 @@ func.func @preserve_xla_range_on_variable_result_with_unknown_operand_range(
 // CHECK-SAME: (%[[ARG0:.*]]: index)
 // CHECK-NEXT: %[[RES:.*]] = xla.apply_indexing #[[$MAP]](%[[ARG0]]) {xla.range = [0 : index, 7 : index]}
 // CHECK-NEXT: return %[[RES]] : index
+
+// -----
+
+func.func @fold_sequence_multi_result_producer(%arg0: index, %arg1: index)
+    -> (index, index) {
+  %0:2 = xla.apply_indexing #xla.indexing_map<
+    "(d0, d1) -> (d0 * 2, d1 + 1), domain: d0 in [0, 5], d1 in [0, 4]">(%arg0, %arg1)
+  %1 = xla.apply_indexing #xla.indexing_map<
+    "(d0) -> (d0 mod 100 + 42), domain: d0 in [0, 10000]">(%0#1)
+  func.return %0#0, %1 : index, index
+}
+
+// CHECK-DAG: #[[$MAP0:.*]] = #xla.indexing_map<"(d0) -> (d0 * 2), domain: d0 in [0, 5]">
+// CHECK-DAG: #[[$MAP1:.*]] = #xla.indexing_map<"(d0) -> (d0 + 43), domain: d0 in [0, 4]">
+// CHECK-LABEL: func.func @fold_sequence_multi_result_producer
+// CHECK-SAME:      %[[ARG0:.*]]: index, %[[ARG1:.*]]: index)
+// CHECK-NEXT:  %[[R0:.*]] = xla.apply_indexing #[[$MAP0]](%[[ARG0]])
+// CHECK-NEXT:  %[[R1:.*]] = xla.apply_indexing #[[$MAP1]](%[[ARG1]])
+// CHECK-NEXT:  return %[[R0]], %[[R1]]
+
+// -----
+
+func.func @fold_sequence_multi_result_both_used(%arg0: index, %arg1: index)
+    -> (index, index) {
+  %0:2 = xla.apply_indexing #xla.indexing_map<
+    "(d0, d1) -> (d0 * 2, d1 + 1), domain: d0 in [0, 5], d1 in [0, 4]">(%arg0, %arg1)
+  %1 = xla.apply_indexing #xla.indexing_map<
+    "(d0, d1) -> (d0 mod 100 + d1 mod 100), domain: d0 in [0, 10000], d1 in [0, 10000]">(%0#0, %0#1)
+  func.return %0#0, %1 : index, index
+}
+
+// CHECK-DAG: #[[$MAP0:.*]] = #xla.indexing_map<"(d0) -> (d0 * 2), domain: d0 in [0, 5]">
+// CHECK-DAG: #[[$MAP1:.*]] = #xla.indexing_map<"(d0, d1) -> (d0 * 2 + d1 + 1), domain: d0 in [0, 5], d1 in [0, 4]">
+// CHECK-LABEL: func.func @fold_sequence_multi_result_both_used
+// CHECK-SAME:      %[[ARG0:.*]]: index, %[[ARG1:.*]]: index)
+// CHECK-NEXT:  %[[R0:.*]] = xla.apply_indexing #[[$MAP0]](%[[ARG0]])
+// CHECK-NEXT:  %[[R1:.*]] = xla.apply_indexing #[[$MAP1]](%[[ARG0]], %[[ARG1]])
+// CHECK-NEXT:  return %[[R0]], %[[R1]]
+
+// -----
+
+#map0 = #xla.indexing_map<"(d0) -> (4 * d0), domain: d0 in [0, 3]">
+#map1 = #xla.indexing_map<"(d0)[s0, s1] -> (d0 + s0),"
+  "domain: d0 in [0, 12], s0 in [0, 1024], s1 in [0, 32]">
+func.func @loop_of_apply_indexing_unused_range_var(
+    %input: tensor<1040x33xf32>, %init: f32, %dim: index) -> (f32) {
+  %idx = xla.apply_indexing #map0(%dim)
+  %sum = xla.loop (%idx)[%i, %j] -> (%r0) in #map1 iter_args(%sum_ = %init) -> (f32) {
+    %t = tensor.extract %input[%r0, %j] : tensor<1040x33xf32>
+    %add = arith.addf %sum_, %t : f32
+    xla.yield %add : f32
+  }
+  func.return %sum : f32
+}
+
+// CHECK: #[[$MAP:.*]] = #xla.indexing_map<"(d0)[s0, s1] -> (d0 * 4 + s0),
+// CHECK-SAME:                     domain: d0 in [0, 3], s0 in [0, 1024], s1 in [0, 32]">
+// CHECK-LABEL: func.func @loop_of_apply_indexing_unused_range_var
+// CHECK-SAME:      %[[ARG0:.*]]: tensor<1040x33xf32>, %[[ARG1:.*]]: f32, %[[ARG2:.*]]: index)
+// CHECK:         xla.loop (%[[ARG2]])
+// CHECK-SAME:      in #[[$MAP]]
+
+// -----
+
+#map_collide = #xla.indexing_map<"(d0, d1)[s0] -> (d0 + d1 + s0),"
+  "domain: d0 in [0, 20], d1 in [0, 5], s0 in [0, 20],"
+  "d0 + d1 + s0 in [0, 10], d0 + s0 in [5, 15]">
+func.func private @compute_collide(%in: f32) -> f32
+func.func @fold_constant_dimensions_colliding_constraints(
+    %init: f32, %d0: index) -> f32 {
+  %c0 = arith.constant 0 : index
+  %result = xla.loop (%d0, %c0)[%i] -> (%r0) in #map_collide
+      iter_args(%acc = %init) -> (f32) {
+    %0 = func.call @compute_collide(%acc) : (f32) -> f32
+    xla.yield %0 : f32
+  }
+  func.return %result : f32
+}
+
+// CHECK: #[[$MAP:.*]] = #xla.indexing_map<"(d0)[s0] -> (d0 + s0),
+// CHECK-SAME:   domain: d0 in [0, 20], s0 in [0, 20], d0 + s0 in [5, 10]">
+// CHECK-LABEL: func.func @fold_constant_dimensions_colliding_constraints
+// CHECK-SAME:      (%[[INIT:.*]]: f32, %[[D0:.*]]: index)
+// CHECK:         xla.loop (%[[D0]])
+// CHECK-SAME:      in #[[$MAP]]

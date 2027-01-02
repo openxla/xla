@@ -359,7 +359,7 @@ struct IndexingMapWithAdditions {
 // Only supports replacing operands that are dimensions.
 absl::StatusOr<IndexingMapWithAdditions> GetNewIndexingMapAfterFoldingSequence(
     IndexingMap indexing_map,
-    SmallVector<std::pair<int, ApplyIndexingOp>, 2> apply_indexing_ops,
+    SmallVector<std::pair<int, mlir::OpResult>, 2> apply_indexing_ops,
     mlir::DenseMap<Value, SymbolicExpr> operand_exprs) {
   SymbolicExprContext* ctx = indexing_map.GetSymbolicExprContext();
   int num_dims = indexing_map.GetDimensionCount();
@@ -369,9 +369,10 @@ absl::StatusOr<IndexingMapWithAdditions> GetNewIndexingMapAfterFoldingSequence(
 
   mlir::DenseMap<SymbolicExpr, SymbolicExpr> replacements;
   SmallVector<std::pair<SymbolicExpr, Interval>> added_constraints;
-  for (auto& [operand_id, producer] : apply_indexing_ops) {
+  for (auto& [operand_id, producer_result] : apply_indexing_ops) {
+    auto producer =
+        mlir::cast<ApplyIndexingOp>(producer_result.getDefiningOp());
     auto producer_map = producer.getIndexingMap();
-    mlir::OpResult producer_result = producer->getOpResult(0);
     int producer_result_id = producer_result.getResultNumber();
     int num_producer_dims = producer_map.GetSymbolicMap().GetNumDims();
     SmallVector<SymbolicExpr> producer_dim_replacements;
@@ -395,7 +396,7 @@ absl::StatusOr<IndexingMapWithAdditions> GetNewIndexingMapAfterFoldingSequence(
       }
       producer_dim_replacements.push_back(replacement_expr);
     }
-    replacements[operand_exprs[producer_result]] =
+    replacements[CreateDimExpr(operand_id, ctx)] =
         producer.getSymbolicMap()
             .GetResult(producer_result_id)
             .ReplaceVariables(producer_dim_replacements);
@@ -500,11 +501,13 @@ struct FoldApplyIndexingSequence
     auto indexing_map = indexing_op.getIndexingMap();
     int num_dims = indexing_op.getSymbolicMap().GetNumDims();
     int num_syms = indexing_op.getSymbolicMap().GetNumSymbols();
-    SmallVector<std::pair<int, ApplyIndexingOp>, 2> apply_indexing_ops;
+    SmallVector<std::pair<int, mlir::OpResult>, 2> apply_indexing_ops;
     bool all_apply_indexing_operands_have_one_use = true;
     for (auto& operand : indexing_op->getOpOperands().take_front(num_dims)) {
       if (auto producer = operand.get().getDefiningOp<ApplyIndexingOp>()) {
-        apply_indexing_ops.push_back({operand.getOperandNumber(), producer});
+        apply_indexing_ops.push_back(
+            {operand.getOperandNumber(),
+             mlir::cast<mlir::OpResult>(operand.get())});
         all_apply_indexing_operands_have_one_use &= producer->hasOneUse();
       }
     }
@@ -1270,7 +1273,7 @@ struct SimplifyLoopOfApplyIndexing : public mlir::OpRewritePattern<LoopOp> {
     SymbolicExprContext* ctx = loop_indexing_map.GetSymbolicExprContext();
     int num_dims = loop_indexing_map.GetDimVarsCount();
 
-    SmallVector<std::pair<int, ApplyIndexingOp>, 2> apply_indexing_ops;
+    SmallVector<std::pair<int, mlir::OpResult>, 2> apply_indexing_ops;
     bool all_apply_indexing_operands_have_one_use = true;
 
     // Only consider dims.
@@ -1280,7 +1283,9 @@ struct SimplifyLoopOfApplyIndexing : public mlir::OpRewritePattern<LoopOp> {
         if (producer.getIndexingMap().GetSymbolCount() > 0) {
           continue;
         }
-        apply_indexing_ops.push_back({operand.getOperandNumber(), producer});
+        apply_indexing_ops.push_back(
+            {operand.getOperandNumber(),
+             mlir::cast<mlir::OpResult>(operand.get())});
         all_apply_indexing_operands_have_one_use &= producer->hasOneUse();
       }
     }
@@ -1320,13 +1325,29 @@ struct SimplifyLoopOfApplyIndexing : public mlir::OpRewritePattern<LoopOp> {
     aggregate_dims.append(begin, begin + num_dims);
     aggregate_dims.append(replacement->added_dim_args);
 
-    // Remove unused dims.
+    // Remove unused dims without removing range variables (loop IVs).
+    llvm::SmallBitVector unused_dims(new_num_dims, true);
+    auto mark_used_dims = [&](SymbolicExpr expr) {
+      expr.Walk([&](SymbolicExpr leaf) {
+        if (IsDimension(leaf, new_num_dims)) {
+          unused_dims[GetDimensionIndex(leaf, new_num_dims)] = false;
+        }
+      });
+    };
+    for (SymbolicExpr expr :
+         replacement->indexing_map.GetSymbolicMap().GetResults()) {
+      mark_used_dims(expr);
+    }
+    for (const auto& [expr, _] :
+         replacement->indexing_map.GetSymbolicConstraints()) {
+      mark_used_dims(expr);
+    }
+    replacement->indexing_map.CompressVars(unused_dims, /*unused_symbols=*/{});
     SmallVector<Value, 4> used_dims;
     used_dims.reserve(aggregate_dims.size());
-    auto used_dim_bit_vector = ~replacement->indexing_map.RemoveUnusedVars();
-    for (auto used_dim_idx : used_dim_bit_vector.set_bits()) {
-      if (used_dim_idx < new_num_dims) {
-        used_dims.push_back(aggregate_dims[used_dim_idx]);
+    for (int i = 0; i < new_num_dims; ++i) {
+      if (!unused_dims[i]) {
+        used_dims.push_back(aggregate_dims[i]);
       }
     }
 
@@ -1386,9 +1407,11 @@ struct FoldConstantDimensions : public mlir::OpRewritePattern<LoopOp> {
             dim_replacements, {}, used_dim_vars.size(),
             loop_indexing_map.GetSymbolCount());
 
-    llvm::MapVector<SymbolicExpr, Interval> new_constraints;
+    SmallVector<std::pair<SymbolicExpr, Interval>> new_constraints;
+    new_constraints.reserve(loop_indexing_map.GetConstraintsCount());
     for (auto [expr, interval] : loop_indexing_map.GetSymbolicConstraints()) {
-      new_constraints[expr.ReplaceVariables(dim_replacements)] = interval;
+      new_constraints.push_back(
+          {expr.ReplaceVariables(dim_replacements), interval});
     }
 
     IndexingMap new_indexing_map(new_symbolic_map, std::move(used_dim_vars),
