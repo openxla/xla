@@ -16070,6 +16070,78 @@ TEST_F(AlgebraicSimplifierTest, ReduceBroadcastScalarToBroadcastMultiply) {
   EXPECT_EQ(root->operand(0)->opcode(), HloOpcode::kMultiply);
 }
 
+TEST_F(AlgebraicSimplifierTest, ReduceBroadcastMultiplierFloatOverflow) {
+  struct TestCase {
+    absl::string_view name;
+    absl::string_view dtype;
+    absl::string_view bcast_shape;
+    absl::string_view bcast_dims;
+    absl::string_view reduce_dims;
+    absl::string_view out_shape;
+    absl::string_view init;
+    bool expect_rewrite;
+  };
+  static constexpr TestCase kCases[] = {
+      {"f16_overflow_70000", "f16", "[70000,3]", "{1}", "{0}", "[3]", "0",
+       false},
+      {"f16_above_max_65505", "f16", "[15,4367,3]", "{2}", "{0,1}", "[3]", "0",
+       false},
+      {"f8e4m3fn_overflow_500", "f8e4m3fn", "[500,3]", "{1}", "{0}", "[3]", "0",
+       false},
+      {"f8e4m3fn_above_max_449", "f8e4m3fn", "[449,3]", "{1}", "{0}", "[3]",
+       "0", false},
+      {"f8e5m2_overflow_70000", "f8e5m2", "[70000,3]", "{1}", "{0}", "[3]", "0",
+       false},
+      {"f8e5m2_above_max_57345", "f8e5m2", "[15,3823,3]", "{2}", "{0,1}", "[3]",
+       "0", false},
+      {"f4e2m1fn_saturate_8", "f4e2m1fn", "[8,2]", "{1}", "{0}", "[2]", "0",
+       false},
+      {"f4e2m1fn_above_max_7", "f4e2m1fn", "[7,2]", "{1}", "{0}", "[2]", "0",
+       false},
+      {"f8e8m0fnu_no_zero", "f8e8m0fnu", "[3,2]", "{1}", "{0}", "[2]", "1",
+       false},
+      {"f16_at_max_65504", "f16", "[32,2047,3]", "{2}", "{0,1}", "[3]", "0",
+       true},
+      {"f8e4m3fn_at_max_448", "f8e4m3fn", "[64,7,3]", "{2}", "{0,1}", "[3]",
+       "0", true},
+      {"f8e5m2_at_max_57344", "f8e5m2", "[1024,56,3]", "{2}", "{0,1}", "[3]",
+       "0", true},
+      {"f4e2m1fn_at_max_6", "f4e2m1fn", "[6,2]", "{1}", "{0}", "[2]", "0",
+       true},
+      {"bf16_large_70000", "bf16", "[70000,3]", "{1}", "{0}", "[3]", "0", true},
+      {"f32_large_70000", "f32", "[70000,3]", "{1}", "{0}", "[3]", "0", true},
+      {"s32_large_70000", "s32", "[70000,3]", "{1}", "{0}", "[3]", "0", true},
+      {"s8_wrap_259", "s8", "[259,3]", "{1}", "{0}", "[3]", "0", true},
+  };
+  for (const TestCase& tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    const std::string hlo_string = absl::StrCat(
+        "HloModule m\nadd_fn {\n  x = ", tc.dtype,
+        "[] parameter(0)\n  y = ", tc.dtype,
+        "[] parameter(1)\n  ROOT s = ", tc.dtype,
+        "[] add(x, y)\n}\nENTRY main {\n  p = ", tc.dtype, tc.out_shape,
+        " parameter(0)\n  b = ", tc.dtype, tc.bcast_shape,
+        " broadcast(p), dimensions=", tc.bcast_dims, "\n  z = ", tc.dtype,
+        "[] constant(", tc.init, ")\n  ROOT r = ", tc.dtype, tc.out_shape,
+        " reduce(b, z), dimensions=", tc.reduce_dims, ", to_apply=add_fn\n}\n");
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(hlo_string));
+    if (!tc.expect_rewrite) {
+      EXPECT_THAT(AlgebraicSimplifier(default_options_).Run(module.get()),
+                  absl_testing::IsOkAndHolds(false));
+      EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
+                HloOpcode::kReduce);
+    } else {
+      HloPassFix<AlgebraicSimplifier> simplifier(default_options_);
+      ASSERT_THAT(simplifier.Run(module.get()),
+                  absl_testing::IsOkAndHolds(true));
+      EXPECT_THAT(module->entry_computation()->root_instruction(),
+                  GmockMatch(m::Multiply(m::Parameter(0),
+                                         m::Broadcast(m::ConstantScalar()))));
+    }
+  }
+}
+
 TEST_F(AlgebraicSimplifierTest, SinkCbrtThroughMax) {
   absl::string_view hlo_string = R"(
     HloModule module

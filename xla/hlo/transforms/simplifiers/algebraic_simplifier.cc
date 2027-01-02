@@ -9748,6 +9748,22 @@ absl::Status AlgebraicSimplifierVisitor::HandleReduce(HloInstruction* hlo) {
     }
 
     if (only_reduce_dims_from_broadcast) {
+      // Skip the rewrite when common_dims_prod exceeds the finite range of the
+      // floating point element type (or when the type has no zero, such as
+      // F8E8M0FNU), which would otherwise emit inf, NaN, or a clamped scalar.
+      const PrimitiveType element_type =
+          arg->operand(0)->shape().element_type();
+      if (primitive_util::IsFloatingPointType(element_type) &&
+          (!primitive_util::HasPositiveZero(element_type) ||
+           !primitive_util::FloatingPointTypeSwitch(
+               [&](auto kType) {
+                 return static_cast<double>(common_dims_prod) <=
+                        static_cast<double>(
+                            std::numeric_limits<NativeTypeOf<kType>>::max());
+               },
+               element_type))) {
+        return absl::OkStatus();
+      }
       // HloConstantFolding will later remove any unnecessary multiply and add
       // instructions.
       HloInstruction* multiplier =
