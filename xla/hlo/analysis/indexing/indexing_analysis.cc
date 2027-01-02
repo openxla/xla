@@ -319,11 +319,15 @@ IndexingMap RescaleIndexingMap(const IndexingMap& operand_map,
   for (const auto& [scale_dim, operand_dim, expr] :
        llvm::zip(scale_shape.dimensions(), operand_shape.dimensions(),
                  symbolic_map.GetResults())) {
+    if (scale_dim == operand_dim) {
+      exprs.push_back(expr);
+      continue;
+    }
+    CHECK_NE(scale_dim, 0)
+        << "Scale dimension must divide the operand dimension.";
     CHECK_EQ(operand_dim % scale_dim, 0)
         << "Scale dimension must divide the operand dimension.";
-    exprs.push_back(scale_dim == operand_dim
-                        ? expr
-                        : expr.floorDiv(operand_dim / scale_dim));
+    exprs.push_back(expr.floorDiv(operand_dim / scale_dim));
   }
   return IndexingMap{SymbolicMap::Get(symbolic_map.GetSymbolicExprContext(),
                                       symbolic_map.GetNumDims(),

@@ -101,7 +101,11 @@ absl::Status CheckOperandAndScaleShapes(absl::string_view side,
   }
 
   for (int i = 0; i < operand->shape().dimensions().size(); ++i) {
-    if (operand->shape().dimensions(i) % scale->shape().dimensions(i)) {
+    if (operand->shape().dimensions(i) == scale->shape().dimensions(i)) {
+      continue;
+    }
+    if (scale->shape().dimensions(i) == 0 ||
+        operand->shape().dimensions(i) % scale->shape().dimensions(i) != 0) {
       return InvalidArgument(
           "%s: operand and scale dimensions must match or scale dimension must "
           "be divider of operand dimension: %d vs %d at index %d",

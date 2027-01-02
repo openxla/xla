@@ -239,6 +239,28 @@ TEST_F(ScaledDotRewriterElementSizeTest, FilterCallbackBehavior) {
   EXPECT_TRUE(changed_apply);
 }
 
+TEST_F(ScaledDotRewriterElementSizeTest, ZeroContractingDim) {
+  const std::string hlo_string = R"(
+    HloModule module
+    ENTRY main {
+      lhs = bf16[1,16,0] parameter(0)
+      rhs = bf16[1,16,0] parameter(1)
+      lhs_scale = bf16[1,16,0] parameter(2)
+      rhs_scale = bf16[1,16,0] parameter(3)
+      ROOT dot = f32[1,16,16] scaled-dot(lhs, rhs, lhs_scale, rhs_scale),
+        lhs_batch_dims={0},
+        rhs_batch_dims={0},
+        lhs_contracting_dims={2},
+        rhs_contracting_dims={2}
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(bool changed, ScaledDotRewriter().Run(module.get()));
+  EXPECT_TRUE(changed);
+  EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
+            HloOpcode::kDot);
+}
+
 TEST_F(ScaledDotRewriterElementSizeTest, SelectiveFilterCallbackBehavior) {
   const std::string hlo_string = R"(
     HloModule module

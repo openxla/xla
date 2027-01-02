@@ -2804,6 +2804,24 @@ TEST_F(IndexingAnalysisTest, ScaledDotOp) {
   )"));
 }
 
+TEST_F(IndexingAnalysisTest, ScaledDotOpZeroContractingDim) {
+  auto input_indexing = GetOutputToInputIndexing(ParseAndGetRoot(R"(
+    HloModule m
+    ENTRY e {
+      a = bf16[1,16,0] parameter(0)
+      b = bf16[1,16,0] parameter(1)
+      a_scale = bf16[1,16,0] parameter(2)
+      b_scale = bf16[1,16,0] parameter(3)
+      ROOT dot = f32[1,16,16] scaled-dot(a, b, a_scale, b_scale),
+        lhs_batch_dims={0},
+        rhs_batch_dims={0},
+        lhs_contracting_dims={2},
+        rhs_contracting_dims={2}
+    }
+  )"));
+  EXPECT_EQ(input_indexing.indexing_maps.size(), 4);
+}
+
 TEST_F(IndexingAnalysisTest, UnsupportedOps) {
   auto root = ParseAndGetRoot(R"(
     HloModule m

@@ -813,6 +813,11 @@ CodegenDecision IsTritonSupportedScaledDot(
         "Scaled dot is only supported on CUDA and ROCm.");
   }
   CHECK_GE(dot.operand_count(), 4);
+  if (ShapeUtil::IsZeroElementArray(dot.operand(0)->shape()) ||
+      ShapeUtil::IsZeroElementArray(dot.operand(1)->shape())) {
+    return CodegenDecision::Forbid(
+        "Scaled dot with zero-sized operand is not supported by Triton.");
+  }
   const DotDimensionNumbers& dnums = dot.dot_dimension_numbers();
   int64_t lhs_rank = dot.operand(0)->shape().dimensions().size();
   int64_t rhs_rank = dot.operand(1)->shape().dimensions().size();

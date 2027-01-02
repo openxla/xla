@@ -3188,6 +3188,27 @@ TEST_F(HloHardwareIndependentTestBase,
   }
 }
 
+TEST_F(HloHardwareIndependentTestBase,
+       ScaledDotWithZeroSizedOperandIsRejected) {
+  constexpr absl::string_view kHlo = R"hlo(
+    ENTRY e {
+      lhs = f8e4m3fn[1,16,0] parameter(0)
+      rhs = f8e4m3fn[1,16,0] parameter(1)
+      lhs_scale = f8e8m0fnu[1,16,0] parameter(2)
+      rhs_scale = f8e8m0fnu[1,16,0] parameter(3)
+      ROOT dot = f32[1,16,16] scaled-dot(lhs, rhs, lhs_scale, rhs_scale),
+          lhs_batch_dims={0}, rhs_batch_dims={0},
+          lhs_contracting_dims={2}, rhs_contracting_dims={2}
+    })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  const HloInstruction* dot = module->entry_computation()->root_instruction();
+  se::GpuComputeCapability hopper(se::CudaComputeCapability::Hopper());
+  CodegenDecision decision = IsTritonSupportedInstruction(*dot, hopper);
+  EXPECT_TRUE(decision.IsForbidden());
+  EXPECT_THAT(decision.Explain(), HasSubstr("zero-sized operand"));
+}
+
 // Triton cannot lower F8E4M3FN conversions before sm89.
 class ScaledDotF8E4M3FNTest
     : public SupportTest,
