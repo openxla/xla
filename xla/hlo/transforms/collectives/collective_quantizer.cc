@@ -38,6 +38,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_query.h"
+#include "xla/literal.h"
 #include "xla/service/collective_ops_utils.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/shape.h"
@@ -563,6 +564,25 @@ absl::StatusOr<bool> MatchQuantization(HloInstruction* instr) {
                               : instr->replica_groups()));
     if (!scale_is_replicated) {
       return false;
+    }
+    // Unmatched kCollectivePermute target partitions receive zeros, so moving
+    // kClamp ahead of a partial permutation requires clamp(lo, 0, hi) == 0.
+    if (instr->opcode() == HloOpcode::kCollectivePermute) {
+      const int64_t n = instr->GetModule()->config().num_partitions();
+      absl::flat_hash_set<int64_t> targets;
+      for (const auto& [s, t] : instr->source_target_pairs()) {
+        targets.insert((s >= 0 && s < n && t >= 0 && t < n) ? t : -1);
+      }
+      const Literal& lo = subgraph->clamp->operand(0)->operand(0)->literal();
+      const Literal& hi = subgraph->clamp->operand(2)->operand(0)->literal();
+      if ((targets.contains(-1) || static_cast<int64_t>(targets.size()) != n) &&
+          !((lo.GetFirstInteger().value_or(1) <= 0 &&
+             (lo.shape().element_type() == U64 ||
+              0 <= hi.GetFirstInteger().value_or(-1))) ||
+            (lo.GetSumAsDouble({0}).value_or(1.0) <= 0.0 &&
+             0.0 <= hi.GetSumAsDouble({0}).value_or(-1.0)))) {
+        return false;
+      }
     }
   }
 

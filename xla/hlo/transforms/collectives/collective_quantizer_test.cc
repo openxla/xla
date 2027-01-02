@@ -1219,5 +1219,130 @@ TEST_F(CollectiveQuantizerTest,
   EXPECT_FALSE(changed);
 }
 
+TEST_F(CollectiveQuantizerTest,
+       CollectivePermuteQuantizePositiveLowerClampNotMoved) {
+  constexpr absl::string_view kHloString = R"hlo(
+  HloModule module, num_partitions=8
+  ENTRY entry {
+    param = bf16[8,32,8,128] parameter(0)
+    collective-permute = bf16[8,32,8,128] collective-permute(param), source_target_pairs={{0,1},{2,3},{4,5},{6,7}}, channel_id=1
+    scale = bf16[] parameter(1), sharding={replicated}
+    scale_bcast = bf16[8,32,8,128] broadcast(scale), dimensions={}
+    divide = bf16[8,32,8,128] divide(collective-permute, scale_bcast)
+    clamp_lower = bf16[] constant(2.0)
+    clamp_lower_bcast = bf16[8,32,8,128] broadcast(clamp_lower), dimensions={}
+    clamp_upper = bf16[] constant(448.0)
+    clamp_upper_bcast = bf16[8,32,8,128] broadcast(clamp_upper), dimensions={}
+    clamp = bf16[8,32,8,128] clamp(clamp_lower_bcast, divide, clamp_upper_bcast)
+    ROOT convert = f8e4m3fn[8,32,8,128] convert(clamp)
+  }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloString));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunCollectiveQuantizer(module.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(CollectiveQuantizerTest,
+       CollectivePermuteQuantizeNegativeUpperClampNotMoved) {
+  constexpr absl::string_view kHloString = R"hlo(
+  HloModule module, num_partitions=2
+  ENTRY entry {
+    param = f32[2,16] parameter(0)
+    collective-permute = f32[2,16] collective-permute(param), source_target_pairs={{0,1}}, channel_id=1
+    scale = f32[] parameter(1), sharding={replicated}
+    scale_bcast = f32[2,16] broadcast(scale), dimensions={}
+    multiply = f32[2,16] multiply(collective-permute, scale_bcast)
+    clamp_lower = f32[] constant(-10.0)
+    clamp_lower_bcast = f32[2,16] broadcast(clamp_lower), dimensions={}
+    clamp_upper = f32[] constant(-2.0)
+    clamp_upper_bcast = f32[2,16] broadcast(clamp_upper), dimensions={}
+    clamp = f32[2,16] clamp(clamp_lower_bcast, multiply, clamp_upper_bcast)
+    ROOT convert = bf16[2,16] convert(clamp)
+  }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloString));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunCollectiveQuantizer(module.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(CollectiveQuantizerTest,
+       CollectivePermuteQuantizePositiveUnsignedClampNotMoved) {
+  constexpr absl::string_view kHloString = R"hlo(
+  HloModule module, num_partitions=2
+  ENTRY entry {
+    param = u32[2,16] parameter(0)
+    collective-permute = u32[2,16] collective-permute(param), source_target_pairs={{0,1}}, channel_id=1
+    scale = u32[] parameter(1), sharding={replicated}
+    scale_bcast = u32[2,16] broadcast(scale), dimensions={}
+    multiply = u32[2,16] multiply(collective-permute, scale_bcast)
+    clamp_lower = u32[] constant(4)
+    clamp_lower_bcast = u32[2,16] broadcast(clamp_lower), dimensions={}
+    clamp_upper = u32[] constant(12)
+    clamp_upper_bcast = u32[2,16] broadcast(clamp_upper), dimensions={}
+    clamp = u32[2,16] clamp(clamp_lower_bcast, multiply, clamp_upper_bcast)
+    ROOT convert = u8[2,16] convert(clamp)
+  }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloString));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunCollectiveQuantizer(module.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(CollectiveQuantizerTest,
+       CollectivePermuteQuantizeFullPermutationPositiveClampMoved) {
+  constexpr absl::string_view kHloString = R"hlo(
+  HloModule module, num_partitions=2
+  ENTRY entry {
+    param = f32[2,16] parameter(0)
+    collective-permute = f32[2,16] collective-permute(param), source_target_pairs={{0,1},{1,0}}, channel_id=1
+    scale = f32[] parameter(1), sharding={replicated}
+    scale_bcast = f32[2,16] broadcast(scale), dimensions={}
+    multiply = f32[2,16] multiply(collective-permute, scale_bcast)
+    clamp_lower = f32[] constant(2.0)
+    clamp_lower_bcast = f32[2,16] broadcast(clamp_lower), dimensions={}
+    clamp_upper = f32[] constant(10.0)
+    clamp_upper_bcast = f32[2,16] broadcast(clamp_upper), dimensions={}
+    clamp = f32[2,16] clamp(clamp_lower_bcast, multiply, clamp_upper_bcast)
+    ROOT convert = bf16[2,16] convert(clamp)
+  }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloString));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunCollectiveQuantizer(module.get()));
+  EXPECT_TRUE(changed);
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      op::CollectivePermute(op::Convert(op::Clamp(
+          op::Broadcast(), op::Multiply(op::Parameter(), op::Broadcast()),
+          op::Broadcast()))));
+}
+
+TEST_F(CollectiveQuantizerTest,
+       CollectivePermuteQuantizeZeroLowerUnsignedClampMoved) {
+  constexpr absl::string_view kHloString = R"hlo(
+  HloModule module, num_partitions=2
+  ENTRY entry {
+    param = u32[2,16] parameter(0)
+    collective-permute = u32[2,16] collective-permute(param), source_target_pairs={{0,1}}, channel_id=1
+    scale = u32[] parameter(1), sharding={replicated}
+    scale_bcast = u32[2,16] broadcast(scale), dimensions={}
+    multiply = u32[2,16] multiply(collective-permute, scale_bcast)
+    clamp_lower = u32[] constant(0)
+    clamp_lower_bcast = u32[2,16] broadcast(clamp_lower), dimensions={}
+    clamp_upper = u32[] constant(255)
+    clamp_upper_bcast = u32[2,16] broadcast(clamp_upper), dimensions={}
+    clamp = u32[2,16] clamp(clamp_lower_bcast, multiply, clamp_upper_bcast)
+    ROOT convert = u8[2,16] convert(clamp)
+  }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloString));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunCollectiveQuantizer(module.get()));
+  EXPECT_TRUE(changed);
+}
+
 }  // namespace
 }  // namespace xla
