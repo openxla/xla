@@ -33,6 +33,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_module_metadata.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_print_options.h"
@@ -1710,6 +1711,177 @@ ENTRY %main (p0: f32[], p1: f32[]) -> f32[] {
   auto* root = module->entry_computation()->root_instruction();
   EXPECT_EQ(root->opcode(), HloOpcode::kAdd);
   EXPECT_EQ(root->frontend_attributes().map().at("_xla_compute_type"), "host");
+}
+
+TEST_F(CallInlinerTest, InliningCompositeWithInlineableAttrDoesNotLeakToRoot) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule composite_inlineable_false
+
+%add (p0: f32[], p1: f32[]) -> f32[] {
+  %p0 = f32[] parameter(0)
+  %p1 = f32[] parameter(1)
+  ROOT %add = f32[] add(%p0, %p1)
+}
+
+ENTRY %main (p0: f32[], p1: f32[]) -> f32[] {
+  %p0 = f32[] parameter(0)
+  %p1 = f32[] parameter(1)
+  ROOT %call = f32[] call(%p0, %p1), to_apply=%add, is_composite=true,
+    frontend_attributes={composite.attributes="{}", composite.name="my.comp", composite.version="1", inlineable="false"}
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  CallInliner call_inliner(
+      /*single_call_site=*/false,
+      /*composites_to_preserve=*/{},
+      /*override_policy=*/
+      [](const CallGraph&, const HloInstruction*) {
+        return CallInliner::InlineOverridePolicy::
+            kAllowIgnoreFrontendAttributes;
+      });
+  ASSERT_THAT(call_inliner.Run(module.get()), absl_testing::IsOkAndHolds(true));
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(root, op::Add());
+  EXPECT_FALSE(root->has_frontend_attribute("inlineable"));
+  EXPECT_FALSE(root->has_frontend_attributes());
+}
+
+TEST_F(CallInlinerTest,
+       InliningCompositeWithXlaLateDoesNotLeakToSurvivingInnerCall) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule composite_wrapping_inner_call
+
+%inner (p0: f32[], p1: f32[]) -> f32[] {
+  %p0 = f32[] parameter(0)
+  %p1 = f32[] parameter(1)
+  ROOT %add = f32[] add(%p0, %p1)
+}
+
+%outer_comp (p0: f32[], p1: f32[]) -> f32[] {
+  %p0 = f32[] parameter(0)
+  %p1 = f32[] parameter(1)
+  ROOT %inner_call = f32[] call(%p0, %p1), to_apply=%inner
+}
+
+ENTRY %main (p0: f32[], p1: f32[]) -> f32[] {
+  %p0 = f32[] parameter(0)
+  %p1 = f32[] parameter(1)
+  ROOT %comp = f32[] call(%p0, %p1), to_apply=%outer_comp, is_composite=true,
+    frontend_attributes={composite.attributes="{}", composite.name="my.comp", composite.version="1", inlineable="xla_late"}
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  CallInliner composite_only_inliner(
+      /*single_call_site=*/false,
+      /*composites_to_preserve=*/{},
+      /*override_policy=*/
+      [](const CallGraph&, const HloInstruction* instruction) {
+        return instruction->is_composite()
+                   ? CallInliner::InlineOverridePolicy::
+                         kAllowIgnoreFrontendAttributes
+                   : CallInliner::InlineOverridePolicy::kProhibitInline;
+      });
+  ASSERT_THAT(composite_only_inliner.Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_THAT(root, op::Call());
+  EXPECT_EQ(root->to_apply()->name(), "inner");
+  EXPECT_FALSE(root->has_frontend_attribute("inlineable"));
+  EXPECT_FALSE(root->has_frontend_attributes());
+
+  // A subsequent default CallInliner pass must still be able to inline the
+  // surviving inner call rather than being blocked by a leaked inlineable attr.
+  ASSERT_THAT(CallInliner().Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(module->entry_computation()->root_instruction(), op::Add());
+}
+
+TEST_F(CallInlinerTest,
+       InliningCallErasesInlineableWhilePreservingOtherFrontendAttributes) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule inlineable_and_other_fe_attr
+
+%add (p0: f32[], p1: f32[]) -> f32[] {
+  %p0 = f32[] parameter(0)
+  %p1 = f32[] parameter(1)
+  ROOT %add = f32[] add(%p0, %p1)
+}
+
+ENTRY %main (p0: f32[], p1: f32[]) -> f32[] {
+  %p0 = f32[] parameter(0)
+  %p1 = f32[] parameter(1)
+  ROOT %call = f32[] call(%p0, %p1), to_apply=%add,
+    frontend_attributes={_xla_compute_type="host", inlineable="xla_early"}
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_THAT(CallInliner().Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(root, op::Add());
+  EXPECT_FALSE(root->has_frontend_attribute("inlineable"));
+  EXPECT_EQ(root->get_frontend_attribute("_xla_compute_type"), "host");
+}
+
+TEST_F(CallInlinerTest, InliningOuterCallPreservesInnerCallOwnInlineableAttr) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule outer_comp_inner_non_inlineable_call
+
+%inner (p0: f32[], p1: f32[]) -> f32[] {
+  %p0 = f32[] parameter(0)
+  %p1 = f32[] parameter(1)
+  ROOT %add = f32[] add(%p0, %p1)
+}
+
+%outer_comp (p0: f32[], p1: f32[]) -> f32[] {
+  %p0 = f32[] parameter(0)
+  %p1 = f32[] parameter(1)
+  ROOT %inner_call = f32[] call(%p0, %p1), to_apply=%inner,
+    frontend_attributes={inlineable="false"}
+}
+
+ENTRY %main (p0: f32[], p1: f32[]) -> f32[] {
+  %p0 = f32[] parameter(0)
+  %p1 = f32[] parameter(1)
+  ROOT %comp = f32[] call(%p0, %p1), to_apply=%outer_comp, is_composite=true,
+    frontend_attributes={composite.attributes="{}", composite.name="my.comp", composite.version="1", inlineable="xla_late"}
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  CallInliner composite_only_inliner(
+      /*single_call_site=*/false,
+      /*composites_to_preserve=*/{},
+      /*override_policy=*/
+      [](const CallGraph&, const HloInstruction* instruction) {
+        return instruction->is_composite()
+                   ? CallInliner::InlineOverridePolicy::
+                         kAllowIgnoreFrontendAttributes
+                   : CallInliner::InlineOverridePolicy::kProhibitInline;
+      });
+  ASSERT_THAT(composite_only_inliner.Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_THAT(root, op::Call());
+  EXPECT_EQ(root->to_apply()->name(), "inner");
+  EXPECT_EQ(root->get_frontend_attribute("inlineable"), "false");
+
+  // Erasing the outer call's inlineable attribute before cloning must leave
+  // the inner call's own inlineable="false" policy intact.
+  ASSERT_THAT(CallInliner().Run(module.get()),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(module->entry_computation()->root_instruction(), op::Call());
 }
 
 }  // namespace
