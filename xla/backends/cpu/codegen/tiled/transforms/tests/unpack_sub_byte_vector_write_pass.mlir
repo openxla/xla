@@ -96,3 +96,60 @@ func.func @ignores_non_sub_byte_type_write(%arg0 : vector<2xi8>, %arg1 : memref<
   // CHECK-NEXT: return
   return
 }
+
+// -----
+
+#perm_d0_read = affine_map<(d0, d1) -> (d0)>
+func.func @unpacks_2d_transposed_read(%arg0 : memref<4x8xi1>, %i : index, %j : index) -> vector<2xi1> {
+  // CHECK-LABEL: @unpacks_2d_transposed_read
+  // CHECK-SAME: (%[[MEM:.*]]: memref<4x8xi1>, %[[I:.*]]: index, %[[J:.*]]: index)
+  // CHECK-DAG: %[[C1:.*]] = arith.constant 1 : index
+  // CHECK: %[[READ0:.*]] = vector.transfer_read %[[MEM]][%[[I]], %[[J]]],
+  // CHECK: %[[I1:.*]] = arith.addi %[[I]], %[[C1]] : index
+  // CHECK: %[[READ1:.*]] = vector.transfer_read %[[MEM]][%[[I1]], %[[J]]],
+  %pad = ub.poison : i1
+  %result = vector.transfer_read %arg0[%i, %j], %pad {permutation_map = #perm_d0_read} : memref<4x8xi1>, vector<2xi1>
+  return %result : vector<2xi1>
+}
+
+// -----
+
+#perm_d0_write = affine_map<(d0, d1) -> (d0)>
+func.func @unpacks_2d_transposed_write(%arg0 : vector<2xi1>, %arg1 : memref<4x8xi1>, %i : index, %j : index) {
+  // CHECK-LABEL: @unpacks_2d_transposed_write
+  // CHECK-SAME: (%[[VEC:.*]]: vector<2xi1>, %[[MEM:.*]]: memref<4x8xi1>, %[[I:.*]]: index, %[[J:.*]]: index)
+  // CHECK-DAG: %[[C1:.*]] = arith.constant 1 : index
+  // CHECK: vector.transfer_write %{{.*}}, %[[MEM]][%[[I]], %[[J]]]
+  // CHECK: %[[I1:.*]] = arith.addi %[[I]], %[[C1]] : index
+  // CHECK: vector.transfer_write %{{.*}}, %[[MEM]][%[[I1]], %[[J]]]
+  vector.transfer_write %arg0, %arg1[%i, %j] {permutation_map = #perm_d0_write} : vector<2xi1>, memref<4x8xi1>
+  return
+}
+
+// -----
+
+#bcast = affine_map<() -> (0)>
+func.func @unpacks_0d_broadcast_read(%arg0 : memref<i1>) -> vector<2xi1> {
+  // CHECK-LABEL: @unpacks_0d_broadcast_read
+  // CHECK-SAME: (%[[MEM:.*]]: memref<i1>)
+  // CHECK: %[[READ0:.*]] = vector.transfer_read %[[MEM]][],
+  // CHECK: %[[EXTRACT0:.*]] = vector.extract %[[READ0]][0]
+  // CHECK: %[[READ1:.*]] = vector.transfer_read %[[MEM]][],
+  // CHECK: %[[EXTRACT1:.*]] = vector.extract %[[READ1]][0]
+  // CHECK: %[[RES:.*]] = vector.from_elements %[[EXTRACT0]], %[[EXTRACT1]] : vector<2xi1>
+  // CHECK: return %[[RES]]
+  %pad = ub.poison : i1
+  %result = vector.transfer_read %arg0[], %pad {in_bounds = [true], permutation_map = #bcast} : memref<i1>, vector<2xi1>
+  return %result : vector<2xi1>
+}
+
+// -----
+
+func.func @ignores_scalable_vector_read(%arg0 : memref<8xi1>) -> vector<[4]xi1> {
+  // CHECK-LABEL: @ignores_scalable_vector_read
+  // CHECK: vector.transfer_read %arg0[%{{.*}}], %{{.*}} : memref<8xi1>, vector<[4]xi1>
+  %pad = ub.poison : i1
+  %c0 = arith.constant 0 : index
+  %result = vector.transfer_read %arg0[%c0], %pad : memref<8xi1>, vector<[4]xi1>
+  return %result : vector<[4]xi1>
+}
