@@ -185,6 +185,24 @@ cc_library(
     ],
 )
 
+xla_cc_test(
+    name = "in_process_communicator_test",
+    srcs = ["in_process_communicator_test.cc"],
+    deps = [
+        ":cpu_collectives",
+        ":in_process_communicator",
+        "//xla:executable_run_options",
+        "//xla:xla_data_proto_cc",
+        "//xla/core/collectives:rank_id",
+        "//xla/runtime:device_id",
+        "//xla/service:collective_rendezvous",
+        "//xla/stream_executor:device_address",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/time",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cc_library(
     name = "gloo_kv_store",
     srcs = ["gloo_kv_store.cc"],
