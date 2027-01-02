@@ -1116,6 +1116,14 @@ int64_t GpuAsyncTracker::GetNumResourcesPerInstruction(
     int64_t resource_type, const HloInstruction& instr) const {
   CHECK_LT(resource_type,
            ResourceTypeToIndex(GpuResourceType::kGpuResourceTypeEnd));
+  if (IsCollectivesGroupAsyncOp(instr) || IsCustomCollectiveOp(&instr)) {
+    return absl::c_count_if(GetResourcesFromInstruction(instr),
+                            [resource_type](const ResourcePair& resource) {
+                              return resource.second ==
+                                         ResourceUsageType::kResourceOccupy &&
+                                     resource_type == resource.first;
+                            });
+  }
   int64_t num_resources =
       GpuAsyncTrackerBase::GetNumResourcesPerInstruction(resource_type, instr);
 
