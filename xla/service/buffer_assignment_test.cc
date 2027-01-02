@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/service/buffer_assignment.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -31,6 +32,7 @@ limitations under the License.
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
@@ -9635,6 +9637,274 @@ TEST_F(BufferAssignmentTest, BlockQuantizedConvolutionWithCalledComputation) {
   ASSERT_OK_AND_ASSIGN(BufferAllocation::Slice scale_slice,
                        assignment->GetUniqueTopLevelSlice(scale_root));
   EXPECT_TRUE(scale_slice.allocation()->is_thread_local());
+}
+
+TEST_F(BufferAssignmentTest, PackNonEscapingTupleTablesDefaultOffAndOptIn) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule PackNonEscapingTupleTables, is_scheduled=true
+
+fused_comp_0 {
+  a = f32[16]{0} parameter(0)
+  n = f32[16]{0} negate(a)
+  s = f32[16]{0} add(a, n)
+  ROOT t = (f32[16]{0}, f32[16]{0}) tuple(n, s)
+}
+
+fused_comp_1 {
+  a = f32[16]{0} parameter(0)
+  n = f32[16]{0} negate(a)
+  s = f32[16]{0} multiply(a, n)
+  ROOT t = (f32[16]{0}, f32[16]{0}) tuple(n, s)
+}
+
+ENTRY main {
+  p0 = f32[16]{0} parameter(0)
+  cs0 = (f32[16]{0}, f32[16]{0}, u32[]) copy-start(p0)
+  cd0 = f32[16]{0} copy-done(cs0)
+  cs1 = (f32[16]{0}, f32[16]{0}, u32[]) copy-start(cd0)
+  cd1 = f32[16]{0} copy-done(cs1)
+  f0 = (f32[16]{0}, f32[16]{0}) fusion(cd1), kind=kLoop, calls=fused_comp_0
+  g00 = f32[16]{0} get-tuple-element(f0), index=0
+  g01 = f32[16]{0} get-tuple-element(f0), index=1
+  sum0 = f32[16]{0} add(g00, g01)
+  f1 = (f32[16]{0}, f32[16]{0}) fusion(sum0), kind=kLoop, calls=fused_comp_1
+  g10 = f32[16]{0} get-tuple-element(f1), index=0
+  g11 = f32[16]{0} get-tuple-element(f1), index=1
+  ROOT out = f32[16]{0} add(g10, g11)
+}
+)hlo";
+
+  constexpr int64_t kAlign = 256;
+  for (auto algo :
+       {buffer_assignment::BufferAssignmentAlgorithmProto::DEFAULT,
+        buffer_assignment::BufferAssignmentAlgorithmProto::FAST_MERGE}) {
+    auto run_with_packing = [&](bool pack_tuples)
+        -> absl::StatusOr<std::pair<std::unique_ptr<VerifiedHloModule>,
+                                    std::unique_ptr<BufferAssignment>>> {
+      ABSL_ASSIGN_OR_RETURN(std::unique_ptr<VerifiedHloModule> module,
+                            ParseAndReturnVerifiedModule(kHlo));
+      BufferAssigner::Options opts;
+      opts.pack_non_escaping_tuple_tables = pack_tuples;
+      opts.buffer_assignment_algorithm = algo;
+      ABSL_ASSIGN_OR_RETURN(
+          std::unique_ptr<BufferAssignment> buffers,
+          BufferAssigner::Run(
+              module.get(),
+              std::make_unique<SequentialHloOrdering>(module->schedule()),
+              &BufferSizeBytes, &alias_info_,
+              [](LogicalBuffer::Color) { return kAlign; }, std::move(opts)));
+      return std::make_pair(std::move(module), std::move(buffers));
+    };
+
+    ASSERT_OK_AND_ASSIGN(auto off_result,
+                         run_with_packing(/*pack_tuples=*/false));
+    auto& [mod_off, buf_off] = off_result;
+    ASSERT_OK_AND_ASSIGN(auto on_result,
+                         run_with_packing(/*pack_tuples=*/true));
+    auto& [mod_on, buf_on] = on_result;
+
+    auto get_slices = [](const HloModule& module,
+                         const BufferAssignment& buffers)
+        -> absl::StatusOr<std::vector<BufferAllocation::Slice>> {
+      std::vector<BufferAllocation::Slice> slices;
+      for (absl::string_view name : {"cs0", "cs1", "f0", "f1"}) {
+        const HloInstruction* instr =
+            module.entry_computation()->GetInstructionWithName(name);
+        ABSL_ASSIGN_OR_RETURN(BufferAllocation::Slice slice,
+                              buffers.GetUniqueTopLevelSlice(instr));
+        slices.push_back(slice);
+      }
+      return slices;
+    };
+
+    ASSERT_OK_AND_ASSIGN(std::vector<BufferAllocation::Slice> slices_off,
+                         get_slices(*mod_off, *buf_off));
+    ASSERT_OK_AND_ASSIGN(std::vector<BufferAllocation::Slice> slices_on,
+                         get_slices(*mod_on, *buf_on));
+
+    // Default-off: every tuple table receives its own dedicated non-reusable
+    // allocation (later concatenated end-to-end by CombineTempAllocations), so
+    // all four tuple slices are strictly pairwise non-overlapping.
+    for (size_t i = 0; i < slices_off.size(); ++i) {
+      for (size_t j = i + 1; j < slices_off.size(); ++j) {
+        EXPECT_FALSE(slices_off[i].OverlapsWith(slices_off[j]));
+      }
+    }
+
+    // Opt-in: all four non-escaping tuple tables are heap-packed into the
+    // preallocated temp allocation at full color alignment, reusing space
+    // across non-overlapping tuple lifetimes and shrinking total temp memory.
+    for (const BufferAllocation::Slice& slice : slices_on) {
+      EXPECT_FALSE(slice.allocation()->is_tuple());
+      EXPECT_TRUE(slice.allocation()->IsPreallocatedTempBuffer());
+      EXPECT_EQ(slice.offset() % kAlign, 0);
+    }
+    EXPECT_LE(buf_on->temp_allocation_total_size(),
+              buf_off->temp_allocation_total_size() - 3 * kAlign);
+  }
+}
+
+TEST_F(BufferAssignmentTest,
+       PackNonEscapingTupleTablesFallbackPreservesIsTuple) {
+  // Single-temp-buffer module: `f_only` is the sole temporary buffer because
+  // `p0` is an entry parameter and `g0`, `g1`, `out` are live-out. This lets
+  // us directly verify that every non-delayed fallback path sets `is_tuple()`.
+  constexpr absl::string_view kSingleTempFusionHlo = R"hlo(
+HloModule PackTupleSingleTemp, is_scheduled=true
+
+fused_comp {
+  a = f32[16]{0} parameter(0)
+  n = f32[16]{0} negate(a)
+  s = f32[16]{0} add(a, n)
+  ROOT t = (f32[16]{0}, f32[16]{0}) tuple(n, s)
+}
+
+ENTRY main {
+  p0 = f32[16]{0} parameter(0)
+  f_only = (f32[16]{0}, f32[16]{0}) fusion(p0), kind=kLoop, calls=fused_comp
+  g0 = f32[16]{0} get-tuple-element(f_only), index=0
+  g1 = f32[16]{0} get-tuple-element(f_only), index=1
+  ROOT out = (f32[16]{0}, f32[16]{0}) tuple(g0, g1)
+}
+)hlo";
+
+  // 0. Baseline sanity check: default-off preserves `is_tuple() == true`, while
+  //    opt-in on sequential ordering packs `f_only` (`is_tuple() == false`).
+  for (bool pack_tuples : {false, true}) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kSingleTempFusionHlo));
+    BufferAssigner::Options opts;
+    opts.pack_non_escaping_tuple_tables = pack_tuples;
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<BufferAssignment> buffers,
+        BufferAssigner::Run(
+            module.get(),
+            std::make_unique<SequentialHloOrdering>(module->schedule()),
+            &BufferSizeBytes, &alias_info_,
+            [](LogicalBuffer::Color) { return 1; }, std::move(opts)));
+    const HloInstruction* f_only = FindInstruction(module.get(), "f_only");
+    ASSERT_OK_AND_ASSIGN(BufferAllocation::Slice slice,
+                         buffers->GetUniqueTopLevelSlice(f_only));
+    EXPECT_EQ(slice.allocation()->is_tuple(), !pack_tuples);
+  }
+
+  // 1. Non-sequential ordering (`DependencyHloOrdering`):
+  //    DelayTemporaryBufferAssignment returns false, so `f_only` must fall
+  //    back to a dedicated allocation with `is_tuple() == true`.
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kSingleTempFusionHlo));
+    BufferAssigner::Options opts;
+    opts.pack_non_escaping_tuple_tables = true;
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<BufferAssignment> buffers,
+        BufferAssigner::Run(
+            module.get(), std::make_unique<DependencyHloOrdering>(module.get()),
+            &BufferSizeBytes, &alias_info_,
+            [](LogicalBuffer::Color) { return 1; }, std::move(opts)));
+    const HloInstruction* f_only = FindInstruction(module.get(), "f_only");
+    ASSERT_OK_AND_ASSIGN(BufferAllocation::Slice slice,
+                         buffers->GetUniqueTopLevelSlice(f_only));
+    EXPECT_TRUE(slice.allocation()->is_tuple());
+  }
+
+  // 2. Required fixed offset: DelayTemporaryBufferAssignment returns false,
+  //    and the fallback allocation must preserve `is_tuple() == true`.
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kSingleTempFusionHlo));
+    BufferAssigner::Options opts;
+    opts.pack_non_escaping_tuple_tables = true;
+    opts.fixed_offset = [](const HloAliasAnalysis&, const HloInstruction* instr,
+                           const ShapeIndex& idx) -> std::optional<int64_t> {
+      if (instr->name() == "f_only" && idx.empty()) {
+        return 0;
+      }
+      return std::nullopt;
+    };
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<BufferAssignment> buffers,
+        BufferAssigner::Run(
+            module.get(),
+            std::make_unique<SequentialHloOrdering>(module->schedule()),
+            &BufferSizeBytes, &alias_info_,
+            [](LogicalBuffer::Color) { return 1; }, std::move(opts)));
+    const HloInstruction* f_only = FindInstruction(module.get(), "f_only");
+    ASSERT_OK_AND_ASSIGN(BufferAllocation::Slice slice,
+                         buffers->GetUniqueTopLevelSlice(f_only));
+    EXPECT_TRUE(slice.allocation()->is_tuple());
+  }
+
+  // 3. Custom live-range interference: DelayTemporaryBufferAssignment returns
+  //    false, and the fallback allocation must preserve `is_tuple() == true`.
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kSingleTempFusionHlo));
+    BufferAssigner::Options opts;
+    opts.pack_non_escaping_tuple_tables = true;
+    opts.live_range_interference_options =
+        BufferAssignment::LiveRangeInterferenceOptions{
+            .has_custom_interference = [](const HloAliasAnalysis&,
+                                          const HloValue& value) {
+              return value.instruction()->name() == "f_only" &&
+                     value.IsTopLevel();
+            },
+            .interferes = [](const HloAliasAnalysis&, const HloValue&,
+                             const HloValue&) -> std::optional<bool> {
+              return std::nullopt;
+            },
+    };
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<BufferAssignment> buffers,
+        BufferAssigner::Run(
+            module.get(),
+            std::make_unique<SequentialHloOrdering>(module->schedule()),
+            &BufferSizeBytes, &alias_info_,
+            [](LogicalBuffer::Color) { return 1; }, std::move(opts)));
+    const HloInstruction* f_only = FindInstruction(module.get(), "f_only");
+    ASSERT_OK_AND_ASSIGN(BufferAllocation::Slice slice,
+                         buffers->GetUniqueTopLevelSlice(f_only));
+    EXPECT_TRUE(slice.allocation()->is_tuple());
+  }
+
+  // 4. Escaping fusion tuple and plain kTuple root:
+  // CanPackNonEscapingTupleBuffer
+  //    returns false, so both keep `is_tuple() == true`.
+  {
+    constexpr absl::string_view kEscapingHlo = R"hlo(
+HloModule PackTupleEscaping, is_scheduled=true
+
+fused_comp_esc {
+  a = f32[16]{0} parameter(0)
+  n = f32[16]{0} negate(a)
+  s = f32[16]{0} add(a, n)
+  ROOT t = (f32[16]{0}, f32[16]{0}) tuple(n, s)
+}
+
+ENTRY main {
+  p0 = f32[16]{0} parameter(0)
+  f_esc = (f32[16]{0}, f32[16]{0}) fusion(p0), kind=kLoop, calls=fused_comp_esc
+  ROOT out = ((f32[16]{0}, f32[16]{0}), f32[16]{0}) tuple(f_esc, p0)
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kEscapingHlo));
+    BufferAssigner::Options opts;
+    opts.pack_non_escaping_tuple_tables = true;
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<BufferAssignment> buffers,
+        BufferAssigner::Run(
+            module.get(),
+            std::make_unique<SequentialHloOrdering>(module->schedule()),
+            &BufferSizeBytes, &alias_info_,
+            [](LogicalBuffer::Color) { return 1; }, std::move(opts)));
+    for (absl::string_view name : {"f_esc", "out"}) {
+      const HloInstruction* instr = FindInstruction(module.get(), name);
+      ASSERT_OK_AND_ASSIGN(BufferAllocation::Slice slice,
+                           buffers->GetUniqueTopLevelSlice(instr));
+      EXPECT_TRUE(slice.allocation()->is_tuple()) << "for " << name;
+    }
+  }
 }
 }  // namespace
 }  // namespace xla
