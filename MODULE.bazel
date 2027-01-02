@@ -58,9 +58,9 @@ bazel_dep(name = "rules_ml_toolchain")
 # echo "sha256-${HASH}"
 archive_override(
     module_name = "rules_ml_toolchain",
-    integrity = "sha512-iSQCObe6cCQsGAVgGGCToq9yfABIZgCIBZSu0oR3JPzQbHzCYJH1E1oQ36qUiGqs2GaRW3UmRtF2SnyuFon/sA==",
-    strip_prefix = "rules_ml_toolchain-685d0cf7b5d3eb068bbc4877e259e8801e9e9dc2",
-    urls = ["https://github.com/google-ml-infra/rules_ml_toolchain/archive/685d0cf7b5d3eb068bbc4877e259e8801e9e9dc2.tar.gz"],
+    integrity = "sha256-8tis6AG3Si2QyYsCVJBhozZcd+KYFpkOSMX+EIQnA5Q=",
+    strip_prefix = "rules_ml_toolchain-1238a2a5255b43bf227e63d170bb348ae1593bd6",
+    urls = ["https://github.com/google-ml-infra/rules_ml_toolchain/archive/1238a2a5255b43bf227e63d170bb348ae1593bd6.tar.gz"],
 )
 
 # TODO: Upstream the patch?
@@ -350,14 +350,13 @@ local_clang_configure = use_extension("@rules_ml_toolchain//extensions:local_cla
 use_repo(local_clang_configure, "local_config_clang")
 
 rocm_configure = use_extension("//third_party/extensions:rocm_configure.bzl", "rocm_configure_ext")
-use_repo(rocm_configure, "config_rocm_hipcc", "local_config_rocm")
+use_repo(rocm_configure, "local_config_rocm", "xla_rocm_dist")
 
+# Sets up the ROCm distribution, by default the one of
+# third_party/gpus/rocm_distro.bzl.
 rocm_hermetic = use_extension("@rules_ml_toolchain//extensions:rocm_hermetic_download.bzl", "rocm_hermetic_download_ext")
-
-override_repo(
-    rocm_hermetic,
-    config_rocm_hipcc = "config_rocm_hipcc",
-)
+override_repo(rocm_hermetic, rocm_hermetic_dist = "xla_rocm_dist")
+use_repo(rocm_hermetic, "config_rocm_hipcc", "rocm_hermetic_dist")
 
 tensorrt_configure = use_extension("//third_party/extensions:tensorrt_configure.bzl", "tensorrt_configure_ext")
 use_repo(tensorrt_configure, "local_config_tensorrt")
