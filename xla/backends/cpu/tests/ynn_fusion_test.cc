@@ -19,6 +19,7 @@ limitations under the License.
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <memory>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -33,6 +34,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/error_spec.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
@@ -881,6 +883,30 @@ INSTANTIATE_TEST_SUITE_P(YnnUnaryOpTestInstantiation, YnnUnaryOpTest,
                          ::testing::ValuesIn(unary_op_test_params),
                          YnnUnaryOpTest::Name);
 
+std::string MakeYnnUnaryFusionHlo(absl::string_view module_name,
+                                  absl::string_view op, absl::string_view dtype,
+                                  size_t n) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule $module
+
+    ynn_fusion {
+      %input = $dtype[$n] parameter(0)
+      ROOT %output = $dtype[$n] $op(%input)
+    }
+
+    ENTRY entry {
+      %p0 = $dtype[$n] parameter(0)
+      ROOT %fusion = $dtype[$n] fusion(%p0), kind=kCustom,
+        calls=ynn_fusion,
+        backend_config={"fusion_config": {kind: "__ynn_fusion"}}
+    }
+  )hlo";
+  return absl::StrReplaceAll(kHlo, {{"$module", module_name},
+                                    {"$op", op},
+                                    {"$dtype", dtype},
+                                    {"$n", absl::StrCat(n)}});
+}
+
 class YnnExpFlushToZeroTest : public HloInterpreterReferenceMixin<HloTestBase> {
  protected:
   template <typename T>
@@ -894,23 +920,8 @@ class YnnExpFlushToZeroTest : public HloInterpreterReferenceMixin<HloTestBase> {
       inputs[i] = static_cast<T>(min_x + (max_x - min_x) * i / (kCount - 1));
     }
 
-    constexpr absl::string_view kHlo = R"(
-      HloModule exp_near_smallest_normal
-
-      ynn_fusion {
-        %input = $dtype[$n] parameter(0)
-        ROOT %output = $dtype[$n] exponential(%input)
-      }
-
-      ENTRY entry {
-        %p0 = $dtype[$n] parameter(0)
-        ROOT %fusion = $dtype[$n] fusion(%p0), kind=kCustom,
-          calls=ynn_fusion,
-          backend_config={"fusion_config": {kind: "__ynn_fusion"}}
-      })";
-
-    std::string hlo_text = absl::StrReplaceAll(
-        kHlo, {{"$dtype", dtype}, {"$n", absl::StrCat(kCount)}});
+    std::string hlo_text = MakeYnnUnaryFusionHlo("exp_near_smallest_normal",
+                                                 "exponential", dtype, kCount);
     Literal p0 = LiteralUtil::CreateR1<T>(inputs);
     TF_ASSERT_OK_AND_ASSIGN(auto module,
                             ParseAndReturnVerifiedModule(hlo_text));
@@ -926,6 +937,95 @@ class YnnExpFlushToZeroTest : public HloInterpreterReferenceMixin<HloTestBase> {
 TEST_F(YnnExpFlushToZeroTest, ExpNearSmallestNormal) {
   RunExpNearSmallestNormalTest<float>("f32");
   RunExpNearSmallestNormalTest<double>("f64");
+}
+
+class YnnTanhTest : public HloInterpreterReferenceMixin<HloTestBase> {
+ protected:
+  // Runs tanh in a `__ynn_fusion` on signed zeros, both sides of `sat_x` (the
+  // first input whose tanh rounds to 1), +-max, +-inf, +-quiet_NaN, and
+  // `kSteps` increasing inputs in [lo, hi] (reaching 1) mirrored to [-lo, -hi],
+  // verifying signed zeros, saturation, NaN propagation, monotonicity, and odd
+  // symmetry.
+  template <typename T>
+  void RunSignOfZeroAndSaturationTest(absl::string_view dtype, T lo, T hi,
+                                      T sat_x) {
+    constexpr size_t kSteps = 4096;
+    const T prev_sat = std::nextafter(sat_x, T{0.0});
+    const T below_one = std::nextafter(T{1.0}, T{0.0});
+    const T max_val = std::numeric_limits<T>::max();
+    const T inf = std::numeric_limits<T>::infinity();
+    const T qnan = std::numeric_limits<T>::quiet_NaN();
+
+    std::vector<T> inputs;
+    inputs.reserve(12 + 2 * kSteps);
+    auto push = [&](T value) {
+      inputs.push_back(value);
+      return inputs.size() - 1;
+    };
+    const size_t neg_zero_idx = push(T{-0.0});
+    const size_t pos_zero_idx = push(T{0.0});
+    const size_t prev_sat_idx = push(prev_sat);
+    const size_t neg_prev_sat_idx = push(-prev_sat);
+    const size_t sat_idx = push(sat_x);
+    const size_t neg_sat_idx = push(-sat_x);
+    const size_t max_idx = push(max_val);
+    const size_t neg_max_idx = push(-max_val);
+    const size_t inf_idx = push(inf);
+    const size_t neg_inf_idx = push(-inf);
+    const size_t qnan_idx = push(qnan);
+    const size_t neg_qnan_idx = push(-qnan);
+
+    const size_t pos_start = inputs.size();
+    for (size_t i = 0; i < kSteps; ++i) {
+      inputs.push_back(lo + (hi - lo) * static_cast<T>(i) / (kSteps - 1));
+    }
+    const size_t neg_start = inputs.size();
+    for (size_t i = 0; i < kSteps; ++i) {
+      inputs.push_back(-inputs[pos_start + i]);
+    }
+
+    std::string hlo_text = MakeYnnUnaryFusionHlo(
+        "tanh_sign_of_zero_and_saturation", "tanh", dtype, inputs.size());
+    Literal p0 = LiteralUtil::CreateR1<T>(inputs);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(hlo_text));
+    ASSERT_OK_AND_ASSIGN(Literal result, Execute(std::move(module), {&p0},
+                                                 /*run_hlo_passes=*/false));
+    absl::Span<const T> y = result.data<T>();
+    ASSERT_EQ(y.size(), inputs.size());
+
+    // A comparison with the reference cannot see the sign of zero: -0 == +0.
+    EXPECT_EQ(y[neg_zero_idx], T{0.0});
+    EXPECT_TRUE(std::signbit(y[neg_zero_idx]));
+    EXPECT_EQ(y[pos_zero_idx], T{0.0});
+    EXPECT_FALSE(std::signbit(y[pos_zero_idx]));
+    EXPECT_EQ(y[prev_sat_idx], below_one);
+    EXPECT_EQ(y[neg_prev_sat_idx], -below_one);
+    EXPECT_EQ(y[sat_idx], T{1.0});
+    EXPECT_EQ(y[neg_sat_idx], T{-1.0});
+    EXPECT_EQ(y[max_idx], T{1.0});
+    EXPECT_EQ(y[neg_max_idx], T{-1.0});
+    EXPECT_EQ(y[inf_idx], T{1.0});
+    EXPECT_EQ(y[neg_inf_idx], T{-1.0});
+    EXPECT_TRUE(std::isnan(y[qnan_idx]));
+    EXPECT_TRUE(std::isnan(y[neg_qnan_idx]));
+    // A tolerance of a few ULPs cannot see a step down by one or two ULPs.
+    for (size_t i = 0; i < kSteps; ++i) {
+      if (i > 0) {
+        EXPECT_GE(y[pos_start + i], y[pos_start + i - 1])
+            << "x = " << inputs[pos_start + i];
+      }
+      EXPECT_EQ(y[neg_start + i], -y[pos_start + i])
+          << "x = " << inputs[pos_start + i];
+    }
+    EXPECT_EQ(y[pos_start + kSteps - 1], T{1.0});
+  }
+};
+
+TEST_F(YnnTanhTest, SignOfZeroAndSaturation) {
+  RunSignOfZeroAndSaturationTest<float>("f32", 8.0f, 9.5f, 0x1.205968p+3f);
+  RunSignOfZeroAndSaturationTest<double>("f64", 18.0, 19.5,
+                                         0x1.30fc1931f09cap+4);
 }
 
 }  // namespace
