@@ -1452,6 +1452,85 @@ TEST_F(GlobalDecreasingSizeBestFitHeapTest, ColocatedDifferentSize2) {
   EXPECT_EQ(0, result.chunk_map.at(buffer_c_).offset);
 }
 
+TEST_F(GlobalDecreasingSizeBestFitHeapTest,
+       FastMergeMergesColocationLiveRanges) {
+  // Buffer b is live only in the hole between colocated buffers a and c.
+  // kFastMerge merges the colocation live range [a.start, c.end], so b cannot
+  // share offset 0 with a and c (unlike the interval-tree best-fit path).
+  GlobalDecreasingSizeBestFitHeap<HloValue> heap(
+      /*alignment=*/1, GlobalDecreasingSizeBestFitHeap<HloValue>::kFastMerge);
+  heap.Alloc(buffer_a_, 10);
+  heap.Free(buffer_a_, 10);
+  heap.Alloc(buffer_b_, 10);
+  heap.Free(buffer_b_, 10);
+  heap.ShareWith(buffer_c_, buffer_a_, 10);
+  heap.Free(buffer_c_, 10);
+
+  ASSERT_OK_AND_ASSIGN(const HeapSimulator::Result<HloValue> results,
+                       heap.Finish());
+  ASSERT_EQ(1, results.heap_results.size());
+  const HeapSimulator::HeapResult<HloValue>& result =
+      results.heap_results.at(0);
+  EXPECT_EQ(20, result.heap_size);
+  EXPECT_EQ(0, result.chunk_map.at(buffer_a_).offset);
+  EXPECT_EQ(10, result.chunk_map.at(buffer_b_).offset);
+  EXPECT_EQ(0, result.chunk_map.at(buffer_c_).offset);
+}
+
+TEST_F(GlobalDecreasingSizeBestFitHeapTest, FastMergeColocatedDifferentSize) {
+  GlobalDecreasingSizeBestFitHeap<HloValue> heap(
+      /*alignment=*/1, GlobalDecreasingSizeBestFitHeap<HloValue>::kFastMerge);
+  heap.Alloc(buffer_a_, 40);
+  heap.Free(buffer_a_, 40);
+  heap.Alloc(buffer_b_, 20);
+  heap.ShareWith(buffer_c_, buffer_a_, 50);
+  heap.Free(buffer_c_, 50);
+  heap.Free(buffer_b_, 20);
+
+  ASSERT_OK_AND_ASSIGN(const HeapSimulator::Result<HloValue> results,
+                       heap.Finish());
+  ASSERT_EQ(1, results.heap_results.size());
+  const HeapSimulator::HeapResult<HloValue>& result =
+      results.heap_results.at(0);
+  EXPECT_EQ(70, result.heap_size);
+  EXPECT_EQ(50, result.chunk_map.at(buffer_a_).size);
+  EXPECT_EQ(20, result.chunk_map.at(buffer_b_).size);
+  EXPECT_EQ(50, result.chunk_map.at(buffer_c_).size);
+  EXPECT_EQ(0, result.chunk_map.at(buffer_a_).offset);
+  EXPECT_EQ(50, result.chunk_map.at(buffer_b_).offset);
+  EXPECT_EQ(0, result.chunk_map.at(buffer_c_).offset);
+}
+
+TEST_F(GlobalDecreasingSizeBestFitHeapTest, FastSplit) {
+  GlobalDecreasingSizeBestFitHeap<HloValue> heap(
+      /*alignment=*/1, GlobalDecreasingSizeBestFitHeap<HloValue>::kFastSplit);
+  heap.Alloc(buffer_a_, 50);
+  heap.Free(buffer_a_, 50);
+  heap.ShareWith(buffer_b_, buffer_a_, 100);
+  heap.Free(buffer_b_, 100);
+  // 501st non-colocated buffer enters phase 2 (fast sweep-line pass) above
+  // phase 1's reserved region [0, 100).
+  std::vector<std::unique_ptr<HloValue>> extra_buffers;
+  std::vector<std::unique_ptr<HloInstruction>> extra_insts;
+  for (int i = 0; i < 501; ++i) {
+    extra_insts.push_back(HloInstruction::CreateParameter(
+        i + 10, ShapeUtil::MakeShape(F32, {1}), absl::StrFormat("extra%d", i)));
+    extra_buffers.push_back(std::make_unique<HloValue>(
+        100 + i, extra_insts.back().get(), ShapeIndex{}, /*is_phi=*/false));
+    const int64_t sz = i == 500 ? 1 : 2;
+    heap.Alloc(extra_buffers.back().get(), sz);
+    heap.Free(extra_buffers.back().get(), sz);
+  }
+
+  ASSERT_OK_AND_ASSIGN(const HeapSimulator::Result<HloValue> results,
+                       heap.Finish());
+  ASSERT_EQ(1, results.heap_results.size());
+  EXPECT_EQ(101, results.heap_results.at(0).heap_size);
+  EXPECT_EQ(100, results.heap_results.at(0)
+                     .chunk_map.at(extra_buffers.back().get())
+                     .offset);
+}
+
 class FindGlobalDecreasingSizeBestFitTest : public HeapAlgorithmTestBase {
  protected:
   class InheritedGlobalDecreasingSizeBestFitHeap
