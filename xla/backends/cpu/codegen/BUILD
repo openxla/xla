@@ -230,6 +230,7 @@ cc_library(
         "//xla/backends/cpu/runtime:msan_emulated_tls",
         "//xla/codegen:intrinsic_lib",
         "//xla/codegen/intrinsic",
+        "//xla/codegen/intrinsic:fptrunc",
         "//xla/codegen/intrinsic:intrinsic_compiler_lib",
         "//xla/service:hlo_module_config",
         "//xla/service/cpu:executable_proto_cc",
