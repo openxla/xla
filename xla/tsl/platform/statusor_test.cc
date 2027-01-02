@@ -507,27 +507,27 @@ class BenchmarkFactory {
 
   // A trivial factory that just returns the value. There is no status
   // object that could be returned to encapsulate an error
-  T* TrivialFactory() TF_ATTRIBUTE_NOINLINE { return value_; }
+  TF_ATTRIBUTE_NOINLINE T* TrivialFactory() { return value_; }
 
   // A more sophisticated factory, which returns a status to indicate
   // the result of the operation. The factory result is populated into
   // the user provided pointer result.
-  absl::Status ArgumentFactory(T** result) TF_ATTRIBUTE_NOINLINE {
+  TF_ATTRIBUTE_NOINLINE absl::Status ArgumentFactory(T** result) {
     *result = value_;
     return absl::OkStatus();
   }
 
-  absl::Status ArgumentFactoryFail(T** result) TF_ATTRIBUTE_NOINLINE {
+  TF_ATTRIBUTE_NOINLINE absl::Status ArgumentFactoryFail(T** result) {
     *result = nullptr;
     return absl::Status(absl::StatusCode::kCancelled, "");
   }
 
-  absl::Status ArgumentFactoryFailShortMsg(T** result) TF_ATTRIBUTE_NOINLINE {
+  TF_ATTRIBUTE_NOINLINE absl::Status ArgumentFactoryFailShortMsg(T** result) {
     *result = nullptr;
     return absl::Status(absl::StatusCode::kInternal, "");
   }
 
-  absl::Status ArgumentFactoryFailLongMsg(T** result) TF_ATTRIBUTE_NOINLINE {
+  TF_ATTRIBUTE_NOINLINE absl::Status ArgumentFactoryFailLongMsg(T** result) {
     *result = nullptr;
     return absl::Status(absl::StatusCode::kInternal,
                         "a big string of message junk that will never be read");
@@ -536,19 +536,19 @@ class BenchmarkFactory {
   // A factory that returns a StatusOr<T*>. If the factory operation
   // is OK, then the StatusOr<T*> will hold a T*. Otherwise, it will
   // hold a status explaining the error.
-  StatusOr<T*> StatusOrFactory() TF_ATTRIBUTE_NOINLINE {
+  TF_ATTRIBUTE_NOINLINE StatusOr<T*> StatusOrFactory() {
     return static_cast<T*>(value_);
   }
 
-  StatusOr<T*> StatusOrFactoryFail() TF_ATTRIBUTE_NOINLINE {
+  TF_ATTRIBUTE_NOINLINE StatusOr<T*> StatusOrFactoryFail() {
     return absl::Status(absl::StatusCode::kCancelled, "");
   }
 
-  StatusOr<T*> StatusOrFactoryFailShortMsg() TF_ATTRIBUTE_NOINLINE {
+  TF_ATTRIBUTE_NOINLINE StatusOr<T*> StatusOrFactoryFailShortMsg() {
     return absl::Status(absl::StatusCode::kInternal, "");
   }
 
-  StatusOr<T*> StatusOrFactoryFailLongMsg() TF_ATTRIBUTE_NOINLINE {
+  TF_ATTRIBUTE_NOINLINE StatusOr<T*> StatusOrFactoryFailLongMsg() {
     return absl::Status(absl::StatusCode::kInternal,
                         "a big string of message junk that will never be read");
   }
@@ -564,7 +564,7 @@ class BenchmarkType {
  public:
   BenchmarkType() {}
   virtual ~BenchmarkType() {}
-  virtual void DoWork() TF_ATTRIBUTE_NOINLINE {}
+  TF_ATTRIBUTE_NOINLINE virtual void DoWork() {}
 
  private:
   BenchmarkType(const BenchmarkType&) = delete;
