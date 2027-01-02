@@ -705,14 +705,18 @@ func.func @test_extract_strided(%arg0: memref<12x1xf64>, %arg1: index) -> tensor
   return %0 : tensor<2x1xf64>
 }
 // CHECK-LABEL: @test_extract_strided
-// CHECK: memref.alloca
+// CHECK: %[[PAD:.*]] = arith.constant 0.000000e+00 : f64
+// CHECK: %[[BUF:.*]] = memref.alloca
+// CHECK: %[[PAD_VEC:.*]] = vector.broadcast %[[PAD]] : f64 to vector<2x1xf64>
+// CHECK: vector.transfer_write %[[PAD_VEC]], %[[BUF]]
 // CHECK: xla.apply_indexing
 // CHECK: scf.for
 // CHECK:   scf.for
 // CHECK:     xla.apply_indexing
 // CHECK:     memref.load
 // CHECK:     memref.store
-// CHECK: vector.transfer_read
+// CHECK-NOT: vector.create_mask
+// CHECK: vector.transfer_read %[[BUF]]
 // CHECK: builtin.unrealized_conversion_cast
 // CHECK: return
 
@@ -1064,3 +1068,57 @@ func.func @test_dot_general_standalone(
 // CHECK-LABEL: @test_dot_general_standalone
 // CHECK: %[[ZERO:.*]] = arith.constant dense<0> : vector<8x1xi32>
 // CHECK: vector.contract {{.*}} %{{.*}}, %{{.*}}, %[[ZERO]] : vector<8x8xi32>, vector<8x1xi32> into vector<8x1xi32>
+
+// -----
+
+func.func @test_extract_rank_reducing(%arg0: memref<4x16xf32>,
+    %i: index {xla.range = [0 : index, 3 : index]},
+    %j: index {xla.range = [0 : index, 8 : index]}) -> tensor<4xf32> {
+  %0 = xtile.extract %arg0[%i, %j] [4, 1] [1, 1] : memref<4x16xf32> -> tensor<4xf32>
+  return %0 : tensor<4xf32>
+}
+// CHECK-LABEL: @test_extract_rank_reducing
+// CHECK: vector.transfer_read %{{.*}} : memref<4x16xf32>, vector<4x1xf32>
+// CHECK: vector.shape_cast %{{.*}} : vector<4x1xf32> to vector<4xf32>
+
+// -----
+
+func.func @test_insert_rank_reducing(%arg0: tensor<4xf32>, %arg1: memref<4x16xf32>,
+    %i: index {xla.range = [0 : index, 3 : index]},
+    %j: index {xla.range = [0 : index, 8 : index]}) {
+  xtile.insert %arg0 into %arg1[%i, %j] [4, 1] [1, 1] : tensor<4xf32> -> memref<4x16xf32>
+  return
+}
+// CHECK-LABEL: @test_insert_rank_reducing
+// CHECK: vector.shape_cast %{{.*}} : vector<4xf32> to vector<4x1xf32>
+// CHECK: vector.transfer_write %{{.*}} : vector<4x1xf32>, memref<4x16xf32>
+
+// -----
+
+func.func @test_extract_negative_offset(%arg0: memref<128xf32>,
+    %offset: index {xla.range = [-4 : index, 12 : index]}) -> tensor<8xf32> {
+  %0 = xtile.extract %arg0[%offset] [8] [1] : memref<128xf32> -> tensor<8xf32>
+  return %0 : tensor<8xf32>
+}
+// CHECK-LABEL: @test_extract_negative_offset
+// CHECK-NOT: scf.if
+// CHECK: %[[BUF:.*]] = memref.alloca() : memref<8xf32>
+// CHECK: vector.broadcast %{{.*}} : f32 to vector<8xf32>
+// CHECK: vector.transfer_write %{{.*}}, %[[BUF]]
+// CHECK: scf.for
+// CHECK:   memref.load
+// CHECK:   memref.store
+// CHECK: vector.transfer_read %[[BUF]]
+
+// -----
+
+func.func @test_insert_negative_offset(%arg0: tensor<8xf32>, %arg1: memref<128xf32>,
+    %offset: index {xla.range = [-4 : index, 12 : index]}) {
+  xtile.insert %arg0 into %arg1[%offset] [8] [1] : tensor<8xf32> -> memref<128xf32>
+  return
+}
+// CHECK-LABEL: @test_insert_negative_offset
+// CHECK-NOT: scf.if
+// CHECK: scf.for
+// CHECK:   vector.extract
+// CHECK:   memref.store

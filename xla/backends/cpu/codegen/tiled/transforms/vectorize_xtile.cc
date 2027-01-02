@@ -247,6 +247,31 @@ EmitElementsResult EmitElements(mlir::OpBuilder& builder, mlir::Location loc,
   return {loop_nest, ubs};
 }
 
+bool HasPossiblyNegativeOffset(ValueRange offsets) {
+  return llvm::any_of(offsets, [](Value offset) {
+    std::optional<Interval> range = GetRange(offset);
+    return !range.has_value() || range->lower < 0;
+  });
+}
+
+Value ReshapeVector(mlir::OpBuilder& builder, mlir::Location loc, Value vec,
+                    mlir::VectorType target_type) {
+  auto src_type = mlir::cast<mlir::VectorType>(vec.getType());
+  if (src_type == target_type) {
+    return vec;
+  }
+  if (target_type.getRank() == 0) {
+    llvm::SmallVector<int64_t> zeros(src_type.getRank(), 0);
+    Value scalar = mv::ExtractOp::create(builder, loc, vec, zeros);
+    return mv::BroadcastOp::create(builder, loc, target_type, scalar);
+  }
+  if (src_type.getRank() == 0) {
+    Value scalar = mv::ExtractOp::create(builder, loc, vec);
+    return mv::BroadcastOp::create(builder, loc, target_type, scalar);
+  }
+  return mv::ShapeCastOp::create(builder, loc, target_type, vec);
+}
+
 struct ConvertExtractTile
     : public mlir::OpConversionPattern<xtile::ExtractTileOp> {
   using mlir::OpConversionPattern<xtile::ExtractTileOp>::OpConversionPattern;
@@ -257,6 +282,9 @@ struct ConvertExtractTile
     mlir::Location loc = op.getLoc();
     mlir::VectorType result_vector_type = mlir::cast<mlir::VectorType>(
         this->getTypeConverter()->convertType(op.getType()));
+    llvm::ArrayRef<int64_t> full_tile_shape = op.getFullTileShape();
+    auto full_vector_type = mlir::VectorType::get(
+        full_tile_shape, result_vector_type.getElementType());
 
     ValueRange offsets = adaptor.getOffsets();
     Value source_memref = adaptor.getSource();
@@ -267,14 +295,49 @@ struct ConvertExtractTile
         rewriter, loc, result_vector_type.getElementType(),
         rewriter.getZeroAttr(result_vector_type.getElementType()));
 
-    if (llvm::any_of(op.getStrides(), llvm::not_equal_to<int64_t>(1))) {
+    if (full_vector_type.getRank() == 0) {
+      mlir::AffineMap permutation_map =
+          mlir::vector::getTransferMinorIdentityMap(source_memref_type,
+                                                    full_vector_type);
+      mlir::AffineMapAttr permutation_map_attr =
+          mlir::AffineMapAttr::get(permutation_map);
+      mlir::ArrayAttr in_bounds_attr =
+          GetInBoundsAttr(rewriter, full_vector_type.getRank(), true);
+      Value read = mv::TransferReadOp::create(
+          rewriter, loc, full_vector_type, source_memref, offsets,
+          permutation_map_attr, pad, /*mask=*/Value(), in_bounds_attr);
+      rewriter.replaceOp(op,
+                         ReshapeVector(rewriter, loc, read, result_vector_type));
+      return mlir::success();
+    }
+
+    if (llvm::any_of(op.getStrides(), llvm::not_equal_to<int64_t>(1)) ||
+        HasPossiblyNegativeOffset(offsets)) {
       auto buffer_type = mlir::MemRefType::get(
-          result_vector_type.getShape(), result_vector_type.getElementType());
+          full_tile_shape, full_vector_type.getElementType());
       Value buffer = mlir::memref::AllocaOp::create(rewriter, loc, buffer_type);
 
-      EmitElementsResult emit_result = EmitElements(
-          rewriter, loc, result_vector_type.getShape(), offsets,
-          op.getStrides(), source_memref_type.getShape(), ValueRange{},
+      llvm::SmallVector<Value> zero_indices(
+          full_vector_type.getRank(),
+          ma::ConstantIndexOp::create(rewriter, loc, 0));
+      mlir::AffineMap permutation_map =
+          mv::getTransferMinorIdentityMap(buffer_type, full_vector_type);
+      auto permutation_map_attr = mlir::AffineMapAttr::get(permutation_map);
+      mlir::ArrayAttr in_bounds_attr =
+          GetInBoundsAttr(rewriter, full_vector_type.getRank(), true);
+
+      // Initialize the temporary buffer with the padding value so that any
+      // out-of-bounds lanes (both negative-offset prefixes [0, lb) and
+      // trailing [ub, tile_dim) suffixes) read deterministic pad values.
+      Value pad_vec =
+          mv::BroadcastOp::create(rewriter, loc, full_vector_type, pad);
+      mv::TransferWriteOp::create(rewriter, loc, pad_vec, buffer, zero_indices,
+                                  permutation_map_attr, /*mask=*/Value(),
+                                  in_bounds_attr);
+
+      EmitElements(
+          rewriter, loc, full_tile_shape, offsets, op.getStrides(),
+          source_memref_type.getShape(), ValueRange{},
           [&](mlir::OpBuilder& b, mlir::Location loc, ValueRange ivs,
               ValueRange memref_coords,
               ValueRange loop_iter_args) -> ms::ValueVector {
@@ -284,50 +347,21 @@ struct ConvertExtractTile
             return {};
           });
 
-      llvm::SmallVector<Value> zero_indices(
-          result_vector_type.getRank(),
-          ma::ConstantIndexOp::create(rewriter, loc, 0));
-      mlir::AffineMap permutation_map =
-          mv::getTransferMinorIdentityMap(buffer_type, result_vector_type);
-      auto permutation_map_attr = mlir::AffineMapAttr::get(permutation_map);
-      mlir::ArrayAttr out_of_bounds_attr =
-          GetInBoundsAttr(rewriter, result_vector_type.getRank(), false);
-
-      auto mask_type = mlir::VectorType::get(result_vector_type.getShape(),
-                                             rewriter.getI1Type());
-      Value mask =
-          mv::CreateMaskOp::create(rewriter, loc, mask_type, emit_result.ubs);
-
       Value result_vec = mv::TransferReadOp::create(
-          rewriter, loc, result_vector_type, buffer, zero_indices,
-          permutation_map_attr, pad, mask, out_of_bounds_attr);
+          rewriter, loc, full_vector_type, buffer, zero_indices,
+          permutation_map_attr, pad, /*mask=*/Value(), in_bounds_attr);
 
-      rewriter.replaceOp(op, result_vec);
-      return mlir::success();
-    }
-
-    if (result_vector_type.getRank() == 0) {
-      mlir::AffineMap permutation_map =
-          mlir::vector::getTransferMinorIdentityMap(
-              mlir::cast<mlir::ShapedType>(source_memref.getType()),
-              result_vector_type);
-      mlir::AffineMapAttr permutation_map_attr =
-          mlir::AffineMapAttr::get(permutation_map);
-      mlir::ArrayAttr in_bounds_attr =
-          GetInBoundsAttr(rewriter, result_vector_type.getRank(), true);
-      rewriter.replaceOpWithNewOp<mv::TransferReadOp>(
-          op, result_vector_type, source_memref, offsets, permutation_map_attr,
-          pad, /*mask=*/Value(), in_bounds_attr);
+      rewriter.replaceOp(
+          op, ReshapeVector(rewriter, loc, result_vec, result_vector_type));
       return mlir::success();
     }
 
     // Check if in bounds
-    Value is_in_bounds = GetIsInBoundsCondition(
-        rewriter, loc, offsets, source_memref, result_vector_type.getShape());
+    Value is_in_bounds = GetIsInBoundsCondition(rewriter, loc, offsets,
+                                                source_memref, full_tile_shape);
 
     mlir::AffineMap permutation_map = mlir::vector::getTransferMinorIdentityMap(
-        mlir::cast<mlir::ShapedType>(source_memref.getType()),
-        result_vector_type);
+        source_memref_type, full_vector_type);
     mlir::AffineMapAttr permutation_map_attr =
         mlir::AffineMapAttr::get(permutation_map);
 
@@ -336,25 +370,27 @@ struct ConvertExtractTile
         /*thenBuilder=*/
         [&](mlir::OpBuilder& b, mlir::Location loc) {
           mlir::ArrayAttr in_bounds_attr =
-              GetInBoundsAttr(b, result_vector_type.getRank(), true);
+              GetInBoundsAttr(b, full_vector_type.getRank(), true);
           Value in_bounds_read = mv::TransferReadOp::create(
-              b, loc, result_vector_type, source_memref, offsets,
+              b, loc, full_vector_type, source_memref, offsets,
               permutation_map_attr, pad, /*mask=*/Value(), in_bounds_attr);
           ms::YieldOp::create(b, loc, in_bounds_read);
         },
         /*elseBuilder=*/
         [&](mlir::OpBuilder& b, mlir::Location loc) {
           Value mask =
-              GetMask(b, loc, offsets, source_memref, result_vector_type);
+              GetMask(b, loc, offsets, source_memref, full_vector_type);
           mlir::ArrayAttr out_of_bounds_attr =
-              GetInBoundsAttr(b, result_vector_type.getRank(), false);
+              GetInBoundsAttr(b, full_vector_type.getRank(), false);
           Value masked_read = mlir::vector::TransferReadOp::create(
-              b, loc, result_vector_type, source_memref, offsets,
+              b, loc, full_vector_type, source_memref, offsets,
               permutation_map_attr, pad, mask, out_of_bounds_attr);
           ms::YieldOp::create(b, loc, masked_read);
         });
 
-    rewriter.replaceOp(op, if_op.getResult(0));
+    rewriter.replaceOp(
+        op, ReshapeVector(rewriter, loc, if_op.getResult(0),
+                          result_vector_type));
     return mlir::success();
   }
 };
@@ -374,21 +410,40 @@ struct ConvertInsertTile
     Value source_vector = adaptor.getSource();
     mlir::VectorType source_vector_type =
         mlir::cast<mlir::VectorType>(source_vector.getType());
+    llvm::ArrayRef<int64_t> full_tile_shape = op.getFullTileShape();
+    auto full_vector_type = mlir::VectorType::get(
+        full_tile_shape, source_vector_type.getElementType());
+    Value full_vector =
+        ReshapeVector(rewriter, loc, source_vector, full_vector_type);
 
     ValueRange offsets = adaptor.getOffsets();
     Value dest_memref = adaptor.getDestination();
     auto dest_memref_type = mlir::cast<mlir::MemRefType>(dest_memref.getType());
 
-    if (llvm::any_of(op.getStrides(), llvm::not_equal_to<int64_t>(1))) {
-      EmitElements(rewriter, loc, source_vector_type.getShape(), offsets,
-                   op.getStrides(), dest_memref_type.getShape(), ValueRange{},
+    if (full_vector_type.getRank() == 0) {
+      mlir::AffineMap permutation_map = mv::getTransferMinorIdentityMap(
+          dest_memref_type, full_vector_type);
+      auto permutation_map_attr = mlir::AffineMapAttr::get(permutation_map);
+      mlir::ArrayAttr in_bounds_attr =
+          GetInBoundsAttr(rewriter, full_vector_type.getRank(), true);
+
+      rewriter.replaceOpWithNewOp<mv::TransferWriteOp>(
+          op, full_vector, dest_memref, offsets, permutation_map_attr,
+          /*mask=*/Value(), in_bounds_attr);
+      return mlir::success();
+    }
+
+    if (llvm::any_of(op.getStrides(), llvm::not_equal_to<int64_t>(1)) ||
+        HasPossiblyNegativeOffset(offsets)) {
+      EmitElements(rewriter, loc, full_tile_shape, offsets, op.getStrides(),
+                   dest_memref_type.getShape(), ValueRange{},
                    [&](mlir::OpBuilder& b, mlir::Location loc, ValueRange ivs,
                        ValueRange memref_coords,
                        ValueRange loop_iter_args) -> ms::ValueVector {
                      llvm::SmallVector<mlir::OpFoldResult> position(ivs.begin(),
                                                                     ivs.end());
                      mlir::Value elem =
-                         mv::ExtractOp::create(b, loc, source_vector, position);
+                         mv::ExtractOp::create(b, loc, full_vector, position);
                      mlir::memref::StoreOp::create(b, loc, elem, dest_memref,
                                                    memref_coords);
                      return {};
@@ -397,27 +452,12 @@ struct ConvertInsertTile
       return mlir::success();
     }
 
-    if (source_vector_type.getRank() == 0) {
-      mlir::AffineMap permutation_map = mv::getTransferMinorIdentityMap(
-          mlir::cast<mlir::ShapedType>(dest_memref.getType()),
-          source_vector_type);
-      auto permutation_map_attr = mlir::AffineMapAttr::get(permutation_map);
-      mlir::ArrayAttr in_bounds_attr =
-          GetInBoundsAttr(rewriter, source_vector_type.getRank(), true);
-
-      rewriter.replaceOpWithNewOp<mv::TransferWriteOp>(
-          op, source_vector, dest_memref, offsets, permutation_map_attr,
-          /*mask=*/Value(), in_bounds_attr);
-      return mlir::success();
-    }
-
     // Check if in bounds
-    Value is_in_bounds = GetIsInBoundsCondition(
-        rewriter, loc, offsets, dest_memref, source_vector_type.getShape());
+    Value is_in_bounds = GetIsInBoundsCondition(rewriter, loc, offsets,
+                                                dest_memref, full_tile_shape);
 
-    mlir::AffineMap permutation_map = mv::getTransferMinorIdentityMap(
-        mlir::cast<mlir::ShapedType>(dest_memref.getType()),
-        source_vector_type);
+    mlir::AffineMap permutation_map =
+        mv::getTransferMinorIdentityMap(dest_memref_type, full_vector_type);
     auto permutation_map_attr = mlir::AffineMapAttr::get(permutation_map);
 
     ms::IfOp::create(
@@ -425,20 +465,19 @@ struct ConvertInsertTile
         /*thenBuilder=*/
         [&](mlir::OpBuilder& b, mlir::Location loc) {
           mlir::ArrayAttr in_bounds_attr =
-              GetInBoundsAttr(b, source_vector_type.getRank(), true);
-          mv::TransferWriteOp::create(b, loc, source_vector, dest_memref,
-                                      offsets, permutation_map_attr,
+              GetInBoundsAttr(b, full_vector_type.getRank(), true);
+          mv::TransferWriteOp::create(b, loc, full_vector, dest_memref, offsets,
+                                      permutation_map_attr,
                                       /*mask=*/Value(), in_bounds_attr);
           ms::YieldOp::create(b, loc);
         },
         /*elseBuilder=*/
         [&](mlir::OpBuilder& b, mlir::Location loc) {
-          Value mask =
-              GetMask(b, loc, offsets, dest_memref, source_vector_type);
+          Value mask = GetMask(b, loc, offsets, dest_memref, full_vector_type);
           mlir::ArrayAttr out_of_bounds_attr =
-              GetInBoundsAttr(b, source_vector_type.getRank(), false);
+              GetInBoundsAttr(b, full_vector_type.getRank(), false);
           mlir::vector::TransferWriteOp::create(
-              b, loc, source_vector, dest_memref, offsets, permutation_map_attr,
+              b, loc, full_vector, dest_memref, offsets, permutation_map_attr,
               mask, out_of_bounds_attr);
           ms::YieldOp::create(b, loc);
         });
