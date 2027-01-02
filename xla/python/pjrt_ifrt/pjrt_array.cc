@@ -334,9 +334,11 @@ PjRtArray::PjRtArray(PjRtCompatibleClient* client, DType dtype, Shape shape,
                      ShardingRef sharding, PjRtBuffers pjrt_buffers,
                      std::shared_ptr<const xla::PjRtLayout> layout)
     : client_(client),
-      array_spec_(ArraySpec{dtype, shape, sharding, layout}),
+      array_spec_(
+          ArraySpec{dtype, std::move(shape), std::move(sharding), layout}),
       pjrt_buffers_(std::move(pjrt_buffers)),
-      layout_(layout != nullptr ? PjRtLayout::Create(layout) : nullptr),
+      layout_(layout != nullptr ? PjRtLayout::Create(std::move(layout))
+                                : nullptr),
       user_context_(UserContextScope::current()) {}
 
 PjRtArray::PjRtArray(PjRtCompatibleClient* client, DType dtype, Shape shape,
@@ -344,10 +346,10 @@ PjRtArray::PjRtArray(PjRtCompatibleClient* client, DType dtype, Shape shape,
                      std::shared_ptr<const xla::ifrt::PjRtLayout> layout)
     : client_(client),
       array_spec_(
-          ArraySpec{dtype, shape, sharding,
+          ArraySpec{dtype, std::move(shape), std::move(sharding),
                     layout != nullptr ? layout->pjrt_layout() : nullptr}),
       pjrt_buffers_(std::move(pjrt_buffers)),
-      layout_(layout),
+      layout_(std::move(layout)),
       user_context_(UserContextScope::current()) {}
 
 PjRtArray::PjRtArray(PjRtCompatibleClient* client, DType dtype,
@@ -355,7 +357,7 @@ PjRtArray::PjRtArray(PjRtCompatibleClient* client, DType dtype,
                      PjRtBuffers pjrt_buffers,
                      std::shared_ptr<const xla::PjRtLayout> layout)
     : client_(client),
-      array_spec_(ArraySpec{dtype, Shape({}), sharding, layout}),
+      array_spec_(ArraySpec{dtype, Shape({}), std::move(sharding), layout}),
       dynamic_shape_(std::move(dynamic_shape)),
       pjrt_buffers_(std::move(pjrt_buffers)),
       layout_(layout != nullptr ? PjRtLayout::Create(std::move(layout))
