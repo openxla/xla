@@ -730,9 +730,19 @@ Value ScatterWithDistributedIndices::InitializeAccumulator(
       num_elements_per_slice, num_warps_per_slice_ * warp_size_ * vector_size_);
   auto accumulator_type =
       VectorType::get({update_iterations_per_thread, vector_size_}, elem_type);
-  return arith::ConstantOp::create(
-      b, accumulator_type,
-      emitters::GetZeroDenseElementsAttr(accumulator_type));
+  DenseElementsAttr init_attr;
+  if (auto float_type = mlir::dyn_cast<mlir::FloatType>(elem_type);
+      float_type &&
+      !APFloat::semanticsHasZero(float_type.getFloatSemantics())) {
+    // The accumulator is overwritten on the first iteration before it is read,
+    // so any valid constant works for zero-less float types like F8E8M0FNU.
+    init_attr = DenseElementsAttr::get(
+        accumulator_type,
+        APFloat::getSmallest(float_type.getFloatSemantics()));
+  } else {
+    init_attr = emitters::GetZeroDenseElementsAttr(accumulator_type);
+  }
+  return arith::ConstantOp::create(b, accumulator_type, init_attr);
 }
 
 absl::Status ScatterWithDistributedIndices::EmitEntryFunctionImpl(
@@ -984,10 +994,15 @@ std::unique_ptr<ScatterFusion> CreateScatterFusion(
   int64_t num_slices = description.num_slices;
 
   // Initialize the vector size with the maximum allowed vector size that does
-  // not require masking/padding.
-  int64_t elem_type_bits = primitive_util::BitWidth(description.elem_type);
-  CHECK_EQ(kMaxVectorizedBits % elem_type_bits, 0);
-  int64_t max_vectorized_elements = kMaxVectorizedBits / elem_type_bits;
+  // not require masking/padding. PRED is stored as 1 byte (i8) in memory.
+  int64_t elem_type_bits =
+      description.elem_type == PRED
+          ? 8
+          : primitive_util::BitWidth(description.elem_type);
+  int64_t max_vectorized_elements =
+      kMaxVectorizedBits % elem_type_bits == 0
+          ? kMaxVectorizedBits / elem_type_bits
+          : 1;
   int64_t vector_size = GetSingleSliceVectorSize(
       num_elements_per_slice, max_vectorized_elements, warp_size);
   int64_t max_active_warps =
@@ -995,9 +1010,12 @@ std::unique_ptr<ScatterFusion> CreateScatterFusion(
 
   // If indices are sorted and not unique, we can use the distributed indices
   // implementation to accumulate the updates before writing them to the output
-  // tensor.
+  // tensor. Complex types are excluded because MLIR vectors do not support
+  // complex element types.
   if (description.scatter->indices_are_sorted() &&
-      !description.scatter->unique_indices() && num_slices > max_active_warps) {
+      !description.scatter->unique_indices() &&
+      !primitive_util::IsComplexType(description.elem_type) &&
+      num_slices > max_active_warps) {
     int64_t num_indices_per_warp = 1;
     int64_t indices_vector_size = 1;
     int64_t num_warps_per_slice = 1;
