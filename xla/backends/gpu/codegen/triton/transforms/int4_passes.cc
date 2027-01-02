@@ -25,6 +25,7 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"
+#include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -228,7 +229,9 @@ class TritonXlaExtractOpConversionPattern
     }
     // Convert the packed dimension to the rank-expanded src type.
     int packed_dimension = converter_.packed_dimension();
-    for (auto dim : *optional_mask) {
+    auto mask = llvm::to_vector(*optional_mask);
+    absl::c_sort(mask);
+    for (auto dim : mask) {
       if (dim > packed_dimension) {
         break;
       }
@@ -519,6 +522,7 @@ absl::StatusOr<int> GetPackedDimension(MLIRContext* ctx,
         return absl::InvalidArgumentError("Unsupported rank reduction.");
       }
       auto mask = llvm::to_vector(*optional_mask);
+      absl::c_sort(mask);
       // Convert the packed dimension to the rank-reduced dst type.
       return dim - (absl::c_upper_bound(mask, dim) - mask.begin());
     }
@@ -549,6 +553,29 @@ LogicalResult TruncfSitofpToSitofpRewrite(ma::TruncFOp trunc_op,
   if (!sitofp_op) {
     return rewriter.notifyMatchFailure(trunc_op, "not preceded by sitofp");
   }
+  auto in_int_ty =
+      dyn_cast<IntegerType>(getElementTypeOrSelf(sitofp_op.getIn().getType()));
+  auto mid_fp_ty =
+      dyn_cast<FloatType>(getElementTypeOrSelf(sitofp_op.getType()));
+  if (!in_int_ty || !mid_fp_ty) {
+    return rewriter.notifyMatchFailure(trunc_op,
+                                       "unexpected sitofp operand/result type");
+  }
+  // Folding truncf(sitofp(x : int -> mid_fp) -> dst_fp) into sitofp(x -> dst_fp)
+  // is only sound when every input integer is represented exactly in mid_fp,
+  // otherwise eliminating the intermediate rounding changes double-rounding
+  // results. Signed N-bit integers span [-2^(N-1), 2^(N-1) - 1], requiring
+  // signedness, at least N - 1 significand bits, and max exponent >= N - 1.
+  const llvm::fltSemantics& mid_sem = mid_fp_ty.getFloatSemantics();
+  unsigned int_width = in_int_ty.getWidth();
+  if (!llvm::APFloat::semanticsHasSignedRepr(mid_sem) ||
+      (int_width > 1 &&
+       (int_width - 1 > mid_fp_ty.getFPMantissaWidth() ||
+        static_cast<int>(int_width - 1) >
+            llvm::APFloat::semanticsMaxExponent(mid_sem)))) {
+    return rewriter.notifyMatchFailure(
+        trunc_op, "intermediate float cannot represent all input integers");
+  }
   rewriter.replaceOpWithNewOp<ma::SIToFPOp>(trunc_op, trunc_op.getType(),
                                             sitofp_op.getIn());
   return success();
@@ -561,7 +588,7 @@ bool elementTypeIs(Type type, Type element_type) {
 
 template <typename OpType>
 bool opInputElementTypeIs(mlir::Value value, Type element_type) {
-  auto op = dyn_cast<OpType>(value.getDefiningOp());
+  auto op = value.getDefiningOp<OpType>();
   if (!op) {
     return false;
   }
