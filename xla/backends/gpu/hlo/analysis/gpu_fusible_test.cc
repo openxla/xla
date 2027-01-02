@@ -51,6 +51,7 @@ namespace gpu {
 namespace {
 
 using ::testing::ElementsAre;
+using ::testing::HasSubstr;
 using ::testing::Optional;
 using ::testing::UnorderedElementsAre;
 
@@ -677,6 +678,169 @@ TEST_F(GpuFusibleTest, FusionHeroesAreCompatible_TransposeFusionNotCompatible) {
                                          fusion_2->fused_expression_root()));
   EXPECT_FALSE(FusionHeroesAreCompatible(fusion_2->fused_expression_root(),
                                          fusion_1->fused_expression_root()));
+}
+
+TEST_F(GpuFusibleTest,
+       FusionHeroesAreCompatible_NestedTransposeAndElementwiseNotCompatible) {
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<VerifiedHloModule> module,
+      ParseAndReturnVerifiedModule(absl::StrCat(kModulePrefix, R"hlo(
+    fused_add {
+      p0.1 = f64[8,24,24,72,1]{4,3,2,1,0} parameter(0)
+      p1.1 = f64[8,24,24,72,1]{4,3,2,1,0} parameter(1)
+      ROOT add = f64[8,24,24,72,1]{4,3,2,1,0} add(p0.1, p1.1)
+    }
+
+    fused_nested_transpose {
+      p0.2 = f64[8,24,24,72,1]{4,3,2,1,0} parameter(0)
+      bitcast = f64[8,24,24,72]{3,2,1,0} bitcast(p0.2)
+      ROOT transpose = f64[8,24,24,72]{3,2,1,0} transpose(bitcast),
+          dimensions={0,2,1,3}
+    }
+
+    ENTRY entry {
+      p0 = f64[8,24,24,72,1]{4,3,2,1,0} parameter(0)
+      p1 = f64[8,24,24,72,1]{4,3,2,1,0} parameter(1)
+      f_add = f64[8,24,24,72,1]{4,3,2,1,0} fusion(p0, p1), kind=kLoop,
+          calls=fused_add
+      f_tr = f64[8,24,24,72]{3,2,1,0} fusion(f_add), kind=kLoop,
+          calls=fused_nested_transpose
+      ROOT tuple = (f64[8,24,24,72,1]{4,3,2,1,0}, f64[8,24,24,72]{3,2,1,0})
+          tuple(f_add, f_tr)
+    })hlo")));
+  const HloInstruction* f_add =
+      module->entry_computation()->root_instruction()->operand(0);
+  const HloInstruction* f_tr =
+      module->entry_computation()->root_instruction()->operand(1);
+
+  FusionDecision decision1 =
+      ShapesCompatibleForMultiOutputFusion(*f_tr, *f_add);
+  EXPECT_FALSE(decision1);
+  EXPECT_THAT(decision1.Explain(), HasSubstr("nested transpose"));
+
+  FusionDecision decision2 =
+      ShapesCompatibleForMultiOutputFusion(*f_add, *f_tr);
+  EXPECT_FALSE(decision2);
+  EXPECT_THAT(decision2.Explain(), HasSubstr("nested transpose"));
+}
+
+TEST_F(GpuFusibleTest,
+       FusionHeroesAreCompatible_NestedTransposeWithBitcastEpilogue) {
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<VerifiedHloModule> module,
+      ParseAndReturnVerifiedModule(absl::StrCat(kModulePrefix, R"hlo(
+    fused_add {
+      p0.1 = f64[8,24,24,72,1]{4,3,2,1,0} parameter(0)
+      ROOT neg = f64[8,24,24,72,1]{4,3,2,1,0} negate(p0.1)
+    }
+
+    fused_nested_transpose {
+      p0.2 = f64[8,24,24,72,1]{4,3,2,1,0} parameter(0)
+      b0 = f64[8,24,24,72]{3,2,1,0} bitcast(p0.2)
+      t = f64[8,24,24,72]{3,2,1,0} transpose(b0), dimensions={0,2,1,3}
+      ROOT b1 = f64[8,24,24,72,1]{4,3,2,1,0} bitcast(t)
+    }
+
+    ENTRY entry {
+      p0 = f64[8,24,24,72,1]{4,3,2,1,0} parameter(0)
+      f_add = f64[8,24,24,72,1]{4,3,2,1,0} fusion(p0), kind=kLoop,
+          calls=fused_add
+      f_tr = f64[8,24,24,72,1]{4,3,2,1,0} fusion(p0), kind=kLoop,
+          calls=fused_nested_transpose
+      ROOT tuple = (f64[8,24,24,72,1]{4,3,2,1,0}, f64[8,24,24,72,1]{4,3,2,1,0})
+          tuple(f_add, f_tr)
+    })hlo")));
+  const HloInstruction* f_add =
+      module->entry_computation()->root_instruction()->operand(0);
+  const HloInstruction* f_tr =
+      module->entry_computation()->root_instruction()->operand(1);
+
+  FusionDecision decision = ShapesCompatibleForMultiOutputFusion(*f_tr, *f_add);
+  EXPECT_FALSE(decision);
+  EXPECT_THAT(decision.Explain(), HasSubstr("nested transpose"));
+}
+
+TEST_F(GpuFusibleTest,
+       FusionHeroesAreCompatible_NestedTransposeWithBinaryElementwiseEpilogue) {
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<VerifiedHloModule> module,
+      ParseAndReturnVerifiedModule(absl::StrCat(kModulePrefix, R"hlo(
+    fused_add {
+      p0.1 = f64[8,24,24,72]{3,2,1,0} parameter(0)
+      ROOT neg = f64[8,24,24,72]{3,2,1,0} negate(p0.1)
+    }
+
+    fused_nested_transpose_mul {
+      p0.2 = f64[8,24,24,72]{3,2,1,0} parameter(0)
+      p1.2 = f64[] parameter(1)
+      t = f64[8,24,24,72]{3,2,1,0} transpose(p0.2), dimensions={0,2,1,3}
+      b = f64[8,24,24,72]{3,2,1,0} broadcast(p1.2), dimensions={}
+      ROOT mul = f64[8,24,24,72]{3,2,1,0} multiply(t, b)
+    }
+
+    ENTRY entry {
+      p0 = f64[8,24,24,72]{3,2,1,0} parameter(0)
+      p1 = f64[] parameter(1)
+      f_add = f64[8,24,24,72]{3,2,1,0} fusion(p0), kind=kLoop, calls=fused_add
+      f_tr = f64[8,24,24,72]{3,2,1,0} fusion(p0, p1), kind=kLoop,
+          calls=fused_nested_transpose_mul
+      ROOT tuple = (f64[8,24,24,72]{3,2,1,0}, f64[8,24,24,72]{3,2,1,0})
+          tuple(f_add, f_tr)
+    })hlo")));
+  const HloInstruction* f_add =
+      module->entry_computation()->root_instruction()->operand(0);
+  const HloInstruction* f_tr =
+      module->entry_computation()->root_instruction()->operand(1);
+
+  FusionDecision decision = ShapesCompatibleForMultiOutputFusion(*f_tr, *f_add);
+  EXPECT_FALSE(decision);
+  EXPECT_THAT(decision.Explain(), HasSubstr("nested transpose"));
+}
+
+TEST_F(GpuFusibleTest, FusionHeroesAreCompatible_NestedTransposes) {
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<VerifiedHloModule> module,
+      ParseAndReturnVerifiedModule(absl::StrCat(kModulePrefix, R"hlo(
+    fused_tr_same_1 {
+      p0 = f64[8,16,24,72]{3,2,1,0} parameter(0)
+      ROOT t = f64[8,24,16,72]{3,2,1,0} transpose(p0), dimensions={0,2,1,3}
+    }
+
+    fused_tr_same_2 {
+      p0 = f64[8,16,24,72]{3,2,1,0} parameter(0)
+      b = f64[8,16,24,72,1]{4,3,2,1,0} bitcast(p0)
+      ROOT t = f64[8,24,16,72,1]{4,3,2,1,0} transpose(b),
+          dimensions={0,2,1,3,4}
+    }
+
+    fused_tr_diff {
+      p0 = f64[8,16,24,72]{3,2,1,0} parameter(0)
+      ROOT t = f64[24,8,16,72]{3,2,1,0} transpose(p0), dimensions={2,0,1,3}
+    }
+
+    ENTRY entry {
+      p0 = f64[8,16,24,72]{3,2,1,0} parameter(0)
+      f1 = f64[8,24,16,72]{3,2,1,0} fusion(p0), kind=kLoop,
+          calls=fused_tr_same_1
+      f2 = f64[8,24,16,72,1]{4,3,2,1,0} fusion(p0), kind=kLoop,
+          calls=fused_tr_same_2
+      f3 = f64[24,8,16,72]{3,2,1,0} fusion(p0), kind=kLoop, calls=fused_tr_diff
+      ROOT tuple = (f64[8,24,16,72]{3,2,1,0}, f64[8,24,16,72,1]{4,3,2,1,0},
+                    f64[24,8,16,72]{3,2,1,0}) tuple(f1, f2, f3)
+    })hlo")));
+  const HloInstruction* f1 =
+      module->entry_computation()->root_instruction()->operand(0);
+  const HloInstruction* f2 =
+      module->entry_computation()->root_instruction()->operand(1);
+  const HloInstruction* f3 =
+      module->entry_computation()->root_instruction()->operand(2);
+
+  EXPECT_TRUE(ShapesCompatibleForMultiOutputFusion(*f1, *f2));
+  FusionDecision diff_decision = ShapesCompatibleForMultiOutputFusion(*f1, *f3);
+  EXPECT_FALSE(diff_decision);
+  EXPECT_THAT(diff_decision.Explain(),
+              HasSubstr("nested transposes with different shapes or "
+                        "permutations"));
 }
 
 TEST_F(GpuFusibleTest, ShapesCompatibleForMultiOutputFusion_LoopFusions) {

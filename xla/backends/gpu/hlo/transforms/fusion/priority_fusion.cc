@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/fusion/priority_fusion.h"
 
 #include <algorithm>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -369,23 +370,15 @@ class PriorityFusionQueue {
                           ComputePriorities(instructions));
 
     for (auto [instruction, priority] : llvm::zip(instructions, priorities)) {
-      auto key = std::make_pair(priority, instruction->unique_id());
-
-      // Remove instruction with the old priority from the queue.
       auto reverse_it = reverse_map_.find(instruction);
-      if (reverse_it != reverse_map_.end()) {
-        const PriorityQueue::iterator& queue_it = reverse_it->second;
-        // Priority didn't change. Nothing to do.
-        if (key == queue_it->first) {
-          continue;
-        }
-        producer_priority_queue_.erase(queue_it);
-        reverse_map_.erase(reverse_it);
-      }
 
       // If the priority is negative, it's not helpful to perform fusion on this
       // instruction.
       if (priority < absl::ZeroDuration()) {
+        if (reverse_it != reverse_map_.end()) {
+          producer_priority_queue_.erase(reverse_it->second);
+          reverse_map_.erase(reverse_it);
+        }
         if (dump_fusion_visualization_ &&
             priority != -absl::InfiniteDuration()) {
           RegisterFusionState(*computation_,
@@ -395,6 +388,26 @@ class PriorityFusionQueue {
                               *instruction);
         }
         continue;
+      }
+
+      int64_t consumer_count =
+          GetPreferredConsumer(instruction).has_value()
+              ? 1
+              : absl::c_count_if(instruction->users(),
+                                 [](const HloInstruction* user) {
+                                   return !IsFusibleBitcast(*user);
+                                 });
+      PriorityKey key{priority, -consumer_count, instruction->unique_id()};
+
+      // Remove instruction with the old priority from the queue.
+      if (reverse_it != reverse_map_.end()) {
+        const PriorityQueue::iterator& queue_it = reverse_it->second;
+        // Priority and tie-breakers didn't change. Nothing to do.
+        if (key == queue_it->first) {
+          continue;
+        }
+        producer_priority_queue_.erase(queue_it);
+        reverse_map_.erase(reverse_it);
       }
 
       auto emplace_result = producer_priority_queue_.emplace(key, instruction);
@@ -858,7 +871,7 @@ class PriorityFusionQueue {
       // get the original priority
       const PriorityQueue::iterator& queue_it =
           FindOrDie(reverse_map_, producer);
-      current_priority = queue_it->first.first;
+      current_priority = queue_it->first.priority;
     }
 
     if (fusion_process_dump_) {
@@ -1448,10 +1461,18 @@ class PriorityFusionQueue {
   // Combined performance model.
   CombinedGpuPerformanceModel combined_gpu_performance_model_;
 
-  // The priority queue of producers, implemented as an ordered map, where a
-  // key is a pair: the first element is the priority and the second element is
-  // the unique ID of the instruction to break ties.
-  using PriorityQueue = std::map<std::pair<Priority, int64_t>, HloInstruction*>;
+  // The priority queue of producers, implemented as an ordered map ordered by
+  // (priority, -consumer_count, unique_id). When two producers have equal
+  // estimated benefit, prefer fusing the one with fewer consumers (less
+  // duplication) before falling back to unique_id for determinism.
+  struct PriorityKey {
+    Priority priority;
+    int64_t neg_consumer_count;
+    int64_t unique_id;
+
+    std::strong_ordering operator<=>(const PriorityKey&) const = default;
+  };
+  using PriorityQueue = std::map<PriorityKey, HloInstruction*>;
   PriorityQueue producer_priority_queue_;
 
   // A reverse map that helps find an instruction in the priority queue.
