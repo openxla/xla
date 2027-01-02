@@ -46,6 +46,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/transforms/simplifiers/hlo_cse.h"
+#include "xla/hlo/transforms/while_loop_unroller.h"
 #include "xla/layout.h"
 #include "xla/literal_util.h"
 #include "xla/service/call_graph.h"
@@ -75,6 +76,144 @@ void SetMemorySpace(Shape* shape, int64_t memory_space_color) {
           subshape->mutable_layout()->set_memory_space(memory_space_color);
         }
       });
+}
+
+bool AreIdenticalPureInstructions(const HloInstruction* lhs,
+                                  const HloInstruction* rhs) {
+  return !lhs->HasSideEffect() && lhs->Identical(*rhs);
+}
+
+// Returns true if the while body parameter element at `tuple_index` is carried
+// out of `body` (and any nested while loops consuming it) strictly at
+// `tuple_index`. Otherwise, replacing the initial broadcast with an
+// uninitialized AllocateBuffer could expose uninitialized host memory through
+// another tuple slot before all slices are written.
+bool IsTupleElementCarriedOnlyAtIndex(const HloComputation* body,
+                                      int64_t tuple_index) {
+  const HloInstruction* root = body->root_instruction();
+  if (root->opcode() != HloOpcode::kTuple) {
+    return false;
+  }
+  std::vector<const HloInstruction*> worklist;
+  for (const HloInstruction* user : body->parameter_instruction(0)->users()) {
+    if (user->opcode() != HloOpcode::kGetTupleElement) {
+      return false;
+    }
+    if (user->tuple_index() == tuple_index) {
+      worklist.push_back(user);
+    }
+  }
+  absl::flat_hash_set<const HloInstruction*> dependents(worklist.begin(),
+                                                        worklist.end());
+  std::vector<const HloInstruction*> nested_loops;
+  while (!worklist.empty()) {
+    const HloInstruction* instr = worklist.back();
+    worklist.pop_back();
+    for (const HloInstruction* user : instr->users()) {
+      if (!dependents.insert(user).second) {
+        continue;
+      }
+      if (user->opcode() == HloOpcode::kWhile) {
+        nested_loops.push_back(user);
+      }
+      worklist.push_back(user);
+    }
+  }
+  for (int64_t i = 0; i < root->operand_count(); ++i) {
+    if (i != tuple_index && dependents.contains(root->operand(i))) {
+      return false;
+    }
+  }
+  for (const HloInstruction* loop : nested_loops) {
+    const HloInstruction* init = loop->while_init();
+    if (init->opcode() != HloOpcode::kTuple) {
+      return false;
+    }
+    for (int64_t i = 0; i < init->operand_count(); ++i) {
+      if (dependents.contains(init->operand(i)) &&
+          !IsTupleElementCarriedOnlyAtIndex(loop->while_body(), i)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// Host AllocateBuffer is uninitialized; only elide a broadcast when every
+// observed element is overwritten by a DynamicUpdateSlice before any read.
+bool IsBroadcastOverwrittenBeforeRead(HloInstruction* broadcast,
+                                      HloInstruction* broadcast_user) {
+  HloInstruction* prev_before_current = broadcast;
+  HloInstruction* previous = broadcast;
+  HloInstruction* current = broadcast_user;
+  HloInstruction* dus = nullptr;
+
+  while (!current->IsRoot() && current->OperandIndices(previous).size() == 1 &&
+         current->user_count() == 1) {
+    const HloOpcode opcode = current->opcode();
+    if (opcode == HloOpcode::kDynamicUpdateSlice &&
+        current->operand(0) == previous) {
+      dus = current;
+    } else if (opcode == HloOpcode::kCopy ||
+               current->IsCustomCall(dus != nullptr ? "MoveToDevice"
+                                                    : "MoveToHost") ||
+               (dus == nullptr && (opcode == HloOpcode::kTuple ||
+                                   opcode == HloOpcode::kGetTupleElement))) {
+      // Continue walking single-use transparent wrappers.
+    } else {
+      break;
+    }
+    prev_before_current = previous;
+    previous = current;
+    current = current->users()[0];
+  }
+
+  if (current->opcode() == HloOpcode::kWhile) {
+    if (dus != nullptr || previous->opcode() != HloOpcode::kTuple ||
+        previous->OperandIndices(prev_before_current).size() != 1) {
+      return false;
+    }
+    constexpr int64_t kMaxBroadcastElisionTripCount = 4096;
+    std::optional<WhileLoopConfig> loop_config =
+        WhileLoopUnroller::IsLoopUnrollable(current);
+    if (!loop_config.has_value() || loop_config->trip_count <= 0 ||
+        loop_config->trip_count > kMaxBroadcastElisionTripCount) {
+      return false;
+    }
+    // Nested while coverage in while_loop_unroller relies on over approximate
+    // interval Range analysis; require a single loop with exact affine DUS
+    // coverage before eliding a broadcast.
+    if (absl::c_any_of(current->while_body()->instructions(),
+                       [](const HloInstruction* inst) {
+                         return inst->opcode() == HloOpcode::kWhile;
+                       })) {
+      return false;
+    }
+    const int64_t tuple_index = previous->operand_index(prev_before_current);
+    return IsTupleElementCarriedOnlyAtIndex(current->while_body(),
+                                            tuple_index) &&
+           IsInputShapeCoveredByDynamicUpdateSliceInstructions(tuple_index,
+                                                               *loop_config)
+               .value_or(false);
+  }
+
+  if (dus == nullptr) {
+    return false;
+  }
+  if (current->opcode() == HloOpcode::kDynamicSlice) {
+    std::vector<const HloInstruction*> expected_ds_operands;
+    expected_ds_operands.reserve(dus->operand_count() - 1);
+    expected_ds_operands.push_back(previous);
+    for (int64_t i = 2; i < dus->operand_count(); ++i) {
+      expected_ds_operands.push_back(dus->operand(i));
+    }
+    if (absl::c_equal(current->operands(), expected_ds_operands,
+                      AreIdenticalPureInstructions) &&
+        ShapeUtil::Compatible(dus->operand(1)->shape(), current->shape())) {
+      return true;
+    }
+  }
+  return ShapeUtil::Compatible(dus->operand(1)->shape(), dus->shape());
 }
 
 bool SetBuffersToMemorySpaceColor(
@@ -628,16 +767,21 @@ absl::StatusOr<bool> HostOffloader::HandleMoveToHostCustomCall(
                  HloOpcode::kDynamicUpdateSlice &&
              custom_call_instruction->users()[0]->operand(0) ==
                  custom_call_instruction) {
-    HloInstruction* allocate_buffer =
-        operand->AddInstruction(HloInstruction::CreateCustomCall(
-            operand->shape(), {}, "AllocateBuffer"));
-    SetMemorySpace(allocate_buffer->mutable_shape(), Layout::kHostMemorySpace);
+    const bool can_allocate_uninitialized =
+        IsBroadcastOverwrittenBeforeRead(operand, custom_call_instruction);
+    HloInstruction* host_buffer = operand->AddInstruction(
+        can_allocate_uninitialized
+            ? HloInstruction::CreateCustomCall(operand->shape(), {},
+                                               "AllocateBuffer")
+            : HloInstruction::CreateUnary(operand->shape(), HloOpcode::kCopy,
+                                          operand));
+    SetMemorySpace(host_buffer->mutable_shape(), Layout::kHostMemorySpace);
     VLOG(2) << absl::StreamFormat(
-        "Created new AllocateBuffer instruction \"%s\" to replace "
-        "broadcast \"%s\"",
-        allocate_buffer->ToString(), operand->name());
+        "Created new %s instruction \"%s\" to replace broadcast \"%s\"",
+        can_allocate_uninitialized ? "AllocateBuffer" : "host Copy",
+        host_buffer->ToString(), operand->name());
     ABSL_RETURN_IF_ERROR(
-        custom_call_instruction->ReplaceOperandWith(0, allocate_buffer));
+        custom_call_instruction->ReplaceOperandWith(0, host_buffer));
   }
 
   ABSL_ASSIGN_OR_RETURN(
@@ -1105,16 +1249,33 @@ absl::Status HostOffloader::CreateAllocateBufferForDynamicUpdateSlice(
             matched_copy = user;
           }
         }
-        HloInstruction* allocate_buffer =
+        const bool can_allocate_uninitialized =
+            IsBroadcastOverwrittenBeforeRead(predecessor_instruction,
+                                             broadcast_user);
+        if (!can_allocate_uninitialized &&
+            broadcast_user->opcode() == HloOpcode::kCopy &&
+            broadcast_user->shape().has_layout() &&
+            broadcast_user->shape().layout().memory_space() ==
+                Layout::kHostMemorySpace) {
+          // Keep the existing host copy without inserting a redundant
+          // host-to-host copy.
+          continue;
+        }
+        HloInstruction* host_buffer =
             predecessor_instruction->parent()->AddInstruction(
-                HloInstruction::CreateCustomCall(
-                    predecessor_instruction->shape(), {}, "AllocateBuffer"));
-        SetMemorySpace(allocate_buffer->mutable_shape(),
-                       Layout::kHostMemorySpace);
+                can_allocate_uninitialized
+                    ? HloInstruction::CreateCustomCall(
+                          predecessor_instruction->shape(), {},
+                          "AllocateBuffer")
+                    : HloInstruction::CreateUnary(
+                          predecessor_instruction->shape(), HloOpcode::kCopy,
+                          predecessor_instruction));
+        SetMemorySpace(host_buffer->mutable_shape(), Layout::kHostMemorySpace);
         VLOG(1) << absl::StreamFormat(
-            "Created new AllocateBuffer instruction \"%s\" to replace "
+            "Created new %s instruction \"%s\" to replace "
             "broadcast \"%s\"'s use at index %s in user \"%s\"",
-            allocate_buffer->ToString(), predecessor_instruction->name(),
+            can_allocate_uninitialized ? "AllocateBuffer" : "host Copy",
+            host_buffer->ToString(), predecessor_instruction->name(),
             shape_index.ToString(), broadcast_user->name());
         if (shape_index.size() == 1) {
           // Have a shape index, this broadcast must be going into a tuple
@@ -1126,8 +1287,8 @@ absl::Status HostOffloader::CreateAllocateBufferForDynamicUpdateSlice(
               << matched_copy->name();
           CHECK_EQ(instruction->opcode(), HloOpcode::kTuple)
               << "Expecting a tuple when shape index has ndim>0";
-          ABSL_RETURN_IF_ERROR(broadcast_user->ReplaceOperandWith(
-              shape_index[0], allocate_buffer));
+          ABSL_RETURN_IF_ERROR(
+              broadcast_user->ReplaceOperandWith(shape_index[0], host_buffer));
         } else {
           // Any shape index larger than 1 would mean that the broadcast
           // produces a tuple, which is not possible.
@@ -1135,8 +1296,7 @@ absl::Status HostOffloader::CreateAllocateBufferForDynamicUpdateSlice(
               << "Only other supported shape index size is 0";
           if (matched_copy != nullptr) {
             CHECK_EQ(matched_copy->user_count(), 1);
-            ABSL_RETURN_IF_ERROR(
-                matched_copy->ReplaceAllUsesWith(allocate_buffer));
+            ABSL_RETURN_IF_ERROR(matched_copy->ReplaceAllUsesWith(host_buffer));
             ABSL_RETURN_IF_ERROR(
                 matched_copy->parent()->RemoveInstruction(matched_copy));
           } else {
@@ -1151,7 +1311,7 @@ absl::Status HostOffloader::CreateAllocateBufferForDynamicUpdateSlice(
             CHECK_EQ(operand_indices.size(), 1)
                 << "Only a single use is currently supported";
             ABSL_RETURN_IF_ERROR(broadcast_user->ReplaceOperandWith(
-                operand_indices[0], allocate_buffer));
+                operand_indices[0], host_buffer));
           }
         }
         if (predecessor_instruction->user_count() == 0) {
