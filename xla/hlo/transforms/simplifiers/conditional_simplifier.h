@@ -27,6 +27,11 @@ namespace xla {
 // with their true or false computation as appropriate.
 class ConditionalSimplifier : public HloModulePass {
  public:
+  explicit ConditionalSimplifier(
+    bool keep_expensive_elementwise_conditionals = false)
+    : keep_expensive_elementwise_conditionals_(
+          keep_expensive_elementwise_conditionals) {}
+
   absl::string_view name() const override { return "simplify-conditional"; }
 
  protected:
@@ -35,6 +40,7 @@ class ConditionalSimplifier : public HloModulePass {
       const absl::flat_hash_set<absl::string_view>& execution_threads) override;
 
  private:
+  bool keep_expensive_elementwise_conditionals_;
   absl::StatusOr<bool> TryRemoveConditional(HloInstruction* conditional);
 };
 
