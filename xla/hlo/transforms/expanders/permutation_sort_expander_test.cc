@@ -75,6 +75,51 @@ TEST_F(PermutationSortExpanderTest, ReplacePermutationSortWithScatter) {
                           op::Iota())));
 }
 
+// Same as ReplacePermutationSortWithScatter except that the second sort
+// compares GT(rhs, lhs), which is also ascending.
+TEST_F(PermutationSortExpanderTest, ReplaceIfGtWithSwappedParameters) {
+  const char* hlo_string = R"(
+    HloModule permutation_sort
+
+    lt_f32 {
+      p.0.lhs = f32[] parameter(0)
+      p.0.rhs = f32[] parameter(1)
+      p.1.lhs = s32[] parameter(2)
+      p.1.rhs = s32[] parameter(3)
+      ROOT lt = pred[] compare(p.0.lhs, p.0.rhs), direction=LT, order=TOTAL
+    }
+
+    gt_s32 {
+      p.0.lhs = s32[] parameter(0)
+      p.0.rhs = s32[] parameter(1)
+      p.1.lhs = s32[] parameter(2)
+      p.1.rhs = s32[] parameter(3)
+      ROOT gt = pred[] compare(p.0.rhs, p.0.lhs), direction=GT
+    }
+
+    ENTRY sort_computation {
+      keys = f32[64,8732]{1,0} parameter(0)
+      values = s32[64,8732]{1,0} iota(), iota_dimension=1
+      sort = (f32[64,8732]{1,0}, s32[64,8732]{1,0}) sort(keys, values), dimensions={1}, to_apply=lt_f32
+      gte = s32[64,8732]{1,0} get-tuple-element(sort), index=1
+      ROOT sort2 = (s32[64,8732]{1,0}, s32[64,8732]{1,0}) sort(gte, values), dimensions={1}, to_apply=gt_s32
+    }
+  )";
+  TF_ASSERT_OK_AND_ASSIGN(auto module,
+                          ParseAndReturnVerifiedModule(hlo_string));
+
+  EXPECT_THAT(PermutationSortExpander().Run(module.get()), IsOkAndHolds(true));
+  auto root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(
+      root, op::Tuple(op::Iota(),
+                      op::Scatter(
+                          op::Broadcast(op::Constant()),
+                          op::Concatenate(op::Iota(),
+                                          op::Reshape(op::GetTupleElement(
+                                              op::Sort(), /*tuple_index=*/1))),
+                          op::Iota())));
+}
+
 TEST_F(PermutationSortExpanderTest, DontReplaceIfWrongComparisonDirection) {
   const char* hlo_string = R"(
     HloModule permutation_sort
