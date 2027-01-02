@@ -7999,5 +7999,192 @@ ENTRY main {
             FindInstruction(module.get(), "c1"));
 }
 
+TEST_F(CopyInsertionTest,
+       DisjointWhileLoopCopiesLocalMultiUseAndStationaryInPlaceOperands) {
+  constexpr absl::string_view kHlo = R"(
+HloModule DisjointWhileLocalAndStationaryCopies
+
+mof_comp {
+  acc_p = f32[8] parameter(0)
+  local_p = f32[4] parameter(1)
+  upd_p = f32[2] parameter(2)
+  c42_p = f32[2] parameter(3)
+  idx_p = s32[] parameter(4)
+  c0_p = s32[] constant(0)
+  out_acc = f32[8] dynamic-update-slice(acc_p, upd_p, idx_p)
+  out_local = f32[4] dynamic-update-slice(local_p, c42_p, c0_p)
+  ROOT out = (f32[8], f32[4]) tuple(out_acc, out_local)
+}
+
+while_cond {
+  state = (s32[], f32[8], f32[8]) parameter(0)
+  iter = s32[] get-tuple-element(state), index=0
+  limit = s32[] constant(3)
+  ROOT cmp = pred[] compare(iter, limit), direction=LT
+}
+
+while_body {
+  state = (s32[], f32[8], f32[8]) parameter(0)
+  iter = s32[] get-tuple-element(state), index=0
+  c1 = s32[] constant(1)
+  next_iter = s32[] add(iter, c1)
+  acc = f32[8] get-tuple-element(state), index=1
+  stationary = f32[8] get-tuple-element(state), index=2
+  old_slice = f32[4] dynamic-slice(acc, iter), dynamic_slice_sizes={4}
+  five = f32[4] constant({5.0, 5.0, 5.0, 5.0})
+  forty_two = f32[2] constant({42.0, 42.0})
+  base = f32[4] add(old_slice, five)
+  stat_dus = f32[8] dynamic-update-slice(stationary, forty_two, iter)
+  stat_slice = f32[2] dynamic-slice(stat_dus, iter), dynamic_slice_sizes={2}
+  mof = (f32[8], f32[4]) fusion(acc, base, stat_slice, forty_two, iter), kind=kLoop, calls=mof_comp, frontend_attributes={xla_disjoint_read_write_regions="true"}
+  mof_acc = f32[8] get-tuple-element(mof), index=0
+  local_dus = f32[4] get-tuple-element(mof), index=1
+  diff = f32[4] subtract(base, local_dus)
+  diff_slice = f32[2] slice(diff), slice={[0:2]}
+  upd_acc = f32[8] dynamic-update-slice(mof_acc, diff_slice, next_iter), frontend_attributes={xla_disjoint_read_write_regions="true"}
+  ROOT next = (s32[], f32[8], f32[8]) tuple(next_iter, upd_acc, stationary)
+}
+
+ENTRY main {
+  c0 = s32[] constant(0)
+  p0 = f32[8] parameter(0)
+  p1 = f32[8] parameter(1)
+  init = (s32[], f32[8], f32[8]) tuple(c0, p0, p1)
+  loop = (s32[], f32[8], f32[8]) while(init), condition=while_cond, body=while_body, frontend_attributes={xla_disable_while_loop_copies="true", xla_disjoint_read_write_regions="true"}
+  ROOT out = f32[8] get-tuple-element(loop), index=1
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  InsertCopies(module.get());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloAliasAnalysis> alias,
+                       HloAliasAnalysis::Run(module.get(), &alias_info_));
+  const HloInstruction* p0 = FindInstruction(module.get(), "p0");
+  const HloInstruction* mof = FindInstruction(module.get(), "mof");
+  const HloInstruction* upd_acc = FindInstruction(module.get(), "upd_acc");
+  const HloInstruction* base = FindInstruction(module.get(), "base");
+  const HloInstruction* stat_dus = FindInstruction(module.get(), "stat_dus");
+  ASSERT_TRUE(p0 && mof && upd_acc && base && stat_dus);
+  const HloInstruction* stationary =
+      mof->parent()->root_instruction()->operand(2);
+  EXPECT_NE(mof->operand(0)->opcode(), HloOpcode::kCopy);
+  EXPECT_NE(upd_acc->operand(0)->opcode(), HloOpcode::kCopy);
+  EXPECT_EQ(&alias->GetUniqueBufferAt(mof->operand(0)),
+            &alias->GetUniqueBufferAt(upd_acc));
+  EXPECT_NE(&alias->GetUniqueBufferAt(p0), &alias->GetUniqueBufferAt(upd_acc));
+  EXPECT_EQ(mof->operand(1)->opcode(), HloOpcode::kCopy);
+  EXPECT_NE(&alias->GetUniqueBufferAt(base),
+            &alias->GetUniqueBufferAt(mof, {1}));
+  EXPECT_EQ(stat_dus->operand(0)->opcode(), HloOpcode::kCopy);
+  EXPECT_NE(&alias->GetUniqueBufferAt(stationary),
+            &alias->GetUniqueBufferAt(stat_dus));
+}
+
+TEST_F(CopyInsertionTest,
+       DisjointWhileLoopCopiesReadOnlyConstantInPlaceOperand) {
+  constexpr absl::string_view kHlo = R"(
+HloModule DisjointWhileConstantCopy
+
+while_cond {
+  state = (s32[], bf16[8]) parameter(0)
+  iter = s32[] get-tuple-element(state), index=0
+  limit = s32[] constant(2)
+  ROOT cmp = pred[] compare(iter, limit), direction=LT
+}
+
+while_body {
+  state = (s32[], bf16[8]) parameter(0)
+  iter = s32[] get-tuple-element(state), index=0
+  c1 = s32[] constant(1)
+  next_iter = s32[] add(iter, c1)
+  acc = bf16[8] get-tuple-element(state), index=1
+  c_base = bf16[2] constant({42.0, 42.0})
+  five = bf16[1] constant({5.0})
+  c_dus = bf16[2] dynamic-update-slice(c_base, five, iter)
+  upd_acc = bf16[8] dynamic-update-slice(acc, c_dus, iter), frontend_attributes={xla_disjoint_read_write_regions="true"}
+  ROOT next = (s32[], bf16[8]) tuple(next_iter, upd_acc)
+}
+
+ENTRY main {
+  c0 = s32[] constant(0)
+  p0 = bf16[8] parameter(0)
+  init = (s32[], bf16[8]) tuple(c0, p0)
+  loop = (s32[], bf16[8]) while(init), condition=while_cond, body=while_body, frontend_attributes={xla_disable_while_loop_copies="true", xla_disjoint_read_write_regions="true"}
+  ROOT out = bf16[8] get-tuple-element(loop), index=1
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  InsertCopies(module.get());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloAliasAnalysis> alias,
+                       HloAliasAnalysis::Run(module.get(), &alias_info_));
+  const HloInstruction* c_base = FindInstruction(module.get(), "c_base");
+  const HloInstruction* c_dus = FindInstruction(module.get(), "c_dus");
+  ASSERT_TRUE(c_base && c_dus);
+  EXPECT_EQ(c_dus->operand(0)->opcode(), HloOpcode::kCopy);
+  EXPECT_NE(&alias->GetUniqueBufferAt(c_base),
+            &alias->GetUniqueBufferAt(c_dus));
+}
+
+TEST_F(CopyInsertionTest,
+       DisjointWhileLoopCopiesBufferAllocatingWrappersWithLiveUsers) {
+  constexpr absl::string_view kHlo = R"(
+HloModule DisjointWhileBufferAllocatingWrappers
+
+while_cond {
+  state = (s32[], f32[8], f32[8], u32[8], f32[8]) parameter(0)
+  iter = s32[] get-tuple-element(state), index=0
+  limit = s32[] constant(2)
+  ROOT cmp = pred[] compare(iter, limit), direction=LT
+}
+
+while_body {
+  state = (s32[], f32[8], f32[8], u32[8], f32[8]) parameter(0)
+  iter = s32[] get-tuple-element(state), index=0
+  c1 = s32[] constant(1)
+  next_iter = s32[] add(iter, c1)
+  acc0 = f32[8] get-tuple-element(state), index=1
+  acc1 = f32[8] get-tuple-element(state), index=2
+  u42 = u32[2] constant({42, 42})
+  f42 = f32[2] constant({42.0, 42.0})
+  local_bc = u32[8] bitcast-convert(acc0)
+  upd_bc = u32[8] dynamic-update-slice(local_bc, u42, iter), frontend_attributes={xla_disjoint_read_write_regions="true"}
+  obs_bc = u32[8] subtract(local_bc, upd_bc)
+  ret_bc = f32[8] bitcast-convert(upd_bc)
+  local_cc = f32[8] custom-call(acc1), custom_call_target="out_of_place"
+  upd_cc = f32[8] dynamic-update-slice(local_cc, f42, iter), frontend_attributes={xla_disjoint_read_write_regions="true"}
+  obs_cc = f32[8] subtract(local_cc, upd_cc)
+  ROOT next = (s32[], f32[8], f32[8], u32[8], f32[8]) tuple(next_iter, ret_bc, upd_cc, obs_bc, obs_cc)
+}
+
+ENTRY main {
+  c0 = s32[] constant(0)
+  p0 = f32[8] parameter(0)
+  p1 = f32[8] parameter(1)
+  u0 = u32[8] broadcast(u32[] constant(0)), dimensions={}
+  f0 = f32[8] broadcast(f32[] constant(0.0)), dimensions={}
+  init = (s32[], f32[8], f32[8], u32[8], f32[8]) tuple(c0, p0, p1, u0, f0)
+  loop = (s32[], f32[8], f32[8], u32[8], f32[8]) while(init), condition=while_cond, body=while_body, frontend_attributes={xla_disable_while_loop_copies="true", xla_disjoint_read_write_regions="true"}
+  ROOT out = f32[8] get-tuple-element(loop), index=4
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  InsertCopies(module.get());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloAliasAnalysis> alias,
+                       HloAliasAnalysis::Run(module.get(), &alias_info_));
+  const HloInstruction* local_bc = FindInstruction(module.get(), "local_bc");
+  const HloInstruction* upd_bc = FindInstruction(module.get(), "upd_bc");
+  const HloInstruction* local_cc = FindInstruction(module.get(), "local_cc");
+  const HloInstruction* upd_cc = FindInstruction(module.get(), "upd_cc");
+  ASSERT_TRUE(local_bc && upd_bc && local_cc && upd_cc);
+  EXPECT_EQ(upd_bc->operand(0)->opcode(), HloOpcode::kCopy);
+  EXPECT_NE(&alias->GetUniqueBufferAt(local_bc),
+            &alias->GetUniqueBufferAt(upd_bc));
+  EXPECT_EQ(upd_cc->operand(0)->opcode(), HloOpcode::kCopy);
+  EXPECT_NE(&alias->GetUniqueBufferAt(local_cc),
+            &alias->GetUniqueBufferAt(upd_cc));
+}
+
 }  // namespace
 }  // namespace xla
