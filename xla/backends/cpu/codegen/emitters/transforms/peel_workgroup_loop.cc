@@ -77,6 +77,19 @@ struct PeelWorkgroupLoopPattern : public mlir::OpRewritePattern<xla::LoopOp> {
     }
 
     SymbolicExprContext* ctx = indexing_map.GetSymbolicExprContext();
+    // Since all constraints are monotonically increasing, clearing constraints
+    // in the peeled branch is only valid if the lower bounds already satisfy
+    // all constraints.
+    std::vector<SymbolicExpr> dimension_lower_bounds =
+        GetDimensionLowerBounds(indexing_map, ctx);
+    std::vector<SymbolicExpr> symbol_lower_bounds =
+        GetSymbolLowerBounds(indexing_map, ctx);
+    if (!indexing_map.ConstraintsSatisfied(dimension_lower_bounds,
+                                           symbol_lower_bounds)) {
+      return rewriter.notifyMatchFailure(
+          loop_op, "Lower bounds do not satisfy constraints.");
+    }
+
     std::vector<SymbolicExpr> dimension_upper_bounds =
         GetDimensionUpperBounds(indexing_map, ctx);
     std::vector<SymbolicExpr> symbol_upper_bounds =
@@ -110,6 +123,8 @@ struct PeelWorkgroupLoopPattern : public mlir::OpRewritePattern<xla::LoopOp> {
 
       if (query_dimension_upper == 0 ||
           query_dimension_upper == interval.upper) {
+        dimension_upper_bounds[dim_id] =
+            CreateSymbolicConstant(interval.upper, ctx);
         continue;
       }
 
@@ -159,6 +174,26 @@ struct PeelWorkgroupLoopPattern : public mlir::OpRewritePattern<xla::LoopOp> {
   }
 
  private:
+  static std::vector<SymbolicExpr> GetDimensionLowerBounds(
+      const xla::IndexingMap& indexing_map, SymbolicExprContext* ctx) {
+    std::vector<SymbolicExpr> dimension_lower_bounds;
+    for (auto [lower, upper] : indexing_map.GetDimensionBounds()) {
+      dimension_lower_bounds.push_back(CreateSymbolicConstant(lower, ctx));
+    }
+
+    return dimension_lower_bounds;
+  }
+
+  static std::vector<SymbolicExpr> GetSymbolLowerBounds(
+      const xla::IndexingMap& indexing_map, SymbolicExprContext* ctx) {
+    std::vector<SymbolicExpr> symbol_lower_bounds;
+    for (auto [lower, upper] : indexing_map.GetSymbolBounds()) {
+      symbol_lower_bounds.push_back(CreateSymbolicConstant(lower, ctx));
+    }
+
+    return symbol_lower_bounds;
+  }
+
   static std::vector<SymbolicExpr> GetDimensionUpperBounds(
       const xla::IndexingMap& indexing_map, SymbolicExprContext* ctx) {
     std::vector<SymbolicExpr> dimension_upper_bounds;
