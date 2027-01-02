@@ -18,11 +18,14 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstring>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "llvm/BinaryFormat/ELF.h"
 #include "llvm/Support/TargetSelect.h"
 #include "xla/service/cpu/test_target_triple_helper.h"
 #include "xla/tsl/platform/statusor.h"
@@ -36,6 +39,12 @@ class EmbeddedConstantBuffersTest : public ::testing::Test {
     llvm::InitializeNativeTarget();
     llvm::InitializeNativeTargetAsmPrinter();
     llvm::InitializeNativeTargetAsmParser();
+#if TF_LLVM_RISCV_AVAILABLE
+    LLVMInitializeRISCVTargetInfo();
+    LLVMInitializeRISCVTarget();
+    LLVMInitializeRISCVTargetMC();
+    LLVMInitializeRISCVAsmPrinter();
+#endif
   }
 };
 
@@ -97,6 +106,60 @@ TEST_F(EmbeddedConstantBuffersTest, DoesNotPadBufferToPowerOfTwo) {
   EXPECT_GT(embedded_constant_buffers.object_file_data.size(), 2064);
   EXPECT_LT(embedded_constant_buffers.object_file_data.size(), 4096);
 }
+
+#if TF_LLVM_RISCV_AVAILABLE
+uint32_t ReadRiscvElf64Flags(absl::string_view elf_data) {
+  llvm::ELF::Elf64_Ehdr ehdr;
+  if (elf_data.size() < sizeof(ehdr)) {
+    ADD_FAILURE() << "Expected at least " << sizeof(ehdr)
+                  << " bytes for ELF64 header, got " << elf_data.size();
+    return 0;
+  }
+  std::memcpy(&ehdr, elf_data.data(), sizeof(ehdr));
+  EXPECT_EQ(ehdr.e_machine, llvm::ELF::EM_RISCV);
+  return static_cast<uint32_t>(ehdr.e_flags);
+}
+
+TEST_F(EmbeddedConstantBuffersTest, Riscv64TargetFeaturesAndAbiFlags) {
+  ConstantToEmbed constant;
+  constant.symbol_prefix = "riscv_constant";
+  constant.SerializeIntoBuffer({1, 2, 3, 4});
+
+  struct TestCase {
+    std::optional<absl::string_view> target_features;
+    std::optional<absl::string_view> target_abi;
+    uint32_t expected_float_abi;
+    bool expect_rvc;
+  };
+  const TestCase kCases[] = {
+      {std::nullopt, std::nullopt, llvm::ELF::EF_RISCV_FLOAT_ABI_DOUBLE, true},
+      {"+m,+a,+f", "lp64f", llvm::ELF::EF_RISCV_FLOAT_ABI_SINGLE, false},
+      {"+m,+a", "lp64", llvm::ELF::EF_RISCV_FLOAT_ABI_SOFT, false},
+      {"+m,+a,+f,+d,+c", "lp64", llvm::ELF::EF_RISCV_FLOAT_ABI_SOFT, true},
+  };
+  for (const TestCase& tc : kCases) {
+    TF_ASSERT_OK_AND_ASSIGN(
+        EmbeddedConstantBuffers buffers,
+        CreateEmbeddedConstantBuffers("riscv64-unknown-linux-gnu",
+                                      absl::MakeSpan(&constant, 1),
+                                      tc.target_features, tc.target_abi));
+    const uint32_t flags = ReadRiscvElf64Flags(buffers.object_file_data);
+    EXPECT_EQ(flags & llvm::ELF::EF_RISCV_FLOAT_ABI, tc.expected_float_abi);
+    EXPECT_EQ((flags & llvm::ELF::EF_RISCV_RVC) != 0, tc.expect_rvc);
+  }
+}
+
+TEST_F(EmbeddedConstantBuffersTest, Riscv64InvalidTargetAbiReturnsError) {
+  ConstantToEmbed constant;
+  constant.symbol_prefix = "riscv_constant";
+  constant.SerializeIntoBuffer({1, 2, 3, 4});
+
+  EXPECT_FALSE(CreateEmbeddedConstantBuffers("riscv64-unknown-linux-gnu",
+                                             absl::MakeSpan(&constant, 1),
+                                             "+m,+a,+f,+d,+c", "invalid-abi")
+                   .ok());
+}
+#endif  // TF_LLVM_RISCV_AVAILABLE
 
 }  // namespace
 }  // namespace xla

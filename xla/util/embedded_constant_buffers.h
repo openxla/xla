@@ -17,6 +17,7 @@ limitations under the License.
 #define XLA_UTIL_EMBEDDED_CONSTANT_BUFFERS_H_
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -66,9 +67,16 @@ struct ConstantToEmbed {
   std::vector<uint8_t> data_buffer;
 };
 
+// Optional `target_features` and `target_abi` allow callers to specify
+// target-specific LLVM feature strings and ABI metadata (for example, RISC-V
+// ABIs such as `lp64`, `lp64f`, or `lp64d`). When `target_features` is
+// unspecified on `riscv64`, defaults to RV64GC (`+m,+a,+f,+d,+c`), from which
+// LLVM infers `lp64d`.
 absl::StatusOr<EmbeddedConstantBuffers> CreateEmbeddedConstantBuffers(
     absl::string_view target_triple,
-    absl::Span<ConstantToEmbed> constants_to_embed);
+    absl::Span<ConstantToEmbed> constants_to_embed,
+    std::optional<absl::string_view> target_features = std::nullopt,
+    std::optional<absl::string_view> target_abi = std::nullopt);
 
 }  // namespace xla
 

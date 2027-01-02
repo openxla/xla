@@ -26,6 +26,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
@@ -216,6 +217,12 @@ static void InitializeTargets() {
   LLVMInitializeX86TargetMC();
   LLVMInitializeX86AsmPrinter();
 #endif
+#if TF_LLVM_RISCV_AVAILABLE
+  LLVMInitializeRISCVTargetInfo();
+  LLVMInitializeRISCVTarget();
+  LLVMInitializeRISCVTargetMC();
+  LLVMInitializeRISCVAsmPrinter();
+#endif
 }
 
 int main(int argc, char* argv[]) {
@@ -309,10 +316,24 @@ int main(int argc, char* argv[]) {
   }
   constant_to_embed.SerializeIntoBuffer(content_vec);
 
+  std::optional<absl::string_view> target_abi;
+  if (llvm::StringRef abi = module->getTargetABIFromMD(); !abi.empty()) {
+    target_abi = absl::string_view(abi.data(), abi.size());
+  }
+  std::optional<absl::string_view> target_features;
+  for (const llvm::Function& func : *module) {
+    if (func.hasFnAttribute("target-features")) {
+      llvm::StringRef features =
+          func.getFnAttribute("target-features").getValueAsString();
+      target_features = absl::string_view(features.data(), features.size());
+      break;
+    }
+  }
+
   std::vector<xla::ConstantToEmbed> constants;
   constants.push_back(std::move(constant_to_embed));
   auto embedded_buffers = xla::CreateEmbeddedConstantBuffers(
-      target_triple, absl::MakeSpan(constants));
+      target_triple, absl::MakeSpan(constants), target_features, target_abi);
 
   if (!embedded_buffers.ok()) {
     fprintf(stderr, "Error: Failed to create embedded constant buffer: %s\n",

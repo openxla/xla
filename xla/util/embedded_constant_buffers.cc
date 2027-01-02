@@ -35,9 +35,12 @@ limitations under the License.
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/DiagnosticInfo.h"
+#include "llvm/IR/DiagnosticPrinter.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/LegacyPassManager.h"
+#include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Support/Alignment.h"
@@ -114,13 +117,35 @@ static absl::StatusOr<std::string> CodegenModule(
     return Internal("Could not create pass pipeline to generate object file");
   }
 
+  std::string diagnostic_error;
+  module->getContext().setDiagnosticHandlerCallBack(
+      [](const llvm::DiagnosticInfo* diag_info, void* context) {
+        if (diag_info->getSeverity() != llvm::DS_Error) {
+          return;
+        }
+        auto* error_msg = static_cast<std::string*>(context);
+        if (!error_msg->empty()) {
+          error_msg->append("; ");
+        }
+        llvm::raw_string_ostream os(*error_msg);
+        llvm::DiagnosticPrinterRawOStream printer(os);
+        diag_info->print(printer);
+      },
+      &diagnostic_error);
+
   codegen_passes.run(*module);
+  module->getContext().setDiagnosticHandlerCallBack(nullptr);
+
+  if (!diagnostic_error.empty()) {
+    return Internal("LLVM codegen failed: %s", diagnostic_error);
+  }
 
   return std::string(stream_buffer.begin(), stream_buffer.end());
 }
 
 static absl::StatusOr<std::unique_ptr<llvm::TargetMachine>>
-GetTargetMachineFromTriple(absl::string_view target_triple) {
+GetTargetMachineFromTriple(absl::string_view target_triple,
+                           std::optional<absl::string_view> target_features) {
   std::string error;
   llvm::Triple normalized_triple(
       llvm::Triple::normalize(AsStringRef(absl::string_view(target_triple))));
@@ -130,20 +155,40 @@ GetTargetMachineFromTriple(absl::string_view target_triple) {
     return Internal("TargetRegistry::lookupTarget failed: %s", error.c_str());
   }
 
+  absl::string_view features = "";
+  if (target_features.has_value()) {
+    features = *target_features;
+  } else if (normalized_triple.isRISCV64()) {
+    features = "+m,+a,+f,+d,+c";
+  }
+
   return absl::WrapUnique(target->createTargetMachine(
-      normalized_triple, /*CPU=*/"",
-      /*Features=*/"", llvm::TargetOptions(), std::nullopt));
+      normalized_triple, /*CPU=*/"", AsStringRef(features),
+      llvm::TargetOptions(), std::nullopt));
 }
 
 absl::StatusOr<EmbeddedConstantBuffers> CreateEmbeddedConstantBuffers(
     absl::string_view target_triple,
-    absl::Span<ConstantToEmbed> constants_to_embed) {
-  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<llvm::TargetMachine> target_machine,
-                        GetTargetMachineFromTriple(target_triple));
+    absl::Span<ConstantToEmbed> constants_to_embed,
+    std::optional<absl::string_view> target_features,
+    std::optional<absl::string_view> target_abi) {
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<llvm::TargetMachine> target_machine,
+      GetTargetMachineFromTriple(target_triple, target_features));
 
   llvm::LLVMContext llvm_context;
   auto module_with_serialized_proto = std::make_unique<llvm::Module>(
       "embedded_constant_data_module", llvm_context);
+  module_with_serialized_proto->setTargetTriple(
+      target_machine->getTargetTriple());
+  module_with_serialized_proto->setDataLayout(
+      target_machine->createDataLayout());
+
+  if (target_abi.has_value() && !target_abi->empty()) {
+    module_with_serialized_proto->addModuleFlag(
+        llvm::Module::Error, "target-abi",
+        llvm::MDString::get(llvm_context, AsStringRef(*target_abi)));
+  }
 
   EmbeddedConstantBuffers result;
 
