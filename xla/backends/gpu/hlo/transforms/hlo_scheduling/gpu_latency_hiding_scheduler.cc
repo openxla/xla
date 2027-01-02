@@ -1129,7 +1129,7 @@ int64_t GpuAsyncTracker::GetNumResourcesPerInstruction(
   int64_t first_p2p_resource =
       ResourceTypeToIndex(GpuResourceType::kGpuAsyncStreamSend0);
   if (resource_type < first_p2p_resource ||
-      resource_type > first_p2p_resource + kP2pResourceCount) {
+      resource_type >= first_p2p_resource + kP2pResourceCount) {
     return num_resources;
   }
   auto find_instruction_for_pipeline = [&](HloOpcode opcode, int64_t pipeline) {
