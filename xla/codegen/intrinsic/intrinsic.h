@@ -44,6 +44,7 @@ enum class DeviceType {
   kIntelGpu,
   kArmCpu,
   kSystemZCpu,
+  kRiscvCpu,
   kNvidiaGpu,
   kAmdGpu,
 };

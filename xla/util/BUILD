@@ -24,6 +24,7 @@ load(
     "if_llvm_aarch64_available",
     "if_llvm_hexagon_available",
     "if_llvm_powerpc_available",
+    "if_llvm_riscv_available",
     "if_llvm_system_z_available",
     "if_llvm_x86_available",
 )
@@ -121,6 +122,7 @@ xla_cc_test(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:BinaryFormat",
         "@llvm-project//llvm:Support",
     ] + if_llvm_aarch64_available([
         "@llvm-project//llvm:AArch64AsmParser",
@@ -134,6 +136,9 @@ xla_cc_test(
     ]) + if_llvm_powerpc_available([
         "@llvm-project//llvm:PowerPCAsmParser",
         "@llvm-project//llvm:PowerPCCodeGen",
+    ]) + if_llvm_riscv_available([
+        "@llvm-project//llvm:RISCVAsmParser",
+        "@llvm-project//llvm:RISCVCodeGen",
     ]) + if_llvm_system_z_available([
         "@llvm-project//llvm:SystemZAsmParser",
         "@llvm-project//llvm:SystemZCodeGen",
