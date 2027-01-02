@@ -124,19 +124,19 @@ _device_link = rule(
             default = Label("%{nvlink_label}"),
             allow_single_file = True,
             executable = True,
-            cfg = "host",
+            cfg = "exec",
         ),
         "_fatbinary": attr.label(
             default = Label("%{fatbinary_label}"),
             allow_single_file = True,
             executable = True,
-            cfg = "host",
+            cfg = "exec",
         ),
         "_bin2c": attr.label(
             default = Label("%{bin2c_label}"),
             allow_single_file = True,
             executable = True,
-            cfg = "host",
+            cfg = "exec",
         ),
         "_link_stub": attr.label(
             default = Label("%{link_stub_label}"),
@@ -192,7 +192,7 @@ _prune_relocatable_code = rule(
             default = Label("%{nvprune_label}"),
             allow_single_file = True,
             executable = True,
-            cfg = "host",
+            cfg = "exec",
         ),
     },
 )
@@ -222,7 +222,7 @@ _merge_archive = rule(
             default = "@bazel_tools//tools/cpp:current_cc_toolchain",
         ),
         # "_crosstool": attr.label_list(
-        #     cfg = "host",
+        #     cfg = "exec",
         #     default = ["@bazel_tools//tools/cpp:crosstool"]
         # ),
     },
