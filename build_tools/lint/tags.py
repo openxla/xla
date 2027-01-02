@@ -84,7 +84,15 @@ _TAGS_TO_DOCUMENTATION_MAP = {
     "requires-gpu-nvidia:2": "Test needs 2 NVIDIA GPUs to run",
     # The requires-gpu-sm*-only tags are being decommissioned and will be
     # removed in a follow-up after all usage is migrated.
+    "requires-gpu-sm60": (
+        "Requires exactly sm60 at Google; OSS CI and xla_test still treat"
+        " this as >= sm60."
+    ),
     "requires-gpu-sm60-only": "Requires exactly sm60.",
+    "requires-gpu-sm70": (
+        "Requires exactly sm70 at Google; OSS CI and xla_test still treat"
+        " this as >= sm70."
+    ),
     "requires-gpu-sm70-only": "Requires exactly sm70.",
     "requires-gpu-sm80": (
         "Requires exactly sm80 at Google; OSS CI and xla_test still treat"
