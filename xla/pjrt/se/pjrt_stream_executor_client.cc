@@ -301,7 +301,8 @@ PjRtStreamExecutorRawClient::PjRtStreamExecutorRawClient(
     se::StreamExecutor* executor,
     std::unique_ptr<gpu::GpuExecutableRunOptions> gpu_run_options,
     bool confidential_computing_enabled,
-    tsl::RCReference<const GpuMultiSliceConfig> multi_slice_config)
+    tsl::RCReference<const GpuMultiSliceConfig> multi_slice_config,
+    tsl::Env* env)
     : platform_id_(platform_id),
       owned_allocator_(std::move(allocator)),
       client_(client),
@@ -315,7 +316,8 @@ PjRtStreamExecutorRawClient::PjRtStreamExecutorRawClient(
       executor_(executor),
       gpu_run_options_(std::move(gpu_run_options)),
       compile_thread_pool_(
-          tsl::Env::Default(), "pjrt_compile_thread_pool",
+          env != nullptr ? env : tsl::Env::Default(),
+          "pjrt_compile_thread_pool",
           std::max<int>(DefaultThreadPoolSize(), client_->device_count())),
       local_device_states_(std::move(local_device_states)),
       multi_slice_config_(std::move(multi_slice_config)),
@@ -331,11 +333,29 @@ PjRtStreamExecutorRawClient::PjRtStreamExecutorRawClient(
   }
   c_host_memory_allocator_ =
       WrapHostMemoryAllocator(host_memory_allocator_.get());
+  tsl::Env* thread_env = env != nullptr ? env : tsl::Env::Default();
   if (!async_work_runner_) {
-    async_work_runner_ = MakeUnboundedAsyncWorkRunner(
-        "pjrt_async_work_runner", {/*stack_size=*/512 * 1024});
+    // Bounded like the CPU client's transfer pool, so bursts of transfers do
+    // not add a thread per queued task. Compilation and execution use their own
+    // pools (`compile_thread_pool_` and the per-device execute threads).
+    // Uses `BoundedAsyncWorkRunner` rather than `ThreadPoolAsyncWorkRunner` so
+    // `Execute()` never falls back to inline caller-thread execution under
+    // bursts (which would self-deadlock `RemoteSendBatcher` or run GPU runtime
+    // calls on CUDA host callback threads in `RunCallbackOnStream`).
+    // Sizing matches the CPU transfer and GPU compile pools: at least
+    // `device_count` for multi-device concurrency, and
+    // `DefaultThreadPoolSize()` to use available CPU cores without
+    // oversubscribing them.
+    // Thread names stay within Linux's 15-char pthread_setname_np limit.
+    async_work_runner_ = MakeBoundedAsyncWorkRunner(
+        thread_env, "pjrt_async_work",
+        std::max<int>(DefaultThreadPoolSize(), client_->device_count()),
+        {/*stack_size=*/512 * 1024});
   }
   c_async_work_runner_ = WrapAsyncWorkRunner(async_work_runner_.get());
+  // "pjrt_host_cb" (12 chars) also stays within Linux's 15-char limit.
+  host_callback_work_runner_ = MakeUnboundedAsyncWorkRunner(
+      thread_env, "pjrt_host_cb", {/*stack_size=*/512 * 1024});
   for (const auto& state : local_device_states_) {
     CHECK(state != nullptr);
     local_device_states_by_id_[state->local_device_id()] = state.get();
@@ -1518,14 +1538,15 @@ PjRtStreamExecutorRawLoadedExecutable::Execute(
            std::move(result_definition_event_promises),
        control_deps = std::move(control_deps)]() mutable -> PjRtDeviceEventRef {
     // Create PjRt<->StreamExecutor adaptors to send/recv device memory as PjRt
-    // chunks via the user-provided callbacks. Send operations are scheduled in
-    // the client thread pool. Sends are issued from this thread, so the send
-    // adaptor records their completion events directly in `send_events`.
+    // chunks via the user-provided callbacks. Send operations are scheduled on
+    // the host callback runner, since user callbacks may block. Sends are
+    // issued from this thread, so the send adaptor records their completion
+    // events directly in `send_events`.
     std::vector<AsyncValueRef<std::unique_ptr<se::Event>>> send_events;
     SendDeviceMemoryFunction send_device_memory =
-        ConvertSendCallbacksToSendFunction(host_callback_idx, send_callbacks,
-                                           raw_client->async_work_runner(),
-                                           &send_events);
+        ConvertSendCallbacksToSendFunction(
+            host_callback_idx, send_callbacks,
+            raw_client->host_callback_work_runner(), &send_events);
     RecvDeviceMemoryFunction recv_device_memory =
         ConvertRecvCallbacksToRecvFunction(host_callback_idx, recv_callbacks);
 
