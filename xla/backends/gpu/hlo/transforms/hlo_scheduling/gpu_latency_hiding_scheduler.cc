@@ -880,9 +880,9 @@ void GpuAsyncTrackerBase::PostProcessScheduleGraph(
 
     if (inst->has_backend_config()) {
       auto gpu_config = inst->backend_config<GpuBackendConfig>();
-      if (gpu_config.ok()) {
+      if (gpu_config.ok() && gpu_config->force_earliest_schedule()) {
         HloGraphNode& node = schedule_graph->GetNode(inst);
-        node.SetForceDelay(gpu_config->force_earliest_schedule());
+        node.SetForceDelay(true);
         VLOG(5) << "Setting force delay for instruction: " << inst->ToString();
       }
     }

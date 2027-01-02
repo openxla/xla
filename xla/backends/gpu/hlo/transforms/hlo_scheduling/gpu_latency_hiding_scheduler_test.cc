@@ -3841,5 +3841,40 @@ ENTRY main {
             nullptr);
 }
 
+TEST_F(GpuLatencyHidingSchedulerBaseTest,
+       PartiallyPipelinedSendPreservesForceDelayWithBackendConfig) {
+  constexpr absl::string_view kHloModule = R"hlo(
+HloModule partial_p2p_backend_config
+
+ENTRY main {
+  p0 = f32[16,16] parameter(0)
+  after_all = token[] after-all()
+  send_ctx = (f32[16,16], u32[], token[]) send(p0, after_all), channel_id=1,
+      frontend_attributes={_xla_send_recv_source_target_pairs="{{0,1}}"},
+      backend_config={"operation_queue_id":"0"}
+  ROOT out = ((f32[16,16], u32[], token[])) tuple(send_ctx)
+}
+)hlo";
+  HloModuleConfig config = GetModuleConfig(
+      /*fdo_profile=*/"",
+      /*pipeline_parallelism_opt_level=*/DebugOptions::
+          PIPELINE_PARALLELISM_OPT_LEVEL_ENABLE);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloModule, config));
+  SchedulerConfig sched_config;
+  auto tracker = std::make_shared<GpuAsyncTracker>(sched_config);
+  auto estimator = std::make_shared<GpuLatencyEstimator>(/*pointer_size=*/8);
+  GpuAliasInfo alias_info(TestGpuDeviceInfo::CudaOrRocmDeviceInfo());
+  auto ctx = std::make_shared<const SchedulingContext>(module.get(), estimator,
+                                                       tracker, &alias_info);
+  std::vector<HloInstruction*> order =
+      module->entry_computation()->MakeInstructionPostOrder();
+  HloScheduleGraph graph(&order, ctx);
+  const HloInstruction* send_ctx =
+      module->entry_computation()->GetInstructionWithName("send_ctx");
+  ASSERT_NE(send_ctx, nullptr);
+  EXPECT_TRUE(graph.GetNode(send_ctx).GetForceDelay());
+}
+
 }  // namespace
 }  // namespace xla::gpu
