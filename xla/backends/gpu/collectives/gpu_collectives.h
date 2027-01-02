@@ -49,6 +49,18 @@ limitations under the License.
 
 namespace xla::gpu {
 
+namespace internal {
+// Parses the NCCL_CUMEM_ENABLE environment variable without caching.
+// Exposed for testing.
+bool ReadNcclCuMemEnabledFromEnv();
+}  // namespace internal
+
+// Returns true if NCCL_CUMEM_ENABLE >= 1, the variable NCCL and RCCL honor to
+// decide whether they allocate through VMM (cuMem), which their symmetric
+// memory windows require. Defaults to 0 on ROCm. Read once, like NCCL's
+// ncclCuMemEnable().
+bool IsNcclCuMemEnabled();
+
 // XLA:GPU extension of the Collectives interface with GPU-specific APIs.
 class GpuCollectives : public Collectives {
  public:

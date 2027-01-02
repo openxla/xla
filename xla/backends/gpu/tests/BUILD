@@ -1912,6 +1912,8 @@ cc_library(
 xla_test(
     name = "all_gather_e2e_multiprocess_test",
     srcs = ["all_gather_e2e_multiprocess_test.cc"],
+    # RCCL symmetric memory needs NCCL_CUMEM_ENABLE=1; it defaults to 0 on ROCm.
+    backend_env = {gpu: {"NCCL_CUMEM_ENABLE": "1"} for gpu in AMD_GPU_DEFAULT_BACKENDS},
     backend_tags = {gpu: [
         "multi_gpu",
     ] for gpu in GPU_BACKENDS},
@@ -1926,12 +1928,14 @@ xla_test(
         "//xla:xla_data_proto_cc",
         "//xla:xla_proto_cc",
         "//xla/backends/gpu/core:backend_configs_proto_cc",
+        "//xla/backends/gpu/hlo/transforms/collectives:collective_ops_utils",
         "//xla/hlo/builder:xla_computation",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/parser:hlo_parser",
         "//xla/pjrt:pjrt_client",
         "//xla/pjrt:pjrt_compiler",
         "//xla/pjrt:pjrt_executable",
+        "//xla/pjrt/gpu:se_gpu_topology_description",
         "//xla/service:device_assignment",
         "//xla/service:platform_util",
         "//xla/stream_executor:device_description",
@@ -1977,6 +1981,8 @@ xla_test(
 xla_test(
     name = "all_to_all_e2e_multiprocess_test",
     srcs = ["all_to_all_e2e_multiprocess_test.cc"],
+    # RCCL symmetric memory needs NCCL_CUMEM_ENABLE=1; it defaults to 0 on ROCm.
+    backend_env = {gpu: {"NCCL_CUMEM_ENABLE": "1"} for gpu in AMD_GPU_DEFAULT_BACKENDS},
     backend_tags = {gpu: [
         "multi_gpu",
     ] for gpu in GPU_BACKENDS},
@@ -1991,12 +1997,14 @@ xla_test(
         "//xla:xla_data_proto_cc",
         "//xla:xla_proto_cc",
         "//xla/backends/gpu/core:backend_configs_proto_cc",
+        "//xla/backends/gpu/hlo/transforms/collectives:collective_ops_utils",
         "//xla/hlo/builder:xla_computation",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/parser:hlo_parser",
         "//xla/pjrt:pjrt_client",
         "//xla/pjrt:pjrt_compiler",
         "//xla/pjrt:pjrt_executable",
+        "//xla/pjrt/gpu:se_gpu_topology_description",
         "//xla/service:device_assignment",
         "//xla/service:platform_util",
         "//xla/stream_executor:device_description",
@@ -2014,6 +2022,8 @@ xla_test(
 xla_test(
     name = "all_reduce_multi_process_e2e_test",
     srcs = ["all_reduce_multi_process_e2e_test.cc"],
+    # RCCL symmetric memory needs NCCL_CUMEM_ENABLE=1; it defaults to 0 on ROCm.
+    backend_env = {gpu: {"NCCL_CUMEM_ENABLE": "1"} for gpu in AMD_GPU_DEFAULT_BACKENDS},
     backend_tags = {gpu: [
         "multi_gpu",
     ] for gpu in GPU_BACKENDS},
@@ -2028,12 +2038,14 @@ xla_test(
         "//xla:xla_data_proto_cc",
         "//xla:xla_proto_cc",
         "//xla/backends/gpu/core:backend_configs_proto_cc",
+        "//xla/backends/gpu/hlo/transforms/collectives:collective_ops_utils",
         "//xla/hlo/builder:xla_computation",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/parser:hlo_parser",
         "//xla/pjrt:pjrt_client",
         "//xla/pjrt:pjrt_compiler",
         "//xla/pjrt:pjrt_executable",
+        "//xla/pjrt/gpu:se_gpu_topology_description",
         "//xla/service:device_assignment",
         "//xla/service:platform_util",
         "//xla/stream_executor:device_description",

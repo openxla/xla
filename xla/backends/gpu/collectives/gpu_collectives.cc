@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/backends/gpu/collectives/gpu_collectives.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 
@@ -35,10 +36,29 @@ limitations under the License.
 #include "xla/stream_executor/event.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
+#include "xla/tsl/util/env_var.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla::gpu {
+
+namespace internal {
+
+bool ReadNcclCuMemEnabledFromEnv() {
+  int64_t value = 0;
+  // An unparsable value leaves the allocator disabled.
+  return tsl::ReadInt64FromEnvVar("NCCL_CUMEM_ENABLE", /*default_val=*/0,
+                                  &value)
+             .ok() &&
+         value >= 1;
+}
+
+}  // namespace internal
+
+bool IsNcclCuMemEnabled() {
+  static const bool enabled = internal::ReadNcclCuMemEnabledFromEnv();
+  return enabled;
+}
 
 GpuCollectives* GpuCollectives::Default(absl::string_view platform_name) {
   absl::StatusOr<Collectives*> collectives =
