@@ -12,6 +12,15 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <fstream>
+#include <limits>
+#include <optional>
+#include <sstream>
 #include <string>
 #include <thread>  // NOLINT
 #include <vector>
@@ -114,6 +123,98 @@ int64_t JobUid() { return -1; }
 
 int64_t TaskId() { return -1; }
 
+#if defined(__linux__)
+namespace {
+
+bool ParsePositiveInt64(const std::string& token, int64_t* value) {
+  if (token.empty()) return false;
+  char* end = nullptr;
+  errno = 0;
+  long long parsed = std::strtoll(token.c_str(), &end, 10);
+  if (errno != 0 || end == token.c_str() || *end != '\0') {
+    return false;
+  }
+  if (parsed <= 0) return false;
+  *value = static_cast<int64_t>(parsed);
+  return true;
+}
+
+std::optional<int> QuotaToCpus(int64_t quota, int64_t period) {
+  if (quota <= 0 || period <= 0) return std::nullopt;
+  double cpus =
+      std::ceil(static_cast<double>(quota) / static_cast<double>(period));
+  if (cpus >= static_cast<double>(std::numeric_limits<int>::max())) {
+    return std::numeric_limits<int>::max();
+  }
+  return std::max(1, static_cast<int>(cpus));
+}
+
+std::optional<int> ReadCgroupV2CpuQuota(const char* cpu_max_path) {
+  if (cpu_max_path == nullptr) return std::nullopt;
+  std::ifstream file(cpu_max_path);
+  if (!file.is_open()) return std::nullopt;
+  std::string line;
+  if (!std::getline(file, line)) return std::nullopt;
+  std::istringstream iss(line);
+  std::string quota_str;
+  std::string period_str;
+  if (!(iss >> quota_str)) return std::nullopt;
+  if (quota_str == "max") return std::nullopt;
+  if (!(iss >> period_str)) return std::nullopt;
+  int64_t quota = 0;
+  int64_t period = 0;
+  if (!ParsePositiveInt64(quota_str, &quota) ||
+      !ParsePositiveInt64(period_str, &period)) {
+    return std::nullopt;
+  }
+  return QuotaToCpus(quota, period);
+}
+
+std::optional<int> ReadCgroupV1CpuQuota(const char* quota_path,
+                                        const char* period_path) {
+  if (quota_path == nullptr || period_path == nullptr) return std::nullopt;
+  std::ifstream quota_file(quota_path);
+  std::ifstream period_file(period_path);
+  if (!quota_file.is_open() || !period_file.is_open()) return std::nullopt;
+  std::string quota_str;
+  std::string period_str;
+  if (!(quota_file >> quota_str) || !(period_file >> period_str)) {
+    return std::nullopt;
+  }
+  int64_t quota = 0;
+  int64_t period = 0;
+  // In cgroup v1, "-1" indicates no CPU quota limit; ParsePositiveInt64
+  // rejects <= 0 and returns false.
+  if (!ParsePositiveInt64(quota_str, &quota) ||
+      !ParsePositiveInt64(period_str, &period)) {
+    return std::nullopt;
+  }
+  return QuotaToCpus(quota, period);
+}
+
+}  // namespace
+
+namespace internal {
+
+int ClampCPUsByCgroupQuota(int affinity_cpus,
+                           const char* cgroup_v2_cpu_max_path,
+                           const char* cgroup_v1_quota_path,
+                           const char* cgroup_v1_period_path) {
+  if (affinity_cpus <= 0) return affinity_cpus;
+  std::optional<int> cgroup_cpus = ReadCgroupV2CpuQuota(cgroup_v2_cpu_max_path);
+  if (!cgroup_cpus.has_value()) {
+    cgroup_cpus =
+        ReadCgroupV1CpuQuota(cgroup_v1_quota_path, cgroup_v1_period_path);
+  }
+  if (!cgroup_cpus.has_value()) {
+    return affinity_cpus;
+  }
+  return std::max(1, std::min(affinity_cpus, *cgroup_cpus));
+}
+
+}  // namespace internal
+#endif  // defined(__linux__)
+
 int NumSchedulableCPUs() {
 #if defined(__linux__)
   for (int ncpus = 1024; ncpus < std::numeric_limits<int>::max() / 2;
@@ -124,7 +225,7 @@ int NumSchedulableCPUs() {
     if (sched_getaffinity(0, setsize, mask) == 0) {
       int result = CPU_COUNT_S(setsize, mask);
       CPU_FREE(mask);
-      return result;
+      return internal::ClampCPUsByCgroupQuota(result);
     }
     CPU_FREE(mask);
     if (errno != EINVAL) break;

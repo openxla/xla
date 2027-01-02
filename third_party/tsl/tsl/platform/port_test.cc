@@ -16,7 +16,9 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
+#include <fstream>
 #include <new>
+#include <string>
 
 #include "absl/log/log.h"
 #include "tsl/platform/cpu_info.h"
@@ -199,6 +201,108 @@ TEST(StripDomainAndPort, Cases) {
   EXPECT_EQ(StripDomainAndPort("foo.example.com"), "foo");
   EXPECT_EQ(StripDomainAndPort("foo"), "foo");
 }
+
+#if defined(__linux__) && !defined(PLATFORM_GOOGLE)
+namespace {
+
+std::string WriteTempCgroupFile(const std::string& name,
+                                const std::string& content) {
+  std::string path = testing::TempDir() + "/" + name;
+  std::ofstream out(path, std::ios::trunc);
+  out << content;
+  return path;
+}
+
+}  // namespace
+
+TEST(Port, ClampCPUsByCgroupQuotaV2Integer) {
+  const std::string v2 = WriteTempCgroupFile("v2_int.cpu.max", "700000 100000\n");
+  const std::string missing = testing::TempDir() + "/does_not_exist";
+  EXPECT_EQ(internal::ClampCPUsByCgroupQuota(128, v2.c_str(), missing.c_str(),
+                                             missing.c_str()),
+            7);
+}
+
+TEST(Port, ClampCPUsByCgroupQuotaV2FractionalRoundsUp) {
+  const std::string v2 =
+      WriteTempCgroupFile("v2_frac.cpu.max", "250000 100000\n");
+  const std::string missing = testing::TempDir() + "/does_not_exist";
+  EXPECT_EQ(internal::ClampCPUsByCgroupQuota(128, v2.c_str(), missing.c_str(),
+                                             missing.c_str()),
+            3);
+}
+
+TEST(Port, ClampCPUsByCgroupQuotaV2SubOneCoreClampsToOne) {
+  const std::string v2 =
+      WriteTempCgroupFile("v2_sub1.cpu.max", "50000 100000\n");
+  const std::string missing = testing::TempDir() + "/does_not_exist";
+  EXPECT_EQ(internal::ClampCPUsByCgroupQuota(128, v2.c_str(), missing.c_str(),
+                                             missing.c_str()),
+            1);
+}
+
+TEST(Port, ClampCPUsByCgroupQuotaV2Unlimited) {
+  const std::string v2 = WriteTempCgroupFile("v2_max.cpu.max", "max 100000\n");
+  const std::string missing = testing::TempDir() + "/does_not_exist";
+  EXPECT_EQ(internal::ClampCPUsByCgroupQuota(64, v2.c_str(), missing.c_str(),
+                                             missing.c_str()),
+            64);
+}
+
+TEST(Port, ClampCPUsByCgroupQuotaAffinityWinsWhenSmaller) {
+  const std::string v2 =
+      WriteTempCgroupFile("v2_large.cpu.max", "1600000 100000\n");
+  const std::string missing = testing::TempDir() + "/does_not_exist";
+  EXPECT_EQ(internal::ClampCPUsByCgroupQuota(8, v2.c_str(), missing.c_str(),
+                                             missing.c_str()),
+            8);
+}
+
+TEST(Port, ClampCPUsByCgroupQuotaV1Fallback) {
+  const std::string missing = testing::TempDir() + "/does_not_exist";
+  const std::string v1_quota =
+      WriteTempCgroupFile("v1.cfs_quota_us", "400000\n");
+  const std::string v1_period =
+      WriteTempCgroupFile("v1.cfs_period_us", "100000\n");
+  EXPECT_EQ(internal::ClampCPUsByCgroupQuota(64, missing.c_str(),
+                                             v1_quota.c_str(),
+                                             v1_period.c_str()),
+            4);
+}
+
+TEST(Port, ClampCPUsByCgroupQuotaV1Unlimited) {
+  const std::string missing = testing::TempDir() + "/does_not_exist";
+  const std::string v1_quota =
+      WriteTempCgroupFile("v1_unlim.cfs_quota_us", "-1\n");
+  const std::string v1_period =
+      WriteTempCgroupFile("v1_unlim.cfs_period_us", "100000\n");
+  EXPECT_EQ(internal::ClampCPUsByCgroupQuota(64, missing.c_str(),
+                                             v1_quota.c_str(),
+                                             v1_period.c_str()),
+            64);
+}
+
+TEST(Port, ClampCPUsByCgroupQuotaMissingAndMalformedFallback) {
+  const std::string missing = testing::TempDir() + "/does_not_exist";
+  EXPECT_EQ(internal::ClampCPUsByCgroupQuota(32, missing.c_str(),
+                                             missing.c_str(), missing.c_str()),
+            32);
+
+  for (const char* bad :
+       {"", "abc 100000\n", "700000\n", "700000 0\n", "700000 -100000\n",
+        "0 100000\n", "-50000 100000\n", "700000abc 100000\n"}) {
+    const std::string v2 = WriteTempCgroupFile("v2_bad.cpu.max", bad);
+    EXPECT_EQ(internal::ClampCPUsByCgroupQuota(32, v2.c_str(), missing.c_str(),
+                                               missing.c_str()),
+              32)
+        << "input=" << bad;
+  }
+}
+
+TEST(Port, NumSchedulableCPUsPositive) {
+  EXPECT_GE(NumSchedulableCPUs(), 1);
+}
+#endif  // defined(__linux__) && !defined(PLATFORM_GOOGLE)
 
 }  // namespace port
 }  // namespace tsl

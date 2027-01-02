@@ -38,6 +38,21 @@ namespace port {
 // value (e.g. `4`) may be returned.
 int NumSchedulableCPUs();
 
+#if defined(__linux__) && !defined(PLATFORM_GOOGLE)
+namespace internal {
+// Clamps `affinity_cpus` by the container's Linux cgroup CPU quota, if one is
+// configured. Reads cgroup v2 (`cpu.max`) first and falls back to cgroup v1
+// (`cpu.cfs_quota_us` and `cpu.cfs_period_us`). Returns `affinity_cpus`
+// unchanged when no finite quota is found or files are missing/malformed.
+// Always returns at least 1 when `affinity_cpus >= 1`.
+int ClampCPUsByCgroupQuota(
+    int affinity_cpus,
+    const char* cgroup_v2_cpu_max_path = "/sys/fs/cgroup/cpu.max",
+    const char* cgroup_v1_quota_path = "/sys/fs/cgroup/cpu/cpu.cfs_quota_us",
+    const char* cgroup_v1_period_path = "/sys/fs/cgroup/cpu/cpu.cfs_period_us");
+}  // namespace internal
+#endif
+
 // Returns an estimate for the maximum parallelism for this process.
 // Applications should avoid running more than this number of threads with
 // intensive workloads concurrently to avoid performance degradation and
