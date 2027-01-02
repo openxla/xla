@@ -56,6 +56,9 @@ struct UnswitchLoop : mlir::OpRewritePattern<mlir::scf::ForOp> {
     if (mlir::matchPattern(if_op.getCondition(), mlir::m_Constant())) {
       return rewriter.notifyMatchFailure(op, "condition is a constant");
     }
+    if (!op.isDefinedOutsideOfLoop(if_op.getCondition())) {
+      return rewriter.notifyMatchFailure(op, "condition is not loop-invariant");
+    }
 
     auto true_cst = mlir::arith::ConstantOp::create(
         rewriter, op.getLoc(),

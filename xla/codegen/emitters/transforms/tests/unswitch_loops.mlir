@@ -124,3 +124,37 @@ module {
 // CHECK-NEXT: scf.for
 // CHECK-NEXT: scf.for
 // CHECK-NEXT: scf.for
+
+// -----
+
+module {
+  func.func @do_not_unswitch_loop_variant_condition(
+      %arg0: tensor<2xf32>, %init_cond: i1) -> (i1, tensor<2xf32>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %cst3 = arith.constant 3.0 : f32
+    %cst4 = arith.constant 4.0 : f32
+    %true = arith.constant true
+    %false = arith.constant false
+
+    %for:2 = scf.for %i = %c0 to %c2 step %c1
+        iter_args(%cond = %init_cond, %arg2 = %arg0) -> (i1, tensor<2xf32>) {
+      %next_cond, %result = scf.if %cond -> (i1, tensor<2xf32>) {
+        %set_3 = tensor.insert %cst3 into %arg2[%i] : tensor<2xf32>
+        scf.yield %false, %set_3 : i1, tensor<2xf32>
+      } else {
+        %set_4 = tensor.insert %cst4 into %arg2[%i] : tensor<2xf32>
+        scf.yield %true, %set_4 : i1, tensor<2xf32>
+      }
+      scf.yield %next_cond, %result : i1, tensor<2xf32>
+    }
+
+    func.return %for#0, %for#1 : i1, tensor<2xf32>
+  }
+}
+
+// CHECK-LABEL: func.func @do_not_unswitch_loop_variant_condition
+// CHECK-NOT:     scf.if
+// CHECK:         scf.for
+// CHECK:           scf.if
