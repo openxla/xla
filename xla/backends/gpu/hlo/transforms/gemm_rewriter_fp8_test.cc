@@ -1917,6 +1917,99 @@ TEST_F(ParameterizedFp8GemmRewriteTest, UnscaledABScaledF32DMatrixBiasF8) {
       )");
 }
 
+// Do not fuse output scaling without type conversion across a ReLU epilogue,
+// since moving a negative scale before ReLU turns s * relu(x) into relu(s * x).
+TEST_F(ParameterizedFp8GemmRewriteTest,
+       UnscaledABInvScaledF32DReluActivationF8) {
+  const char* hlo_text = R"(
+    HloModule test
+
+    ENTRY test {
+      x = <<F8E4M3>>[16,32] parameter(0)
+      y = <<F8E4M3>>[32,16] parameter(1)
+      z_scale = f32[] parameter(2)
+      z_scale_bcast = f32[16,16] broadcast(z_scale), dimensions={}
+      dot_a = f32[16,16] dot(x, y), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+      c = f32[] constant(0)
+      c_bcast = f32[16,16] broadcast(c), dimensions={}
+      relu_a = f32[16,16] maximum(dot_a, c_bcast)
+      ROOT dot_a_scaled = f32[16,16] multiply(relu_a, z_scale_bcast)
+    }
+)";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_text));
+  ASSERT_OK_AND_ASSIGN(std::vector<Literal> args,
+                       MakeFakeArguments(module.get()));
+  args[2] = LiteralUtil::CreateR0<float>(-1.0f);
+  EXPECT_TRUE(RunAndCompare(std::move(module), LiteralUtil::MakePointers(args),
+                            ErrorSpec{1e-2, 1e-1}));
+  RunAndFilecheckHloRewrite(
+      hlo_text,
+      GemmRewriter(CudaHopperOrRocmCapability(), GetToolkitVersion(),
+                   GemmRewriterOptions{GemmRewriterOptions::DType::kFp8Only}),
+      R"(
+; CHECK-LABEL: ENTRY %test ({{.*}}: <<F8E4M3>>[16,32], {{.*}}: <<F8E4M3>>[32,16], {{.*}}: f32[]) -> f32[16,16] {
+; CHECK:         [[P0:%[^ ]+]] = <<F8E4M3>>[16,32]{1,0} parameter(0)
+; CHECK-NEXT:    [[P1:%[^ ]+]] = <<F8E4M3>>[32,16]{1,0} parameter(1)
+; CHECK-NEXT:    [[P1_TRANSPOSE:%[^ ]+]] = <<F8E4M3>>[16,32]{1,0} transpose([[P1]]), dimensions={1,0}
+; CHECK-NEXT:    [[C0:%[^ ]+]] = f32[] constant(1)
+; CHECK-NEXT:    [[GEMM_TUPLE:%[^ ]+]] = (f32[16,16]{1,0}, s8[{{[0-9]+}}]{0}) custom-call([[P0]], [[P1_TRANSPOSE]], [[C0]], [[C0]]),
+; CHECK:           custom_call_target="__cublas$lt$matmul$f8",
+; CHECK:           backend_config={
+; CHECK-DAG:         "epilogue":"RELU"
+; CHECK:           }
+; CHECK-NEXT:    [[GEMM:%[^ ]+]] = f32[16,16]{1,0} get-tuple-element([[GEMM_TUPLE]]), index=0
+; CHECK-NEXT:    [[P2:%[^ ]+]] = f32[] parameter(2)
+; CHECK-NEXT:    [[P2_BCAST:%[^ ]+]] = f32[16,16]{1,0} broadcast([[P2]]), dimensions={}
+; CHECK-NEXT:    ROOT [[OUT:%[^ ]+]] = f32[16,16]{1,0} multiply([[GEMM]], [[P2_BCAST]])
+      )");
+}
+
+TEST_F(ParameterizedFp8GemmRewriteTest, UnscaledABScaledF32DReluActivationF8) {
+  const char* hlo_text = R"(
+    HloModule test
+
+    ENTRY test {
+      x = <<F8E4M3>>[16,32] parameter(0)
+      y = <<F8E4M3>>[32,16] parameter(1)
+      z_scale = f32[] parameter(2)
+      z_scale_bcast = f32[16,16] broadcast(z_scale), dimensions={}
+      dot_a = f32[16,16] dot(x, y), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+      c = f32[] constant(0)
+      c_bcast = f32[16,16] broadcast(c), dimensions={}
+      relu_a = f32[16,16] maximum(dot_a, c_bcast)
+      ROOT dot_a_scaled = f32[16,16] divide(relu_a, z_scale_bcast)
+    }
+)";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_text));
+  ASSERT_OK_AND_ASSIGN(std::vector<Literal> args,
+                       MakeFakeArguments(module.get()));
+  args[2] = LiteralUtil::CreateR0<float>(-1.0f);
+  EXPECT_TRUE(RunAndCompare(std::move(module), LiteralUtil::MakePointers(args),
+                            ErrorSpec{1e-2, 1e-1}));
+  RunAndFilecheckHloRewrite(
+      hlo_text,
+      GemmRewriter(CudaHopperOrRocmCapability(), GetToolkitVersion(),
+                   GemmRewriterOptions{GemmRewriterOptions::DType::kFp8Only}),
+      R"(
+; CHECK-LABEL: ENTRY %test ({{.*}}: <<F8E4M3>>[16,32], {{.*}}: <<F8E4M3>>[32,16], {{.*}}: f32[]) -> f32[16,16] {
+; CHECK:         [[P0:%[^ ]+]] = <<F8E4M3>>[16,32]{1,0} parameter(0)
+; CHECK-NEXT:    [[P1:%[^ ]+]] = <<F8E4M3>>[32,16]{1,0} parameter(1)
+; CHECK-NEXT:    [[P1_TRANSPOSE:%[^ ]+]] = <<F8E4M3>>[16,32]{1,0} transpose([[P1]]), dimensions={1,0}
+; CHECK-NEXT:    [[C0:%[^ ]+]] = f32[] constant(1)
+; CHECK-NEXT:    [[GEMM_TUPLE:%[^ ]+]] = (f32[16,16]{1,0}, s8[{{[0-9]+}}]{0}) custom-call([[P0]], [[P1_TRANSPOSE]], [[C0]], [[C0]]),
+; CHECK:           custom_call_target="__cublas$lt$matmul$f8",
+; CHECK:           backend_config={
+; CHECK-DAG:         "epilogue":"RELU"
+; CHECK:           }
+; CHECK-NEXT:    [[GEMM:%[^ ]+]] = f32[16,16]{1,0} get-tuple-element([[GEMM_TUPLE]]), index=0
+; CHECK-NEXT:    [[P2:%[^ ]+]] = f32[] parameter(2)
+; CHECK-NEXT:    [[P2_BCAST:%[^ ]+]] = f32[16,16]{1,0} broadcast([[P2]]), dimensions={}
+; CHECK-NEXT:    ROOT [[OUT:%[^ ]+]] = f32[16,16]{1,0} divide([[GEMM]], [[P2_BCAST]])
+      )");
+}
+
 TEST_F(ParameterizedFp8GemmRewriteTest, ScaledABScaledDF8) {
   const char* hlo_text = R"(
     HloModule test
