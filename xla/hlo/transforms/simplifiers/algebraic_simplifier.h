@@ -247,7 +247,9 @@ class AlgebraicSimplifierVisitor : public DfsHloRewriteVisitor {
   bool ReshapeIsBitcast(const Shape& from_shape, const Shape& to_shape) const {
     return options_.is_layout_sensitive() &&
            options_.enable_reshape_is_bitcast() &&
-           TargetReshapeIsBitcast(from_shape, to_shape);
+           TargetReshapeIsBitcast(from_shape, to_shape) &&
+           ShapeUtil::ElementSizeInBits(from_shape) ==
+               ShapeUtil::ElementSizeInBits(to_shape);
   }
 
   // Platform-dependent hook to determine if a reshape `from_shape` to
