@@ -1336,6 +1336,7 @@ cc_library(
     deps = [
         ":fusion_queue",
         "//xla:debug_options_flags",
+        "//xla:frontend_attributes",
         "//xla:shape_util",
         "//xla:util",
         "//xla/hlo/analysis:alias_info",

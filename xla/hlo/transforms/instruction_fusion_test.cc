@@ -1276,6 +1276,314 @@ TEST_F(InstructionFusionTest, InPlaceOpShouldFuseWithSliceSame64BitIndex) {
   EXPECT_THAT(root, op::Fusion(op::Parameter()));
 }
 
+TEST_F(InstructionFusionTest,
+       DoNotFuseUnannotatedInPlaceProducerIntoDisjointConsumer) {
+  constexpr absl::string_view kHlo = R"hlo(
+  HloModule test_module
+  ENTRY main {
+    p0 = f32[16]{0} parameter(0)
+    upd = f32[4]{0} parameter(1)
+    z = s32[] parameter(2)
+    dus = f32[16]{0} dynamic-update-slice(p0, upd, z)
+    ROOT neg = f32[16]{0} negate(dus),
+        frontend_attributes={xla_disjoint_read_write_regions="true"}
+  })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      InstructionFusion(InstructionFusion::IsExpensive, &alias_info_,
+                        /*may_duplicate=*/true)
+          .Run(module.get()));
+  EXPECT_FALSE(changed) << module->ToString();
+}
+
+TEST_F(InstructionFusionTest,
+       GuardSharedDisjointInPlaceOperandWhileAllowingReadOnlySharedOperand) {
+  constexpr absl::string_view kHlo = R"hlo(
+  HloModule test_module
+  ENTRY main {
+    p0 = f32[16]{0} parameter(0)
+    p1 = f32[16]{0} parameter(1)
+    upd = f32[4]{0} parameter(2)
+    idx = s32[] parameter(3)
+    z = s32[] constant(0)
+    dus_p1 = f32[16]{0} dynamic-update-slice(p1, upd, z)
+    keep = () custom-call(dus_p1), custom_call_target="keep_alive",
+        custom_call_has_side_effect=true
+    ds = f32[4]{0} dynamic-slice(p1, idx), dynamic_slice_sizes={4}
+    scaled_upd = f32[4]{0} add(ds, upd)
+    ROOT dus_p0 = f32[16]{0} dynamic-update-slice(p0, scaled_upd, z),
+        frontend_attributes={xla_disjoint_read_write_regions="true"}
+  })hlo";
+  for (int mode = 0; mode < 3; ++mode) {
+    SCOPED_TRACE(mode);
+    const bool ann_dus = mode >= 1;
+    const bool ann_ds = mode == 2;
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kHlo));
+    if (ann_dus) {
+      FindInstruction(module.get(), "dus_p1")
+          ->set_frontend_attribute("xla_disjoint_read_write_regions", "true");
+    }
+    if (ann_ds) {
+      FindInstruction(module.get(), "ds")
+          ->set_frontend_attribute("xla_disjoint_read_write_regions", "true");
+    }
+    ASSERT_OK_AND_ASSIGN(
+        bool changed,
+        InstructionFusion(InstructionFusion::IsExpensive, &alias_info_,
+                          /*may_duplicate=*/true)
+            .Run(module.get()));
+    EXPECT_TRUE(changed) << module->ToString();
+    EXPECT_THAT(module->entry_computation()->root_instruction(), op::Fusion());
+    EXPECT_EQ(FindInstruction(module.get(), "ds") != nullptr,
+              ann_dus && !ann_ds);
+  }
+}
+
+TEST_F(InstructionFusionTest,
+       ShouldFuseInPlaceOpForbidsDisjointAttributeMismatch) {
+  constexpr absl::string_view kHlo = R"hlo(
+  HloModule test_module
+  ENTRY main {
+    p0 = f32[16]{0} parameter(0)
+    p1 = f32[16]{0} parameter(1)
+    upd = f32[4]{0} parameter(2)
+    idx = s32[] parameter(3)
+    z = s32[] constant(0)
+    dus_p1 = f32[16]{0} dynamic-update-slice(p1, upd, z),
+        frontend_attributes={xla_disjoint_read_write_regions="true"}
+    ds = f32[4]{0} dynamic-slice(p1, idx), dynamic_slice_sizes={4}
+    dus_p0 = f32[16]{0} dynamic-update-slice(p0, ds, z),
+        frontend_attributes={xla_disjoint_read_write_regions="true"}
+    ROOT out = (f32[16]{0}, f32[16]{0}) tuple(dus_p1, dus_p0)
+  })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  const HloInstruction* ds = FindInstruction(module.get(), "ds");
+  const HloInstruction* dus_p0 = FindInstruction(module.get(), "dus_p0");
+  FusionDecision decision = InstructionFusion::ShouldFuseInPlaceOp(
+      ds, dus_p0, &alias_info_, std::nullopt);
+  EXPECT_TRUE(decision.IsForbidden());
+  EXPECT_THAT(decision.Explain(),
+              ::testing::HasSubstr("disjoint read/write attribute mismatch"));
+}
+
+TEST_F(InstructionFusionTest,
+       DoNotFuseUnannotatedSharedOperandWithDisjointAsyncStartInPlaceUser) {
+  constexpr absl::string_view kHlo = R"hlo(
+  HloModule test_module
+  async_dus_comp {
+    a_p1 = f32[16]{0} parameter(0)
+    a_upd = f32[4]{0} parameter(1)
+    a_z = s32[] parameter(2)
+    ROOT a_dus = f32[16]{0} dynamic-update-slice(a_p1, a_upd, a_z),
+        frontend_attributes={xla_disjoint_read_write_regions="true"}
+  }
+  ENTRY main {
+    p0 = f32[16]{0} parameter(0)
+    p1 = f32[16]{0} parameter(1)
+    upd = f32[4]{0} parameter(2)
+    idx = s32[] parameter(3)
+    z = s32[] constant(0)
+    start = ((f32[16]{0}, f32[4]{0}, s32[]), f32[16]{0}, u32[])
+        async-start(p1, upd, z), calls=async_dus_comp
+    done = f32[16]{0} async-done(start)
+    keep = () custom-call(done), custom_call_target="keep_alive",
+        custom_call_has_side_effect=true
+    ds = f32[4]{0} dynamic-slice(p1, idx), dynamic_slice_sizes={4}
+    ROOT dus_p0 = f32[16]{0} dynamic-update-slice(p0, ds, z),
+        frontend_attributes={xla_disjoint_read_write_regions="true"}
+  })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  EXPECT_TRUE(InstructionFusion::ShouldFuseInPlaceOp(
+                  FindInstruction(module.get(), "ds"),
+                  FindInstruction(module.get(), "dus_p0"), &alias_info_,
+                  std::nullopt)
+                  .IsForbidden());
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      InstructionFusion(InstructionFusion::IsExpensive, &alias_info_,
+                        /*may_duplicate=*/true)
+          .Run(module.get()));
+  EXPECT_TRUE(changed) << module->ToString();
+  EXPECT_NE(FindInstruction(module.get(), "ds"), nullptr) << module->ToString();
+}
+
+TEST_F(InstructionFusionTest,
+       DoNotFuseUnannotatedSharedOperandAcrossBitcastAndReshapeWrappers) {
+  constexpr absl::string_view kBitcastOnWriterHlo = R"hlo(
+  HloModule test_module
+  ENTRY main {
+    p0 = f32[16]{0} parameter(0)
+    p1 = f32[16]{0} parameter(1)
+    upd = f32[4]{0} parameter(2)
+    idx = s32[] parameter(3)
+    z = s32[] constant(0)
+    bc = f32[16]{0} bitcast(p1)
+    dus_p1 = f32[16]{0} dynamic-update-slice(bc, upd, z),
+        frontend_attributes={xla_disjoint_read_write_regions="true"}
+    keep = () custom-call(dus_p1), custom_call_target="keep_alive",
+        custom_call_has_side_effect=true
+    ds = f32[4]{0} dynamic-slice(p1, idx), dynamic_slice_sizes={4}
+    ROOT dus_p0 = f32[16]{0} dynamic-update-slice(p0, ds, z),
+        frontend_attributes={xla_disjoint_read_write_regions="true"}
+  })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> writer_module,
+                       ParseAndReturnVerifiedModule(kBitcastOnWriterHlo));
+  EXPECT_TRUE(InstructionFusion::ShouldFuseInPlaceOp(
+                  FindInstruction(writer_module.get(), "ds"),
+                  FindInstruction(writer_module.get(), "dus_p0"), &alias_info_,
+                  std::nullopt)
+                  .IsForbidden());
+  ASSERT_OK_AND_ASSIGN(
+      bool writer_changed,
+      InstructionFusion(InstructionFusion::IsExpensive, &alias_info_,
+                        /*may_duplicate=*/true)
+          .Run(writer_module.get()));
+  EXPECT_TRUE(writer_changed) << writer_module->ToString();
+  EXPECT_NE(FindInstruction(writer_module.get(), "ds"), nullptr)
+      << writer_module->ToString();
+
+  constexpr absl::string_view kReshapeOnReaderHlo = R"hlo(
+  HloModule test_module
+  ENTRY main {
+    p0 = f32[16]{0} parameter(0)
+    p1 = f32[16]{0} parameter(1)
+    upd = f32[4]{0} parameter(2)
+    idx = s32[] parameter(3)
+    z = s32[] constant(0)
+    dus_p1 = f32[16]{0} dynamic-update-slice(p1, upd, z),
+        frontend_attributes={xla_disjoint_read_write_regions="true"}
+    keep = () custom-call(dus_p1), custom_call_target="keep_alive",
+        custom_call_has_side_effect=true
+    rs = f32[4,4]{1,0} reshape(p1)
+    ds = f32[1,4]{1,0} dynamic-slice(rs, z, idx), dynamic_slice_sizes={1,4}
+    ds_flat = f32[4]{0} reshape(ds)
+    ROOT dus_p0 = f32[16]{0} dynamic-update-slice(p0, ds_flat, z),
+        frontend_attributes={xla_disjoint_read_write_regions="true"}
+  })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> reader_module,
+                       ParseAndReturnVerifiedModule(kReshapeOnReaderHlo));
+  ASSERT_OK_AND_ASSIGN(
+      bool reader_changed,
+      InstructionFusion(InstructionFusion::IsExpensive, &alias_info_,
+                        /*may_duplicate=*/true)
+          .Run(reader_module.get()));
+  EXPECT_TRUE(reader_changed) << reader_module->ToString();
+  const HloInstruction* reader_root =
+      reader_module->entry_computation()->root_instruction();
+  EXPECT_THAT(reader_root, op::Fusion(op::Parameter(), op::Fusion()))
+      << reader_module->ToString();
+  EXPECT_FALSE(reader_root->operand(1)->frontend_attributes().map().contains(
+      "xla_disjoint_read_write_regions"))
+      << reader_module->ToString();
+}
+
+TEST_F(InstructionFusionTest,
+       AsyncStartDisjointGuardUsesWrappedParameterNumberAndAllowsNonAliased) {
+  constexpr absl::string_view kHlo = R"hlo(
+  HloModule test_module
+  async_dus_comp {
+    a_upd = f32[4]{0} parameter(0)
+    a_p1 = f32[16]{0} parameter(1)
+    a_z = s32[] parameter(2)
+    ROOT a_dus = f32[16]{0} dynamic-update-slice(a_p1, a_upd, a_z),
+        frontend_attributes={xla_disjoint_read_write_regions="true"}
+  }
+  ENTRY main {
+    p0 = f32[16]{0} parameter(0)
+    p1 = f32[16]{0} parameter(1)
+    upd = f32[4]{0} parameter(2)
+    idx = s32[] parameter(3)
+    z = s32[] constant(0)
+    start = ((f32[4]{0}, f32[16]{0}, s32[]), f32[16]{0}, u32[])
+        async-start(upd, p1, z), calls=async_dus_comp
+    done = f32[16]{0} async-done(start)
+    keep = () custom-call(done), custom_call_target="keep_alive",
+        custom_call_has_side_effect=true
+    ds = f32[4]{0} dynamic-slice(p1, idx), dynamic_slice_sizes={4}
+    upd_copy = f32[4]{0} negate(upd)
+    dus_bad = f32[16]{0} dynamic-update-slice(p0, ds, z),
+        frontend_attributes={xla_disjoint_read_write_regions="true"}
+    dus_ok = f32[16]{0} dynamic-update-slice(p0, upd_copy, z),
+        frontend_attributes={xla_disjoint_read_write_regions="true"}
+    ROOT out = (f32[16]{0}, f32[16]{0}) tuple(dus_bad, dus_ok)
+  })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  EXPECT_TRUE(InstructionFusion::ShouldFuseInPlaceOp(
+                  FindInstruction(module.get(), "ds"),
+                  FindInstruction(module.get(), "dus_bad"), &alias_info_,
+                  std::nullopt)
+                  .IsForbidden());
+  EXPECT_TRUE(InstructionFusion::ShouldFuseInPlaceOp(
+                  FindInstruction(module.get(), "upd_copy"),
+                  FindInstruction(module.get(), "dus_ok"), &alias_info_,
+                  std::nullopt)
+                  .CanFuse());
+}
+
+TEST_F(InstructionFusionTest,
+       DisjointGuardForbidsNonDusAndReshapeWrappedInPlaceConsumerSelfAlias) {
+  constexpr absl::string_view kScatterHlo = R"hlo(
+  HloModule test_module
+  replace {
+    lhs = f32[] parameter(0)
+    ROOT rhs = f32[] parameter(1)
+  }
+  ENTRY main {
+    p0 = f32[16]{0} parameter(0)
+    idx = s32[4]{0} parameter(1)
+    z = s32[] constant(0)
+    ds = f32[4]{0} dynamic-slice(p0, z), dynamic_slice_sizes={4}
+    sc_ds = f32[16]{0} scatter(p0, idx, ds),
+        update_window_dims={}, inserted_window_dims={0},
+        scatter_dims_to_operand_dims={0}, index_vector_dim=1, to_apply=replace,
+        frontend_attributes={xla_disjoint_read_write_regions="true"}
+    ew = f32[16]{0} negate(p0)
+    idx16 = s32[16]{0} parameter(2)
+    sc_ew = f32[16]{0} scatter(p0, idx16, ew),
+        update_window_dims={}, inserted_window_dims={0},
+        scatter_dims_to_operand_dims={0}, index_vector_dim=1, to_apply=replace,
+        frontend_attributes={xla_disjoint_read_write_regions="true"}
+    ROOT out = (f32[16]{0}, f32[16]{0}) tuple(sc_ds, sc_ew)
+  })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> scatter_module,
+                       ParseAndReturnVerifiedModule(kScatterHlo));
+  EXPECT_TRUE(InstructionFusion::ShouldFuseInPlaceOp(
+                  FindInstruction(scatter_module.get(), "ds"),
+                  FindInstruction(scatter_module.get(), "sc_ds"), &alias_info_,
+                  std::nullopt)
+                  .IsForbidden());
+  EXPECT_TRUE(InstructionFusion::ShouldFuseInPlaceOp(
+                  FindInstruction(scatter_module.get(), "ew"),
+                  FindInstruction(scatter_module.get(), "sc_ew"), &alias_info_,
+                  std::nullopt)
+                  .IsForbidden());
+
+  constexpr absl::string_view kReshapeDusHlo = R"hlo(
+  HloModule test_module
+  ENTRY main {
+    p0 = f32[4,4]{1,0} parameter(0)
+    idx = s32[] parameter(1)
+    z = s32[] constant(0)
+    rs = f32[2,8]{1,0} reshape(p0)
+    ds = f32[2,4]{1,0} dynamic-slice(p0, idx, z), dynamic_slice_sizes={2,4}
+    ROOT dus = f32[2,8]{1,0} dynamic-update-slice(rs, ds, z, z),
+        frontend_attributes={xla_disjoint_read_write_regions="true"}
+  })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> reshape_module,
+                       ParseAndReturnVerifiedModule(kReshapeDusHlo));
+  EXPECT_TRUE(InstructionFusion::ShouldFuseInPlaceOp(
+                  FindInstruction(reshape_module.get(), "ds"),
+                  FindInstruction(reshape_module.get(), "dus"), &alias_info_,
+                  std::nullopt)
+                  .IsForbidden());
+}
+
 // Tests that a multi-operand producer initially marked `do_not_duplicate` can
 // still fuse once bottom-up fusion merges all of its consumers into one fusion:
 // 1. Up front, `ComputeGloballyUnfusible` places `add(p0, p1)` (two full array

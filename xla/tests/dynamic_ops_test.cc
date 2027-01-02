@@ -798,6 +798,56 @@ TEST_F(DynamicOpsTest, NestedDynamicUpdateSliceOfDynamicSliceOutOfBounds) {
   EXPECT_EQ(result, LiteralUtil::CreateR1<int32_t>({0, 10, 20, 7, 40, 50}));
 }
 
+TEST_F(
+    DynamicOpsTest,
+    DynamicUpdateSliceDisjointAttrDoesNotClobberUnannotatedSharedBufferRead) {
+  constexpr const char* kHlo = R"hlo(
+HloModule DynamicUpdateSliceDisjointAttrSharedBufferRead
+
+add_f32 {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT sum = f32[] add(lhs, rhs)
+}
+
+ENTRY main {
+  p0 = f32[2048,256]{1,0} parameter(0)
+  p1 = f32[2048,256]{1,0} parameter(1)
+  p2 = f32[256,256]{1,0} parameter(2)
+  p_idx = s32[] parameter(3)
+  k0 = s32[] constant(0)
+  k64 = s32[] constant(64)
+  k128 = s32[] constant(128)
+  c0_f32 = f32[] constant(0)
+  c1_f32 = f32[] constant(1)
+  c2_f32 = f32[] constant(2)
+  c100_f32 = f32[] constant(100)
+  c_big = f32[] constant(16777216)
+  one = f32[2048,256]{1,0} broadcast(c1_f32), dimensions={}
+  two = f32[2048,256]{1,0} broadcast(c2_f32), dimensions={}
+  z_upd = f32[256,256]{1,0} broadcast(c0_f32), dimensions={}
+  o_upd = f32[256,256]{1,0} broadcast(c1_f32), dimensions={}
+  hundred = f32[256,256]{1,0} broadcast(c100_f32), dimensions={}
+  buf1 = f32[2048,256]{1,0} add(p0, one)
+  buf2 = f32[2048,256]{1,0} clamp(one, p1, two)
+  clamped_p2 = f32[256,256]{1,0} clamp(z_upd, p2, o_upd)
+  upd = f32[256,256]{1,0} add(clamped_p2, hundred)
+  y2 = f32[2048,256]{1,0} dynamic-update-slice(buf2, upd, k0, k0),
+      frontend_attributes={xla_disjoint_read_write_regions="true"}
+  probe = f32[] reduce(y2, c0_f32), dimensions={0,1}, to_apply=add_f32
+  gt = pred[] compare(probe, c_big), direction=GT
+  clamped_idx = s32[] clamp(k0, p_idx, k64)
+  idx = s32[] select(gt, k128, clamped_idx)
+  r = f32[256,256]{1,0} dynamic-slice(buf2, idx, k0),
+      dynamic_slice_sizes={256,256}
+  y1 = f32[2048,256]{1,0} dynamic-update-slice(buf1, r, k0, k0),
+      frontend_attributes={xla_disjoint_read_write_regions="true"}
+  ROOT out = (f32[2048,256]{1,0}, f32[2048,256]{1,0}) tuple(y2, y1)
+}
+)hlo";
+  EXPECT_TRUE(RunAndCompare(kHlo, ErrorSpec{0, 0}));
+}
+
 // These tests are known to fail for backends other than GPU, so we are
 // disabling them when the backend is not a GPU. These tests verify that single
 // and multiple output fusions of dynamic update slices produce the right
