@@ -44,11 +44,13 @@ module {
     // arith.constant with f8E8M0FNU dense → i8
     %cst_scale = arith.constant dense<5.877470e-39> : tensor<16x1xf8E8M0FNU>
     // CHECK-DAG: %[[CST_SCALE:.*]] = arith.constant dense<0> : tensor<16x1xi8>
-    // tensor.extract from 0-d f8E8M0FNU tensor → i8
+    // tensor.extract from 0-d f8E8M0FNU constant folds to scalar i8 constant,
+    // and tensor.extract from non-constant f8E8M0FNU tensor converts to i8.
     %cst_scalar = arith.constant dense<5.877470e-39> : tensor<f8E8M0FNU>
-    // CHECK-DAG: %[[CST_SCALAR:.*]] = arith.constant dense<0> : tensor<i8>
+    // CHECK-DAG: %[[CST_SCALAR:.*]] = arith.constant 0 : i8
     %extracted_scalar = tensor.extract %cst_scalar[] : tensor<f8E8M0FNU>
-    // CHECK: %[[EXTRACTED:.*]] = tensor.extract %[[CST_SCALAR]][] : tensor<i8>
+    %extracted_elem = tensor.extract %extracted_tile_0[%c_0, %c_0] : tensor<16x1xf8E8M0FNU>
+    // CHECK: %[[EXTRACTED:.*]] = tensor.extract %[[arg_1]][%[[C_0]], %[[C_0]]] : tensor<16x1xi8>
     // arith.select with f8E8M0FNU operands → i8 (mask derived from
     // non-constant values to prevent constant folding)
     %mask = arith.cmpi sge, %16, %18 : tensor<16x1xi8>
@@ -186,3 +188,25 @@ module {
 // CHECK-SAME: <unique = true> : tensor<4x1x4xi8>, tensor<4x1x4xf32>
 // CHECK-SAME: -> memref<16x8xi8, #xtile.layout<[1, 0]>>,
 // CHECK-SAME: memref<16x8xf32, #xtile.layout<[1, 0]>>
+
+// -----
+
+module {
+  // CHECK-LABEL: xtile.entry_func @scalar_constant_e8m0(
+  // CHECK-SAME: %[[DST:[^:]+]]: memref<4x16xi8, #xtile.layout<[1, 0]>>,
+  xtile.entry_func @scalar_constant_e8m0(
+      %dst: memref<4x16xf8E8M0FNU, #xtile.layout<[1, 0]>>,
+      %tile_id: index) {
+    %c0 = arith.constant 0 : index
+    // 1.0 in f8E8M0FNU has biased exponent 127 (0x7f).
+    // CHECK: %[[CST:.*]] = arith.constant 127 : i8
+    // CHECK: %[[DENSE:.*]] = arith.constant dense<127> : tensor<4x16xi8>
+    // CHECK: xtile.insert %[[DENSE]] into %[[DST]]
+    %cst = arith.constant 1.000000e+00 : f8E8M0FNU
+    %splat = tt.splat %cst : f8E8M0FNU -> tensor<4x16xf8E8M0FNU>
+    xtile.insert %splat into %dst[%c0, %c0] [4, 16] [1, 1]
+      : tensor<4x16xf8E8M0FNU>
+      -> memref<4x16xf8E8M0FNU, #xtile.layout<[1, 0]>>
+    xtile.return
+  }
+}
