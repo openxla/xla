@@ -434,6 +434,21 @@ class SymbolicExprParserImpl {
     }
     // Unary minus
     if (absl::ConsumePrefix(&remaining_str_, "-")) {
+      // The printer emits INT64_MIN as the literal -9223372036854775808
+      // (it cannot be printed as a negated positive constant). ParseNumber
+      // would reject the magnitude 9223372036854775808 as > INT64_MAX, so
+      // accept the exact signed literal here to keep print/parse a
+      // roundtrip. A following digit means the value is out of range and
+      // falls through to the generic error path.
+      constexpr absl::string_view kInt64MinMagnitude = "9223372036854775808";
+      if (absl::StartsWith(remaining_str_, kInt64MinMagnitude) &&
+          (remaining_str_.size() == kInt64MinMagnitude.size() ||
+           !absl::ascii_isdigit(
+               remaining_str_[kInt64MinMagnitude.size()]))) {
+        remaining_str_.remove_prefix(kInt64MinMagnitude.size());
+        return CreateSymbolicConstant(
+            std::numeric_limits<int64_t>::min(), context_);
+      }
       SymbolicExpr expr = ParseFactor();
       if (!expr) {
         return SymbolicExpr();
