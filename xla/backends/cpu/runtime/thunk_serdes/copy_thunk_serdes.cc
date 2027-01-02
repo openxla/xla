@@ -30,7 +30,6 @@ limitations under the License.
 #include "xla/backends/cpu/runtime/thunk.pb.h"
 #include "xla/backends/cpu/runtime/thunk_proto_serdes.h"
 #include "xla/backends/cpu/runtime/thunk_proto_serdes_utils.h"
-#include "xla/hlo/ir/hlo_module.h"
 #include "xla/runtime/resource_use.h"
 #include "xla/service/buffer_allocation.h"
 #include "xla/tsl/platform/errors.h"
@@ -53,7 +52,7 @@ static absl::Status CopyThunkToProto(const Thunk& thunk, ThunkProto& proto) {
 
 static absl::StatusOr<std::unique_ptr<Thunk>> CopyThunkFromProto(
     const ThunkProto& proto, const std::vector<BufferAllocation>& allocations,
-    const HloModule* hlo_module,
+    HloDeserializationContext& hlo_context,
     const std::vector<std::shared_ptr<Resource>>* resources) {
   ABSL_ASSIGN_OR_RETURN(Thunk::Info info, ThunkInfoFromProto(proto.info()));
 
