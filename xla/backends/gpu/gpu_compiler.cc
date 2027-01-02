@@ -1612,6 +1612,8 @@ absl::Status RunPostFusionPasses(
     const GpuCompiler::CompileOptions& options, const GpuTopology& gpu_topology,
     CompilationStats* compilation_stats) {
   HloPassPipeline pipeline("post-fusion optimization", compilation_stats);
+  AddHloVerifier(&pipeline, EnableGPULayoutChecks(HloVerifierOpts{}),
+                 /*debug_only=*/true);
   pipeline.AddPass<RenameFusions>();
   pipeline.AddPass<DusAccumulatorZeroInitElimination>();
   pipeline.AddPass<HloDCE>();
@@ -1656,6 +1658,8 @@ absl::Status RunPostFusionSimplificationPasses(
     CompilationStats* compilation_stats) {
   HloPassPipeline pipeline("post-fusion-simplification-pipeline optimization",
                            compilation_stats);
+  AddHloVerifier(&pipeline, EnableGPULayoutChecks(HloVerifierOpts{}),
+                 /*debug_only=*/true);
   pipeline.AddPass<GpuAlgebraicSimplifier>(algsimp_options, gpu_version);
 
   // This invocation is used to populate deduplicated_name for fusions that
@@ -1734,6 +1738,8 @@ absl::Status RunAsyncDotPasses(HloModule* hlo_module,
                                CompilationStats* compilation_stats) {
   tsl::profiler::TraceMe traceme("RunAsyncDotPasses");
   HloPassPipeline pipeline("async-wrapper", compilation_stats);
+  AddHloVerifier(&pipeline, EnableGPULayoutChecks(HloVerifierOpts{}),
+                 /*debug_only=*/true);
   const DebugOptions& debug_options = hlo_module->config().debug_options();
   if (debug_options.xla_gpu_async_dot()) {
     pipeline.AddPass<AsyncWrapper>([](HloInstruction* instruction) {
@@ -1774,6 +1780,8 @@ absl::Status RunDynamicSliceFusionPasses(HloModule* hlo_module,
   // rely on these annotations when running fusion dispatch pipeline to optimize
   // DS/DUS fusions that can be replaced by a more efficient copy operation.
   HloPassPipeline pipeline("dynamic-slice", compilation_stats);
+  AddHloVerifier(&pipeline, EnableGPULayoutChecks(HloVerifierOpts{}),
+                 /*debug_only=*/true);
   pipeline.AddPass<DynamicSliceAnnotator>(
       opts.xla_gpu_experimental_enable_dynamic_slice_table_offsets());
 
@@ -1824,6 +1832,8 @@ absl::Status GpuCompiler::RunCollectiveScheduleLinearizerPasses(
     HloModule* hlo_module, se::StreamExecutor* stream_exec,
     CompilationStats* compilation_stats) {
   HloPassPipeline pipeline("collective-schedule-linearizer", compilation_stats);
+  AddHloVerifier(&pipeline, EnableGPULayoutChecks(HloVerifierOpts{}),
+                 /*debug_only=*/true);
   pipeline.AddPass<CollectivesScheduleLinearizer>(
       [stream_exec](const HloModule* module) {
         return RequiresCollectiveScheduleLinearizer(module, stream_exec);
@@ -1975,6 +1985,8 @@ absl::Status GpuCompiler::OptimizeHloModule(
 
   {
     HloPassPipeline pipeline("fusion-wrapper", compilation_stats);
+    AddHloVerifier(&pipeline, EnableGPULayoutChecks(HloVerifierOpts{}),
+                   /*debug_only=*/true);
     pipeline.AddPass<FusionWrapper>(
         gpu_topology.gpu_target_config().device_description);
     ABSL_RETURN_IF_ERROR(pipeline.Run(hlo_module).status());
@@ -1995,6 +2007,8 @@ absl::Status GpuCompiler::OptimizeHloModule(
     };
 
     HloPassPipeline pipeline("config-assigner", compilation_stats);
+    AddHloVerifier(&pipeline, EnableGPULayoutChecks(HloVerifierOpts{}),
+                   /*debug_only=*/true);
     ABSL_RETURN_IF_ERROR(AddConfigAssignerPass(
         &pipeline, hlo_module, gpu_version, options, thread_pool.get_mutable(),
         stream_exec, &gpu_topology.gpu_target_config(), alias_info,
@@ -2025,6 +2039,8 @@ absl::Status GpuCompiler::OptimizeHloModule(
 
   {
     HloPassPipeline pipeline("propagate-call-metadata", compilation_stats);
+    AddHloVerifier(&pipeline, EnableGPULayoutChecks(HloVerifierOpts{}),
+                   /*debug_only=*/true);
     pipeline.AddPass<PropagateCallMetadata>();
     ABSL_RETURN_IF_ERROR(pipeline.Run(hlo_module).status());
   }

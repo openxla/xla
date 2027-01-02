@@ -21,6 +21,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/conv_padding_legalization.h"
 #include "xla/backends/gpu/hlo/transforms/conv_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/cudnn_fused_conv_rewriter.h"
+#include "xla/backends/gpu/hlo/transforms/layout_normalization.h"
 #include "xla/backends/gpu/hlo/transforms/onednn_workspace_pass.h"
 #include "xla/backends/gpu/hlo/transforms/triangular_solve_rewriter.h"
 #include "xla/backends/gpu/target_lowering/spirv_backend.h"
@@ -119,6 +120,8 @@ absl::Status IntelGpuCompiler::OptimizeHloPostLayoutAssignment(
 
   HloPassPipeline post_pipeline("Intel GPU post-layout_assignment",
                                 compilation_stats);
+  post_pipeline.AddInvariantCheckerDebug<HloVerifier>(
+      EnableGPULayoutChecks(HloVerifierOpts{}));
   // A deviceless compile has no stream executor; size the workspaces for the
   // first device then.
   const int device_ordinal =
