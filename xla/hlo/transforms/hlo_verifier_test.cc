@@ -7242,6 +7242,51 @@ TEST_F(HloVerifierTest, ScaledDotWithScaleNonContractingDimSucceeds) {
   EXPECT_THAT(verifier().Run(module.get()), absl_testing::IsOkAndHolds(false));
 }
 
+TEST_F(HloVerifierTest, ScaledDotWithZeroContractingDimSucceeds) {
+  static constexpr absl::string_view kScaledDotHloString = R"(
+    HloModule module
+    ENTRY entry_computation {
+      a = bf16[1,16,0] parameter(0)
+      b = bf16[1,16,0] parameter(1)
+      a_scale = bf16[1,16,0] parameter(2)
+      b_scale = bf16[1,16,0] parameter(3)
+      ROOT dot = f32[1,16,16] scaled-dot(a, b, a_scale, b_scale),
+        lhs_batch_dims={0},
+        rhs_batch_dims={0},
+        lhs_contracting_dims={2},
+        rhs_contracting_dims={2}
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(kScaledDotHloString));
+  EXPECT_THAT(verifier().Run(module.get()), absl_testing::IsOkAndHolds(false));
+}
+
+TEST_F(HloVerifierTest, ScaledDotWithZeroScaleDimAndNonZeroOperandDimFails) {
+  static constexpr absl::string_view kScaledDotHloString = R"(
+    HloModule module
+    ENTRY entry_computation {
+      a = bf16[1,16,32] parameter(0)
+      b = bf16[1,16,32] parameter(1)
+      a_scale = bf16[1,16,0] parameter(2)
+      b_scale = bf16[1,16,1] parameter(3)
+      ROOT dot = f32[1,16,16] scaled-dot(a, b, a_scale, b_scale),
+        lhs_batch_dims={0},
+        rhs_batch_dims={0},
+        lhs_contracting_dims={2},
+        rhs_contracting_dims={2}
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnUnverifiedModule(kScaledDotHloString));
+
+  auto status = verifier().Run(module.get()).status();
+  EXPECT_THAT(status, absl_testing::StatusIs(
+                          absl::StatusCode::kFailedPrecondition,
+                          HasSubstr("should be a multiple of dimension")))
+      << status;
+}
+
 TEST_F(HloVerifierTest, VerifyBuffersLayoutChangeInPinAllowed) {
   const char* const hlo = R"(
   HloModule module

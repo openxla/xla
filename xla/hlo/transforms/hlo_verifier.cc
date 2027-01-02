@@ -624,7 +624,11 @@ absl::Status ScalesShapeVerifier(
   auto operand_dims = operand->shape().dimensions();
   auto scale_operand_dims = scale_operand->shape().dimensions();
   for (int i = 0; i < operand_dims.size(); ++i) {
-    if (operand_dims[i] % scale_operand_dims[i]) {
+    if (operand_dims[i] == scale_operand_dims[i]) {
+      continue;
+    }
+    if (scale_operand_dims[i] == 0 ||
+        operand_dims[i] % scale_operand_dims[i] != 0) {
       return absl::FailedPreconditionError(absl::StrFormat(
           "Dimension %d of operand \n%s\n should be a multiple of dimension "
           "%d of scale operand \n%s\n in %s",
