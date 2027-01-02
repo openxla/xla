@@ -871,11 +871,42 @@ ENTRY e {
 
   EXPECT_THAT(GemmFusion(device_info_).Run(module.get()), IsOkAndHolds(true));
   // Shared operands, including the scalar offsets, are not duplicated.
-  // TODO(b/339814210): Don't count scalar parameters towards dot fusion
-  // parameter limit.
   EXPECT_THAT(module->entry_computation()->root_instruction(),
               GmockMatch((m::Fusion(m::Parameter(), m::Parameter(),
                                     m::Parameter(), m::Parameter()))));
+}
+
+TEST_F(GemmFusionTest, ScalarParametersDoNotCountTowardsParameterLimit) {
+  static_assert(GemmFusion::kMaxParameterPerDotOperand == 4,
+                "We have to update this test.");
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+ENTRY e {
+  p0 = f32[2,2,64,2] parameter(0)
+  p1 = f32[2,2,64,2] parameter(1)
+  idx0 = s32[] parameter(2)
+  idx1 = s32[] parameter(3)
+  idx2 = s32[] parameter(4)
+  idx3 = s32[] parameter(5)
+  idx4 = s32[] parameter(6)
+  idx5 = s32[] parameter(7)
+  idx6 = s32[] parameter(8)
+  idx7 = s32[] parameter(9)
+  ds0 = f32[1,1,64,2] dynamic-slice(p0, idx0, idx1, idx2, idx3),
+        dynamic_slice_sizes={1,1,64,2}
+  a = f32[64,2] reshape(ds0)
+  ds1 = f32[1,1,64,2] dynamic-slice(p1, idx4, idx5, idx6, idx7),
+        dynamic_slice_sizes={1,1,64,2}
+  b = f32[64,2] reshape(ds1)
+  ROOT d = f16[64,64] dot(a, b),
+           lhs_contracting_dims={1}, rhs_contracting_dims={1}
+})"));
+
+  EXPECT_THAT(GemmFusion(device_info_).Run(module.get()), IsOkAndHolds(true));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_EQ(root->opcode(), HloOpcode::kFusion);
+  // 2 non-scalar tensor parameters + 8 scalar dynamic-slice offsets = 10 > 8.
+  EXPECT_EQ(root->operand_count(), 10);
 }
 
 TEST_F(GemmFusionTest, DynamicSliceOfNonMajorFragmentsIsFused) {
