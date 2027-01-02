@@ -8277,5 +8277,44 @@ ENTRY main {
   }
 }
 
+// In top-down scheduling, releasing a resource at async-done must erase
+// the matching async-start from resource_occupiers_in_flight.
+TEST_F(LatencyHidingSchedulerTest,
+       TopDownSchedulingClearsCompletedAsyncOpFromResourceOccupiersInFlight) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule top_down_occupiers, is_scheduled=true, replica_count=2
+
+add_f32 {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT sum = f32[] add(lhs, rhs)
+}
+
+ENTRY main {
+  p0 = f32[16,64] parameter(0)
+  ar_s = f32[16,64] all-reduce-start(p0), to_apply=add_f32, replica_groups={{0,1}}
+  ar_d = f32[16,64] all-reduce-done(ar_s)
+  ROOT out = f32[16,64] add(ar_d, p0)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseHloText(kHlo));
+  SchedulerConfig config = GetDefaultSchedConfig();
+  config.top_down_scheduling = true;
+  auto async_tracker = std::make_unique<AsyncTracker>(config);
+  auto scheduling_context = std::make_shared<const SchedulingContext>(
+      hlo_module.get(), std::make_unique<ApproximateLatencyEstimator>(),
+      std::move(async_tracker), &alias_info_, ShapeSizeBytes);
+  auto scheduler_core =
+      std::make_shared<DefaultSchedulerCore>(scheduling_context, config);
+  LatencyHidingScheduler scheduler(scheduling_context, scheduler_core);
+  ASSERT_OK(scheduler.Run(hlo_module.get()));
+  auto state = std::dynamic_pointer_cast<DefaultSchedulerCore::SchedulingState>(
+      scheduler_core->GetSchedulingState());
+  ASSERT_NE(state, nullptr);
+  const int64_t ar_res = ResourceTypeToIndex(ResourceType::kAllReduce);
+  EXPECT_TRUE(state->resource_occupiers_in_flight[ar_res].empty());
+}
+
 }  // namespace
 }  // namespace xla
