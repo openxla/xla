@@ -562,6 +562,7 @@ struct VectorizeDotGeneralOp
     Value acc_vector;
     if (mlir::succeeded(GetFusedAddUnit(op, rewriter, add_op, acc_vector))) {
       replace_op = add_op;
+      rewriter.setInsertionPoint(replace_op);
       if (acc_vector.getType() != result_vector_type) {
         acc_vector = this->getTypeConverter()->materializeTargetConversion(
             rewriter, op.getLoc(), result_vector_type, acc_vector);

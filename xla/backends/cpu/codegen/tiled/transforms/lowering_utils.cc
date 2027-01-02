@@ -112,6 +112,11 @@ mlir::LogicalResult GetFusedAddUnit(mlir::Operation* op,
   }
 
   add_op = *op->getUsers().begin();
+  if (add_op->getBlock() != op->getBlock()) {
+    return rewriter.notifyMatchFailure(
+        op_loc,
+        "Dot op and its AddOp user must be in the same block to be fused.");
+  }
   if (!mlir::isa<mlir::arith::AddFOp, mlir::arith::AddIOp>(add_op)) {
     return rewriter.notifyMatchFailure(
         op_loc,

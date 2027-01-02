@@ -1064,3 +1064,42 @@ func.func @test_dot_general_standalone(
 // CHECK-LABEL: @test_dot_general_standalone
 // CHECK: %[[ZERO:.*]] = arith.constant dense<0> : vector<8x1xi32>
 // CHECK: vector.contract {{.*}} %{{.*}}, %{{.*}}, %[[ZERO]] : vector<8x8xi32>, vector<8x1xi32> into vector<8x1xi32>
+
+// -----
+
+func.func @test_dot_general_acc_defined_after_dot(
+    %lhs: tensor<8x16xf32>, %rhs: tensor<16x8xf32>,
+    %x: tensor<8x8xf32>) -> tensor<8x8xf32> {
+  %dot = stablehlo.dot_general %lhs, %rhs,
+    contracting_dims = [1] x [0] : (tensor<8x16xf32>, tensor<16x8xf32>) -> tensor<8x8xf32>
+  %acc = arith.mulf %x, %x : tensor<8x8xf32>
+  %add = arith.addf %dot, %acc : tensor<8x8xf32>
+  return %add : tensor<8x8xf32>
+}
+// CHECK-LABEL: @test_dot_general_acc_defined_after_dot
+// CHECK: %[[ACC:.*]] = arith.mulf %{{.*}}, %{{.*}} : vector<8x8xf32>
+// CHECK: %[[ACC_TENSOR:.*]] = builtin.unrealized_conversion_cast %[[ACC]] : vector<8x8xf32> to tensor<8x8xf32>
+// CHECK: %[[ACC_VEC:.*]] = builtin.unrealized_conversion_cast %[[ACC_TENSOR]] : tensor<8x8xf32> to vector<8x8xf32>
+// CHECK: vector.contract {{.*}} %{{.*}}, %{{.*}}, %[[ACC_VEC]] : vector<8x16xf32>, vector<16x8xf32> into vector<8x8xf32>
+
+// -----
+
+func.func @test_dot_general_add_in_loop(
+    %lhs: tensor<8x16xf32>, %rhs: tensor<16x8xf32>,
+    %init: tensor<8x8xf32>) -> tensor<8x8xf32> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %dot = stablehlo.dot_general %lhs, %rhs,
+    contracting_dims = [1] x [0] : (tensor<8x16xf32>, tensor<16x8xf32>) -> tensor<8x8xf32>
+  %res = scf.for %i = %c0 to %c4 step %c1 iter_args(%acc = %init) -> (tensor<8x8xf32>) {
+    %add = arith.addf %dot, %acc : tensor<8x8xf32>
+    scf.yield %add : tensor<8x8xf32>
+  }
+  return %res : tensor<8x8xf32>
+}
+// CHECK-LABEL: @test_dot_general_add_in_loop
+// CHECK: %[[ZERO:.*]] = arith.constant dense<0.000000e+00> : vector<8x8xf32>
+// CHECK: %[[DOT:.*]] = vector.contract {{.*}} %{{.*}}, %{{.*}}, %[[ZERO]] : vector<8x16xf32>, vector<16x8xf32> into vector<8x8xf32>
+// CHECK: scf.for
+// CHECK:   arith.addf %[[DOT]], %{{.*}} : vector<8x8xf32>
