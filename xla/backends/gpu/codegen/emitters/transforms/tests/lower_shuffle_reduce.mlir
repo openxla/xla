@@ -170,3 +170,19 @@ func.func @shuffler_too_large(%a: f32) -> f32 {
   %ret = xla_gpu.shuffle_reduce (%a) to 64 combiner=@combiner : f32
   return %ret : f32
 }
+
+// -----
+
+func.func @combiner(%a: f8E4M3FN, %b: f8E4M3FN) -> f8E4M3FN {
+  return %a : f8E4M3FN
+}
+
+func.func @shuffler_f8(%a: f8E4M3FN) -> f8E4M3FN {
+  %ret = xla_gpu.shuffle_reduce (%a) to 1 combiner=@combiner : f8E4M3FN
+  return %ret : f8E4M3FN
+}
+// CHECK-LABEL: @shuffler_f8(
+// CHECK: arith.bitcast {{.*}} : f8E4M3FN to i8
+// CHECK: gpu.shuffle down {{.*}} : i32
+// CHECK: arith.bitcast {{.*}} : i8 to f8E4M3FN
+// CHECK-NOT: llvm.bitcast {{.*}} f8E4M3FN

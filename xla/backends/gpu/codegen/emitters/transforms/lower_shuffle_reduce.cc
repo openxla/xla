@@ -91,7 +91,7 @@ mlir::Value ShuffleIntOrFloat(mlir::ImplicitLocOpBuilder& b, mlir::Value value,
     value = Shuffle32(b, value, distance, warp_size);
   }
   value = mlir::arith::TruncIOp::create(b, int_ty, value);
-  return mlir::LLVM::BitcastOp::create(b, ty, value);
+  return mlir::arith::BitcastOp::create(b, ty, value);
 }
 
 mlir::Value ShuffleValue(mlir::ImplicitLocOpBuilder& b, mlir::Value value,
