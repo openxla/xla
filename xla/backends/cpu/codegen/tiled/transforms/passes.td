@@ -43,6 +43,7 @@ def VectorToScalarPass : Pass<"xtile-cpu-vector-to-scalar"> {
   }];
 
   let dependentDialects = [
+    "::mlir::math::MathDialect",
     "::mlir::vector::VectorDialect",
   ];
 }

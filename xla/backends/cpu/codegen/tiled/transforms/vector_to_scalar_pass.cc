@@ -21,6 +21,7 @@ limitations under the License.
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributeInterfaces.h"
@@ -48,7 +49,8 @@ mlir::Type TypeConverter(mlir::Type type) {
   if (!maybe_vector_type) {
     return type;
   }
-  if (maybe_vector_type.getNumElements() != 1) {
+  if (maybe_vector_type.isScalable() ||
+      maybe_vector_type.getNumElements() != 1) {
     return type;
   }
 
@@ -85,6 +87,9 @@ struct ElementwiseConverter
   mlir::LogicalResult matchAndRewrite(
       mlir::Operation* op, mlir::ArrayRef<mlir::Value> operands,
       mlir::ConversionPatternRewriter& rewriter) const override {
+    if (mlir::isa<mlir::vector::FMAOp>(op)) {
+      return rewriter.notifyMatchFailure(op, "handled by FmaConverter");
+    }
     llvm::SmallVector<mlir::Type> new_result_types;
     if (mlir::failed(getTypeConverter()->convertTypes(op->getResultTypes(),
                                                       new_result_types))) {
@@ -101,6 +106,18 @@ struct ElementwiseConverter
     }
 
     rewriter.replaceOp(op, new_op);
+    return mlir::success();
+  }
+};
+
+struct FmaConverter : public mlir::OpConversionPattern<mlir::vector::FMAOp> {
+  using OpConversionPattern<mlir::vector::FMAOp>::OpConversionPattern;
+
+  mlir::LogicalResult matchAndRewrite(
+      mlir::vector::FMAOp op, OpAdaptor adaptor,
+      mlir::ConversionPatternRewriter& rewriter) const override {
+    rewriter.replaceOpWithNewOp<mlir::math::FmaOp>(
+        op, adaptor.getLhs(), adaptor.getRhs(), adaptor.getAcc());
     return mlir::success();
   }
 };
@@ -149,7 +166,7 @@ class VectorToScalarPass
 
     mlir::RewritePatternSet patterns(&getContext());
 
-    patterns.add<ElementwiseConverter, ConstantConversionPattern>(
+    patterns.add<ElementwiseConverter, FmaConverter, ConstantConversionPattern>(
         type_converter, &getContext());
 
     if (mlir::failed(mlir::applyPartialConversion(getOperation(), target,

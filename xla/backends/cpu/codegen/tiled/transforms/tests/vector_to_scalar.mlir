@@ -65,3 +65,29 @@ func.func @skips_multi_element(%arg0 : vector<2xf32>) -> vector<2xf32> {
   // CHECK: return %[[RES]] : vector<2xf32>
   return %sin : vector<2xf32>
 }
+
+// -----
+
+func.func @skips_scalable_vector(%arg0 : vector<[1]xf32>) -> vector<[1]xf32> {
+  // CHECK-LABEL: @skips_scalable_vector
+  // CHECK: %[[RES:.*]] = math.sin %arg0 : vector<[1]xf32>
+  %sin = math.sin %arg0 : vector<[1]xf32>
+  // CHECK: return %[[RES]] : vector<[1]xf32>
+  return %sin : vector<[1]xf32>
+}
+
+// -----
+
+func.func @vector_to_scalar_fma(
+    %arg0 : vector<1xf32>, %arg1 : vector<1xf32>, %arg2 : vector<1xf32>)
+    -> vector<1xf32> {
+  // CHECK-LABEL: @vector_to_scalar_fma
+  // CHECK-DAG: %[[S0:.*]] = vector.extract %arg0[0]
+  // CHECK-DAG: %[[S1:.*]] = vector.extract %arg1[0]
+  // CHECK-DAG: %[[S2:.*]] = vector.extract %arg2[0]
+  // CHECK: %[[FMA:.*]] = math.fma %[[S0]], %[[S1]], %[[S2]] : f32
+  // CHECK: %[[VEC:.*]] = vector.from_elements %[[FMA]] : vector<1xf32>
+  %fma = vector.fma %arg0, %arg1, %arg2 : vector<1xf32>
+  // CHECK: return %[[VEC]] : vector<1xf32>
+  return %fma : vector<1xf32>
+}
