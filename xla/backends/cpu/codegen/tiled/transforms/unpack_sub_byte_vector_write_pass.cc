@@ -15,6 +15,7 @@ limitations under the License.
 
 #include <cassert>
 #include <cstdint>
+#include <optional>
 #include <utility>
 
 #include "llvm/ADT/SmallVector.h"
@@ -55,12 +56,14 @@ mlir::Value Get1DVectorElement(mlir::OpBuilder& builder, mlir::Location loc,
                                               element);
 }
 
-mlir::ArrayAttr GetBoundsAttr(mlir::OpBuilder& builder) {
+mlir::ArrayAttr GetBoundsAttr(mlir::OpBuilder& builder,
+                              bool in_bounds = false) {
   // I'm not confident what the semantics of inbounds are with subbyte types so
-  // lets be conservative and set them all to false, the canonicalization pass
-  // will set it to true where possible.
-  llvm::SmallVector<bool> in_bounds{false};
-  return builder.getBoolArrayAttr(in_bounds);
+  // lets be conservative and set them all to false (except broadcast dims,
+  // which MLIR requires to be in-bounds); the canonicalization pass will set
+  // it to true where possible.
+  llvm::SmallVector<bool> bounds{in_bounds};
+  return builder.getBoolArrayAttr(bounds);
 }
 
 template <typename TransferOp>
@@ -71,6 +74,10 @@ mlir::LogicalResult CheckCanUnroll(TransferOp op,
   }
 
   auto vector_type = op.getVectorType();
+  if (vector_type.isScalable()) {
+    return rewriter.notifyMatchFailure(op,
+                                       "scalable vectors are not supported.");
+  }
 
   if (!vector_type.getElementType().isIntOrIndexOrFloat() ||
       vector_type.getElementType().getIntOrFloatBitWidth() >= 8) {
@@ -92,10 +99,24 @@ mlir::LogicalResult UnrollTransferRead(mlir::vector::TransferReadOp op,
     return status;
   }
 
+  mlir::AffineExpr perm_result = op.getPermutationMap().getResult(0);
+  std::optional<unsigned> offset_dim;
+  bool is_broadcast = false;
+  if (auto dim_expr = mlir::dyn_cast<mlir::AffineDimExpr>(perm_result)) {
+    offset_dim = dim_expr.getPosition();
+  } else if (auto cst_expr =
+                 mlir::dyn_cast<mlir::AffineConstantExpr>(perm_result);
+             cst_expr && cst_expr.getValue() == 0) {
+    is_broadcast = true;
+  } else {
+    return rewriter.notifyMatchFailure(
+        op, "unsupported permutation map for unrolling.");
+  }
+
   auto vector_type = op.getVectorType();
   auto num_elements = vector_type.getNumElements();
 
-  auto in_bounds_attr = GetBoundsAttr(rewriter);
+  auto in_bounds_attr = GetBoundsAttr(rewriter, /*in_bounds=*/is_broadcast);
 
   llvm::SmallVector<mlir::Value> elements;
   for (int64_t idx = 0; idx != num_elements; ++idx) {
@@ -107,9 +128,11 @@ mlir::LogicalResult UnrollTransferRead(mlir::vector::TransferReadOp op,
                                     : nullptr;
 
     llvm::SmallVector<mlir::Value> offsets = op.getIndices();
-    offsets.back() = mlir::arith::AddIOp::create(
-        rewriter, op->getLoc(), offsets.back(),
-        mlir::arith::ConstantIndexOp::create(rewriter, op->getLoc(), idx));
+    if (offset_dim.has_value()) {
+      offsets[*offset_dim] = mlir::arith::AddIOp::create(
+          rewriter, op->getLoc(), offsets[*offset_dim],
+          mlir::arith::ConstantIndexOp::create(rewriter, op->getLoc(), idx));
+    }
 
     mlir::Value element_vector = mlir::vector::TransferReadOp::create(
         rewriter, op->getLoc(), vector_1d_type, op.getBase(), offsets,
@@ -130,6 +153,14 @@ mlir::LogicalResult UnrollTransferWrite(mlir::vector::TransferWriteOp op,
     return status;
   }
 
+  auto dim_expr =
+      mlir::dyn_cast<mlir::AffineDimExpr>(op.getPermutationMap().getResult(0));
+  if (!dim_expr) {
+    return rewriter.notifyMatchFailure(
+        op, "unsupported permutation map for unrolling.");
+  }
+  unsigned offset_dim = dim_expr.getPosition();
+
   auto num_elements = op.getVectorType().getNumElements();
 
   auto in_bounds_attr = GetBoundsAttr(rewriter);
@@ -141,8 +172,8 @@ mlir::LogicalResult UnrollTransferWrite(mlir::vector::TransferWriteOp op,
                                     : nullptr;
 
     llvm::SmallVector<mlir::Value> offsets = op.getIndices();
-    offsets.back() = mlir::arith::AddIOp::create(
-        rewriter, op->getLoc(), offsets.back(),
+    offsets[offset_dim] = mlir::arith::AddIOp::create(
+        rewriter, op->getLoc(), offsets[offset_dim],
         mlir::arith::ConstantIndexOp::create(rewriter, op->getLoc(), idx));
 
     mlir::vector::TransferWriteOp::create(
