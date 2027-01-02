@@ -1241,8 +1241,10 @@ void CoordinationService::RefreshAliveness() {
       // the same set of alive tasks (alive_tasks) to every task in the barrier.
       std::vector<TaskId> v{alive_tasks.begin(), alive_tasks.end()};
       std::vector<IncarnationId> incarnation_ids = IncarnationIds(v);
-      for (const GetAliveTasksCallback& done : it->dones) {
-        done(absl::OkStatus(), v, incarnation_ids);
+      for (const auto& [_, callbacks] : it->dones) {
+        for (const GetAliveTasksCallback& done : callbacks) {
+          done(absl::OkStatus(), v, incarnation_ids);
+        }
       }
 
       // Remove the pending GetAliveTasks call because it is no longer pending.
@@ -1284,17 +1286,49 @@ void CoordinationService::GetAliveTasksAsync(TaskId requesting_task,
 
   // Enter the requesting task into the barrier.
   it->in_barrier.insert(requesting_task);
-  it->dones.push_back(std::move(done));
+  it->dones[requesting_task].push_back(std::move(done));
 
   // Finish the barrier, if possible.
   absl::flat_hash_set<TaskId> alive_tasks = AliveTasks(task_set);
   if (TaskSetSubset(alive_tasks, it->in_barrier)) {
     std::vector<TaskId> v{alive_tasks.begin(), alive_tasks.end()};
     std::vector<IncarnationId> incarnation_ids = IncarnationIds(v);
-    for (const GetAliveTasksCallback& done : it->dones) {
-      done(absl::OkStatus(), v, incarnation_ids);
+    for (const auto& [_, callbacks] : it->dones) {
+      for (const GetAliveTasksCallback& done : callbacks) {
+        done(absl::OkStatus(), v, incarnation_ids);
+      }
     }
     aliveness_states_.erase(it);
+  }
+}
+
+void CoordinationService::LeaveOngoingAlivenessBarriers(
+    TaskId task, absl::string_view reason) {
+  std::vector<GetAliveTasksCallback> cancelled_callbacks;
+  auto it = aliveness_states_.begin();
+  while (it != aliveness_states_.end()) {
+    if (it->in_barrier.erase(task) > 0) {
+      auto dones_it = it->dones.find(task);
+      if (dones_it != it->dones.end()) {
+        for (GetAliveTasksCallback& done : dones_it->second) {
+          cancelled_callbacks.push_back(std::move(done));
+        }
+        it->dones.erase(dones_it);
+      }
+    }
+    if (it->in_barrier.empty()) {
+      it = aliveness_states_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  if (!cancelled_callbacks.empty()) {
+    absl::Status error = absl::CancelledError(absl::StrCat(
+        "Stale GetAliveTasks invocation is cancelled because: ", reason,
+        ". Task: ", task));
+    for (const GetAliveTasksCallback& done : cancelled_callbacks) {
+      done(error, {}, {});
+    }
   }
 }
 
@@ -1397,6 +1431,7 @@ void CoordinationService::RepeatBarrierResult(BarrierState* barrier,
 
 void CoordinationService::LeaveOngoingBarriers(TaskId task,
                                                absl::string_view reason) {
+  LeaveOngoingAlivenessBarriers(task, reason);
   const std::unique_ptr<TaskState>& task_state = cluster_state_[task];
   // Unregister recoverable task from ongoing barriers.
   if (config_.recoverable) {

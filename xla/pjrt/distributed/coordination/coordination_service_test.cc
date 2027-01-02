@@ -2234,5 +2234,102 @@ TEST(CoordinationService, RedundantGetAliveTasks) {
   finished.Wait();
 }
 
+TEST(CoordinationService, GetAliveTasksAfterRecoverableTaskReconnects) {
+  CoordinationService::Config config = DefaultConfig(3);
+  config.recoverable = true;
+  std::unique_ptr<CoordinationService> service = Start(config);
+  Tasks tasks = RegisterTasks(config, *service);
+
+  // Task 0 enters GetAliveTasks, then crashes and reconnects with a new
+  // incarnation before tasks 1 and 2 enter.
+  absl::Notification stale_done;
+  absl::Status stale_status;
+  service->GetAliveTasksAsync(
+      0, tasks.tasks,
+      [&](const absl::Status& status,
+          const std::vector<CoordinationService::TaskId>&,
+          const std::vector<IncarnationId>&) {
+        stale_status = status;
+        stale_done.Notify();
+      });
+
+  const IncarnationId new_incarnation(100);
+  ASSERT_OK(service->RegisterTask(0, new_incarnation));
+  stale_done.WaitForNotification();
+  EXPECT_THAT(stale_status, StatusIs(absl::StatusCode::kCancelled));
+
+  // Tasks 1 and 2 now call GetAliveTasks; they must wait for the restarted
+  // task 0 rather than completing using the stale pre-restart call.
+  absl::BlockingCounter finished(3);
+  int completed = 0;
+  auto done = [&](const absl::Status& status,
+                  const std::vector<CoordinationService::TaskId>& alive_tasks,
+                  const std::vector<IncarnationId>& incarnations) {
+    EXPECT_OK(status);
+    EXPECT_THAT(alive_tasks, UnorderedElementsAreArray(tasks.tasks));
+    EXPECT_THAT(incarnations,
+                UnorderedElementsAre(new_incarnation, IncarnationId(1),
+                                     IncarnationId(2)));
+    ++completed;
+    finished.DecrementCount();
+  };
+  service->GetAliveTasksAsync(1, tasks.tasks, done);
+  service->GetAliveTasksAsync(2, tasks.tasks, done);
+  EXPECT_EQ(completed, 0);
+
+  // Once the restarted task 0 calls GetAliveTasks, all three complete.
+  service->GetAliveTasksAsync(0, tasks.tasks, done);
+  finished.Wait();
+  EXPECT_EQ(completed, 3);
+}
+
+TEST(CoordinationService, GetAliveTasksAfterRecoverableTaskFailsAndReconnects) {
+  CoordinationService::Config config = DefaultConfig(3);
+  config.recoverable = true;
+  std::unique_ptr<CoordinationService> service = Start(config);
+  Tasks tasks = RegisterTasks(config, *service);
+
+  // Task 0 enters GetAliveTasks, then disconnects and reconnects with a new
+  // incarnation before tasks 1 and 2 call GetAliveTasks.
+  absl::Notification stale_done;
+  absl::Status stale_status;
+  service->GetAliveTasksAsync(
+      0, tasks.tasks,
+      [&](const absl::Status& status,
+          const std::vector<CoordinationService::TaskId>&,
+          const std::vector<IncarnationId>&) {
+        stale_status = status;
+        stale_done.Notify();
+      });
+
+  ASSERT_OK(service->ResetTask(0));
+  stale_done.WaitForNotification();
+  EXPECT_THAT(stale_status, StatusIs(absl::StatusCode::kCancelled));
+
+  const IncarnationId new_incarnation(200);
+  ASSERT_OK(service->RegisterTask(0, new_incarnation));
+
+  absl::BlockingCounter finished(3);
+  int completed = 0;
+  auto done = [&](const absl::Status& status,
+                  const std::vector<CoordinationService::TaskId>& alive_tasks,
+                  const std::vector<IncarnationId>& incarnations) {
+    EXPECT_OK(status);
+    EXPECT_THAT(alive_tasks, UnorderedElementsAreArray(tasks.tasks));
+    EXPECT_THAT(incarnations,
+                UnorderedElementsAre(new_incarnation, IncarnationId(1),
+                                     IncarnationId(2)));
+    ++completed;
+    finished.DecrementCount();
+  };
+  service->GetAliveTasksAsync(1, tasks.tasks, done);
+  service->GetAliveTasksAsync(2, tasks.tasks, done);
+  EXPECT_EQ(completed, 0);
+
+  service->GetAliveTasksAsync(0, tasks.tasks, done);
+  finished.Wait();
+  EXPECT_EQ(completed, 3);
+}
+
 }  // namespace
 }  // namespace xla
