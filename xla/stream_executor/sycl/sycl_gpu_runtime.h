@@ -157,13 +157,14 @@ absl::StatusOr<SyclTimerProperties> SyclGetTimerProperties(int device_ordinal);
 
 // Synchronizes the given SYCL stream by blocking until all previously submitted
 // tasks are complete.
-absl::Status SyclStreamSynchronize(::sycl::queue* stream_handle)
-    ABSL_ATTRIBUTE_NONNULL(1);
+ABSL_ATTRIBUTE_NONNULL(1)
+absl::Status SyclStreamSynchronize(::sycl::queue* stream_handle);
 
 // Returns a SYCL event marking the most recent operation on the given stream.
 // If the stream has no prior work, submits a barrier and returns its event.
+ABSL_ATTRIBUTE_NONNULL(1)
 absl::StatusOr<::sycl::event> SyclGetRecentEventFromStream(
-    ::sycl::queue* stream_handle) ABSL_ATTRIBUTE_NONNULL(1);
+    ::sycl::queue* stream_handle);
 
 // NOTE: Similar to standard memcpy, all SYCL memcpy functions work
 // only when the source and destination buffers do not overlap. Add support for
@@ -182,9 +183,10 @@ enum class SyclMemcpyKind {
 // Does nothing and returns OK status if byte_count is zero.
 // The operation may return before the copy is complete, hence the caller must
 // ensure that the stream is synchronized before accessing the copied data.
+ABSL_ATTRIBUTE_NONNULL(1)
 absl::Status SyclMemcpyAsync(::sycl::queue* stream_handle, void* dst,
                              const void* src, size_t byte_count,
-                             SyclMemcpyKind kind) ABSL_ATTRIBUTE_NONNULL(1);
+                             SyclMemcpyKind kind);
 
 // Copies data from a device buffer to a host buffer using the default SYCL
 // stream for the specified device ordinal. The copy is synchronous and blocks
@@ -208,26 +210,26 @@ absl::Status SyclMemcpyDeviceToDevice(int device_ordinal, void* dst_device,
 
 // Asynchronously copies data from a device buffer to a host buffer using the
 // specified SYCL stream. The operation may return before the copy is complete.
+ABSL_ATTRIBUTE_NONNULL(1)
 absl::Status SyclMemcpyDeviceToHostAsync(::sycl::queue* stream_handle,
                                          void* dst_host, const void* src_device,
-                                         size_t byte_count)
-    ABSL_ATTRIBUTE_NONNULL(1);
+                                         size_t byte_count);
 
 // Asynchronously copies data from a host buffer to a device buffer using the
 // specified SYCL stream. The operation may return before the copy is complete.
+ABSL_ATTRIBUTE_NONNULL(1)
 absl::Status SyclMemcpyHostToDeviceAsync(::sycl::queue* stream_handle,
                                          void* dst_device, const void* src_host,
-                                         size_t byte_count)
-    ABSL_ATTRIBUTE_NONNULL(1);
+                                         size_t byte_count);
 
 // Asynchronously copies data between two device buffers using the specified
 // SYCL stream. It supports both intra-device and inter-device transfers. The
 // operation may return before the copy is complete.
+ABSL_ATTRIBUTE_NONNULL(1)
 absl::Status SyclMemcpyDeviceToDeviceAsync(::sycl::queue* stream_handle,
                                            void* dst_device,
                                            const void* src_device,
-                                           size_t byte_count)
-    ABSL_ATTRIBUTE_NONNULL(1);
+                                           size_t byte_count);
 
 // Sets the device buffer to a byte value using the default SYCL stream
 // for the specified device ordinal. The operation is synchronous
@@ -237,9 +239,10 @@ absl::Status SyclMemsetDevice(int device_ordinal, void* dst_device,
 
 // Asynchronously sets the device buffer to a byte value using the specified
 // SYCL stream. The operation may return before it is complete.
+ABSL_ATTRIBUTE_NONNULL(1)
 absl::Status SyclMemsetDeviceAsync(::sycl::queue* stream_handle,
                                    void* dst_device, unsigned char value,
-                                   size_t count) ABSL_ATTRIBUTE_NONNULL(1);
+                                   size_t count);
 
 // Sets the device buffer to an unsigned 32-bit value using the default SYCL
 // stream for the specified device ordinal. The operation is synchronous and
@@ -249,9 +252,10 @@ absl::Status SyclMemfillDevice(int device_ordinal, void* dst_device,
 
 // Asynchronously sets the device buffer to an unsigned 32-bit value using the
 // specified SYCL stream. The operation may return before it is complete.
+ABSL_ATTRIBUTE_NONNULL(1)
 absl::Status SyclMemfillDeviceAsync(::sycl::queue* stream_handle,
                                     void* dst_device, uint32_t value,
-                                    size_t count) ABSL_ATTRIBUTE_NONNULL(1);
+                                    size_t count);
 
 // Alignment of the memory returned by SyclMallocDevice, SyclMallocHost and
 // SyclMallocShared, whatever the requested size.
