@@ -128,6 +128,100 @@ bool NextIndexInRange(absl::Span<int64_t> index,
   return false;
 }
 
+ShardingSpec::SliceResult MakeTiledSliceResult(
+    xla::TileAssignment tile_assignment, std::vector<int> shard_indices,
+    bool replicate_on_last_tile_dim) {
+  xla::HloSharding hlo_sharding =
+      replicate_on_last_tile_dim
+          ? xla::HloSharding::PartialTile(tile_assignment)
+          : xla::HloSharding::Tile(std::move(tile_assignment));
+  return ShardingSpec::SliceResult{
+      /*sharding_spec=*/HloShardingSpec::Create(
+          static_cast<int>(shard_indices.size()), std::move(hlo_sharding)),
+      /*shard_indices=*/std::move(shard_indices),
+  };
+}
+
+// Slices the non-empty sub-box of `iota` starting at `tile_starts` with shape
+// `sliced_tile_dims` while keeping a compact `IotaTileAssignment`. Returns
+// `std::nullopt` if `iota` has no common factorization between its tile and
+// transposed reshape dimensions, or if the slice is not a contiguous sub-range
+// on every refined reshape dimension.
+std::optional<ShardingSpec::SliceResult> TrySliceIota(
+    const xla::IotaTileAssignment& iota, absl::Span<const int64_t> tile_starts,
+    absl::Span<const int64_t> sliced_tile_dims, int num_sliced_shards,
+    bool replicate_on_last_tile_dim) {
+  // `sub_dims` is ordered major to minor in physical device-ID order.
+  const std::optional<std::vector<xla::SubDimInfo>> sub_dims =
+      xla::GetOrderedSubDimsFromIotaTileAssignment(iota);
+  if (!sub_dims.has_value()) {
+    return std::nullopt;
+  }
+  const int num_sub_dims = static_cast<int>(sub_dims->size());
+
+  // Order sub-dimensions major to minor in tile order; this is also the
+  // transpose permutation from refined reshape dimensions to tile dimensions.
+  absl::InlinedVector<int, 6> tile_order(num_sub_dims);
+  absl::c_iota(tile_order, 0);
+  absl::c_sort(tile_order, [&sub_dims](int a, int b) {
+    const xla::SubDimInfo& lhs = (*sub_dims)[a];
+    const xla::SubDimInfo& rhs = (*sub_dims)[b];
+    if (lhs.tile_dim_index != rhs.tile_dim_index) {
+      return lhs.tile_dim_index < rhs.tile_dim_index;
+    }
+    return lhs.tile_sub_dim_index > rhs.tile_sub_dim_index;
+  });
+
+  // Decompose each tile dimension's range minor to major into a contiguous
+  // sub-range on each of its sub-dimensions. Size-1 tile dimensions have no
+  // entries in `sub_dims` and are trivially covered by `[0, 1)`.
+  absl::InlinedVector<int64_t, 6> sub_starts(num_sub_dims);
+  absl::InlinedVector<int64_t, 6> sub_limits(num_sub_dims);
+  absl::InlinedVector<int64_t, 6> new_reshape_dims(num_sub_dims);
+  int64_t cur_tile_dim = -1;
+  int64_t begin = 0;
+  int64_t end = 0;
+  for (int i = num_sub_dims - 1; i >= 0; --i) {
+    const int sub_dim_index = tile_order[i];
+    const xla::SubDimInfo& sub_dim = (*sub_dims)[sub_dim_index];
+    if (sub_dim.tile_dim_index != cur_tile_dim) {
+      cur_tile_dim = sub_dim.tile_dim_index;
+      begin = tile_starts[cur_tile_dim];
+      end = begin + sliced_tile_dims[cur_tile_dim];
+    }
+    const int64_t size = sub_dim.size;
+    const int64_t outer_begin = begin / size;
+    const int64_t outer_end = xla::CeilOfRatio(end, size);
+    if (outer_end - outer_begin > 1 && (begin % size != 0 || end % size != 0)) {
+      return std::nullopt;
+    }
+    sub_starts[sub_dim_index] = begin % size;
+    new_reshape_dims[sub_dim_index] = std::min(end - begin, size);
+    sub_limits[sub_dim_index] =
+        sub_starts[sub_dim_index] + new_reshape_dims[sub_dim_index];
+    begin = outer_begin;
+    end = outer_end;
+  }
+
+  // Shifting each sub-range to zero preserves lexicographic device-ID order, so
+  // walking the sub-box in row-major order of `sub_dims` emits parent shard
+  // indices already sorted.
+  std::vector<int> shard_indices;
+  shard_indices.reserve(num_sliced_shards);
+  absl::InlinedVector<int64_t, 6> coord = sub_starts;
+  do {
+    int64_t device_id = 0;
+    for (int i = 0; i < num_sub_dims; ++i) {
+      device_id = device_id * (*sub_dims)[i].size + coord[i];
+    }
+    shard_indices.push_back(static_cast<int>(device_id));
+  } while (NextIndexInRange(absl::MakeSpan(coord), sub_starts, sub_limits));
+
+  return MakeTiledSliceResult(
+      xla::TileAssignment(sliced_tile_dims, new_reshape_dims, tile_order),
+      std::move(shard_indices), replicate_on_last_tile_dim);
+}
+
 }  // namespace
 
 absl::StatusOr<std::unique_ptr<HloShardingSpec>> HloShardingSpec::CreateIfValid(
@@ -454,6 +548,21 @@ absl::StatusOr<ShardingSpec::SliceResult> HloShardingSpec::Slice(
   const int num_sliced_shards =
       static_cast<int>(num_sliced_data_tiles * num_replicas);
 
+  absl::InlinedVector<int64_t, 6> sliced_tile_dims;
+  sliced_tile_dims.reserve(tile_starts.size());
+  for (size_t d = 0; d < tile_starts.size(); ++d) {
+    sliced_tile_dims.push_back(tile_limits[d] - tile_starts[d]);
+  }
+  const bool replicate_on_last_tile_dim = num_replicas > 1;
+  if (num_sliced_data_tiles > 1 && tile_assignment.iota().has_value()) {
+    if (std::optional<SliceResult> result =
+            TrySliceIota(*tile_assignment.iota(), tile_starts, sliced_tile_dims,
+                         num_sliced_shards, replicate_on_last_tile_dim);
+        result.has_value()) {
+      return *std::move(result);
+    }
+  }
+
   std::vector<int> tile_shards;
   tile_shards.reserve(num_sliced_shards);
   absl::InlinedVector<int64_t, 6> tile_index = tile_starts;
@@ -470,41 +579,27 @@ absl::StatusOr<ShardingSpec::SliceResult> HloShardingSpec::Slice(
         /*shard_indices=*/std::move(tile_shards),
     };
   }
-
-  absl::InlinedVector<int64_t, 6> sliced_tile_dims;
-  sliced_tile_dims.reserve(tile_starts.size());
-  for (size_t d = 0; d < tile_starts.size(); ++d) {
-    sliced_tile_dims.push_back(tile_limits[d] - tile_starts[d]);
-  }
-  xla::TileAssignment sliced_tile_assignment;
-  std::vector<int> shard_indices;
   if (absl::c_is_sorted(tile_shards)) {
-    sliced_tile_assignment = xla::TileAssignment(sliced_tile_dims);
-    shard_indices = std::move(tile_shards);
-  } else {
-    std::vector<int> order(num_sliced_shards);
-    absl::c_iota(order, 0);
-    absl::c_sort(order, [&tile_shards](int a, int b) {
-      return tile_shards[a] < tile_shards[b];
-    });
-    shard_indices.reserve(num_sliced_shards);
-    auto remapped = std::make_shared<xla::Array<int64_t>>(sliced_tile_dims);
-    int64_t* const remapped_data = remapped->data();
-    for (int pos = 0; pos < num_sliced_shards; ++pos) {
-      shard_indices.push_back(tile_shards[order[pos]]);
-      remapped_data[order[pos]] = pos;
-    }
-    sliced_tile_assignment = xla::TileAssignment(std::move(remapped));
+    return MakeTiledSliceResult(xla::TileAssignment(sliced_tile_dims),
+                                std::move(tile_shards),
+                                replicate_on_last_tile_dim);
   }
-  xla::HloSharding sliced_hlo_sharding =
-      num_replicas > 1
-          ? xla::HloSharding::PartialTile(sliced_tile_assignment)
-          : xla::HloSharding::Tile(std::move(sliced_tile_assignment));
-  return SliceResult{
-      /*sharding_spec=*/HloShardingSpec::Create(num_sliced_shards,
-                                                std::move(sliced_hlo_sharding)),
-      /*shard_indices=*/std::move(shard_indices),
-  };
+  std::vector<int> order(num_sliced_shards);
+  absl::c_iota(order, 0);
+  absl::c_sort(order, [&tile_shards](int a, int b) {
+    return tile_shards[a] < tile_shards[b];
+  });
+  std::vector<int> shard_indices;
+  shard_indices.reserve(num_sliced_shards);
+  auto remapped = std::make_shared<xla::Array<int64_t>>(sliced_tile_dims);
+  int64_t* const remapped_data = remapped->data();
+  for (int pos = 0; pos < num_sliced_shards; ++pos) {
+    shard_indices.push_back(tile_shards[order[pos]]);
+    remapped_data[order[pos]] = pos;
+  }
+  return MakeTiledSliceResult(xla::TileAssignment(std::move(remapped)),
+                              std::move(shard_indices),
+                              replicate_on_last_tile_dim);
 }
 
 absl::StatusOr<std::vector<IndexDomain>> HloShardingSpec::IndexDomains(
