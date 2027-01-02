@@ -873,9 +873,32 @@ absl::Status GpuLayoutAssignment::AddBackendConstraints(
                 : dataflow_analysis_->GetValueDefinedAt(instruction, {i});
         ABSL_RETURN_IF_ERROR(SetBufferLayout(keys_layout, output_buffer));
       }
-    } else if (IsCustomCallToTopK(*instruction)) {
-      // The operands and outputs of the TopK custom call need to have default
-      // layout.
+    } else if (IsCustomCallToTopK(*instruction) ||
+               IsCustomCallToMergeSorted(*instruction)) {
+      if (IsCustomCallToMergeSorted(*instruction)) {
+        if (instruction->operand_count() != 2 ||
+            !instruction->operand(0)->shape().IsArray() ||
+            !instruction->operand(1)->shape().IsArray() ||
+            !instruction->shape().IsTuple() ||
+            instruction->shape().tuple_shapes().size() != 2 ||
+            !instruction->shape().tuple_shapes(0).IsArray() ||
+            !instruction->shape().tuple_shapes(1).IsArray()) {
+          return InvalidArgument(
+              "Invalid __gpu$MergeSorted custom call signature: %s",
+              instruction->ToString());
+        }
+        const int64_t rank =
+            instruction->operand(0)->shape().dimensions().size();
+        if (instruction->operand(1)->shape().dimensions().size() != rank ||
+            instruction->shape().tuple_shapes(0).dimensions().size() != rank ||
+            instruction->shape().tuple_shapes(1).dimensions().size() != rank) {
+          return InvalidArgument(
+              "Mismatched ranks in __gpu$MergeSorted custom call: %s",
+              instruction->ToString());
+        }
+      }
+      // The operands and outputs of the TopK and MergeSorted custom calls need
+      // to have default layout.
       Layout default_layout = LayoutUtil::GetDefaultLayoutForRank(
           instruction->operand(0)->shape().dimensions().size());
       for (int64_t i = 0; i < instruction->operand_count(); ++i) {

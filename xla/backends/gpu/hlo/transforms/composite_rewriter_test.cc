@@ -18,6 +18,7 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
@@ -25,13 +26,19 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/str_join.h"
+#include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/parser/hlo_parser.h"
+#include "xla/service/hlo_module_config.h"
+#include "xla/xla.pb.h"
 
 namespace xla::gpu {
 namespace {
+
+using ::testing::ElementsAre;
 
 struct TestCase {
   std::string test_name;
@@ -246,6 +253,287 @@ TEST(CompositeRewriterTest, KeepsCallMetadata) {
   EXPECT_EQ(root->metadata().op_name(), "jit(f)/scaled_dot");
   EXPECT_EQ(root->metadata().source_file(), "model.py");
   EXPECT_EQ(root->metadata().source_line(), 7);
+}
+
+// Returns a module with a single `xla.merge_sorted` composite. `lhs`, `rhs` and
+// `out` are the dimensions of the operands and of both results.
+std::string MergeSortedHlo(absl::string_view type, absl::string_view lhs,
+                           absl::string_view rhs, absl::string_view out,
+                           int64_t dimension) {
+  return absl::Substitute(R"hlo(
+    HloModule test_module
+
+    %xla.merge_sorted.impl {
+      %p0 = $0[$1] parameter(0)
+      %p1 = $0[$2] parameter(1)
+      %keys = $0[$3] concatenate(%p0, %p1), dimensions={$4}
+      %indices = s32[$3] iota(), iota_dimension=$4
+      ROOT %out = ($0[$3], s32[$3]) tuple(%keys, %indices)
+    }
+
+    ENTRY %main {
+      %lhs = $0[$1] parameter(0)
+      %rhs = $0[$2] parameter(1)
+      ROOT %call = ($0[$3], s32[$3]) call(%lhs, %rhs),
+          to_apply=%xla.merge_sorted.impl,
+          is_composite=true,
+          frontend_attributes={
+            composite.attributes="{dimension = $4 : i64}",
+            composite.name="xla.merge_sorted",
+            composite.version="0"
+          },
+          metadata={op_name="jit(f)/merge_sorted" source_file="m.py" source_line=3}
+    }
+  )hlo",
+                          type, lhs, rhs, out, dimension);
+}
+
+void EnableMergeSorted(HloModule* module) {
+  module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_gpu_experimental_enable_merge_sorted_emitter(true);
+}
+
+TEST(CompositeRewriterTest, KeepsMergeSortedByDefault) {
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnUnverifiedModule(MergeSortedHlo(
+                           "f32", "8,16", "8,24", "8,40", /*dimension=*/1)));
+  EXPECT_THAT(CompositeRewriter().Run(module.get()),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
+            HloOpcode::kCall);
+}
+
+TEST(CompositeRewriterTest, RewritesMergeSortedMinorDimension) {
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnUnverifiedModule(MergeSortedHlo(
+                           "f32", "8,16", "8,24", "8,40", /*dimension=*/1)));
+  EnableMergeSorted(module.get());
+  EXPECT_THAT(CompositeRewriter().Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_EQ(root->opcode(), HloOpcode::kCustomCall);
+  EXPECT_EQ(root->custom_call_target(), "__gpu$MergeSorted");
+  EXPECT_FALSE(root->get_frontend_attribute("composite.name").has_value());
+  EXPECT_EQ(root->metadata().op_name(), "jit(f)/merge_sorted");
+}
+
+TEST(CompositeRewriterTest, RewritesMergeSortedNonMinorDimensionWithTranspose) {
+  ASSERT_OK_AND_ASSIGN(
+      auto module, ParseAndReturnUnverifiedModule(MergeSortedHlo(
+                       "f32", "16,2,8", "24,2,8", "40,2,8", /*dimension=*/0)));
+  EnableMergeSorted(module.get());
+  EXPECT_THAT(CompositeRewriter().Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_EQ(root->opcode(), HloOpcode::kTuple);
+  for (const HloInstruction* result : root->operands()) {
+    ASSERT_EQ(result->opcode(), HloOpcode::kTranspose);
+    EXPECT_THAT(result->dimensions(), ElementsAre(2, 0, 1));
+    EXPECT_THAT(result->shape().dimensions(), ElementsAre(40, 2, 8));
+    EXPECT_THAT(result->operand(0)->shape().dimensions(),
+                ElementsAre(2, 8, 40));
+  }
+  const HloInstruction* custom_call = root->operand(0)->operand(0)->operand(0);
+  ASSERT_EQ(custom_call->opcode(), HloOpcode::kCustomCall);
+  EXPECT_EQ(custom_call->custom_call_target(), "__gpu$MergeSorted");
+  EXPECT_EQ(custom_call->metadata().op_name(), "jit(f)/merge_sorted");
+  for (const HloInstruction* operand : custom_call->operands()) {
+    ASSERT_EQ(operand->opcode(), HloOpcode::kTranspose);
+    EXPECT_THAT(operand->dimensions(), ElementsAre(1, 2, 0));
+  }
+}
+
+TEST(CompositeRewriterTest, SkipMergeSortedWhenTypeIsUnsupported) {
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnUnverifiedModule(MergeSortedHlo(
+                           "c64", "8,16", "8,24", "8,40", /*dimension=*/1)));
+  EnableMergeSorted(module.get());
+  EXPECT_THAT(CompositeRewriter().Run(module.get()),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
+            HloOpcode::kCall);
+}
+
+TEST(CompositeRewriterTest, SkipMergeSortedWhenZeroSizedBatchDim) {
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnUnverifiedModule(MergeSortedHlo(
+                           "f32", "0,4", "0,4", "0,8", /*dimension=*/1)));
+  EnableMergeSorted(module.get());
+  EXPECT_THAT(CompositeRewriter().Run(module.get()),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
+            HloOpcode::kCall);
+}
+
+TEST(CompositeRewriterTest, SkipMergeSortedWhenMultiPartition) {
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnUnverifiedModule(MergeSortedHlo(
+                           "f32", "8,16", "8,24", "8,40", /*dimension=*/1)));
+  EnableMergeSorted(module.get());
+  module->mutable_config().set_num_partitions(2);
+  EXPECT_THAT(CompositeRewriter().Run(module.get()),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
+            HloOpcode::kCall);
+}
+
+TEST(CompositeRewriterTest, SkipMergeSortedWhenVersionOrDimensionIsInvalid) {
+  // Unsupported composite version.
+  {
+    const char* hlo = R"hlo(
+      HloModule test_module
+      %impl {
+        %p0 = f32[4] parameter(0)
+        %p1 = f32[4] parameter(1)
+        %k = f32[8] concatenate(%p0, %p1), dimensions={0}
+        %i = s32[8] iota(), iota_dimension=0
+        ROOT %out = (f32[8], s32[8]) tuple(%k, %i)
+      }
+      ENTRY %main {
+        %a = f32[4] parameter(0)
+        %b = f32[4] parameter(1)
+        ROOT %call = (f32[8], s32[8]) call(%a, %b), to_apply=%impl,
+          is_composite=true,
+          frontend_attributes={
+            composite.attributes="{dimension = 0 : i64}",
+            composite.name="xla.merge_sorted",
+            composite.version="1"
+          }
+      }
+    )hlo";
+    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(hlo));
+    EnableMergeSorted(module.get());
+    EXPECT_THAT(CompositeRewriter().Run(module.get()),
+                absl_testing::IsOkAndHolds(false));
+  }
+
+  // Non-signless (ui64) dimension attribute must not crash getInt().
+  {
+    const char* hlo = R"hlo(
+      HloModule test_module
+      %impl {
+        %p0 = f32[4] parameter(0)
+        %p1 = f32[4] parameter(1)
+        %k = f32[8] concatenate(%p0, %p1), dimensions={0}
+        %i = s32[8] iota(), iota_dimension=0
+        ROOT %out = (f32[8], s32[8]) tuple(%k, %i)
+      }
+      ENTRY %main {
+        %a = f32[4] parameter(0)
+        %b = f32[4] parameter(1)
+        ROOT %call = (f32[8], s32[8]) call(%a, %b), to_apply=%impl,
+          is_composite=true,
+          frontend_attributes={
+            composite.attributes="{dimension = 0 : ui64}",
+            composite.name="xla.merge_sorted",
+            composite.version="0"
+          }
+      }
+    )hlo";
+    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(hlo));
+    EnableMergeSorted(module.get());
+    EXPECT_THAT(CompositeRewriter().Run(module.get()),
+                absl_testing::IsOkAndHolds(false));
+  }
+
+  // Out-of-range dimension attribute.
+  {
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         ParseAndReturnUnverifiedModule(MergeSortedHlo(
+                             "f32", "8,16", "8,24", "8,40", /*dimension=*/2)));
+    EnableMergeSorted(module.get());
+    EXPECT_THAT(CompositeRewriter().Run(module.get()),
+                absl_testing::IsOkAndHolds(false));
+  }
+}
+
+TEST(CompositeRewriterTest, SkipMergeSortedWhenDynamicOrOverflowingResult) {
+  // Static operands with a bounded dynamic result shape.
+  {
+    const char* hlo = R"hlo(
+      HloModule test_module
+      %impl {
+        %p0 = f32[4] parameter(0)
+        %p1 = f32[4] parameter(1)
+        %k = f32[8] concatenate(%p0, %p1), dimensions={0}
+        %i = s32[8] iota(), iota_dimension=0
+        ROOT %out = (f32[<=8], s32[<=8]) tuple(%k, %i)
+      }
+      ENTRY %main {
+        %a = f32[4] parameter(0)
+        %b = f32[4] parameter(1)
+        ROOT %call = (f32[<=8], s32[<=8]) call(%a, %b), to_apply=%impl,
+          is_composite=true,
+          frontend_attributes={
+            composite.attributes="{dimension = 0 : i64}",
+            composite.name="xla.merge_sorted",
+            composite.version="0"
+          }
+      }
+    )hlo";
+    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(hlo));
+    EnableMergeSorted(module.get());
+    EXPECT_THAT(CompositeRewriter().Run(module.get()),
+                absl_testing::IsOkAndHolds(false));
+  }
+
+  // Merged length exceeds INT32_MAX (s32 permutation overflow).
+  {
+    ASSERT_OK_AND_ASSIGN(
+        auto module,
+        ParseAndReturnUnverifiedModule(MergeSortedHlo(
+            "s8", "1500000000", "1500000000", "3000000000", /*dimension=*/0)));
+    EnableMergeSorted(module.get());
+    EXPECT_THAT(CompositeRewriter().Run(module.get()),
+                absl_testing::IsOkAndHolds(false));
+  }
+
+  // Empty merge dimension.
+  {
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         ParseAndReturnUnverifiedModule(MergeSortedHlo(
+                             "f32", "8,0", "8,4", "8,4", /*dimension=*/1)));
+    EnableMergeSorted(module.get());
+    EXPECT_THAT(CompositeRewriter().Run(module.get()),
+                absl_testing::IsOkAndHolds(false));
+  }
+}
+
+TEST(CompositeRewriterTest, PreservesNonCompositeFrontendAttributes) {
+  const char* hlo = R"hlo(
+    HloModule test_module
+    %impl {
+      %p0 = f32[4,2] parameter(0)
+      %p1 = f32[6,2] parameter(1)
+      %k = f32[10,2] concatenate(%p0, %p1), dimensions={0}
+      %i = s32[10,2] iota(), iota_dimension=0
+      ROOT %out = (f32[10,2], s32[10,2]) tuple(%k, %i)
+    }
+    ENTRY %main {
+      %a = f32[4,2] parameter(0)
+      %b = f32[6,2] parameter(1)
+      ROOT %call = (f32[10,2], s32[10,2]) call(%a, %b), to_apply=%impl,
+        is_composite=true,
+        frontend_attributes={
+          composite.attributes="{dimension = 0 : i64}",
+          composite.name="xla.merge_sorted",
+          composite.version="0",
+          custom_attr="keep_me"
+        }
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(hlo));
+  EnableMergeSorted(module.get());
+  EXPECT_THAT(CompositeRewriter().Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_EQ(root->opcode(), HloOpcode::kTuple);
+  const HloInstruction* custom_call = root->operand(0)->operand(0)->operand(0);
+  ASSERT_EQ(custom_call->opcode(), HloOpcode::kCustomCall);
+  EXPECT_EQ(custom_call->get_frontend_attribute("custom_attr"), "keep_me");
+  EXPECT_FALSE(
+      custom_call->get_frontend_attribute("composite.name").has_value());
 }
 
 INSTANTIATE_TEST_SUITE_P(

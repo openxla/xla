@@ -82,6 +82,7 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/kernel_compiler.h"
 #include "xla/backends/gpu/codegen/kernels/custom_kernel.h"
 #include "xla/backends/gpu/codegen/kernels/ptx_custom_kernel.h"
+#include "xla/backends/gpu/codegen/merge_sorted.h"
 #include "xla/backends/gpu/codegen/pad_to_static.h"
 #include "xla/backends/gpu/codegen/pdl_utils.h"
 #include "xla/backends/gpu/codegen/slice_to_dynamic.h"
@@ -506,6 +507,9 @@ Future<ThunkSequence> ThunkEmitter::DispatchCustomCall(
   }
   if (IsCustomCallToTopK(*hlo)) {
     return EmitTopKCustomCall(custom_call);
+  }
+  if (IsCustomCallToMergeSorted(*hlo)) {
+    return EmitMergeSorted(custom_call, thunk_emitter_context_);
   }
   if (IsCustomCallToDnnConvolution(*hlo)) {
     return EmitConvolution(custom_call);

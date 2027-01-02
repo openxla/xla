@@ -2280,7 +2280,12 @@ message DebugOptions {
   // zero padding and can disable some TMA loads.
   optional bool xla_gpu_unsupported_triton_poison_oob_loads = 605;
 
-  // Next id: 606
+  // If true, CompositeRewriter rewrites eligible `xla.merge_sorted` composites
+  // to the `__gpu$MergeSorted` custom call. Otherwise, they are inlined as a
+  // stable sort.
+  optional bool xla_gpu_experimental_enable_merge_sorted_emitter = 606;
+
+  // Next id: 607
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.
