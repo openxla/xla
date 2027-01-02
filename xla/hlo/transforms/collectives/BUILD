@@ -171,6 +171,7 @@ cc_library(
     srcs = ["collective_quantizer.cc"],
     hdrs = ["collective_quantizer.h"],
     deps = [
+        "//xla:literal",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
         "//xla/hlo/analysis:hlo_replication_analysis",

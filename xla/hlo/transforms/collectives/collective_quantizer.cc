@@ -38,6 +38,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_query.h"
+#include "xla/literal.h"
 #include "xla/service/collective_ops_utils.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/shape.h"
@@ -151,6 +152,81 @@ bool IsSupportedCollective(HloInstruction* instr) {
           instr->opcode() == HloOpcode::kAllToAll ||
           instr->opcode() == HloOpcode::kCollectiveBroadcast ||
           instr->opcode() == HloOpcode::kCollectivePermute);
+}
+
+std::optional<double> GetBroadcastedScalarConstantAsDouble(
+    const HloInstruction* scalar_bcast) {
+  if (scalar_bcast->opcode() != HloOpcode::kBroadcast) {
+    return std::nullopt;
+  }
+  const HloInstruction* constant = scalar_bcast->operand(0);
+  if (constant->opcode() != HloOpcode::kConstant ||
+      !ShapeUtil::IsEffectiveScalar(constant->shape())) {
+    return std::nullopt;
+  }
+  std::vector<int64_t> zero_index(constant->shape().dimensions().size(), 0);
+  return constant->literal().GetAsDouble(zero_index);
+}
+
+// Returns true if clamp(lower, 0, upper) == 0.
+bool ClampPreservesZero(const HloInstruction* clamp) {
+  std::optional<double> lower =
+      GetBroadcastedScalarConstantAsDouble(clamp->operand(0));
+  std::optional<double> upper =
+      GetBroadcastedScalarConstantAsDouble(clamp->operand(2));
+  if (!lower.has_value() || !upper.has_value()) {
+    return false;
+  }
+  // IEEE 754 comparisons with NaN evaluate to false.
+  return *lower <= 0.0 && *upper >= 0.0;
+}
+
+// Returns true if a collective-permute or collective-broadcast delivers data to
+// every participating device (so no device receives an implicit zero fill).
+bool EveryDeviceReceivesData(const HloInstruction* instr,
+                             CollectiveOpGroupMode group_mode) {
+  const HloModuleConfig& config = instr->GetModule()->config();
+  int64_t num_participants = 0;
+  switch (group_mode) {
+    case CollectiveOpGroupMode::COLLECTIVE_OP_GROUP_MODE_CROSS_REPLICA:
+    case CollectiveOpGroupMode::
+        COLLECTIVE_OP_GROUP_MODE_CROSS_REPLICA_AND_PARTITION:
+      num_participants = config.replica_count();
+      break;
+    case CollectiveOpGroupMode::COLLECTIVE_OP_GROUP_MODE_CROSS_PARTITION:
+      num_participants = config.num_partitions();
+      break;
+    case CollectiveOpGroupMode::COLLECTIVE_OP_GROUP_MODE_FLATTENED_ID:
+      num_participants = config.replica_count() * config.num_partitions();
+      break;
+    default:
+      return false;
+  }
+  if (num_participants <= 0) {
+    return false;
+  }
+
+  absl::flat_hash_set<int64_t> receiving_devices;
+  if (instr->opcode() == HloOpcode::kCollectivePermute) {
+    for (const auto& [source, target] :
+         Cast<HloCollectivePermuteInstruction>(instr)->source_target_pairs()) {
+      if (target >= 0 && target < num_participants) {
+        receiving_devices.insert(target);
+      }
+    }
+    return static_cast<int64_t>(receiving_devices.size()) == num_participants;
+  }
+  if (instr->opcode() == HloOpcode::kCollectiveBroadcast) {
+    for (const ReplicaGroup& group : instr->replica_groups()) {
+      for (int64_t id : group.replica_ids()) {
+        if (id >= 0 && id < num_participants) {
+          receiving_devices.insert(id);
+        }
+      }
+    }
+    return static_cast<int64_t>(receiving_devices.size()) == num_participants;
+  }
+  return true;
 }
 
 // Sequentially applies the ops in unaries to the output of instr.
@@ -562,6 +638,16 @@ absl::StatusOr<bool> MatchQuantization(HloInstruction* instr) {
                               ? absl::Span<const ReplicaGroup>{}
                               : instr->replica_groups()));
     if (!scale_is_replicated) {
+      return false;
+    }
+    // CollectivePermute and CollectiveBroadcast output zeros on devices that
+    // receive nothing. Moving a clamp ahead of the collective is only valid if
+    // either every device receives data or clamp(lower, 0, upper) == 0.
+    if (subgraph->clamp != nullptr &&
+        (instr->opcode() == HloOpcode::kCollectivePermute ||
+         instr->opcode() == HloOpcode::kCollectiveBroadcast) &&
+        !EveryDeviceReceivesData(instr, group_mode) &&
+        !ClampPreservesZero(subgraph->clamp)) {
       return false;
     }
   }
