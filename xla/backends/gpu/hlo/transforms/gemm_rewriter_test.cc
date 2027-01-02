@@ -3612,16 +3612,16 @@ TEST_F(ParameterizedGemmRewriteTest, GemmTypeCombinationCheck) {
 
   if (IsRocm() ||
       HasCudaComputeCapability(se::CudaComputeCapability::Ampere())) {
-    // For compute capabilities before Ampere, we may do upcasting, so it
-    // would be impossible for this test to fail. That is why we only add these
-    // cases when the compute capability is at least Volta.
+    // Operand/output combinations not natively supported by cuBLASLt/hipBLASLt
+    // are either upcasted by OperandUpcaster or left for the loop emitter by
+    // IsCublasSupportedMatMul, so they still compile and produce accurate
+    // results.
     std::vector<std::tuple<absl::string_view, absl::string_view, bool>>
         more_type_combinations = {
-            {"s8", "bf16", false},  {"s8", "f16", false},
-            {"s8", "f64", false},   {"s32", "f32", false},
-            {"s32", "f64", false},  {"f16", "bf16", false},
-            {"f16", "f64", false},  {"bf16", "f16", false},
-            {"bf16", "f64", false}, {"f32", "f64", false},
+            {"s8", "bf16", true}, {"s8", "f16", true},   {"s8", "f64", true},
+            {"s32", "f32", true}, {"s32", "f64", true},  {"f16", "bf16", true},
+            {"f16", "f64", true}, {"bf16", "f16", true}, {"bf16", "f64", true},
+            {"f32", "f64", true},
             // Not suported in hipblaslt
             // {"s8", "c64", false},
             // {"s8", "c128", false},
@@ -3635,7 +3635,7 @@ TEST_F(ParameterizedGemmRewriteTest, GemmTypeCombinationCheck) {
             // {"f32", "c128", false},
             // {"f64", "c64", false},
             // {"f64", "c128", false},
-    };
+        };
     type_combinations.insert(type_combinations.end(),
                              more_type_combinations.begin(),
                              more_type_combinations.end());
@@ -3648,20 +3648,26 @@ TEST_F(ParameterizedGemmRewriteTest, GemmTypeCombinationCheck) {
     absl::flat_hash_map<absl::string_view, absl::string_view> replacements;
     replacements["<<ABType>>"] = std::get<0>(type_combination);
     replacements["<<DType>>"] = std::get<1>(type_combination);
+    // Full-range random s32 inputs exceed TF32's 10-bit mantissa precision.
+    replacements["<<Precision>>"] =
+        (std::get<0>(type_combination) == "s32" &&
+         std::get<1>(type_combination) == "f32")
+            ? ", operand_precision={highest,highest}"
+            : "";
     const char* hlo_template = R"(
   HloModule type_combo
 
   ENTRY type_combo {
     %parameter.1 = <<ABType>>[4,4]{1,0} parameter(0)
     %parameter.2 = <<ABType>>[4,4]{1,0} parameter(1)
-    ROOT %dot = <<DType>>[4,4] dot(%parameter.1, %parameter.2), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    ROOT %dot = <<DType>>[4,4] dot(%parameter.1, %parameter.2), lhs_contracting_dims={1}, rhs_contracting_dims={0}<<Precision>>
   }
     )";
     const auto hlo_text = absl::StrReplaceAll(hlo_template, replacements);
     if (std::get<2>(type_combination)) {
-      EXPECT_TRUE(RunAndCompare(hlo_text, ErrorSpec{1e-3, 1e-3}));
+      EXPECT_TRUE(RunAndCompare(hlo_text, ErrorSpec{1e-3, 1e-3})) << hlo_text;
     } else {
-      EXPECT_FALSE(RunAndCompare(hlo_text, ErrorSpec{1e-3, 1e-3}));
+      EXPECT_FALSE(RunAndCompare(hlo_text, ErrorSpec{1e-3, 1e-3})) << hlo_text;
     }
   }
 }
