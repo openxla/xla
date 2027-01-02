@@ -1110,6 +1110,36 @@ class ExecutionTest : public HloTestBase {
   }
 };
 
+TEST_F(ExecutionTest, ReduceWindowUnitSizeHighPaddingMasksDynamicTail) {
+  const std::string hlo_text = R"hlo(
+HloModule ReduceWindowUnitSizeHighPadding
+
+add_f32 {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT sum = f32[] add(a, b)
+}
+
+ENTRY main {
+  data = f32[4] parameter(0)
+  size = s32[] parameter(1)
+  dynamic_data = f32[<=4] set-dimension-size(data, size), dimensions={0}
+  zero = f32[] constant(0)
+  windowed = f32[<=3] reduce-window(dynamic_data, zero),
+    window={size=1 stride=2 pad=0_2}, to_apply=add_f32
+  output_size = s32[] get-dimension-size(windowed), dimensions={0}
+  total = f32[] reduce(windowed, zero), dimensions={0}, to_apply=add_f32
+  ROOT result = (s32[], f32[]) tuple(output_size, total)
+})hlo";
+
+  Literal data = LiteralUtil::CreateR1<float>({10, 20, 999, 999});
+  Literal size = LiteralUtil::CreateR0<int32_t>(2);
+  ASSERT_OK_AND_ASSIGN(Literal result,
+                       PadAndExecute(GetHloModule(hlo_text), {&data, &size}));
+  EXPECT_EQ(result.Get<int32_t>({}, {0}), 2);
+  EXPECT_EQ(result.Get<float>({}, {1}), 10);
+}
+
 TEST_F(ExecutionTest, ScatterUpdate) {
   // Test that scattering on indices=[2] is same as scattering on indices=[4]
   // and dynamic dimension = 2
