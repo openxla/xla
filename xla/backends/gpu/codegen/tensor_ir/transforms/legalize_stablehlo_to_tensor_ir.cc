@@ -737,7 +737,8 @@ bool IsReductionIdentity(mlir::DenseElementsAttr value,
   }
   llvm::APInt splat = value.getSplatValue<llvm::APInt>();
   unsigned width = integer_type.getWidth();
-  bool is_unsigned = integer_type.isUnsigned();
+  // `i1` is XLA's PRED, which XLA treats as unsigned (false < true).
+  bool is_unsigned = integer_type.isUnsigned() || width == 1;
   switch (mode) {
     case mlir::nv_tensor_ir::ReductionMode::add:
       return splat.isZero();
