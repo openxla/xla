@@ -964,6 +964,8 @@ struct TrackerInfo {
   // dimensions of `tracker.output_shape()`. Degenerate dimensions may not be
   // assigned to any category.
   DotOperandDims dims;
+  // Whether this tracker belongs to a scaled-dot scale operand (operands 2/3).
+  bool is_scale = false;
 };
 
 FusionDecision ShouldFuseConcat(const HloInstruction& concat,
@@ -1157,6 +1159,10 @@ FusionDecision ShouldFuseOperand(HloInstruction* operand,
       if (!tracker.has_value()) {
         return FusionDecision::Forbid(
             "No shape tracker found for concatenate.");
+      }
+      if (tracker->is_scale) {
+        return FusionDecision::Forbid(
+            "Not fusing concatenate for scale operand.");
       }
       return ShouldFuseConcat(*operand, *tracker);
     case HloOpcode::kPower:
@@ -1481,19 +1487,22 @@ absl::StatusOr<std::variant<Fusion, FusionDecision>> CreateTileableFusion(
     return FusionDecision::Forbid("Cannot tile the dot instruction.");
   }
 
-  // Initialize queue with trackers for the LHS and RHS. Scaled dot scales get
-  // no tracker, so transposes and concatenates are not fused into them.
+  // Initialize queue with trackers for the LHS, RHS, and scaled-dot scale
+  // operands. Scale operands reuse the corresponding LHS/RHS dimension
+  // categories with the scale tensor's shape (transposes are allowed, while
+  // concatenates remain disabled via `is_scale`).
   std::queue<std::pair<HloInstruction*, std::optional<TrackerInfo>>> queue;
   for (int64_t i = 0; i < dot->operand_count(); ++i) {
     HloInstruction* operand = dot->mutable_operand(i);
     std::optional<TrackerInfo> tracker;
-    if (i < 2) {
+    if (i < 2 || !ShapeUtil::IsScalar(operand->shape())) {
       absl::StatusOr<DotOperandDims> dims =
           DotOperandDims::FromDotOperand(dot, i);
       if (!dims.ok()) {
         return FusionDecision::Forbid("Failed to get dot operand dims.");
       }
-      tracker = TrackerInfo{ShapeTracker(operand->shape()), i, *dims};
+      tracker = TrackerInfo{ShapeTracker(operand->shape()), i % 2, *dims,
+                            /*is_scale=*/i >= 2};
     }
     queue.push({operand, std::move(tracker)});
   }
