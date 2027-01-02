@@ -20,8 +20,10 @@ limitations under the License.
 
 #include <array>
 #include <cstddef>
+#include <cstdlib>
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -782,6 +784,54 @@ TEST(GpuCollectivesTest, MoriCreateCommunicatorAndAllocate) {
     ASSERT_OK_AND_ASSIGN(void* buffer, mori->Allocate(1024));
     EXPECT_NE(buffer, nullptr);
     ASSERT_OK(mori->Deallocate(buffer));
+  }
+}
+
+class NcclCuMemEnabledTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    if (const char* value = std::getenv("NCCL_CUMEM_ENABLE")) {
+      original_value_ = value;
+    }
+  }
+
+  void TearDown() override {
+    if (original_value_.has_value()) {
+      EXPECT_EQ(tsl::setenv("NCCL_CUMEM_ENABLE", original_value_->c_str(),
+                            /*overwrite=*/1),
+                0);
+    } else {
+      EXPECT_EQ(tsl::unsetenv("NCCL_CUMEM_ENABLE"), 0);
+    }
+  }
+
+ private:
+  std::optional<std::string> original_value_;
+};
+
+TEST_F(NcclCuMemEnabledTest, UnsetReturnsFalse) {
+  ASSERT_EQ(tsl::unsetenv("NCCL_CUMEM_ENABLE"), 0);
+  EXPECT_FALSE(internal::ReadNcclCuMemEnabledFromEnv());
+}
+
+TEST_F(NcclCuMemEnabledTest, ZeroAndNegativeReturnFalse) {
+  for (const char* value : {"0", "-1", "-100"}) {
+    ASSERT_EQ(tsl::setenv("NCCL_CUMEM_ENABLE", value, /*overwrite=*/1), 0);
+    EXPECT_FALSE(internal::ReadNcclCuMemEnabledFromEnv()) << "value=" << value;
+  }
+}
+
+TEST_F(NcclCuMemEnabledTest, PositiveReturnsTrue) {
+  for (const char* value : {"1", "2", "42"}) {
+    ASSERT_EQ(tsl::setenv("NCCL_CUMEM_ENABLE", value, /*overwrite=*/1), 0);
+    EXPECT_TRUE(internal::ReadNcclCuMemEnabledFromEnv()) << "value=" << value;
+  }
+}
+
+TEST_F(NcclCuMemEnabledTest, UnparsableReturnsFalse) {
+  for (const char* value : {"", "abc", "true", "1abc"}) {
+    ASSERT_EQ(tsl::setenv("NCCL_CUMEM_ENABLE", value, /*overwrite=*/1), 0);
+    EXPECT_FALSE(internal::ReadNcclCuMemEnabledFromEnv()) << "value=" << value;
   }
 }
 
