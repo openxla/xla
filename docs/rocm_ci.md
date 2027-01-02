@@ -233,11 +233,14 @@ provided by JAX itself:
 ## Remote build execution (EngFlow)
 
 ROCm CI uses an EngFlow remote build cluster
-(`grpcs://wardite.cluster.engflow.com`) for both remote caching and remote
-execution. The configuration lives in `build_tools/rocm/rocm_xla.bazelrc`.
+(`grpcs://internal.actinolite.cluster.engflow.com`) for both remote caching and
+remote execution. The configuration lives in
+`build_tools/rocm/rocm_xla.bazelrc`.
 
-Authentication to this cluster is handled via mounted certificates
-(`/data/ci-cert.crt`, `/data/ci-cert.key`).
+Authentication to this cluster uses an EngFlow service API token that the
+runners mount at `/data/actinolite-jwt`. Bazel gets it through
+`build_tools/rocm/engflow_credential_helper.py`. Set `ENGFLOW_TOKEN_FILE` to use
+a token from another path.
 
 Key configurations:
 

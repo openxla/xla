@@ -93,3 +93,21 @@ py_test(
     srcs = ["bb_rbe_credential_helper_test.py"],
     deps = [":bb_rbe_credential_helper_lib"],
 )
+
+py_library(
+    name = "engflow_credential_helper_lib",
+    srcs = ["engflow_credential_helper.py"],
+)
+
+py_binary(
+    name = "engflow_credential_helper",
+    srcs = ["engflow_credential_helper.py"],
+    main = "engflow_credential_helper.py",
+    deps = [":engflow_credential_helper_lib"],
+)
+
+py_test(
+    name = "engflow_credential_helper_test",
+    srcs = ["engflow_credential_helper_test.py"],
+    deps = [":engflow_credential_helper_lib"],
+)
