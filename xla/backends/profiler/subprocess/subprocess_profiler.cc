@@ -17,6 +17,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/status/status.h"
+#include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "tsl/profiler/lib/profiler_factory.h"
 #include "tsl/profiler/lib/profiler_interface.h"
@@ -50,6 +51,8 @@ class SubprocessProfiler : public ::tsl::profiler::ProfilerInterface {
       sessions_.push_back(std::move(session).value());
     }
   }
+
+  absl::string_view name() const override { return "SubprocessProfiler"; }
 
   absl::Status Start() override {
     if (sessions_.empty()) {
