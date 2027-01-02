@@ -39,18 +39,6 @@ __device__ inline unsigned int BlockIdx() {
          blockIdx.x;
 }
 
-// Based on
-// https://developer.download.nvidia.com/assets/cuda/files/reduction.pdf
-template <unsigned int BLOCK_SIZE>
-__device__ void WarpReduceXor(unsigned int tid, volatile uint32_t* data) {
-  if (BLOCK_SIZE >= 64) data[tid] ^= data[tid + 32];
-  if (BLOCK_SIZE >= 32) data[tid] ^= data[tid + 16];
-  if (BLOCK_SIZE >= 16) data[tid] ^= data[tid + 8];
-  if (BLOCK_SIZE >= 8) data[tid] ^= data[tid + 4];
-  if (BLOCK_SIZE >= 4) data[tid] ^= data[tid + 2];
-  if (BLOCK_SIZE >= 2) data[tid] ^= data[tid + 1];
-}
-
 // Calculates a XOR of all elements of `input` and puts the result in `output`.
 //
 // Optimized implementation based on
@@ -67,38 +55,22 @@ __device__ void ReduceXor(const uint32_t* input, uint64_t input_size,
   const unsigned int tid = ThreadIdx();
 
   scratch[tid] = 0;
-  for (unsigned int i = tid; i < input_size; i += BLOCK_SIZE) {
+  for (uint64_t i = tid; i < input_size; i += BLOCK_SIZE) {
     scratch[tid] ^= input[i];
   }
 
   __syncthreads();
 
-  if (BLOCK_SIZE >= 1024) {
-    if (tid < 512) {
-      scratch[tid] ^= scratch[tid + 512];
+#pragma unroll
+  for (unsigned int offset = BLOCK_SIZE / 2; offset > 0; offset >>= 1) {
+    if (tid < offset) {
+      scratch[tid] ^= scratch[tid + offset];
     }
     __syncthreads();
   }
-  if (BLOCK_SIZE >= 512) {
-    if (tid < 256) {
-      scratch[tid] ^= scratch[tid + 256];
-    }
-    __syncthreads();
+  if (tid == 0) {
+    *output = scratch[0];
   }
-  if (BLOCK_SIZE >= 256) {
-    if (tid < 128) {
-      scratch[tid] ^= scratch[tid + 128];
-    }
-    __syncthreads();
-  }
-  if (BLOCK_SIZE >= 128) {
-    if (tid < 64) {
-      scratch[tid] ^= scratch[tid + 64];
-    }
-    __syncthreads();
-  }
-  if (tid < 32) WarpReduceXor<BLOCK_SIZE>(tid, scratch);
-  if (tid == 0) *output = scratch[0];
 }
 
 // Attempts to append the checksum of the `input` buffer to the `log_entries`,
