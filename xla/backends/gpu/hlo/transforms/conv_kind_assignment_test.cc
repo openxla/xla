@@ -1084,6 +1084,25 @@ TEST_F(ConvKindAssignmentTest, DoesNotFoldInt8ConvertsPreAmpere) {
                                         m::Convert(m::Parameter(1)))));
 }
 
+TEST_F(ConvKindAssignmentTest, GroupedInt8ToInt32NotAssigned) {
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(R"(
+    HloModule Test
+
+    ENTRY Test {
+      input = s8[1,5,5,8] parameter(0)
+      filter = s8[8,3,3,4] parameter(1)
+      ROOT conv = s32[1,3,3,8] convolution(input, filter), window={size=3x3}, dim_labels=b01f_o01i->b01f, feature_group_count=2
+    })"));
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      ConvKindAssignment(se::CudaComputeCapability::Ampere()).Run(m.get()));
+  EXPECT_FALSE(changed);
+  EXPECT_EQ(DynCast<HloConvolutionInstruction>(
+                m->entry_computation()->root_instruction())
+                ->convolution_kind(),
+            CONVOLUTION_KIND_UNSET);
+}
+
 }  // anonymous namespace
 }  // namespace gpu
 }  // namespace xla

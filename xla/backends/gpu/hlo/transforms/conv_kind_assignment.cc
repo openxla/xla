@@ -233,6 +233,14 @@ HloInstruction* AssignIntegerConvKind(HloInstruction* conv,
   if (conv->batch_group_count() > 1 || !CanImplementAsGpuForwardConv(conv)) {
     return nullptr;
   }
+  // ConvFusionRewriter does not fuse epilogues onto grouped convolutions, and
+  // cuDNN does not support an INT32 IDENTITY epilogue workaround for grouped
+  // convolutions (NVIDIA/cudnn-frontend#3000). Fall back to ConvRewriter /
+  // CudnnFusedConvRewriter so convertible grouped int8 convs still lower and
+  // bare s32 outputs cleanly return UNIMPLEMENTED.
+  if (conv->feature_group_count() > 1 && conv->shape().element_type() == S32) {
+    return nullptr;
+  }
   HloInstruction* lhs = Int8Operand(conv->mutable_operand(0));
   HloInstruction* rhs = Int8Operand(conv->mutable_operand(1));
   if (lhs == nullptr || rhs == nullptr ||

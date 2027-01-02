@@ -820,6 +820,55 @@ TEST_F(CudnnFusionCompilerConstTest, Fp8ToPredConvertReturnsUnimplemented) {
               StatusIs(absl::StatusCode::kUnimplemented));
 }
 
+TEST_F(CudnnFusionCompilerConstTest, ConvFpropInt8ToInt32AppendsIdentity) {
+  constexpr absl::string_view kHlo = R"(
+  fusion1 {
+    p0 = s8[1,3,3,4] parameter(0)
+    p1 = s8[4,1,1,4] parameter(1)
+    ROOT conv = s32[1,3,3,4] convolution(p0, p1),
+      window={size=1x1}, dim_labels=b01f_o01i->b01f, convolution_kind=fprop
+  }
+
+  ENTRY e {
+    p0 = s8[1,3,3,4] parameter(0)
+    p1 = s8[4,1,1,4] parameter(1)
+    ROOT _ = s32[1,3,3,4] fusion(p0, p1), kind=kCustom, calls=fusion1,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(nlohmann::json graph,
+                       CompileAndGetCudnnGraph(stream_executor(), *hlo_module));
+  EXPECT_TRUE(ContainsPointwiseNode(graph, "IDENTITY"));
+}
+
+TEST_F(CudnnFusionCompilerConstTest,
+       GroupedConvFpropInt8ToInt32ReturnsUnimplemented) {
+  constexpr absl::string_view kHlo = R"(
+  fusion1 {
+    p0 = s8[1,5,5,8] parameter(0)
+    p1 = s8[8,3,3,4] parameter(1)
+    ROOT conv = s32[1,3,3,8] convolution(p0, p1),
+      window={size=3x3}, dim_labels=b01f_o01i->b01f, feature_group_count=2,
+      convolution_kind=fprop
+  }
+
+  ENTRY e {
+    p0 = s8[1,5,5,8] parameter(0)
+    p1 = s8[8,3,3,4] parameter(1)
+    ROOT _ = s32[1,3,3,8] fusion(p0, p1), kind=kCustom, calls=fusion1,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  auto* fusion = Cast<HloFusionInstruction>(
+      hlo_module->entry_computation()->root_instruction());
+  EXPECT_THAT(CuDnnFusionCompiler::GetAvailablePlanCount(
+                  stream_executor()->AsDnn(),
+                  stream_executor()->GetDeviceDescription(), *fusion),
+              StatusIs(absl::StatusCode::kUnimplemented));
+}
+
 TEST_F(CudnnFusionCompilerConstTest,
        CompilesConvolutionWithUnnormalizedDnumsAndLayouts) {
   constexpr absl::string_view kHlo = R"(

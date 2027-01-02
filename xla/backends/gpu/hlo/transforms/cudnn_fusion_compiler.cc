@@ -1633,8 +1633,33 @@ absl::StatusOr<se::gpu::CudnnGraph> HloFusionToCuDnnGraph(
       return absl::UnimplementedError(absl::StrCat(
           "Unsupported dimensions for output: ", output->ToString()));
     }
-    hlo_to_cudnn[output]
-        ->set_output(true)
+    std::shared_ptr<graph::Tensor_attributes> output_tensor =
+        hlo_to_cudnn[output];
+    if (output->opcode() == HloOpcode::kConvolution &&
+        output->shape().element_type() == S32 && conv_adapter.has_value() &&
+        conv_adapter->convolution_kind_ == CONVOLUTION_KIND_FPROP) {
+      // Work around a cuDNN bug (NVIDIA/cudnn-frontend#3000) where precompiled
+      // conv_fprop engines with INT32 compute and a non-virtual INT32 output
+      // multiply results by the bit pattern of float alpha=1.0f (0x3f800000).
+      // Appending an INT32 IDENTITY pointwise node keeps the convolution output
+      // virtual so cuDNN uses runtime-fusion engines that produce exact INT32
+      // results. Grouped convolutions do not support cuDNN epilogue fusion.
+      if (output->feature_group_count() > 1) {
+        return absl::UnimplementedError(absl::StrCat(
+            "Grouped integer convolution with S32 output is not supported in "
+            "cuDNN fusions: ",
+            output->ToString()));
+      }
+      const auto identity_attrs =
+          graph::Pointwise_attributes()
+              .set_mode(fe::PointwiseMode_t::IDENTITY)
+              .set_compute_data_type(fe::DataType_t::INT32);
+      output_tensor = graph.pointwise(output_tensor, identity_attrs);
+      TF_RET_CHECK(output_tensor != nullptr);
+      output_tensor->set_data_type(fe::DataType_t::INT32)
+          .set_name(absl::StrCat(output->name(), "_identity"));
+    }
+    output_tensor->set_output(true)
         .set_dim(dims->sizes)
         .set_stride(dims->strides)
         .set_uid(se::gpu::CuDnnTensorUID(fusion.operand_count() + i));
