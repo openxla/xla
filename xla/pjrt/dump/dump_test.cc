@@ -19,7 +19,9 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -37,7 +39,9 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "tsl/platform/path.h"
+#include "xla/debug_options_flags.h"
 #include "xla/layout.h"
+#include "xla/parse_flags_from_env.h"
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_device_description.h"
 #include "xla/pjrt/pjrt_executable.h"
@@ -313,6 +317,104 @@ TEST(MaybeDumpCompileInputsTest, XlaDumpToSet) {
   TF_ASSERT_OK(tsl::Env::Default()->GetMatchingPaths(
       tsl::io::JoinPath(dump_subdir, "*"), &dump_files));
   EXPECT_EQ(dump_files.size(), 3);
+  EXPECT_THAT(dump_files, testing::UnorderedElementsAre(
+                              HasSubstr("module.mlir"),
+                              HasSubstr("compile_options.textproto"),
+                              HasSubstr("topology.textproto")));
+}
+
+class ScopedXlaFlags {
+ public:
+  explicit ScopedXlaFlags(absl::string_view extra_flags) {
+    if (const char* existing = std::getenv("XLA_FLAGS"); existing != nullptr) {
+      previous_ = existing;
+    }
+    std::string combined = absl::StrCat(
+        previous_.value_or(""), previous_.has_value() ? " " : "", extra_flags);
+    Apply(combined);
+  }
+
+  ~ScopedXlaFlags() { Apply(previous_); }
+
+  ScopedXlaFlags(const ScopedXlaFlags&) = delete;
+  ScopedXlaFlags& operator=(const ScopedXlaFlags&) = delete;
+
+ private:
+  static void Apply(std::optional<absl::string_view> value) {
+    xla::ResetFlagValues();
+    if (value.has_value()) {
+      tsl::setenv("XLA_FLAGS", std::string(*value).c_str(), /*overwrite=*/1);
+    } else {
+      tsl::unsetenv("XLA_FLAGS");
+    }
+    int* pargc = nullptr;
+    std::vector<char*>* pargv = nullptr;
+    xla::ResetFlagsFromEnvForTesting("XLA_FLAGS", &pargc, &pargv);
+    xla::ParseDebugOptionFlagsFromEnv(/*reset_envvar=*/true);
+  }
+
+  std::optional<std::string> previous_;
+};
+
+TEST(MaybeDumpCompileInputsTest, XlaDumpToSetViaEnvOptionOverrides) {
+  const std::string temp_test_dir = tsl::testing::TmpDir();
+  const std::string temp_test_subdir =
+      tsl::io::JoinPath(temp_test_dir, "compile_maybe_dump_test_env_override",
+                        absl::StrCat(absl::ToUnixMillis(absl::Now())));
+  TF_ASSERT_OK(tsl::Env::Default()->RecursivelyCreateDir(temp_test_subdir));
+  xla::CompileOptions compile_options;
+  compile_options.env_option_overrides = {{"xla_dump_to", temp_test_subdir}};
+  ASSERT_FALSE(compile_options.executable_build_options.has_debug_options());
+
+  mlir::MLIRContext context;
+  mlir::OpBuilder builder(&context);
+  mlir::OwningOpRef<mlir::ModuleOp> module =
+      xla::llvm_ir::CreateMlirModuleOp(builder.getUnknownLoc());
+  auto topology = std::make_unique<TestTopology>();
+
+  TF_ASSERT_OK(pjrt::MaybeDumpCompileInputs(compile_options, *module,
+                                            *topology.get(), 0));
+  std::vector<std::string> files;
+  TF_ASSERT_OK(tsl::Env::Default()->GetMatchingPaths(
+      tsl::io::JoinPath(temp_test_subdir, "*"), &files));
+
+  ASSERT_EQ(files.size(), 1);
+  std::vector<std::string> dump_files;
+  TF_ASSERT_OK(tsl::Env::Default()->GetMatchingPaths(
+      tsl::io::JoinPath(files[0], "*"), &dump_files));
+  EXPECT_THAT(dump_files, testing::UnorderedElementsAre(
+                              HasSubstr("module.mlir"),
+                              HasSubstr("compile_options.textproto"),
+                              HasSubstr("topology.textproto")));
+}
+
+TEST(MaybeDumpCompileInputsTest, XlaDumpToSetViaXlaFlags) {
+  const std::string temp_test_dir = tsl::testing::TmpDir();
+  const std::string temp_test_subdir =
+      tsl::io::JoinPath(temp_test_dir, "compile_maybe_dump_test_xla_flags",
+                        absl::StrCat(absl::ToUnixMillis(absl::Now())));
+  TF_ASSERT_OK(tsl::Env::Default()->RecursivelyCreateDir(temp_test_subdir));
+  ScopedXlaFlags scoped_flags(absl::StrCat("--xla_dump_to=", temp_test_subdir));
+
+  xla::CompileOptions compile_options;
+  ASSERT_FALSE(compile_options.executable_build_options.has_debug_options());
+
+  mlir::MLIRContext context;
+  mlir::OpBuilder builder(&context);
+  mlir::OwningOpRef<mlir::ModuleOp> module =
+      xla::llvm_ir::CreateMlirModuleOp(builder.getUnknownLoc());
+  auto topology = std::make_unique<TestTopology>();
+
+  TF_ASSERT_OK(pjrt::MaybeDumpCompileInputs(compile_options, *module,
+                                            *topology.get(), 0));
+  std::vector<std::string> files;
+  TF_ASSERT_OK(tsl::Env::Default()->GetMatchingPaths(
+      tsl::io::JoinPath(temp_test_subdir, "*"), &files));
+
+  ASSERT_EQ(files.size(), 1);
+  std::vector<std::string> dump_files;
+  TF_ASSERT_OK(tsl::Env::Default()->GetMatchingPaths(
+      tsl::io::JoinPath(files[0], "*"), &dump_files));
   EXPECT_THAT(dump_files, testing::UnorderedElementsAre(
                               HasSubstr("module.mlir"),
                               HasSubstr("compile_options.textproto"),

@@ -34,6 +34,7 @@ limitations under the License.
 #include "riegeli/bytes/reader.h"
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/client/executable_build_options.h"
+#include "xla/debug_options_flags.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/layout_util.h"
@@ -295,8 +296,9 @@ absl::StatusOr<PjRtExecutableRef> StreamExecutorGpuCompiler::Compile(
   const ExecutableBuildOptions& build_options =
       options.executable_build_options;
   const bool allow_auto_layout =
-      build_options.has_debug_options() &&
-      build_options.debug_options().xla_pjrt_allow_auto_layout_in_hlo();
+      build_options.has_debug_options()
+          ? build_options.debug_options().xla_pjrt_allow_auto_layout_in_hlo()
+          : GetDebugOptionsFromFlags().xla_pjrt_allow_auto_layout_in_hlo();
   ABSL_RETURN_IF_ERROR(DetermineArgumentLayoutsFromCompileOptions(
       computation,
       [allow_auto_layout](Shape shape) {
@@ -427,13 +429,21 @@ absl::StatusOr<PjRtExecutableRef> StreamExecutorGpuCompiler::Compile(
     }
   }
 
+  CompileOptions mlir_options = options;
+  ABSL_RETURN_IF_ERROR(mlir_options.ApplyAllOptionOverrides());
   XlaComputation xla_computation;
   ABSL_RETURN_IF_ERROR(MlirToXlaComputation(
       module.mlir_module(), xla_computation,
       /*use_tuple_args=*/options.parameter_is_tupled_arguments,
       /*return_tuple=*/false,
-      /*exec_build_options=*/&options.executable_build_options,
+      /*exec_build_options=*/&mlir_options.executable_build_options,
       mlir::mhlo::getGpuChloToHighLevelMhloOptions()));
+  if (options.executable_build_options.use_shardy_partitioner() &&
+      !mlir_options.executable_build_options.use_shardy_partitioner()) {
+    options.executable_build_options.set_use_shardy_partitioner(false);
+    options.executable_build_options.mutable_debug_options()
+        ->set_xla_enable_hlo_sharding_v3(false);
+  }
 
   ABSL_ASSIGN_OR_RETURN(std::vector<MemorySpaceColor> arg_memory_spaces,
                         GetArgMemoryKinds(module.mlir_module()));

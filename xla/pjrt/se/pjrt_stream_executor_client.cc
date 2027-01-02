@@ -105,6 +105,7 @@ limitations under the License.
 #include "tsl/profiler/lib/traceme.h"
 #include "xla/client/executable_build_options.h"
 #include "xla/client/local_client.h"
+#include "xla/debug_options_flags.h"
 #include "xla/executable_run_options.h"
 #include "xla/future.h"
 #include "xla/hlo/builder/xla_computation.h"
@@ -1923,8 +1924,9 @@ PjRtStreamExecutorRawClient::UpdateCompileOptions(
         options->argument_layouts;
     Shape result_layout;
     const bool allow_auto_layout =
-        build_options.has_debug_options() &&
-        build_options.debug_options().xla_pjrt_allow_auto_layout_in_hlo();
+        build_options.has_debug_options()
+            ? build_options.debug_options().xla_pjrt_allow_auto_layout_in_hlo()
+            : GetDebugOptionsFromFlags().xla_pjrt_allow_auto_layout_in_hlo();
     ABSL_RETURN_IF_ERROR(DetermineArgumentLayoutsFromCompileOptions(
         XlaComputation(module.ToProto()),
         [local_client,
@@ -1949,8 +1951,9 @@ PjRtStreamExecutorRawClient::UpdateCompileOptions(
   // Note that we always look up devices for XLA GPU shard autotuning, as it
   // needs to know the number of processes and the current process index.
   const bool use_xla_gpu_shard_autotuning =
-      build_options.has_debug_options() &&
-      build_options.debug_options().xla_gpu_shard_autotuning();
+      build_options.has_debug_options()
+          ? build_options.debug_options().xla_gpu_shard_autotuning()
+          : GetDebugOptionsFromFlags().xla_gpu_shard_autotuning();
   if (!lookup_addressable_devices && !use_xla_gpu_shard_autotuning) {
     if (build_options.device_ordinal() < 0) {
       build_options.set_device_ordinal(client()->default_device_ordinal());
@@ -2062,9 +2065,10 @@ absl::StatusOr<PjRtExecutableRef> PjRtStreamExecutorRawClient::CompileInternal(
                         options.executable_build_options));
 
   const bool xla_dump_hlo_unoptimized_snapshots =
-      options.executable_build_options.has_debug_options() &&
-      options.executable_build_options.debug_options()
-          .xla_dump_hlo_unoptimized_snapshots();
+      options.executable_build_options.has_debug_options()
+          ? options.executable_build_options.debug_options()
+                .xla_dump_hlo_unoptimized_snapshots()
+          : GetDebugOptionsFromFlags().xla_dump_hlo_unoptimized_snapshots();
 
   if (local_executables.empty()) {
     return Internal("No local executable");
@@ -2104,11 +2108,16 @@ absl::StatusOr<PjRtExecutableRef> PjRtStreamExecutorRawClient::CrossCompile(
     const PjRtTopologyDescription* topology,
     const PjRtTopologyDescription& target_topology) {
   std::vector<const Shape*> argument_layout_pointers;
+  // Resolve env_option_overrides on a temporary copy so `input_options` stored
+  // by `CompileInternal` retains the caller's original `debug_options` state.
+  CompileOptions effective_options = options;
+  ABSL_RETURN_IF_ERROR(effective_options.ApplyAllOptionOverrides());
   const ExecutableBuildOptions& build_options =
-      options.executable_build_options;
+      effective_options.executable_build_options;
   const bool allow_auto_layout =
-      build_options.has_debug_options() &&
-      build_options.debug_options().xla_pjrt_allow_auto_layout_in_hlo();
+      build_options.has_debug_options()
+          ? build_options.debug_options().xla_pjrt_allow_auto_layout_in_hlo()
+          : GetDebugOptionsFromFlags().xla_pjrt_allow_auto_layout_in_hlo();
   ABSL_RETURN_IF_ERROR(DetermineArgumentLayoutsFromCompileOptions(
       computation,
       [local_client = client(),
@@ -2138,7 +2147,13 @@ absl::StatusOr<PjRtExecutableRef> PjRtStreamExecutorRawClient::CrossCompile(
       options, module.mlir_module(), target_topology, module_id));
 
   XlaComputation xla_computation;
-  ExecutableBuildOptions& exec_build_options = options.executable_build_options;
+  // Apply env_option_overrides onto a copy for MLIR lowering without mutating
+  // `options.executable_build_options.has_debug_options()`, while propagating
+  // any Shardy -> GSPMD fallback changes back to `options`.
+  CompileOptions mlir_options = options;
+  ABSL_RETURN_IF_ERROR(mlir_options.ApplyAllOptionOverrides());
+  ExecutableBuildOptions& exec_build_options =
+      mlir_options.executable_build_options;
   auto chlo_opts = gpu_run_options() == nullptr
                        ? mlir::mhlo::getDefaultChloToHighLevelMhloOptions()
                        : mlir::mhlo::getGpuChloToHighLevelMhloOptions();
@@ -2147,6 +2162,12 @@ absl::StatusOr<PjRtExecutableRef> PjRtStreamExecutorRawClient::CrossCompile(
       module.mlir_module(), xla_computation,
       /*use_tuple_args=*/options.parameter_is_tupled_arguments,
       /*return_tuple=*/false, &exec_build_options, chlo_opts));
+  if (options.executable_build_options.use_shardy_partitioner() &&
+      !exec_build_options.use_shardy_partitioner()) {
+    options.executable_build_options.set_use_shardy_partitioner(false);
+    options.executable_build_options.mutable_debug_options()
+        ->set_xla_enable_hlo_sharding_v3(false);
+  }
   xla_computation.mutable_proto()->set_pjrt_id(module_id);
 
   ABSL_ASSIGN_OR_RETURN(std::vector<MemorySpaceColor> arg_memory_spaces,

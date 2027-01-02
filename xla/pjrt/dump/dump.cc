@@ -133,14 +133,12 @@ absl::Status MaybeDumpCompileInputs(
   VLOG(3) << "[MaybeDumpCompileInputs] Dumping PJRT inputs for module: "
           << module.getName().value_or("unknown_module").str();
 
-  // Dump compile inputs to the specified path if populated.
-  const auto& executable_build_options =
-      compile_options.executable_build_options;
-  if (!executable_build_options.has_debug_options()) {
-    VLOG(3) << "  Debug options not set, skipping dump.";
-    return absl::OkStatus();
-  }
-  const auto& debug_options = executable_build_options.debug_options();
+  // Apply env_option_overrides and fall back to XLA_FLAGS when debug_options
+  // is unset so xla_dump_to / xla_dump_hlo_module_re overrides are respected
+  // even before the backend applies compile options.
+  ABSL_RETURN_IF_ERROR(compile_options.ApplyAllOptionOverrides());
+  const auto& debug_options =
+      *compile_options.executable_build_options.mutable_debug_options();
   if (debug_options.xla_dump_to().empty()) {
     VLOG(3) << "  Dump path not set via xla_dump_to, skipping dump.";
     return absl::OkStatus();
