@@ -18,11 +18,14 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
+#include "absl/strings/match.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "llvm/BinaryFormat/ELF.h"
 #include "llvm/Support/TargetSelect.h"
 #include "xla/service/cpu/test_target_triple_helper.h"
 #include "xla/tsl/platform/statusor.h"
@@ -96,6 +99,28 @@ TEST_F(EmbeddedConstantBuffersTest, DoesNotPadBufferToPowerOfTwo) {
                                     absl::MakeSpan(&constant, 1)));
   EXPECT_GT(embedded_constant_buffers.object_file_data.size(), 2064);
   EXPECT_LT(embedded_constant_buffers.object_file_data.size(), 4096);
+}
+
+TEST_F(EmbeddedConstantBuffersTest, Riscv64DefaultAbiFlags) {
+  // The fixture only registers the host's LLVM target.
+  if (!absl::StartsWith(kTargetTripleForHost, "riscv64")) {
+    GTEST_SKIP() << "Requires a riscv64 host.";
+  }
+  ConstantToEmbed constant;
+  constant.symbol_prefix = "riscv_constant";
+  constant.SerializeIntoBuffer({1, 2, 3, 4});
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      EmbeddedConstantBuffers buffers,
+      CreateEmbeddedConstantBuffers(kTargetTripleForHost,
+                                    absl::MakeSpan(&constant, 1)));
+  ASSERT_GE(buffers.object_file_data.size(), sizeof(llvm::ELF::Elf64_Ehdr));
+  llvm::ELF::Elf64_Ehdr ehdr;
+  std::memcpy(&ehdr, buffers.object_file_data.data(), sizeof(ehdr));
+  EXPECT_EQ(ehdr.e_machine, llvm::ELF::EM_RISCV);
+  EXPECT_EQ(ehdr.e_flags & llvm::ELF::EF_RISCV_FLOAT_ABI,
+            llvm::ELF::EF_RISCV_FLOAT_ABI_DOUBLE);
+  EXPECT_NE(ehdr.e_flags & llvm::ELF::EF_RISCV_RVC, 0);
 }
 
 }  // namespace
