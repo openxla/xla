@@ -200,6 +200,7 @@ cc_library(
     deps = [
         ":library_matcher",
         "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
         "//xla/backends/cpu:custom_fusion_configs",
         "//xla/backends/cpu:ynn_support",
         "//xla/backends/cpu/codegen:target_machine_features",
