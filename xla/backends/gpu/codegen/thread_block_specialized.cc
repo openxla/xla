@@ -339,7 +339,8 @@ void FinalizePhasedSpec(NestedKernelSpec& spec) {
                        se::ThreadDim(max_threads, 1, 1), cluster_dims);
 }
 
-void FinalizeHorizontalSpec(NestedKernelSpec& spec) {
+void FinalizeHorizontalSpec(NestedKernelSpec& spec,
+                            uint64_t min_cluster_x = 1) {
   // Place clustered children first so each starts on a cluster boundary and
   // occupies a multiple of `cluster_x` CTAs, while non-clustered children pack
   // contiguously afterward without per-child padding.
@@ -353,8 +354,9 @@ void FinalizeHorizontalSpec(NestedKernelSpec& spec) {
     max_threads =
         std::max(max_threads, child.launch_dims.num_threads_per_block());
     if (child.launch_dims.cluster_dims().has_value()) {
-      cluster_x =
-          std::max(cluster_x.value_or(1), child.launch_dims.cluster_dims()->x);
+      cluster_x = std::max({cluster_x.value_or(1),
+                            child.launch_dims.cluster_dims()->x,
+                            min_cluster_x});
     }
   }
 
@@ -387,6 +389,36 @@ void FinalizeCompositeSpec(NestedKernelSpec& spec) {
       return;
     case NestedKernelSpec::Kind::kLeaf:
       LOG(FATAL) << "Unexpected leaf spec in FinalizeCompositeSpec.";
+  }
+}
+
+// Propagates the root kernel's launched cluster dimension down to all nested
+// clustered `kHorizontal` nodes and recomputes block allocations bottom-up so
+// every clustered descendant starts on a hardware cluster boundary and receives
+// full clusters of `launch_cluster_x` CTAs.
+void PropagateClusterDim(NestedKernelSpec& spec, uint64_t launch_cluster_x) {
+  if (launch_cluster_x <= 1 || !spec.launch_dims.cluster_dims().has_value()) {
+    return;
+  }
+  switch (spec.kind) {
+    case NestedKernelSpec::Kind::kLeaf:
+      return;
+    case NestedKernelSpec::Kind::kHorizontal:
+      for (NestedKernelSpec& child : spec.children) {
+        PropagateClusterDim(child, launch_cluster_x);
+      }
+      FinalizeHorizontalSpec(spec, launch_cluster_x);
+      return;
+    case NestedKernelSpec::Kind::kPhased:
+      for (NestedKernelSpec& child : spec.children) {
+        CHECK(!(child.kind == NestedKernelSpec::Kind::kHorizontal &&
+                child.launch_dims.cluster_dims().has_value() &&
+                child.children.size() > 1))
+            << "Horizontal fusion with clustered children cannot be nested "
+               "inside a phased block cluster.";
+        PropagateClusterDim(child, launch_cluster_x);
+      }
+      return;
   }
 }
 
@@ -600,6 +632,11 @@ NestedKernelSpec BuildNestedKernelSpec(const HloFusionAnalysis& analysis) {
   const uint64_t outer_max_threads = spec.launch_dims.num_threads_per_block();
   const uint64_t warp_size =
       static_cast<uint64_t>(analysis.device_info().threads_per_warp());
+  auto finalize_cluster_dims = [](NestedKernelSpec& root) {
+    if (root.launch_dims.cluster_dims().has_value()) {
+      PropagateClusterDim(root, root.launch_dims.cluster_dims()->x);
+    }
+  };
   if (std::optional<uint64_t> max_non_loop = FindMaxNonLoopThreads(spec);
       max_non_loop.has_value()) {
     uint64_t target_max_threads =
@@ -608,15 +645,18 @@ NestedKernelSpec BuildNestedKernelSpec(const HloFusionAnalysis& analysis) {
       NestedKernelSpec candidate = spec;
       if (TryRefineLoopSpecsForMaxThreads(candidate, target_max_threads,
                                           analysis.device_info())) {
+        finalize_cluster_dims(candidate);
         return candidate;
       }
       // `outer_max_threads` cannot exceed the default loop width here, so
       // scaling up is a no-op.
+      finalize_cluster_dims(spec);
       return spec;
     }
   }
   CHECK(TryRefineLoopSpecsForMaxThreads(spec, outer_max_threads,
                                         analysis.device_info()));
+  finalize_cluster_dims(spec);
   return spec;
 }
 
