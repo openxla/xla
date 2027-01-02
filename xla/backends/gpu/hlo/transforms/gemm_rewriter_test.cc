@@ -3612,16 +3612,15 @@ TEST_F(ParameterizedGemmRewriteTest, GemmTypeCombinationCheck) {
 
   if (IsRocm() ||
       HasCudaComputeCapability(se::CudaComputeCapability::Ampere())) {
-    // For compute capabilities before Ampere, we may do upcasting, so it
-    // would be impossible for this test to fail. That is why we only add these
-    // cases when the compute capability is at least Volta.
+    // Unsupported operand/output type combinations are rejected by
+    // IsCublasSupportedMatMul so OperandUpcaster/ResultCaster upcasts/casts
+    // them to supported GEMM types.
     std::vector<std::tuple<absl::string_view, absl::string_view, bool>>
         more_type_combinations = {
-            {"s8", "bf16", false},  {"s8", "f16", false},
-            {"s8", "f64", false},   {"s32", "f32", false},
-            {"s32", "f64", false},  {"f16", "bf16", false},
-            {"f16", "f64", false},  {"bf16", "f16", false},
-            {"bf16", "f64", false}, {"f32", "f64", false},
+            {"s8", "bf16", true}, {"s8", "f16", true},   {"s8", "f64", true},
+            {"s32", "f32", true}, {"s32", "f64", true},  {"f16", "bf16", true},
+            {"f16", "f64", true}, {"bf16", "f16", true}, {"bf16", "f64", true},
+            {"f32", "f64", true},
             // Not suported in hipblaslt
             // {"s8", "c64", false},
             // {"s8", "c128", false},
@@ -3648,13 +3647,19 @@ TEST_F(ParameterizedGemmRewriteTest, GemmTypeCombinationCheck) {
     absl::flat_hash_map<absl::string_view, absl::string_view> replacements;
     replacements["<<ABType>>"] = std::get<0>(type_combination);
     replacements["<<DType>>"] = std::get<1>(type_combination);
+    // Avoid TF32 precision loss when upcasting random large s32 inputs to f32.
+    replacements["<<Precision>>"] =
+        (std::get<0>(type_combination) == "s32" &&
+         std::get<1>(type_combination) == "f32")
+            ? ", operand_precision={highest,highest}"
+            : "";
     const char* hlo_template = R"(
   HloModule type_combo
 
   ENTRY type_combo {
     %parameter.1 = <<ABType>>[4,4]{1,0} parameter(0)
     %parameter.2 = <<ABType>>[4,4]{1,0} parameter(1)
-    ROOT %dot = <<DType>>[4,4] dot(%parameter.1, %parameter.2), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    ROOT %dot = <<DType>>[4,4] dot(%parameter.1, %parameter.2), lhs_contracting_dims={1}, rhs_contracting_dims={0}<<Precision>>
   }
     )";
     const auto hlo_text = absl::StrReplaceAll(hlo_template, replacements);
