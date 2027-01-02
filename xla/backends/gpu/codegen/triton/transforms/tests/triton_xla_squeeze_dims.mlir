@@ -414,3 +414,43 @@ func.func @push_squeeze_dims_up_through_mask(
   %1 = triton_xla.squeeze_dims %0 <axis = 1> : tensor<4x1x8xf32> -> tensor<4x8xf32>
   return %1 : tensor<4x8xf32>
 }
+
+// -----
+
+// CHECK-LABEL: func @push_squeeze_dims_up_through_if_with_intervening_use
+func.func @push_squeeze_dims_up_through_if_with_intervening_use(
+    %arg0: tensor<16xf32>, %arg1: tensor<4x1xf32>, %cond: i1
+) -> (tensor<16xf32>, tensor<4xf32>) {
+  // CHECK: %[[IF:.*]]:2 = scf.if %{{.*}} -> (tensor<16xf32>, tensor<4xf32>) {
+  // CHECK:   %[[SQUEEZE:.*]] = triton_xla.squeeze_dims
+  // CHECK:   scf.yield %arg0, %[[SQUEEZE]] : tensor<16xf32>, tensor<4xf32>
+  // CHECK: } else {
+  // CHECK:   %[[SQUEEZE2:.*]] = triton_xla.squeeze_dims
+  // CHECK:   scf.yield %arg0, %[[SQUEEZE2]] : tensor<16xf32>, tensor<4xf32>
+  // CHECK: }
+  // CHECK: %[[SUM:.*]] = arith.addf %[[IF]]#0, %arg0 : tensor<16xf32>
+  // CHECK-NOT: triton_xla.squeeze_dims
+  // CHECK: return %[[SUM]], %[[IF]]#1
+  %if:2 = scf.if %cond -> (tensor<16xf32>, tensor<4x1xf32>) {
+    scf.yield %arg0, %arg1 : tensor<16xf32>, tensor<4x1xf32>
+  } else {
+    scf.yield %arg0, %arg1 : tensor<16xf32>, tensor<4x1xf32>
+  }
+  %sum = arith.addf %if#0, %arg0 : tensor<16xf32>
+  %squeeze = triton_xla.squeeze_dims %if#1 <axis = 1>
+      : tensor<4x1xf32> -> tensor<4xf32>
+  return %sum, %squeeze : tensor<16xf32>, tensor<4xf32>
+}
+
+// -----
+
+// CHECK-LABEL: func @push_squeeze_dims_up_through_zero_bound_mask
+func.func @push_squeeze_dims_up_through_zero_bound_mask(
+    %arg0: tensor<4x1x8xf32>, %arg1: f32) -> tensor<4x8xf32> {
+  // CHECK-NOT: xtile.mask
+  // CHECK: %[[SPLAT:.*]] = tt.splat %arg1 : f32 -> tensor<4x8xf32>
+  // CHECK: return %[[SPLAT]] : tensor<4x8xf32>
+  %0 = xtile.mask %arg0 bounds [4, 0, 6], %arg1 : tensor<4x1x8xf32>
+  %1 = triton_xla.squeeze_dims %0 <axis = 1> : tensor<4x1x8xf32> -> tensor<4x8xf32>
+  return %1 : tensor<4x8xf32>
+}
