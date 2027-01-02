@@ -8277,5 +8277,72 @@ ENTRY main {
   }
 }
 
+// A bottom-root async-done must initialize resource_users_in_queue so
+// scheduling it does not underflow the counter to -1.
+TEST_F(LatencyHidingSchedulerTest,
+       RootAsyncDoneInitializesResourceUsersInQueue) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule root_async_done, is_scheduled=true, replica_count=2
+
+ENTRY main {
+  p0 = f32[16,64] parameter(0)
+  ag_s = (f32[16,64], f32[32,64]) all-gather-start(p0), dimensions={0}, replica_groups={{0,1}}
+  ROOT ag_d = f32[32,64] all-gather-done(ag_s)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseHloText(kHlo));
+  SchedulerConfig config = GetDefaultSchedConfig();
+  config.all_gather_overlap_limit = 1;
+  auto async_tracker = std::make_unique<AsyncTracker>(config);
+  auto scheduling_context = std::make_shared<const SchedulingContext>(
+      hlo_module.get(), std::make_unique<ApproximateLatencyEstimator>(),
+      std::move(async_tracker), &alias_info_, ShapeSizeBytes);
+  auto scheduler_core =
+      std::make_shared<DefaultSchedulerCore>(scheduling_context, config);
+  LatencyHidingScheduler scheduler(scheduling_context, scheduler_core);
+  ASSERT_OK(scheduler.Run(hlo_module.get()));
+  auto state = std::dynamic_pointer_cast<DefaultSchedulerCore::SchedulingState>(
+      scheduler_core->GetSchedulingState());
+  ASSERT_NE(state, nullptr);
+  EXPECT_EQ(state->resource_users_in_queue[ResourceTypeToIndex(
+                ResourceType::kAllGather)],
+            0);
+}
+
+// An annotated bottom-root NOP (e.g. ROOT bitcast) must enter ready_set
+// rather than nop_set so ScheduleAnnotation finds and schedules the group.
+TEST_F(LatencyHidingSchedulerTest, AnnotatedRootNopIsNotBypassedViaNopSet) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule annotated_root_nop, is_scheduled=true, replica_count=2
+
+ENTRY main {
+  p0 = f32[16,64] parameter(0)
+  ag_s = (f32[16,64], f32[32,64]) all-gather-start(p0), dimensions={0}, replica_groups={{0,1}}, frontend_attributes={_scheduling_group_id="0"}
+  ag_d = f32[32,64] all-gather-done(ag_s), frontend_attributes={_scheduling_group_id="0"}
+  ROOT b = f32[2048] bitcast(ag_d), frontend_attributes={_scheduling_group_id="0"}
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseHloText(kHlo));
+  SchedulerConfig config = GetDefaultSchedConfig();
+  auto async_tracker = std::make_unique<AsyncTracker>(config);
+  auto scheduling_context = std::make_shared<const SchedulingContext>(
+      hlo_module.get(), std::make_unique<ApproximateLatencyEstimator>(),
+      std::move(async_tracker), &alias_info_, ShapeSizeBytes);
+  auto scheduler_core =
+      std::make_shared<DefaultSchedulerCore>(scheduling_context, config);
+  LatencyHidingScheduler scheduler(scheduling_context, scheduler_core);
+  ASSERT_OK(scheduler.Run(hlo_module.get()));
+  auto state = std::dynamic_pointer_cast<DefaultSchedulerCore::SchedulingState>(
+      scheduler_core->GetSchedulingState());
+  ASSERT_NE(state, nullptr);
+  // If ROOT bitcast was bypassed via nop_set, ScheduleAnnotation cleared
+  // annotation 0 for all remaining instructions in the group.
+  const HloInstruction* ag_d =
+      hlo_module->entry_computation()->GetInstructionWithName("ag_d");
+  EXPECT_EQ(state->sched_graph->GetNode(ag_d).GetAnnotation(), 0);
+}
+
 }  // namespace
 }  // namespace xla
