@@ -251,3 +251,18 @@ func.func @do_not_normalize_non_permutation_insert_tile(
     : tensor<4x8xf32> -> memref<4x8xf32, strided<[16, 1]>>
   return
 }
+
+// CHECK-LABEL: func @normalize_insert_tile_layout_preserves_upper_bounds
+func.func @normalize_insert_tile_layout_preserves_upper_bounds(
+  %tile: tensor<16x32xf32>,
+  %out: memref<64x128xf32, #xtile.layout<[0, 1]>>,
+  %off0: index, %off1: index, %ub0: index, %ub1: index) {
+  // CHECK: %[[TR_OUT:.*]] = memref.transpose %arg1
+  // CHECK-SAME: to memref<128x64xf32, strided<[64, 1]>>
+  // CHECK: %[[TR_SRC:.*]] = tt.trans %arg0 {order = array<i32: 1, 0>} : tensor<16x32xf32> -> tensor<32x16xf32>
+  // CHECK: xtile.insert %[[TR_SRC]] into %[[TR_OUT]][%arg3, %arg2] [32, 16] [1, 1] upper_bounds[%arg5, %arg4]
+  xtile.insert %tile into %out[%off0, %off1][16, 32][1, 1]
+    upper_bounds[%ub0, %ub1]
+    : tensor<16x32xf32> -> memref<64x128xf32, #xtile.layout<[0, 1]>>
+  return
+}
