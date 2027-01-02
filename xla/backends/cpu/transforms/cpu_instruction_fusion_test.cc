@@ -1579,5 +1579,63 @@ TEST_F(InstructionFusionTest, LoopFusionOperandBudgetRejectsMalformedValue) {
               absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
+TEST_F(InstructionFusionTest, CapsCrossFusionProducerDuplicationOnDeepChain) {
+  constexpr int kChainLength = 30;
+  std::string params = "  %p0 = f32[16] parameter(0)\n";
+  std::string body;
+  std::string exps;
+  std::string prev = "%p0";
+  for (int i = 1; i < kChainLength; ++i) {
+    absl::StrAppend(&params, "  %p", i, " = f32[16] parameter(", i, ")\n");
+    absl::StrAppend(&body, "  %m", i, " = f32[16] maximum(", prev, ", %p", i,
+                    ")\n");
+    absl::StrAppend(&body, "  %e", i, " = f32[16] exponential(%m", i, ")\n");
+    if (!exps.empty()) {
+      absl::StrAppend(&exps, ", ");
+    }
+    absl::StrAppend(&exps, "%e", i);
+    prev = absl::StrCat("%m", i);
+  }
+  std::string hlo = absl::StrCat("HloModule module\n\nENTRY main {\n", params,
+                                 body, "  ROOT %out = tuple(", exps, ")\n}\n");
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       CpuInstructionFusion(&alias_info_).Run(module.get()));
+  EXPECT_TRUE(changed);
+
+  int64_t maximum_count = 0;
+  for (const HloComputation* computation : module->computations()) {
+    for (const HloInstruction* instr : computation->instructions()) {
+      if (instr->opcode() == HloOpcode::kMaximum) {
+        ++maximum_count;
+      }
+    }
+  }
+  // Linear in chain length (at most 5 copies per link), not quadratic (435).
+  EXPECT_LE(maximum_count, 5 * (kChainLength - 1));
+}
+
+TEST_F(InstructionFusionTest, StillFusesSmallFanoutAcrossFusions) {
+  absl::string_view module_string = R"(
+HloModule module
+
+ENTRY main {
+  %p0 = f32[16] parameter(0)
+  %p1 = f32[16] parameter(1)
+  %m = f32[16] maximum(%p0, %p1)
+  %e0 = f32[16] exponential(%m)
+  %e1 = f32[16] exponential(%m)
+  %e2 = f32[16] exponential(%m)
+  ROOT %out = tuple(%e0, %e1, %e2)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(module_string));
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       CpuInstructionFusion(&alias_info_).Run(module.get()));
+  EXPECT_TRUE(changed);
+  EXPECT_FALSE(EntryHasStandaloneOp(*module, HloOpcode::kMaximum));
+}
+
 }  // namespace
 }  // namespace xla::cpu
