@@ -92,6 +92,7 @@ bool IsSupportedFusionOpcode(HloOpcode opcode) {
     case HloOpcode::kAnd:
     case HloOpcode::kOr:
     case HloOpcode::kXor:
+    case HloOpcode::kShiftLeft:
 
     // Ternary elementwise operations.
     case HloOpcode::kSelect:
@@ -254,6 +255,16 @@ CodegenDecision IsInstructionSupportedForFusion(const HloInstruction& instr) {
       if (!instr.shape().dimensions().empty()) {
         return CodegenDecision::Forbid(
             absl::StrCat("Unsupported non-scalar constant: ", instr.name()));
+      }
+      break;
+    }
+
+    case HloOpcode::kShiftLeft: {
+      // defined only on integer types.
+      PrimitiveType element_type = instr.shape().element_type();
+      if (!primitive_util::IsIntegralType(element_type)) {
+        return CodegenDecision::Forbid(absl::StrCat(
+            "Unsupported type for shift-left operation: ", instr.name()));
       }
       break;
     }
