@@ -122,15 +122,31 @@ PLUGIN_Profiler_Error* PLUGIN_Profiler_CollectData(
 PLUGIN_Profiler_Error* PLUGIN_Profiler_Consume(
     PLUGIN_Profiler_Consume_Args* args) {
   VLOG(1) << "Consuming data from profiler";
-  if (args == nullptr || args->profiler == nullptr) {
+  if (args == nullptr) {
+    return nullptr;
+  }
+  const bool has_estimated_size_bytes =
+      args->struct_size >=
+      PROFILER_STRUCT_SIZE(PLUGIN_Profiler_Consume_Args, estimated_size_bytes);
+  if (has_estimated_size_bytes) {
+    args->estimated_size_bytes = 0;
+  }
+  if (args->profiler == nullptr) {
     return nullptr;
   }
   auto status_or_result = args->profiler->impl->Consume();
   if (!status_or_result.ok()) {
     PLUGIN_PROFILER_RETURN_IF_ERROR(status_or_result.status());
   }
+  if (!status_or_result->data.has_value()) {
+    args->result = nullptr;
+    return nullptr;
+  }
   auto res = std::make_unique<PLUGIN_Profiler_ConsumeResult>();
   res->consume_result = std::move(status_or_result.value());
+  if (has_estimated_size_bytes) {
+    args->estimated_size_bytes = res->consume_result.estimated_size_bytes;
+  }
   args->result = res.release();
   return nullptr;
 }
@@ -150,9 +166,13 @@ PLUGIN_Profiler_Error* PLUGIN_Profiler_Serialize(
       args->consume_result == nullptr) {
     return nullptr;
   }
+  tsl::profiler::ConsumeResult consumed =
+      std::move(args->consume_result->consume_result);
+  args->consume_result->consume_result = tsl::profiler::ConsumeResult{};
+
   tensorflow::profiler::XSpace space;
-  PLUGIN_PROFILER_RETURN_IF_ERROR(args->profiler->impl->Serialize(
-      std::move(args->consume_result->consume_result.data), &space));
+  PLUGIN_PROFILER_RETURN_IF_ERROR(
+      args->profiler->impl->Serialize(std::move(consumed.data), &space));
 
   const size_t profiler_data_size = space.ByteSizeLong();
   args->consume_result->buffer =

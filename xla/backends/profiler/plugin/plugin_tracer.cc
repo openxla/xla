@@ -15,12 +15,10 @@ limitations under the License.
 #include "xla/backends/profiler/plugin/plugin_tracer.h"
 
 #include <any>
-#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
 #include <utility>
-#include <vector>
 
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"
@@ -173,7 +171,6 @@ absl::Status PluginTracer::CollectData(XSpace* space) {
   RETURN_STATUS_IF_PLUGIN_PROFILER_ERROR(
       tsl::NoCfiCall(profiler_api_->collect_data, &args), profiler_api_);
   if (args.buffer_size_in_bytes > 0) {
-    std::vector<uint8_t> buffer(args.buffer_size_in_bytes);
     XSpace xspace;
     xspace.ParseFromArray(args.buffer, args.buffer_size_in_bytes);
     for (XPlane& tpu_plane : *xspace.mutable_planes()) {
@@ -192,10 +189,9 @@ absl::StatusOr<tsl::profiler::ConsumeResult> PluginTracer::Consume() {
       !profiler_api_->consume) {
     return absl::UnimplementedError("consume not implemented by plugin");
   }
-  PLUGIN_Profiler_Consume_Args args;
+  PLUGIN_Profiler_Consume_Args args{};
   args.struct_size = PLUGIN_Profiler_Consume_Args_STRUCT_SIZE;
   args.profiler = profiler_;
-  args.result = nullptr;
 
   PLUGIN_Profiler_Error* error = tsl::NoCfiCall(profiler_api_->consume, &args);
   if (error != nullptr) {
@@ -203,6 +199,10 @@ absl::StatusOr<tsl::profiler::ConsumeResult> PluginTracer::Consume() {
                     std::function<void(PLUGIN_Profiler_Error*)>>
         error_ptr(error, MakeErrorDeleter(profiler_api_));
     return PluginProfilerErrorToStatus(error_ptr.get(), profiler_api_);
+  }
+
+  if (args.result == nullptr) {
+    return tsl::profiler::ConsumeResult{};
   }
 
   // To support std::any, we wrap the raw pointer inside a shared_ptr with a
@@ -221,6 +221,7 @@ absl::StatusOr<tsl::profiler::ConsumeResult> PluginTracer::Consume() {
 
   tsl::profiler::ConsumeResult result;
   result.data = std::move(handle);
+  result.estimated_size_bytes = args.estimated_size_bytes;
   return result;
 }
 
@@ -236,8 +237,10 @@ absl::Status PluginTracer::Serialize(std::any data,
     return absl::InvalidArgumentError(
         "Invalid data type passed to PluginTracer::Serialize");
   }
-  auto handle =
-      std::any_cast<std::shared_ptr<PLUGIN_Profiler_ConsumeResult>>(data);
+  std::shared_ptr<PLUGIN_Profiler_ConsumeResult> handle =
+      std::any_cast<std::shared_ptr<PLUGIN_Profiler_ConsumeResult>>(
+          std::move(data));
+  data.reset();
 
   PLUGIN_Profiler_Serialize_Args args;
   args.struct_size = PLUGIN_Profiler_Serialize_Args_STRUCT_SIZE;
@@ -249,6 +252,7 @@ absl::Status PluginTracer::Serialize(std::any data,
   PLUGIN_Profiler_Error* error =
       tsl::NoCfiCall(profiler_api_->serialize, &args);
   if (error != nullptr) {
+    handle.reset();
     std::unique_ptr<PLUGIN_Profiler_Error,
                     std::function<void(PLUGIN_Profiler_Error*)>>
         error_ptr(error, MakeErrorDeleter(profiler_api_));
@@ -257,19 +261,22 @@ absl::Status PluginTracer::Serialize(std::any data,
 
   if (args.serialized_bytes && args.serialized_size > 0) {
     tensorflow::profiler::XSpace plugin_space;
-    if (plugin_space.ParseFromArray(args.serialized_bytes,
-                                    args.serialized_size)) {
-      for (tensorflow::profiler::XPlane& tpu_plane :
-           *plugin_space.mutable_planes()) {
-        tensorflow::profiler::XPlane* plane = space->add_planes();
-        plane->Swap(&tpu_plane);
-      }
-      space->mutable_errors()->MergeFrom(plugin_space.errors());
-      space->mutable_warnings()->MergeFrom(plugin_space.warnings());
-    } else {
+    const bool parsed = plugin_space.ParseFromArray(args.serialized_bytes,
+                                                    args.serialized_size);
+    handle.reset();
+    if (!parsed) {
       return absl::InternalError(
           "Failed to parse XSpace from plugin serialized bytes");
     }
+    for (tensorflow::profiler::XPlane& tpu_plane :
+         *plugin_space.mutable_planes()) {
+      tensorflow::profiler::XPlane* plane = space->add_planes();
+      plane->Swap(&tpu_plane);
+    }
+    space->mutable_errors()->MergeFrom(plugin_space.errors());
+    space->mutable_warnings()->MergeFrom(plugin_space.warnings());
+  } else {
+    handle.reset();
   }
 
   return absl::OkStatus();
