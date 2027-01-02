@@ -1908,7 +1908,8 @@ GetOutputInfo(const HloModule& hlo_module, const BufferAssignment& assignment) {
         CHECK_EQ(1, sources.values().size());
         HloInstruction* src_hlo = sources.values()[0]->instruction();
 
-        GpuExecutable::OutputInfo& info = info_slot->emplace();
+        GpuExecutable::OutputInfo& info =
+            info_slot->emplace(GpuExecutable::OutputInfo{});
         info.passthrough = src_hlo->opcode() == HloOpcode::kParameter;
         ABSL_ASSIGN_OR_RETURN(
             const BufferAllocation::Slice slice,
