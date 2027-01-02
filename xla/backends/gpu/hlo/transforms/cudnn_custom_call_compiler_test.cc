@@ -26,7 +26,9 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
+#include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
@@ -909,6 +911,76 @@ TEST_F(CuDnnCustomCallCompilerTest,
   EXPECT_THAT(RunCompiler(module.get()),
               StatusIs(absl::StatusCode::kInternal,
                        HasSubstr("Input datatypes do not match.")));
+}
+
+TEST_F(CuDnnCustomCallCompilerTest,
+       BackwardFmhaZeroQueryLengthReplacedWithZeros) {
+  constexpr char kZeroQConfig[] = R"({
+    "cudnn_fmha_backend_config": {
+      "fmha_scale": 1.0,
+      "dropout_rate": 0.0,
+      "intermediate_tensor_shape": {
+        "element_type": "F16",
+        "dimensions": ["1", "4", "0", "8"],
+        "layout": {"minor_to_major": ["3", "2", "1", "0"]},
+        "is_dynamic_dimension": [false, false, false, false]
+      },
+      "bmm1_grad_gemm1_dot_dimension_numbers": {
+        "lhs_contracting_dimensions": ["2"],
+        "rhs_contracting_dimensions": ["2"],
+        "lhs_batch_dimensions": ["0", "1"],
+        "rhs_batch_dimensions": ["0", "1"]
+      },
+      "bmm1_grad_gemm2_dot_dimension_numbers": {
+        "lhs_contracting_dimensions": ["3"],
+        "rhs_contracting_dimensions": ["2"],
+        "lhs_batch_dimensions": ["0", "1"],
+        "rhs_batch_dimensions": ["0", "1"]
+      },
+      "bmm2_grad_gemm1_dot_dimension_numbers": {
+        "lhs_contracting_dimensions": ["2"],
+        "rhs_contracting_dimensions": ["2"],
+        "lhs_batch_dimensions": ["0", "1"],
+        "rhs_batch_dimensions": ["0", "1"]
+      },
+      "bmm2_grad_gemm2_dot_dimension_numbers": {
+        "lhs_contracting_dimensions": ["3"],
+        "rhs_contracting_dimensions": ["3"],
+        "lhs_batch_dimensions": ["0", "1"],
+        "rhs_batch_dimensions": ["0", "1"]
+      },
+      "mask_type": "NO_MASK",
+      "max_seg_per_batch": 1
+    }
+  })";
+  std::string hlo = R"hlo(
+    HloModule m
+    ENTRY main {
+      q = f16[1,4,0,32]{3,2,1,0} parameter(0)
+      k = f16[1,4,8,32]{3,2,1,0} parameter(1)
+      v = f16[1,4,8,32]{3,2,1,0} parameter(2)
+      p = f32[1,4,0]{2,1,0} parameter(3)
+      do = f16[1,4,0,32]{3,2,1,0} parameter(4)
+      o = f16[1,4,0,32]{3,2,1,0} parameter(5)
+      ROOT fmha-bwd = (f16[1,4,0,32]{3,2,1,0}, f16[1,4,8,32]{3,2,1,0},
+                       f16[1,4,8,32]{3,2,1,0}, u8[0]{0})
+        custom-call(q, k, v, p, do, o),
+        custom_call_target="__cudnn$fmhaSoftmaxBackward",
+        backend_config=CONFIG
+    }
+  )hlo";
+  hlo.replace(hlo.find("CONFIG"), 6, kZeroQConfig);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunCompiler(module.get()));
+  EXPECT_TRUE(changed);
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_EQ(root->opcode(), HloOpcode::kTuple);
+  ASSERT_EQ(root->operand_count(), 4);
+  EXPECT_EQ(root->operand(0)->opcode(), HloOpcode::kConstant);
+  EXPECT_EQ(root->operand(1)->opcode(), HloOpcode::kFusion);
+  EXPECT_EQ(root->operand(2)->opcode(), HloOpcode::kFusion);
+  EXPECT_EQ(root->operand(3)->opcode(), HloOpcode::kConstant);
 }
 
 }  // namespace

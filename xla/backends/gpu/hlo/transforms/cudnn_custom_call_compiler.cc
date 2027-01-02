@@ -43,6 +43,8 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/literal.h"
+#include "xla/literal_util.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -636,10 +638,119 @@ class CuDnnCustomCallVisitor : public DfsHloRewriteVisitor {
     shape->mutable_tuple_shapes()->back().set_dimensions(0, workspace_size);
   }
 
+  bool HasZeroSizedBackwardFMHAOperand(
+      const HloCustomCallInstruction& custom_call) const {
+    if (!custom_call.shape().IsTuple()) {
+      return false;
+    }
+    if (IsBwdCustomCallTofMHA(custom_call)) {
+      if (custom_call.operand_count() < 6) {
+        return false;
+      }
+      auto gpu_config =
+          custom_call.backend_config<xla::gpu::GpuBackendConfig>();
+      auto kind = GetCudnnfMHAKind(&custom_call);
+      if (!gpu_config.ok() || !kind.ok()) {
+        return false;
+      }
+      const xla::gpu::CudnnfMHABackendConfig& config =
+          gpu_config->cudnn_fmha_backend_config();
+      const bool has_bias =
+          *kind == CudnnfMHAKind::kBackwardScaleBiasSoftmax ||
+          *kind == CudnnfMHAKind::kBackwardScaleBiasSoftmaxDropout;
+      const int max_seg_per_batch = config.max_seg_per_batch();
+      const bool has_seqlen =
+          config.mask_type() == xla::gpu::CudnnfMHABackendConfig::PADDING ||
+          config.mask_type() ==
+              xla::gpu::CudnnfMHABackendConfig::PADDING_CAUSAL ||
+          max_seg_per_batch > 1;
+      const bool has_offsets = max_seg_per_batch > 1;
+      int64_t expected_operand_count =
+          6 + (has_bias ? 1 : 0) + (has_seqlen ? 2 : 0) + (has_offsets ? 2 : 0);
+      if (custom_call.called_computations().empty()) {
+        if (custom_call.operand_count() != expected_operand_count) {
+          return false;
+        }
+      } else if (custom_call.operand_count() < expected_operand_count) {
+        return false;
+      }
+      const int64_t output_tuple_size =
+          static_cast<int64_t>(custom_call.shape().tuple_shapes().size());
+      if (output_tuple_size != 4 && !(has_bias && output_tuple_size == 5)) {
+        return false;
+      }
+      for (int idx : {0, 1, 2, 4, 5}) {
+        if (ShapeUtil::IsZeroElementArray(custom_call.operand(idx)->shape())) {
+          return true;
+        }
+      }
+      auto p_shape = Shape::FromProto(config.intermediate_tensor_shape());
+      return p_shape.ok() && ShapeUtil::IsZeroElementArray(*p_shape);
+    }
+    if (IsBwdCustomCallTofMHAF8(custom_call)) {
+      if (custom_call.operand_count() < 5 ||
+          custom_call.shape().tuple_shapes().size() != 8) {
+        return false;
+      }
+      for (int idx : {0, 1, 2, 3, 4}) {
+        if (ShapeUtil::IsZeroElementArray(custom_call.operand(idx)->shape())) {
+          return true;
+        }
+      }
+      auto gpu_config =
+          custom_call.backend_config<xla::gpu::GpuBackendConfig>();
+      if (gpu_config.ok()) {
+        auto p_shape = Shape::FromProto(gpu_config->cudnn_fmha_backend_config()
+                                            .intermediate_tensor_shape());
+        if (p_shape.ok() && ShapeUtil::IsZeroElementArray(*p_shape)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  absl::Status ReplaceWithZeroTuple(HloInstruction* hlo) {
+    HloComputation* parent = hlo->parent();
+    HloModule* module = hlo->GetModule();
+    std::vector<HloInstruction*> tuple_elements;
+    tuple_elements.reserve(hlo->shape().tuple_shapes().size());
+    for (int64_t i = 0; i < hlo->shape().tuple_shapes().size(); ++i) {
+      const Shape& elem_shape = hlo->shape().tuple_shapes(i);
+      if (ShapeUtil::IsZeroElementArray(elem_shape) ||
+          ShapeUtil::IsScalar(elem_shape)) {
+        tuple_elements.push_back(
+            parent->AddInstruction(HloInstruction::CreateConstant(
+                Literal::CreateFromShape(elem_shape))));
+      } else {
+        HloComputation::Builder builder(absl::StrCat(hlo->name(), "_zero_", i));
+        HloInstruction* zero =
+            builder.AddInstruction(HloInstruction::CreateConstant(
+                LiteralUtil::Zero(elem_shape.element_type())));
+        builder.AddInstruction(
+            HloInstruction::CreateBroadcast(elem_shape, zero, {}));
+        HloComputation* fusion_comp =
+            module->AddEmbeddedComputation(builder.Build());
+        tuple_elements.push_back(
+            parent->AddInstruction(HloInstruction::CreateFusion(
+                elem_shape, HloInstruction::FusionKind::kLoop, {},
+                fusion_comp)));
+      }
+    }
+    return ReplaceWithNewInstruction(
+        hlo, HloInstruction::CreateTuple(tuple_elements));
+  }
+
   absl::Status HandleCustomCall(HloInstruction* hlo) override {
     if (!IsCustomCallTofMHA(*hlo) && !IsCustomCallTofMHAF8(*hlo) &&
         !IsCustomCallToBlockScaledDot(*hlo)) {
       return absl::OkStatus();
+    }
+
+    if (auto* custom_call = DynCast<HloCustomCallInstruction>(hlo);
+        custom_call != nullptr &&
+        HasZeroSizedBackwardFMHAOperand(*custom_call)) {
+      return ReplaceWithZeroTuple(hlo);
     }
 
     ABSL_ASSIGN_OR_RETURN(const std::string fingerprint_without_workspace,

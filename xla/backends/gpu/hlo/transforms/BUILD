@@ -1475,6 +1475,8 @@ cc_library(
     ],
     deps = [
         ":block_scaling_rewriter",
+        "//xla:literal",
+        "//xla:literal_util",
         "//xla:shape_util",
         "//xla:status_macros",
         "//xla:util",
