@@ -175,22 +175,25 @@ class TilingSpace {
   };
 
   // `anchor` must be null for multi-root fusions with independent outputs, and
-  // otherwise null or a root in `fusion.GetRoots()` (not a `kTuple`
-  // instruction; for `kTuple` roots, pass the unwrapped operand
-  // `tuple->operand(i)`).
-  // TODO(b/599284276): Use `anchor` to seed the tiling space instead of only
-  // validating it.
+  // otherwise null or any instruction in `fusion` with an array shape or a
+  // supported multi-result operation (such as `reduce`), excluding `kTuple`
+  // (pass `tuple->operand(i)` instead). In a multi-root fusion, an anchor
+  // requires the `multi_output` option (except a root anchor with the existing
+  // same-shape flag on), and seeding from `anchor` sets `anchor_tile()` while
+  // leaving `tiled_roots()` empty. Operations between the anchor and a root
+  // that look up dimensions from users (scan, scatter, reduce-scatter,
+  // two-shot all-gather) return `Unimplemented`.
   static absl::StatusOr<std::unique_ptr<TilingSpace>> Create(
       const HloFusionAdaptor& fusion, SymbolicExprContext* ctx,
       const HloInstruction* absl_nullable anchor = nullptr);
 
   // Creates an independent deep copy of the TilingSpace, with all internal
-  // pointer maps and root tiles re-bound to the new instance.
+  // pointer maps, root tiles, and anchor tile re-bound to the new instance.
   //
   // If `target_context` is null or matches this space's context, the copy
-  // shares this space's context and symbolic expressions. Otherwise, the root
-  // tiles are rebuilt in `target_context`, so that the copy is fully
-  // independent of this space's context and can be tiled concurrently with it.
+  // shares this space's context and symbolic expressions. Otherwise, the tiles
+  // are rebuilt in `target_context`, so that the copy is fully independent of
+  // this space's context and can be tiled concurrently with it.
   //
   // REQUIRES: IsSymbolic() if `target_context` is a different context.
   std::unique_ptr<TilingSpace> Clone(
@@ -293,6 +296,15 @@ class TilingSpace {
 
   llvm::ArrayRef<OpTile> tiled_roots() const { return tiled_roots_; }
 
+  struct AnchorTile {
+    const HloInstruction* instruction;
+    OpTile tile;
+  };
+  // Set when the dimensions are seeded from the anchor instead of the fusion
+  // roots. `tiled_roots()` is then empty.
+  // TODO(b/599286037): Propagate the anchor tile to the fusion roots.
+  const std::optional<AnchorTile>& anchor_tile() const { return anchor_tile_; }
+
   int64_t num_dimensions() const { return dimensions_.size(); }
   int64_t num_parallel_dimensions() const;
   int64_t num_sequential_dimensions() const;
@@ -372,9 +384,9 @@ class TilingSpace {
 
  private:
   absl::Status InitializeDimensions(
-      absl::Span<const HloInstructionAdaptor> roots);
+      absl::Span<const HloInstructionAdaptor> roots, bool is_in_place_dus);
   absl::Status InitializeDimensionsForSameShapeMultiOutputFusion(
-      absl::Span<const HloInstructionAdaptor> roots);
+      absl::Span<const HloInstructionAdaptor> roots, bool is_in_place_dus);
 
   void ProcessDotLike(const HloInstruction& hlo);
   void ProcessReduce(const HloInstruction& hlo);
@@ -435,6 +447,10 @@ class TilingSpace {
   // For tuple roots, there will be one tile per tuple element. Otherwise,
   // there will be only one symbolic tile.
   llvm::SmallVector<OpTile, 2> tiled_roots_;
+
+  // Symbolic tile for the anchor instruction when dimensions are seeded from
+  // `anchor` instead of the fusion roots.
+  std::optional<AnchorTile> anchor_tile_;
 
   // Conjunction of independent `ConstraintExpression`s for tile sizes.
   // Storing a conjunction of `ConstraintExpression`s avoids the exponential

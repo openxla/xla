@@ -1811,6 +1811,82 @@ ENTRY entry {
 }
 
 TEST_F(GetTileTilingSpaceConcreteSizesTest,
+       TileFusionFromBlockParametersTilingConfigUnequalMultiOutput) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"hlo(
+f {
+  p0 = f32[64,128] parameter(0)
+  neg = f32[64,128] negate(p0)
+  sl = f32[64,64] slice(neg), slice={[0:64], [0:64]}
+  ROOT t = (f32[64,128], f32[64,64]) tuple(neg, sl)
+}
+ENTRY entry {
+  p0 = f32[64,128] parameter(0)
+  ROOT fusion = (f32[64,128], f32[64,64]) fusion(p0), kind=kCustom, calls=f
+})hlo"));
+  auto& opts = module->mutable_config().mutable_debug_options();
+  opts.add_xla_experimental_tiling_options(
+      DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG);
+  opts.add_xla_experimental_tiling_options(
+      DebugOptions::EXPERIMENTAL_TILING_OPTION_MULTI_OUTPUT);
+  auto adaptor = HloFusionAdaptor::ForInstruction(
+      module->entry_computation()->root_instruction());
+  BlockLevelParameters params;
+  params.tiling = ParseTextProtoOrDie(R"pb(anchors {
+                                             instruction: "root@0"
+                                             output: [ 8, 16 ]
+                                           })pb");
+  EXPECT_THAT(
+      TileFusionFromBlockParameters(
+          *adaptor, params,
+          /*enable_same_shape_multi_output_fusion=*/false, &mlir_context_),
+      StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("no root tiles")));
+}
+
+TEST_F(GetTileTilingSpaceConcreteSizesTest,
+       TileFusionFromBlockParametersRejectsUnsupportedAnchorBelowScan) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"hlo(
+body {
+  in_elem = f32[4] parameter(0)
+  carry = f32[4,2] parameter(1)
+  ROOT t = (f32[4], f32[4,2]) tuple(in_elem, carry)
+}
+
+f {
+  p0 = f32[4,16] parameter(0)
+  init = f32[4,2] parameter(1)
+  scan = (f32[4,16], f32[4,2]) scan(p0, init), dimensions={1},
+    num_carries=1, is_associative=false, to_apply=body
+  gte = f32[4,16] get-tuple-element(scan), index=0
+  ROOT neg = f32[4,16] negate(gte)
+}
+
+ENTRY entry {
+  p0 = f32[4,16] parameter(0)
+  init = f32[4,2] parameter(1)
+  ROOT fusion = f32[4,16] fusion(p0, init), kind=kCustom, calls=f
+})hlo"));
+  module->mutable_config()
+      .mutable_debug_options()
+      .add_xla_experimental_tiling_options(
+          DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG);
+  auto adaptor = HloFusionAdaptor::ForInstruction(
+      module->entry_computation()->root_instruction());
+  BlockLevelParameters params;
+  params.tiling = ParseTextProtoOrDie(R"pb(
+    anchors {
+      instruction: "param.0"
+      output: [ 4, 8 ]
+    }
+  )pb");
+  EXPECT_THAT(
+      TileFusionFromBlockParameters(
+          *adaptor, params,
+          /*enable_same_shape_multi_output_fusion=*/false, &mlir_context_),
+      StatusIs(absl::StatusCode::kUnimplemented,
+               HasSubstr("Sizing anchor 'param.0' is not supported")));
+}
+
+TEST_F(GetTileTilingSpaceConcreteSizesTest,
        TileFusionFromBlockParametersTilingConfigVariadicCollective) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseAndReturnVerifiedModule(R"hlo(

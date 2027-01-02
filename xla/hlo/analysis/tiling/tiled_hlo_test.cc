@@ -3263,5 +3263,25 @@ TEST_F(TileAnalysisTestBase, ScatterKeepsOperandProducerInsideRegion) {
   )"),
               IsOkAndHolds(true));
 }
+
+TEST_F(TileAnalysisTestBase, TileReturnsUnimplementedForInternalAnchor) {
+  HloInstruction* fusion = ParseAndGetRoot(R"hlo(
+    f {
+      p0 = f32[16,32] parameter(0)
+      neg = f32[16,32] negate(p0)
+      ROOT tr = f32[32,16] transpose(neg), dimensions={1,0}
+    }
+    ENTRY e {
+      p0 = f32[16,32] parameter(0)
+      ROOT fusion = f32[32,16] fusion(p0), kind=kCustom, calls=f
+    })hlo");
+  auto adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(
+      auto space, TilingSpace::Create(*adaptor, &symbolic_expr_context_,
+                                      FindInstruction(module_.get(), "neg")));
+  EXPECT_THAT(
+      TiledHloComputation::Tile(*adaptor, std::move(space)),
+      StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("no root tiles")));
+}
 }  // namespace
 }  // namespace xla
