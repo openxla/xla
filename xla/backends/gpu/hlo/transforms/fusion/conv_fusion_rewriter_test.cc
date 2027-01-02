@@ -226,17 +226,77 @@ TEST_F(ConvFusionRewriterUnitTest, MismatchedConvertSourceTypesNotFused) {
     HloModule Test
 
     ENTRY Test {
-      input_f8e4m3 = f8e4m3fn[1,17,9,9] parameter(0)
-      input_f16 = f16[1,17,9,9] convert(input_f8e4m3)
+      input_f8e4m3 = f8e4m3fn[1,9,9,17] parameter(0)
+      input_f16 = f16[1,9,9,17] convert(input_f8e4m3)
       filter_f8e5m2 = f8e5m2[3,3,17,32] parameter(1)
       filter_f16 = f16[3,3,17,32] convert(filter_f8e5m2)
-      ROOT conv = f16[1,32,9,9] convolution(input_f16, filter_f16),
+      ROOT conv = f16[1,9,9,32] convolution(input_f16, filter_f16),
                     window={size=3x3 pad=1_1x1_1},
-                    dim_labels=bf01_01io->bf01
+                    dim_labels=b01f_01io->b01f
     })",
       m::Fusion(m::Convert(m::Parameter(0)), m::Convert(m::Parameter(1)))
           .WithFusionKind(HloInstruction::FusionKind::kCustom)
-          .WithShape(F16, {1, 32, 9, 9}));
+          .WithShape(F16, {1, 9, 9, 32}));
+}
+
+TEST_F(ConvFusionRewriterUnitTest, Fp8ConvertPrologueFusedOnlyInNHWC) {
+  se::DeviceDescription ada_device;
+  ada_device.set_gpu_compute_capability(se::CudaComputeCapability(8, 9));
+
+  RunAndMatch(
+      R"(
+    HloModule Test
+
+    ENTRY Test {
+      input_f8 = f8e4m3fn[1,9,9,17] parameter(0)
+      input_f32 = f32[1,9,9,17] convert(input_f8)
+      filter_f8 = f8e4m3fn[3,3,17,32] parameter(1)
+      filter_f32 = f32[3,3,17,32] convert(filter_f8)
+      ROOT conv = f32[1,9,9,32] convolution(input_f32, filter_f32),
+                    window={size=3x3 pad=1_1x1_1},
+                    dim_labels=b01f_01io->b01f
+    })",
+      m::Fusion(m::Parameter(0), m::Parameter(1))
+          .WithFusionKind(HloInstruction::FusionKind::kCustom)
+          .WithShape(F32, {1, 9, 9, 32}),
+      /*run_algebraic_simplifier=*/false, ada_device);
+
+  // A weight gradient, whose HLO dimension numbers swap batch and features.
+  RunAndMatch(
+      R"(
+    HloModule Test
+
+    ENTRY Test {
+      input_f8 = f8e4m3fn[2,8,8,4] parameter(0)
+      input_f32 = f32[2,8,8,4] convert(input_f8)
+      grad_f8 = f8e4m3fn[2,6,6,5] parameter(1)
+      grad_f32 = f32[2,6,6,5] convert(grad_f8)
+      ROOT conv = f32[5,3,3,4] convolution(input_f32, grad_f32),
+                    window={size=6x6}, dim_labels=f01b_i01o->f01b
+    })",
+      m::Fusion(m::Parameter(0), m::Parameter(1))
+          .WithFusionKind(HloInstruction::FusionKind::kCustom)
+          .WithShape(F32, {5, 3, 3, 4}),
+      /*run_algebraic_simplifier=*/false, ada_device);
+
+  // cuDNN can return wrong results for NCHW FP8 inputs.
+  RunAndMatch(
+      R"(
+    HloModule Test
+
+    ENTRY Test {
+      input_f8 = f8e4m3fn[1,17,9,9] parameter(0)
+      input_f32 = f32[1,17,9,9] convert(input_f8)
+      filter_f8 = f8e4m3fn[32,17,3,3] parameter(1)
+      filter_f32 = f32[32,17,3,3] convert(filter_f8)
+      ROOT conv = f32[1,32,9,9] convolution(input_f32, filter_f32),
+                    window={size=3x3 pad=1_1x1_1},
+                    dim_labels=bf01_oi01->bf01
+    })",
+      m::Fusion(m::Convert(m::Parameter(0)), m::Convert(m::Parameter(1)))
+          .WithFusionKind(HloInstruction::FusionKind::kCustom)
+          .WithShape(F32, {1, 32, 9, 9}),
+      /*run_algebraic_simplifier=*/false, ada_device);
 }
 
 TEST_F(ConvFusionRewriterUnitTest, ConvertPrologueNotFusedOnVolta) {

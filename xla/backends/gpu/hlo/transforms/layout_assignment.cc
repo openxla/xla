@@ -37,6 +37,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/backends/gpu/hlo/transforms/block_scaling_rewriter.h"
+#include "xla/backends/gpu/hlo/transforms/cudnn_fusion_utils.h"
 #include "xla/backends/gpu/hlo/utils/conv_utils.h"
 #include "xla/backends/gpu/hlo/utils/dot_utils.h"
 #include "xla/backends/gpu/hlo/utils/hlo_utils.h"
@@ -123,7 +124,8 @@ HeuristicLayoutAssignment(const HloInstruction* instr,
     return kAllNHWC;
   }
 
-  if (primitive_util::IsF8Type(input_ty)) {
+  if (primitive_util::IsF8Type(input_ty) ||
+      HasFusibleFp8Converts(*instr, gpu_version)) {
     VLOG(2) << "Using NHWC for FP8 conv " << instr->ToString();
     return kAllNHWC;
   }
