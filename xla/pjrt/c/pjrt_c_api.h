@@ -2269,7 +2269,7 @@ struct PJRT_Executable_OutputDimensions_Args {
   size_t struct_size;
   PJRT_Extension_Base* extension_start;
   PJRT_Executable* executable;
-  size_t num_outputs;
+  size_t num_outputs;  // out
   // Has length: sum of all elements in the list `dim_sizes`.
   const int64_t* dims;  // out
   // Has length `num_outputs`.
@@ -2287,7 +2287,7 @@ struct PJRT_Executable_ParameterMemoryKinds_Args {
   size_t struct_size;
   PJRT_Extension_Base* extension_start;
   PJRT_Executable* executable;
-  size_t num_parameters;
+  size_t num_parameters;  // out
   // Has length `num_parameters`.
   const char* const* memory_kinds;  // out
   // Has length `num_parameters`.
@@ -2304,7 +2304,7 @@ struct PJRT_Executable_OutputMemoryKinds_Args {
   size_t struct_size;
   PJRT_Extension_Base* extension_start;
   PJRT_Executable* executable;
-  size_t num_outputs;
+  size_t num_outputs;  // out
   // Has length `num_outputs`.
   const char* const* memory_kinds;  // out
   // Has length `num_outputs`.
