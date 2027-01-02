@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 #include "xla/backends/profiler/cpu/host_tracer.h"
 
+#include <algorithm>
 #include <any>
 #include <cstddef>
 #include <cstdint>
@@ -41,6 +42,30 @@ namespace profiler {
 namespace {
 
 #define TRACEME_FILTER_DEFAULT_MASK std::numeric_limits<uint64_t>::max()
+
+// Computes the XLine timestamp baseline for a drained chunk while enforcing the
+// session start floor. Matches one-shot CollectData() by dropping events
+// stamped before `session_start_timestamp_ns` if wallclock steps backward.
+uint64_t ComputeChunkBaselineNs(const HostTracerChunk& chunk) {
+  const uint64_t floor_ns = chunk.session_start_timestamp_ns;
+  uint64_t baseline_ns = std::max(chunk.start_timestamp_ns, floor_ns);
+  if (baseline_ns == floor_ns && baseline_ns > 0) {
+    return baseline_ns;
+  }
+  for (const auto& thread : chunk.events) {
+    for (const auto& event : thread.events) {
+      if (!event.IsComplete()) {
+        continue;
+      }
+      const uint64_t start_ns = static_cast<uint64_t>(event.start_time);
+      if (start_ns >= floor_ns &&
+          (baseline_ns == 0 || start_ns < baseline_ns)) {
+        baseline_ns = start_ns;
+      }
+    }
+  }
+  return baseline_ns;
+}
 
 // Controls TraceMeRecorder and converts TraceMeRecorder::Events into XEvents.
 //
@@ -77,7 +102,10 @@ class HostTracer : public tsl::profiler::ProfilerInterface {
   // True if currently recording.
   bool recording_ = false;
 
-  // Timestamp at the start of tracing.
+  // Timestamp at the start of the tracing session.
+  uint64_t session_start_timestamp_ns_ = 0;
+
+  // Timestamp at the start of the current tracing or consume window.
   uint64_t start_timestamp_ns_ = 0;
 
   // Container of all traced events.
@@ -107,6 +135,7 @@ absl::Status HostTracer::Start() {  // TENSORFLOW_STATUS_OK
   // start_timestamp_ns_ to prevent timestamp underflow in XPlane.
   // Therefore this have to be done before TraceMeRecorder::Start.
   start_timestamp_ns_ = tsl::profiler::GetCurrentTimeNanos();
+  session_start_timestamp_ns_ = start_timestamp_ns_;
   recording_ = tsl::profiler::TraceMeRecorder::Start(
       host_trace_level_, filter_mask_, enable_source_location_);
   if (!recording_) {
@@ -130,28 +159,35 @@ absl::Status HostTracer::CollectData(  // TENSORFLOW_STATUS_OK
   if (recording_) {
     return absl::InternalError("TraceMeRecorder not stopped");
   }
-  if (events_.empty()) {
+  if (space == nullptr) {
+    return absl::InvalidArgumentError("XSpace pointer cannot be null.");
+  }
+  absl::StatusOr<tsl::profiler::ConsumeResult> result = Consume();
+  if (!result.ok()) {
+    return result.status();
+  }
+  if (!result->data.has_value()) {
     return absl::OkStatus();
   }
-  tensorflow::profiler::XPlane* plane =
-      tsl::profiler::FindOrAddMutablePlaneWithName(
-          space, tsl::profiler::kHostThreadsPlaneName);
-  ConvertCompleteEventsToXPlane(start_timestamp_ns_, std::exchange(events_, {}),
-                                plane);
-  return absl::OkStatus();
+  return Serialize(std::move(result->data), space);
 }
 
 absl::StatusOr<tsl::profiler::ConsumeResult> HostTracer::Consume() {
   VLOG(1) << "HostTracer::Consume called, recording=" << recording_;
   tsl::profiler::TraceMeRecorder::Events events;
+  const uint64_t current_chunk_start_ns = start_timestamp_ns_;
   if (recording_) {
     events = tsl::profiler::TraceMeRecorder::Flush();
+    const int64_t now_ns = tsl::profiler::GetCurrentTimeNanos();
+    if (now_ns > 0 && static_cast<uint64_t>(now_ns) > start_timestamp_ns_) {
+      start_timestamp_ns_ = static_cast<uint64_t>(now_ns);
+    }
   } else {
     events = std::exchange(events_, {});
   }
-  uint64_t current_chunk_start_ns = start_timestamp_ns_;
-  uint64_t now_ns = tsl::profiler::GetCurrentTimeNanos();
-  start_timestamp_ns_ = now_ns;
+  if (events.empty()) {
+    return tsl::profiler::ConsumeResult{};
+  }
 
   size_t total_events = 0;
   size_t estimated_size = 0;
@@ -171,6 +207,7 @@ absl::StatusOr<tsl::profiler::ConsumeResult> HostTracer::Consume() {
   HostTracerChunk chunk;
   chunk.start_timestamp_ns = current_chunk_start_ns;
   chunk.events = std::move(events);
+  chunk.session_start_timestamp_ns = session_start_timestamp_ns_;
 
   tsl::profiler::ConsumeResult result;
   result.data = std::make_any<HostTracerChunk>(std::move(chunk));
@@ -199,19 +236,7 @@ absl::Status HostTracer::Serialize(std::any data,
   VLOG(1) << "HostTracer::Serialize: serializing " << chunk->events.size()
           << " threads, total events=" << total_events;
 
-  // TODO(sannidhya): Find a better way to align the events. This computation
-  // of min event time might be redundant as it is also done later.
-  uint64_t min_event_time_ns = 0;
-  for (const auto& thread : chunk->events) {
-    for (const auto& event : thread.events) {
-      if (min_event_time_ns == 0 || event.start_time < min_event_time_ns) {
-        min_event_time_ns = event.start_time;
-      }
-    }
-  }
-
-  uint64_t baseline_ns =
-      (min_event_time_ns > 0) ? min_event_time_ns : chunk->start_timestamp_ns;
+  const uint64_t baseline_ns = ComputeChunkBaselineNs(*chunk);
 
   tensorflow::profiler::XPlane* plane =
       tsl::profiler::FindOrAddMutablePlaneWithName(

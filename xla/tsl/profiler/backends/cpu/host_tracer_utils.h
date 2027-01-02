@@ -22,7 +22,11 @@ limitations under the License.
 namespace tsl {
 namespace profiler {
 
-// Convert complete events to XPlane format.
+// Converts complete events to XPlane format.
+// Precondition: `start_timestamp_ns`, `events`, and any existing lines in
+// `raw_plane` must share one raw clock domain whose relative offsets fit in
+// signed int64_t picoseconds (do not append raw epoch events onto a normalized
+// zero-anchored line).
 void ConvertCompleteEventsToXPlane(uint64_t start_timestamp_ns,
                                    TraceMeRecorder::Events&& events,
                                    tensorflow::profiler::XPlane* raw_plane);
