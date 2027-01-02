@@ -3099,6 +3099,17 @@ absl::Status ConvolutionVisitor::PropagateOnConv(HloInstruction* convolution) {
   const int64_t new_space_size =
       activations_new->shape().dimensions(new_spatial_dims[0]);
 
+  // Shrinking via ChangeSpatialSizeOnSpaceToBatchedShape slices the collapsed
+  // spatial dimension to spatial_split_size * num_splits, and
+  // HaloDuplicateWithSlice zero pads the final split's right halo, so ensure
+  // shrinking does not truncate valid input activations.
+  if (spatial_split_size < new_space_size &&
+      (new_space_size % c.stride != 0 || c.base_dilation_factor != 1)) {
+    while (spatial_split_size * num_splits < c.input_dim_size) {
+      spatial_split_size += c.stride;
+    }
+  }
+
   int64_t slice_size = spatial_split_size + c.halo_size;
   // In the below case, we cannot use the activations directly for Halo
   // Duplication. We must reshape them.
