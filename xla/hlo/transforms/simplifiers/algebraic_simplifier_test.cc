@@ -6463,6 +6463,30 @@ TEST_F(AlgebraicSimplifierTest, RemoveNoopSliceOfPad) {
   EXPECT_THAT(computation->root_instruction(), param);
 }
 
+TEST_F(AlgebraicSimplifierTest, NegativePaddingUnpackedSubbyte) {
+  const char* hlo = R"(
+    HloModule test
+    ENTRY main {
+      p = s4[8]{0} parameter(0)
+      z = s4[] constant(0)
+      ROOT pad = s4[6]{0} pad(p, z), padding=-1_-1
+    }
+  )";
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
+  auto* root = module->entry_computation()->root_instruction();
+  ASSERT_EQ(root->shape().layout().element_size_in_bits(), 0);
+  AlgebraicSimplifierOptions options;
+  options.set_is_layout_sensitive(false);
+  AlgebraicSimplifier simplifier(options);
+  TF_ASSERT_OK_AND_ASSIGN(bool changed, simplifier.Run(module.get()));
+  ASSERT_TRUE(changed);
+  root = module->entry_computation()->root_instruction();
+  ASSERT_EQ(root->opcode(), HloOpcode::kSlice);
+  EXPECT_EQ(root->slice_starts(0), 1);
+  EXPECT_EQ(root->slice_limits(0), 7);
+  EXPECT_EQ(root->shape().element_type(), S4);
+}
+
 TEST_F(AlgebraicSimplifierTest, NegativePadding) {
   // Verify that a pad instruction with negative padding is replaced with a
   // pad with non-negative padding followed by a slice. Also verify that the

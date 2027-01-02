@@ -6436,7 +6436,14 @@ absl::Status AlgebraicSimplifierVisitor::HandlePad(HloInstruction* pad) {
     // slice instruction should all have the same layout.
     ABSL_RETURN_IF_ERROR(LayoutUtil::CopyLayoutBetweenShapes(
         pad->shape(), nonzero_pad->mutable_shape()));
-    simplifier_->UpdateLayout(nonzero_pad->mutable_shape());
+    auto update_pad_layout = [&](Shape* shape) {
+      simplifier_->UpdateLayout(shape);
+      if (pad->shape().has_layout() && shape->has_layout()) {
+        shape->mutable_layout()->set_element_size_in_bits(
+            pad->shape().layout().element_size_in_bits());
+      }
+    };
+    update_pad_layout(nonzero_pad->mutable_shape());
 
     // Second, construct the slice instruction to perform the negative
     // padding.
@@ -6464,7 +6471,7 @@ absl::Status AlgebraicSimplifierVisitor::HandlePad(HloInstruction* pad) {
         MakeSliceHlo(nonzero_pad, start_indices, end_indices, strides));
     ABSL_RETURN_IF_ERROR(LayoutUtil::CopyLayoutBetweenShapes(
         pad->shape(), slice->mutable_shape()));
-    simplifier_->UpdateLayout(slice->mutable_shape());
+    update_pad_layout(slice->mutable_shape());
 
     // Verify that the slice shape matches the pad shape.
     auto equal = Shape::Equal();
