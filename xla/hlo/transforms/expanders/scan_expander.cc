@@ -69,13 +69,35 @@ std::vector<HloInstruction*> GetTupleElements(HloComputation::Builder* builder,
   return elements;
 }
 
+HloInstruction* EnsureLayout(HloComputation::Builder* builder,
+                             HloInstruction* instr, const Shape& target_shape) {
+  if (!instr->shape().has_layout() || !target_shape.has_layout() ||
+      ShapeUtil::Equal(instr->shape(), target_shape)) {
+    return instr;
+  }
+  return builder->AddInstruction(
+      HloInstruction::CreateUnary(target_shape, HloOpcode::kCopy, instr));
+}
+
+HloInstruction* EnsureLayout(HloComputation* computation, HloInstruction* instr,
+                             const Shape& target_shape) {
+  if (!instr->shape().has_layout() || !target_shape.has_layout() ||
+      ShapeUtil::Equal(instr->shape(), target_shape)) {
+    return instr;
+  }
+  return computation->AddInstruction(
+      HloInstruction::CreateUnary(target_shape, HloOpcode::kCopy, instr));
+}
+
 std::vector<HloInstruction*> SliceInputs(
     HloComputation::Builder* builder,
     const std::vector<HloInstruction*>& current_inputs,
-    HloInstruction* access_index, int64_t scan_dim) {
+    HloInstruction* access_index, int64_t scan_dim,
+    const HloComputation* to_apply) {
   std::vector<HloInstruction*> sliced_inputs;
   sliced_inputs.reserve(current_inputs.size());
-  for (HloInstruction* input : current_inputs) {
+  for (int64_t i = 0; i < current_inputs.size(); ++i) {
+    HloInstruction* input = current_inputs[i];
     const Shape& input_shape = input->shape();
 
     // DynamicSlice require start indices for all dimensions.
@@ -89,14 +111,18 @@ std::vector<HloInstruction*> SliceInputs(
                                      input_shape.dimensions().end());
     slice_sizes[scan_dim] = 1;
 
-    auto* slice = builder->AddInstruction(HloInstruction::CreateDynamicSlice(
-        ShapeUtil::MakeShape(input_shape.element_type(), slice_sizes), input,
-        start_indices, slice_sizes));
+    Shape slice_shape = input_shape;
+    slice_shape.set_dimensions(scan_dim, 1);
 
-    // Reshape to remove scan dimension
-    Shape sliced_shape = ShapeUtil::DeleteDimension(scan_dim, input_shape);
-    sliced_inputs.push_back(builder->AddInstruction(
-        HloInstruction::CreateReshape(sliced_shape, slice)));
+    auto* slice = builder->AddInstruction(HloInstruction::CreateDynamicSlice(
+        slice_shape, input, start_indices, slice_sizes));
+
+    // Reshape to remove scan dimension while preserving layout.
+    Shape sliced_shape = ShapeUtil::DeleteDimension(scan_dim, slice_shape);
+    HloInstruction* reshaped = builder->AddInstruction(
+        HloInstruction::CreateReshape(sliced_shape, slice));
+    const Shape& param_shape = to_apply->parameter_instruction(i)->shape();
+    sliced_inputs.push_back(EnsureLayout(builder, reshaped, param_shape));
   }
   return sliced_inputs;
 }
@@ -112,16 +138,19 @@ std::vector<HloInstruction*> UpdateOutputArrays(
     auto* new_output_elem = new_output_elems[i];
     auto* current_output_array = current_outputs[i];
 
-    // Reshape element to add scan dimension (size 1)
+    // Reshape element to add scan dimension (size 1) while preserving the
+    // output array's layout so Reshape stays a bitcast and DynamicUpdateSlice
+    // sees matching operand/update layouts.
     const Shape& output_array_shape = current_output_array->shape();
-    std::vector<int64_t> expanded_dims(output_array_shape.dimensions().begin(),
-                                       output_array_shape.dimensions().end());
-    expanded_dims[scan_dim] = 1;
+    Shape expanded_shape = output_array_shape;
+    expanded_shape.set_dimensions(scan_dim, 1);
+    Shape squeezed_output_shape =
+        ShapeUtil::DeleteDimension(scan_dim, expanded_shape);
 
-    auto* expanded_elem = builder->AddInstruction(HloInstruction::CreateReshape(
-        ShapeUtil::MakeShape(new_output_elem->shape().element_type(),
-                             expanded_dims),
-        new_output_elem));
+    HloInstruction* aligned_elem =
+        EnsureLayout(builder, new_output_elem, squeezed_output_shape);
+    auto* expanded_elem = builder->AddInstruction(
+        HloInstruction::CreateReshape(expanded_shape, aligned_elem));
 
     // Dynamic Update Slice
     std::vector<HloInstruction*> start_indices(
@@ -159,13 +188,19 @@ absl::StatusOr<HloInstruction*> ExpandLengthOneScan(HloScanInstruction* scan) {
   // then the carries seeded with the inits.
   std::vector<HloInstruction*> call_args;
   call_args.reserve(inputs.size() + inits.size());
-  for (HloInstruction* input : inputs) {
+  for (int64_t i = 0; i < inputs.size(); ++i) {
+    HloInstruction* input = inputs[i];
     Shape squeezed = ShapeUtil::DeleteDimension(scan_dim, input->shape());
-    call_args.push_back(
-        parent->AddInstruction(HloInstruction::CreateReshape(squeezed, input)));
+    HloInstruction* reshaped =
+        parent->AddInstruction(HloInstruction::CreateReshape(squeezed, input));
+    const Shape& param_shape =
+        scan->to_apply()->parameter_instruction(i)->shape();
+    call_args.push_back(EnsureLayout(parent, reshaped, param_shape));
   }
-  for (HloInstruction* init : inits) {
-    call_args.push_back(init);
+  for (int64_t i = 0; i < inits.size(); ++i) {
+    const Shape& param_shape =
+        scan->to_apply()->parameter_instruction(inputs.size() + i)->shape();
+    call_args.push_back(EnsureLayout(parent, inits[i], param_shape));
   }
   HloInstruction* call = parent->AddInstruction(
       HloInstruction::CreateCall(scan->to_apply()->root_instruction()->shape(),
@@ -184,8 +219,11 @@ absl::StatusOr<HloInstruction*> ExpandLengthOneScan(HloScanInstruction* scan) {
         scan->shape().IsTuple()
             ? ShapeUtil::GetTupleElementShape(scan->shape(), i)
             : scan->shape();
-    final_results.push_back(
-        parent->AddInstruction(HloInstruction::CreateReshape(out_shape, elem)));
+    Shape squeezed_out_shape = ShapeUtil::DeleteDimension(scan_dim, out_shape);
+    HloInstruction* aligned_elem =
+        EnsureLayout(parent, elem, squeezed_out_shape);
+    final_results.push_back(parent->AddInstruction(
+        HloInstruction::CreateReshape(out_shape, aligned_elem)));
   }
   for (int64_t i = 0; i < num_carries; ++i) {
     HloInstruction* elem =
@@ -193,7 +231,11 @@ absl::StatusOr<HloInstruction*> ExpandLengthOneScan(HloScanInstruction* scan) {
             ? parent->AddInstruction(
                   HloInstruction::CreateGetTupleElement(call, num_outputs + i))
             : call;
-    final_results.push_back(elem);
+    const Shape& carry_out_shape =
+        scan->shape().IsTuple()
+            ? ShapeUtil::GetTupleElementShape(scan->shape(), num_outputs + i)
+            : scan->shape();
+    final_results.push_back(EnsureLayout(parent, elem, carry_out_shape));
   }
 
   HloInstruction* result = nullptr;
@@ -251,10 +293,14 @@ absl::StatusOr<HloComputation*> BuildBodyComputation(
   }
 
   // Prepare to_apply arguments
-  std::vector<HloInstruction*> to_apply_args =
-      SliceInputs(&builder, current_inputs, access_index, scan_dim);
-  to_apply_args.insert(to_apply_args.end(), current_accs.begin(),
-                       current_accs.end());
+  std::vector<HloInstruction*> to_apply_args = SliceInputs(
+      &builder, current_inputs, access_index, scan_dim, scan->to_apply());
+  for (int64_t i = 0; i < num_carries; ++i) {
+    const Shape& param_shape =
+        scan->to_apply()->parameter_instruction(num_inputs + i)->shape();
+    to_apply_args.push_back(
+        EnsureLayout(&builder, current_accs[i], param_shape));
+  }
 
   // Call to_apply
   auto* call = builder.AddInstruction(
@@ -290,8 +336,12 @@ absl::StatusOr<HloComputation*> BuildBodyComputation(
   std::vector<HloInstruction*> next_tuple_elements;
   next_tuple_elements.reserve(1 + num_carries + num_inputs + num_outputs);
   next_tuple_elements.push_back(next_index);
-  next_tuple_elements.insert(next_tuple_elements.end(), new_accs.begin(),
-                             new_accs.end());
+  for (int64_t i = 0; i < num_carries; ++i) {
+    const Shape& loop_carry_shape =
+        ShapeUtil::GetTupleElementShape(loop_state_shape, 1 + i);
+    next_tuple_elements.push_back(
+        EnsureLayout(&builder, new_accs[i], loop_carry_shape));
+  }
   next_tuple_elements.insert(next_tuple_elements.end(), current_inputs.begin(),
                              current_inputs.end());
   next_tuple_elements.insert(next_tuple_elements.end(),
@@ -354,8 +404,13 @@ absl::StatusOr<HloInstruction*> ScanExpander::ExpandInstruction(
   // The loop state is a tuple: (index, accumulators..., inputs..., outputs...)
   std::vector<Shape> loop_state_shapes;
   loop_state_shapes.push_back(scalar_shape);  // index
-  for (auto* init : inits) {
-    loop_state_shapes.push_back(init->shape());
+  for (int64_t i = 0; i < num_carries; ++i) {
+    const Shape& init_shape = inits[i]->shape();
+    const Shape& param_shape =
+        scan->to_apply()->parameter_instruction(num_inputs + i)->shape();
+    loop_state_shapes.push_back(
+        (init_shape.has_layout() && param_shape.has_layout()) ? param_shape
+                                                              : init_shape);
   }
   for (auto* input : inputs) {
     loop_state_shapes.push_back(input->shape());
@@ -381,8 +436,9 @@ absl::StatusOr<HloInstruction*> ScanExpander::ExpandInstruction(
   std::vector<HloInstruction*> init_values;
   init_values.push_back(scan->parent()->AddInstruction(
       HloInstruction::CreateConstant(LiteralUtil::CreateR0<int64_t>(0))));
-  for (auto* init : inits) {
-    init_values.push_back(init);
+  for (int64_t i = 0; i < num_carries; ++i) {
+    init_values.push_back(
+        EnsureLayout(scan->parent(), inits[i], loop_state_shapes[1 + i]));
   }
   for (auto* input : inputs) {
     init_values.push_back(input);
@@ -428,8 +484,14 @@ absl::StatusOr<HloInstruction*> ScanExpander::ExpandInstruction(
 
   // Extract final_carries
   for (int64_t i = 0; i < num_carries; ++i) {
-    final_results.push_back(scan->parent()->AddInstruction(
-        HloInstruction::CreateGetTupleElement(while_loop, 1 + i)));
+    HloInstruction* final_carry = scan->parent()->AddInstruction(
+        HloInstruction::CreateGetTupleElement(while_loop, 1 + i));
+    const Shape& carry_out_shape =
+        scan->shape().IsTuple()
+            ? ShapeUtil::GetTupleElementShape(scan->shape(), num_outputs + i)
+            : scan->shape();
+    final_results.push_back(
+        EnsureLayout(scan->parent(), final_carry, carry_out_shape));
   }
 
   HloInstruction* result_tuple = scan->parent()->AddInstruction(
