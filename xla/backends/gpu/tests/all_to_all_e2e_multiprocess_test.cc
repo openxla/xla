@@ -23,6 +23,7 @@ limitations under the License.
 #include "absl/status/status_matchers.h"
 #include "absl/strings/string_view.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
+#include "xla/backends/gpu/hlo/transforms/collectives/collective_ops_utils.h"
 #include "xla/backends/gpu/tests/multi_process_gpu_test_base.h"
 #include "xla/debug_options_flags.h"
 #include "xla/hlo/builder/xla_computation.h"
@@ -36,12 +37,16 @@ limitations under the License.
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_executable.h"
+#include "xla/pjrt/proto/topology_description.pb.h"
 #include "xla/service/device_assignment.h"
+#include "xla/service/gpu_topology.h"
+#include "xla/service/gpu_topology.pb.h"
 #include "xla/service/platform_util.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/platform.h"
+#include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/tests/literal_test_util.h"
 #include "xla/xla.pb.h"
@@ -63,10 +68,25 @@ TEST_F(AllToAllMultiProcessE2ETest, OneShotAllToAll2Processes) {
                                                      ->IsAtLeastAmpere()) {
     GTEST_SKIP() << "One-shot all-to-all requires Ampere+ for CUDA.";
   }
-  if (!desc.gpu_compute_capability().IsCuda()) {
-    // Cross-host one-shot collectives read peer pointers out of an
-    // NCCL load/store-accessible window, which only exists on CUDA.
-    GTEST_SKIP() << "Cross-host one-shot collectives require CUDA.";
+  if (const se::RocmComputeCapability* rocm_cc =
+          desc.gpu_compute_capability().rocm_compute_capability();
+      rocm_cc != nullptr && !rocm_cc->has_peer_visible_atomics()) {
+    GTEST_SKIP()
+        << "One-shot all-to-all requires peer-visible atomics on ROCm.";
+  }
+  ASSERT_OK_AND_ASSIGN(const PjRtTopologyDescription* topology,
+                       client()->GetTopologyDescription());
+  ASSERT_OK_AND_ASSIGN(PjRtTopologyDescriptionProto topology_proto,
+                       topology->ToProto());
+  GpuTopologyProto gpu_topology_proto;
+  ASSERT_TRUE(topology_proto.platform_specific_topology().UnpackTo(
+      &gpu_topology_proto));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<const GpuTopology> gpu_topology,
+                       GpuTopology::FromProto(gpu_topology_proto));
+  // One-shot collectives read peer pointers out of a
+  // load/store-accessible symmetric memory window.
+  if (!gpu::IsLsaPossible(*gpu_topology)) {
+    GTEST_SKIP() << "One-shot all-to-all requires LSA symmetric memory.";
   }
 
   ASSERT_EQ(client()->addressable_device_count(), 1);
