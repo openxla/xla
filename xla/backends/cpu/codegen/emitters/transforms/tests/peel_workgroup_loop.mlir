@@ -40,3 +40,44 @@ func.func @peel_loop(%input: tensor<16x8xf32>, %init: f32) -> f32 {
 // CHECK: xla.loop (%[[WORKGROUP_ID]])
 // CHECK-SAME: in #[[CONSTRAINED_MAP]]
 // CHECK: return %[[IF_RESULT]]
+
+// -----
+
+#map_2d = #xla.indexing_map<"(d0, d1)[s0] -> (d0 * 16 + d1 * 4 + s0), domain:"
+  " d0 in [0, 1], d1 in [0, 3], s0 in [0, 3], d0 * 16 + d1 * 4 + s0 in [0, 10]">
+func.func @do_not_peel_with_stale_dim_upper_bound(
+    %input: tensor<11xf32>, %init: f32) -> f32 {
+  %wg_x = xla.workgroup_id x
+  %wg_y = xla.workgroup_id y
+  %sum = xla.loop (%wg_x, %wg_y)[%i] -> (%r0) in #map_2d
+      iter_args(%acc = %init) -> f32 {
+    %v = tensor.extract %input[%r0] : tensor<11xf32>
+    %add = arith.addf %acc, %v : f32
+    xla.yield %add : f32
+  }
+  func.return %sum : f32
+}
+
+// CHECK-LABEL: @do_not_peel_with_stale_dim_upper_bound
+// CHECK-NOT: scf.if
+// CHECK: xla.loop
+
+// -----
+
+#map_lb = #xla.indexing_map<"(d0)[s0] -> (d0 * 4 + s0), domain:"
+  " d0 in [0, 10], s0 in [0, 3], d0 * 4 + s0 in [2, 30]">
+func.func @do_not_peel_violating_lower_bound(
+    %input: tensor<31xf32>, %init: f32) -> f32 {
+  %wg_x = xla.workgroup_id x
+  %sum = xla.loop (%wg_x)[%i] -> (%r0) in #map_lb
+      iter_args(%acc = %init) -> f32 {
+    %v = tensor.extract %input[%r0] : tensor<31xf32>
+    %add = arith.addf %acc, %v : f32
+    xla.yield %add : f32
+  }
+  func.return %sum : f32
+}
+
+// CHECK-LABEL: @do_not_peel_violating_lower_bound
+// CHECK-NOT: scf.if
+// CHECK: xla.loop
