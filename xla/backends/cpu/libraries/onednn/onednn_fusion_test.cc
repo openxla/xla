@@ -142,7 +142,10 @@ class OneDnnFusionTestBase
       GTEST_SKIP() << "oneDNN fusion is not supported";
     }
 
-    if (!IsSupportedType(data_type_)) {
+    const bool is_supported = (op_type_ == "dot")
+                                  ? IsSupportedDotType(data_type_)
+                                  : IsSupportedType(data_type_);
+    if (!is_supported) {
       GTEST_SKIP() << "CPU does not support dtype: "
                    << primitive_util::LowercasePrimitiveTypeName(data_type_);
     }

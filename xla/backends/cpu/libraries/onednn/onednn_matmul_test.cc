@@ -21,6 +21,7 @@ limitations under the License.
 #include "xla/hlo/testlib/test.h"
 #include "xla/tests/hlo_interpreter_reference_mixin.h"
 #include "xla/tests/hlo_test_base.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla {
 namespace cpu {
@@ -188,7 +189,7 @@ TEST_F(MatmulTest, SimpleTestF32) {
 TEST_F(MatmulTest, SimpleTestBF16) {
   // TODO(penporn): Refactor IsBF16SupportedByOneDNNOnThisCPU() from
   // tensorflow/core/graph/mkl_graph_util.h and call the function instead.
-  if (!IsSupportedType(PrimitiveType::BF16)) {
+  if (!IsSupportedDotType(PrimitiveType::BF16)) {
     GTEST_SKIP() << "CPU does not support BF16.";
   }
 
@@ -722,7 +723,7 @@ TEST_F(MatmulTest, BiasAndApproxTFGELUTestF32) {
 // Tests GELU approximate pattern from tf.nn.gelu(approximate=True) with
 // auto_mixed_precision_onednn_bfloat16.
 TEST_F(MatmulTest, BiasAndApproxTFGELUTestBF16) {
-  if (!IsSupportedType(PrimitiveType::BF16)) {
+  if (!IsSupportedDotType(PrimitiveType::BF16)) {
     GTEST_SKIP() << "CPU does not support BF16.";
   }
   const char* matmul_module_str = R"(
@@ -868,7 +869,7 @@ TEST_F(MatmulTest, BiasAndExactGELUTestF32) {
 }
 
 TEST_F(MatmulTest, BiasAndExactGELUTestBF16) {
-  if (!IsSupportedType(PrimitiveType::BF16)) {
+  if (!IsSupportedDotType(PrimitiveType::BF16)) {
     GTEST_SKIP() << "CPU does not support BF16.";
   }
   const char* matmul_module_str = R"(
@@ -901,7 +902,7 @@ TEST_F(MatmulTest, BiasAndExactGELUTestBF16) {
 }
 
 TEST_F(MatmulTest, BiasAndExactJaxGELUTestBF16) {
-  if (!IsSupportedType(PrimitiveType::BF16)) {
+  if (!IsSupportedDotType(PrimitiveType::BF16)) {
     GTEST_SKIP() << "CPU does not support BF16.";
   }
   const char* matmul_module_str = R"(
@@ -936,7 +937,7 @@ TEST_F(MatmulTest, BiasAndExactJaxGELUTestBF16) {
 
 // Tests GELU approximate pattern from tf.nn.gelu(approximate=False)
 TEST_F(MatmulTest, BiasAndExactTFGELUTestBF16) {
-  if (!IsSupportedType(PrimitiveType::BF16)) {
+  if (!IsSupportedDotType(PrimitiveType::BF16)) {
     GTEST_SKIP() << "CPU does not support BF16.";
   }
   const char* matmul_module_str = R"(
@@ -1059,7 +1060,7 @@ TEST_F(MatmulTest, ReLUTestF32) {
 }
 
 TEST_F(MatmulTest, SimpleBiasTestBF16_PARAM_F32) {
-  if (!IsSupportedType(PrimitiveType::BF16)) {
+  if (!IsSupportedDotType(PrimitiveType::BF16)) {
     GTEST_SKIP() << "CPU does not support BF16.";
   }
 
@@ -1086,7 +1087,7 @@ TEST_F(MatmulTest, SimpleBiasTestBF16_PARAM_F32) {
 }
 
 TEST_F(MatmulTest, SimpleBiasTestBF16_PARAM_BF16) {
-  if (!IsSupportedType(PrimitiveType::BF16)) {
+  if (!IsSupportedDotType(PrimitiveType::BF16)) {
     GTEST_SKIP() << "CPU does not support BF16.";
   }
 
@@ -1253,7 +1254,7 @@ TEST_F(MatmulTest, BiasAddELUFusion_F32) {
 
 // MM + BiasAdd + Elu : BF16
 TEST_F(MatmulTest, BiasAddELUFusion_BF16) {
-  if (!IsSupportedType(PrimitiveType::BF16)) {
+  if (!IsSupportedDotType(PrimitiveType::BF16)) {
     GTEST_SKIP() << "CPU does not support BF16.";
   }
   const char* matmul_module_str = R"(
@@ -1366,7 +1367,7 @@ TEST_F(MatmulTest, SIGMOIDTestF32) {
 }
 
 TEST_F(MatmulTest, SIGMOIDTestBF16) {
-  if (!IsSupportedType(PrimitiveType::BF16)) {
+  if (!IsSupportedDotType(PrimitiveType::BF16)) {
     GTEST_SKIP() << "CPU does not support BF16";
   }
   const char* matmul_module_str = R"(
@@ -1428,7 +1429,7 @@ TEST_F(MatmulTest, SIGMOIDTestF16) {
 }
 
 TEST_F(MatmulTest, SimpleTestBF16Gemv1) {
-  if (!IsSupportedType(PrimitiveType::BF16)) {
+  if (!IsSupportedDotType(PrimitiveType::BF16)) {
     GTEST_SKIP() << "CPU does not support BF16.";
   }
 
@@ -1446,7 +1447,7 @@ TEST_F(MatmulTest, SimpleTestBF16Gemv1) {
 }
 
 TEST_F(MatmulTest, SimpleTestBF16Gemv2) {
-  if (!IsSupportedType(PrimitiveType::BF16)) {
+  if (!IsSupportedDotType(PrimitiveType::BF16)) {
     GTEST_SKIP() << "CPU does not support BF16.";
   }
 
@@ -1536,7 +1537,7 @@ TEST_F(MatmulTest, BiasAddTanhFusionTest_F32) {
 }
 
 TEST_F(MatmulTest, BiasAddTanhFusionTest_BF16) {
-  if (!IsSupportedType(PrimitiveType::BF16)) {
+  if (!IsSupportedDotType(PrimitiveType::BF16)) {
     GTEST_SKIP() << "CPU does not support BF16.";
   }
   const char* matmul_module_str = R"(
@@ -1601,7 +1602,7 @@ TEST_F(MatmulTest, BiasAddRelu6Fusion_F32) {
 
 // Test MM + BiasAdd + Relu6 fusion : BF16
 TEST_F(MatmulTest, BiasAddRelu6Fusion_BF16) {
-  if (!IsSupportedType(PrimitiveType::BF16)) {
+  if (!IsSupportedDotType(PrimitiveType::BF16)) {
     GTEST_SKIP() << "CPU does not support BF16.";
   }
   const char* matmul_module_str = R"(
@@ -1653,7 +1654,7 @@ TEST_F(MatmulTest, BiasAddRelu6Fusion_F16) {
 }
 
 TEST_F(MatmulTest, SimpleTestBF16WithMulAndAddFusion) {
-  if (!IsSupportedType(PrimitiveType::BF16)) {
+  if (!IsSupportedDotType(PrimitiveType::BF16)) {
     GTEST_SKIP() << "CPU does not support BF16.";
   }
 
@@ -1712,7 +1713,7 @@ TEST_F(MatmulTest, SimpleTestTransposeFusionF32) {
 }
 
 TEST_F(MatmulTest, SimpleTestTransposeFusionBF16) {
-  if (!IsSupportedType(PrimitiveType::BF16)) {
+  if (!IsSupportedDotType(PrimitiveType::BF16)) {
     GTEST_SKIP() << "CPU does not support BF16.";
   }
   const std::string matmul_module_str = CreateTransposeFusionModuleText("bf16");
@@ -1832,7 +1833,7 @@ TEST_F(MatmulTest, PrepackLarge2DWeights) {
 }
 
 TEST_F(MatmulTest, ColMajorBF16DotBeforeLayoutAssignment) {
-  if (!IsSupportedType(PrimitiveType::BF16)) {
+  if (!IsSupportedDotType(PrimitiveType::BF16)) {
     GTEST_SKIP() << "CPU does not support BF16.";
   }
 
@@ -1991,7 +1992,7 @@ TEST_F(MatmulTest, SimpleTestF32WithBiasAndAddFusion) {
 
 // Test Matmul + BiasAdd + Add fusion : BF16
 TEST_F(MatmulTest, SimpleTestBF16WithBiasAndAddFusion) {
-  if (!IsSupportedType(PrimitiveType::BF16)) {
+  if (!IsSupportedDotType(PrimitiveType::BF16)) {
     GTEST_SKIP() << "CPU does not support BF16.";
   }
   const std::string matmul_module_str =

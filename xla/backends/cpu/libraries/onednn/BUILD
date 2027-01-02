@@ -252,6 +252,19 @@ onednn_cc_test(
 )
 
 onednn_cc_test(
+    name = "onednn_util_test",
+    srcs = ["onednn_util_test.cc"],
+    copts = tsl_copts(),
+    deps = [
+        ":onednn_memory_util",
+        ":onednn_util",
+        "//xla:xla_data_proto_cc",
+        "//xla/tsl/mkl:onednn",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+onednn_cc_test(
     name = "onednn_matmul_test",
     srcs = ["onednn_matmul_test.cc"],
     copts = tsl_copts(),
@@ -259,6 +272,7 @@ onednn_cc_test(
     deps = [
         ":onednn_util",
         "//xla:error_spec",
+        "//xla:xla_data_proto_cc",
         "//xla/hlo/testlib:test",
         "//xla/service:cpu_plugin",
         "//xla/tests:hlo_interpreter_reference_mixin",

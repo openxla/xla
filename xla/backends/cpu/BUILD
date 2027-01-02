@@ -17,7 +17,7 @@ load("//xla:xla.default.bzl", "xla_cc_test")
 load("//xla/backends/cpu:package_groups.bzl", "xla_cpu_backend_access")
 load("//xla/tsl:tsl.bzl", "internal_visibility")
 load("//xla/tsl:tsl.default.bzl", "filegroup", "get_compatible_with_portable")
-load("//xla/tsl/mkl:graph.bzl", "onednn_graph_cc_library")
+load("//xla/tsl/mkl:graph.bzl", "onednn_graph_cc_library", "onednn_graph_cc_test")
 load("//xla/tsl/platform:build_config.bzl", "tf_proto_library")
 load("//xla/tsl/platform:rules_cc.bzl", "cc_library")
 
@@ -172,6 +172,37 @@ onednn_graph_cc_library(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
         "@tsl//tsl/platform:platform_port",
+    ],
+)
+
+onednn_graph_cc_test(
+    name = "onednn_support_test",
+    srcs = ["onednn_support_test.cc"],
+    deps = [
+        ":onednn_support",
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
+        "//xla/backends/cpu/codegen:target_machine_features",
+        "//xla/backends/cpu/libraries/onednn:onednn_util",
+        "//xla/tsl/mkl:onednn",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+onednn_graph_cc_test(
+    name = "onednn_support_avx512_core_test",
+    srcs = ["onednn_support_test.cc"],
+    env = {"ONEDNN_MAX_CPU_ISA": "AVX512_CORE"},
+    deps = [
+        ":onednn_support",
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
+        "//xla/backends/cpu/codegen:target_machine_features",
+        "//xla/backends/cpu/libraries/onednn:onednn_util",
+        "//xla/tsl/mkl:onednn",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 

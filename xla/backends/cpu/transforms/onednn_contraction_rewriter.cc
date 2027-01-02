@@ -642,7 +642,7 @@ bool OneDnnContractionRewriter::ShouldRewriteDot(
   }
   // Blocking control dependencies.
   if (dot_instr->HasControlDependencies() ||
-      !IsSupportedType(dot_instr->shape().element_type()) ||
+      !IsSupportedDotType(dot_instr->shape().element_type()) ||
       dot_instr->operands().size() != 2) {
     return false;
   }
