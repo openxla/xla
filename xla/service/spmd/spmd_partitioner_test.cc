@@ -30901,8 +30901,7 @@ ENTRY entry {
 TEST_P(SpmdPartitioningTest,
        DusNarrowBoundaryUpdateOfNestedDusWithLargeU64Start) {
   // A u64 start exceeding int64_t::max must clamp to max_start (2), not wrap
-  // negative and clamp to 0. Use an explicit clamped reference because
-  // HloEvaluator::GetS64Indices casts u64 starts to signed int64_t.
+  // negative and clamp to 0.
   static constexpr absl::string_view kHloTemplate = R"hlo(
 HloModule module
 

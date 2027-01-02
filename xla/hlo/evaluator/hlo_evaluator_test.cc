@@ -5891,6 +5891,78 @@ ENTRY main {
   EXPECT_TRUE(LiteralTestUtil::Equal(expected, result));
 }
 
+TEST_F(HloEvaluatorTest,
+       EvaluateDynamicSliceUnsigned64BitStartClampsToUpperBound) {
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule dynamic_slice_u64
+
+ENTRY main {
+  operand = s32[10] parameter(0)
+  start = u64[] parameter(1)
+  ROOT dynamic-slice = s32[3] dynamic-slice(operand, start),
+      dynamic_slice_sizes={3}
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(kHloText));
+
+  const Literal operand =
+      LiteralUtil::CreateR1<int32_t>({0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
+  const Literal start = LiteralUtil::CreateR0<uint64_t>(uint64_t{1} << 63);
+  const Literal expected = LiteralUtil::CreateR1<int32_t>({7, 8, 9});
+
+  ASSERT_OK_AND_ASSIGN(Literal result, Evaluate({&operand, &start}));
+  EXPECT_TRUE(LiteralTestUtil::Equal(expected, result));
+}
+
+TEST_F(HloEvaluatorTest,
+       EvaluateDynamicUpdateSliceUnsigned64BitStartClampsToUpperBound) {
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule dynamic_update_slice_u64
+
+ENTRY main {
+  operand = s32[10] parameter(0)
+  update = s32[3] parameter(1)
+  start = u64[] parameter(2)
+  ROOT dus = s32[10] dynamic-update-slice(operand, update, start)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(kHloText));
+
+  const Literal operand =
+      LiteralUtil::CreateR1<int32_t>({0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
+  const Literal update = LiteralUtil::CreateR1<int32_t>({100, 100, 100});
+  const Literal start = LiteralUtil::CreateR0<uint64_t>(uint64_t{1} << 63);
+  const Literal expected =
+      LiteralUtil::CreateR1<int32_t>({0, 1, 2, 3, 4, 5, 6, 100, 100, 100});
+
+  ASSERT_OK_AND_ASSIGN(Literal result, Evaluate({&operand, &update, &start}));
+  EXPECT_TRUE(LiteralTestUtil::Equal(expected, result));
+}
+
+TEST_F(HloEvaluatorTest, EvaluateDynamicUpdateSliceNegativeStartClampsToZero) {
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule dynamic_update_slice_negative_start
+
+ENTRY main {
+  operand = s32[10] parameter(0)
+  update = s32[3] parameter(1)
+  start = s64[] parameter(2)
+  ROOT dus = s32[10] dynamic-update-slice(operand, update, start)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(kHloText));
+
+  const Literal operand =
+      LiteralUtil::CreateR1<int32_t>({0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
+  const Literal update = LiteralUtil::CreateR1<int32_t>({100, 100, 100});
+  const Literal start = LiteralUtil::CreateR0<int64_t>(-1);
+  const Literal expected =
+      LiteralUtil::CreateR1<int32_t>({100, 100, 100, 3, 4, 5, 6, 7, 8, 9});
+
+  ASSERT_OK_AND_ASSIGN(Literal result, Evaluate({&operand, &update, &start}));
+  EXPECT_TRUE(LiteralTestUtil::Equal(expected, result));
+}
+
 TEST_F(HloEvaluatorTest, EvaluateScatter_TensorFlowScatterV1_Update) {
   const char* hlo_text = R"(
 HloModule TensorFlowScatterV1
