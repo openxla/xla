@@ -260,8 +260,11 @@ CudaStream::CaptureHandle::BeginCapture(CudaStream* stream, CUgraph graph,
     return absl::FailedPreconditionError("Capture stream is already capturing");
   }
   auto* executor = static_cast<CudaExecutor*>(stream->parent());
-  executor->EnterStreamCapture();
-  absl::Cleanup exit_capture_on_error = [&] { executor->ExitStreamCapture(); };
+  CudaDeviceAllocator::CaptureToken capture_token =
+      executor->EnterStreamCapture();
+  absl::Cleanup exit_capture_on_error = [&] {
+    executor->ExitStreamCapture(std::move(capture_token));
+  };
   ABSL_RETURN_IF_ERROR(cuda::ToStatus(
       cuStreamBeginCaptureToGraph(capture_stream->stream_handle_, graph,
                                   /*dependencies=*/dependencies,
@@ -269,11 +272,14 @@ CudaStream::CaptureHandle::BeginCapture(CudaStream* stream, CUgraph graph,
                                   /*numDependencies=*/num_dependencies, mode),
       "Failed to begin stream capture to graph"));
   std::move(exit_capture_on_error).Cancel();
-  return CudaStream::CaptureHandle(capture_stream, graph);
+  return CudaStream::CaptureHandle(capture_stream, graph,
+                                   std::move(capture_token));
 }
 
 CudaStream::CaptureHandle::CaptureHandle(CaptureHandle&& other)
-    : stream_(other.stream_), graph_(other.graph_) {
+    : stream_(other.stream_),
+      graph_(other.graph_),
+      capture_token_(std::exchange(other.capture_token_, {})) {
   other.stream_ = nullptr;
   other.graph_ = nullptr;
 }
@@ -281,7 +287,8 @@ CudaStream::CaptureHandle::CaptureHandle(CaptureHandle&& other)
 absl::Status CudaStream::CaptureHandle::EndCapture() {
   if (stream_ != nullptr && graph_ != nullptr) {
     absl::Cleanup cleanup = [this] {
-      static_cast<CudaExecutor*>(stream_->parent())->ExitStreamCapture();
+      static_cast<CudaExecutor*>(stream_->parent())
+          ->ExitStreamCapture(std::exchange(capture_token_, {}));
       stream_ = nullptr;
       graph_ = nullptr;
     };
