@@ -1932,6 +1932,7 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
         }
 
         if (HloPredicateIsOp<HloOpcode::kReduce>(maybe_reduce) &&
+            ShapeUtil::IsScalar(maybe_reduce->shape()) &&
             maybe_reduce->operands().size() == 2 &&
             maybe_reduce->operand(1)->opcode() == HloOpcode::kConstant &&
             ShapeUtil::IsScalar(maybe_reduce->operand(1)->shape())) {
