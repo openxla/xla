@@ -414,27 +414,27 @@ AsyncTracker::RecursivelyComputeResourceMapForScheduledComputation(
 
 int64_t AsyncTracker::GetNumResourcesPerInstruction(
     int64_t resource_type, const HloInstruction& instr) const {
-  // For instructions not calling a computation, or async start/done
-  // instructions, we directly check the resources from the instruction.
+  int64_t num_resources = 0;
   if (instr.called_computations().empty() ||
       instr.opcode() == HloOpcode::kAsyncStart ||
       instr.opcode() == HloOpcode::kAsyncDone) {
-    return absl::c_count_if(GetResourcesFromInstruction(instr),
-                            [resource_type](const ResourcePair& resource) {
-                              return resource.second ==
-                                         ResourceUsageType::kResourceOccupy &&
-                                     (resource_type == resource.first);
-                            });
+    num_resources = absl::c_count_if(
+        GetResourcesFromInstruction(instr),
+        [resource_type](const ResourcePair& resource) {
+          return resource.second == ResourceUsageType::kResourceOccupy &&
+                 (resource_type == resource.first);
+        });
   }
-  int64_t num_resources = 0;
-  for (const HloComputation* computation : instr.called_computations()) {
+  absl::InlinedVector<const HloComputation*, 2> nested_computations(
+      instr.called_computations().begin(), instr.called_computations().end());
+  if (instr.IsAsynchronous() && nested_computations.empty()) {
+    nested_computations.push_back(instr.async_wrapped_computation());
+  }
+  for (const HloComputation* computation : nested_computations) {
     const auto& map = RecursivelyComputeResourceMap(computation);
     auto opcode_it = map.find(resource_type);
     if (opcode_it != map.end()) {
-      num_resources += opcode_it->second;
-      // We can return early if we have found the resource we are looking for.
-      // There is no need to check each called computation.
-      break;
+      num_resources = std::max(num_resources, opcode_it->second);
     }
   }
   return num_resources;

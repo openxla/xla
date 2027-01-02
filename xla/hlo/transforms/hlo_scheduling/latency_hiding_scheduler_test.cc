@@ -8277,5 +8277,79 @@ ENTRY main {
   }
 }
 
+// Single-resource overload of AsyncTracker::GetNumResourcesPerInstruction
+// must match the map overload for kConditional (max across branches) and
+// nested async computations.
+TEST_F(LatencyHidingSchedulerTest,
+       GetNumResourcesPerInstructionMatchesMapOverload) {
+  constexpr absl::string_view kCondHlo = R"hlo(
+HloModule cond_resources, is_scheduled=true, replica_count=2
+
+branch0 {
+  p = f32[16,64] parameter(0)
+  ag0_s = (f32[16,64], f32[32,64]) all-gather-start(p), dimensions={0}, replica_groups={{0,1}}
+  ROOT ag0_d = f32[32,64] all-gather-done(ag0_s)
+}
+
+branch1 {
+  p = f32[16,64] parameter(0)
+  ag1_s = (f32[16,64], f32[32,64]) all-gather-start(p), dimensions={0}, replica_groups={{0,1}}
+  ag2_s = (f32[16,64], f32[32,64]) all-gather-start(p), dimensions={0}, replica_groups={{0,1}}
+  ag1_d = f32[32,64] all-gather-done(ag1_s)
+  ag2_d = f32[32,64] all-gather-done(ag2_s)
+  ROOT sum = f32[32,64] add(ag1_d, ag2_d)
+}
+
+ENTRY main {
+  cond_pred = pred[] parameter(0)
+  p = f32[16,64] parameter(1)
+  ROOT cond = f32[32,64] conditional(cond_pred, p, p), true_computation=branch0, false_computation=branch1
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> cond_module,
+                       ParseHloText(kCondHlo));
+  SchedulerConfig config = GetDefaultSchedConfig();
+  AsyncTracker tracker(config);
+  const HloInstruction* cond =
+      cond_module->entry_computation()->GetInstructionWithName("cond");
+  const int64_t ag_res = ResourceTypeToIndex(ResourceType::kAllGather);
+  EXPECT_EQ(tracker.GetNumResourcesPerInstruction(*cond).at(ag_res), 2);
+  EXPECT_EQ(tracker.GetNumResourcesPerInstruction(ag_res, *cond), 2);
+
+  constexpr absl::string_view kNestedAsyncHlo = R"hlo(
+HloModule nested_async_resources, is_scheduled=true, replica_count=2
+
+add_f32 {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT sum = f32[] add(lhs, rhs)
+}
+
+inner_comp {
+  p = f32[16,64] parameter(0)
+  ar_s = f32[16,64] all-reduce-start(p), to_apply=add_f32, replica_groups={{0,1}}
+  ROOT ar_d = f32[16,64] all-reduce-done(ar_s)
+}
+
+wrapped_async {
+  p = f32[16,64] parameter(0)
+  ROOT c = f32[16,64] call(p), to_apply=inner_comp
+}
+
+ENTRY main {
+  p = f32[16,64] parameter(0)
+  s = ((f32[16,64]), f32[16,64]) async-start(p), calls=wrapped_async, async_execution_thread="parallel"
+  ROOT d = f32[16,64] async-done(s), async_execution_thread="parallel"
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> async_module,
+                       ParseHloText(kNestedAsyncHlo));
+  const HloInstruction* async_done =
+      async_module->entry_computation()->GetInstructionWithName("d");
+  const int64_t ar_res = ResourceTypeToIndex(ResourceType::kAllReduce);
+  EXPECT_EQ(tracker.GetNumResourcesPerInstruction(*async_done).at(ar_res), 1);
+  EXPECT_EQ(tracker.GetNumResourcesPerInstruction(ar_res, *async_done), 1);
+}
+
 }  // namespace
 }  // namespace xla
