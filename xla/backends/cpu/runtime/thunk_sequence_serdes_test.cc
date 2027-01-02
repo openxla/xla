@@ -40,6 +40,7 @@ limitations under the License.
 #include "xla/backends/cpu/runtime/all_reduce_thunk.h"
 #include "xla/backends/cpu/runtime/all_to_all_thunk.h"
 #include "xla/backends/cpu/runtime/call_thunk.h"
+#include "xla/backends/cpu/runtime/collective_broadcast_thunk.h"
 #include "xla/backends/cpu/runtime/collective_permute_thunk.h"
 #include "xla/backends/cpu/runtime/collective_thunk.h"
 #include "xla/backends/cpu/runtime/conditional_thunk.h"
@@ -138,15 +139,17 @@ class ThunkSequenceSerdesTest : public ::testing::Test {
           collective_thunk_resources) {
     ThunkSequence thunk_sequence;
 
-    ABSL_ASSIGN_OR_RETURN(thunk_sequence.emplace_back(),
-                          CreateAllGatherThunk(collective_thunk_resources.at(
-                              CollectiveThunk::CollectiveKind::kAllGather)));
+    ABSL_ASSIGN_OR_RETURN(
+        thunk_sequence.emplace_back(),
+        CreateCollectiveThunk<AllGatherThunk>(collective_thunk_resources.at(
+            CollectiveThunk::CollectiveKind::kAllGather)));
     ABSL_ASSIGN_OR_RETURN(thunk_sequence.emplace_back(),
                           CreateAllReduceThunk(collective_thunk_resources.at(
                               CollectiveThunk::CollectiveKind::kAllReduce)));
-    ABSL_ASSIGN_OR_RETURN(thunk_sequence.emplace_back(),
-                          CreateAllToAllThunk(collective_thunk_resources.at(
-                              CollectiveThunk::CollectiveKind::kAllToAll)));
+    ABSL_ASSIGN_OR_RETURN(
+        thunk_sequence.emplace_back(),
+        CreateCollectiveThunk<AllToAllThunk>(collective_thunk_resources.at(
+            CollectiveThunk::CollectiveKind::kAllToAll)));
     ABSL_ASSIGN_OR_RETURN(
         thunk_sequence.emplace_back(),
         CreateReduceScatterThunk(collective_thunk_resources.at(
@@ -155,6 +158,11 @@ class ThunkSequenceSerdesTest : public ::testing::Test {
         thunk_sequence.emplace_back(),
         CreateCollectivePermuteThunk(collective_thunk_resources.at(
             CollectiveThunk::CollectiveKind::kCollectivePermute)));
+    ABSL_ASSIGN_OR_RETURN(
+        thunk_sequence.emplace_back(),
+        CreateCollectiveThunk<CollectiveBroadcastThunk>(
+            collective_thunk_resources.at(
+                CollectiveThunk::CollectiveKind::kCollectiveBroadcast)));
 
     return thunk_sequence;
   }
@@ -164,15 +172,18 @@ class ThunkSequenceSerdesTest : public ::testing::Test {
     ThunkSequence thunk_sequence;
 
     ABSL_ASSIGN_OR_RETURN(thunk_sequence.emplace_back(),
-                          CreateAllGatherThunk());
+                          CreateCollectiveThunk<AllGatherThunk>());
     ABSL_ASSIGN_OR_RETURN(thunk_sequence.emplace_back(),
                           CreateAllReduceThunk());
-    ABSL_ASSIGN_OR_RETURN(thunk_sequence.emplace_back(), CreateAllToAllThunk());
+    ABSL_ASSIGN_OR_RETURN(thunk_sequence.emplace_back(),
+                          CreateCollectiveThunk<AllToAllThunk>());
     ABSL_ASSIGN_OR_RETURN(thunk_sequence.emplace_back(),
                           CreateReduceScatterThunk());
     ABSL_ASSIGN_OR_RETURN(thunk_sequence.emplace_back(), CreateCallThunk());
     ABSL_ASSIGN_OR_RETURN(thunk_sequence.emplace_back(),
                           CreateCollectivePermuteThunk());
+    ABSL_ASSIGN_OR_RETURN(thunk_sequence.emplace_back(),
+                          CreateCollectiveThunk<CollectiveBroadcastThunk>());
     ABSL_ASSIGN_OR_RETURN(thunk_sequence.emplace_back(), CreateCopyThunk());
     ABSL_ASSIGN_OR_RETURN(thunk_sequence.emplace_back(),
                           CreateConditionalThunk());
@@ -246,12 +257,15 @@ class ThunkSequenceSerdesTest : public ::testing::Test {
   }
 
   // Thunk creation helper functions.
-  absl::StatusOr<std::unique_ptr<Thunk>> CreateAllGatherThunk(
+
+  // For collective thunks whose `Create` takes only the common parameters.
+  template <typename CollectiveThunkType>
+  absl::StatusOr<std::unique_ptr<Thunk>> CreateCollectiveThunk(
       std::shared_ptr<Resource> communicator_resource =
           Resource::Create(Resource::Kind::kCollectiveCommunicator)) {
     ABSL_RETURN_IF_ERROR(AddBufferAllocations(2));
 
-    return AllGatherThunk::Create(
+    return CollectiveThunkType::Create(
         Thunk::Info(),
         /*op_params=*/
         {/*op_id=*/0,
@@ -307,36 +321,6 @@ class ThunkSequenceSerdesTest : public ::testing::Test {
         /*single_replica=*/false);
   }
 
-  absl::StatusOr<std::unique_ptr<Thunk>> CreateAllToAllThunk(
-      std::shared_ptr<Resource> communicator_resource =
-          Resource::Create(Resource::Kind::kCollectiveCommunicator)) {
-    ABSL_RETURN_IF_ERROR(AddBufferAllocations(2));
-
-    return AllToAllThunk::Create(
-        Thunk::Info(),
-        /*op_params=*/
-        {/*op_id=*/0,
-         /*has_channel_id=*/false,
-         /*use_global_device_ids=*/false,
-         /*group=*/{}},
-        /*op_buffers=*/
-        {
-            /*source_buffers=*/{CreateBufferAllocationSlice(
-                buffer_allocations_[buffer_allocations_.size() - 2])},
-            /*source_shapes=*/
-            {literals_[buffer_allocations_.size() - 2].shape()},
-            /*destination_buffers=*/
-            {CreateBufferAllocationSlice(
-                buffer_allocations_[buffer_allocations_.size() - 1])},
-            /*destination_shapes=*/
-            {literals_[buffer_allocations_.size() - 1].shape()},
-        },
-        /*op_resources=*/
-        {
-            /*communicator_resource=*/communicator_resource,
-        });
-  }
-
   absl::StatusOr<std::unique_ptr<Thunk>> CreateReduceScatterThunk(
       std::shared_ptr<Resource> communicator_resource =
           Resource::Create(Resource::Kind::kCollectiveCommunicator)) {
@@ -371,12 +355,14 @@ class ThunkSequenceSerdesTest : public ::testing::Test {
       std::shared_ptr<Resource> communicator_resource =
           Resource::Create(Resource::Kind::kCollectiveCommunicator)) {
     ThunkSequence called_sequence;
-    ABSL_ASSIGN_OR_RETURN(called_sequence.emplace_back(),
-                          CreateAllGatherThunk(communicator_resource));
+    ABSL_ASSIGN_OR_RETURN(
+        called_sequence.emplace_back(),
+        CreateCollectiveThunk<AllGatherThunk>(communicator_resource));
     ABSL_ASSIGN_OR_RETURN(called_sequence.emplace_back(),
                           CreateAllReduceThunk(communicator_resource));
-    ABSL_ASSIGN_OR_RETURN(called_sequence.emplace_back(),
-                          CreateAllToAllThunk(communicator_resource));
+    ABSL_ASSIGN_OR_RETURN(
+        called_sequence.emplace_back(),
+        CreateCollectiveThunk<AllToAllThunk>(communicator_resource));
     return CallThunk::Create(Thunk::Info(),
                              /*called_sequence=*/std::move(called_sequence));
   }
@@ -433,12 +419,14 @@ class ThunkSequenceSerdesTest : public ::testing::Test {
     std::vector<ThunkSequence> branch_sequences;
     for (int i = 0; i < 2; ++i) {
       ThunkSequence called_sequence;
-      ABSL_ASSIGN_OR_RETURN(called_sequence.emplace_back(),
-                            CreateAllGatherThunk(communicator_resource));
+      ABSL_ASSIGN_OR_RETURN(
+          called_sequence.emplace_back(),
+          CreateCollectiveThunk<AllGatherThunk>(communicator_resource));
       ABSL_ASSIGN_OR_RETURN(called_sequence.emplace_back(),
                             CreateAllReduceThunk(communicator_resource));
-      ABSL_ASSIGN_OR_RETURN(called_sequence.emplace_back(),
-                            CreateAllToAllThunk(communicator_resource));
+      ABSL_ASSIGN_OR_RETURN(
+          called_sequence.emplace_back(),
+          CreateCollectiveThunk<AllToAllThunk>(communicator_resource));
       branch_sequences.push_back(std::move(called_sequence));
     }
 
@@ -603,15 +591,18 @@ class ThunkSequenceSerdesTest : public ::testing::Test {
       std::shared_ptr<Resource> communicator_resource =
           Resource::Create(Resource::Kind::kCollectiveCommunicator)) {
     ThunkSequence cond_sequence;
-    ABSL_ASSIGN_OR_RETURN(cond_sequence.emplace_back(),
-                          CreateAllGatherThunk(communicator_resource));
+    ABSL_ASSIGN_OR_RETURN(
+        cond_sequence.emplace_back(),
+        CreateCollectiveThunk<AllGatherThunk>(communicator_resource));
     ThunkSequence body_sequence;
-    ABSL_ASSIGN_OR_RETURN(body_sequence.emplace_back(),
-                          CreateAllGatherThunk(communicator_resource));
+    ABSL_ASSIGN_OR_RETURN(
+        body_sequence.emplace_back(),
+        CreateCollectiveThunk<AllGatherThunk>(communicator_resource));
     ABSL_ASSIGN_OR_RETURN(body_sequence.emplace_back(),
                           CreateAllReduceThunk(communicator_resource));
-    ABSL_ASSIGN_OR_RETURN(body_sequence.emplace_back(),
-                          CreateAllToAllThunk(communicator_resource));
+    ABSL_ASSIGN_OR_RETURN(
+        body_sequence.emplace_back(),
+        CreateCollectiveThunk<AllToAllThunk>(communicator_resource));
 
     ABSL_RETURN_IF_ERROR(AddPredBufferAllocation());
     return WhileThunk::Create(
@@ -1188,6 +1179,8 @@ class ThunkSequenceSerdesTest : public ::testing::Test {
         return VerifyReduceScatterThunkEquality(
             absl::down_cast<const ReduceScatterThunk&>(thunk_1),
             absl::down_cast<const ReduceScatterThunk&>(thunk_2));
+      case CollectiveThunk::CollectiveKind::kCollectiveBroadcast:
+        return true;
       case CollectiveThunk::CollectiveKind::kCollectivePermute:
         return VerifyCollectivePermuteThunkEquality(
             absl::down_cast<const CollectivePermuteThunk&>(thunk_1),
@@ -1334,7 +1327,8 @@ TYPED_TEST(ThunkSequenceSerdesTest, ResourceSharingRecounstruction) {
 
   absl::flat_hash_set<CollectiveThunk::CollectiveKind> second_group_collectives{
       CollectiveThunk::CollectiveKind::kReduceScatter,
-      CollectiveThunk::CollectiveKind::kCollectivePermute};
+      CollectiveThunk::CollectiveKind::kCollectivePermute,
+      CollectiveThunk::CollectiveKind::kCollectiveBroadcast};
 
   {
     std::shared_ptr<Resource> first_collective_group_communicator =

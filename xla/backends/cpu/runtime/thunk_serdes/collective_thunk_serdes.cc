@@ -32,6 +32,7 @@ limitations under the License.
 #include "xla/backends/cpu/runtime/all_gather_thunk.h"
 #include "xla/backends/cpu/runtime/all_reduce_thunk.h"
 #include "xla/backends/cpu/runtime/all_to_all_thunk.h"
+#include "xla/backends/cpu/runtime/collective_broadcast_thunk.h"
 #include "xla/backends/cpu/runtime/collective_permute_thunk.h"
 #include "xla/backends/cpu/runtime/collective_thunk.h"
 #include "xla/backends/cpu/runtime/reduce_scatter_thunk.h"
@@ -249,6 +250,9 @@ absl::Status CollectiveThunkToProto(const Thunk& thunk, ThunkProto& proto) {
           absl::down_cast<const ReduceScatterThunk&>(collective_thunk),
           *collective_thunk_proto->mutable_reduce_scatter_thunk()));
       break;
+    case CollectiveThunk::CollectiveKind::kCollectiveBroadcast:
+      collective_thunk_proto->mutable_collective_broadcast_thunk();
+      break;
     case CollectiveThunk::CollectiveKind::kCollectivePermute:
       ABSL_RETURN_IF_ERROR(CollectivePermuteToProto(
           absl::down_cast<const CollectivePermuteThunk&>(collective_thunk),
@@ -268,6 +272,8 @@ ProtoCollectiveThunkToCollectiveThunkKind(const CollectiveThunkProto& proto) {
       return CollectiveThunk::CollectiveKind::kAllReduce;
     case CollectiveThunkProto::ImplCase::kAllToAllThunk:
       return CollectiveThunk::CollectiveKind::kAllToAll;
+    case CollectiveThunkProto::ImplCase::kCollectiveBroadcastThunk:
+      return CollectiveThunk::CollectiveKind::kCollectiveBroadcast;
     case CollectiveThunkProto::ImplCase::kCollectivePermuteThunk:
       return CollectiveThunk::CollectiveKind::kCollectivePermute;
     case CollectiveThunkProto::ImplCase::kReduceScatterThunk:
@@ -277,7 +283,10 @@ ProtoCollectiveThunkToCollectiveThunkKind(const CollectiveThunkProto& proto) {
   }
 }
 
-absl::StatusOr<std::unique_ptr<AllGatherThunk>> AllGatherThunkFromProto(
+// For collective thunks whose `Create` takes only the common parameters.
+template <typename CollectiveThunkType>
+absl::StatusOr<std::unique_ptr<CollectiveThunkType>>
+CollectiveThunkWithCommonParamsFromProto(
     const ThunkProto& proto,
     const std::vector<BufferAllocation>& buffer_allocations,
     const std::vector<std::shared_ptr<Resource>>& resources) {
@@ -289,7 +298,7 @@ absl::StatusOr<std::unique_ptr<AllGatherThunk>> AllGatherThunkFromProto(
                                         buffer_allocations, resources));
 
   const auto& [op_params, op_buffers, op_resources] = collective_thunk_params;
-  return AllGatherThunk::Create(info, op_params, op_buffers, op_resources);
+  return CollectiveThunkType::Create(info, op_params, op_buffers, op_resources);
 }
 
 absl::StatusOr<std::unique_ptr<AllReduceThunk>> AllReduceThunkFromProto(
@@ -312,20 +321,6 @@ absl::StatusOr<std::unique_ptr<AllReduceThunk>> AllReduceThunkFromProto(
   return AllReduceThunk::Create(
       info, reduction_kind, op_params, op_buffers, op_resources,
       proto.collective_thunk().all_reduce_thunk().single_replica());
-}
-
-absl::StatusOr<std::unique_ptr<AllToAllThunk>> AllToAllThunkFromProto(
-    const ThunkProto& proto,
-    const std::vector<BufferAllocation>& buffer_allocations,
-    const std::vector<std::shared_ptr<Resource>>& resources) {
-  ABSL_ASSIGN_OR_RETURN(Thunk::Info info, ThunkInfoFromProto(proto.info()));
-  ABSL_ASSIGN_OR_RETURN(
-      auto collective_thunk_params,
-      GetCollectiveThunkParamsFromProto(proto.collective_thunk(),
-                                        buffer_allocations, resources));
-
-  const auto& [op_params, op_buffers, op_resources] = collective_thunk_params;
-  return AllToAllThunk::Create(info, op_params, op_buffers, op_resources);
 }
 
 absl::StatusOr<std::unique_ptr<CollectivePermuteThunk>>
@@ -388,11 +383,16 @@ absl::StatusOr<std::unique_ptr<Thunk>> CollectiveThunkFromProto(
 
   switch (collective_kind) {
     case CollectiveThunk::CollectiveKind::kAllGather:
-      return AllGatherThunkFromProto(proto, buffer_allocations, *resources);
+      return CollectiveThunkWithCommonParamsFromProto<AllGatherThunk>(
+          proto, buffer_allocations, *resources);
     case CollectiveThunk::CollectiveKind::kAllReduce:
       return AllReduceThunkFromProto(proto, buffer_allocations, *resources);
     case CollectiveThunk::CollectiveKind::kAllToAll:
-      return AllToAllThunkFromProto(proto, buffer_allocations, *resources);
+      return CollectiveThunkWithCommonParamsFromProto<AllToAllThunk>(
+          proto, buffer_allocations, *resources);
+    case CollectiveThunk::CollectiveKind::kCollectiveBroadcast:
+      return CollectiveThunkWithCommonParamsFromProto<CollectiveBroadcastThunk>(
+          proto, buffer_allocations, *resources);
     case CollectiveThunk::CollectiveKind::kCollectivePermute:
       return CollectivePermuteThunkFromProto(proto, buffer_allocations,
                                              *resources);

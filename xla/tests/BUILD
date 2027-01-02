@@ -2745,6 +2745,7 @@ xla_test(
         "//xla:shape_util",
         "//xla:types",
         "//xla:xla_data_proto_cc",
+        "//xla/backends/cpu/runtime:host_execution_abi",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/transforms/collectives:all_reduce_simplifier",
         "//xla/service:device_assignment",
