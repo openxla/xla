@@ -1055,6 +1055,22 @@ TEST(CuptiCollectorTest, LooksUpByRecordIds) {
                                                   /*source_graph_node_id=*/0)),
             "pre134_exec");
 
+  // CUDA 13.2-13.3 late-attach conditional body: graph_id == 0, exec_id in
+  // upper 32 bits of graph_node_id.
+  constexpr uint64_t kPackedExecNodeId = (uint64_t{kExecGraphId} << 32) | 5;
+  ASSERT_TRUE(registry.RegisterNodeAnnotation(
+      kExecGraphId, kPackedExecNodeId,
+      "XlaModule:#hlo_module=test_mod#::cond_body:#hlo_op=cond_body#",
+      CudaGraphAnnotationRegistry::KeySpace::kPre134ExecGraph));
+  auto make_zero_graph_id = [](uint64_t node_id) {
+    CuptiTracerEvent event = MakeGraphNodeKernelEvent(0, 0);
+    event.graph_id = 0;
+    event.graph_node_id = node_id;
+    return event;
+  };
+  EXPECT_EQ(ResolveHloOp(make_zero_graph_id(kPackedExecNodeId)), "cond_body");
+  EXPECT_EQ(ResolveHloOp(make_zero_graph_id(5)), "command_buffer");
+
   // Both: the source graph IDs take precedence.
   EXPECT_EQ(
       ResolveHloOp(MakeGraphNodeKernelEvent(kSourceGraphId, kSourceNodeId)),
