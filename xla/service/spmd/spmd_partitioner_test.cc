@@ -3351,6 +3351,26 @@ ENTRY e {
                     op::Shape("f32[2,2,3]")));
 }
 
+TEST_P(SpmdPartitioningTest, GroupedConvZeroInputChannelsBatchSharded) {
+  absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  lhs = f32[4,0,4] parameter(0), sharding={devices=[2,1,1]<=[2]}
+  rhs = f32[4,0,1] parameter(1), sharding={replicated}
+  ROOT conv = f32[4,4,4] convolution(lhs, rhs),
+      window={size=1}, dim_labels=bf0_oi0->bf0, feature_group_count=2,
+      sharding={devices=[2,1,1]<=[2]}
+})";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2));
+  HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(root, op::Convolution(op::Shape("f32[2,0,4]"),
+                                    op::Shape("f32[4,0,1]")));
+  EXPECT_EQ(root->feature_group_count(), 2);
+  EXPECT_THAT(root, op::Shape("f32[2,4,4]"));
+}
+
 TEST_P(SpmdPartitioningTest, SelectAndScatterNoOverlap) {
   absl::string_view hlo_string = R"(
 HloModule module
