@@ -10113,6 +10113,31 @@ TEST(EvalErrorTest, Payload) {
             internal::EvalErrorDetail::kDynamicValueDependence);
 }
 
+TEST_F(HloEvaluatorTest, ReducePrecisionF16Subnormals) {
+  // In units of 2^-24, five mantissa bits leave a spacing of 32. Include
+  // halfway cases, negative values, and a carry into the smallest normal.
+  // A wider exponent must not change the F16 rounding grid.
+  constexpr absl::string_view kHlo = R"(
+  HloModule ReducePrecisionF16Subnormals
+
+  ENTRY main {
+    raw = u16[10] constant({16, 17, 48, 80, 168, 1007, 1008, 32936, 33776, 15360})
+    x = f16[10] bitcast-convert(raw)
+    rp5 = f16[10] reduce-precision(x), exponent_bits=5, mantissa_bits=5
+    rp6 = f16[10] reduce-precision(x), exponent_bits=6, mantissa_bits=5
+    bits5 = u16[10] bitcast-convert(rp5)
+    bits6 = u16[10] bitcast-convert(rp6)
+    ROOT bits = (u16[10], u16[10]) tuple(bits5, bits6)
+  }
+  )";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(Literal result, Evaluate());
+  Literal rounded = LiteralUtil::CreateR1<uint16_t>(
+      {0, 32, 64, 64, 160, 992, 1024, 32928, 33792, 15360});
+  Literal expected = LiteralUtil::MakeTuple({&rounded, &rounded});
+  EXPECT_TRUE(LiteralTestUtil::Equal(expected, result));
+}
+
 TEST_F(HloEvaluatorTest, IdentityReducePrecisionF8E4M3FN) {
   constexpr absl::string_view kHlo = R"(
   HloModule IdentityReducePrecisionF8E4M3FN
