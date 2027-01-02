@@ -3841,5 +3841,60 @@ ENTRY main {
             nullptr);
 }
 
+TEST_F(GpuLatencyHidingSchedulerBaseTest,
+       WhileWithPipelinedRecvDoneDoesNotDecrementCollectiveResource) {
+  constexpr absl::string_view kHloModule = R"hlo(
+HloModule while_p2p_and_collective, is_scheduled=true, replica_count=2
+
+add_f32 {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT sum = f32[] add(lhs, rhs)
+}
+
+while_cond {
+  param = ((f32[16,16], u32[], token[]), f32[16,16]) parameter(0)
+  ROOT c = pred[] constant(false)
+}
+
+while_body {
+  param = ((f32[16,16], u32[], token[]), f32[16,16]) parameter(0)
+  recv_ctx = (f32[16,16], u32[], token[]) get-tuple-element(param), index=0
+  x = f32[16,16] get-tuple-element(param), index=1
+  ar_s = f32[16,16] all-reduce-start(x), to_apply=add_f32, replica_groups={{0,1}}
+  ar_d = f32[16,16] all-reduce-done(ar_s)
+  ROOT out = ((f32[16,16], u32[], token[]), f32[16,16]) tuple(recv_ctx, ar_d)
+}
+
+ENTRY main {
+  p0 = f32[16,16] parameter(0)
+  after_all = token[] after-all()
+  recv_init = (f32[16,16], u32[], token[]) recv(after_all), channel_id=1,
+      frontend_attributes={_xla_send_recv_source_target_pairs="{{0,1}}",_xla_send_recv_pipeline="1"}
+  init = ((f32[16,16], u32[], token[]), f32[16,16]) tuple(recv_init, p0)
+  loop = ((f32[16,16], u32[], token[]), f32[16,16]) while(init),
+      condition=while_cond, body=while_body
+  recv_ctx = (f32[16,16], u32[], token[]) get-tuple-element(loop), index=0
+  recv_done = (f32[16,16], token[]) recv-done(recv_ctx), channel_id=1,
+      frontend_attributes={_xla_send_recv_source_target_pairs="{{0,1}}",_xla_send_recv_pipeline="1"}
+  recv_data = f32[16,16] get-tuple-element(recv_done), index=0
+  x_out = f32[16,16] get-tuple-element(loop), index=1
+  ROOT out = (f32[16,16], f32[16,16]) tuple(recv_data, x_out)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloModule));
+  SchedulerConfig config;
+  GpuAsyncTracker tracker(config);
+  const HloInstruction* while_loop =
+      module->entry_computation()->GetInstructionWithName("loop");
+  ASSERT_NE(while_loop, nullptr);
+  EXPECT_EQ(
+      tracker.GetNumResourcesPerInstruction(
+          ResourceTypeToIndex(GpuResourceType::kGpuAsyncStreamCollectives),
+          *while_loop),
+      1);
+}
+
 }  // namespace
 }  // namespace xla::gpu
