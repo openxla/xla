@@ -412,5 +412,23 @@ TEST(UtilsTest, ParsesNumericLocalityDomainFrontendAttributes) {
   EXPECT_EQ(outputs, std::vector<MemorySpaceColor>({17}));
 }
 
+TEST(UtilsTest, RejectsNonIntegerMemorySpaceFrontendAttributes) {
+  XlaBuilder builder("invalid_memory_space_attr");
+  Shape shape = ShapeUtil::MakeShape(F32, {4});
+  XlaOp parameter = Parameter(&builder, 0, shape, "parameter");
+  ASSERT_OK_AND_ASSIGN(XlaComputation computation, builder.Build(parameter));
+  (*computation.mutable_proto()
+        ->mutable_frontend_attributes()
+        ->mutable_map())[std::string(kArgMemorySpacesAttr)] = "abc";
+  (*computation.mutable_proto()
+        ->mutable_frontend_attributes()
+        ->mutable_map())[std::string(kOutMemorySpacesAttr)] = "0;not_an_int";
+  EXPECT_THAT(GetArgMemoryKinds(computation),
+              StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("'abc'")));
+  EXPECT_THAT(
+      GetOutputMemoryKinds(computation),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("'not_an_int'")));
+}
+
 }  // namespace
 }  // namespace xla

@@ -462,7 +462,10 @@ GetMemoryKindsFromFrontendAttr(absl::string_view attr) {
   result.reserve(str_memory_spaces.size());
   for (const std::string& str_mem_space : str_memory_spaces) {
     MemorySpaceColor memory_space;
-    CHECK(absl::SimpleAtoi(str_mem_space, &memory_space));
+    if (!absl::SimpleAtoi(str_mem_space, &memory_space)) {
+      return InvalidArgument(
+          "Invalid memory space frontend attribute value: '%s'", str_mem_space);
+    }
     result.push_back(memory_space);
   }
   return result;
