@@ -143,6 +143,13 @@ bool IsAnyOperandComplex(const HloInstruction* hlo) {
   return false;
 }
 
+// Unsigned floating point formats (such as F8E8M0FNU and F8E5M3FNU) have no
+// negative values, so negating them produces NaN.
+bool SupportsNegation(const Shape& shape) {
+  return !ShapeUtil::ElementIsFloating(shape) ||
+         primitive_util::IsSigned(shape.element_type());
+}
+
 bool IsPositive(const HloInstruction* hlo,
                 const AlgebraicSimplifierOptions& options) {
   // Utility only handles real types.
@@ -2490,10 +2497,13 @@ absl::Status AlgebraicSimplifierVisitor::HandleSubtract(HloInstruction* sub) {
   }
 
   // Canonicalize subtraction of a constant to addition.
+  // Unsigned float F8E8M0FNU has no negative values, so negating Const yields
+  // NaN.
   VLOG(10) << "trying transform [A - Const => A + (-Const)]";
-  if (Match(sub, m::Subtract(m::NonConstant(&lhs), m::Constant(&rhs))) ||
-      Match(sub, m::Subtract(m::NonConstant(&lhs),
-                             m::Broadcast(m::Constant(&rhs))))) {
+  if ((Match(sub, m::Subtract(m::NonConstant(&lhs), m::Constant(&rhs))) ||
+       Match(sub, m::Subtract(m::NonConstant(&lhs),
+                              m::Broadcast(m::Constant(&rhs))))) &&
+      SupportsNegation(rhs->shape())) {
     HloInstruction* negative_const = rhs->AddInstruction(
         HloInstruction::CreateUnary(rhs->shape(), HloOpcode::kNegate, rhs));
     if (const HloInstruction* broadcast =
@@ -2649,6 +2659,7 @@ absl::Status AlgebraicSimplifierVisitor::HandleDivide(HloInstruction* divide) {
 
   // A/exp(B) => A*exp(-B)
   if (options_.enable_fast_math() &&
+      primitive_util::IsSigned(divide->shape().element_type()) &&
       Match(divide, m::Divide(m::Op(&a), m::Exp(m::Op(&b))))) {
     VLOG(10) << "transform [A/exp(B) => A*exp(-B)]: " << divide->ToString();
     HloInstruction* negate = divide->AddInstruction(
@@ -2664,7 +2675,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleDivide(HloInstruction* divide) {
   // |B| > 1 (or a wrapped exponent), not a reciprocal.
   if (ShouldRewriteDivideByPower() &&
       !ShapeUtil::ElementIsIntegral(divide->shape()) &&
-      Match(divide, m::Divide(m::Op(&a), m::Power(m::Op(&b), m::Op(&c))))) {
+      Match(divide, m::Divide(m::Op(&a), m::Power(m::Op(&b), m::Op(&c)))) &&
+      SupportsNegation(c->shape())) {
     VLOG(10) << "transform [A/pow(B,C) => A*pow(B,-C)]: " << divide->ToString();
     // The output shape of the created negate operator should be the same as the
     // input.
@@ -5279,9 +5291,10 @@ absl::Status AlgebraicSimplifierVisitor::HandleMultiply(
 
   {
     // Mul(Negate(A), Negate(B)) => Mul(A, B)
-    HloInstruction *a, *b;
-    if (Match(multiply,
-              m::Multiply(m::Negate(m::Op(&a)), m::Negate(m::Op(&b))))) {
+    HloInstruction *neg_a, *neg_b, *a, *b;
+    if (Match(multiply, m::Multiply(m::Negate(&neg_a, m::Op(&a)),
+                                    m::Negate(&neg_b, m::Op(&b)))) &&
+        SupportsNegation(neg_a->shape()) && SupportsNegation(neg_b->shape())) {
       ABSL_RETURN_IF_ERROR(multiply->ReplaceOperandWith(0, a));
       ABSL_RETURN_IF_ERROR(multiply->ReplaceOperandWith(1, b));
       MarkAsChanged();
@@ -5301,14 +5314,21 @@ absl::Status AlgebraicSimplifierVisitor::HandleMultiply(
   }
 
   {
-    HloInstruction *convert_operand, *operand;
+    HloInstruction *convert_inst, *convert_operand, *operand;
     // Mul(Convert(Pred), operand) => select(pred, operand, 0)
-    if (Match(multiply,
+    // F8E8M0FNU has no zero representation; false converts to NaN, not 0x00.
+    if ((!ShapeUtil::ElementIsFloating(multiply->shape()) ||
+         primitive_util::HasPositiveZero(multiply->shape().element_type())) &&
+        Match(multiply,
               m::MultiplyAnyOrder(
                   m::Op(&operand),
                   m::Convert(
+                      &convert_inst,
                       m::Op(&convert_operand)
-                          .WithShape(m::Shape().WithElementType(PRED)))))) {
+                          .WithShape(m::Shape().WithElementType(PRED))))) &&
+        (!ShapeUtil::ElementIsFloating(convert_inst->shape()) ||
+         primitive_util::HasPositiveZero(
+             convert_inst->shape().element_type()))) {
       HloInstruction* zero_like_multiply =
           BroadcastZeros(computation_, multiply->shape());
       return ReplaceWithNewInstruction(
@@ -5481,8 +5501,11 @@ absl::Status AlgebraicSimplifierVisitor::HandleMultiply(
 
 absl::Status AlgebraicSimplifierVisitor::HandleNegate(HloInstruction* negate) {
   // negate(negate(x)) => x
+  // Negation on unsigned float F8E8M0FNU yields NaN rather than an involution.
   HloInstruction* x;
-  if (Match(negate, m::Negate(m::Negate(m::Op(&x)))) &&
+  if (SupportsNegation(negate->shape()) &&
+      SupportsNegation(negate->operand(0)->shape()) &&
+      Match(negate, m::Negate(m::Negate(m::Op(&x)))) &&
       ReplaceInstructionIfCompatible(negate, x)) {
     return absl::OkStatus();
   }
@@ -5614,7 +5637,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleLog(HloInstruction* log) {
                                           new_log, MakeScalarLike(log, 0.5)));
   }
 
-  if (!log->operand(0)->has_result_accuracy() &&
+  if (primitive_util::IsSigned(log->shape().element_type()) &&
+      !log->operand(0)->has_result_accuracy() &&
       Match(log, m::Log(m::Rsqrt(m::Op(&a))))) {
     auto new_log = log->AddInstruction(
         HloInstruction::CreateUnary(log->shape(), HloOpcode::kLog, a));

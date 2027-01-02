@@ -13267,6 +13267,139 @@ TEST_F(AlgebraicSimplifierTest, MultiplyNegateNegate) {
               GmockMatch(m::Multiply(m::Parameter(0), m::Parameter(1))));
 }
 
+TEST_F(AlgebraicSimplifierTest, F8E8M0FnuUnsignedAndZerolessRewritesSkipped) {
+  struct TestCase {
+    absl::string_view name;
+    bool fast_math;
+    HloOpcode expected_root_opcode;
+    absl::string_view hlo;
+  };
+  static constexpr TestCase kCases[] = {
+      {"subtract_scalar_const", false, HloOpcode::kSubtract,
+       "HloModule m\nENTRY main {\n  ROOT s = f8e8m0fnu[] subtract("
+       "f8e8m0fnu[] parameter(0), f8e8m0fnu[] constant(2))\n}"},
+      {"subtract_bcast_const", false, HloOpcode::kSubtract,
+       "HloModule m\nENTRY main {\n  b = f8e8m0fnu[4] broadcast("
+       "f8e8m0fnu[] constant(2)), dimensions={}\n  ROOT s = f8e8m0fnu[4] "
+       "subtract(f8e8m0fnu[4] parameter(0), b)\n}"},
+      {"divide_exp_fast_math", true, HloOpcode::kDivide,
+       "HloModule m\nENTRY main {\n  ROOT d = f8e8m0fnu[4] divide("
+       "f8e8m0fnu[4] parameter(0), f8e8m0fnu[4] exponential("
+       "f8e8m0fnu[4] parameter(1)))\n}"},
+      {"divide_pow", true, HloOpcode::kDivide,
+       "HloModule m\nENTRY main {\n  pw = f8e8m0fnu[4] power("
+       "f8e8m0fnu[4] parameter(1), f8e8m0fnu[4] parameter(2))\n  ROOT d = "
+       "f8e8m0fnu[4] divide(f8e8m0fnu[4] parameter(0), pw)\n}"},
+      {"multiply_negate_negate", false, HloOpcode::kMultiply,
+       "HloModule m\nENTRY main {\n  ROOT m0 = f8e8m0fnu[4] multiply("
+       "f8e8m0fnu[4] negate(f8e8m0fnu[4] parameter(0)), "
+       "f8e8m0fnu[4] negate(f8e8m0fnu[4] parameter(1)))\n}"},
+      {"multiply_convert_pred", false, HloOpcode::kMultiply,
+       "HloModule m\nENTRY main {\n  ROOT m0 = f8e8m0fnu[4] multiply("
+       "f8e8m0fnu[4] convert(pred[4] parameter(0)), "
+       "f8e8m0fnu[4] parameter(1))\n}"},
+      {"negate_negate", false, HloOpcode::kNegate,
+       "HloModule m\nENTRY main {\n  ROOT n1 = f8e8m0fnu[4] negate("
+       "f8e8m0fnu[4] negate(f8e8m0fnu[4] parameter(0)))\n}"},
+      {"log_rsqrt", false, HloOpcode::kLog,
+       "HloModule m\nENTRY main {\n  ROOT lg = f8e8m0fnu[4] log("
+       "f8e8m0fnu[4] rsqrt(f8e8m0fnu[4] parameter(0)))\n}"},
+      {"f8e5m3fnu_subtract_scalar_const", false, HloOpcode::kSubtract,
+       "HloModule m\nENTRY main {\n  ROOT s = f8e5m3fnu[] subtract("
+       "f8e5m3fnu[] parameter(0), f8e5m3fnu[] constant(2))\n}"},
+      {"f8e5m3fnu_divide_pow", true, HloOpcode::kDivide,
+       "HloModule m\nENTRY main {\n  pw = f8e5m3fnu[4] power("
+       "f8e5m3fnu[4] parameter(1), f8e5m3fnu[4] parameter(2))\n  ROOT d = "
+       "f8e5m3fnu[4] divide(f8e5m3fnu[4] parameter(0), pw)\n}"},
+      {"f8e5m3fnu_negate_negate", false, HloOpcode::kNegate,
+       "HloModule m\nENTRY main {\n  ROOT n1 = f8e5m3fnu[4] negate("
+       "f8e5m3fnu[4] negate(f8e5m3fnu[4] parameter(0)))\n}"},
+      {"f8e5m3fnu_log_rsqrt", false, HloOpcode::kLog,
+       "HloModule m\nENTRY main {\n  ROOT lg = f8e5m3fnu[4] log("
+       "f8e5m3fnu[4] rsqrt(f8e5m3fnu[4] parameter(0)))\n}"},
+  };
+  for (const TestCase& tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                         ParseAndReturnVerifiedModule(tc.hlo));
+    AlgebraicSimplifierOptions options = default_options_;
+    options.set_enable_fast_math(tc.fast_math);
+    EXPECT_THAT(AlgebraicSimplifier(options).Run(m.get()),
+                absl_testing::IsOkAndHolds(false));
+    const HloInstruction* root = m->entry_computation()->root_instruction();
+    EXPECT_EQ(root->opcode(), tc.expected_root_opcode);
+    if (tc.name == "multiply_negate_negate") {
+      EXPECT_THAT(root, GmockMatch(m::Multiply(m::Negate(), m::Negate())));
+    }
+  }
+}
+
+TEST_F(AlgebraicSimplifierTest, F8E4M3FnuzAndUnsignedIntRewritesPreserved) {
+  static constexpr absl::string_view kPositiveCases[] = {
+      "HloModule s\nENTRY main {\n  b = f8e4m3fnuz[4] broadcast("
+      "f8e4m3fnuz[] constant(2)), dimensions={}\n  ROOT r = f8e4m3fnuz[4] "
+      "subtract(f8e4m3fnuz[4] parameter(0), b)\n}",
+      "HloModule d\nENTRY main {\n  pw = f8e4m3fnuz[4] power("
+      "f8e4m3fnuz[4] parameter(1), f8e4m3fnuz[4] parameter(2))\n  ROOT r = "
+      "f8e4m3fnuz[4] divide(f8e4m3fnuz[4] parameter(0), pw)\n}",
+      "HloModule mn\nENTRY main {\n  ROOT r = f8e4m3fnuz[4] multiply("
+      "f8e4m3fnuz[4] negate(f8e4m3fnuz[4] parameter(0)), "
+      "f8e4m3fnuz[4] negate(f8e4m3fnuz[4] parameter(1)))\n}",
+      "HloModule mp\nENTRY main {\n  ROOT r = f8e4m3fnuz[4] multiply("
+      "f8e4m3fnuz[4] convert(pred[4] parameter(0)), "
+      "f8e4m3fnuz[4] parameter(1))\n}",
+      "HloModule nn\nENTRY main {\n  ROOT r = f8e4m3fnuz[4] negate("
+      "f8e4m3fnuz[4] negate(f8e4m3fnuz[4] parameter(0)))\n}",
+      "HloModule lr\nENTRY main {\n  ROOT r = f8e4m3fnuz[4] log("
+      "f8e4m3fnuz[4] rsqrt(f8e4m3fnuz[4] parameter(0)))\n}",
+      "HloModule u_sub\nENTRY main {\n  b = u32[4] broadcast(u32[] "
+      "constant(2)), "
+      "dimensions={}\n  ROOT r = u32[4] subtract(u32[4] parameter(0), b)\n}",
+      "HloModule u_mn\nENTRY main {\n  ROOT r = u32[4] multiply("
+      "u32[4] negate(u32[4] parameter(0)), "
+      "u32[4] negate(u32[4] parameter(1)))\n}",
+      "HloModule u_mp\nENTRY main {\n  ROOT r = u32[4] multiply("
+      "u32[4] convert(pred[4] parameter(0)), u32[4] parameter(1))\n}",
+      "HloModule u_nn\nENTRY main {\n  ROOT r = u32[4] negate("
+      "u32[4] negate(u32[4] parameter(0)))\n}",
+  };
+  for (absl::string_view hlo : kPositiveCases) {
+    SCOPED_TRACE(hlo);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                         ParseAndReturnVerifiedModule(hlo));
+    AlgebraicSimplifierOptions options = default_options_;
+    options.set_enable_fast_math(true);
+    EXPECT_THAT(AlgebraicSimplifier(options).Run(m.get()),
+                absl_testing::IsOkAndHolds(true));
+  }
+
+  // Mixed precision elementwise ops with signed float outputs and f8e8m0fnu
+  // unsigned float operands must also avoid emitting NaN producing rewrites.
+  static constexpr absl::string_view kMixedPrecisionCases[] = {
+      "HloModule mp_sub\nENTRY main {\n  ROOT s = f32[] subtract("
+      "f32[] parameter(0), f8e8m0fnu[] constant(2))\n}",
+      "HloModule mp_div\nENTRY main {\n  pw = f32[4] power("
+      "f32[4] parameter(1), f8e8m0fnu[4] parameter(2))\n  ROOT d = "
+      "f32[4] divide(f32[4] parameter(0), pw)\n}",
+      "HloModule mp_mn\nENTRY main {\n  ROOT m0 = f32[4] multiply("
+      "f8e8m0fnu[4] negate(f8e8m0fnu[4] parameter(0)), "
+      "f8e8m0fnu[4] negate(f8e8m0fnu[4] parameter(1)))\n}",
+      "HloModule mp_mc\nENTRY main {\n  ROOT m0 = f32[4] multiply("
+      "f8e8m0fnu[4] convert(pred[4] parameter(0)), f32[4] parameter(1))\n}",
+      "HloModule mp_nn\nENTRY main {\n  ROOT n1 = f32[4] negate("
+      "f8e8m0fnu[4] negate(f8e8m0fnu[4] parameter(0)))\n}",
+  };
+  for (absl::string_view hlo : kMixedPrecisionCases) {
+    SCOPED_TRACE(hlo);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                         ParseAndReturnUnverifiedModule(hlo));
+    AlgebraicSimplifierOptions options = default_options_;
+    options.set_enable_fast_math(true);
+    EXPECT_THAT(AlgebraicSimplifier(options).Run(m.get()),
+                absl_testing::IsOkAndHolds(false));
+  }
+}
+
 TEST_F(AlgebraicSimplifierTest, AbsEliminationBatchnormTraining) {
   constexpr absl::string_view kModuleStr = R"(
     HloModule m
