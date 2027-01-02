@@ -359,11 +359,14 @@ bool ConvPaddingLegalization::CanonicalizeBackwardInputConvolution(
                               new_backward_conv_window.mutable_dimensions(i));
       }
     }
-    // Note that we have swapped input spatial dimensions with output spatial
-    // dimensions to be compatible with the cuDNN API, so
+    // For cuDNN custom-calls, ConvRewriter swapped input spatial dimensions
+    // with output spatial dimensions to match the cuDNN API, so
     // input_spatial_dimensions(i) gives the i-th spatial dimension of the
-    // output.
-    int64_t dim = backward_conv_dnums.input_spatial_dimensions(i);
+    // output. Raw HLO dgrad convolutions keep the standard convention where
+    // output_spatial_dimensions(i) indexes the output shape.
+    int64_t dim = is_custom_call
+                      ? backward_conv_dnums.input_spatial_dimensions(i)
+                      : backward_conv_dnums.output_spatial_dimensions(i);
     new_backward_conv_shape.set_dimensions(
         dim, new_backward_conv_shape.dimensions(dim) +
                  std::abs(fwd_pad_low - fwd_pad_high));
@@ -414,11 +417,11 @@ bool ConvPaddingLegalization::CanonicalizeBackwardInputConvolution(
   for (size_t i = 0; i < fwd_window.dimensions_size(); ++i) {
     int64_t fwd_pad_low = fwd_window.dimensions(i).padding_low();
     int64_t fwd_pad_high = fwd_window.dimensions(i).padding_high();
-    // Note that we have swapped input spatial dimensions with output spatial
-    // dimensions to be compatible with the cuDNN API, so
-    // input_spatial_dimensions(i) gives the i-th spatial dimension of the
-    // output.
-    int64_t dim = backward_conv_dnums.input_spatial_dimensions(i);
+    // For cuDNN custom-calls, input_spatial_dimensions(i) indexes the output
+    // shape; for raw HLO dgrad convolutions, output_spatial_dimensions(i) does.
+    int64_t dim = is_custom_call
+                      ? backward_conv_dnums.input_spatial_dimensions(i)
+                      : backward_conv_dnums.output_spatial_dimensions(i);
     if (fwd_pad_low > fwd_pad_high) {
       start_indices[dim] += fwd_pad_low - fwd_pad_high;
     } else if (fwd_pad_low < fwd_pad_high) {
