@@ -138,14 +138,17 @@ sycl_library(
         "src/*.cpp",
         "src/umf/ipc.cpp",
     ]),
-    hdrs = glob([
-        "include/**/*.h",
-        "include/**/*.hpp",
-        "src/**/*.h",
-        "src/**/*.hpp",
-        "src/**/*.list",
-        "src/atl/util/pm/pmi_rt/pmi_rt.c",
-    ]) + [":oneccl_config_h"],
+    hdrs = glob(
+        [
+            "include/**/*.h",
+            "include/**/*.hpp",
+            "src/**/*.h",
+            "src/**/*.hpp",
+            "src/**/*.list",
+            "src/atl/util/pm/pmi_rt/pmi_rt.c",
+        ],
+        allow_empty = True,
+    ) + [":oneccl_config_h"],
     copts = [
         "-Wall",
         "-Wextra",

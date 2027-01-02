@@ -140,18 +140,21 @@ _INCLUDES_LIST = [
     "third_party/xbyak_aarch64/xbyak_aarch64",
 ]
 
-_TEXTUAL_HDRS_LIST = glob([
-    "include/**/*",
-    "include/*",
-    "src/common/*.hpp",
-    "src/common/**/*.h",
-    "src/cpu/*.hpp",
-    "src/cpu/**/*.hpp",
-    "src/cpu/jit_utils/**/*.hpp",
-    "third_party/**/*.h",
-    "third_party/ittnotify/**/*.h",
-    "third_party/xbyak_aarch64/**/*.h",
-]) + [
+_TEXTUAL_HDRS_LIST = glob(
+    [
+        "include/**/*",
+        "include/*",
+        "src/common/*.hpp",
+        "src/common/**/*.h",
+        "src/cpu/*.hpp",
+        "src/cpu/**/*.hpp",
+        "src/cpu/jit_utils/**/*.hpp",
+        "third_party/**/*.h",
+        "third_party/ittnotify/**/*.h",
+        "third_party/xbyak_aarch64/**/*.h",
+    ],
+    allow_empty = True,
+) + [
     ":dnnl_config_h",
     ":dnnl_version_h",
     ":dnnl_version_hash_h",
@@ -175,6 +178,7 @@ cc_library(
             "third_party/ittnotify/ittnotify/*.c",
             "third_party/xbyak_aarch64/src/*.cpp",
         ],
+        allow_empty = True,
         exclude = [
             "src/cpu/aarch64/acl_*.cpp",
             "src/cpu/aarch64/matmul/acl_*.cpp",

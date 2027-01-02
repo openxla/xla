@@ -137,6 +137,7 @@ cc_library(
             "src/graph/utils/pm/*.cpp",
             "third_party/xbyak_aarch64/src/*.cpp",
         ],
+        allow_empty = True,
         exclude = [
             "src/common/logging.cpp",
             "src/cpu/x64/**",
@@ -174,6 +175,7 @@ cc_library(
             "third_party/ittnotify/**/*.h",
             "third_party/xbyak_aarch64/**/*.h",
         ],
+        allow_empty = True,
     ) + [
         ":dnnl_config_h",
         ":dnnl_version_h",

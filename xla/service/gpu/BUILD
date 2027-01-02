@@ -30,10 +30,13 @@ package_group(
 #Filegroup used to collect source files for dependency checking.
 filegroup(
     name = "c_srcs",
-    data = glob([
-        "**/*.cc",
-        "**/*.h",
-    ]),
+    data = glob(
+        [
+            "**/*.cc",
+            "**/*.h",
+        ],
+        allow_empty = True,
+    ),
 )
 
 # Forwarding proto target kept temporarily for downstream consumers (e.g. JAX).

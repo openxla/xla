@@ -224,6 +224,7 @@ python_extension(
             "transformer_engine/jax/csrc/*/*.h",
             "transformer_engine/jax/csrc/*/*.cpp",
         ],
+        allow_empty = True,
         exclude = [
             "transformer_engine/jax/csrc/extensions/utils.h",
             "transformer_engine/jax/csrc/extensions/utils.cpp",

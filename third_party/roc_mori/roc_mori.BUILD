@@ -81,12 +81,15 @@ alias(
 # in src/shmem, so the header glob is hosted here, not in src/shmem/BUILD.bazel.
 cc_library(
     name = "mori_shmem_headers",
-    hdrs = glob([
-        "include/mori/shmem/**/*.hpp",
-        "include/mori/shmem/**/*.h",
-        "include/mori/shmem/**/*.hh",
-        "include/mori/shmem/**/*.inc",
-    ]),
+    hdrs = glob(
+        [
+            "include/mori/shmem/**/*.hpp",
+            "include/mori/shmem/**/*.h",
+            "include/mori/shmem/**/*.hh",
+            "include/mori/shmem/**/*.inc",
+        ],
+        allow_empty = True,
+    ),
     # Using `defines` (not `local_defines`) is intentional: it propagates
     # through CcInfo to all dependents.
     defines = ["MORI_MULTITHREAD_SUPPORT"],
@@ -116,6 +119,7 @@ cc_library(
             "include/mori/**/*.hh",
             "include/mori/**/*.inc",
         ],
+        allow_empty = True,
         exclude = [
             # shmem/ is exposed by :mori_shmem_headers above.
             "include/mori/shmem/**",

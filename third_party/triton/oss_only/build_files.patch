@@ -5,7 +5,7 @@ diff --git b/BUILD b/BUILD
 new file mode 100644
 --- /dev/null
 +++ b/BUILD
-@@ -0,0 +1,1316 @@
+@@ -0,0 +1,1318 @@
 +# This package imports OpenAI's Triton (https://github.com/triton-lang/triton).
 +
 +# copybara:uncomment load("@rules:copybara.bzl", "copybara_config_test")
@@ -970,6 +970,7 @@ new file mode 100644
 +            "include/triton/Dialect/TritonNvidiaGPU/Transforms/Passes.h",
 +            "include/triton/Dialect/TritonNvidiaGPU/Transforms/TMAUtilities.h",
 +        ],
++        allow_empty = True,
 +    ),
 +    copts = select({
 +        ":compiler_is_msvc": [],
@@ -1027,6 +1028,7 @@ new file mode 100644
 +            "include/triton/Conversion/TritonToTritonGPU/*.h",
 +        ],
 +        exclude = ["include/triton/Conversion/TritonToTritonGPU/Passes.h"],
++        allow_empty = True,
 +    ),
 +    copts = _no_unused_variable,
 +    includes = ["include"],
