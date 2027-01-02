@@ -6141,6 +6141,21 @@ TEST_F(HloParserTest, ParseShapeStringWithTilingLayout) {
                   "Dimensions size is 3, but minor to major size is 1.");
 }
 
+TEST_F(HloParserTest, ParseShapeStringRejectsNonPermutationLayout) {
+  EXPECT_THAT(
+      ParseShape("f32[2,3]{0,7}"),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                             ::testing::HasSubstr("out-of-bounds")));
+  EXPECT_THAT(
+      ParseShape("f32[2,3]{-1,0}"),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                             ::testing::HasSubstr("out-of-bounds")));
+  EXPECT_THAT(
+      ParseShape("f32[2,3]{0,0}"),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                             ::testing::HasSubstr("duplicate")));
+}
+
 TEST_F(HloParserTest, ParseShapeStringWithElementSizeInBits) {
   // Tile, element size, and memory space.
   std::string shape_string = "s4[123,456]{1,0:T(2,128)E(4)}";

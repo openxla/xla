@@ -7712,6 +7712,11 @@ bool HloParserImpl::ParseShape(Shape* result,
               "Layout has physical shape, but is not for a sparse array: %s",
               layout.ToString()));
     }
+    if (absl::Status status =
+            LayoutUtil::ValidateLayoutForShape(layout, *result);
+        !status.ok()) {
+      return Error(lexer_.GetLoc(), status.message());
+    }
     *result->mutable_layout() = layout;
   }
   return true;
