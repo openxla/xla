@@ -31,8 +31,10 @@ limitations under the License.
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "llvm/Support/CodeGen.h"
 #include "mlir/IR/MLIRContext.h"
+#include "third_party/gloop/util/gtl/c_memcpy.h"
 #include "xla/backends/cpu/codegen/fusion_compiler.h"
 #include "xla/backends/cpu/codegen/ir_compiler.h"
 #include "xla/backends/cpu/codegen/jit_compiler.h"
@@ -159,7 +161,7 @@ TEST_F(PadToStaticKernelEmitterTest, EmitsAndExecutesUnalignedF16) {
   alignas(16) std::array<uint8_t, 14> input_bytes = {};
   std::array<half, 5> input_vals = {half(1.0f), half(2.0f), half(3.0f),
                                     half(-9.0f), half(-9.0f)};
-  std::memcpy(input_bytes.data(), input_vals.data(), 10);
+  gtl::c_memcpy(input_bytes, input_vals, 10);
   int32_t dyn_size = 3;
   std::memcpy(input_bytes.data() + 10, &dyn_size, sizeof(dyn_size));
 
@@ -224,8 +226,8 @@ TEST_F(PadToStaticKernelEmitterTest, EmitsAndExecutesMultiDimNonDefaultLayout) {
   input_data[5] = 211;
   std::array<int32_t, 3> input_dims = {3, 2, 1};
   alignas(16) std::array<uint8_t, 84> input_bytes = {};
-  std::memcpy(input_bytes.data(), input_data.data(), 72);
-  std::memcpy(input_bytes.data() + 72, input_dims.data(), 12);
+  gtl::c_memcpy(input_bytes, input_data, 72);
+  gtl::c_memcpy(absl::MakeSpan(input_bytes).subspan(72), input_dims, 12);
 
   std::array<int32_t, 18> output_data = {};
   std::array<int32_t, 3> output_dims = {-1, -1, -1};

@@ -31,8 +31,10 @@ limitations under the License.
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "llvm/Support/CodeGen.h"
 #include "mlir/IR/MLIRContext.h"
+#include "third_party/gloop/util/gtl/c_memcpy.h"
 #include "xla/backends/cpu/codegen/fusion_compiler.h"
 #include "xla/backends/cpu/codegen/ir_compiler.h"
 #include "xla/backends/cpu/codegen/jit_compiler.h"
@@ -179,13 +181,13 @@ TEST_F(SliceToDynamicKernelEmitterTest, EmitsAndExecutesSliceToDynamic) {
   EXPECT_EQ(CallKernel(kernel, &frame), nullptr);
 
   std::array<float, 4> packed_values = {};
-  std::memcpy(packed_values.data(), output_bytes.data(),
-              packed_values.size() * sizeof(float));
+  gtl::c_memcpy(packed_values, output_bytes,
+                packed_values.size() * sizeof(float));
   EXPECT_THAT(packed_values, ElementsAre(1.0f, 2.0f, 4.0f, 5.0f));
 
   std::array<int32_t, 2> metadata_dims = {};
-  std::memcpy(metadata_dims.data(), output_bytes.data() + 24,
-              metadata_dims.size() * sizeof(int32_t));
+  gtl::c_memcpy(metadata_dims, absl::MakeConstSpan(output_bytes).subspan(24),
+                metadata_dims.size() * sizeof(int32_t));
   EXPECT_THAT(metadata_dims, ElementsAre(2, 2));
 }
 
@@ -316,13 +318,13 @@ TEST_F(SliceToDynamicKernelEmitterTest,
   EXPECT_EQ(CallKernel(kernel, &frame), nullptr);
 
   std::array<int32_t, 6> packed_values = {};
-  std::memcpy(packed_values.data(), output_bytes.data(),
-              packed_values.size() * sizeof(int32_t));
+  gtl::c_memcpy(packed_values, output_bytes,
+                packed_values.size() * sizeof(int32_t));
   EXPECT_THAT(packed_values, ElementsAre(1, 101, 201, 11, 111, 211));
 
   std::array<int32_t, 3> metadata_dims = {};
-  std::memcpy(metadata_dims.data(), output_bytes.data() + 72,
-              metadata_dims.size() * sizeof(int32_t));
+  gtl::c_memcpy(metadata_dims, absl::MakeConstSpan(output_bytes).subspan(72),
+                metadata_dims.size() * sizeof(int32_t));
   EXPECT_THAT(metadata_dims, ElementsAre(3, 2, 1));
 }
 
