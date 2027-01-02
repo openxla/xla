@@ -32,3 +32,51 @@ func.func @triton_xla_extract_2d(%arg0: !tt.ptr<i4>) -> (tensor<16x16xi8>) {
   // CHECK: return %[[RESHAPE]] : tensor<16x16xi8>
   func.return %ext : tensor<16x16xi8>
 }
+
+// -----
+
+// CHECK-LABEL: @sitofp_block_arg
+func.func @sitofp_block_arg(%arg0: tensor<16xi32>) -> tensor<16xf32> {
+  // CHECK: arith.sitofp %arg0 : tensor<16xi32> to tensor<16xf32>
+  %0 = arith.sitofp %arg0 : tensor<16xi32> to tensor<16xf32>
+  return %0 : tensor<16xf32>
+}
+
+// -----
+
+// CHECK-LABEL: @preserve_double_rounding_s64_f64_f32
+func.func @preserve_double_rounding_s64_f64_f32(%arg0: tensor<16xi64>) -> tensor<16xf32> {
+  // CHECK: %[[F64:.*]] = arith.sitofp %arg0 : tensor<16xi64> to tensor<16xf64>
+  // CHECK: %[[F32:.*]] = arith.truncf %[[F64]] : tensor<16xf64> to tensor<16xf32>
+  // CHECK: return %[[F32]] : tensor<16xf32>
+  %0 = arith.sitofp %arg0 : tensor<16xi64> to tensor<16xf64>
+  %1 = arith.truncf %0 : tensor<16xf64> to tensor<16xf32>
+  return %1 : tensor<16xf32>
+}
+
+// -----
+
+// CHECK-LABEL: @preserve_double_rounding_s32_f32_bf16
+func.func @preserve_double_rounding_s32_f32_bf16(%arg0: tensor<16xi32>) -> tensor<16xbf16> {
+  // CHECK: %[[F32:.*]] = arith.sitofp %arg0 : tensor<16xi32> to tensor<16xf32>
+  // CHECK: %[[BF16:.*]] = arith.truncf %[[F32]] : tensor<16xf32> to tensor<16xbf16>
+  // CHECK: return %[[BF16]] : tensor<16xbf16>
+  %0 = arith.sitofp %arg0 : tensor<16xi32> to tensor<16xf32>
+  %1 = arith.truncf %0 : tensor<16xf32> to tensor<16xbf16>
+  return %1 : tensor<16xbf16>
+}
+
+// -----
+
+// CHECK-LABEL: @triton_xla_extract_multi_reduced_unit_dims
+func.func @triton_xla_extract_multi_reduced_unit_dims(%arg0: !tt.ptr<i4>) -> (tensor<16xi8>) {
+  // CHECK: triton_xla.extract from %arg0
+  // CHECK-SAME: as memref<1x1x1x1x64x1xi8, #xtile.layout<[5, 4, 3, 2, 1, 0]>>
+  // CHECK-SAME: [0, 0, 0, 0, 0, 0] [1, 1, 1, 1, 8, 1] [1, 1, 1, 1, 1, 1] : tensor<8xi8>
+  %c0 = arith.constant 0 : index
+  %extracted_tensor = triton_xla.extract from %arg0
+      as memref<1x1x1x1x128x1xi4, #xtile.layout<[5, 4, 3, 2, 1, 0]>>
+      [0, 0, 0, 0, %c0, 0] [1, 1, 1, 1, 16, 1] [1, 1, 1, 1, 1, 1] : tensor<16xi4>
+  %ext = arith.extsi %extracted_tensor : tensor<16xi4> to tensor<16xi8>
+  func.return %ext : tensor<16xi8>
+}
