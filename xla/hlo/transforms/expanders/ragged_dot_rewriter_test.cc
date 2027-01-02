@@ -18,21 +18,29 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "absl/strings/substitute.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/utils/ragged_dot_utils.h"
+#include "xla/hlo/evaluator/hlo_evaluator.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
+#include "xla/hlo/testlib/verified_hlo_module.h"
+#include "xla/literal.h"
+#include "xla/literal_util.h"
 
 namespace xla {
 namespace {
@@ -379,6 +387,142 @@ TEST_F(RaggedDotRewriterTest, BatchContracting) {
   // CHECK-SAME: lhs_batch_dims={0}, lhs_contracting_dims={2},
   // CHECK-SAME: rhs_batch_dims={0}, rhs_contracting_dims={1}
   )");
+}
+
+TEST_F(RaggedDotRewriterTest, NarrowIntegerGroupSizesMatchEvaluator) {
+  struct TestCase {
+    absl::string_view type_name;
+    int64_t num_groups;
+    int64_t ragged_size;
+    absl::string_view groups;
+    absl::string_view weights;
+  };
+  const TestCase cases[] = {
+      {"u8", 3, 300, "100, 100, 100", "1, 2, 3"},
+      {"s8", 3, 300, "100, 100, 100", "1, 2, 3"},
+      {"s8", 4, 64, "50, 50, 50, 120", "1, 2, 3, 7"},
+      {"s16", 2, 40000, "20000, 20000", "2, 5"},
+      {"u16", 2, 80000, "40000, 40000", "2, 5"},
+      {"s4", 2, 12, "6, 6", "2, 5"},
+      {"u4", 2, 24, "12, 12", "2, 5"},
+  };
+
+  constexpr absl::string_view kNonContractingTemplate = R"hlo(
+  HloModule non_contracting_$0_$2
+
+  ENTRY main {
+    one = f32[] constant(1)
+    lhs = f32[$2,2]{1,0} broadcast(one), dimensions={}
+    w = f32[$1]{0} constant({$4})
+    rhs = f32[$1,2,2]{2,1,0} broadcast(w), dimensions={0}
+    gs_s32 = s32[$1]{0} constant({$3})
+    gs = $0[$1]{0} convert(gs_s32)
+    ROOT out = f32[$2,2]{1,0} ragged-dot(lhs, rhs, gs),
+        lhs_contracting_dims={1}, rhs_contracting_dims={1},
+        lhs_ragged_dims={0}, rhs_group_dims={0}
+  })hlo";
+
+  constexpr absl::string_view kContractingTemplate = R"hlo(
+  HloModule contracting_$0_$2
+
+  ENTRY main {
+    idx = s32[$2]{0} iota(), iota_dimension=0
+    mid = s32[$2]{0} broadcast(s32[] constant($4)), dimensions={}
+    hi = pred[$2]{0} compare(idx, mid), direction=GE
+    v1 = f32[$2]{0} broadcast(f32[] constant(1)), dimensions={}
+    v3 = f32[$2]{0} broadcast(f32[] constant(3)), dimensions={}
+    col = f32[$2]{0} select(hi, v3, v1)
+    lhs = f32[2,$2]{1,0} broadcast(col), dimensions={1}
+    rhs = f32[$2,2]{1,0} broadcast(col), dimensions={0}
+    gs_s32 = s32[$1]{0} constant({$3})
+    gs = $0[$1]{0} convert(gs_s32)
+    ROOT out = f32[$1,2,2]{2,1,0} ragged-dot(lhs, rhs, gs),
+        lhs_contracting_dims={1}, rhs_contracting_dims={0},
+        lhs_ragged_dims={1}
+  })hlo";
+
+  for (const TestCase& tc : cases) {
+    const std::string hlos[] = {
+        absl::Substitute(kNonContractingTemplate, tc.type_name, tc.num_groups,
+                         tc.ragged_size, tc.groups, tc.weights),
+        absl::Substitute(kContractingTemplate, tc.type_name, tc.num_groups,
+                         tc.ragged_size, tc.groups, tc.ragged_size / 2),
+    };
+    for (const std::string& hlo : hlos) {
+      ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                           ParseAndReturnVerifiedModule(hlo));
+      ASSERT_OK_AND_ASSIGN(Literal expected,
+                           HloEvaluator().Evaluate(*module, {}));
+      ASSERT_OK_AND_ASSIGN(bool changed,
+                           RunHloPass(RaggedDotRewriter(), module.get()));
+      EXPECT_TRUE(changed);
+      EXPECT_THAT(HloEvaluator().Evaluate(*module, {}),
+                  IsOkAndHolds(::testing::Eq(std::cref(expected))))
+          << tc.type_name << " N=" << tc.ragged_size;
+    }
+  }
+}
+
+TEST_F(RaggedDotRewriterTest, U64GroupSizesAtOrAbove2To63PreserveRows) {
+  constexpr absl::string_view kHlo = R"hlo(
+  HloModule u64_large_group_size
+
+  ENTRY main {
+    one = f32[] constant(1)
+    lhs = f32[20,2]{1,0} broadcast(one), dimensions={}
+    w = f32[2]{0} constant({1, 2})
+    rhs = f32[2,2,2]{2,1,0} broadcast(w), dimensions={0}
+    gs = u64[2]{0} constant({10, 9223372036854775808})
+    ROOT out = f32[20,2]{1,0} ragged-dot(lhs, rhs, gs),
+        lhs_contracting_dims={1}, rhs_contracting_dims={1},
+        lhs_ragged_dims={0}, rhs_group_dims={0}
+  })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       RunHloPass(RaggedDotRewriter(), module.get()));
+  EXPECT_TRUE(changed);
+  Literal expected = LiteralUtil::CreateR2<float>(
+      {{2, 2}, {2, 2}, {2, 2}, {2, 2}, {2, 2}, {2, 2}, {2, 2},
+       {2, 2}, {2, 2}, {2, 2}, {4, 4}, {4, 4}, {4, 4}, {4, 4},
+       {4, 4}, {4, 4}, {4, 4}, {4, 4}, {4, 4}, {4, 4}});
+  EXPECT_THAT(HloEvaluator().Evaluate(*module, {}),
+              IsOkAndHolds(::testing::Eq(std::cref(expected))));
+}
+
+TEST_F(RaggedDotRewriterTest, WidensNarrowAndUnsignedGroupSizes) {
+  struct RewriteCase {
+    absl::string_view gs_type;
+    int64_t num_groups;
+    int64_t ragged_size;
+    absl::string_view expected_type;
+  };
+  const RewriteCase cases[] = {
+      {"u8", 3, 300, "s32"},
+      {"u32", 2, 16, "s64"},
+      {"s16", 40000, 16, "s64"},
+      {"s32", 2, 2147483648LL, "s64"},
+  };
+  for (const RewriteCase& tc : cases) {
+    CheckRaggedDotRewrite(
+        absl::Substitute(R"hlo(
+  HloModule widen_$0_$1_$2
+
+  ENTRY main {
+    p0 = f32[$2,4]{1,0} parameter(0)
+    p1 = f32[$1,4,8]{2,1,0} parameter(1)
+    p2 = $0[$1]{0} parameter(2)
+    ROOT out = f32[$2,8]{1,0} ragged-dot(p0, p1, p2),
+        lhs_contracting_dims={1}, rhs_contracting_dims={1},
+        lhs_ragged_dims={0}, rhs_group_dims={0}
+  })hlo",
+                         tc.gs_type, tc.num_groups, tc.ragged_size),
+        absl::Substitute(R"(
+  // CHECK: $2[$0]{0} convert(%p2)
+  // CHECK: $2[$1]{0} iota()
+  )",
+                         tc.num_groups, tc.ragged_size, tc.expected_type));
+  }
 }
 
 }  // namespace
