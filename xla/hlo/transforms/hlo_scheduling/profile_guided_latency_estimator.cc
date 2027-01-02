@@ -142,7 +142,7 @@ LatencyEstimator::TimeCost ProfileGuidedLatencyEstimator::GetLatencyBetween(
     VLOG(2) << "PGLE found latency between " << from.GetInstr().name()
             << " and " << target.GetInstr().name() << " in latency info";
     HandleFoundInstructionLatency(aggregator_.get(), from, target);
-    return it2->second * CyclesPerMicrosecond();
+    return it2->second;
   }
 
   // For async-start/done instructions, if there is no entry in latencies, fall
@@ -153,7 +153,7 @@ LatencyEstimator::TimeCost ProfileGuidedLatencyEstimator::GetLatencyBetween(
             << " and (assumed)" << target.GetInstr().name()
             << " in instruction costs";
     HandleFoundInstructionLatency(aggregator_.get(), from, target);
-    return *it->second.cost * CyclesPerMicrosecond();
+    return *it->second.cost;
   }
 
   VLOG(1) << "PGLE did not find relevant profiling info for '"

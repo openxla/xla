@@ -478,4 +478,54 @@ TEST_F(ProfileGuidedLatencyEstimatorTest,
               absl_testing::StatusIs(absl::StatusCode::kFailedPrecondition));
 }
 
+TEST_F(ProfileGuidedLatencyEstimatorTest,
+       CyclesPerMicrosecondNotDoubleCountedInGetLatencyBetween) {
+  class HighFrequencyLatencyEstimator : public ApproximateLatencyEstimator {
+   public:
+    int CyclesPerMicrosecond() const override { return 1000; }
+  };
+
+  constexpr absl::string_view kHlo = R"(
+HloModule module, is_scheduled=true
+
+ENTRY entry {
+  p0 = f32[16,64,256]{2,1,0} parameter(0)
+  p1 = f32[16,64,256]{2,1,0} parameter(1)
+  p2 = f32[16,64,256]{2,1,0} parameter(2)
+  p3 = f32[16,64,256]{2,1,0} parameter(3)
+  cp1s = (f32[16,64,256]{2,1,0}, f32[16,64,256]{2,1,0}, u32[], u32[]) collective-permute-start(p2), source_target_pairs={{1,0},{0,3},{3,2}}
+  cp2s = (f32[16,64,256]{2,1,0}, f32[16,64,256]{2,1,0}, u32[], u32[]) collective-permute-start(p3), source_target_pairs={{1,0},{0,3},{3,2}}
+  c0 = f32[16,256,256]{2,1,0} convolution(p0, p1),
+    window={size=16 stride=15 lhs_dilate=16}, dim_labels=0fb_0io->0fb
+  cp1d = f32[16,64,256]{2,1,0} collective-permute-done(cp1s)
+  cp2d = f32[16,64,256]{2,1,0} collective-permute-done(cp2s)
+  ROOT tuple.2 = (f32[16,256,256]{2,1,0}, f32[16,64,256]{2,1,0}, f32[16,64,256]{2,1,0}) tuple(c0, cp1d, cp2d)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto hlo_module, ParseAndReturnVerifiedModule(kHlo));
+  tensorflow::profiler::ProfiledInstructionsProto proto;
+  ASSERT_TRUE(tsl::protobuf::TextFormat::ParseFromString(
+      R"pb(
+        costs { name: "c0" cost_us: 10.0 }
+        costs { name: "cp1s" cost_us: 40.0 }
+        latencies { source: "cp2s" target: "cp2d" latency_us: 80.0 }
+      )pb",
+      &proto));
+
+  ProfileGuidedLatencyEstimator estimator(
+      GetDefaultSchedConfig(),
+      std::make_unique<HighFrequencyLatencyEstimator>(), proto);
+
+  EXPECT_EQ(estimator.NodeCost(FindInstruction(hlo_module.get(), "c0")),
+            10000.0);
+  EXPECT_EQ(estimator.GetLatencyBetween(
+                HloGraphNode(FindInstruction(hlo_module.get(), "cp1s"), 0),
+                HloGraphNode(FindInstruction(hlo_module.get(), "cp1d"), 1)),
+            40000.0);
+  EXPECT_EQ(estimator.GetLatencyBetween(
+                HloGraphNode(FindInstruction(hlo_module.get(), "cp2s"), 2),
+                HloGraphNode(FindInstruction(hlo_module.get(), "cp2d"), 3)),
+            80000.0);
+}
+
 }  // namespace xla
