@@ -258,7 +258,7 @@ PjRtStreamExecutorRawBuffer::CopyRawHostToDeviceAndReturnEvent(
           }
         });
   }
-  se::Stream* stream = local_device_->host_to_device_stream();
+  se::Stream* stream = local_device_->GetHostToDeviceStream();
   auto device_event =
       BufferSequencingEvent::Create(client_->async_work_runner());
   device_event.AndThen([device_buffer = device_buffer_]() {});
@@ -629,7 +629,7 @@ PjRtStreamExecutorRawBuffer::CopyChunksFromHostToDeviceAndReturnEvent(
         });
   }
   return CopyStreamExecutorChunksAndReturnEvent(
-      this, client_, local_device_, local_device_->host_to_device_stream(),
+      this, client_, local_device_, local_device_->GetHostToDeviceStream(),
       device_buffer_, chunks, std::move(dependencies), std::move(control_deps),
       "PjRtStreamExecutorRawBuffer::CopyChunksFromHostToDevice",
       [](se::Stream* stream, se::DeviceAddressBase sub_buffer,

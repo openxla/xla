@@ -108,6 +108,7 @@ class LocalDeviceState {
     // Share of device-to-device copy streams reserved for transfers that have
     // nothing left to wait on the GPU. 0 (default) reserves none.
     double ready_d2d_stream_fraction = 0.0;
+    int num_host_to_device_streams = 1;
   };
 
   using DeviceErrorCallback =
@@ -143,8 +144,12 @@ class LocalDeviceState {
 
   se::Stream* compute_stream() const { return compute_stream_.get(); }
   se::Stream* host_to_device_stream() const {
-    return host_to_device_stream_.get();
+    return host_to_device_streams_.front().get();
   }
+
+  // Returns a host to device stream. Allocates streams in a round-robin fashion
+  // amongst the available streams.
+  se::Stream* GetHostToDeviceStream();
 
   // Returns a device to host stream. Allocates streams in a round-robin fashion
   // amongst the available streams.
@@ -291,18 +296,20 @@ class LocalDeviceState {
   se::StreamExecutor* const executor_;
   LocalClient* const client_;
   std::unique_ptr<se::Stream> compute_stream_;
-  std::unique_ptr<se::Stream> host_to_device_stream_;
+  std::vector<std::unique_ptr<se::Stream>> host_to_device_streams_;
   std::vector<std::unique_ptr<se::Stream>> device_to_host_streams_;
   std::vector<std::unique_ptr<se::Stream>> device_to_device_streams_;
   std::vector<std::unique_ptr<se::Stream>> fixed_size_pool_usage_streams_;
   std::vector<std::unique_ptr<se::Stream>> external_ready_event_streams_;
 
+  static constexpr int kNumHostToDeviceStreams = 1;
   static constexpr int kNumDeviceToHostStreams = 4;
   static constexpr int kNumDeviceToDeviceStreams = 4;
   static constexpr int kNumFixedSizePoolUsageStreams = 4;
   static constexpr int kNumExternalReadyEventStreams = 4;
 
   absl::Mutex mu_;
+  int next_host_to_device_stream_ ABSL_GUARDED_BY(mu_) = 0;
   int next_device_to_host_stream_ ABSL_GUARDED_BY(mu_) = 0;
   int next_device_to_device_stream_ ABSL_GUARDED_BY(mu_) = 0;
   int next_ready_copy_stream_ ABSL_GUARDED_BY(mu_) = 0;
