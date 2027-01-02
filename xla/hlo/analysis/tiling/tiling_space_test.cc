@@ -1575,6 +1575,78 @@ TEST_F(TilingSpaceTest, ScanWithNonElementwiseEpilogueIsRejected) {
                        HasSubstr("could not be located in the tiling space")));
 }
 
+TEST_F(TilingSpaceTest, ScanCarryDoesNotDefineScanDimension) {
+  // The root dimension of size 128 belongs to the carry. The scan dimension has
+  // size 8 and is not part of the root.
+  EXPECT_THAT(CreateTilingSpace(R"(
+    HloModule m
+    add {
+      p0 = f32[128] parameter(0)
+      c0 = f32[128] parameter(1)
+      c1 = f32[128] parameter(2)
+      a0 = f32[128] add(p0, c0)
+      a1 = f32[128] add(p0, c1)
+      ROOT t = (f32[128], f32[128], f32[128]) tuple(a0, a0, a1)
+    }
+    fused_computation {
+      p0 = f32[8,128] parameter(0)
+      init0 = f32[128] parameter(1)
+      init1 = f32[128] parameter(2)
+      scan = (f32[8,128], f32[128], f32[128]) scan(p0, init0, init1),
+        dimensions={0}, num_carries=2, is_associative=true, to_apply=add
+      ROOT carry = f32[128] get-tuple-element(scan), index=1
+    }
+    ENTRY e {
+      p0 = f32[8,128] parameter(0)
+      init0 = f32[128] parameter(1)
+      init1 = f32[128] parameter(2)
+      ROOT fusion = f32[128] fusion(p0, init0, init1), kind=kCustom,
+        calls=fused_computation
+    }
+  )"),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("could not be located in the tiling space")));
+}
+
+TEST_F(TilingSpaceTest, MultiOutputScanNonZeroOutputPropagatesDimensions) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+    HloModule m
+    add {
+      x0 = f32[128] parameter(0)
+      x1 = f32[128] parameter(1)
+      c = f32[128] parameter(2)
+      a0 = f32[128] add(x0, c)
+      a1 = f32[128] add(x1, c)
+      ROOT t = (f32[128], f32[128], f32[128]) tuple(a0, a1, a0)
+    }
+    fused_computation {
+      p0 = f32[8,128] parameter(0)
+      p1 = f32[8,128] parameter(1)
+      init = f32[128] parameter(2)
+      scan = (f32[8,128], f32[8,128], f32[128]) scan(p0, p1, init),
+        dimensions={0}, num_carries=1, is_associative=true, to_apply=add
+      ROOT out1 = f32[8,128] get-tuple-element(scan), index=1
+    }
+    ENTRY e {
+      p0 = f32[8,128] parameter(0)
+      p1 = f32[8,128] parameter(1)
+      init = f32[128] parameter(2)
+      ROOT fusion = f32[8,128] fusion(p0, p1, init), kind=kCustom,
+        calls=fused_computation
+    }
+  )");
+  const HloInstruction* out1 = root->fused_expression_root();
+  const HloInstruction* scan = out1->operand(0);
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
+  EXPECT_EQ(tiling_space->GetDimensionInfo(*scan, 0).type,
+            TilingSpace::DimensionSemantics::kSequential);
+  EXPECT_EQ(tiling_space->GetDimensionInfo(*scan, 1).type,
+            TilingSpace::DimensionSemantics::kParallel);
+}
+
 TEST_F(TilingSpaceTest, GatherSingleIndexedDimCreatesRTVar) {
   HloInstruction* root = ParseAndGetRoot(R"(
     HloModule m
