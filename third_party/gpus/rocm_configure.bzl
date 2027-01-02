@@ -588,7 +588,6 @@ _ENVIRONS = [
 remote_rocm_configure = repository_rule(
     implementation = _create_local_rocm_repository,
     environ = _ENVIRONS,
-    remotable = True,
     attrs = {
         "environ": attr.string_dict(),
         "_find_rocm_config": attr.label(
