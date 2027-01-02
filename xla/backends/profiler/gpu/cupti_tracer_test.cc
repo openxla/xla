@@ -21,6 +21,7 @@ limitations under the License.
 #include <chrono>  // NOLINT(build/c++11)
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <thread>  // NOLINT(build/c++11)
@@ -151,9 +152,30 @@ class CuptiTracerTest : public ::testing::Test {
         .WillOnce(Return(CUPTI_SUCCESS));
     EXPECT_CALL(*mock_, Unsubscribe(subscriber))
         .WillOnce(Return(CUPTI_SUCCESS));
-    EXPECT_CALL(*mock_, ActivityDisable(CUPTI_ACTIVITY_KIND_KERNEL))
-        .WillOnce(Return(CUPTI_SUCCESS));
+    ExpectActivityTeardown({CUPTI_ACTIVITY_KIND_KERNEL});
+  }
+
+  // Enforces flush -> disable -> flush ordering even outside InSequence tests.
+  void ExpectActivityTeardown(
+      std::initializer_list<CUpti_ActivityKind> activities,
+      CUpti_SubscriberHandle v2_subscriber = nullptr) {
+    ::testing::Sequence teardown;
     EXPECT_CALL(*mock_, ActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED))
+        .InSequence(teardown)
+        .WillOnce(Return(CUPTI_SUCCESS));
+    for (CUpti_ActivityKind kind : activities) {
+      if (v2_subscriber != nullptr) {
+        EXPECT_CALL(*mock_, ActivityDisableV2(v2_subscriber, kind, _))
+            .InSequence(teardown)
+            .WillOnce(Return(CUPTI_SUCCESS));
+      } else {
+        EXPECT_CALL(*mock_, ActivityDisable(kind))
+            .InSequence(teardown)
+            .WillOnce(Return(CUPTI_SUCCESS));
+      }
+    }
+    EXPECT_CALL(*mock_, ActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED))
+        .InSequence(teardown)
         .WillOnce(Return(CUPTI_SUCCESS));
   }
 
@@ -202,11 +224,7 @@ class CuptiTracerTest : public ::testing::Test {
         .WillOnce(SetTimestampAndReturnSuccess(final_timestamp));
     ExpectV2ResourceCallbacks(subscriber, /*enable=*/0);
     ExpectV2KernelCallback(subscriber, /*enable=*/0);
-    EXPECT_CALL(*mock_,
-                ActivityDisableV2(subscriber, CUPTI_ACTIVITY_KIND_KERNEL, _))
-        .WillOnce(Return(CUPTI_SUCCESS));
-    EXPECT_CALL(*mock_, ActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED))
-        .WillOnce(Return(CUPTI_SUCCESS));
+    ExpectActivityTeardown({CUPTI_ACTIVITY_KIND_KERNEL}, subscriber);
   }
 
   void RunCrossContextSubscribeDeadlockTest(
@@ -499,11 +517,7 @@ TEST_F(CuptiTracerTest, DisableScopeRangeTracking) {
 
   ExpectV2ResourceCallbacks(subscriber, /*enable=*/0);
   ExpectV2KernelCallback(subscriber, /*enable=*/0);
-  EXPECT_CALL(*mock_,
-              ActivityDisableV2(subscriber, CUPTI_ACTIVITY_KIND_KERNEL, _))
-      .WillOnce(Return(CUPTI_SUCCESS));
-  EXPECT_CALL(*mock_, ActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED))
-      .WillOnce(Return(CUPTI_SUCCESS));
+  ExpectActivityTeardown({CUPTI_ACTIVITY_KIND_KERNEL}, subscriber);
 
   EXPECT_CALL(*mock_, Unsubscribe(subscriber)).WillOnce(Return(CUPTI_SUCCESS));
 
@@ -601,11 +615,7 @@ TEST_F(CuptiTracerTest, GraphNodeApiExitWithoutNodeCreatedCallback) {
               EnableCallback(0, subscriber, CUPTI_CB_DOMAIN_DRIVER_API,
                              CUPTI_DRIVER_TRACE_CBID_cuGraphAddKernelNode))
       .WillOnce(Return(CUPTI_SUCCESS));
-  EXPECT_CALL(*mock_,
-              ActivityDisableV2(subscriber, CUPTI_ACTIVITY_KIND_KERNEL, _))
-      .WillOnce(Return(CUPTI_SUCCESS));
-  EXPECT_CALL(*mock_, ActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED))
-      .WillOnce(Return(CUPTI_SUCCESS));
+  ExpectActivityTeardown({CUPTI_ACTIVITY_KIND_KERNEL}, subscriber);
   EXPECT_CALL(*mock_, Unsubscribe(subscriber)).WillOnce(Return(CUPTI_SUCCESS));
   DisableProfiling();
   EXPECT_FALSE(CuptiDisabled());
@@ -681,6 +691,27 @@ TEST_F(CuptiTracerTest, EnableFailureReleasesHold) {
   EXPECT_FALSE(
       tracer.Enable(KernelTraceOptions(), cupti_collector_.get()).ok());
   EXPECT_EQ(ActiveHarvestHolds(), holds_before);
+}
+
+// A failed pre-disable flush must not leave activity kinds enabled. Talks to
+// MockCupti directly so CuptiErrorManager's undo stack does not mask it.
+TEST_F(CuptiTracerTest, FailedFlushBeforeDisableStillDisablesActivities) {
+  auto* const subscriber =
+      reinterpret_cast<CUpti_SubscriberHandle>(uintptr_t{1});
+  ::testing::NiceMock<MockCupti> mock;
+  AcceptV2Session(mock);
+  TestableCuptiTracer tracer(&mock);
+  ASSERT_OK(tracer.Enable(KernelTraceOptions(), cupti_collector_.get()));
+
+  ::testing::InSequence in_sequence;
+  EXPECT_CALL(mock, ActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED))
+      .WillOnce(Return(CUPTI_ERROR_UNKNOWN));
+  EXPECT_CALL(mock,
+              ActivityDisableV2(subscriber, CUPTI_ACTIVITY_KIND_KERNEL, _))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(mock, ActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  tracer.Disable();
 }
 
 // Enable() warns when a session selects graph-level tracing while command
@@ -813,11 +844,7 @@ TEST_F(CuptiTracerTest, CuGraphLaunchRecordsLaunchStreamId) {
               EnableCallback(0, subscriber, CUPTI_CB_DOMAIN_DRIVER_API,
                              CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch_ptsz))
       .WillOnce(Return(CUPTI_SUCCESS));
-  EXPECT_CALL(*mock_,
-              ActivityDisableV2(subscriber, CUPTI_ACTIVITY_KIND_KERNEL, _))
-      .WillOnce(Return(CUPTI_SUCCESS));
-  EXPECT_CALL(*mock_, ActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED))
-      .WillOnce(Return(CUPTI_SUCCESS));
+  ExpectActivityTeardown({CUPTI_ACTIVITY_KIND_KERNEL}, subscriber);
   EXPECT_CALL(*mock_, Unsubscribe(subscriber)).WillOnce(Return(CUPTI_SUCCESS));
   DisableProfiling();
 
@@ -932,11 +959,7 @@ TEST_F(CuptiTracerTest, StreamApis) {
                 EnableCallback(0, subscriber, CUPTI_CB_DOMAIN_DRIVER_API, cbid))
         .WillOnce(Return(CUPTI_SUCCESS));
   }
-  EXPECT_CALL(*mock_,
-              ActivityDisableV2(subscriber, CUPTI_ACTIVITY_KIND_KERNEL, _))
-      .WillOnce(Return(CUPTI_SUCCESS));
-  EXPECT_CALL(*mock_, ActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED))
-      .WillOnce(Return(CUPTI_SUCCESS));
+  ExpectActivityTeardown({CUPTI_ACTIVITY_KIND_KERNEL}, subscriber);
   EXPECT_CALL(*mock_, Unsubscribe(subscriber)).WillOnce(Return(CUPTI_SUCCESS));
   DisableProfiling();
 
@@ -1088,11 +1111,7 @@ TEST_F(CuptiTracerTest, GraphCallsAfterCreate) {
                 EnableCallback(0, subscriber, CUPTI_CB_DOMAIN_DRIVER_API, cbid))
         .WillOnce(Return(CUPTI_SUCCESS));
   }
-  EXPECT_CALL(*mock_,
-              ActivityDisableV2(subscriber, CUPTI_ACTIVITY_KIND_KERNEL, _))
-      .WillOnce(Return(CUPTI_SUCCESS));
-  EXPECT_CALL(*mock_, ActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED))
-      .WillOnce(Return(CUPTI_SUCCESS));
+  ExpectActivityTeardown({CUPTI_ACTIVITY_KIND_KERNEL}, subscriber);
   EXPECT_CALL(*mock_, Unsubscribe(subscriber)).WillOnce(Return(CUPTI_SUCCESS));
   DisableProfiling();
 
@@ -1369,14 +1388,9 @@ TEST_F(CuptiTracerTest,
       .WillOnce(SetTimestampAndReturnSuccess(3));
   ExpectV2ResourceCallbacks(subscriber, /*enable=*/0);
   ExpectV2KernelCallback(subscriber, /*enable=*/0);
-  EXPECT_CALL(*mock_,
-              ActivityDisableV2(subscriber, CUPTI_ACTIVITY_KIND_KERNEL, _))
-      .WillOnce(Return(CUPTI_SUCCESS));
-  EXPECT_CALL(*mock_,
-              ActivityDisableV2(subscriber, CUPTI_ACTIVITY_KIND_GRAPH_TRACE, _))
-      .WillOnce(Return(CUPTI_SUCCESS));
-  EXPECT_CALL(*mock_, ActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED))
-      .WillOnce(Return(CUPTI_SUCCESS));
+  ExpectActivityTeardown(
+      {CUPTI_ACTIVITY_KIND_KERNEL, CUPTI_ACTIVITY_KIND_GRAPH_TRACE},
+      subscriber);
   EXPECT_CALL(
       *mock_,
       ActivitySetAttributeV2(
@@ -1460,6 +1474,8 @@ TEST_F(CuptiTracerTest,
               EnableCallback(0, subscriber, CUPTI_CB_DOMAIN_DRIVER_API,
                              CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel))
       .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*raw_mock, ActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED))
+      .WillOnce(Return(CUPTI_SUCCESS));
   EXPECT_CALL(*raw_mock,
               ActivityDisableV2(subscriber, CUPTI_ACTIVITY_KIND_KERNEL, _))
       .WillOnce(Return(CUPTI_ERROR_UNKNOWN));
@@ -1522,11 +1538,7 @@ TEST_P(CuptiEnvironmentActivityErrorV2Test, SkipsEnvironmentAndKeepsKernel) {
   EXPECT_CALL(*mock_,
               ActivityDisableV2(subscriber, CUPTI_ACTIVITY_KIND_ENVIRONMENT, _))
       .Times(0);
-  EXPECT_CALL(*mock_,
-              ActivityDisableV2(subscriber, CUPTI_ACTIVITY_KIND_KERNEL, _))
-      .WillOnce(Return(CUPTI_SUCCESS));
-  EXPECT_CALL(*mock_, ActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED))
-      .WillOnce(Return(CUPTI_SUCCESS));
+  ExpectActivityTeardown({CUPTI_ACTIVITY_KIND_KERNEL}, subscriber);
   EXPECT_CALL(*mock_, Unsubscribe(subscriber)).WillOnce(Return(CUPTI_SUCCESS));
 
   CuptiTracerOptions options = KernelTraceOptions();
@@ -1589,10 +1601,7 @@ TEST_P(CuptiEnvironmentActivityErrorV1Test, SkipsEnvironmentAndKeepsKernel) {
   EXPECT_CALL(*mock_, Unsubscribe(subscriber)).WillOnce(Return(CUPTI_SUCCESS));
   EXPECT_CALL(*mock_, ActivityDisable(CUPTI_ACTIVITY_KIND_ENVIRONMENT))
       .Times(0);
-  EXPECT_CALL(*mock_, ActivityDisable(CUPTI_ACTIVITY_KIND_KERNEL))
-      .WillOnce(Return(CUPTI_SUCCESS));
-  EXPECT_CALL(*mock_, ActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED))
-      .WillOnce(Return(CUPTI_SUCCESS));
+  ExpectActivityTeardown({CUPTI_ACTIVITY_KIND_KERNEL});
 
   CuptiTracerOptions options = KernelTraceOptions();
   options.prefer_cupti_v2 = false;
