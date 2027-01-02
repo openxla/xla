@@ -2861,5 +2861,156 @@ ENTRY main {
   }
 }
 
+TEST_F(ThreadBlockSpecializedFusionTest,
+       NestedHorizontalPropagatesOuterClusterDim) {
+  // Outer horizontal fusion launches with cluster_x = 8 (from `cluster_8`),
+  // while `inner_horiz` locally has cluster_x = 4 (from `cluster_4` + `loop_2`).
+  // `cluster_4` must be allocated a full 8-CTA hardware cluster inside
+  // `inner_horiz` so all 8 CTAs of its hardware cluster reach its cluster
+  // barrier instead of splitting the cluster with `loop_2`.
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+
+c8_phase0 {
+  p0 = f32[1024]{0} parameter(0)
+  ROOT neg = f32[1024]{0} negate(p0)
+}
+
+c8_phase1 {
+  p0 = f32[1024]{0} parameter(0)
+  ROOT rev = f32[1024]{0} reverse(p0), dimensions={0}
+}
+
+cluster_8 {
+  p0 = f32[1024]{0} parameter(0)
+  f0 = f32[1024]{0} fusion(p0), kind=kLoop, calls=c8_phase0
+  f1 = f32[1024]{0} fusion(f0), kind=kLoop, calls=c8_phase1
+  ROOT t = (f32[1024]{0}, f32[1024]{0}) tuple(f0, f1)
+}
+
+c4_phase0 {
+  p0 = f32[512]{0} parameter(0)
+  ROOT exp = f32[512]{0} exponential(p0)
+}
+
+c4_phase1 {
+  p0 = f32[512]{0} parameter(0)
+  ROOT rev = f32[512]{0} reverse(p0), dimensions={0}
+}
+
+cluster_4 {
+  p0 = f32[512]{0} parameter(0)
+  f0 = f32[512]{0} fusion(p0), kind=kLoop, calls=c4_phase0
+  f1 = f32[512]{0} fusion(f0), kind=kLoop, calls=c4_phase1
+  ROOT t = (f32[512]{0}, f32[512]{0}) tuple(f0, f1)
+}
+
+loop_2_blocks {
+  p0 = f32[256]{0} parameter(0)
+  rev = f32[256]{0} reverse(p0), dimensions={0}
+  ROOT abs = f32[256]{0} abs(rev)
+}
+
+inner_horiz {
+  p0 = f32[512]{0} parameter(0)
+  p1 = f32[256]{0} parameter(1)
+  c4 = (f32[512]{0}, f32[512]{0}) fusion(p0), kind=kCustom, calls=cluster_4,
+    backend_config={"fusion_backend_config":{"kind":"__phased_block_cluster"}}
+  c4_0 = f32[512]{0} get-tuple-element(c4), index=0
+  c4_1 = f32[512]{0} get-tuple-element(c4), index=1
+  l2 = f32[256]{0} fusion(p1), kind=kLoop, calls=loop_2_blocks
+  ROOT t = (f32[512]{0}, f32[512]{0}, f32[256]{0}) tuple(c4_0, c4_1, l2)
+}
+
+outer_horiz {
+  p0 = f32[1024]{0} parameter(0)
+  p1 = f32[512]{0} parameter(1)
+  p2 = f32[256]{0} parameter(2)
+  c8 = (f32[1024]{0}, f32[1024]{0}) fusion(p0), kind=kCustom, calls=cluster_8,
+    backend_config={"fusion_backend_config":{"kind":"__phased_block_cluster"}}
+  c8_0 = f32[1024]{0} get-tuple-element(c8), index=0
+  c8_1 = f32[1024]{0} get-tuple-element(c8), index=1
+  ih = (f32[512]{0}, f32[512]{0}, f32[256]{0}) fusion(p1, p2), kind=kCustom,
+    calls=inner_horiz,
+    backend_config={"fusion_backend_config":{"kind":"__thread_block_specialized"}}
+  ih_0 = f32[512]{0} get-tuple-element(ih), index=0
+  ih_1 = f32[512]{0} get-tuple-element(ih), index=1
+  ih_2 = f32[256]{0} get-tuple-element(ih), index=2
+  ROOT t = (f32[1024]{0}, f32[1024]{0}, f32[512]{0}, f32[512]{0}, f32[256]{0})
+    tuple(c8_0, c8_1, ih_0, ih_1, ih_2)
+}
+
+ENTRY main {
+  p0 = f32[1024]{0} parameter(0)
+  p1 = f32[512]{0} parameter(1)
+  p2 = f32[256]{0} parameter(2)
+  ROOT fusion = (f32[1024]{0}, f32[1024]{0}, f32[512]{0}, f32[512]{0},
+                 f32[256]{0}) fusion(p0, p1, p2),
+    kind=kCustom, calls=outer_horiz,
+    backend_config={"fusion_backend_config":{"kind":"__thread_block_specialized"}}
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  const auto* fusion = Cast<HloFusionInstruction>(
+      module->entry_computation()->root_instruction());
+  HloFusionAnalysis analysis = HloFusionAnalysis::Create(*fusion, device_info_);
+  ThreadBlockSpecializedFusion fusion_emitter(analysis);
+  // [0..7: cluster_8 (8 blocks)]
+  // [8..15: inner_horiz::cluster_4 (4 blocks padded to 8)]
+  // [16..17: inner_horiz::loop_2_blocks (2 blocks)]
+  // [18..23: trailing cluster padding to multiple of 8] -> 24 blocks total.
+  EXPECT_EQ(fusion_emitter.launch_dimensions().num_blocks(), 24);
+  EXPECT_EQ(fusion_emitter.launch_dimensions().num_threads_per_block(), 128);
+  EXPECT_THAT(fusion_emitter.launch_dimensions().cluster_dims(),
+              Optional(se::ClusterDim(8, 1, 1)));
+
+  ASSERT_OK_AND_ASSIGN(
+      mlir::OwningOpRef<mlir::ModuleOp> mlir_module,
+      fusion_emitter.CreateAndLowerMLIRModule(*mlir_context_, *fusion, "fusion",
+                                              /*buffer_assignment=*/nullptr));
+  std::string mlir_str;
+  llvm::raw_string_ostream(mlir_str) << *mlir_module;
+  ASSERT_OK_AND_ASSIGN(bool mlir_check, RunFileCheck(mlir_str, R"(
+    // CHECK-LABEL: llvm.func @fusion(
+    // CHECK-SAME:    nvvm.cluster_dim = array<i32: 8, 1, 1>
+    // CHECK-DAG:     %[[CN8:.*]] = llvm.mlir.constant(-8 : i32) : i32
+    // CHECK-DAG:     %[[C4:.*]] = llvm.mlir.constant(4 : i32) : i32
+    // CHECK-DAG:     %[[C8:.*]] = llvm.mlir.constant(8 : i32) : i32
+    // CHECK-DAG:     %[[C10:.*]] = llvm.mlir.constant(10 : i32) : i32
+    // CHECK-DAG:     %[[BID:.*]] = nvvm.read.ptx.sreg.ctaid.x : i32
+    // CHECK:         %[[IN_C8:.*]] = llvm.icmp "ult" %[[BID]], %[[C8]] : i32
+    // CHECK:         llvm.cond_br %[[IN_C8]], ^[[THEN_C8:bb[0-9]+]], ^[[ELSE_C8:bb[0-9]+]]
+    // CHECK:       ^[[THEN_C8]]:
+    // CHECK:         llvm.call @fusion_nested_0(
+    // CHECK:         nvvm.cluster.arrive aligned
+    // CHECK:         nvvm.cluster.wait aligned
+    // CHECK:         llvm.call @fusion_nested_1(
+    // CHECK:       ^[[ELSE_C8]]:
+    // CHECK:         %[[INNER_BID:.*]] = llvm.add %[[BID]], %[[CN8]] : i32
+    // CHECK:         %[[IN_C4:.*]] = llvm.icmp "ult" %[[INNER_BID]], %[[C8]] : i32
+    // CHECK:         llvm.cond_br %[[IN_C4]], ^[[THEN_C4:bb[0-9]+]], ^[[ELSE_C4:bb[0-9]+]]
+    // CHECK:       ^[[THEN_C4]]:
+    // CHECK:         llvm.icmp "ult" %[[INNER_BID]], %[[C4]] : i32
+    // CHECK:         llvm.call @fusion_nested_2({{.*}}, %[[INNER_BID]])
+    // CHECK:         nvvm.cluster.arrive aligned
+    // CHECK:         nvvm.cluster.wait aligned
+    // CHECK:         llvm.icmp "ult" %[[INNER_BID]], %[[C4]] : i32
+    // CHECK:         llvm.call @fusion_nested_3({{.*}}, %[[INNER_BID]])
+    // CHECK:       ^[[ELSE_C4]]:
+    // CHECK:         %[[IN_L2:.*]] = llvm.icmp "ult" %[[INNER_BID]], %[[C10]] : i32
+    // CHECK:         llvm.cond_br %[[IN_L2]], ^[[THEN_L2:bb[0-9]+]], ^[[EXIT:bb[0-9]+]]
+    // CHECK:       ^[[THEN_L2]]:
+    // CHECK:         %[[L2_BID:.*]] = llvm.add %[[INNER_BID]], %[[CN8]] : i32
+    // CHECK:         llvm.call @fusion_nested_4({{.*}}, %[[L2_BID]])
+  )"));
+  EXPECT_TRUE(mlir_check) << mlir_str;
+
+  if (HasHopperClusterSupport()) {
+    EXPECT_TRUE(RunAndCompareNoHloPasses(kHlo, ErrorSpec{1e-4, 1e-4}));
+  }
+}
+
 }  // namespace
 }  // namespace xla::gpu
