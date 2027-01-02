@@ -68,6 +68,7 @@ class TargetMachineFeatures {
   virtual bool has_avx512fp16() const { return has_avx512fp16_; }
   virtual bool has_amx_fp16() const { return has_amx_fp16_; }
   virtual bool has_amx_fp8() const { return has_amx_fp8_; }
+  virtual bool has_apple_sme2() const { return has_apple_sme2_; }
 
  private:
   llvm::TargetMachine* target_machine_;
@@ -79,6 +80,7 @@ class TargetMachineFeatures {
   bool has_avx512fp16_ = false;
   bool has_amx_fp16_ = false;
   bool has_amx_fp8_ = false;
+  bool has_apple_sme2_ = false;
 };
 
 }  // namespace xla::cpu

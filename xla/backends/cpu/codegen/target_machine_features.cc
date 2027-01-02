@@ -88,6 +88,10 @@ TargetMachineFeatures::TargetMachineFeatures(
     has_avx512fp16_ = absl::StrContains(feature_string, "+avx512fp16");
     has_amx_fp16_ = absl::StrContains(feature_string, "+amx-fp16");
     has_amx_fp8_ = absl::StrContains(feature_string, "+amx-fp8");
+    const llvm::Triple& triple = target_machine_->getTargetTriple();
+    has_apple_sme2_ = triple.isAArch64() && triple.isMacOSX() &&
+                     target_machine_->getMCSubtargetInfo().checkFeatures(
+                         "+sme2");
     device_spec_ = DeviceSpecFromTargetMachine(*target_machine_);
   }
 }

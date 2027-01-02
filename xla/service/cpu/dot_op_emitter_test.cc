@@ -36,6 +36,61 @@ namespace {
 
 using DotOpEmitterTest = HloHardwareIndependentTestBase;
 
+class AppleSme2TargetMachineFeatures : public TargetMachineFeaturesStub {
+ public:
+  AppleSme2TargetMachineFeatures()
+      : TargetMachineFeaturesStub([](int64_t) { return MinAlign(); }) {}
+  bool has_apple_sme2() const override { return true; }
+};
+
+TEST_F(DotOpEmitterTest, AppleSme2TinyF32GemmAvoidsLibraryDispatch) {
+  constexpr absl::string_view kHloText = R"hlo(
+    HloModule apple_sme2_dot
+    ENTRY main {
+      a = f32[10,16]{1,0} parameter(0)
+      b = f32[16,10]{1,0} parameter(1)
+      c = f32[10,17]{1,0} parameter(2)
+      d = f64[10,10]{1,0} parameter(3)
+      tiny = f32[10,10]{1,0} dot(a, b), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+      larger = f32[10,17]{1,0} dot(tiny, c), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+      double = f64[10,10]{1,0} dot(d, d), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+      ROOT result = (f32[10,10], f32[10,17], f64[10,10]) tuple(tiny, larger, double)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  HloModuleConfig& config = module->mutable_config();
+  config.mutable_debug_options().set_xla_cpu_multi_thread_eigen(true);
+  config.mutable_debug_options().clear_xla_cpu_experimental_ynn_fusion_type();
+  config.mutable_debug_options().add_xla_cpu_experimental_ynn_fusion_type(
+      DebugOptions::LIBRARY_FUSION_TYPE_INDIVIDUAL_DOT);
+  const HloInstruction* tiny = FindInstruction(module.get(), "tiny");
+  const HloInstruction* larger = FindInstruction(module.get(), "larger");
+  const HloInstruction* double_dot = FindInstruction(module.get(), "double");
+  ASSERT_NE(tiny, nullptr);
+  ASSERT_NE(larger, nullptr);
+  ASSERT_NE(double_dot, nullptr);
+
+  AppleSme2TargetMachineFeatures apple_sme2;
+  TargetMachineFeaturesStub other_target([](int64_t) { return MinAlign(); });
+  EXPECT_EQ(GetDotImplementationStrategy(config, *tiny, apple_sme2,
+                                         /*allow_runtime_calls=*/true),
+            DotImplementationStrategy::kTiledLlvmIrGemm);
+  EXPECT_EQ(GetDotImplementationStrategy(config, *tiny, other_target,
+                                         /*allow_runtime_calls=*/true),
+            DotImplementationStrategy::kEigen);
+  EXPECT_EQ(GetDotImplementationStrategy(config, *larger, apple_sme2,
+                                         /*allow_runtime_calls=*/true),
+            DotImplementationStrategy::kEigen);
+  EXPECT_EQ(GetDotImplementationStrategy(config, *double_dot, apple_sme2,
+                                         /*allow_runtime_calls=*/true),
+            DotImplementationStrategy::kEigen);
+  config.mutable_debug_options().clear_xla_cpu_experimental_ynn_fusion_type();
+  EXPECT_EQ(GetDotImplementationStrategy(config, *tiny, apple_sme2,
+                                         /*allow_runtime_calls=*/true),
+            DotImplementationStrategy::kEigen);
+}
+
 TEST_F(DotOpEmitterTest, LargeM1DotStrategyDependsOnYnnDotEnabled) {
   constexpr absl::string_view kHloText = R"hlo(
     HloModule large_m1_dot

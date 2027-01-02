@@ -115,7 +115,15 @@ bool CanEmitTiledLlvmIrGemm(
   // Tiny GEMMs (max(m, k, n) < 8) are too small to benefit from library
   // dispatch, so route them to the tiled emitter even when multi-threaded Eigen
   // is enabled.
-  bool very_small_gemm = std::max({m, k, n}) < 8;
+  const int64_t max_dim = std::max({m, k, n});
+  // On Apple SME2, input repacking and library dispatch outweigh the
+  // benefit of the matrix unit for tiny FP32 dots.
+  const bool small_apple_sme2_gemm =
+      max_dim <= 16 && dot_info.result_shape.element_type() == F32 &&
+      target_machine_features.has_apple_sme2() && IsYnnDotEnabled(config) &&
+      dot_info.lhs_shape.is_static() && dot_info.rhs_shape.is_static() &&
+      dot_info.result_shape.is_static();
+  const bool very_small_gemm = max_dim < 8 || small_apple_sme2_gemm;
   if (ShouldUseMultiThreadedEigen(config) && !very_small_gemm) {
     return false;
   }
