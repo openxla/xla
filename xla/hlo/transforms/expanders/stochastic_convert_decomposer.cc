@@ -62,6 +62,17 @@ absl::Status DecomposeStochasticConvert(HloComputation* comp,
   // random value is less than the fractional bits, otherwise it will be
   // rounded down.
   if (primitive_util::IsSignedIntegralType(to_type)) {
+    // Upcast narrow floating-point types (< 32 bits) to F32 so that:
+    // 1. Multiplying the fractional part by 2^BitWidth(random_type) does not
+    //    overflow or saturate (e.g. F4E2M1FN, F6*, F8E4M3FNUZ, F8E4M3B11FNUZ,
+    //    F8E3M4, F8E4M3, F16).
+    // 2. Clamping against target integer [min, max] bounds does not saturate
+    //    the bounds into the narrow float's finite range.
+    // Every finite value of all sub-32-bit float types is exactly representable
+    // in F32.
+    if (primitive_util::BitWidth(from_type) < 32) {
+      operand = MakeConvertToHlo(operand, F32);
+    }
     ABSL_ASSIGN_OR_RETURN(HloInstruction * operand_sign,
                           MakeUnaryHlo(HloOpcode::kSign, operand));
     ABSL_ASSIGN_OR_RETURN(
@@ -75,12 +86,6 @@ absl::Status DecomposeStochasticConvert(HloComputation* comp,
     ABSL_ASSIGN_OR_RETURN(
         HloInstruction * fractional,
         MakeBinaryHlo(HloOpcode::kSubtract, operand_abs, truncated_fp));
-    // Upcasts the operand to F32 as calculating fixed_fractional needs a
-    // multiplier of 2^16  which can't be represented in F16(whose max
-    // value is 2^16 - 2^5).
-    if (from_type == F16) {
-      fractional = MakeConvertToHlo(fractional, F32);
-    }
     // Compares fractional values against unsigned random values by
     // normalizing random values into [0, 1): fractional vs. (random /
     // random_max). This equals to comparing (fractional * random_max) vs.

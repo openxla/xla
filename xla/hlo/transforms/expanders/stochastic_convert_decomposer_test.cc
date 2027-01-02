@@ -18,16 +18,22 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <memory>
 #include <string>
 
 #include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
+#include "xla/hlo/evaluator/hlo_evaluator.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/utils/hlo_matchers.h"
+#include "xla/literal.h"
+#include "xla/literal_util.h"
+#include "xla/types.h"
 
 namespace xla {
 namespace {
@@ -121,6 +127,80 @@ ENTRY entry {
   EXPECT_NE(absl::OkStatus(), result.status());
   EXPECT_THAT(result.status().message(),
               HasSubstr("must be unsigned integers"));
+}
+
+TEST_F(StochasticConvertDecomposerTest, NarrowFloatF4E2M1FNToS32) {
+  const std::string module_str = R"(
+HloModule module
+
+ENTRY entry {
+  x = f4e2m1fn[4]{0} parameter(0)
+  r = u4[4]{0} parameter(1)
+  ROOT sc = s32[4]{0} stochastic-convert(x, r)
+}
+)";
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                          ParseAndReturnVerifiedModule(module_str));
+  StochasticConvertDecomposer decomposer;
+  TF_ASSERT_OK_AND_ASSIGN(bool changed, decomposer.Run(module.get()));
+  EXPECT_TRUE(changed);
+
+  Literal x = LiteralUtil::CreateR1<tsl::float4_e2m1fn>(
+      {tsl::float4_e2m1fn(6.0f), tsl::float4_e2m1fn(-6.0f),
+       tsl::float4_e2m1fn(1.5f), tsl::float4_e2m1fn(0.5f)});
+  Literal r = LiteralUtil::CreateR1<u4>({u4(4), u4(4), u4(4), u4(4)});
+  HloEvaluator evaluator;
+  TF_ASSERT_OK_AND_ASSIGN(Literal result,
+                          evaluator.Evaluate(*module, {&x, &r}));
+  EXPECT_EQ(result, LiteralUtil::CreateR1<int32_t>({6, -6, 2, 1}));
+}
+
+TEST_F(StochasticConvertDecomposerTest, NarrowFloatF8TypesToS8) {
+  auto eval_f8 = [&](const std::string& fty, const Literal& x,
+                     const Literal& r) -> Literal {
+    const std::string module_str = absl::StrCat(R"(
+HloModule module
+
+ENTRY entry {
+  x = )",
+                                                fty, R"([4]{0} parameter(0)
+  r = u8[4]{0} parameter(1)
+  ROOT sc = s8[4]{0} stochastic-convert(x, r)
+}
+)");
+    auto module = ParseAndReturnVerifiedModule(module_str).value();
+    StochasticConvertDecomposer decomposer;
+    EXPECT_TRUE(decomposer.Run(module.get()).value());
+    HloEvaluator evaluator;
+    return evaluator.Evaluate(*module, {&x, &r}).value();
+  };
+
+  Literal r0 = LiteralUtil::CreateR1<uint8_t>({0, 0, 0, 0});
+  Literal r254 = LiteralUtil::CreateR1<uint8_t>({254, 254, 254, 254});
+
+  EXPECT_EQ(
+      eval_f8("f8e4m3fnuz",
+              LiteralUtil::CreateR1<tsl::float8_e4m3fnuz>(
+                  {tsl::float8_e4m3fnuz(1.25f), tsl::float8_e4m3fnuz(1.5f),
+                   tsl::float8_e4m3fnuz(-1.5f), tsl::float8_e4m3fnuz(0.5f)}),
+              r0),
+      LiteralUtil::CreateR1<int8_t>({2, 2, -2, 1}));
+
+  EXPECT_EQ(
+      eval_f8(
+          "f8e4m3b11fnuz",
+          LiteralUtil::CreateR1<tsl::float8_e4m3b11fnuz>(
+              {tsl::float8_e4m3b11fnuz(1.25f), tsl::float8_e4m3b11fnuz(1.5f),
+               tsl::float8_e4m3b11fnuz(-1.5f), tsl::float8_e4m3b11fnuz(0.5f)}),
+          r0),
+      LiteralUtil::CreateR1<int8_t>({2, 2, -2, 1}));
+
+  EXPECT_EQ(eval_f8("f8e3m4",
+                    LiteralUtil::CreateR1<tsl::float8_e3m4>(
+                        {tsl::float8_e3m4(1.25f), tsl::float8_e3m4(1.5f),
+                         tsl::float8_e3m4(-1.5f), tsl::float8_e3m4(0.5f)}),
+                    r254),
+            LiteralUtil::CreateR1<int8_t>({1, 1, -1, 0}));
 }
 
 }  // namespace
