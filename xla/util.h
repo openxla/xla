@@ -89,6 +89,13 @@ inline constexpr int InlineRank() { return 6; }
 using DimensionVector = absl::InlinedVector<int64_t, InlineRank()>;
 using DimLevelTypeVector = absl::InlinedVector<DimLevelType, InlineRank()>;
 
+// Inline rank of dimension vectors stored in `Shape` and `Layout`. Every live
+// shape pays for this capacity, so it is lower than InlineRank(), which suits
+// short-lived vectors. Ranks greater than 4 are uncommon in HLO and spill to
+// the heap.
+constexpr int StoredInlineRank() { return 4; }
+using StoredDimensionVector = absl::InlinedVector<int64_t, StoredInlineRank()>;
+
 // RAII timer that logs with a given label the wall clock time duration in human
 // readable form. This differs from base's ElapsedTimer primarily in that it
 // spits out the human-readable duration form.

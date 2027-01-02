@@ -581,7 +581,7 @@ class Shape {
     // The array bounds of the dimensions. For a dynamically-sized dimension,
     // the respective value in this vector is an inclusive upper limit of the
     // array bound.
-    DimensionVector dimensions;
+    StoredDimensionVector dimensions;
 
     // This vector has the same size as 'dimensions' and indicates whether the
     // respective dimension is dynamically sized.

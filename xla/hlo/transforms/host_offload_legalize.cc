@@ -482,7 +482,7 @@ absl::StatusOr<std::pair<Shape, Shape>> GetNewShapesAfterBitcastSameRank(
       // Remap the layouts of the shapes before and after the copy.
       auto apply_permutation = [&dim_map](Shape& new_shape,
                                           const Shape& original_shape) {
-        DimensionVector& minor_to_major =
+        StoredDimensionVector& minor_to_major =
             *new_shape.mutable_layout()->mutable_minor_to_major();
         for (int i = 0; i < dim_map.size(); ++i) {
           minor_to_major[i] =

@@ -348,7 +348,7 @@ class Layout {
   }
 
   absl::Span<const int64_t> minor_to_major() const { return minor_to_major_; }
-  DimensionVector* mutable_minor_to_major() { return &minor_to_major_; }
+  StoredDimensionVector* mutable_minor_to_major() { return &minor_to_major_; }
 
   // Removes the given dimension from 'minor_to_major_', and adjusts the other
   // dimensions accordingly.
@@ -484,7 +484,7 @@ class Layout {
   // The second most minor is [8,100,100,3][0], which is size 8.
   // The third most minor is [8,100,100,3][2], which is size 100.
   // And the major dim is [8,100,100,3][1], which is size 100.
-  DimensionVector minor_to_major_;
+  StoredDimensionVector minor_to_major_;
 
   // The tiles used in tiling-based layout.
   TileVector tiles_;

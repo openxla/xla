@@ -153,7 +153,7 @@ absl::StatusOr<Shape> MakeValidatedShapeImpl(
 
   shape.set_element_type(element_type);
   const int ndims = dimensions.size();
-  DimensionVector* minor_to_major = nullptr;
+  StoredDimensionVector* minor_to_major = nullptr;
   if (populate_default_layout) {
     minor_to_major = shape.mutable_layout()->mutable_minor_to_major();
     minor_to_major->reserve(ndims);
