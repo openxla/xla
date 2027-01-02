@@ -56,9 +56,8 @@ namespace {
 // instructions from them in the same computation.
 absl::flat_hash_set<HloInstruction*> PropagateAnnotationFromSources(
     const std::vector<HloInstruction*>& sources,
-    const HloComputation* computation) {
+    const HloReachabilityMap& reachability) {
   absl::flat_hash_set<HloInstruction*> to_annotate;
-  auto reachability = HloReachabilityMap::Build(computation);
   // worklist contains instructions that can reach any source instruction.
   std::queue<HloInstruction*> work_queue;
   absl::flat_hash_set<HloInstruction*> visited;
@@ -69,7 +68,7 @@ absl::flat_hash_set<HloInstruction*> PropagateAnnotationFromSources(
       if (instr == another_instr) {
         continue;
       }
-      if (reachability->IsReachable(instr, another_instr)) {
+      if (reachability.IsReachable(instr, another_instr)) {
         work_queue.push(instr);
         visited.insert(instr);
         break;
@@ -91,7 +90,7 @@ absl::flat_hash_set<HloInstruction*> PropagateAnnotationFromSources(
         }
         // Add user to work queue if it reaches any source instruction.
         for (HloInstruction* source : sources) {
-          if (reachability->IsReachable(user, source)) {
+          if (reachability.IsReachable(user, source)) {
             work_queue.push(user);
             visited.insert(user);
             break;
@@ -242,11 +241,11 @@ absl::StatusOr<bool> HaulAnnotationToFusionInstruction(
     }
     // Verify that fusion computations are not shared across multiple fusions.
     CHECK_EQ(computation->caller_instructions(HloOpcode::kFusion).size(), 1);
-    if (!keep_sync_annotation(computation->FusionInstruction()) ||
-        instruction_to_annotation.contains(computation->FusionInstruction())) {
+    HloInstruction* fusion = computation->FusionInstruction();
+    if (!keep_sync_annotation(fusion) ||
+        instruction_to_annotation.contains(fusion)) {
       continue;
     }
-    changed = true;
     std::optional<Annotation> seen_annotation;
     for (HloInstruction* instr : computation->instructions()) {
       ABSL_ASSIGN_OR_RETURN(std::optional<Annotation> annotation,
@@ -262,16 +261,17 @@ absl::StatusOr<bool> HaulAnnotationToFusionInstruction(
         return absl::InternalError(absl::StrCat(
             "Found a fusion with multiple annotations in the fused "
             "computation. fusion: ",
-            computation->FusionInstruction()->name(), ", annotations: ",
-            seen_annotation->ToString(), " and ", annotation->ToString()));
+            fusion->name(), ", annotations: ", seen_annotation->ToString(),
+            " and ", annotation->ToString()));
       }
     }
     // No fused instructions are annotated, nothing to do.
     if (!seen_annotation) {
       continue;
     }
-    ABSL_RETURN_IF_ERROR(SetSchedulingAnnotation(
-        computation->FusionInstruction(), seen_annotation->ToString()));
+    ABSL_RETURN_IF_ERROR(
+        SetSchedulingAnnotation(fusion, seen_annotation->ToString()));
+    changed = true;
   }
   return changed;
 }
@@ -444,9 +444,13 @@ absl::StatusOr<bool> LegalizeSchedulingAnnotations::PropagateAnnotations(
         annotation_to_instruction,
     bool dry_run) {
   bool changed = false;
+  if (annotation_to_instruction.empty()) {
+    return false;
+  }
+  auto reachability = HloReachabilityMap::Build(computation);
   for (auto& [annotation, sources] : annotation_to_instruction) {
     absl::flat_hash_set<HloInstruction*> to_annotate =
-        PropagateAnnotationFromSources(sources, computation);
+        PropagateAnnotationFromSources(sources, *reachability);
     changed |= (!to_annotate.empty());
     auto status = AttachAnnotation(annotation, to_annotate, dry_run);
     if (!status.ok()) {
@@ -628,10 +632,12 @@ bool FillSimpleGaps(
         HloInstruction* current = instr->users()[0];
         bool fill = false;
         while (true) {
-          if (instruction_to_annotation.contains(current) &&
-              instruction_to_annotation.at(current).group_id ==
-                  annotation.group_id) {
-            fill = true;
+          if (auto it = instruction_to_annotation.find(current);
+              it != instruction_to_annotation.end()) {
+            if (annotation.group_id.has_value() &&
+                it->second.group_id == annotation.group_id) {
+              fill = true;
+            }
             break;
           }
           simple_gap.insert(current);

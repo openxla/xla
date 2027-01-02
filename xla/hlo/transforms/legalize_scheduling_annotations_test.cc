@@ -1625,5 +1625,59 @@ ENTRY %main {
   // Only group 1 has a member in deep pipelining mode; %e has no group.
   EXPECT_THAT(groups, ::testing::UnorderedElementsAre(1));
 }
+
+TEST_F(LegalizeSchedulingAnnotationsTest,
+       UnannotatedFusionDoesNotReportChanged) {
+  constexpr absl::string_view kHlo = R"(
+HloModule unannotated_fusion
+
+fused_add {
+  p0 = f32[8] parameter(0)
+  ROOT a = f32[8] add(p0, p0)
+}
+
+ENTRY main {
+  p0 = f32[8] parameter(0)
+  ROOT f = f32[8] fusion(p0), kind=kLoop, calls=fused_add
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  LegalizeSchedulingAnnotations::Config config;
+  config.keep_sync_annotation = [](const HloInstruction* instr) {
+    return instr->opcode() == HloOpcode::kFusion;
+  };
+  EXPECT_THAT(LegalizeSchedulingAnnotations(config).Run(hlo_module.get()),
+              IsOkAndHolds(false));
+}
+
+TEST_F(LegalizeSchedulingAnnotationsTest,
+       FillSimpleGapsStopsAtDifferentAnnotationGroup) {
+  constexpr absl::string_view kHlo = R"(
+HloModule simple_gap_different_group, is_scheduled=true, replica_count=2
+
+ENTRY main {
+  p0 = f32[16,64] parameter(0)
+  ag0_s = (f32[16,64], f32[32,64]) all-gather-start(p0), dimensions={0}, replica_groups={{0,1}}, frontend_attributes={_scheduling_group_id="0"}
+  ag0_d = f32[32,64] all-gather-done(ag0_s), frontend_attributes={_scheduling_group_id="0"}
+  ag1_s = (f32[16,64], f32[32,64]) all-gather-start(p0), dimensions={0}, replica_groups={{0,1}}, frontend_attributes={_scheduling_group_id="1"}
+  ag1_d = f32[32,64] all-gather-done(ag1_s), frontend_attributes={_scheduling_group_id="1"}
+  a = f32[16,64] negate(p0), frontend_attributes={_scheduling_group_id="0"}
+  b = f32[16,64] abs(a)
+  c = f32[16,64] cosine(b), frontend_attributes={_scheduling_group_id="1"}
+  d = f32[16,64] sine(c), frontend_attributes={_scheduling_group_id="0"}
+  ROOT t = (f32[32,64], f32[32,64], f32[16,64]) tuple(ag0_d, ag1_d, d)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  LegalizeSchedulingAnnotations::Config config;
+  config.keep_sync_annotation = HloPredicateTrue;
+  // Must return a clean error status (gap across group 1), not CHECK-crash in
+  // FillSimpleGaps when trying to overwrite `c`'s group 1 annotation.
+  EXPECT_FALSE(
+      LegalizeSchedulingAnnotations(config).Run(hlo_module.get()).ok());
+}
+
 }  // namespace
 }  // namespace xla
