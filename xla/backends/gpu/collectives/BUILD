@@ -1263,11 +1263,39 @@ cc_library(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
         "@oneccl//:libs",
         "@tsl//tsl/platform:casts",
     ],
     alwayslink = True,  # registers collectives implementation
+)
+
+xla_cc_test(
+    name = "oneccl_collectives_test",
+    srcs = ["oneccl_collectives_test.cc"],
+    tags = [
+        "gpu",
+        "oneapi-only",
+    ] + if_google([
+        # TODO(b/456585142): Currently we don't support building the SYCL backend.
+        "manual",
+        "nobuilder",
+        "nofixdeps",
+        "notap",
+    ]),
+    deps = [
+        ":gpu_collectives",
+        ":oneccl_collectives",
+        "//xla/core/collectives",
+        "//xla/core/collectives:communicator",
+        "//xla/core/collectives:rank_id",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
+    ],
 )
 
 cc_library(
