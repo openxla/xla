@@ -45,8 +45,10 @@ class Rsqrt : public Intrinsic<Rsqrt> {
     }
     if (absl::StrContains(features, "+avx512f")) {
       supported_types.push_back({Type::V(F32, 16)});
-      supported_types.push_back({Type::V(F64, 2)});
-      supported_types.push_back({Type::V(F64, 4)});
+      if (absl::StrContains(features, "+avx512vl")) {
+        supported_types.push_back({Type::V(F64, 2)});
+        supported_types.push_back({Type::V(F64, 4)});
+      }
       supported_types.push_back({Type::V(F64, 8)});
     }
     return supported_types;
