@@ -17,7 +17,6 @@ limitations under the License.
 
 #include <zlib.h>
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -31,6 +30,7 @@ limitations under the License.
 #include "absl/strings/cord.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "xla/tsl/lib/io/zlib_compression_options.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/file_system.h"
@@ -91,8 +91,7 @@ int32_t ZlibOutputBuffer::AvailableInputSpace() const {
 }
 
 void ZlibOutputBuffer::AddToInputBuffer(absl::string_view data) {
-  size_t bytes_to_write = data.size();
-  CHECK_LE(bytes_to_write, AvailableInputSpace());
+  CHECK_LE(data.size(), AvailableInputSpace());
 
   // Input stream ->
   // [....................input_buffer_capacity_...............]
@@ -112,17 +111,22 @@ void ZlibOutputBuffer::AddToInputBuffer(absl::string_view data) {
   // If it doesn't fit we free the space at the head of the stream and then
   // append `data` at the end of existing data.
 
-  int32_t read_bytes = z_stream_->next_in - z_stream_input_.get();
-  int32_t unread_bytes = z_stream_->avail_in;
-  int32_t free_tail_bytes =
-      input_buffer_capacity_ - (read_bytes + unread_bytes);
+  const absl::Span<Bytef> buffer =
+      absl::MakeSpan(z_stream_input_.get(), input_buffer_capacity_);
+  const absl::Span<Bytef> remaining =
+      buffer.subspan(z_stream_->next_in - buffer.data());
+  const absl::Span<const Bytef> unread = remaining.first(z_stream_->avail_in);
+  absl::Span<Bytef> tail = remaining.subspan(unread.size());
 
-  if (bytes_to_write > static_cast<size_t>(free_tail_bytes)) {
-    memmove(z_stream_input_.get(), z_stream_->next_in, z_stream_->avail_in);
-    z_stream_->next_in = z_stream_input_.get();
+  // Compact only when the append needs space from the consumed prefix.
+  if (data.size() > tail.size()) {
+    memmove(buffer.data(), unread.data(), unread.size());
+    z_stream_->next_in = buffer.data();
+    tail = buffer.subspan(unread.size());
   }
-  memcpy(z_stream_->next_in + z_stream_->avail_in, data.data(), bytes_to_write);
-  z_stream_->avail_in += bytes_to_write;
+  const absl::Span<Bytef> appended = tail.first(data.size());
+  memcpy(appended.data(), data.data(), appended.size());
+  z_stream_->avail_in += appended.size();
 }
 
 bool ZlibOutputBuffer::IsSyncOrFullFlush(uint8_t flush_mode) {
@@ -175,9 +179,7 @@ absl::Status ZlibOutputBuffer::Append(absl::string_view data) {
   // The deflated output is accumulated in z_stream_output_ and gets written to
   // file as and when needed.
 
-  size_t bytes_to_write = data.size();
-
-  if (bytes_to_write <= static_cast<size_t>(AvailableInputSpace())) {
+  if (data.size() <= static_cast<size_t>(AvailableInputSpace())) {
     AddToInputBuffer(data);
     return absl::OkStatus();
   }
@@ -185,7 +187,7 @@ absl::Status ZlibOutputBuffer::Append(absl::string_view data) {
   ABSL_RETURN_IF_ERROR(DeflateBuffered(zlib_options_.flush_mode));
 
   // At this point input stream should be empty.
-  if (bytes_to_write <= static_cast<size_t>(AvailableInputSpace())) {
+  if (data.size() <= static_cast<size_t>(AvailableInputSpace())) {
     AddToInputBuffer(data);
     return absl::OkStatus();
   }
@@ -195,14 +197,13 @@ absl::Status ZlibOutputBuffer::Append(absl::string_view data) {
   // we do not need to backup next_in and avail_in.
   // zlib's avail_in is a uInt, so feed it at most UINT_MAX bytes at a time
   // to avoid truncating the byte count for larger appends.
-  size_t bytes_deflated = 0;
-  while (bytes_deflated < bytes_to_write) {
-    // NOLINTNEXTLINE(misc-include-cleaner): uInt comes from <zlib.h>.
-    const uInt chunk = static_cast<uInt>(std::min<size_t>(
-        bytes_to_write - bytes_deflated, std::numeric_limits<uInt>::max()));
-    z_stream_->next_in = reinterpret_cast<Bytef*>(
-        const_cast<char*>(data.data() + bytes_deflated));
-    z_stream_->avail_in = chunk;
+  // NOLINTNEXTLINE(misc-include-cleaner): uInt comes from <zlib.h>.
+  constexpr size_t kMaxChunkSize = std::numeric_limits<uInt>::max();
+  while (!data.empty()) {
+    const absl::string_view chunk = data.substr(0, kMaxChunkSize);
+    z_stream_->next_in =
+        reinterpret_cast<Bytef*>(const_cast<char*>(chunk.data()));
+    z_stream_->avail_in = chunk.size();
 
     do {
       if (z_stream_->avail_out == 0) {
@@ -214,7 +215,7 @@ absl::Status ZlibOutputBuffer::Append(absl::string_view data) {
     } while (z_stream_->avail_out == 0);
 
     DCHECK(z_stream_->avail_in == 0);  // All input will be used up.
-    bytes_deflated += chunk;
+    data.remove_prefix(chunk.size());
   }
 
   // Restore z_stream input pointers.
