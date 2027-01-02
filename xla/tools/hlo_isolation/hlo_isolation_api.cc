@@ -1056,6 +1056,7 @@ std::vector<HloOutputCallback> CreateDumpHloOutputCallbacks(
     const std::function<void(absl::string_view, Literal*)>&
         eval_literal_mutator) {
   std::vector<HloOutputCallback> reference_callbacks;
+  auto expected_literals_mutex = std::make_shared<absl::Mutex>();
   int64_t next_id = 1000000;
   for (auto* computation : module->computations()) {
     for (auto* instruction : computation->instructions()) {
@@ -1068,7 +1069,7 @@ std::vector<HloOutputCallback> CreateDumpHloOutputCallbacks(
       hlo_cb.callback =
           [hlo_name = std::string(instruction->name()),
            module_name = std::string(module->name()), expected_literals,
-           eval_literal_mutator](
+           expected_literals_mutex, eval_literal_mutator](
               int64_t replica_id, int64_t partition_id,
               absl::Span<std::shared_ptr<const Literal> const> literals) {
             if (literals.empty() || !literals[0]) {
@@ -1085,6 +1086,7 @@ std::vector<HloOutputCallback> CreateDumpHloOutputCallbacks(
                   std::make_shared<Literal>(std::move(mutated_literal));
             }
             if (expected_literals != nullptr) {
+              absl::MutexLock lock(*expected_literals_mutex);
               (*expected_literals)[hlo_name] = stored_literal;
             }
           };
