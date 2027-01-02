@@ -2529,7 +2529,7 @@ TEST_F(TilingSpaceTest, MultiTileRTVarsClone) {
   EXPECT_EQ((*cloned_rt1)->index_vector_slice->index, 1);
 }
 
-TEST_F(TilingSpaceTest, ScatterUsesSequentialBatchDimAndParallelWindowDims) {
+TEST_F(TilingSpaceTest, ScatterUsesAllParallelDims) {
   ASSERT_OK_AND_ASSIGN(auto tiling_space, CreateTilingSpace(R"hlo(
     HloModule m
     add_fn {
@@ -2548,7 +2548,7 @@ TEST_F(TilingSpaceTest, ScatterUsesSequentialBatchDimAndParallelWindowDims) {
   )hlo"));
   EXPECT_THAT(RunFileCheck(tiling_space->ToString(), R"(
     CHECK:      Dimensions:
-    CHECK-NEXT:   0 type: sequential size: 16 dim ID:0
+    CHECK-NEXT:   0 type: parallel size: 16 dim ID:0
     CHECK-NEXT:   1 type: parallel size: 1 dim ID:1
     CHECK-NEXT:   2 type: parallel size: 64 dim ID:2
     CHECK-NEXT: Runtime variables:
@@ -2584,7 +2584,7 @@ TEST_F(TilingSpaceTest, ScatterWithMultipleIndexDims) {
       TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   EXPECT_THAT(RunFileCheck(tiling_space->ToString(), R"(
     CHECK:      Dimensions:
-    CHECK-NEXT:   0 type: sequential size: 16 dim ID:0
+    CHECK-NEXT:   0 type: parallel size: 16 dim ID:0
     CHECK-NEXT:   1 type: parallel size: 1 dim ID:1
     CHECK-NEXT:   2 type: parallel size: 1 dim ID:2
     CHECK-NEXT:   3 type: parallel size: 64 dim ID:3
@@ -2625,8 +2625,7 @@ TEST_F(TilingSpaceTest, ScatterWithEmptyScatterDimsIsRejected) {
                        HasSubstr("empty scatter_dims_to_operand_dims")));
 }
 
-TEST_F(TilingSpaceTest,
-       VariadicScatterUsesSequentialBatchDimAndParallelWindowDims) {
+TEST_F(TilingSpaceTest, VariadicScatterUsesAllParallelDims) {
   HloInstruction* root = ParseAndGetRoot(R"hlo(
     HloModule m
     add_pair {
@@ -2656,7 +2655,7 @@ TEST_F(TilingSpaceTest,
       TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   EXPECT_THAT(RunFileCheck(tiling_space->ToString(), R"(
     CHECK:      Dimensions:
-    CHECK-NEXT:   0 type: sequential size: 16 dim ID:0
+    CHECK-NEXT:   0 type: parallel size: 16 dim ID:0
     CHECK-NEXT:   1 type: parallel size: 1 dim ID:1
     CHECK-NEXT:   2 type: parallel size: 64 dim ID:2
     CHECK-NEXT: Runtime variables:

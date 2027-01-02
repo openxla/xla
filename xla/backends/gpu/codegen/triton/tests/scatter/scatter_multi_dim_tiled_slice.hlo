@@ -28,9 +28,8 @@ ENTRY main {
       "fusion_backend_config":{
         "kind":"__triton",
         "block_level_fusion_config":{
-          "output_tiles":[{"sizes":["2","1"]}],
-          "sequential_tile_sizes":["4"],
-          "num_warps":"4",
+          "output_tiles":[{"sizes":["4","2","1"]}],
+                    "num_warps":"4",
           "num_ctas":"1",
           "num_stages":"1"}}}
 }
@@ -41,31 +40,31 @@ ENTRY main {
 // CHECK-XTILE-SAME: %[[UPD:[^:]+]]: memref<4x4x2xf32>,
 // CHECK-XTILE-SAME: %[[OUT:[^:]+]]: memref<10x6xf32>
 
-// CHECK-XTILE: scf.for
-// CHECK-XTILE:   %[[IDX_TILE:.*]] = xtile.extract %[[IDX]][{{[^]]*}}] [4, 2]
+// CHECK-XTILE-NOT: scf.for
+// CHECK-XTILE: %[[IDX_TILE:.*]] = xtile.extract %[[IDX]][{{[^]]*}}] [4, 2]
 // CHECK-XTILE-SAME: [1, 1] : memref<4x2xi32> -> tensor<4x2xi32>
 
-// CHECK-XTILE:   %[[UPD_TILE:.*]] = xtile.extract %[[UPD]][{{[^]]*}}]
+// CHECK-XTILE: %[[UPD_TILE:.*]] = xtile.extract %[[UPD]][{{[^]]*}}]
 // CHECK-XTILE-SAME: [4, 2, 1] [1, 1, 1]
 // CHECK-XTILE-SAME: : memref<4x4x2xf32> -> tensor<4x2x1xf32>
 
-// CHECK-XTILE:   %[[S0:.*]] = stablehlo.slice %[[IDX_TILE]] [0:4, 0:1]
+// CHECK-XTILE: %[[S0:.*]] = stablehlo.slice %[[IDX_TILE]] [0:4, 0:1]
 // CHECK-XTILE-SAME: : (tensor<4x2xi32>) -> tensor<4x1xi32>
-// CHECK-XTILE:   %[[I0:.*]] = stablehlo.reshape %[[S0]]
+// CHECK-XTILE: %[[I0:.*]] = stablehlo.reshape %[[S0]]
 // CHECK-XTILE-SAME: : (tensor<4x1xi32>) -> tensor<4xi32>
 
-// CHECK-XTILE:   %[[S1:.*]] = stablehlo.slice %[[IDX_TILE]] [0:4, 1:2]
+// CHECK-XTILE: %[[S1:.*]] = stablehlo.slice %[[IDX_TILE]] [0:4, 1:2]
 // CHECK-XTILE-SAME: : (tensor<4x2xi32>) -> tensor<4x1xi32>
-// CHECK-XTILE:   %[[I1:.*]] = stablehlo.reshape %[[S1]]
+// CHECK-XTILE: %[[I1:.*]] = stablehlo.reshape %[[S1]]
 // CHECK-XTILE-SAME: : (tensor<4x1xi32>) -> tensor<4xi32>
 
-// CHECK-XTILE:   %[[M0:.*]] = arith.cmpi ule, %[[I0]], %{{.*}} : tensor<4xi32>
-// CHECK-XTILE:   %[[OFF0:.*]] = arith.addi %[[I0]], %{{.*}} : tensor<4xi32>
-// CHECK-XTILE:   %[[M1:.*]] = arith.cmpi ule, %[[I1]], %{{.*}} : tensor<4xi32>
-// CHECK-XTILE:   %[[MASK:.*]] = arith.andi %[[M0]], %[[M1]] : tensor<4xi1>
-// CHECK-XTILE:   %[[OFF1:.*]] = arith.addi %[[I1]], %{{.*}} : tensor<4xi32>
+// CHECK-XTILE: %[[M0:.*]] = arith.cmpi ule, %[[I0]], %{{.*}} : tensor<4xi32>
+// CHECK-XTILE: %[[OFF0:.*]] = arith.addi %[[I0]], %{{.*}} : tensor<4xi32>
+// CHECK-XTILE: %[[M1:.*]] = arith.cmpi ule, %[[I1]], %{{.*}} : tensor<4xi32>
+// CHECK-XTILE: %[[MASK:.*]] = arith.andi %[[M0]], %[[M1]] : tensor<4xi1>
+// CHECK-XTILE: %[[OFF1:.*]] = arith.addi %[[I1]], %{{.*}} : tensor<4xi32>
 
-// CHECK-XTILE:   xtile.scatter %[[UPD_TILE]] into %[[OUT]][%[[OFF0]], %[[OFF1]]
+// CHECK-XTILE: xtile.scatter %[[UPD_TILE]] into %[[OUT]][%[[OFF0]], %[[OFF1]]
 // CHECK-XTILE-SAME: : tensor<4xi32>, tensor<4xi32>]
 // CHECK-XTILE-SAME: mask %[[MASK]] : tensor<4xi1>
 // CHECK-XTILE-SAME: : tensor<4x2x1xf32> -> memref<10x6xf32>

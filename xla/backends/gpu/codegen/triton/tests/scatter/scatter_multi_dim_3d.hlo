@@ -28,9 +28,8 @@ ENTRY main {
       "fusion_backend_config":{
         "kind":"__triton",
         "block_level_fusion_config":{
-          "output_tiles":[{"sizes":["1","1","1","8"]}],
-          "sequential_tile_sizes":["4"],
-          "num_warps":"4",
+          "output_tiles":[{"sizes":["4","1","1","1","8"]}],
+                    "num_warps":"4",
           "num_ctas":"1",
           "num_stages":"1"}}}
 }
@@ -41,30 +40,30 @@ ENTRY main {
 // CHECK-XTILE-SAME: %[[UPD:[^:]+]]: memref<4x1x1x1x8xf32>,
 // CHECK-XTILE-SAME: %[[OUT:[^:]+]]: memref<4x3x5x8xf32>
 
-// CHECK-XTILE: scf.for
-// CHECK-XTILE:   %[[IDX_TILE:.*]] = xtile.extract %[[IDX]][{{[^]]*}}] [4, 4]
+// CHECK-XTILE-NOT: scf.for
+// CHECK-XTILE: %[[IDX_TILE:.*]] = xtile.extract %[[IDX]][{{[^]]*}}] [4, 4]
 // CHECK-XTILE-SAME: [1, 1] : memref<4x3xi32> -> tensor<4x4xi32>
 
-// CHECK-XTILE:   %[[UPD_TILE:.*]] = xtile.extract %[[UPD]][{{[^]]*}}]
+// CHECK-XTILE: %[[UPD_TILE:.*]] = xtile.extract %[[UPD]][{{[^]]*}}]
 // CHECK-XTILE-SAME: [4, 1, 1, 1, 8] [1, 1, 1, 1, 1]
 // CHECK-XTILE-SAME: : memref<4x1x1x1x8xf32> -> tensor<4x1x1x1x8xf32>
 
-// CHECK-XTILE:   %[[S0:.*]] = stablehlo.slice %[[IDX_TILE]] [0:4, 0:1]
+// CHECK-XTILE: %[[S0:.*]] = stablehlo.slice %[[IDX_TILE]] [0:4, 0:1]
 // CHECK-XTILE-SAME: : (tensor<4x4xi32>) -> tensor<4x1xi32>
-// CHECK-XTILE:   %[[I0:.*]] = stablehlo.reshape %[[S0]]
+// CHECK-XTILE: %[[I0:.*]] = stablehlo.reshape %[[S0]]
 // CHECK-XTILE-SAME: : (tensor<4x1xi32>) -> tensor<4xi32>
 
-// CHECK-XTILE:   %[[S1:.*]] = stablehlo.slice %[[IDX_TILE]] [0:4, 1:2]
+// CHECK-XTILE: %[[S1:.*]] = stablehlo.slice %[[IDX_TILE]] [0:4, 1:2]
 // CHECK-XTILE-SAME: : (tensor<4x4xi32>) -> tensor<4x1xi32>
-// CHECK-XTILE:   %[[I1:.*]] = stablehlo.reshape %[[S1]]
+// CHECK-XTILE: %[[I1:.*]] = stablehlo.reshape %[[S1]]
 // CHECK-XTILE-SAME: : (tensor<4x1xi32>) -> tensor<4xi32>
 
-// CHECK-XTILE:   %[[S2:.*]] = stablehlo.slice %[[IDX_TILE]] [0:4, 2:3]
+// CHECK-XTILE: %[[S2:.*]] = stablehlo.slice %[[IDX_TILE]] [0:4, 2:3]
 // CHECK-XTILE-SAME: : (tensor<4x4xi32>) -> tensor<4x1xi32>
-// CHECK-XTILE:   %[[I2:.*]] = stablehlo.reshape %[[S2]]
+// CHECK-XTILE: %[[I2:.*]] = stablehlo.reshape %[[S2]]
 // CHECK-XTILE-SAME: : (tensor<4x1xi32>) -> tensor<4xi32>
 
-// CHECK-XTILE:   xtile.scatter %[[UPD_TILE]] into %[[OUT]][%[[I1]], %[[I2]],
+// CHECK-XTILE: xtile.scatter %[[UPD_TILE]] into %[[OUT]][%[[I1]], %[[I2]],
 // CHECK-XTILE-SAME: %[[I0]], %{{[^ ]+}}
 // CHECK-XTILE-SAME: : tensor<4xi32>, tensor<4xi32>, tensor<4xi32>, index]
 // CHECK-XTILE-SAME: <unique = true>

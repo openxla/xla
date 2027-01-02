@@ -2481,7 +2481,7 @@ ENTRY f {
   $1
 })hlo",
                                        kAddFnHlo, root_lines),
-                      {.output_tile_sizes = {{1, 64}}});
+                      {.output_tile_sizes = {{4, 1, 64}}});
   };
   constexpr absl::string_view kScatterOp =
       "scatter = f32[200,64] scatter(operand, indices, updates), "
@@ -2494,7 +2494,7 @@ ENTRY f {
               StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("scatter")));
 }
 
-TEST_F(GetTileTilingSpaceConcreteSizesTest, ScatterWithBackendConfig) {
+TEST_F(GetTileTilingSpaceConcreteSizesTest, ScatterParallelTileSizes) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseAndReturnVerifiedModule(R"hlo(
 add {
@@ -2509,8 +2509,7 @@ f {
   updates = f32[16,1,64] parameter(2)
   ROOT s = f32[200,64] scatter(operand, indices, updates),
     update_window_dims={1,2}, inserted_window_dims={},
-    scatter_dims_to_operand_dims={0}, index_vector_dim=1, to_apply=add,
-    backend_config={sizes:[4]}
+    scatter_dims_to_operand_dims={0}, index_vector_dim=1, to_apply=add
 }
 
 ENTRY entry {
@@ -2520,7 +2519,7 @@ ENTRY entry {
   ROOT fusion = f32[200,64] fusion(operand, indices, updates),
     kind=kCustom, calls=f,
     backend_config={fusion_backend_config:{block_level_fusion_config:{
-      output_tiles:[{sizes:[1, 32]}]
+      output_tiles:[{sizes:[4, 1, 32]}]
     }}}
 }
 )hlo"));
@@ -2545,8 +2544,7 @@ f {
   updates = f32[16,1,64] parameter(2)
   ROOT s = f32[200,64] scatter(operand, indices, updates),
     update_window_dims={1,2}, inserted_window_dims={},
-    scatter_dims_to_operand_dims={0}, index_vector_dim=1, to_apply=add,
-    backend_config={sizes:[4]}
+    scatter_dims_to_operand_dims={0}, index_vector_dim=1, to_apply=add
 }
 
 ENTRY entry {
@@ -2569,7 +2567,7 @@ ENTRY entry {
   ASSERT_OK_AND_ASSIGN(
       TiledHloComputation tiled,
       TileFusionFromBlockParameters(
-          *adaptor, {.output_tile_sizes = {{1, 32}}},
+          *adaptor, {.output_tile_sizes = {{4, 1, 32}}},
           /*enable_same_shape_multi_output_fusion=*/false, &mlir_context_));
   EXPECT_THAT(
       tiled.tiling_space().dimensions(),
