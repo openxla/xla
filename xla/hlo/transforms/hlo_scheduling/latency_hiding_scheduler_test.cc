@@ -8277,5 +8277,24 @@ ENTRY main {
   }
 }
 
+// AnnotationTracker::GetAnnotation should parse 64-bit group ids without
+// throwing/aborting in std::stoi.
+TEST_F(LatencyHidingSchedulerTest, AnnotationTrackerHandles64BitGroupId) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule large_annotation_id
+
+ENTRY main {
+  p0 = f32[16] parameter(0)
+  ROOT a = f32[16] add(p0, p0), frontend_attributes={_scheduling_group_id="5000000000"}
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseHloText(kHlo));
+  AnnotationTracker tracker(hlo_module.get());
+  const HloInstruction* a =
+      hlo_module->entry_computation()->GetInstructionWithName("a");
+  EXPECT_EQ(tracker.GetAnnotation(a), int64_t{5000000000});
+}
+
 }  // namespace
 }  // namespace xla

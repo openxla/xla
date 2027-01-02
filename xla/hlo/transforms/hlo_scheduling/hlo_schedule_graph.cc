@@ -811,7 +811,10 @@ std::optional<int64_t> AnnotationTracker::GetAnnotation(
     const HloInstruction* instr) const {
   if (std::optional<std::string> annotation =
           instr->get_frontend_attribute(kXlaSchedulingGroupIdAttr)) {
-    return std::stoi(*annotation);
+    int64_t id;
+    if (absl::SimpleAtoi(*annotation, &id)) {
+      return id;
+    }
   }
   return std::nullopt;
 }
