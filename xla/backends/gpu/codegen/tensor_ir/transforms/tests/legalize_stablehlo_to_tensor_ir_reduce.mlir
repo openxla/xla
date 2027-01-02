@@ -281,3 +281,65 @@ func.func @reduce_add_flipped(%arg0: tensor<4x8xf32>) -> tensor<4xf32> {
   return %0 : tensor<4xf32>
 }
 
+// -----
+
+// i1 (PRED) is unsigned (false < true), so false is the identity for max.
+// CHECK-LABEL: nv_tensor_ir.graph @reduce_max_i1_identity
+// CHECK-SAME: (%[[IN:.*]]: tensor<4x8xi1>) -> tensor<4xi1>
+// CHECK-NEXT: %[[REDUCE:.*]] = reduce(%[[IN]]) <dimensions = [1], reduction_mode = <max>> : tensor<4x8xi1> -> tensor<4x1xi1>
+// CHECK-NEXT: %[[RES:.*]] = reshape %[[REDUCE]] : tensor<4x1xi1> -> tensor<4xi1>
+// CHECK-NEXT: results %[[RES]] : tensor<4xi1>
+func.func @reduce_max_i1_identity(%arg0: tensor<4x8xi1>) -> tensor<4xi1> {
+  %init = stablehlo.constant dense<false> : tensor<i1>
+  %0 = stablehlo.reduce(%arg0 init: %init) applies stablehlo.maximum across dimensions = [1] : (tensor<4x8xi1>, tensor<i1>) -> tensor<4xi1>
+  return %0 : tensor<4xi1>
+}
+
+// -----
+
+// true is not the identity for i1 max, so it must fall back to reduce_ud.
+// CHECK-LABEL: nv_tensor_ir.graph @reduce_max_i1_non_identity
+// CHECK-SAME: (%[[IN:.*]]: tensor<4x8xi1>) -> tensor<4xi1>
+// CHECK-NEXT: %[[REDUCE:.*]] = reduce_ud(%[[IN]]) <dimensions = [1], identity = [true]> (%[[PREV:.*]]: i1, %[[CURR:.*]]: i1) {
+// CHECK-NEXT:   %[[MAX:.*]] = arith.maxui %[[PREV]], %[[CURR]] : i1
+// CHECK-NEXT:   nv_tensor_ir.yield %[[MAX]] : i1
+// CHECK-NEXT: } : tensor<4x8xi1> -> tensor<4x1xi1>
+// CHECK-NEXT: %[[RES:.*]] = reshape %[[REDUCE]] : tensor<4x1xi1> -> tensor<4xi1>
+// CHECK-NEXT: results %[[RES]] : tensor<4xi1>
+func.func @reduce_max_i1_non_identity(%arg0: tensor<4x8xi1>) -> tensor<4xi1> {
+  %init = stablehlo.constant dense<true> : tensor<i1>
+  %0 = stablehlo.reduce(%arg0 init: %init) applies stablehlo.maximum across dimensions = [1] : (tensor<4x8xi1>, tensor<i1>) -> tensor<4xi1>
+  return %0 : tensor<4xi1>
+}
+
+// -----
+
+// true is the identity for i1 min.
+// CHECK-LABEL: nv_tensor_ir.graph @reduce_min_i1_identity
+// CHECK-SAME: (%[[IN:.*]]: tensor<4x8xi1>) -> tensor<4xi1>
+// CHECK-NEXT: %[[REDUCE:.*]] = reduce(%[[IN]]) <dimensions = [1], reduction_mode = <min>> : tensor<4x8xi1> -> tensor<4x1xi1>
+// CHECK-NEXT: %[[RES:.*]] = reshape %[[REDUCE]] : tensor<4x1xi1> -> tensor<4xi1>
+// CHECK-NEXT: results %[[RES]] : tensor<4xi1>
+func.func @reduce_min_i1_identity(%arg0: tensor<4x8xi1>) -> tensor<4xi1> {
+  %init = stablehlo.constant dense<true> : tensor<i1>
+  %0 = stablehlo.reduce(%arg0 init: %init) applies stablehlo.minimum across dimensions = [1] : (tensor<4x8xi1>, tensor<i1>) -> tensor<4xi1>
+  return %0 : tensor<4xi1>
+}
+
+// -----
+
+// false is not the identity for i1 min, so it must fall back to reduce_ud.
+// CHECK-LABEL: nv_tensor_ir.graph @reduce_min_i1_non_identity
+// CHECK-SAME: (%[[IN:.*]]: tensor<4x8xi1>) -> tensor<4xi1>
+// CHECK-NEXT: %[[REDUCE:.*]] = reduce_ud(%[[IN]]) <dimensions = [1], identity = [false]> (%[[PREV:.*]]: i1, %[[CURR:.*]]: i1) {
+// CHECK-NEXT:   %[[MIN:.*]] = arith.minui %[[PREV]], %[[CURR]] : i1
+// CHECK-NEXT:   nv_tensor_ir.yield %[[MIN]] : i1
+// CHECK-NEXT: } : tensor<4x8xi1> -> tensor<4x1xi1>
+// CHECK-NEXT: %[[RES:.*]] = reshape %[[REDUCE]] : tensor<4x1xi1> -> tensor<4xi1>
+// CHECK-NEXT: results %[[RES]] : tensor<4xi1>
+func.func @reduce_min_i1_non_identity(%arg0: tensor<4x8xi1>) -> tensor<4xi1> {
+  %init = stablehlo.constant dense<false> : tensor<i1>
+  %0 = stablehlo.reduce(%arg0 init: %init) applies stablehlo.minimum across dimensions = [1] : (tensor<4x8xi1>, tensor<i1>) -> tensor<4xi1>
+  return %0 : tensor<4xi1>
+}
+
