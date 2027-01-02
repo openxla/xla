@@ -122,9 +122,12 @@ cc_library(
 # and remove include prefix that is used to include rocm headers.
 cc_library(
     name = "rocm_headers_includes",
-    hdrs = glob([
-        rocm_path("include/**"),
-    ]),
+    hdrs = glob(
+        [
+            rocm_path("include/**"),
+        ],
+        allow_empty = True,
+    ),
     strip_include_prefix = rocm_path("include"),
     deps = [
         ":rocm_libhipcxx_includes",
@@ -138,10 +141,13 @@ cc_library(
 
 cc_library(
     name = "rocm_headers",
-    hdrs = glob([
-        rocm_path("include/**"),
-        rocm_path("lib/llvm/lib/**/*.h"),
-    ]),
+    hdrs = glob(
+        [
+            rocm_path("include/**"),
+            rocm_path("lib/llvm/lib/**/*.h"),
+        ],
+        allow_empty = True,
+    ),
     defines = ["MIOPEN_BETA_API=1"],
     include_prefix = "rocm",
     strip_include_prefix = rocm_path(),
@@ -192,6 +198,7 @@ rocm_lib_import(
             rocm_path("lib/libamdhip64.so*"),
             rocm_path("lib/librocm_kpack.so*"),
         ],
+        allow_empty = True,
     ),
     interface_library = rocm_path("lib/libamdhip64.so"),
     deps = [
@@ -205,7 +212,10 @@ rocm_lib_import(
 
 filegroup(
     name = "hsa_rocr_libs_data",
-    srcs = glob([rocm_path("lib/libhsa-runtime64.so*")]),
+    srcs = glob(
+        [rocm_path("lib/libhsa-runtime64.so*")],
+        allow_empty = True,
+    ),
     tags = [
         "gpu",
         "rocm-only",
@@ -232,6 +242,7 @@ cc_library(
             rocm_path("lib/libhiprtc.so*"),
             rocm_path("lib/libhiprtc-builtins.so*"),
         ],
+        allow_empty = True,
     ),
     deps = [
         ":amd_comgr_libs",
@@ -252,6 +263,7 @@ cc_library(
             rocm_path("lib/llvm/lib/libLLVM.so*"),
             rocm_path("lib/llvm/lib/libclang-cpp.so*"),
         ],
+        allow_empty = True,
     ),
     deps = [
         ":system_libs",
@@ -268,6 +280,7 @@ filegroup(
         [
             rocm_path("lib/librocprofiler-register.so*"),
         ],
+        allow_empty = True,
     ),
     tags = [
         "gpu",
@@ -286,18 +299,24 @@ cc_library(
 
 rocm_lib_import(
     name = "rocblas",
-    data = glob([
-        rocm_path("lib/librocblas.so*"),
-        rocm_path("lib/rocblas/library/*fallback.dat"),
-    ]) + glob([
-        pattern
-        for arch in rocm_gpu_architectures()
-        for pattern in [
-            rocm_path("lib/rocblas/library/*{}*".format(arch)),
-            rocm_path("lib/rocblas/library/{}/**/*".format(arch)),
-            rocm_path(".kpack/blas_lib_{}.kpack".format(arch)),
-        ]
-    ]),
+    data = glob(
+        [
+            rocm_path("lib/librocblas.so*"),
+            rocm_path("lib/rocblas/library/*fallback.dat"),
+        ],
+        allow_empty = True,
+    ) + glob(
+        [
+            pattern
+            for arch in rocm_gpu_architectures()
+            for pattern in [
+                rocm_path("lib/rocblas/library/*{}*".format(arch)),
+                rocm_path("lib/rocblas/library/{}/**/*".format(arch)),
+                rocm_path(".kpack/blas_lib_{}.kpack".format(arch)),
+            ]
+        ],
+        allow_empty = True,
+    ),
     interface_library = rocm_path("lib/librocblas.so"),
     deps = [
         ":hip_runtime_libs",
@@ -308,7 +327,10 @@ rocm_lib_import(
 
 rocm_lib_import(
     name = "hipfft",
-    data = glob([rocm_path("lib/libhipfft.so*")]),
+    data = glob(
+        [rocm_path("lib/libhipfft.so*")],
+        allow_empty = True,
+    ),
     interface_library = rocm_path("lib/libhipfft.so"),
     deps = [
         ":hip_runtime_libs",
@@ -318,10 +340,16 @@ rocm_lib_import(
 
 cc_library(
     name = "rocfft_libs",
-    data = glob([rocm_path("lib/librocfft.so*")]) + glob([
-        rocm_path(".kpack/fft_lib_{}.kpack".format(arch))
-        for arch in rocm_gpu_architectures()
-    ]),
+    data = glob(
+        [rocm_path("lib/librocfft.so*")],
+        allow_empty = True,
+    ) + glob(
+        [
+            rocm_path(".kpack/fft_lib_{}.kpack".format(arch))
+            for arch in rocm_gpu_architectures()
+        ],
+        allow_empty = True,
+    ),
     deps = [
         ":hip_runtime_libs",
         ":hiprtc_libs",
@@ -334,7 +362,10 @@ cc_library(
 
 rocm_lib_import(
     name = "hiprand",
-    data = glob([rocm_path("lib/libhiprand.so*")]),
+    data = glob(
+        [rocm_path("lib/libhiprand.so*")],
+        allow_empty = True,
+    ),
     interface_library = rocm_path("lib/libhiprand.so"),
     deps = [
         ":hip_runtime_libs",
@@ -344,10 +375,16 @@ rocm_lib_import(
 
 cc_library(
     name = "rocrand_libs",
-    data = glob([rocm_path("lib/librocrand.so*")]) + glob([
-        rocm_path(".kpack/rand_lib_{}.kpack".format(arch))
-        for arch in rocm_gpu_architectures()
-    ]),
+    data = glob(
+        [rocm_path("lib/librocrand.so*")],
+        allow_empty = True,
+    ) + glob(
+        [
+            rocm_path(".kpack/rand_lib_{}.kpack".format(arch))
+            for arch in rocm_gpu_architectures()
+        ],
+        allow_empty = True,
+    ),
     deps = [
         ":hip_runtime_libs",
     ],
@@ -359,7 +396,10 @@ cc_library(
 
 cc_library(
     name = "rocm_core_libs",
-    data = glob([rocm_path("lib/librocm-core.so*")]),
+    data = glob(
+        [rocm_path("lib/librocm-core.so*")],
+        allow_empty = True,
+    ),
     tags = [
         "gpu",
         "rocm-only",
@@ -368,19 +408,31 @@ cc_library(
 
 rocm_lib_import(
     name = "miopen",
-    data = glob([
-        rocm_path("lib/libMIOpen.so*"),
-        rocm_path("lib/libMIOpen_private.so*"),
-    ]) + glob([
-        rocm_path("share/miopen/db/{}*".format(arch))
-        for arch in rocm_gpu_architectures()
-    ]) + glob([
-        rocm_path("lib/libMIOpenCKGroupedConv_{}.so".format(arch))
-        for arch in rocm_gpu_architectures()
-    ]) + glob([
-        rocm_path(".kpack/miopen_lib_{}.kpack".format(arch))
-        for arch in rocm_gpu_architectures()
-    ]),
+    data = glob(
+        [
+            rocm_path("lib/libMIOpen.so*"),
+            rocm_path("lib/libMIOpen_private.so*"),
+        ],
+        allow_empty = True,
+    ) + glob(
+        [
+            rocm_path("share/miopen/db/{}*".format(arch))
+            for arch in rocm_gpu_architectures()
+        ],
+        allow_empty = True,
+    ) + glob(
+        [
+            rocm_path("lib/libMIOpenCKGroupedConv_{}.so".format(arch))
+            for arch in rocm_gpu_architectures()
+        ],
+        allow_empty = True,
+    ) + glob(
+        [
+            rocm_path(".kpack/miopen_lib_{}.kpack".format(arch))
+            for arch in rocm_gpu_architectures()
+        ],
+        allow_empty = True,
+    ),
     interface_library = rocm_path("lib/libMIOpen.so"),
     deps = [
         ":amd_comgr_libs",
@@ -396,10 +448,16 @@ rocm_lib_import(
 
 rocm_lib_import(
     name = "rccl",
-    data = glob([rocm_path("lib/librccl.so*")]) + glob([
-        rocm_path(".kpack/rccl_lib_{}.kpack".format(arch))
-        for arch in rocm_gpu_architectures()
-    ]),
+    data = glob(
+        [rocm_path("lib/librccl.so*")],
+        allow_empty = True,
+    ) + glob(
+        [
+            rocm_path(".kpack/rccl_lib_{}.kpack".format(arch))
+            for arch in rocm_gpu_architectures()
+        ],
+        allow_empty = True,
+    ),
     interface_library = rocm_path("lib/librccl.so"),
     deps = [
         ":amdsmi_libs",
@@ -416,7 +474,10 @@ rocm_lib_import(
 # xla/stream_executor/rocm/BUILD.
 rocm_lib_import(
     name = "amdsmi",
-    data = glob([rocm_path("lib/libamd_smi.so*")]),
+    data = glob(
+        [rocm_path("lib/libamd_smi.so*")],
+        allow_empty = True,
+    ),
     interface_library = rocm_path("lib/libamd_smi.so"),
     deps = [
         ":system_libs",
@@ -425,7 +486,10 @@ rocm_lib_import(
 
 rocm_lib_import(
     name = "rocm_smi",
-    data = glob([rocm_path("lib/librocm_smi64.so*")]),
+    data = glob(
+        [rocm_path("lib/librocm_smi64.so*")],
+        allow_empty = True,
+    ),
     interface_library = rocm_path("lib/librocm_smi64.so"),
     deps = [],
 )
@@ -467,7 +531,10 @@ cc_library(
 
 rocm_lib_import(
     name = "hipsparse",
-    data = glob([rocm_path("lib/libhipsparse.so*")]),
+    data = glob(
+        [rocm_path("lib/libhipsparse.so*")],
+        allow_empty = True,
+    ),
     interface_library = rocm_path("lib/libhipsparse.so"),
     deps = [
         ":hip_runtime_libs",
@@ -477,14 +544,20 @@ rocm_lib_import(
 
 cc_library(
     name = "rocsparse_libs",
-    data = glob([rocm_path("lib/librocsparse.so*")]) + glob([
-        pattern
-        for arch in rocm_gpu_architectures()
-        for pattern in (
-            rocm_path(".kpack/blas_lib_{}.kpack".format(arch)),
-            rocm_path(".kpack/sparse_lib_{}.kpack".format(arch)),
-        )
-    ]),
+    data = glob(
+        [rocm_path("lib/librocsparse.so*")],
+        allow_empty = True,
+    ) + glob(
+        [
+            pattern
+            for arch in rocm_gpu_architectures()
+            for pattern in (
+                rocm_path(".kpack/blas_lib_{}.kpack".format(arch)),
+                rocm_path(".kpack/sparse_lib_{}.kpack".format(arch)),
+            )
+        ],
+        allow_empty = True,
+    ),
     deps = [
         ":hip_runtime_libs",
         ":rocblas_libs",
@@ -498,9 +571,12 @@ cc_library(
 
 cc_library(
     name = "roctx_libs",
-    data = glob([
-        rocm_path("lib/libroctx64.so*"),
-    ]),
+    data = glob(
+        [
+            rocm_path("lib/libroctx64.so*"),
+        ],
+        allow_empty = True,
+    ),
     tags = [
         "gpu",
         "rocm-only",
@@ -509,9 +585,12 @@ cc_library(
 
 rocm_lib_import(
     name = "roctracer",
-    data = glob([
-        rocm_path("lib/libroctracer64.so*"),
-    ]),
+    data = glob(
+        [
+            rocm_path("lib/libroctracer64.so*"),
+        ],
+        allow_empty = True,
+    ),
     interface_library = rocm_path("lib/libroctracer64.so"),
     deps = [
         ":hsa_rocr_libs",
@@ -520,10 +599,13 @@ rocm_lib_import(
 
 rocm_lib_import(
     name = "rocprofiler_sdk",
-    data = glob([
-        rocm_path("lib/librocprofiler-sdk*.so*"),
-        rocm_path("lib/libhsa-amd-aqlprofile64.so*"),
-    ]),
+    data = glob(
+        [
+            rocm_path("lib/librocprofiler-sdk*.so*"),
+            rocm_path("lib/libhsa-amd-aqlprofile64.so*"),
+        ],
+        allow_empty = True,
+    ),
     interface_library = rocm_path("lib/librocprofiler-sdk.so"),
     deps = [
         ":amd_comgr_libs",
@@ -533,7 +615,10 @@ rocm_lib_import(
 
 rocm_lib_import(
     name = "rocprofiler_sdk_roctx",
-    data = glob([rocm_path("lib/librocprofiler-sdk-roctx.so*")]),
+    data = glob(
+        [rocm_path("lib/librocprofiler-sdk-roctx.so*")],
+        allow_empty = True,
+    ),
     interface_library = rocm_path("lib/librocprofiler-sdk-roctx.so"),
     # NEEDED librocprofiler-register.so, which the glob above does not match.
     # Without this a hermetic build stages the shim without it and fails at load.
@@ -542,17 +627,23 @@ rocm_lib_import(
 
 rocm_lib_import(
     name = "rocsolver",
-    data = glob([
-        rocm_path("lib/librocsolver.so*"),
-        rocm_path("lib/host-math/lib/*.so*"),
-    ]) + glob([
-        pattern
-        for arch in rocm_gpu_architectures()
-        for pattern in (
-            rocm_path(".kpack/blas_lib_{}.kpack".format(arch)),
-            rocm_path(".kpack/solver_lib_{}.kpack".format(arch)),
-        )
-    ]),
+    data = glob(
+        [
+            rocm_path("lib/librocsolver.so*"),
+            rocm_path("lib/host-math/lib/*.so*"),
+        ],
+        allow_empty = True,
+    ) + glob(
+        [
+            pattern
+            for arch in rocm_gpu_architectures()
+            for pattern in (
+                rocm_path(".kpack/blas_lib_{}.kpack".format(arch)),
+                rocm_path(".kpack/solver_lib_{}.kpack".format(arch)),
+            )
+        ],
+        allow_empty = True,
+    ),
     interface_library = rocm_path("lib/librocsolver.so"),
     deps = [
         ":hip_runtime_libs",
@@ -562,7 +653,10 @@ rocm_lib_import(
 
 rocm_lib_import(
     name = "hipsolver",
-    data = glob([rocm_path("lib/libhipsolver.so*")]),
+    data = glob(
+        [rocm_path("lib/libhipsolver.so*")],
+        allow_empty = True,
+    ),
     interface_library = rocm_path("lib/libhipsolver.so"),
     deps = [
         ":hip_runtime_libs",
@@ -574,7 +668,10 @@ rocm_lib_import(
 
 rocm_lib_import(
     name = "hipblas",
-    data = glob([rocm_path("lib/libhipblas.so*")]),
+    data = glob(
+        [rocm_path("lib/libhipblas.so*")],
+        allow_empty = True,
+    ),
     interface_library = rocm_path("lib/libhipblas.so"),
     deps = [
         ":rocblas_libs",
@@ -594,15 +691,20 @@ rocm_lib_import(
             # via $ORIGIN/llvm/lib.
             rocm_path("lib/llvm/lib/libomp.so*"),
         ],
-    ) + glob([
-        pattern
-        for arch in rocm_gpu_architectures()
-        for pattern in [
-            rocm_path("lib/hipblaslt/library/*{}*".format(arch)),
-            rocm_path("lib/hipblaslt/library/{}/**/*".format(arch)),
-        ]
-    ]) + glob(
+        allow_empty = True,
+    ) + glob(
+        [
+            pattern
+            for arch in rocm_gpu_architectures()
+            for pattern in [
+                rocm_path("lib/hipblaslt/library/*{}*".format(arch)),
+                rocm_path("lib/hipblaslt/library/{}/**/*".format(arch)),
+            ]
+        ],
+        allow_empty = True,
+    ) + glob(
         [rocm_path("lib/hipblaslt/library/*")],
+        allow_empty = True,
         exclude = [
             rocm_path("lib/hipblaslt/library/*gfx*"),
         ],

@@ -38,6 +38,7 @@ EIGEN_HEADERS = glob(
         "unsupported/Eigen/*",
         "unsupported/Eigen/CXX11/*",
     ],
+    allow_empty = True,
     exclude = [
         "**/src/**",
     ] + ALL_FILES_WITH_EXTENSIONS,
@@ -53,6 +54,7 @@ EIGEN_SOURCES = glob(
         "unsupported/Eigen/**/src/**/*.h",
         "unsupported/Eigen/**/src/**/*.inc",
     ],
+    allow_empty = True,
 )
 
 cc_library(

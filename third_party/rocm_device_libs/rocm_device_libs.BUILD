@@ -26,10 +26,13 @@ exports_files([
 
 cc_binary(
     name = "prepare_builtins",
-    srcs = glob([
-        "utils/prepare-builtins/*.cpp",
-        "utils/prepare-builtins/*.h",
-    ]),
+    srcs = glob(
+        [
+            "utils/prepare-builtins/*.cpp",
+            "utils/prepare-builtins/*.h",
+        ],
+        allow_empty = True,
+    ),
     copts = [
         "-fno-rtti -fno-exceptions",
     ],

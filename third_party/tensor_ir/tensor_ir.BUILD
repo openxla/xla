@@ -4,10 +4,13 @@ load("@rules_cc//cc:cc_library.bzl", "cc_library")
 
 cc_binary(
     name = "tensor_ir-tblgen",
-    srcs = glob([
-        "tools/tensor_ir-tblgen/*.cpp",
-        "tools/tensor_ir-tblgen/*.h",
-    ]),
+    srcs = glob(
+        [
+            "tools/tensor_ir-tblgen/*.cpp",
+            "tools/tensor_ir-tblgen/*.h",
+        ],
+        allow_empty = True,
+    ),
     deps = [
         "@llvm-project//llvm:Support",
         "@llvm-project//llvm:TableGen",
