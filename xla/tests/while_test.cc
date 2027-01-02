@@ -1078,6 +1078,37 @@ TEST_F(WhileTest, WhileWithMixedTupleElements) {
   ComputeAndCompareTuple(&outer, expected, {&parameter_data}, ErrorSpec(1e-6));
 }
 
+TEST_F(WhileTest, WhileRemoveDeadTuplePreservesDisallowExcessPrecision) {
+  constexpr absl::string_view kHloString = R"hlo(
+HloModule WhileRemoveDeadTuplePreservesDisallowExcessPrecisionModule
+body_dead {
+  s = (s32[], s32[8,128], bf16[8,128], bf16[8,128], s32[]) parameter(0)
+  cur_v = bf16[8,128] get-tuple-element(s), index=2, frontend_attributes={allow_excess_precision="false"}
+  cmp_p = pred[8,128] compare(cur_v, s#3), direction=GT
+  ROOT next = (s32[], s32[8,128], bf16[8,128], bf16[8,128], s32[]) tuple(s32[] add(s#0, s32[] constant(1)), s32[8,128] add(s#1, s32[8,128] convert(cmp_p)), cur_v, s#3, s32[] add(s#4, s32[] constant(1)))
+}
+cond_dead {
+  s = (s32[], s32[8,128], bf16[8,128], bf16[8,128], s32[]) parameter(0)
+  ROOT lt = pred[] compare(s#0, s32[] constant(1)), direction=LT
+}
+ENTRY main {
+  v = bf16[8,128] multiply(bf16[8,128] convert(f32[8,128] parameter(0)), bf16[8,128] convert(f32[8,128] parameter(1)))
+  z = s32[8,128] broadcast(s32[] constant(0)), dimensions={}
+  w = (s32[], s32[8,128], bf16[8,128], bf16[8,128], s32[]) while((s32[], s32[8,128], bf16[8,128], bf16[8,128], s32[]) tuple(s32[] constant(0), z, v, bf16[8,128] convert(f32[8,128] parameter(2)), s32[] constant(7))), condition=cond_dead, body=body_dead
+  ROOT res = s32[8,128] get-tuple-element(w), index=1
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloString));
+  const Shape s = ShapeUtil::MakeShape(F32, {8, 128});
+  ASSERT_OK_AND_ASSIGN(Literal a, Literal::Make(s));
+  ASSERT_OK_AND_ASSIGN(Literal t, Literal::Make(s));
+  a.PopulateWithValue(1.0078125f);
+  t.PopulateWithValue(1.015625f);
+  EXPECT_TRUE(
+      RunAndCompare(std::move(module), {&a, &a, &t}, ErrorSpec{0.0, 0.0}));
+}
+
 // Tests nested while loops.
 //
 // int32_t result = 0;
