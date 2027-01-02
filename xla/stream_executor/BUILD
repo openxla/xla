@@ -1193,7 +1193,10 @@ cc_library(
 cc_library(
     name = "command_buffer",
     srcs = ["command_buffer.cc"],
-    hdrs = ["command_buffer.h"],
+    hdrs = [
+        "command_buffer.h",
+        "command_buffer_device_updater.h",
+    ],
     visibility = internal_visibility([":internal"]),
     deps = [
         ":bit_pattern",

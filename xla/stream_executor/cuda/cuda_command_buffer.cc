@@ -44,7 +44,9 @@ limitations under the License.
 #include "tsl/platform/path.h"
 #include "xla/stream_executor/bit_pattern.h"
 #include "xla/stream_executor/command_buffer.h"
+#include "xla/stream_executor/command_buffer_device_updater.h"
 #include "xla/stream_executor/cuda/command_buffer_kernels.h"
+#include "xla/stream_executor/cuda/cuda_command_buffer_device_updater.h"
 #include "xla/stream_executor/cuda/cuda_command_buffer_telemetry.h"
 #include "xla/stream_executor/cuda/cuda_command_buffer_telemetry_pre_13_4.h"
 #include "xla/stream_executor/cuda/cuda_context.h"
@@ -1123,6 +1125,10 @@ absl::Status CudaCommandBuffer::Trace(
 absl::Status CudaCommandBuffer::LaunchGraph(Stream* stream) {
   VLOG(3) << "Launch command buffer executable graph " << graph_exec()
           << " on a stream: " << stream;
+  if (auto* device_updater = static_cast<CudaCommandBufferDeviceUpdater*>(
+          GetOrNullResource<CommandBufferDeviceUpdater>())) {
+    ABSL_RETURN_IF_ERROR(device_updater->BeforeLaunch(graph_exec(), stream));
+  }
   // [GPU] Memory leak in Collective Ops when using Command Buffer github #36487
   // https://github.com/openxla/xla/issues/36487
   // Disable the leak check temporarily.
@@ -1183,14 +1189,16 @@ absl::Status CudaCommandBuffer::PrepareFinalization() {
       SemanticVersion{12, 8, 0}) {
     // For CUDA < 12080, a CUDA graph conditional node does not support
     // empty body graph.
-    ABSL_ASSIGN_OR_RETURN(auto node_count, GetNodeCount());
-    if (node_count > 0) {
-      return absl::OkStatus();
+    ABSL_ASSIGN_OR_RETURN(size_t node_count, GetNodeCount());
+    if (node_count == 0) {
+      ABSL_ASSIGN_OR_RETURN(NoOpKernel * noop, GetNoOpKernel());
+      ABSL_RETURN_IF_ERROR(
+          CreateLaunch(*noop, ThreadDim(), BlockDim(), {}, {}).status());
     }
-
-    ABSL_ASSIGN_OR_RETURN(NoOpKernel * noop, GetNoOpKernel());
-    ABSL_RETURN_IF_ERROR(
-        CreateLaunch(*noop, ThreadDim(), BlockDim(), {}, {}).status());
+  }
+  if (auto* device_updater = static_cast<CudaCommandBufferDeviceUpdater*>(
+          GetOrNullResource<CommandBufferDeviceUpdater>())) {
+    return device_updater->Finalize(graph_);
   }
   return absl::OkStatus();
 }
@@ -1274,6 +1282,11 @@ CudaCommandBuffer::CudaCommandBuffer(Mode mode, StreamExecutor* executor,
   telemetry_strategy_ = CudaGraphAnnotationRegistry::SelectTelemetryStrategy(
       desc.compile_time_toolkit_version(), desc.driver_version(),
       desc.runtime_version());
+  if (CudaCommandBufferDeviceUpdater::IsSupported(mode, desc)) {
+    GetOrCreateResource<CommandBufferDeviceUpdater>([&] {
+      return std::make_unique<CudaCommandBufferDeviceUpdater>(this, executor);
+    });
+  }
 }
 
 CudaCommandBuffer::~CudaCommandBuffer() {
