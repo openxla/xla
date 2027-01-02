@@ -1109,6 +1109,214 @@ absl::Status AddCopiesForInPlaceOperation(HloInstruction* in_place_op,
   return absl::OkStatus();
 }
 
+struct FusionInPlaceBinding {
+  ShapeIndex output_index;
+  HloInstruction* output_source = nullptr;
+  int64_t operand_number = -1;
+  HloInstruction* param = nullptr;
+  ShapeIndex param_index;
+  // Unary indirection chain (e.g. kGetTupleElement, kBitcast, kReshape) from
+  // `output_source->operand(operand_number)` back to `param`.
+  std::vector<HloInstruction*> spine;
+};
+
+std::vector<FusionInPlaceBinding> CollectFusionInPlaceBindings(
+    HloFusionInstruction* fusion, const AliasInfo* alias_info) {
+  std::vector<FusionInPlaceBinding> bindings;
+  auto follow_output_indirections = [&](HloInstruction* inst,
+                                        ShapeIndex index) {
+    while (true) {
+      HloInstruction* prev = inst;
+      while (inst->opcode() == HloOpcode::kTuple && !index.empty()) {
+        inst = inst->mutable_operand(index.front());
+        index.pop_front();
+      }
+      while (inst->opcode() == HloOpcode::kGetTupleElement) {
+        index.push_front(inst->tuple_index());
+        inst = inst->mutable_operand(0);
+      }
+      while (index.empty() && alias_info->IsNoOpForAliasAnalysis(inst)) {
+        inst = inst->mutable_operand(0);
+      }
+      if (inst == prev) {
+        break;
+      }
+    }
+    return std::make_pair(inst, index);
+  };
+
+  ShapeUtil::ForEachLeafShape(
+      fusion->shape(), [&](const Shape&, const ShapeIndex& index) {
+        auto [output_source, output_source_index] =
+            follow_output_indirections(fusion->fused_expression_root(), index);
+        if (output_source->opcode() == HloOpcode::kFusion) {
+          return;
+        }
+        for (const auto& [in_op, out_idx] :
+             alias_info->GetInPlaceInputOutputPairs(output_source)) {
+          if (out_idx != output_source_index) {
+            continue;
+          }
+          HloInstruction* curr =
+              output_source->mutable_operand(in_op.operand_number);
+          ShapeIndex curr_idx = in_op.operand_index;
+          std::vector<HloInstruction*> spine;
+          bool supported_chain = true;
+          while (true) {
+            if (curr->opcode() == HloOpcode::kTuple && !curr_idx.empty()) {
+              supported_chain = false;
+              break;
+            }
+            if (curr->opcode() == HloOpcode::kGetTupleElement) {
+              spine.push_back(curr);
+              curr_idx.push_front(curr->tuple_index());
+              curr = curr->mutable_operand(0);
+              continue;
+            }
+            if (curr_idx.empty() && alias_info->IsNoOpForAliasAnalysis(curr)) {
+              spine.push_back(curr);
+              curr = curr->mutable_operand(0);
+              continue;
+            }
+            break;
+          }
+          if (!supported_chain || curr->opcode() != HloOpcode::kParameter) {
+            return;
+          }
+          bindings.push_back(FusionInPlaceBinding{
+              index, output_source, in_op.operand_number, curr,
+              std::move(curr_idx), std::move(spine)});
+          return;
+        }
+      });
+  return bindings;
+}
+
+bool HasExtraUseInsideFusion(const FusionInPlaceBinding& binding) {
+  const HloInstruction* consumer = binding.output_source;
+  const HloInstruction* producer =
+      binding.spine.empty() ? binding.param : binding.spine.front();
+  if (consumer->OperandIndices(producer).size() != 1 ||
+      producer->user_count() != 1) {
+    return true;
+  }
+  for (int64_t i = 0; i < static_cast<int64_t>(binding.spine.size()); ++i) {
+    const HloInstruction* next_producer =
+        (i + 1 < static_cast<int64_t>(binding.spine.size()))
+            ? binding.spine[i + 1]
+            : binding.param;
+    if (next_producer->user_count() != 1) {
+      return true;
+    }
+  }
+  return false;
+}
+
+absl::Status SplitFusionInPlaceBinding(HloFusionInstruction* fusion,
+                                       const FusionInPlaceBinding& binding) {
+  int64_t old_param_no = binding.param->parameter_number();
+  HloInstruction* outer_operand = fusion->mutable_operand(old_param_no);
+  HloInstruction* new_param = fusion->AddFusionOperand(outer_operand);
+  HloComputation* fused_comp = fusion->fused_instructions_computation();
+  HloInstruction* current = new_param;
+  for (auto it = binding.spine.rbegin(); it != binding.spine.rend(); ++it) {
+    HloInstruction* orig = *it;
+    current = fused_comp->AddInstruction(
+        orig->CloneWithNewOperands(orig->shape(), {current}));
+  }
+  ABSL_RETURN_IF_ERROR(binding.output_source->ReplaceOperandWith(
+      binding.operand_number, current));
+
+  if (!fusion->output_to_operand_aliasing().empty()) {
+    auto aliasing = fusion->output_to_operand_aliasing();
+    bool updated = false;
+    for (auto& [out_idx, op_and_idx] : aliasing) {
+      if (out_idx == binding.output_index &&
+          op_and_idx.first == old_param_no &&
+          op_and_idx.second == binding.param_index) {
+        op_and_idx.first = new_param->parameter_number();
+        updated = true;
+      }
+    }
+    if (updated) {
+      fusion->set_output_to_operand_aliasing(std::move(aliasing));
+    }
+  }
+  return absl::OkStatus();
+}
+
+// Fusion creation deduplicates identical operands into a single fused
+// parameter. When an in-place op inside a fusion (such as a variadic scatter
+// reusing the same operand across multiple outputs, or a scatter whose in-place
+// operand also feeds its updates/indices) shares one fused parameter across
+// conflicting uses, split those uses into distinct fusion parameters so
+// AddCopiesForInPlaceOperation can assign independent buffers.
+absl::Status SplitSharedInPlaceFusionParameters(
+    HloModule* module,
+    const absl::flat_hash_set<absl::string_view>& execution_threads,
+    const AliasInfo* alias_info) {
+  std::vector<std::pair<HloFusionInstruction*, FusionInPlaceBinding>>
+      extra_use_candidates;
+  for (HloComputation* computation :
+       module->MakeNonfusionComputations(execution_threads)) {
+    if (computation->IsAsyncComputation()) {
+      continue;
+    }
+    for (HloInstruction* instruction : computation->instructions()) {
+      if (instruction->opcode() != HloOpcode::kFusion) {
+        continue;
+      }
+      auto* fusion = Cast<HloFusionInstruction>(instruction);
+      if (fusion->IsCustomFusion()) {
+        continue;
+      }
+      std::vector<FusionInPlaceBinding> bindings =
+          CollectFusionInPlaceBindings(fusion, alias_info);
+      if (bindings.empty()) {
+        continue;
+      }
+      absl::flat_hash_set<std::pair<const HloInstruction*, ShapeIndex>>
+          seen_in_place_params;
+      std::vector<bool> was_split(bindings.size(), false);
+      for (int64_t i = 0; i < static_cast<int64_t>(bindings.size()); ++i) {
+        if (!seen_in_place_params
+                 .emplace(bindings[i].param, bindings[i].param_index)
+                 .second) {
+          ABSL_RETURN_IF_ERROR(SplitFusionInPlaceBinding(fusion, bindings[i]));
+          was_split[i] = true;
+        }
+      }
+      for (int64_t i = 0; i < static_cast<int64_t>(bindings.size()); ++i) {
+        if (!was_split[i] && HasExtraUseInsideFusion(bindings[i])) {
+          extra_use_candidates.emplace_back(fusion, std::move(bindings[i]));
+        }
+      }
+    }
+  }
+
+  if (extra_use_candidates.empty()) {
+    return absl::OkStatus();
+  }
+
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<HloDataflowAnalysis> dataflow,
+      HloDataflowAnalysis::Run(*module, /*ssa_form=*/true,
+                               /*bitcast_defines_value=*/false));
+  for (const auto& [fusion, binding] : extra_use_candidates) {
+    if (!HasExtraUseInsideFusion(binding)) {
+      continue;
+    }
+    HloInstruction* outer_operand =
+        fusion->mutable_operand(binding.param->parameter_number());
+    if (!dataflow->CanShareOperandBufferWithUser(
+            outer_operand, binding.param_index, fusion, binding.output_index,
+            alias_info)) {
+      ABSL_RETURN_IF_ERROR(SplitFusionInPlaceBinding(fusion, binding));
+    }
+  }
+  return absl::OkStatus();
+}
+
 // Conservatively adds copies before root instruction of entry computation and
 // each aliased parameter to resolve interference of aliased input and output
 // buffer. We later rely on RemoveUnnecessaryCopies to drop the unnecessary
@@ -1817,6 +2025,9 @@ absl::Status CopyInsertion::AddCopiesForNonCopyableTransitions(
 absl::Status CopyInsertion::AddCopiesToResolveInterference(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
+  ABSL_RETURN_IF_ERROR(SplitSharedInPlaceFusionParameters(
+      module, execution_threads, alias_info_));
+
   // Only the xla_disable_while_loop_copies branch of AddCopiesForWhile reads
   // HloBuffers; everything else reads the dataflow analysis.
   // HloAliasAnalysis::Run calls HloDataflowAnalysis::Run(*module,
