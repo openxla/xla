@@ -530,8 +530,10 @@ LogicalResult PushSqueezeDimsUpIntoIf(SqueezeDimsOp op,
   auto new_types = llvm::to_vector(if_op.getResultTypes());
   new_types[result_number] = op.getType();
 
+  OpBuilder::InsertionGuard guard = SetInsertionPoint(rewriter, if_op);
   auto new_if_op =
-      scf::IfOp::create(rewriter, op.getLoc(), new_types, if_op.getCondition(),
+      scf::IfOp::create(rewriter, if_op.getLoc(), new_types,
+                        if_op.getCondition(),
                         /*addThenBlock=*/false,
                         /*addElseBlock=*/false);
 
@@ -582,6 +584,16 @@ LogicalResult PushSqueezeDimsUpThroughMask(::xla::xtile::MaskOp op,
   std::optional<uint32_t> axis = GetSqueezeDimsUserAxis(op);
   if (!axis) {
     return rewriter.notifyMatchFailure(op, "No squeeze_dims users.");
+  }
+
+  // If the bound along the squeezed unit dimension is 0, every element is
+  // masked out to `op.getValue()`, so dropping the dimension would lose the
+  // mask; replace with a splat of the mask value instead.
+  if (op.getBounds()[*axis] == 0) {
+    auto new_type = SqueezeTensorType(op.getType(), *axis);
+    auto splat = SplatOp::create(rewriter, op.getLoc(), new_type, op.getValue());
+    ReplaceOpWithExpandDimsOf(rewriter, op, splat->getResults(), *axis);
+    return success();
   }
 
   auto new_operand = SqueezeTensorValue(rewriter, op.getSource(), *axis);
