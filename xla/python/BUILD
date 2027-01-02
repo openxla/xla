@@ -624,6 +624,20 @@ nanobind_pywrap_extension(
 )
 
 py_test(
+    name = "profiler_gil_test",
+    size = "small",
+    srcs = ["profiler_gil_test.py"],
+    main = "profiler_gil_test.py",
+    strict_deps = True,
+    tags = ["no_oss"],
+    type_checking = False,
+    deps = [
+        ":_profiler",
+        "@absl_py//absl/testing:absltest",
+    ] + xla_py_test_deps(),
+)
+
+py_test(
     name = "profile_data_test",
     srcs = ["profile_data_test.py"],
     main = "profile_data_test.py",
