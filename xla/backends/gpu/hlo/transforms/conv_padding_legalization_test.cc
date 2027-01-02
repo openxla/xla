@@ -17,7 +17,9 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -207,6 +209,34 @@ TEST_F(ConvPaddingLegalizationTest,
               GmockMatch(m::Convolution(m::Slice(m::Pad()), m::Parameter(1))));
   EXPECT_TRUE(window_util::HasSymmetricPadding(root->window()));
   EXPECT_FALSE(window_util::HasNegativePadding(root->window()));
+}
+
+TEST_F(ConvPaddingLegalizationTest,
+       BackwardInputHloConvolveWithDifferentInputOutputSpatialDims) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+  HloModule convolution_module
+  ENTRY %convolution (dy f32[2,8,7,7]{3,2,1,0}, kernel f32[8,4,3,3]{3,2,1,0}) -> f32[2,8,8,4]{3,2,1,0} {
+    %dy = f32[2,8,7,7]{3,2,1,0} parameter(0)
+    %kernel = f32[8,4,3,3]{3,2,1,0} parameter(1)
+    ROOT %conv = f32[2,8,8,4]{3,2,1,0} convolution(%dy, %kernel), window={size=3x3 pad=1_2x2_1}, dim_labels=bf01_io01->b01f, convolution_kind=dgrad
+  }
+                                                 )"));
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       ConvPaddingLegalization().Run(module.get()));
+  ASSERT_TRUE(changed);
+  HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(
+      root,
+      GmockMatch(m::Slice(m::Convolution(m::Parameter(0), m::Parameter(1)))));
+  EXPECT_TRUE(
+      ShapeUtil::Equal(root->shape(), ShapeUtil::MakeShape(F32, {2, 8, 8, 4})));
+  const HloInstruction* conv = root->operand(0);
+  EXPECT_TRUE(
+      ShapeUtil::Equal(conv->shape(), ShapeUtil::MakeShape(F32, {2, 9, 9, 4})));
+  EXPECT_TRUE(window_util::HasSymmetricPadding(conv->window()));
+  EXPECT_EQ(root->slice_starts(), (std::vector<int64_t>{0, 1, 0, 0}));
+  EXPECT_EQ(root->slice_limits(), (std::vector<int64_t>{2, 9, 8, 4}));
 }
 
 }  // anonymous namespace
