@@ -141,4 +141,24 @@ CHECK-NEXT: u2[5,9,2,4]{3,2,0,1:E(2)} bitcast-convert
 CHECK-NEXT: u2[5,9,8]{2,0,1:E(2)} bitcast
 )");
 }
+
+TEST_F(SubByteCollectiveNormalizationTest, SkipScalarCollectivePermute) {
+  TF_ASSERT_OK(RunAndCheckHloRewrite(R"(
+e {
+ a = s4[]{:E(4)} parameter(0)
+ ROOT b = s4[]{:E(4)} collective-permute(a), source_target_pairs={{0,0}}
+})",
+                                     SubByteCollectiveNormalization(),
+                                     /*expect_change=*/false));
+}
+
+TEST_F(SubByteCollectiveNormalizationTest, SkipScalarCollectiveBroadcast) {
+  TF_ASSERT_OK(RunAndCheckHloRewrite(R"(
+e {
+ a = s4[]{:E(4)} parameter(0)
+ ROOT b = s4[]{:E(4)} collective-broadcast(a), replica_groups={}
+})",
+                                     SubByteCollectiveNormalization(),
+                                     /*expect_change=*/false));
+}
 }  // namespace xla
