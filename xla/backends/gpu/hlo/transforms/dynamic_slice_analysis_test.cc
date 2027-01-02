@@ -1690,5 +1690,89 @@ TEST_F(DynamicSliceAnalysisTest, SubByteByteAlignedRowIsAnalyzed) {
   EXPECT_THAT(desc->offsets, VariantWith<Linear>(FieldsAre(0, 8)));
 }
 
+// Regression test for https://github.com/openxla/xla/issues/49299. The offsets
+// depend only on the induction variable, but the evaluator cannot evaluate the
+// nested while loop that computes them.
+TEST_F(DynamicSliceAnalysisTest, OffsetFromNestedWhileLoopReturnsNullopt) {
+  constexpr absl::string_view kHlo = R"(
+    nested_body {
+      p = (s32[], s32[]) parameter(0)
+      i = s32[] get-tuple-element(p), index=0
+      x = s32[] get-tuple-element(p), index=1
+      c1 = s32[] constant(1)
+      next_i = s32[] add(i, c1)
+      next_x = s32[] multiply(x, x)
+      ROOT result = (s32[], s32[]) tuple(next_i, next_x)
+    }
+
+    nested_condition {
+      p = (s32[], s32[]) parameter(0)
+      i = s32[] get-tuple-element(p), index=0
+      c3 = s32[] constant(3)
+      ROOT cmp = pred[] compare(i, c3), direction=LT
+    }
+
+    nested_loop {
+      x = s32[] parameter(0)
+      c0 = s32[] constant(0)
+      init = (s32[], s32[]) tuple(c0, x)
+      while = (s32[], s32[]) while(init),
+          condition=nested_condition, body=nested_body
+      ROOT result = s32[] get-tuple-element(while), index=1
+    }
+
+    identity {
+      ROOT x = s32[] parameter(0)
+    }
+
+    body {
+      p0 = (s32[], s32[4,8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      input = s32[4,8,8] get-tuple-element(p0), index=1
+      c0 = s32[] constant(0)
+      c1 = s32[] constant(1)
+      init = (s32[], s32[]) tuple(c0, ivar)
+      while = (s32[], s32[]) while(init),
+          condition=nested_condition, body=nested_body
+      while_offset = s32[] get-tuple-element(while), index=1
+      while_slice = s32[1,8,8] dynamic-slice(input, while_offset, c0, c0),
+          dynamic_slice_sizes={1,8,8}
+      is_nonzero = pred[] compare(ivar, c0), direction=NE
+      conditional_offset = s32[] conditional(is_nonzero, ivar, ivar),
+          true_computation=nested_loop, false_computation=identity
+      conditional_slice = s32[1,8,8]
+          dynamic-slice(input, conditional_offset, c0, c0),
+          dynamic_slice_sizes={1,8,8}
+      next_ivar = s32[] add(ivar, c1)
+      ROOT result = (s32[], s32[4,8,8]) tuple(next_ivar, input)
+    }
+
+    condition {
+      p0 = (s32[], s32[4,8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      c4 = s32[] constant(4)
+      ROOT cmp = pred[] compare(ivar, c4), direction=LT
+    }
+
+    ENTRY main {
+      input = s32[4,8,8] parameter(0)
+      c0 = s32[] constant(0)
+      tuple = (s32[], s32[4,8,8]) tuple(c0, input)
+      ROOT while = (s32[], s32[4,8,8]) while(tuple),
+          condition=condition, body=body,
+          backend_config={"known_trip_count":{"n":"4"},
+                          "known_init_step":{"init":"0","step":"1"},
+                          "known_induction_variable":{"tuple_index":"0"}}
+    })";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(auto while_desc,
+                       AnalyzeByName(module.get(), "while_slice"));
+  EXPECT_FALSE(while_desc.has_value());
+  ASSERT_OK_AND_ASSIGN(auto conditional_desc,
+                       AnalyzeByName(module.get(), "conditional_slice"));
+  EXPECT_FALSE(conditional_desc.has_value());
+}
+
 }  // namespace
 }  // namespace xla::gpu

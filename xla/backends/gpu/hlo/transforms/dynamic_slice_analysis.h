@@ -90,7 +90,9 @@ struct DynamicSliceDescriptor {
 // it equivalent to per-dimension HLO clamping; otherwise a table is returned.
 //
 // Returns nullopt if the slice is not contiguous, offsets depend on runtime
-// data other than a supported induction variable, or loop metadata is missing.
+// data other than a supported induction variable, offsets cannot be evaluated
+// at compile time (e.g. a nested while loop computes them), or loop metadata is
+// missing.
 // Also returns nullopt if offsets require a table and `enable_table_offsets` is
 // false, or if the table would exceed DynamicSliceDescriptor::kMaxTableOffsets
 // entries.

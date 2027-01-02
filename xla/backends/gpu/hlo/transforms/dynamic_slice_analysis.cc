@@ -593,9 +593,17 @@ absl::StatusOr<std::optional<DynamicSliceDescriptor>> AnalyzeDynamicSlice(
   std::vector<EvaluatedByteOffsets> offsets(trip_count);
   for (int64_t iter = 0; iter < trip_count; ++iter) {
     int64_t ivar = init_step.init + iter * init_step.step;
-    ABSL_ASSIGN_OR_RETURN(offsets[iter], EvaluateByteOffsetAtIteration(
-                                             instr, *strides, induction_var,
-                                             functional_dependencies, ivar));
+    absl::StatusOr<EvaluatedByteOffsets> offset = EvaluateByteOffsetAtIteration(
+        instr, *strides, induction_var, functional_dependencies, ivar);
+    if (!offset.ok()) {
+      // The evaluator can fail, e.g. if a nested while loop computes the
+      // offset. The analysis only enables an optimization, so bail out
+      // instead of failing compilation.
+      VLOG(3) << "Failed to evaluate the offset of " << instr->name()
+              << " at iteration " << iter << ": " << offset.status();
+      return std::nullopt;
+    }
+    offsets[iter] = *offset;
     VLOG(3) << instr->name() << ": iteration " << iter << " (ivar=" << ivar
             << ") -> unclamped_byte_offset=" << offsets[iter].unclamped
             << ", clamped_byte_offset=" << offsets[iter].clamped;
