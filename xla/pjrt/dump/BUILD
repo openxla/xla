@@ -54,6 +54,8 @@ xla_cc_test(
     srcs = ["dump_test.cc"],
     deps = [
         ":dump",
+        "//xla:debug_options_flags",
+        "//xla:parse_flags_from_env",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
         "//xla:xla_proto_cc",

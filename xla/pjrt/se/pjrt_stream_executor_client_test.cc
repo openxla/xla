@@ -45,6 +45,9 @@ limitations under the License.
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/OwningOpRef.h"
 #include "riegeli/base/any.h"
 #include "riegeli/bytes/reader.h"
 #include "riegeli/bytes/string_reader.h"
@@ -68,6 +71,8 @@ limitations under the License.
 #include "xla/pjrt/host_memory_allocator.h"
 #include "xla/pjrt/host_memory_spaces.h"
 #include "xla/pjrt/linearize_throttler.h"
+#include "xla/pjrt/maybe_owning_mlir_module.h"
+#include "xla/pjrt/mlir_to_hlo.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_executable.h"
@@ -1685,6 +1690,100 @@ TEST(PjRtStreamExecutorClientTest,
       std::move(fulfill_cb), std::move(backing_raw)));
   EXPECT_OK(read_future.Await());
   EXPECT_THAT(dst, ElementsAre(20, 30));
+}
+
+TEST(PjRtStreamExecutorClientTest,
+     MlirCompileDumpsInputsWithEnvOptionOverrides) {
+  constexpr absl::string_view kMlirProgram = R"(
+    module @env_override_dump {
+      func.func public @main(%arg0: tensor<f32>) -> tensor<f32> {
+        %0 = stablehlo.add %arg0, %arg0 : tensor<f32>
+        return %0 : tensor<f32>
+      }
+    }
+  )";
+  tsl::Env* env = tsl::Env::Default();
+  std::string dump_dir;
+  ASSERT_TRUE(env->LocalTempFilename(&dump_dir));
+  ASSERT_OK(env->RecursivelyCreateDir(dump_dir));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client, GetClient());
+  auto context = std::make_unique<mlir::MLIRContext>();
+  ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> module,
+                       ParseMlirModuleString(kMlirProgram, *context));
+
+  CompileOptions options;
+  options.env_option_overrides = {{"xla_dump_to", dump_dir}};
+  ASSERT_FALSE(options.executable_build_options.has_debug_options());
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtLoadedExecutable> executable,
+      client->CompileAndLoad(
+          MaybeOwningMlirModule(std::move(context), std::move(module)),
+          options));
+
+  // Verify stored compile options retain unset debug_options for serving-time
+  // deserialization while compile inputs were still dumped.
+  ASSERT_OK_AND_ASSIGN(CompileOptions stored_options,
+                       executable->GetExecutable()->GetCompileOptions());
+  EXPECT_FALSE(stored_options.executable_build_options.has_debug_options());
+
+  std::vector<std::string> matches;
+  ASSERT_OK(env->GetMatchingPaths(
+      tsl::io::JoinPath(dump_dir, "*", "module.mlir"), &matches));
+  EXPECT_THAT(matches, testing::SizeIs(1));
+}
+
+TEST(PjRtStreamExecutorClientTest, MlirCompileDumpsInputsWithXlaFlags) {
+  constexpr absl::string_view kMlirProgram = R"(
+    module @xla_flags_dump {
+      func.func public @main(%arg0: tensor<f32>) -> tensor<f32> {
+        %0 = stablehlo.add %arg0, %arg0 : tensor<f32>
+        return %0 : tensor<f32>
+      }
+    }
+  )";
+  tsl::Env* env = tsl::Env::Default();
+  std::string dump_dir;
+  ASSERT_TRUE(env->LocalTempFilename(&dump_dir));
+  ASSERT_OK(env->RecursivelyCreateDir(dump_dir));
+  ScopedXlaFlags scoped_flags(absl::StrCat("--xla_dump_to=", dump_dir));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client, GetClient());
+  auto context = std::make_unique<mlir::MLIRContext>();
+  ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> module,
+                       ParseMlirModuleString(kMlirProgram, *context));
+
+  CompileOptions options;
+  ASSERT_FALSE(options.executable_build_options.has_debug_options());
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtLoadedExecutable> executable,
+      client->CompileAndLoad(
+          MaybeOwningMlirModule(std::move(context), std::move(module)),
+          options));
+  ASSERT_NE(executable, nullptr);
+
+  std::vector<std::string> matches;
+  ASSERT_OK(env->GetMatchingPaths(
+      tsl::io::JoinPath(dump_dir, "*", "module.mlir"), &matches));
+  EXPECT_THAT(matches, testing::SizeIs(1));
+}
+
+TEST(PjRtStreamExecutorClientTest,
+     CompileRespectsXlaFlagsUnoptimizedSnapshots) {
+  ScopedXlaFlags scoped_flags("--xla_dump_hlo_unoptimized_snapshots=true");
+  Shape shape = xla::ShapeUtil::MakeScalarShape(F32);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client, GetClient());
+
+  CompileOptions options;
+  ASSERT_FALSE(options.executable_build_options.has_debug_options());
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtLoadedExecutable> executable,
+      ToyExecutable(*client, shape, [](XlaBuilder& builder) {}, options));
+  auto* se_exec =
+      executable->GetExecutable()->down_cast<StreamExecutorExecutable>();
+  ASSERT_NE(se_exec, nullptr);
+  EXPECT_TRUE(se_exec->unoptimized_hlo_module_proto().has_value());
 }
 
 }  // namespace

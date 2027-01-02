@@ -885,6 +885,7 @@ cc_library(
         ":se_gpu_pjrt_client_impl",
         ":se_gpu_pjrt_runtime_abi_version",
         ":se_gpu_topology_description",
+        "//xla:debug_options_flags",
         "//xla:shape_util",
         "//xla:status_macros",
         "//xla:xla_proto_cc",
