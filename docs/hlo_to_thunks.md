@@ -165,6 +165,9 @@ the start time of the other `HloBuffer`). When using the flag `-xla_dump_to`,
 some information about buffer assignment is dumped to a file with the name
 suffix "after_optimizations-buffer-assignment.txt".
 
+[Buffer assignment in async regions](./async_region_buffer_assignment.md)
+explains how heap traces account for scratch space during async execution.
+
 ## Thunks
 
 After an HLO graph is optimized and scheduled, it is lowered into a

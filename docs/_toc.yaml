@@ -42,6 +42,8 @@ toc:
     path: /xla/aliasing
   - title: Async HLO instructions
     path: /xla/async_ops
+  - title: Buffer assignment in async regions
+    path: /xla/async_region_buffer_assignment
   # Data representation sub-section
   - heading: Data representation
   - title: Shapes and layout
