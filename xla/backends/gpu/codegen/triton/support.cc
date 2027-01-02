@@ -548,6 +548,10 @@ absl::Status CheckSupportedCheckDotDimensions(const HloDotInstruction& dot) {
         "Exactly one contracting dimension is supported, got ",
         absl::StrJoin(dim_numbers.lhs_contracting_dimensions(), ",")));
   }
+  if (dot.shape().dimensions().empty()) {
+    return absl::UnimplementedError(
+        "Scalar (0-D) dot outputs are not supported in Triton.");
+  }
   return absl::OkStatus();
 }
 

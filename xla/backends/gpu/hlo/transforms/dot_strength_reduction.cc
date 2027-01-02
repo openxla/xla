@@ -613,7 +613,9 @@ absl::StatusOr<HloInstruction*> ExpandOneHotDot(HloDotInstruction* dot,
 bool StrengthReduceAlgorithmSupports(PrecisionConfig::Algorithm algorithm) {
   switch (algorithm) {
     case PrecisionConfig::ALG_UNSET:
+    case PrecisionConfig::ALG_DOT_F16_F16_F32:
     case PrecisionConfig::ALG_DOT_F32_F32_F32:
+    case PrecisionConfig::ALG_DOT_F64_F64_F64:
     case PrecisionConfig::ALG_DOT_TF32_TF32_F32:
     case PrecisionConfig::ALG_DOT_TF32_TF32_F32_X3:
     case PrecisionConfig::ALG_DOT_BF16_BF16_F32:
@@ -640,13 +642,22 @@ absl::StatusOr<HloInstruction*> DotStrengthReduction::ExpandInstruction(
   const OpMetadata* metadata = &dot->metadata();
   ABSL_ASSIGN_OR_RETURN(auto dot_dims, DotOperandDims::FromDot(dot));
 
+  const PrecisionConfig::Algorithm algorithm =
+      dot->precision_config().algorithm();
+  PrimitiveType operand_type = dot->shape().element_type();
+  if (algorithm == PrecisionConfig::ALG_DOT_F16_F16_F32) {
+    operand_type = F16;
+  } else if (algorithm == PrecisionConfig::ALG_DOT_F64_F64_F64) {
+    operand_type = F64;
+  }
+
   std::array<HloInstruction*, 2> operands = {dot->mutable_operand(0),
                                              dot->mutable_operand(1)};
   for (int i = 0; i < 2; ++i) {
     DotOperandDims& our_dims = dot_dims[i];
     DotOperandDims& other_dims = dot_dims[1 - i];
-    // Convert operands to the dot resulting type.
-    operands[i] = ConvertTo(operands[i], dot->shape().element_type(), metadata);
+    // Convert operands to the dot resulting type (or algorithm operand type).
+    operands[i] = ConvertTo(operands[i], operand_type, metadata);
     // Ensure dimensions are in "batch, non-contracting, contracting" order.
     operands[i] = PermuteDotOperandDimensions(operands[i], &our_dims, metadata);
 

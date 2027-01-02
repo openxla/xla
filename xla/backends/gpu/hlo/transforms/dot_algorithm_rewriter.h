@@ -56,6 +56,8 @@ class DotAlgorithmRewriter : public HloModulePass {
       : gpu_version_(gpu_version), fp8xn_only_(fp8xn_only) {}
   absl::string_view name() const override { return "dot-algorithm-rewriter"; }
 
+  static absl::StatusOr<HloInstruction*> MakeMultiplyForF16F16F32(
+      HloInstruction* lhs, HloInstruction* rhs);
   static absl::StatusOr<HloInstruction*> MakeMultiplyForBF16BF16F32(
       HloInstruction* lhs, HloInstruction* rhs);
   static absl::StatusOr<HloInstruction*> MakeMultiplyForBF16BF16F32X3(

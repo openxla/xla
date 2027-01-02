@@ -378,6 +378,122 @@ TEST_F(DotStrengthReductionTest,
   EXPECT_TRUE(filecheck_result);
 }
 
+TEST_F(DotStrengthReductionTest,
+       VectorVectorDotWith_F16_F16_F32_Algorithm) {
+  constexpr char kModuleStr[] = R"(
+    HloModule test
+    ENTRY dot {
+      a = f16[2]{0} parameter(0)
+      b = f16[2]{0} parameter(1)
+      ROOT dot = f16[] dot(a, b),
+        lhs_contracting_dims={0},
+        rhs_contracting_dims={0},
+        algorithm=dot_f16_f16_f32
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kModuleStr));
+  // 256 * 256 = 65536 overflows f16, so multiplying in f32 is required to avoid
+  // inf + (-inf) = nan.
+  ASSERT_OK_AND_ASSIGN(
+      Literal lhs,
+      LiteralUtil::CreateR1<float>({256.0f, -256.0f}).Convert(F16));
+  ASSERT_OK_AND_ASSIGN(
+      Literal rhs,
+      LiteralUtil::CreateR1<float>({256.0f, 256.0f}).Convert(F16));
+  ASSERT_OK_AND_ASSIGN(Literal expected,
+                       HloEvaluator().Evaluate(*m, {&lhs, &rhs}));
+
+  DotStrengthReduction pass{
+      se::GpuComputeCapability(se::CudaComputeCapability::Hopper())};
+  ASSERT_OK_AND_ASSIGN(bool changed, this->RunHloPass(&pass, m.get()));
+  EXPECT_TRUE(changed);
+  CHECK_OK(m->Verify());
+
+  const char* filecheck_pattern = R"(
+// CHECK: f32[2]{0} convert
+// CHECK: f32[2]{0} convert
+// CHECK: f32[2]{0} multiply
+// CHECK: f32[] reduce
+// CHECK: ROOT {{.*}} = f16[] convert
+)";
+  ASSERT_OK_AND_ASSIGN(bool filecheck_result,
+                       RunFileCheck(m->ToString(), filecheck_pattern));
+  EXPECT_TRUE(filecheck_result);
+
+  ASSERT_OK_AND_ASSIGN(Literal actual,
+                       HloEvaluator().Evaluate(*m, {&lhs, &rhs}));
+  EXPECT_EQ(actual, expected);
+}
+
+TEST_F(DotStrengthReductionTest,
+       VectorVectorDotWith_F16_F16_F32_Algorithm_F32Output) {
+  constexpr char kModuleStr[] = R"(
+    HloModule test
+    ENTRY dot {
+      a = f16[128]{0} parameter(0)
+      b = f16[128]{0} parameter(1)
+      ROOT dot = f32[] dot(a, b),
+        lhs_contracting_dims={0},
+        rhs_contracting_dims={0},
+        algorithm=dot_f16_f16_f32
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kModuleStr));
+  DotStrengthReduction pass{
+      se::GpuComputeCapability(se::CudaComputeCapability::Hopper())};
+  ASSERT_OK_AND_ASSIGN(bool changed, this->RunHloPass(&pass, m.get()));
+  EXPECT_TRUE(changed);
+  CHECK_OK(m->Verify());
+
+  const char* filecheck_pattern = R"(
+// CHECK: f32[128]{0} convert
+// CHECK: f32[128]{0} convert
+// CHECK: f32[128]{0} multiply
+// CHECK: ROOT {{.*}} = f32[] reduce
+)";
+  ASSERT_OK_AND_ASSIGN(bool filecheck_result,
+                       RunFileCheck(m->ToString(), filecheck_pattern));
+  EXPECT_TRUE(filecheck_result);
+}
+
+TEST_F(DotStrengthReductionTest,
+       VectorVectorDotWith_F64_F64_F64_Algorithm) {
+  constexpr char kModuleStr[] = R"(
+    HloModule test
+    ENTRY dot {
+      a = f64[3]{0} parameter(0)
+      b = f64[3]{0} parameter(1)
+      ROOT dot = f64[] dot(a, b),
+        lhs_contracting_dims={0},
+        rhs_contracting_dims={0},
+        algorithm=dot_f64_f64_f64
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kModuleStr));
+  Literal lhs = LiteralUtil::CreateR1<double>({1e12, -1e12, 1.5});
+  Literal rhs = LiteralUtil::CreateR1<double>({1.0, 1.0, 2.0});
+  ASSERT_OK_AND_ASSIGN(Literal expected,
+                       HloEvaluator().Evaluate(*m, {&lhs, &rhs}));
+
+  DotStrengthReduction pass{
+      se::GpuComputeCapability(se::CudaComputeCapability::Hopper())};
+  ASSERT_OK_AND_ASSIGN(bool changed, this->RunHloPass(&pass, m.get()));
+  EXPECT_TRUE(changed);
+  CHECK_OK(m->Verify());
+
+  const char* filecheck_pattern = R"(
+// CHECK: f64[3]{0} multiply
+// CHECK: ROOT {{.*}} = f64[] reduce
+)";
+  ASSERT_OK_AND_ASSIGN(bool filecheck_result,
+                       RunFileCheck(m->ToString(), filecheck_pattern));
+  EXPECT_TRUE(filecheck_result);
+
+  ASSERT_OK_AND_ASSIGN(Literal actual,
+                       HloEvaluator().Evaluate(*m, {&lhs, &rhs}));
+  EXPECT_EQ(actual, expected);
+}
+
 TEST_F(DotStrengthReductionTest, DotStrengthReductionMixedOperandTypes) {
   constexpr char kModuleStr[] = R"(
     HloModule test
@@ -475,9 +591,9 @@ HloModule m
 ENTRY entry {
   p0 = f16[10,1000]{1,0} parameter(0)
   p1 = f16[10,1000,2000]{2,1,0} parameter(1)
-  ROOT dot = f32[2000]{0} dot(p0, p1),
+  ROOT dot = f16[2000]{0} dot(p0, p1),
     lhs_contracting_dims={0,1}, rhs_contracting_dims={0,1},
-    algorithm=dot_f16_f16_f32
+    algorithm=dot_f16_f16_f16
 })";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   DotStrengthReduction pass{
