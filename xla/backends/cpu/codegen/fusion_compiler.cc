@@ -72,6 +72,8 @@ limitations under the License.
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Operation.h"
+#include "mlir/IR/PatternMatch.h"
+#include "mlir/IR/TypeUtilities.h"
 #include "mlir/IR/Visitors.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
@@ -105,6 +107,7 @@ limitations under the License.
 #include "xla/codegen/llvm_kernel_source.h"
 #include "xla/codegen/mlir_kernel_source.h"
 #include "xla/codegen/trace_pass_instrumentation.h"
+#include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/codegen/xtile/ir/transforms/passes.h"
 #include "xla/codegen/xtile/ir/xtile_dialect.h"
 #include "xla/codegen/xtile/ir/xtile_ops.h"
@@ -305,6 +308,35 @@ class ModuleCallbackPass
   std::string stage_name_;
 };
 
+// The generic xTile lowering can route BF16 conversions through f32.
+// Preserve direct casts for CPU expansion after vectorization. Explicit
+// conversions to or from f32 keep their original rounding points.
+class PreserveDirectBF16Pass
+    : public mlir::PassWrapper<PreserveDirectBF16Pass,
+                               mlir::OperationPass<mlir::ModuleOp>> {
+ public:
+  void runOnOperation() override {
+    mlir::IRRewriter rewriter(&getContext());
+    getOperation().walk([&](mlir::stablehlo::ConvertOp op) {
+      auto dst = op.getType();
+      if (!mlir::getElementTypeOrSelf(dst).isBF16()) return;
+      auto src = op.getOperand();
+      auto type = mlir::getElementTypeOrSelf(src.getType());
+      rewriter.setInsertionPoint(op);
+      if (type.isF64()) {
+        rewriter.replaceOpWithNewOp<mlir::arith::TruncFOp>(op, dst, src);
+      } else if (type.isInteger(32) || type.isInteger(64)) {
+        if (type.isUnsignedInteger()) {
+          auto bits = xtile::UnsignedIntegerToSignlessInteger(rewriter, src);
+          rewriter.replaceOpWithNewOp<mlir::arith::UIToFPOp>(op, dst, bits);
+        } else {
+          rewriter.replaceOpWithNewOp<mlir::arith::SIToFPOp>(op, dst, src);
+        }
+      }
+    });
+  }
+};
+
 // Optimizations passes for the tiled emitter.
 void AddXtileToVectorPasses(mlir::OpPassManager& pm, int32_t vector_width) {
   pm.addPass(xtile::createVerifyLegalXTileOpsPass());
@@ -314,6 +346,7 @@ void AddXtileToVectorPasses(mlir::OpPassManager& pm, int32_t vector_width) {
   pm.addNestedPass<mlir::func::FuncOp>(
       mlir::stablehlo::createStablehloTargetIndependentOptimizationPass());
   pm.addPass(mlir::createCanonicalizerPass());
+  pm.addPass(std::make_unique<PreserveDirectBF16Pass>());
   pm.addPass(xtile::createStablehloLowerToArithPass());
   pm.addPass(xtile::createLegalizeUnsignedIntegersAsSignlessPass());
   pm.addPass(xtile::createLegalizeI1StoragePass());
