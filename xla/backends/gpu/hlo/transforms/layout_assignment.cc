@@ -15,8 +15,10 @@ limitations under the License.
 
 #include "xla/backends/gpu/hlo/transforms/layout_assignment.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <initializer_list>
 #include <memory>
@@ -34,6 +36,7 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/backends/gpu/hlo/transforms/block_scaling_rewriter.h"
@@ -44,6 +47,7 @@ limitations under the License.
 #include "xla/backends/gpu/libraries/cublas/cublas_support_utils.h"
 #include "xla/backends/gpu/libraries/cublas/gemm_config.h"
 #include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
+#include "xla/hlo/analysis/shape_tracker.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -523,6 +527,20 @@ bool FindResultIndex(const HloInstruction* current,
   return false;
 }
 
+void CollectResultIndices(
+    const HloInstruction* root, ShapeIndex& current_index,
+    absl::flat_hash_map<const HloInstruction*, std::vector<ShapeIndex>>&
+        result_indices) {
+  result_indices[root].push_back(current_index);
+  if (root->opcode() == HloOpcode::kTuple) {
+    for (int64_t i = 0; i < root->operand_count(); ++i) {
+      current_index.push_back(i);
+      CollectResultIndices(root->operand(i), current_index, result_indices);
+      current_index.pop_back();
+    }
+  }
+}
+
 bool IsEntryComputationParameterWithAutoLayout(
     const HloInstruction* instr,
     const ComputationLayout& entry_computation_layout) {
@@ -549,6 +567,524 @@ bool IsEntryComputationResultWithAutoLayout(
   const ShapeLayout& result_layout = entry_computation_layout.result_layout();
   const Shape& subshape = ShapeUtil::GetSubshape(result_layout.shape(), index);
   return !LayoutUtil::HasMinorToMajorSetInLayout(subshape);
+}
+
+bool IsGenericDotLayoutSelectionEnabled(const HloInstruction* instruction) {
+  return instruction->GetModule() != nullptr &&
+         instruction->GetModule()
+             ->config()
+             .debug_options()
+             .xla_gpu_experimental_enable_generic_dot_layout_selection();
+}
+
+bool IsEffectiveScalarBroadcast(const HloInstruction* instruction) {
+  return instruction->opcode() == HloOpcode::kBroadcast &&
+         instruction->shape().IsArray() &&
+         instruction->shape().dimensions().size() > 1 &&
+         ShapeUtil::IsEffectiveScalar(instruction->operand(0)->shape());
+}
+
+struct DotLayoutCandidate {
+  Layout layout;
+  bool is_batch_major = true;
+  bool is_default = false;
+};
+
+// Enumerates the distinct MatrixLayout-compatible output layouts for a dot or
+// scaled-dot instruction: (B, M, N), (B, N, M), (M, B, N), and (N, B, M).
+std::vector<DotLayoutCandidate> GenerateValidDotOutputCandidates(
+    const HloInstruction* dot) {
+  const Shape& shape = dot->shape();
+  const int64_t rank = shape.dimensions().size();
+  const DotDimensionNumbers& dot_dims = dot->dot_dimension_numbers();
+  const int64_t num_batch_dims =
+      static_cast<int64_t>(std::max(dot_dims.lhs_batch_dimensions().size(),
+                                    dot_dims.rhs_batch_dimensions().size()));
+  const int64_t num_row_dims =
+      static_cast<int64_t>(dot->operand(0)->shape().dimensions().size()) -
+      static_cast<int64_t>(dot_dims.lhs_contracting_dimensions().size()) -
+      static_cast<int64_t>(dot_dims.lhs_batch_dimensions().size());
+  const int64_t num_col_dims =
+      static_cast<int64_t>(dot->operand(1)->shape().dimensions().size()) -
+      static_cast<int64_t>(dot_dims.rhs_contracting_dimensions().size()) -
+      static_cast<int64_t>(dot_dims.rhs_batch_dimensions().size());
+
+  if (num_batch_dims < 0 || num_row_dims < 0 || num_col_dims < 0 ||
+      num_batch_dims + num_row_dims + num_col_dims != rank) {
+    return {{LayoutUtil::GetDefaultLayoutForShape(shape),
+             /*is_batch_major=*/true, /*is_default=*/true}};
+  }
+
+  std::vector<int64_t> batch_dims(num_batch_dims);
+  absl::c_iota(batch_dims, 0);
+  std::vector<int64_t> row_dims(num_row_dims);
+  absl::c_iota(row_dims, num_batch_dims);
+  std::vector<int64_t> col_dims(num_col_dims);
+  absl::c_iota(col_dims, num_batch_dims + num_row_dims);
+
+  struct GroupOrder {
+    absl::Span<const int64_t> first;
+    absl::Span<const int64_t> second;
+    absl::Span<const int64_t> third;
+    bool is_batch_major;
+    bool is_default;
+  };
+  const GroupOrder orders[] = {
+      {batch_dims, row_dims, col_dims, /*is_batch_major=*/true,
+       /*is_default=*/true},
+      {batch_dims, col_dims, row_dims, /*is_batch_major=*/true,
+       /*is_default=*/false},
+      {row_dims, batch_dims, col_dims, /*is_batch_major=*/false,
+       /*is_default=*/false},
+      {col_dims, batch_dims, row_dims, /*is_batch_major=*/false,
+       /*is_default=*/false},
+  };
+
+  std::vector<DotLayoutCandidate> candidates;
+  candidates.reserve(4);
+  for (const GroupOrder& order : orders) {
+    std::vector<int64_t> major_to_minor;
+    major_to_minor.reserve(rank);
+    major_to_minor.insert(major_to_minor.end(), order.first.begin(),
+                          order.first.end());
+    major_to_minor.insert(major_to_minor.end(), order.second.begin(),
+                          order.second.end());
+    major_to_minor.insert(major_to_minor.end(), order.third.begin(),
+                          order.third.end());
+    Layout layout = LayoutUtil::MakeLayoutFromMajorToMinor(major_to_minor);
+    if (absl::c_any_of(candidates, [&](const DotLayoutCandidate& existing) {
+          return Layout::Equal().MinorToMajorOnly()(existing.layout, layout);
+        })) {
+      continue;
+    }
+    Shape candidate_shape = shape;
+    *candidate_shape.mutable_layout() = layout;
+    if (DotCanSupportShapeWithLayout(dot, candidate_shape)) {
+      candidates.push_back(
+          {std::move(layout), order.is_batch_major, order.is_default});
+    }
+  }
+
+  if (candidates.empty()) {
+    candidates.push_back({LayoutUtil::GetDefaultLayoutForShape(shape),
+                          /*is_batch_major=*/true, /*is_default=*/true});
+  }
+  return candidates;
+}
+
+// Returns the number of minor-most contiguous elements preserved between
+// `dot_shape_with_layout` and `target_shape_with_layout` along
+// `logical_tracker`. Equals `ShapeUtil::ElementsIn(dot_shape_with_layout)` iff
+// the physical-to-physical mapping is an exact bitcast (zero copy).
+int64_t ComputeContiguousMinorElements(const ShapeTracker& logical_tracker,
+                                       const Shape& dot_shape_with_layout,
+                                       const Shape& target_shape_with_layout) {
+  const int64_t total_elements = ShapeUtil::ElementsIn(dot_shape_with_layout);
+  if (total_elements <= 1) {
+    return total_elements;
+  }
+
+  ShapeTracker physical_tracker = logical_tracker;
+  if (!physical_tracker.PrependPhysicalToLogical(dot_shape_with_layout).ok() ||
+      !physical_tracker.AppendLogicalToPhysical(target_shape_with_layout)
+           .ok()) {
+    return 1;
+  }
+
+  if (std::optional<std::vector<ShapeTracker::BufferView>> views =
+          physical_tracker.TryGetStridedView();
+      views.has_value()) {
+    int64_t expected_stride = 1;
+    bool done = false;
+    for (int64_t d = static_cast<int64_t>(views->size()) - 1; d >= 0 && !done;
+         --d) {
+      const ShapeTracker::BufferView& view = (*views)[d];
+      for (int64_t s = static_cast<int64_t>(view.strides().size()) - 1; s >= 0;
+           --s) {
+        if (view.extents()[s] == 1) {
+          continue;
+        }
+        if (view.strides()[s] == expected_stride) {
+          expected_stride *= view.extents()[s];
+        } else {
+          done = true;
+          break;
+        }
+      }
+    }
+    return expected_stride;
+  }
+
+  // Fallback when multiple projections prevent TryGetStridedView: walk
+  // trailing non-unit dims of target_phys and check if they map contiguously
+  // (without swaps) to the minor-most physical suffix of dot_phys.
+  absl::StatusOr<ShapeTracker> inverted = physical_tracker.GetInverted();
+  if (!inverted.ok()) {
+    return 1;
+  }
+  const Shape& dot_phys = physical_tracker.input_shape();
+  const Shape& target_phys = physical_tracker.output_shape();
+  int64_t last_dot_non_unit = -1;
+  for (int64_t d = static_cast<int64_t>(dot_phys.dimensions().size()) - 1;
+       d >= 0; --d) {
+    if (dot_phys.dimensions(d) != 1) {
+      last_dot_non_unit = d;
+      break;
+    }
+  }
+  if (last_dot_non_unit < 0) {
+    return 1;
+  }
+
+  int64_t contiguous_elements = 1;
+  int64_t suffix_elements = 1;
+  std::vector<int64_t> suffix_dims;
+  for (int64_t d = static_cast<int64_t>(target_phys.dimensions().size()) - 1;
+       d >= 0; --d) {
+    const int64_t dim_size = target_phys.dimensions(d);
+    if (dim_size == 1) {
+      continue;
+    }
+    if (dim_size <= 0) {
+      break;
+    }
+    suffix_dims.insert(suffix_dims.begin(), d);
+    suffix_elements *= dim_size;
+    std::optional<std::vector<int64_t>> mapped =
+        inverted->MapInputDimensionsToOutputUnordered(suffix_dims);
+    if (!mapped.has_value()) {
+      // A reshape may split or re-factor trailing dimensions so a partial
+      // suffix only covers part of a `dot_phys` dimension; keep extending until
+      // a full factor group aligns cleanly.
+      continue;
+    }
+    if (mapped->empty() || mapped->back() != last_dot_non_unit ||
+        !inverted->MapsToOneStride(suffix_dims, /*allow_swaps=*/false)) {
+      break;
+    }
+    contiguous_elements = suffix_elements;
+  }
+  return contiguous_elements;
+}
+
+// Estimates the relative cost of a physical layout mismatch on `shape` given
+// the number of minor-most contiguous elements preserved:
+//   - 0.0 for an exact bitcast (all elements contiguous),
+//   - [1.0, 4.0) * bytes for an outer-dim transpose preserving minor coalescing
+//     (reaching 1.0 * bytes at a full 128-byte GPU cache line),
+//   - 8.0 * bytes for an inner-dim transpose (contiguous_minor_elements <= 1).
+double ComputeLayoutMismatchCost(int64_t contiguous_minor_elements,
+                                 const Shape& shape) {
+  const int64_t total_elements = ShapeUtil::ElementsIn(shape);
+  if (contiguous_minor_elements >= total_elements) {
+    return 0.0;
+  }
+  const double bytes =
+      static_cast<double>(ShapeUtil::ByteSizeOfElements(shape));
+  if (contiguous_minor_elements <= 1) {
+    return 8.0 * bytes;
+  }
+  constexpr int64_t kCacheLineBytes = 128;
+  const int64_t elem_bytes = std::max<int64_t>(
+      1, ShapeUtil::ByteSizeOfPrimitiveType(shape.element_type()));
+  const int64_t chunk_bytes =
+      contiguous_minor_elements >= kCacheLineBytes / elem_bytes
+          ? kCacheLineBytes
+          : contiguous_minor_elements * elem_bytes;
+  const double uncoalesced_fraction =
+      static_cast<double>(kCacheLineBytes - chunk_bytes) /
+      static_cast<double>(kCacheLineBytes);
+  return (1.0 + 3.0 * uncoalesced_fraction) * bytes;
+}
+
+// Returns true if reducing `reduce_dims` along `logical_tracker` forms a
+// contiguous minor-most stride-1 block (row reduction) under
+// `dot_shape_with_layout`.
+bool IsRowReductionForLayout(const ShapeTracker& logical_tracker,
+                             const Shape& dot_shape_with_layout,
+                             absl::Span<const int64_t> reduce_dims) {
+  ShapeTracker from_dot_phys = logical_tracker;
+  if (!from_dot_phys.PrependPhysicalToLogical(dot_shape_with_layout).ok()) {
+    return false;
+  }
+
+  if (std::optional<std::vector<ShapeTracker::BufferView>> views =
+          from_dot_phys.TryGetStridedView();
+      views.has_value()) {
+    std::vector<std::pair<int64_t, int64_t>> segments;
+    for (int64_t dim : reduce_dims) {
+      if (dim < 0 || dim >= static_cast<int64_t>(views->size())) {
+        return false;
+      }
+      const ShapeTracker::BufferView& view = (*views)[dim];
+      for (size_t s = 0; s < view.strides().size(); ++s) {
+        if (view.extents()[s] <= 1) {
+          continue;
+        }
+        if (view.strides()[s] <= 0) {
+          return false;
+        }
+        segments.emplace_back(view.strides()[s], view.extents()[s]);
+      }
+    }
+    if (segments.empty()) {
+      return true;
+    }
+    absl::c_sort(segments, [](const std::pair<int64_t, int64_t>& a,
+                              const std::pair<int64_t, int64_t>& b) {
+      return a.first < b.first;
+    });
+    int64_t expected_stride = 1;
+    for (const auto& [stride, extent] : segments) {
+      if (stride != expected_stride) {
+        return false;
+      }
+      expected_stride *= extent;
+    }
+    return true;
+  }
+
+  absl::StatusOr<ShapeTracker> inverted = from_dot_phys.GetInverted();
+  if (!inverted.ok()) {
+    return false;
+  }
+  const Shape& dot_phys = from_dot_phys.input_shape();
+  int64_t last_dot_non_unit = -1;
+  for (int64_t d = static_cast<int64_t>(dot_phys.dimensions().size()) - 1;
+       d >= 0; --d) {
+    if (dot_phys.dimensions(d) != 1) {
+      last_dot_non_unit = d;
+      break;
+    }
+  }
+  if (last_dot_non_unit < 0) {
+    return true;
+  }
+  std::optional<std::vector<int64_t>> mapped =
+      inverted->MapInputDimensionsToOutputUnordered(reduce_dims);
+  return mapped.has_value() && !mapped->empty() &&
+         mapped->back() == last_dot_non_unit &&
+         inverted->MapsToOneStride(reduce_dims, /*allow_swaps=*/true);
+}
+
+// Returns true if the reshape from `pre_reshape_tracker.output_shape()` to
+// `output_shape` can be implemented as a bitcast given `dot_shape_with_layout`.
+bool IsReshapeBitcastForLayout(const ShapeTracker& pre_reshape_tracker,
+                               const Shape& dot_shape_with_layout,
+                               const Shape& output_shape) {
+  const Shape& input_shape = pre_reshape_tracker.output_shape();
+  if (ShapeUtil::ElementsIn(input_shape) <= 1) {
+    return true;
+  }
+  ShapeTracker from_dot_phys = pre_reshape_tracker;
+  if (!from_dot_phys.PrependPhysicalToLogical(dot_shape_with_layout).ok()) {
+    return false;
+  }
+  std::optional<std::vector<ShapeTracker::BufferView>> views =
+      from_dot_phys.TryGetStridedView();
+  if (!views.has_value() || views->size() != input_shape.dimensions().size()) {
+    return false;
+  }
+
+  std::vector<std::pair<int64_t, int64_t>> stride_and_simple_dim;
+  int64_t simple_dim = 0;
+  for (size_t d = 0; d < input_shape.dimensions().size(); ++d) {
+    if (input_shape.dimensions(d) == 1) {
+      continue;
+    }
+    const ShapeTracker::BufferView& view = (*views)[d];
+    if (view.strides().size() != 1 || view.strides()[0] <= 0) {
+      return false;
+    }
+    stride_and_simple_dim.emplace_back(view.strides()[0], simple_dim++);
+  }
+
+  absl::c_sort(stride_and_simple_dim, [](const std::pair<int64_t, int64_t>& a,
+                                         const std::pair<int64_t, int64_t>& b) {
+    return a.first < b.first;
+  });
+
+  Shape simple_input = ShapeUtil::DropDegenerateDimensions(input_shape);
+  std::vector<int64_t> minor_to_major;
+  minor_to_major.reserve(stride_and_simple_dim.size());
+  int64_t expected_stride = 1;
+  for (const auto& [stride, dim] : stride_and_simple_dim) {
+    if (stride != expected_stride) {
+      return false;
+    }
+    expected_stride *= simple_input.dimensions(dim);
+    minor_to_major.push_back(dim);
+  }
+  simple_input.set_element_type(output_shape.element_type());
+  *simple_input.mutable_layout() = LayoutUtil::MakeLayout(minor_to_major);
+  Shape simple_output = ShapeUtil::DropDegenerateDimensions(output_shape);
+  return ShapeUtil::AlignLayouts(simple_input, simple_output).has_value();
+}
+
+// Returns true if the relative major-to-minor order of `src_layout` on
+// `src_shape` is preserved along `broadcast_dims` under
+// `dot_shape_with_layout`.
+bool PreservesBroadcastOrderForLayout(
+    const ShapeTracker& logical_tracker, const Shape& dot_shape_with_layout,
+    const Shape& src_shape, const Layout& src_layout,
+    absl::Span<const int64_t> broadcast_dims) {
+  ShapeTracker from_dot_phys = logical_tracker;
+  if (!from_dot_phys.PrependPhysicalToLogical(dot_shape_with_layout).ok()) {
+    return false;
+  }
+  std::optional<std::vector<ShapeTracker::BufferView>> views =
+      from_dot_phys.TryGetStridedView();
+  if (!views.has_value()) {
+    return false;
+  }
+
+  int64_t prev_stride = -1;
+  // Walk src dimensions from major to minor; strides in the target must be
+  // strictly decreasing.
+  const absl::Span<const int64_t> src_m2m = src_layout.minor_to_major();
+  for (auto it = src_m2m.rbegin(); it != src_m2m.rend(); ++it) {
+    const int64_t src_dim = *it;
+    if (src_shape.dimensions(src_dim) <= 1) {
+      continue;
+    }
+    const int64_t target_dim = broadcast_dims[src_dim];
+    if (target_dim < 0 || target_dim >= static_cast<int64_t>(views->size())) {
+      return false;
+    }
+    const ShapeTracker::BufferView& view = (*views)[target_dim];
+    if (view.strides().size() != 1 || view.strides()[0] <= 0) {
+      return false;
+    }
+    const int64_t stride = view.strides()[0];
+    if (prev_stride >= 0 && stride >= prev_stride) {
+      return false;
+    }
+    prev_stride = stride;
+  }
+  return true;
+}
+
+// If `dot` feeds a single-use `add(dot, broadcast(bias_1d))` eligible for
+// cuBLASLt vector-bias epilogue fusion (which requires the broadcast dimension
+// to be the dot output's minor-most physical dimension), returns that dimension
+// index.
+std::optional<int64_t> TryExtractVectorBiasDim(const HloInstruction* dot) {
+  if (dot->user_count() != 1) {
+    return std::nullopt;
+  }
+  const DotDimensionNumbers& dot_dims = dot->dot_dimension_numbers();
+  const int64_t num_col_dims = dot->operand(1)->shape().dimensions().size() -
+                               dot_dims.rhs_batch_dimensions().size() -
+                               dot_dims.rhs_contracting_dimensions().size();
+  if (num_col_dims != 1) {
+    return std::nullopt;
+  }
+  const HloInstruction* user = dot->users().front();
+  if (user->opcode() != HloOpcode::kAdd || user->operand_count() != 2) {
+    return std::nullopt;
+  }
+  const HloInstruction* other =
+      user->operand(0) == dot ? user->operand(1) : user->operand(0);
+  if (other == dot || other->opcode() != HloOpcode::kBroadcast ||
+      other->dimensions().size() != 1) {
+    return std::nullopt;
+  }
+  const HloInstruction* bias = other->operand(0);
+  if (!bias->shape().IsArray() || bias->shape().dimensions().size() != 1) {
+    return std::nullopt;
+  }
+  const int64_t bias_dim = other->dimensions(0);
+  if (bias->shape().dimensions(0) <= 1 ||
+      bias->shape().dimensions(0) != dot->shape().dimensions(bias_dim)) {
+    return std::nullopt;
+  }
+  return bias_dim;
+}
+
+struct DotConsumerDemands {
+  struct LayoutDemand {
+    ShapeTracker tracker;
+    Shape target_shape_with_layout;
+    double weight_scale = 1.0;
+  };
+  struct ReduceDemand {
+    ShapeTracker tracker;
+    std::vector<int64_t> reduce_dims;
+    double input_bytes = 0.0;
+  };
+  struct ReshapeDemand {
+    ShapeTracker pre_reshape_tracker;
+    ShapeTracker post_reshape_tracker;
+    Shape default_output_shape;
+  };
+  struct BroadcastSiblingDemand {
+    ShapeTracker tracker;
+    Shape src_shape;
+    Layout src_layout;
+    std::vector<int64_t> broadcast_dims;
+    double src_bytes = 0.0;
+  };
+
+  std::vector<LayoutDemand> layout_demands;
+  std::vector<ReduceDemand> reduce_demands;
+  std::vector<ReshapeDemand> reshape_demands;
+  std::vector<BroadcastSiblingDemand> broadcast_demands;
+  std::optional<int64_t> vector_bias_dim;
+  double dot_bytes = 0.0;
+};
+
+double ScoreDotLayoutCandidate(const HloInstruction* dot,
+                               const DotLayoutCandidate& candidate,
+                               const DotConsumerDemands& demands) {
+  Shape dot_shape_with_layout = dot->shape();
+  *dot_shape_with_layout.mutable_layout() = candidate.layout;
+  double cost = 0.0;
+
+  for (const DotConsumerDemands::LayoutDemand& demand :
+       demands.layout_demands) {
+    const int64_t contiguous_minor = ComputeContiguousMinorElements(
+        demand.tracker, dot_shape_with_layout, demand.target_shape_with_layout);
+    cost += demand.weight_scale *
+            ComputeLayoutMismatchCost(contiguous_minor,
+                                      demand.target_shape_with_layout);
+  }
+
+  for (const DotConsumerDemands::ReduceDemand& demand :
+       demands.reduce_demands) {
+    if (!IsRowReductionForLayout(demand.tracker, dot_shape_with_layout,
+                                 demand.reduce_dims)) {
+      cost += 4.0 * demand.input_bytes;
+    }
+  }
+
+  for (const DotConsumerDemands::ReshapeDemand& demand :
+       demands.reshape_demands) {
+    if (!IsReshapeBitcastForLayout(demand.pre_reshape_tracker,
+                                   dot_shape_with_layout,
+                                   demand.default_output_shape)) {
+      const int64_t contiguous_minor = ComputeContiguousMinorElements(
+          demand.post_reshape_tracker, dot_shape_with_layout,
+          demand.default_output_shape);
+      cost += ComputeLayoutMismatchCost(contiguous_minor,
+                                        demand.default_output_shape);
+    }
+  }
+
+  for (const DotConsumerDemands::BroadcastSiblingDemand& demand :
+       demands.broadcast_demands) {
+    if (!PreservesBroadcastOrderForLayout(demand.tracker, dot_shape_with_layout,
+                                          demand.src_shape, demand.src_layout,
+                                          demand.broadcast_dims)) {
+      cost += 2.0 * demand.src_bytes;
+    }
+  }
+
+  if (demands.vector_bias_dim.has_value() &&
+      candidate.layout.minor_to_major(0) != *demands.vector_bias_dim) {
+    cost += 16.0 * demands.dot_bytes;
+  }
+
+  return cost;
 }
 
 }  // namespace
@@ -616,9 +1152,11 @@ absl::Status GpuLayoutAssignment::AddDotBackendConstraints(
 
   // If we have at least one batch dimension or there is more than one
   // non-contracting dimension on lhs or rhs, we need to set a layout for
-  // the dot output.
-  if (!lhs.batch_dims.empty() || lhs.non_contracting_dims.size() > 1 ||
-      rhs.non_contracting_dims.size() > 1) {
+  // the dot output. When generic dot layout selection is enabled, dot output
+  // layout selection is deferred until AddDeferredBackendConstraints.
+  if (!IsGenericDotLayoutSelectionEnabled(instruction) &&
+      (!lhs.batch_dims.empty() || lhs.non_contracting_dims.size() > 1 ||
+       rhs.non_contracting_dims.size() > 1)) {
     ABSL_RETURN_IF_ERROR(SetDotLayout(instruction, constraints));
   }
 
@@ -645,7 +1183,10 @@ absl::Status GpuLayoutAssignment::AddScaledDotBackendConstraints(
         LayoutUtil::MakeLayout(operand_layout.minor_to_major()), instruction,
         scale_no));
   }
-  return SetDotLayout(instruction, constraints);
+  if (!IsGenericDotLayoutSelectionEnabled(instruction)) {
+    return SetDotLayout(instruction, constraints);
+  }
+  return absl::OkStatus();
 }
 
 absl::Status GpuLayoutAssignment::AddTransposeBackendConstraints(
@@ -846,8 +1387,11 @@ absl::Status GpuLayoutAssignment::AddBackendConstraints(
       LayoutUtil::SetToDefaultLayout(&output_shape);
       ABSL_RETURN_IF_ERROR(SetInstructionLayout(output_shape, instruction));
     } else if (HloPredicateIsOp<HloOpcode::kTranspose>(instruction)) {
-      ABSL_RETURN_IF_ERROR(
-          AddTransposeBackendConstraints(constraints, instruction));
+      if (!debug_options
+               .xla_gpu_experimental_enable_generic_dot_layout_selection()) {
+        ABSL_RETURN_IF_ERROR(
+            AddTransposeBackendConstraints(constraints, instruction));
+      }
     } else if (HloPredicateIsOp<HloOpcode::kFft>(instruction)) {
       // cuFFT requires a dim0 major layout.
       Shape op0_shape = instruction->operand(0)->shape();
@@ -1043,6 +1587,400 @@ absl::Status GpuLayoutAssignment::AddBackendConstraints(
     }
   }
   return absl::OkStatus();
+}
+
+bool GpuLayoutAssignment::ShouldDeferBufferLayout(
+    const HloValue& buffer) const {
+  const HloInstruction* instruction = buffer.instruction();
+  if (!buffer.IsArray() || buffer.shape().dimensions().size() <= 1 ||
+      !IsGenericDotLayoutSelectionEnabled(instruction)) {
+    return false;
+  }
+  return instruction->opcode() == HloOpcode::kDot ||
+         instruction->opcode() == HloOpcode::kScaledDot ||
+         IsEffectiveScalarBroadcast(instruction);
+}
+
+absl::Status GpuLayoutAssignment::AddDeferredBackendConstraints(
+    LayoutConstraints* constraints) {
+  const HloComputation* computation = constraints->computation();
+  const HloModule* module = computation->parent();
+  if (module == nullptr ||
+      !module->config()
+           .debug_options()
+           .xla_gpu_experimental_enable_generic_dot_layout_selection()) {
+    return absl::OkStatus();
+  }
+
+  ResultIndicesByInstruction result_indices_by_instr;
+  ShapeIndex root_index;
+  CollectResultIndices(computation->root_instruction(), root_index,
+                       result_indices_by_instr);
+
+  auto post_order = computation->MakeInstructionPostOrder();
+  for (auto it = post_order.rbegin(); it != post_order.rend(); ++it) {
+    HloInstruction* instruction = *it;
+    if ((instruction->opcode() != HloOpcode::kDot &&
+         instruction->opcode() != HloOpcode::kScaledDot) ||
+        !instruction->shape().IsArray() ||
+        instruction->shape().dimensions().size() <= 1) {
+      continue;
+    }
+    const HloValue& buffer =
+        dataflow_analysis_->GetValueDefinedAt(instruction, /*index=*/{});
+    if (GetBufferLayoutConstraint(buffer) != nullptr) {
+      continue;
+    }
+    ABSL_RETURN_IF_ERROR(ChooseAndSetDotOutputLayout(instruction, constraints,
+                                                     result_indices_by_instr));
+  }
+
+  // Assign layouts to deferred effective-scalar broadcasts based on already
+  // constrained consumers (preferring the majority consumer layout and
+  // breaking ties toward the default layout). Broadcasts with no constrained
+  // consumers yet remain unconstrained so Phase 2 propagation from deferred
+  // dots can assign them a matching layout without copies.
+  for (HloInstruction* instruction : post_order) {
+    if (!IsEffectiveScalarBroadcast(instruction)) {
+      continue;
+    }
+    const HloValue& buffer =
+        dataflow_analysis_->GetValueDefinedAt(instruction, /*index=*/{});
+    if (GetBufferLayoutConstraint(buffer) != nullptr) {
+      continue;
+    }
+    std::vector<std::pair<Layout, int64_t>> layout_votes;
+    auto record_vote = [&](const Layout& layout) {
+      for (auto& [existing_layout, count] : layout_votes) {
+        if (Layout::Equal().MinorToMajorOnly()(existing_layout, layout)) {
+          ++count;
+          return;
+        }
+      }
+      // Strip auxiliary layout fields (such as memory_space on entry results)
+      // so voting only constrains the physical dimension order.
+      layout_votes.emplace_back(LayoutUtil::MakeLayout(layout.minor_to_major()),
+                                1);
+    };
+    if (auto it = result_indices_by_instr.find(instruction);
+        it != result_indices_by_instr.end()) {
+      if (const ShapeLayout* result_layout = constraints->ResultLayout();
+          result_layout != nullptr) {
+        for (const ShapeIndex& result_index : it->second) {
+          const Shape& subshape =
+              ShapeUtil::GetSubshape(result_layout->shape(), result_index);
+          if (LayoutUtil::HasMinorToMajorSetInLayout(subshape)) {
+            record_vote(subshape.layout());
+          }
+        }
+      }
+    }
+    for (const HloInstruction* user : instruction->users()) {
+      for (int64_t op_no : user->OperandIndices(instruction)) {
+        if (const ShapeLayout* op_layout =
+                constraints->OperandLayout(user, op_no);
+            op_layout != nullptr && op_layout->MinorToMajorInLayoutIsSet()) {
+          record_vote(op_layout->layout());
+        }
+      }
+    }
+    if (layout_votes.empty()) {
+      continue;
+    }
+    const Layout default_layout =
+        LayoutUtil::GetDefaultLayoutForShape(instruction->shape());
+    const Layout* best_layout = &layout_votes.front().first;
+    int64_t best_votes = layout_votes.front().second;
+    bool best_is_default =
+        Layout::Equal().MinorToMajorOnly()(*best_layout, default_layout);
+    for (size_t i = 1; i < layout_votes.size(); ++i) {
+      const bool is_default = Layout::Equal().MinorToMajorOnly()(
+          layout_votes[i].first, default_layout);
+      if (layout_votes[i].second > best_votes ||
+          (layout_votes[i].second == best_votes && is_default &&
+           !best_is_default)) {
+        best_layout = &layout_votes[i].first;
+        best_votes = layout_votes[i].second;
+        best_is_default = is_default;
+      }
+    }
+    ABSL_RETURN_IF_ERROR(SetInstructionLayout(*best_layout, instruction));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status GpuLayoutAssignment::ChooseAndSetDotOutputLayout(
+    const HloInstruction* dot, LayoutConstraints* constraints,
+    const ResultIndicesByInstruction& result_indices_by_instr) {
+  if (ShapeUtil::IsZeroElementArray(dot->shape()) ||
+      dot->shape().is_unbounded_dynamic()) {
+    return SetDotLayout(dot, constraints);
+  }
+
+  std::vector<DotLayoutCandidate> candidates =
+      GenerateValidDotOutputCandidates(dot);
+  if (candidates.size() == 1) {
+    Shape chosen_shape = dot->shape();
+    *chosen_shape.mutable_layout() = candidates.front().layout;
+    return SetInstructionLayout(chosen_shape, dot);
+  }
+
+  DotConsumerDemands demands;
+  demands.dot_bytes =
+      static_cast<double>(ShapeUtil::ByteSizeOfElements(dot->shape()));
+  demands.vector_bias_dim = TryExtractVectorBiasDim(dot);
+
+  const HloComputation* computation = constraints->computation();
+  auto add_layout_demand = [&](const ShapeTracker& tracker, const Shape& shape,
+                               const Layout& layout, double weight_scale) {
+    if (layout.minor_to_major().size() != shape.dimensions().size()) {
+      return;
+    }
+    Shape target_shape = shape;
+    *target_shape.mutable_layout() = layout;
+    demands.layout_demands.push_back(
+        {tracker, std::move(target_shape), weight_scale});
+  };
+
+  auto check_root_and_caller_constraints = [&](const HloInstruction* instr,
+                                               const ShapeTracker& tracker) {
+    auto it = result_indices_by_instr.find(instr);
+    if (it == result_indices_by_instr.end()) {
+      return false;
+    }
+    bool found_constraint = false;
+    for (const ShapeIndex& result_index : it->second) {
+      bool found_for_index = false;
+      if (const ShapeLayout* result_layout = constraints->ResultLayout();
+          result_layout != nullptr) {
+        const Shape& subshape =
+            ShapeUtil::GetSubshape(result_layout->shape(), result_index);
+        if (LayoutUtil::HasMinorToMajorSetInLayout(subshape)) {
+          add_layout_demand(tracker, instr->shape(), subshape.layout(),
+                            /*weight_scale=*/1.0);
+          found_for_index = true;
+          found_constraint = true;
+        }
+      }
+      if (found_for_index) {
+        continue;
+      }
+      for (const HloInstruction* caller : computation->caller_instructions()) {
+        if (caller->opcode() != HloOpcode::kCall ||
+            !IsComputationIncluded(caller->parent())) {
+          continue;
+        }
+        if (const BufferLayoutConstraint* caller_buf =
+                GetConstrainedLayoutAtIndex(caller, result_index);
+            caller_buf != nullptr) {
+          add_layout_demand(tracker, instr->shape(), caller_buf->layout(),
+                            /*weight_scale=*/1.0);
+          found_constraint = true;
+          continue;
+        }
+        if (!result_index.empty()) {
+          continue;
+        }
+        const LayoutConstraints& caller_constraints =
+            computation_constraints(caller->parent());
+        for (const HloInstruction* caller_user : caller->users()) {
+          for (int64_t op_no : caller_user->OperandIndices(caller)) {
+            if (const ShapeLayout* op_layout =
+                    caller_constraints.OperandLayout(caller_user, op_no);
+                op_layout != nullptr &&
+                op_layout->MinorToMajorInLayoutIsSet()) {
+              add_layout_demand(tracker, instr->shape(), op_layout->layout(),
+                                /*weight_scale=*/1.0);
+              found_constraint = true;
+            }
+          }
+        }
+      }
+    }
+    return found_constraint;
+  };
+
+  constexpr int64_t kMaxVisitedNodes = 64;
+  struct QueueItem {
+    const HloInstruction* instruction;
+    ShapeTracker tracker;
+  };
+  std::deque<QueueItem> queue;
+  absl::flat_hash_set<const HloInstruction*> visited;
+  visited.insert(dot);
+  queue.push_back({dot, ShapeTracker(dot->shape())});
+
+  while (!queue.empty()) {
+    QueueItem item = std::move(queue.front());
+    queue.pop_front();
+    const HloInstruction* curr = item.instruction;
+    const ShapeTracker& tracker = item.tracker;
+
+    bool has_downstream_signal =
+        check_root_and_caller_constraints(curr, tracker);
+
+    for (const HloInstruction* user : curr->users()) {
+      for (int64_t operand_no : user->OperandIndices(curr)) {
+        if (const ShapeLayout* op_layout =
+                constraints->OperandLayout(user, operand_no);
+            op_layout != nullptr && op_layout->MinorToMajorInLayoutIsSet()) {
+          add_layout_demand(tracker, curr->shape(), op_layout->layout(),
+                            /*weight_scale=*/1.0);
+          has_downstream_signal = true;
+          continue;
+        }
+
+        if (user->opcode() == HloOpcode::kReduce) {
+          const int64_t num_inputs = user->operand_count() / 2;
+          if (operand_no < num_inputs &&
+              PropagateReductionLayoutToOperand(user)) {
+            demands.reduce_demands.push_back(
+                {tracker,
+                 std::vector<int64_t>(user->dimensions().begin(),
+                                      user->dimensions().end()),
+                 static_cast<double>(
+                     ShapeUtil::ByteSizeOfElements(curr->shape()))});
+            has_downstream_signal = true;
+          }
+          continue;
+        }
+
+        if (!user->shape().IsArray() ||
+            ShapeUtil::IsZeroElementArray(user->shape()) ||
+            user->shape().is_unbounded_dynamic()) {
+          continue;
+        }
+
+        const bool is_reshape = user->opcode() == HloOpcode::kReshape;
+        const bool is_transpose = user->opcode() == HloOpcode::kTranspose;
+        const bool is_same_shape_elementwise =
+            user->IsElementwise() &&
+            !InstructionCanChangeLayoutInstance(user) &&
+            ShapeUtil::SameDimensions(user->shape(), curr->shape());
+        const bool is_bitcast =
+            user->opcode() == HloOpcode::kBitcast &&
+            LayoutUtil::HasMinorToMajorSetInLayout(curr->shape()) &&
+            LayoutUtil::HasMinorToMajorSetInLayout(user->shape());
+
+        if (!is_reshape && !is_transpose && !is_same_shape_elementwise &&
+            !is_bitcast) {
+          continue;
+        }
+
+        ShapeTracker next_tracker = tracker;
+        absl::Status step_status = absl::OkStatus();
+        if (is_reshape) {
+          step_status = next_tracker.AppendReshape(user->shape().dimensions());
+        } else if (is_transpose) {
+          step_status = next_tracker.AppendTranspose(user->dimensions());
+        } else if (is_bitcast) {
+          step_status =
+              next_tracker.AppendBitcast(curr->shape(), user->shape());
+        }
+        if (!step_status.ok()) {
+          continue;
+        }
+        if (user->shape().element_type() !=
+            next_tracker.output_shape().element_type()) {
+          next_tracker.SetElementType(user->shape().element_type());
+        }
+
+        const BufferLayoutConstraint* user_buf_constraint =
+            GetConstrainedLayoutAtIndex(user, {});
+        if (user_buf_constraint != nullptr &&
+            !user_buf_constraint->layout().minor_to_major().empty()) {
+          add_layout_demand(next_tracker, user->shape(),
+                            user_buf_constraint->layout(),
+                            /*weight_scale=*/1.0);
+          has_downstream_signal = true;
+          continue;
+        }
+
+        if (is_same_shape_elementwise) {
+          for (int64_t sib_no = 0; sib_no < user->operand_count(); ++sib_no) {
+            if (sib_no == operand_no) {
+              continue;
+            }
+            const HloInstruction* sibling = user->operand(sib_no);
+            if (sibling->opcode() != HloOpcode::kBroadcast) {
+              continue;
+            }
+            const HloInstruction* src = sibling->operand(0);
+            if (!src->shape().IsArray() ||
+                src->shape().dimensions().size() <= 1 ||
+                ShapeUtil::IsEffectiveScalar(src->shape()) ||
+                src->shape().is_unbounded_dynamic()) {
+              continue;
+            }
+            std::optional<Layout> src_layout;
+            if (const ShapeLayout* op_constraint =
+                    constraints->OperandLayout(sibling, 0);
+                op_constraint != nullptr &&
+                op_constraint->MinorToMajorInLayoutIsSet()) {
+              src_layout = op_constraint->layout();
+            } else if (const BufferLayoutConstraint* src_buf =
+                           GetConstrainedLayoutAtIndex(src, {});
+                       src_buf != nullptr &&
+                       !src_buf->layout().minor_to_major().empty()) {
+              src_layout = src_buf->layout();
+            }
+            if (src_layout.has_value()) {
+              demands.broadcast_demands.push_back(
+                  {next_tracker, src->shape(), *src_layout,
+                   std::vector<int64_t>(sibling->dimensions().begin(),
+                                        sibling->dimensions().end()),
+                   static_cast<double>(
+                       ShapeUtil::ByteSizeOfElements(src->shape()))});
+              has_downstream_signal = true;
+            }
+          }
+        }
+
+        if (is_reshape) {
+          demands.reshape_demands.push_back(
+              {tracker, next_tracker,
+               LayoutUtil::GetWithDefaultLayout(user->shape())});
+          has_downstream_signal = true;
+        }
+
+        if (static_cast<int64_t>(visited.size()) < kMaxVisitedNodes &&
+            visited.insert(user).second) {
+          queue.push_back({user, std::move(next_tracker)});
+          has_downstream_signal = true;
+        }
+      }
+    }
+
+    // For a leaf unconstrained transpose (for example under an AUTO entry
+    // result layout), add a low-weight preference for its default layout so
+    // it does not override stronger consumer demands.
+    if (curr->opcode() == HloOpcode::kTranspose && !has_downstream_signal) {
+      add_layout_demand(tracker, curr->shape(),
+                        LayoutUtil::GetDefaultLayoutForShape(curr->shape()),
+                        /*weight_scale=*/0.125);
+    }
+  }
+
+  const DotLayoutCandidate* best = &candidates.front();
+  double best_cost = ScoreDotLayoutCandidate(dot, *best, demands);
+  VLOG(3) << "Generic dot layout candidate for " << dot->name() << ": "
+          << LayoutUtil::HumanString(best->layout) << " cost=" << best_cost;
+  for (size_t i = 1; i < candidates.size(); ++i) {
+    const DotLayoutCandidate& candidate = candidates[i];
+    const double cost = ScoreDotLayoutCandidate(dot, candidate, demands);
+    VLOG(3) << "Generic dot layout candidate for " << dot->name() << ": "
+            << LayoutUtil::HumanString(candidate.layout) << " cost=" << cost;
+    if (std::make_tuple(cost, !candidate.is_batch_major,
+                        !candidate.is_default) <
+        std::make_tuple(best_cost, !best->is_batch_major, !best->is_default)) {
+      best = &candidate;
+      best_cost = cost;
+    }
+  }
+
+  Shape chosen_shape = dot->shape();
+  *chosen_shape.mutable_layout() = best->layout;
+  return SetInstructionLayout(chosen_shape, dot);
 }
 
 absl::Status GpuLayoutAssignment::SetDotOperandLayout(
