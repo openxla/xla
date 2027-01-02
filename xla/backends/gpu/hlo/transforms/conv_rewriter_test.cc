@@ -918,6 +918,63 @@ ENTRY main {
   EXPECT_FALSE(changed);
 }
 
+TEST_F(ConvRewriterTest,
+       DilatedIntegralForwardConvolutionNotMatchedAsBackwardFilter) {
+  // Regression test for #56193: dilated integral forward convolutions where a
+  // kernel spatial dim exceeds the output dim must lower as forward convs,
+  // never as __cudnn$convBackwardFilter.
+  constexpr absl::string_view kHloTemplate = R"(
+    HloModule Test
+
+    ENTRY Test {
+      input = TYPE[1,4,7,2] parameter(0)
+      filter = TYPE[1,4,2,2] parameter(1)
+      ROOT conv = TYPE[1,4,1,2] convolution(input, filter),
+        window={size=1x4 rhs_dilate=3x2}, dim_labels=b01f_01io->b01f
+    })";
+
+  for (absl::string_view type : {"s8", "s16", "s32", "s64"}) {
+    std::string hlo = absl::StrReplaceAll(kHloTemplate, {{"TYPE", type}});
+    ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(hlo));
+    ASSERT_OK_AND_ASSIGN(
+        bool changed,
+        ConvRewriter(se::CudaComputeCapability(7, 5)).Run(m.get()));
+    EXPECT_TRUE(changed) << type;
+    EXPECT_THAT(
+        m->entry_computation()->root_instruction(),
+        GmockMatch(m::GetTupleElement(
+            m::CustomCall({kCudnnConvForwardCallTarget}, m::Parameter(0),
+                          m::Parameter(1)),
+            0)))
+        << type;
+  }
+}
+
+TEST_F(ConvRewriterTest, IntegralConvolutionNotMatchedAsBackwardInput) {
+  constexpr absl::string_view kHlo = R"(
+    HloModule Test
+
+    ENTRY Test {
+      input = s8[8,1,254,128] parameter(0)
+      filter = s8[1,3,128,128] parameter(1)
+      reverse = s8[1,3,128,128] reverse(filter), dimensions={1}
+      ROOT conv = s8[8,1,256,128] convolution(input, reverse),
+        window={size=1x3 pad=0_0x2_2}, dim_labels=b01f_01oi->b01f
+    })";
+
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      ConvRewriter(se::CudaComputeCapability(7, 5)).Run(m.get()));
+  EXPECT_TRUE(changed);
+  EXPECT_THAT(
+      m->entry_computation()->root_instruction(),
+      GmockMatch(m::GetTupleElement(
+          m::CustomCall({kCudnnConvForwardCallTarget}, m::Parameter(0),
+                        m::Reverse(m::Parameter(1))),
+          0)));
+}
+
 }  // anonymous namespace
 }  // namespace gpu
 }  // namespace xla
