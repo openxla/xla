@@ -1361,16 +1361,23 @@ ml::GlobalOp CreateGlobalOp(mlir::Attribute value,
   // Needed to support complex element type.
   mlir::LLVMTypeConverter converter(b.getContext());
   auto llvm_element_type = converter.convertType(element_type);
-  if (element_type.isIntOrFloat() &&
-      element_type.getIntOrFloatBitWidth() == 4) {
-    num_elements = CeilOfRatio<int64_t>(num_elements, 2);
+  if (std::optional<int> bit_width = GetSubByteBitWidth(element_type)) {
+    int64_t orig_num_elements = num_elements;
+    num_elements = CeilOfRatio<int64_t>(orig_num_elements, 8 / *bit_width);
     llvm_element_type = b.getI8Type();
     if (value) {
-      auto unpacked_data =
-          mlir::cast<mlir::DenseElementsAttr>(value).getRawData();
+      auto dense = mlir::cast<mlir::DenseElementsAttr>(value);
+      std::vector<char> expanded_splat;
+      absl::Span<const char> unpacked_data;
+      if (dense.isSplat()) {
+        expanded_splat.assign(orig_num_elements, dense.getRawData()[0]);
+        unpacked_data = expanded_splat;
+      } else {
+        unpacked_data = dense.getRawData();
+      }
       std::vector<char> packed_data(num_elements);
       absl::Span<char> packed_data_span = absl::MakeSpan(packed_data);
-      PackIntN(4, unpacked_data, packed_data_span);
+      PackIntN(*bit_width, unpacked_data, packed_data_span);
       value = mlir::DenseElementsAttr::getFromRawBuffer(
           mlir::RankedTensorType::get({num_elements}, llvm_element_type),
           packed_data);
