@@ -2854,6 +2854,65 @@ TEST_F(AlgebraicSimplifierTest, DegenerateDimsInOperandRemovedFromBroadcast) {
               GmockMatch(m::Broadcast(m::Reshape(m::Parameter(0)))));
 }
 
+TEST_F(AlgebraicSimplifierTest,
+       ShardedDegenerateDimsInOperandNotRemovedFromBroadcast) {
+  {
+    // Both operand and broadcast shard the size-1 dimension.
+    constexpr absl::string_view kModuleStr = R"hlo(
+      HloModule m
+      ENTRY test {
+        c = f32[35,1] parameter(0), sharding={devices=[2,2]<=[2,2]T(1,0)}
+        ROOT b = f32[2,35,1] broadcast(c), dimensions={1,2},
+          sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+      }
+    )hlo";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                         ParseAndReturnVerifiedModule(kModuleStr));
+    ASSERT_OK_AND_ASSIGN(bool changed,
+                         AlgebraicSimplifier(default_options_).Run(m.get()));
+    EXPECT_FALSE(changed);
+    EXPECT_THAT(m->entry_computation()->root_instruction(),
+                GmockMatch(m::Broadcast(m::Parameter(0))));
+  }
+  {
+    // Only broadcast shards the size-1 dimension (operand is unsharded).
+    constexpr absl::string_view kModuleStr = R"hlo(
+      HloModule m
+      ENTRY test {
+        c = f32[1,72] parameter(0)
+        ROOT b = f32[2,1,72] broadcast(c), dimensions={1,2},
+          sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+      }
+    )hlo";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                         ParseAndReturnVerifiedModule(kModuleStr));
+    ASSERT_OK_AND_ASSIGN(bool changed,
+                         AlgebraicSimplifier(default_options_).Run(m.get()));
+    EXPECT_FALSE(changed);
+    EXPECT_THAT(m->entry_computation()->root_instruction(),
+                GmockMatch(m::Broadcast(m::Parameter(0))));
+  }
+  {
+    // Unsharded size-1 dimension is still removed even when other dims are
+    // sharded.
+    constexpr absl::string_view kModuleStr = R"hlo(
+      HloModule m
+      ENTRY test {
+        c = f32[1,72] parameter(0), sharding={devices=[1,2]<=[2]}
+        ROOT b = f32[2,1,72] broadcast(c), dimensions={1,2},
+          sharding={devices=[1,1,2]<=[2]}
+      }
+    )hlo";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                         ParseAndReturnVerifiedModule(kModuleStr));
+    ASSERT_OK_AND_ASSIGN(bool changed,
+                         AlgebraicSimplifier(default_options_).Run(m.get()));
+    EXPECT_TRUE(changed);
+    EXPECT_THAT(m->entry_computation()->root_instruction(),
+                GmockMatch(m::Broadcast(m::Reshape(m::Parameter(0)))));
+  }
+}
+
 // Test to catch a crash where we were overshooting the reshaped_dimensions
 // vector.
 TEST_F(AlgebraicSimplifierTest, ArrayOvershootTest) {
