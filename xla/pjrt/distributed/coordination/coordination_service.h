@@ -532,8 +532,8 @@ class CoordinationService {
     absl::flat_hash_set<TaskId> tasks;
     // All tasks currently blocked on the barrier.
     absl::flat_hash_set<TaskId> in_barrier;
-    // Done callbacks for the tasks blocked on the barrier.
-    std::vector<GetAliveTasksCallback> dones;
+    // Done callbacks for the tasks blocked on the barrier, keyed by task id.
+    absl::flat_hash_map<TaskId, std::vector<GetAliveTasksCallback>> dones;
   };
 
   // Returns the set of alive tasks drawn from the provided set of tasks.
@@ -549,6 +549,11 @@ class CoordinationService {
   // potentially finishing some of the pending calls. The AlivenessStates should
   // be refreshed, for example, after a task has failed.
   void RefreshAliveness() ABSL_EXCLUSIVE_LOCKS_REQUIRED(state_mu_);
+
+  // Removes a task from any pending GetAliveTasks barriers and cancels its
+  // stale callbacks (e.g. when the task disconnects, fails, or reconnects).
+  void LeaveOngoingAlivenessBarriers(TaskId task, absl::string_view reason)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(state_mu_);
 
   static xla::coordination::TaskInfo CreateTaskStateInfo(
       TaskId task, const TaskState& state);
