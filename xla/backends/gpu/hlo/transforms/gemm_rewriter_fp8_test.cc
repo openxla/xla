@@ -1553,6 +1553,62 @@ TEST_F(ParameterizedFp8GemmRewriteTest,
   }
 }
 
+TEST_F(ParameterizedFp8GemmRewriteTest,
+       ScaledABUnscaledDApproxGeluWithAuxNotFusedF8) {
+  const char* hlo_text = R"(
+    HloModule test
+    ENTRY test {
+      x = <<F8E4M3>>[16,32] parameter(0)
+      y = <<F8E4M3>>[32,16] parameter(1)
+      x_bf16 = bf16[16,32] convert(x)
+      y_bf16 = bf16[32,16] convert(y)
+      x_scale = bf16[] parameter(2)
+      y_scale = bf16[] parameter(3)
+      x_scale_bcast = bf16[16,32] broadcast(x_scale), dimensions={}
+      y_scale_bcast = bf16[32,16] broadcast(y_scale), dimensions={}
+      x_unscaled = bf16[16,32] multiply(x_bf16, x_scale_bcast)
+      y_unscaled = bf16[32,16] multiply(y_bf16, y_scale_bcast)
+      dot = bf16[16,16] dot(x_unscaled, y_unscaled), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+      mul.0 = bf16[16,16] multiply(dot, dot)
+      mul.1 = bf16[16,16] multiply(dot, mul.0)
+      const.0 = bf16[] constant(0.044715)
+      bcast.0 = bf16[16,16] broadcast(const.0), dimensions={}
+      mul.2 = bf16[16,16] multiply(mul.1, bcast.0)
+      add.0 = bf16[16,16] add(dot, mul.2)
+      const.1 = bf16[] constant(0.797884583)
+      bcast.1 = bf16[16,16] broadcast(const.1), dimensions={}
+      mul.3 = bf16[16,16] multiply(add.0, bcast.1)
+      tanh = bf16[16,16] tanh(mul.3)
+      const.2 = bf16[] constant(1)
+      bcast.2 = bf16[16,16] broadcast(const.2), dimensions={}
+      add.2 = bf16[16,16] add(tanh, bcast.2)
+      const.3 = bf16[] constant(0.5)
+      bcast.3 = bf16[16,16] broadcast(const.3), dimensions={}
+      mul.4 = bf16[16,16] multiply(add.2, bcast.3)
+      gelu = bf16[16,16] multiply(dot, mul.4)
+      ROOT out = (bf16[16,16], bf16[16,16]) tuple(gelu, dot)
+    }
+)";
+
+  CheckFp8IfSupported(hlo_text);
+
+  if ((IsCuda() && GetToolkitVersion() >= se::SemanticVersion{12, 4, 0}) ||
+      IsRocm()) {
+    RunAndFilecheckHloRewrite(
+        hlo_text,
+        GemmRewriter(CudaHopperOrRocmCapability(), GetToolkitVersion(),
+                     GemmRewriterOptions{GemmRewriterOptions::DType::kFp8Only}),
+        R"(
+; CHECK-LABEL: ENTRY %test ({{.*}}: <<F8E4M3>>[16,32], {{.*}}: <<F8E4M3>>[32,16], {{.*}}: bf16[], {{.*}}: bf16[]) -> (bf16[16,16], bf16[16,16]) {
+; CHECK:         [[OUT:%[^ ]+]] = (bf16[16,16]{1,0}, s8[{{[0-9]+}}]{0}) custom-call(
+; CHECK-SAME:      custom_call_target="__cublas$lt$matmul$f8"
+; CHECK-DAG:       "epilogue":"DEFAULT"
+; CHECK-NOT:       "epilogue":"GELU_AUX"
+; CHECK:         bf16[16,16]{1,0} tanh(
+        )");
+  }
+}
+
 TEST_F(ParameterizedFp8GemmRewriteTest, InvScaledABUnscaledDF8) {
   const char* hlo_text = R"(
     HloModule test
