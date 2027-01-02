@@ -20,9 +20,11 @@ limitations under the License.
 #include <memory>
 #include <optional>
 
+#include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
+#include "xla/pjrt/pjrt_common.h"
 #include "xla/pjrt/pjrt_compiler.h"
 
 namespace xla {
@@ -36,11 +38,60 @@ class DeviceTimeMeasurement {
     kGpu,
   };
 
+  // Thread-safe storage for accumulated device time recorded from executions
+  // dispatched within a `DeviceTimeMeasurement` scope. May outlive the
+  // `DeviceTimeMeasurement` object; in-flight executions dispatched within the
+  // scope continue to record device time into this result until all handles and
+  // the `DeviceTimeMeasurement` are destroyed.
+  class Result {
+   public:
+    Result() = default;
+
+    Result(const Result&) = delete;
+    Result& operator=(const Result&) = delete;
+
+    // Get the total device duration of the input device type (either GPU or
+    // TPU) recorded for the associated measurement scope.
+    absl::Duration GetTotalDuration(DeviceType device_type) const {
+      absl::MutexLock lock(mu_);
+      const auto it = device_type_durations_.find(device_type);
+      return it != device_type_durations_.end() ? it->second
+                                                : absl::ZeroDuration();
+    }
+
+    // Get the total device durations of all device types (GPU and TPU)
+    // recorded for the associated measurement scope.
+    absl::flat_hash_map<DeviceType, absl::Duration> GetTotalDurations() const {
+      absl::MutexLock lock(mu_);
+      return device_type_durations_;
+    }
+
+    // Record elapsed device time for the given input device type.
+    void Record(absl::Duration elapsed, DeviceType device_type) {
+      absl::MutexLock lock(mu_);
+      device_type_durations_[device_type] += elapsed;
+    }
+
+   private:
+    mutable absl::Mutex mu_;
+    absl::flat_hash_map<DeviceType, absl::Duration> device_type_durations_
+        ABSL_GUARDED_BY(mu_) = {
+            {DeviceType::kTpu, absl::ZeroDuration()},
+            {DeviceType::kGpu, absl::ZeroDuration()},
+    };
+  };
+
   DeviceTimeMeasurement() = default;
   virtual ~DeviceTimeMeasurement() = default;
 
   DeviceTimeMeasurement(const DeviceTimeMeasurement&) = delete;
   DeviceTimeMeasurement& operator=(const DeviceTimeMeasurement&) = delete;
+
+  // Returns a handle that can outlive this `DeviceTimeMeasurement` scope to
+  // query device time recorded by executions dispatched within this scope.
+  virtual std::shared_ptr<const Result> GetResult() const {
+    return std::make_shared<Result>();
+  }
 
   // Get the total device duration of the input device type (either GPU or TPU)
   // since the creation of the DeviceTimeMeasurement object.
@@ -53,13 +104,6 @@ class DeviceTimeMeasurement {
 
   // Record elapsed device time for the given input device type.
   virtual void Record(absl::Duration elapsed, DeviceType device_type) = 0;
-
- protected:
-  absl::Mutex mu_;
-  absl::flat_hash_map<DeviceType, absl::Duration> device_type_durations_ = {
-      {DeviceType::kTpu, absl::ZeroDuration()},
-      {DeviceType::kGpu, absl::ZeroDuration()},
-  };
 };
 
 // Factory function for creating a DeviceTimeMeasurement object.
