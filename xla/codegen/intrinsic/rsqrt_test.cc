@@ -37,6 +37,7 @@ limitations under the License.
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/Verifier.h"
+#include "llvm/Support/raw_ostream.h"
 #include "llvm/TargetParser/Host.h"
 #include "xla/codegen/intrinsic/intrinsic.h"
 #include "xla/codegen/intrinsic/simple_jit_runner.h"
@@ -372,6 +373,70 @@ TEST(RsqrtTest, AmdRsqrtF32) {
     EXPECT_THAT(rsqrt(1.0), NearUlps<float>(1.0, kF32UlpsPrecision));
     EXPECT_THAT(rsqrt(13.0),
                 NearUlps<float>(1.0 / std::sqrt(13.0), kF32UlpsPrecision));
+  }
+}
+
+TEST(RsqrtTest, SupportedVectorTypesRequiresAvx512VlForNarrowF64) {
+  using ::testing::Contains;
+  using ::testing::Not;
+
+  auto avx512f_only = Rsqrt::SupportedVectorTypes("+avx512f");
+  EXPECT_THAT(avx512f_only, Contains(std::vector<Type>{Type::V(F32, 16)}));
+  EXPECT_THAT(avx512f_only, Contains(std::vector<Type>{Type::V(F64, 8)}));
+  EXPECT_THAT(avx512f_only, Not(Contains(std::vector<Type>{Type::V(F64, 2)})));
+  EXPECT_THAT(avx512f_only, Not(Contains(std::vector<Type>{Type::V(F64, 4)})));
+
+  auto avx512f_and_vl = Rsqrt::SupportedVectorTypes("+avx512f,+avx512vl");
+  EXPECT_THAT(avx512f_and_vl, Contains(std::vector<Type>{Type::V(F32, 16)}));
+  EXPECT_THAT(avx512f_and_vl, Contains(std::vector<Type>{Type::V(F64, 2)}));
+  EXPECT_THAT(avx512f_and_vl, Contains(std::vector<Type>{Type::V(F64, 4)}));
+  EXPECT_THAT(avx512f_and_vl, Contains(std::vector<Type>{Type::V(F64, 8)}));
+}
+
+std::string EmitRsqrtIr(Type type, std::string features) {
+  llvm::LLVMContext context;
+  llvm::Module module("test_module", context);
+  llvm::Function* fn =
+      Rsqrt::CreateDefinition(&module, {std::move(features)}, type).value();
+  EXPECT_FALSE(llvm::verifyFunction(*fn));
+  std::string ir;
+  llvm::raw_string_ostream os(ir);
+  fn->print(os);
+  return ir;
+}
+
+TEST(RsqrtTest, FallbackWithoutRequiredAvx512Features) {
+  using ::testing::HasSubstr;
+  using ::testing::Not;
+
+  // V(F32, 16) requires +avx512f.
+  std::string v16f32_avx_only = EmitRsqrtIr(Type::V(F32, 16), "+avx,+avx2");
+  EXPECT_THAT(v16f32_avx_only, HasSubstr("llvm.sqrt"));
+  EXPECT_THAT(v16f32_avx_only, Not(HasSubstr("llvm.x86.avx512.rsqrt14")));
+
+  std::string v16f32_avx512f = EmitRsqrtIr(Type::V(F32, 16), "+avx512f");
+  EXPECT_THAT(v16f32_avx512f, HasSubstr("llvm.x86.avx512.rsqrt14.ps.512"));
+
+  // S(F64), V(F64, 2), and V(F64, 4) use 128/256-bit vrsqrt14pd (+avx512vl).
+  for (Type type : {Type::S(F64), Type::V(F64, 2), Type::V(F64, 4)}) {
+    std::string ir_no_vl = EmitRsqrtIr(type, "+avx512f");
+    EXPECT_THAT(ir_no_vl, HasSubstr("llvm.sqrt")) << type.name();
+    EXPECT_THAT(ir_no_vl, Not(HasSubstr("llvm.x86.avx512.rsqrt14")))
+        << type.name();
+
+    std::string ir_with_vl = EmitRsqrtIr(type, "+avx512f,+avx512vl");
+    EXPECT_THAT(ir_with_vl, HasSubstr("llvm.x86.avx512.rsqrt14.pd"))
+        << type.name();
+  }
+
+  // V(F64, 8) uses 512-bit vrsqrt14pd and only needs +avx512f.
+  std::string v8f64_avx512f = EmitRsqrtIr(Type::V(F64, 8), "+avx512f");
+  EXPECT_THAT(v8f64_avx512f, HasSubstr("llvm.x86.avx512.rsqrt14.pd.512"));
+}
+
+TEST(RsqrtTest, EmitRsqrtF32_V16_FallbackOnAvxWithoutAvx512) {
+  if (hasAvx() && !hasAvx512Support()) {
+    TestRsqrt_Vectors<16, F32>();
   }
 }
 

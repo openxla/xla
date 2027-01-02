@@ -172,11 +172,15 @@ absl::StatusOr<llvm::Function*> Rsqrt::CreateDefinition(
 
   // Rsqrt is not portable across all CPUs, so we fall back to 1 / sqrt(x) if
   // 1. The user explicitly requested it, or
-  // 2. The target CPU does not support AVX512F for F64, or
-  // 3. The target CPU does not support AVX for F32.
-  if (options.disable_platform_dependent_math ||
-      (type.element_type() == F64 && !options.Contains("+avx512f")) ||
-      !options.Contains("+avx")) {
+  // 2. The target CPU does not support AVX512F for F64 or <16 x float>, or
+  // 3. The target CPU does not support AVX512VL for <8-element F64 vectors/scalars
+  //    (which use 128/256-bit vrsqrt14pd), or
+  // 4. The target CPU does not support AVX for F32.
+  const bool needs_avx512f = type.element_type() == F64 || num_elements == 16;
+  const bool needs_avx512vl = type.element_type() == F64 && num_elements < 8;
+  if (options.disable_platform_dependent_math || !options.Contains("+avx") ||
+      (needs_avx512f && !options.Contains("+avx512f")) ||
+      (needs_avx512vl && !options.Contains("+avx512vl"))) {
     LOG_EVERY_N(INFO, 1000) << "Falling back to 1 / sqrt(x) for " << type.name()
                             << " " << options.disable_platform_dependent_math;
     // We can't use the same approximation algorithm for F64 without AVX512 or
