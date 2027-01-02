@@ -402,9 +402,10 @@ absl::StatusOr<HloInstruction*> PadVectorWithZeros(HloInstruction* operand,
                                                    int64_t zeros_to_prepend,
                                                    int64_t zeros_to_append);
 
-// Broadcasts a zero value of type `element_type` into a tensor with element
-// type `element_type` and dimension bounds `broadcast_dimensions`.  The
-// broadcast instruction is emitted into `computation`.
+// Broadcasts a zero value of type `element_type` (or NaN for floating point
+// types without zero, such as F8E8M0FNU) into a tensor with element type
+// `element_type` and dimension bounds `broadcast_dimensions`.  The broadcast
+// instruction is emitted into `computation`.
 HloInstruction* BroadcastZeros(HloComputation* computation,
                                PrimitiveType element_type,
                                absl::Span<const int64_t> broadcast_dimensions);

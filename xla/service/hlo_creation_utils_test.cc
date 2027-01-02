@@ -261,6 +261,23 @@ TEST_F(HloCreationUtilsTest, BroadcastZeros_F32) {
            LiteralUtil::CreateR2<float>({{0.0f, 0.0f}, {0.0f, 0.0f}}));
 }
 
+TEST_F(HloCreationUtilsTest, BroadcastZeros_F8E8M0FNU) {
+  HloInstruction* param;
+  HloComputation* entry_computation;
+
+  auto module = CreateModuleWithProgramShape(F8E8M0FNU, /*input_shape_dims=*/{},
+                                             /*output_shape_dims=*/{2, 2},
+                                             &param, &entry_computation);
+
+  HloInstruction* zeros =
+      BroadcastZeros(module->entry_computation(), F8E8M0FNU, {2, 2});
+  entry_computation->set_root_instruction(zeros);
+
+  const HloInstruction* constant = nullptr;
+  ASSERT_THAT(zeros, GmockMatch(m::Broadcast(m::Constant(&constant))));
+  EXPECT_EQ(constant->literal().ToStringWithoutShape(), "nan");
+}
+
 TEST_F(HloCreationUtilsTest, MakeBitcastConvertToHlo_S32) {
   HloInstruction* param;
   HloComputation* entry_computation;

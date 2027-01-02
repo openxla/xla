@@ -114,8 +114,15 @@ class LiteralUtil {
           values,
       const Layout& layout);
 
-  // Creates a scalar literal value zero of the given primitive type.
+  // Creates a scalar literal value zero of the given primitive type. For
+  // floating point types without a zero representation (such as F8E8M0FNU),
+  // returns the smallest positive finite value. Prefer `ZeroOrNan` when
+  // arithmetic zero semantics (matching `convert` from 0) are required.
   static Literal Zero(PrimitiveType primitive_type);
+  // Creates a scalar literal value zero of the given primitive type, or NaN for
+  // floating point types without a zero representation (such as F8E8M0FNU),
+  // matching conversion from 0.
+  static Literal ZeroOrNan(PrimitiveType primitive_type);
   // Creates a scalar literal value one of the given primitive type.
   static Literal One(PrimitiveType primitive_type);
   // Creates a scalar literal value containing the minimum value of the given

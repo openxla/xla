@@ -4440,15 +4440,16 @@ absl::Status AlgebraicSimplifierVisitor::HandleDot(HloInstruction* dot) {
     return absl::OkStatus();
   }
 
-  // Replace a zero element dot with a broadcast of the constant 0.
+  // Replace a zero element dot with a broadcast of constant 0, or NaN for
+  // floating point types without a zero representation (such as F8E8M0FNU).
   if (ShapeUtil::IsZeroElementArray(dot->shape()) ||
       ShapeUtil::IsZeroElementArray(lhs->shape()) ||
       ShapeUtil::IsZeroElementArray(rhs->shape())) {
-    auto zero =
+    HloInstruction* constant =
         dot->AddInstruction(simplifier_->CreateConstantWithLayoutUpdated(
-            LiteralUtil::Zero(dot->shape().element_type())));
+            LiteralUtil::ZeroOrNan(dot->shape().element_type())));
     return ReplaceWithNewInstruction(
-        dot, HloInstruction::CreateBroadcast(dot->shape(), zero, {}));
+        dot, HloInstruction::CreateBroadcast(dot->shape(), constant, {}));
   }
 
   // If there are no contracting dimensions, a dot can be rewritten as
@@ -9343,7 +9344,7 @@ absl::Status AlgebraicSimplifierVisitor::HandleReduce(HloInstruction* hlo) {
       PrimitiveType idx_type = reduce->shape().tuple_shapes(1).element_type();
       HloInstruction* val_const = arg->mutable_operand(0);
       HloInstruction* idx_const = reduce->AddInstruction(
-          HloInstruction::CreateConstant(LiteralUtil::Zero(idx_type)));
+          HloInstruction::CreateConstant(LiteralUtil::ZeroOrNan(idx_type)));
 
       HloInstruction* val_bcast = reduce->AddInstruction(
           HloInstruction::CreateBroadcast(reduce_result_shape, val_const, {}));

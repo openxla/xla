@@ -139,6 +139,18 @@ struct ZeroProvider<F8E8M0FNU> {
 };
 
 template <PrimitiveType kType>
+struct ZeroOrNanProvider {
+  NativeT<kType> operator()() const {
+    if constexpr (primitive_util::IsFloatingPointType(kType) &&
+                  !has_positive_or_negative_zero_v<NativeT<kType>>) {
+      static_assert(std::numeric_limits<NativeT<kType>>::has_quiet_NaN);
+      return std::numeric_limits<NativeT<kType>>::quiet_NaN();
+    }
+    return static_cast<NativeT<kType>>(0);
+  }
+};
+
+template <PrimitiveType kType>
 struct OneProvider {
   NativeT<kType> operator()() const { return static_cast<NativeT<kType>>(1); }
 };
@@ -1068,6 +1080,10 @@ void PopulateWithRandomPredData(Literal* literal, std::minstd_rand0* engine) {
 
 /* static */ Literal LiteralUtil::Zero(PrimitiveType primitive_type) {
   return CreateScalar<ZeroProvider>(primitive_type);
+}
+
+/* static */ Literal LiteralUtil::ZeroOrNan(PrimitiveType primitive_type) {
+  return CreateScalar<ZeroOrNanProvider>(primitive_type);
 }
 
 /* static */ Literal LiteralUtil::One(PrimitiveType primitive_type) {

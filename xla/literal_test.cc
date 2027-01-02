@@ -3756,6 +3756,30 @@ TYPED_TEST(LiteralUtilFloatTest, MaxFiniteValue) {
             std::numeric_limits<TypeParam>::max());
 }
 
+TYPED_TEST(LiteralUtilFloatTest, ZeroOrNan) {
+  constexpr PrimitiveType ptype =
+      primitive_util::NativeToPrimitiveType<TypeParam>();
+  Literal literal = LiteralUtil::ZeroOrNan(ptype);
+  EXPECT_TRUE(ShapeUtil::IsScalar(literal.shape()));
+  EXPECT_EQ(literal.shape().element_type(), ptype);
+  if constexpr (has_positive_or_negative_zero_v<TypeParam>) {
+    EXPECT_EQ(literal, LiteralUtil::Zero(ptype));
+    EXPECT_EQ(literal.template Get<TypeParam>({}), static_cast<TypeParam>(0));
+  } else {
+    EXPECT_TRUE(
+        std::isnan(static_cast<float>(literal.template Get<TypeParam>({}))));
+    EXPECT_EQ(literal.ToStringWithoutShape(), "nan");
+    EXPECT_NE(literal.ToStringWithoutShape(),
+              LiteralUtil::Zero(ptype).ToStringWithoutShape());
+  }
+}
+
+TEST_F(LiteralUtilTest, ZeroOrNanNonFloat) {
+  for (PrimitiveType ptype : {PRED, S4, S32, U64, C64, C128}) {
+    EXPECT_EQ(LiteralUtil::ZeroOrNan(ptype), LiteralUtil::Zero(ptype));
+  }
+}
+
 //===----------------------------------------------------------------------===//
 // Literal::Broadcast perfrormance benchmarks below.
 //===----------------------------------------------------------------------===//
