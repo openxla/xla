@@ -2532,6 +2532,11 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
       return absl::OkStatus();
     }
 
+    // Auxiliary output is not supported for FP8 matmuls.
+    if (has_aux && IsCublasLtMatmulF8(*gemm)) {
+      return absl::OkStatus();
+    }
+
     // TODO(intel-tf): will be removed when oneDNN supports aux output for GELU.
     // SYCL (OneAPI) backend: Do not fuse activation if aux output is required.
     if (has_aux && gpu_version_.IsOneAPI()) {
