@@ -363,6 +363,11 @@ LogicalResult NormalizeInsertTileLayout(::xla::xtile::InsertTileOp op,
   if (!::xla::IsIdentityPermutation(trans_order)) {
     new_src = TransOp::create(rewriter, op.getLoc(), new_src, trans_order);
   }
+  SmallVector<Value> new_upper_bounds;
+  if (!op.getUpperBounds().empty()) {
+    new_upper_bounds = ::xla::gpu::triton::GetMajorToMinorOrder(
+        op.getUpperBounds(), *minor_to_major);
+  }
   rewriter.replaceOpWithNewOp<::xla::xtile::InsertTileOp>(
       op, new_src, transposed_dst,
       ::xla::gpu::triton::GetMajorToMinorOrder(op.getOffsets(),
@@ -370,7 +375,8 @@ LogicalResult NormalizeInsertTileLayout(::xla::xtile::InsertTileOp op,
       ::xla::gpu::triton::GetMajorToMinorOrder(op.getFullTileShape(),
                                                *minor_to_major),
       ::xla::gpu::triton::GetMajorToMinorOrder(op.getStrides(),
-                                               *minor_to_major));
+                                               *minor_to_major),
+      new_upper_bounds);
   return success();
 }
 
