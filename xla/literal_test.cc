@@ -3380,6 +3380,85 @@ TEST_F(LiteralUtilTest, PopulateFrom1DArray) {
   EXPECT_EQ(expected, literal.ToString());
 }
 
+TEST_F(LiteralUtilTest, PopulateFromArrayStaticLayouts) {
+  auto check_2d = [](const auto& arr) {
+    using T = typename std::decay_t<decltype(arr)>::value_type;
+    const PrimitiveType pt = primitive_util::NativeToPrimitiveType<T>();
+    const int64_t rows = arr.n1();
+    const int64_t cols = arr.n2();
+    for (const auto& minor_to_major :
+         {std::vector<int64_t>{1, 0}, std::vector<int64_t>{0, 1}}) {
+      Literal literal(ShapeUtil::MakeShapeWithDenseLayout(pt, {rows, cols},
+                                                          minor_to_major));
+      literal.PopulateFromArray(arr);
+      for (int64_t r = 0; r < rows; ++r) {
+        for (int64_t c = 0; c < cols; ++c) {
+          ASSERT_EQ(literal.Get<T>({r, c}), arr(r, c));
+        }
+      }
+    }
+  };
+  // Full and partial 32x32 tiles for 2D layouts (4 byte width).
+  xla::Array2D<int32_t> arr(35, 67);
+  arr.FillIota(0);
+  check_2d(arr);
+
+  // One representative per remaining ByteWidthTypeSwitch bucket (1, 2, 8, 16B).
+  xla::Array2D<bool> arr_bool(3, 5);
+  xla::Array2D<s4> arr_s4(3, 5);
+  xla::Array2D<bfloat16> arr_bf16(3, 5);
+  xla::Array2D<double> arr_f64(3, 5);
+  xla::Array2D<complex128> arr_c128(3, 5);
+  for (int64_t r = 0; r < 3; ++r) {
+    for (int64_t c = 0; c < 5; ++c) {
+      const int idx = static_cast<int>(r * 5 + c);
+      arr_bool(r, c) = (idx % 2) == 0;
+      arr_s4(r, c) = s4((idx % 15) - 7);
+      arr_bf16(r, c) = bfloat16(idx + 0.5f);
+      arr_f64(r, c) = idx * 1.25;
+      arr_c128(r, c) = complex128(idx, -idx - 0.5);
+    }
+  }
+  check_2d(arr_bool);
+  check_2d(arr_s4);
+  check_2d(arr_bf16);
+  check_2d(arr_f64);
+  check_2d(arr_c128);
+
+  // Exact self copy on monotonic dim 0 major is a no-op.
+  xla::Array2D<int32_t> self_arr(3, 4);
+  self_arr.FillIota(10);
+  MutableBorrowingLiteral self_lit(
+      reinterpret_cast<char*>(self_arr.data()),
+      ShapeUtil::MakeShapeWithDenseLayout(S32, {3, 4}, {1, 0}));
+  self_lit.PopulateFromArray(self_arr);
+  EXPECT_EQ(self_lit.Get<int32_t>({2, 3}), 21);
+
+  // Rank 0 scalar and empty static array.
+  xla::Array<int32_t> scalar(absl::Span<const int64_t>{});
+  scalar({}) = 99;
+  Literal scalar_lit(ShapeUtil::MakeShape(S32, {}));
+  scalar_lit.PopulateFromArray(scalar);
+  EXPECT_EQ(scalar_lit.Get<int32_t>({}), 99);
+
+  Literal empty(ShapeUtil::MakeShapeWithDenseLayout(F32, {0, 4}, {0, 1}));
+  empty.PopulateFromArray(xla::Array2D<float>(0, 4));
+  EXPECT_EQ(empty.element_count(), 0);
+
+  // Rank 3 non monotonic layout exercises the `TemplatedEach` fallback.
+  xla::Array3D<int32_t> arr3(3, 4, 5);
+  arr3.FillIota(0);
+  Literal lit3(ShapeUtil::MakeShapeWithDenseLayout(S32, {3, 4, 5}, {0, 2, 1}));
+  lit3.PopulateFromArray(arr3);
+  for (int64_t i = 0; i < 3; ++i) {
+    for (int64_t j = 0; j < 4; ++j) {
+      for (int64_t k = 0; k < 5; ++k) {
+        ASSERT_EQ(lit3.Get<int32_t>({i, j, k}), arr3(i, j, k));
+      }
+    }
+  }
+}
+
 TEST_F(LiteralUtilTest, PopulateFromArrayDynamicDim0) {
   auto literal = Literal(ShapeUtil::MakeShape(F32, {5, 5}));
   const uint32_t rows = 3;

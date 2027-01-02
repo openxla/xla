@@ -949,6 +949,64 @@ void MutableLiteralBase::PopulateR1(const tsl::core::Bitmap& values) {
   }
 }
 
+bool MutableLiteralBase::TryPopulateStaticFromRowMajorData(
+    const void* src, int64_t num_elements) {
+  static_assert(sizeof(bool) == 1);
+  const Shape& s = shape();
+  DCHECK(s.IsArray());
+  DCHECK(!s.is_dynamic());
+  DCHECK_GT(num_elements, 0);
+  const Layout& layout = s.layout();
+  // `MutableBorrowingLiteral` can carry a custom sub byte
+  // `element_size_in_bits` unlike owned `Literal`; fail loudly rather than
+  // writing unpacked bytes past the end of a packed borrowed buffer.
+  CHECK_EQ(layout.element_size_in_bits(), 0)
+      << "PopulateFromArray is not supported for layouts with custom bit size: "
+      << s;
+  DCHECK_EQ(layout.minor_to_major().size(), s.dimensions().size());
+  if (LayoutUtil::IsMonotonicWithDim0Major(layout)) {
+    void* dst = untyped_data();
+    if (dst != src) {
+      std::memcpy(dst, src,
+                  static_cast<size_t>(num_elements * primitive_util::ByteWidth(
+                                                         s.element_type())));
+    }
+    return true;
+  }
+  if (s.dimensions().size() == 2 &&
+      LayoutUtil::IsMonotonicWithDim0Minor(layout)) {
+    void* dst = untyped_data();
+    CHECK_NE(dst, src);
+    const int64_t rows = s.dimensions(0);
+    const int64_t cols = s.dimensions(1);
+    const auto* src_bytes = static_cast<const char*>(src);
+    auto* dst_bytes = static_cast<char*>(dst);
+    primitive_util::ByteWidthTypeSwitch(
+        [&](auto primitive_type_constant) {
+          constexpr int64_t kElemBytes =
+              sizeof(NativeTypeOf<primitive_type_constant>);
+          constexpr int64_t kBlock = 32;
+          for (int64_t r0 = 0; r0 < rows; r0 += kBlock) {
+            const int64_t r_end = std::min(r0 + kBlock, rows);
+            for (int64_t c0 = 0; c0 < cols; c0 += kBlock) {
+              const int64_t c_end = std::min(c0 + kBlock, cols);
+              for (int64_t r = r0; r < r_end; ++r) {
+                const char* src_row = src_bytes + r * cols * kElemBytes;
+                for (int64_t c = c0; c < c_end; ++c) {
+                  std::memcpy(dst_bytes + (c * rows + r) * kElemBytes,
+                              src_row + c * kElemBytes,
+                              static_cast<size_t>(kElemBytes));
+                }
+              }
+            }
+          }
+        },
+        s.element_type());
+    return true;
+  }
+  return false;
+}
+
 absl::Status MutableLiteralBase::PopulateInplaceInternal(
     absl::FunctionRef<void(void*, absl::Span<const int64_t>, int)> populator,
     bool parallel, PrimitiveType element_type) {
