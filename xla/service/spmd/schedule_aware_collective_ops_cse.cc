@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 #include "absl/algorithm/container.h"
@@ -153,6 +154,13 @@ absl::StatusOr<bool> RunOnComputation(HloComputation* comp, bool for_replicas,
     return lowest;
   };
 
+  // Compare subcomputations structurally (layout-sensitively via operator==)
+  // instead of by pointer so cloned `to_apply` computations match.
+  const auto eq_computations = [](const HloComputation* lhs,
+                                  const HloComputation* rhs) {
+    return *lhs == *rhs;
+  };
+
   absl::flat_hash_map<const HloInstruction*, std::vector<HloInstruction*>>
       operand_to_collective;
   for (HloInstruction* hlo : ordered_hlos) {
@@ -173,7 +181,8 @@ absl::StatusOr<bool> RunOnComputation(HloComputation* comp, bool for_replicas,
       HloInstruction* coll_operand = coll->mutable_operand(0);
       ABSL_RETURN_IF_ERROR(
           coll->ReplaceOperandWith(0, earlier_coll->mutable_operand(0)));
-      if (!earlier_coll->IdenticalIgnoringChannelIdValues(*coll)) {
+      if (!earlier_coll->IdenticalIgnoringChannelIdValues(
+              *coll, std::equal_to<const HloInstruction*>(), eq_computations)) {
         ABSL_RETURN_IF_ERROR(coll->ReplaceOperandWith(0, coll_operand));
         continue;
       }
